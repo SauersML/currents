@@ -71,6 +71,17 @@ try {
         $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $f)).Hash.ToLower()
         if ($got -ne $sums[$f]) { Die "checksum mismatch for ${f}: refusing to install" }
     }
+    # Pi's extension, in the releases that ship it (SHA256SUMS lists it; older ones have none), checked the same way.
+    $pi = "pi-islandmail.ts"
+    if ($sums.ContainsKey($pi)) {
+        if ($From) {
+            if (-not (Test-Path (Join-Path $From $pi))) { Die "$From has no $pi" }
+            Copy-Item (Join-Path $From $pi) (Join-Path $tmp $pi)
+        } else {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 "https://github.com/$Repo/releases/download/$Tag/$pi" -OutFile (Join-Path $tmp $pi)
+        }
+        if ((Get-FileHash -Algorithm SHA256 (Join-Path $tmp $pi)).Hash.ToLower() -ne $sums[$pi]) { Die "checksum mismatch for ${pi}: refusing to install" }
+    }
     Write-Host "  checksums match SHA256SUMS"
 
     New-Item -ItemType Directory -Force -Path $BinDir, $Share | Out-Null
@@ -81,6 +92,7 @@ try {
     if (Test-Path $node) { Move-Item -Force $node $old }
     Copy-Item (Join-Path $tmp $NodeAsset) $node
     Copy-Item (Join-Path $tmp "islandmail.py"), (Join-Path $tmp "requirements.txt") $Share -Force
+    if ($sums.ContainsKey($pi)) { Copy-Item (Join-Path $tmp $pi) $Share -Force }
 
     # The client's private Python environment (uv when present: much faster than venv + pip).
     $venv = Join-Path $Share "venv"

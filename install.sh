@@ -86,6 +86,13 @@ for f in "$NODE_ASSET" islandmail.py requirements.txt; do
     [ -n "$want" ] || die "SHA256SUMS has no line for $f"
     [ "$(sum "$tmp/$f")" = "$want" ] || die "checksum mismatch for $f: refusing to install"
 done
+# Pi's extension, in the releases that ship it (SHA256SUMS lists it; older ones have none), checked the same way.
+pi_sum=$(awk '$2 == "pi-islandmail.ts" || $2 == "*pi-islandmail.ts" { print $1; exit }' "$tmp/SHA256SUMS")
+if [ -n "$pi_sum" ]; then
+    if [ -n "$FROM" ]; then cp "$FROM/pi-islandmail.ts" "$tmp/" || die "$FROM has no pi-islandmail.ts"
+    else "${CURL[@]}" --max-time 60 -o "$tmp/pi-islandmail.ts" "$base/pi-islandmail.ts" || die "download from $base failed"; fi
+    [ "$(sum "$tmp/pi-islandmail.ts")" = "$pi_sum" ] || die "checksum mismatch for pi-islandmail.ts: refusing to install"
+fi
 say "  checksums match SHA256SUMS"
 
 mkdir -p "$BIN_DIR" "$SHARE"
@@ -94,6 +101,7 @@ cp "$tmp/$NODE_ASSET" "$BIN_DIR/.islandmail-node.new"
 chmod 755 "$BIN_DIR/.islandmail-node.new"
 mv -f "$BIN_DIR/.islandmail-node.new" "$BIN_DIR/islandmail-node"
 cp "$tmp/islandmail.py" "$tmp/requirements.txt" "$SHARE/"
+[ -z "$pi_sum" ] || cp "$tmp/pi-islandmail.ts" "$SHARE/"
 
 # The client's private Python environment (uv when present: much faster than venv + pip).
 venv="$SHARE/venv"

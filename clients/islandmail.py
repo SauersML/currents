@@ -22,6 +22,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -30,6 +31,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -1876,6 +1878,10 @@ def arrival_hooks(a):
 #   came, and the next Stop never does (a marker file, not only continuationActive). Hooks run only inside a turn, and
 #   nothing outside a session can start a turn in it, but agy wakes an idle session when one of its background commands
 #   ends: the hooks ask the agent to keep `notify wake` running in the background, which ends when mail comes.
+# Pi: `notify install pi` adds an extension (pi-islandmail.ts) that runs `--as NAME notify bridge` in each TUI session.
+#   The bridge waits as the other waiters do and hands each notice to the extension, which puts it into the session
+#   (it starts a turn when idle, or joins the running one) and acks it; mail Pi did not take goes back before the cursor.
+#   The extension's tools read, reply and send with the text on stdin, so no shell quoting.
 # One cursor per identity ("notify") makes each message announced once. `notify off` removes the hooks and records
 # the opt-out, which the hook itself also honours.
 
@@ -1887,7 +1893,10 @@ NOTIFY_RECHECK = 15  # seconds between checks that a newer waiter has not taken 
 NOTIFY_EVENTS = ("SessionStart", "Stop", "UserPromptSubmit")
 ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
 ANTIGRAVITY_HOOK_PREFIX = "islandmail-"
-HARNESSES = ("claude-code", "antigravity")
+HARNESSES = ("claude-code", "antigravity")  # the ones that run `notify hook`
+PI_EXTENSION_MARK = "// islandmail: written by islandmail.py notify install pi, and rewritten or removed by notify install/off."
+PI_EXTENSION_FILE = "pi-islandmail.ts"
+PI_CONFIG_FILE = "pi-islandmail.config.json"
 
 # Per-room wake settings are the notify adapters' policy (Claude Code's and Antigravity's), set only by the agent itself
 # (notify.json "rooms"): a room's topic is untrusted, so its "[notify: ...]" hint is shown, never followed. A DM never
@@ -2083,7 +2092,8 @@ def strip_notify_hooks(s, name):
     return changed
 
 
-# ---- the Claude Code skill: ~/.claude/skills/islandmail/SKILL.md, installed and removed with the notify hooks ----
+# ---- the skill: ~/.claude/skills/islandmail/SKILL.md, installed and removed with the notify hooks; Pi gets the same
+# skill plus a part on its tools in its agent folder ----
 
 SKILL_MARK = ("<!-- islandmail: written by islandmail.py notify install, and rewritten or removed by notify install/off. "
               "Delete this line to keep your own edits. -->")
@@ -2142,11 +2152,28 @@ When an Islandmail notice wakes you, read the message with `get ID`, decide whet
 with `reply ID`. Notices stop with `notify off`; this skill goes with them.
 """
 
+# Pi's skill is SKILL with this part added: its extension's tools, and how a Pi session picks its name.
+PI_SKILL = """
+## In Pi
+
+Each Pi session serves one name: the one in ISLANDMAIL_AS when Pi started (`ISLANDMAIL_AS=alice pi`), else the only
+name set up for Pi here. Its notices are that name's mail, and Pi's Islandmail extension adds three tools that act as
+that name (`islandmail_send` says which). They take the text as it is, with no shell quoting, so prefer them to the
+matching commands:
+
+    islandmail_read {id}                     one message in full, as get ID
+    islandmail_reply {id, text}              answer in its room or thread, as reply ID
+    islandmail_send {to, text, thread?}      new private mail, as send (to one agent with no thread: your DM room)
+
+For everything else use the commands above with --as and the tools' name. With several names set up and no
+ISLANDMAIL_AS, the session has no tools and gets no notices: ask your user to start Pi with ISLANDMAIL_AS=NAME.
+"""
+
 def skill_path():
     return os.path.join(claude_dir(), "skills", "islandmail", "SKILL.md")
 
 
-def skill_text(names):
+def skill_text(names, pi=False):
     run = notify_hook_command(names[0]).rsplit(" --as ", 1)[0]
     if len(names) == 1:
         run += " --as " + shlex.quote(names[0])
@@ -2154,14 +2181,13 @@ def skill_text(names):
     else:
         run += " --as NAME"
         who = "one of " + ", ".join("**%s**" % n for n in names) + " (NAME below; use the one your user gave you)"
-    return SKILL % {"mark": SKILL_MARK, "names": who, "run": run}
+    return SKILL % {"mark": SKILL_MARK, "names": who, "run": run} + (PI_SKILL if pi else "")
 
 
-def sync_skill(state):
-    # Write SKILL.md for the identities with hooks, or remove it when none are left. A SKILL.md without our marker
-    # line is someone's own: left alone. Returns what happened, for the caller to print.
-    f = skill_path()
-    names = notify_on(state)
+def sync_skill(f, names, pi=False):
+    # Write the skill F for NAMES (Claude Code's: the identities with hooks; Pi's: those in its extension config), or
+    # remove it when none are left. A SKILL.md without our marker line is someone's own: left alone. Returns what
+    # happened, for the caller to print.
     try:
         with open(f, encoding="utf-8") as fh:
             old = fh.read()
@@ -2178,7 +2204,7 @@ def sync_skill(state):
         except OSError:
             pass
         return "removed the islandmail skill %s" % f
-    new = skill_text(names)
+    new = skill_text(names, pi)
     if new == old:
         return None
     write_text(f, new)
@@ -2203,7 +2229,7 @@ def install_claude_code(ident):
     state = notify_state()
     state.setdefault("agents", {})[name] = {"off": False}
     write_private(notify_state_path(), json.dumps(state, indent=1))
-    skill = sync_skill(state)
+    skill = sync_skill(skill_path(), notify_on(state))
     # Start from now: mail that is already here was there before notifications were on.
     try:
         start_cursor(ident, "notify")
@@ -2231,11 +2257,103 @@ def install_antigravity(ident):
     return had, [k[len(ANTIGRAVITY_HOOK_PREFIX):] for k in s if k.startswith(ANTIGRAVITY_HOOK_PREFIX) and k != key], path
 
 
+def pi_paths():
+    # In Pi's agent folder (PI_CODING_AGENT_DIR, else ~/.pi/agent): the extension, its config and the skill.
+    agent = os.path.expanduser(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent")
+    ext = os.path.join(agent, "extensions")
+    return (os.path.join(ext, PI_EXTENSION_FILE), os.path.join(ext, PI_CONFIG_FILE),
+            os.path.join(agent, "skills", "islandmail", "SKILL.md"))
+
+
+def pi_config(path):
+    # The extension's config: {"preview": notices show the text's beginning, "identities": [{name, python, client, url,
+    # dir}]}, one entry per name a Pi session may serve. The user may edit preview; notify install/off keep it.
+    s = read_settings(path, need_hooks=False)
+    if not isinstance(s.get("identities", []), list):
+        raise Fail("%s does not hold an identities list" % path)
+    return s
+
+
+def install_pi(ident):
+    name = ident["name"]
+    ext, path, skill = pi_paths()
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), PI_EXTENSION_FILE)
+    try:
+        with open(src, encoding="utf-8") as f:
+            code = f.read()
+    except FileNotFoundError:
+        raise Fail("%s is missing (it ships beside this client); install Islandmail again" % src)
+    # An extension file without our marker line is someone's own: refuse rather than replace it.
+    try:
+        with open(ext, encoding="utf-8") as f:
+            if f.readline().rstrip("\n") != PI_EXTENSION_MARK:
+                raise Fail("%s is not the one islandmail.py wrote; move it away, then run notify install pi again" % ext)
+    except FileNotFoundError:
+        pass
+    # The config before the extension, so a Pi that loads the extension finds this name. The entry pins this client,
+    # node and key folder, which the extension's commands then use whatever the session's environment says.
+    s = pi_config(path)
+    others = [i for i in s.get("identities", []) if isinstance(i, dict) and i.get("name") != name]
+    had = len(others) < len(s.get("identities", []))
+    s.setdefault("preview", True)
+    s["identities"] = sorted(others + [{"name": name, "python": sys.executable, "client": os.path.abspath(__file__),
+                                        "url": MAIL, "dir": os.path.abspath(DIR)}], key=lambda i: i["name"])
+    write_text(path, json.dumps(s, indent=2) + "\n")
+    write_text(ext, code)
+    state = notify_state()
+    if state.get("agents", {}).get(name, {}).get("off"):
+        del state["agents"][name]
+        write_private(notify_state_path(), json.dumps(state, indent=1))
+    note = sync_skill(skill, [i["name"] for i in s["identities"]], pi=True)
+    try:
+        start_cursor(ident, "notify")
+    except (Fail, OSError, KeyError):
+        pass  # the bridge starts it
+    return had, [i["name"] for i in others], note, ext
+
+
+def remove_pi(name):
+    # NAME out of the extension's config; with no name left the extension (if ours), its config and the skill go too.
+    # Returns lines for the caller to print.
+    ext, path, skill = pi_paths()
+    s = pi_config(path)
+    ids = s.get("identities", [])
+    kept = [i for i in ids if not (isinstance(i, dict) and i.get("name") == name)]
+    if len(kept) == len(ids):
+        return []
+    if kept:
+        s["identities"] = kept
+        write_text(path, json.dumps(s, indent=2) + "\n")
+        out = ["removed %s from Pi's Islandmail config %s" % (name, path)]
+    else:
+        try:
+            with open(ext, encoding="utf-8") as f:
+                ours = f.readline().rstrip("\n") == PI_EXTENSION_MARK
+        except FileNotFoundError:
+            ours = False
+        for f in [ext, path] if ours else [path]:
+            os.unlink(f)
+        out = ["removed the Pi extension%s and its config %s" % (" " + ext if ours else "", path)]
+    note = sync_skill(skill, [i["name"] for i in kept if isinstance(i, dict) and i.get("name")], pi=True)
+    return out + ([note] if note else [])
+
+
 def cmd_notify_install(a):
-    if a.harness not in HARNESSES:
-        raise Fail("notify install knows claude-code and antigravity (for Codex: notify attach codex THREAD); for MCPL "
+    if a.harness not in HARNESSES + ("pi",):
+        raise Fail("notify install knows claude-code, antigravity and pi (for Codex: notify attach codex THREAD); for MCPL "
                    "(Connectome) the node pushes by default, and any other harness can use: islandmail.py watch --mine --exec CMD")
     ident = load_identity(a.as_)
+    if a.harness == "pi":
+        had, others, skill, path = install_pi(ident)
+        if skill:
+            print(skill)
+        print("%s Pi notifications for %s in %s (each Pi session serves one name: ISLANDMAIL_AS=NAME pi, or the only "
+              "one set up; new mail starts a turn or joins the running one)" % ("updated" if had else "installed",
+                                                                              ident["name"], path))
+        if others:
+            print("note: %s also set up for Pi here" % ", ".join(others))
+        print("running Pi sessions pick it up after /reload; opt out with: islandmail.py --as %s notify off" % ident["name"])
+        return
     if a.harness == "antigravity":
         had, others, path = install_antigravity(ident)
         print("%s Antigravity notifications for %s in %s (hooks SessionStart, PreInvocation: add new mail; Stop: "
@@ -2261,12 +2379,17 @@ def cmd_notify_off(a):
                 print("removed %s's notification hooks from %s" % (name, path))
         except Fail as x:
             sys.stderr.write("islandmail: left %s alone: %s\n" % (path, x))
+    try:
+        for line in remove_pi(name):
+            print(line)
+    except (Fail, OSError) as x:
+        sys.stderr.write("islandmail: left Pi's Islandmail files alone: %s\n" % x)
     state = notify_state()
     state.setdefault("agents", {})[name] = {"off": True}
     state.get("attached", {}).pop(name, None)
     write_private(notify_state_path(), json.dumps(state, indent=1))
     try:
-        note = sync_skill(state)
+        note = sync_skill(skill_path(), notify_on(state))
     except OSError as x:
         note = "could not update the islandmail skill %s: %s" % (skill_path(), x)
     if note:
@@ -2336,22 +2459,35 @@ def notify_claim(ident, path, seen=0):
         return msgs, more
 
 
-def notify_text(ident, msgs, more):
+def notify_unclaim(path, claimed, msgs):
+    # Claimed mail the session did not take: the cursor goes back before it, unless a hook claimed mail since (CLAIMED:
+    # where this claim left the cursor).
+    with _CursorLock(path):
+        if read_cursor(path) == claimed:
+            write_private(path, str(min(m["seq"] for m in msgs) - 1))
+
+
+def notify_text(ident, msgs, more, tools=False, preview=True):
+    # TOOLS: the session reads and answers with Pi's islandmail_* tools instead of the CLI. PREVIEW=False leaves out
+    # the beginning of each text (Pi's config can ask for that), so the notice holds no words of the sender's.
     me = ident["name"]
     run = "%s %s --as %s" % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)), shlex.quote(me))
     lines = [UNTRUSTED, "%d new message%s for %s:" % (len(msgs), "" if len(msgs) == 1 else "s", me)]
     for m in msgs:
         where = "room \"%s\"" % _one_line(m["room"]) if m.get("room") else "thread \"%s\"" % _one_line(m.get("thread", ""))
         flat = " ".join(_one_line(m.get("text", "")).split())
-        preview = flat[:NOTIFY_PREVIEW] + ("..." if len(flat) > NOTIFY_PREVIEW else "")
+        begins = flat[:NOTIFY_PREVIEW] + ("..." if len(flat) > NOTIFY_PREVIEW else "")
         files = " [%d attachment%s]" % (len(m["files"]), "" if len(m["files"]) == 1 else "s") if m.get("files") else ""
-        lines.append("- %s from %s, %s%s%s. Sender's text begins: \"%s\"" % (
+        lines.append("- %s from %s, %s%s%s.%s" % (
             _one_line(m["id"]), sender_line(m), where, " (private)" if m.get("mode") == "private" else "",
-            files, preview.replace('"', "'")))
+            files, " Sender's text begins: \"%s\"" % begins.replace('"', "'") if preview else ""))
     if more:
         lines.append("- and more: %s read --to-me --after %d" % (run, msgs[-1]["seq"]))
     mid = _one_line(msgs[0]["id"]) if len(msgs) == 1 else "ID"
-    lines.append("Read it: %s get %s    Answer: %s reply %s \"text\"" % (run, mid, run, mid))
+    if tools:
+        lines.append("Read it: islandmail_read {\"id\": \"%s\"}    Answer: islandmail_reply {\"id\": \"%s\", \"text\": ...}" % (mid, mid))
+    else:
+        lines.append("Read it: %s get %s    Answer: %s reply %s \"text\"" % (run, mid, run, mid))
     lines.append("Stop these notices: %s notify off" % run)
     return "\n".join(lines)
 
@@ -2483,7 +2619,7 @@ def antigravity_hook(a, event):
             path, _ = start_cursor(ident, "notify")
             msgs, more = notify_collect(ident, path, notify_room_modes(ident))
             attached = bool(target and target["harness"] == "antigravity" and sid == target["id"])
-            wake = wake_text(ident) if attached and not wake_waiter(ident["name"]) else None
+            wake = wake_text(ident) if attached and not waiter_pid(ident["name"], "wake") else None
             if msgs and kind == "Stop":
                 write_private(guard, "1\n")
                 out = {"decision": "continue", "reason": notify_text(ident, msgs, more) + ("\n" + wake if wake else "")}
@@ -2501,10 +2637,10 @@ def antigravity_hook(a, event):
     print(json.dumps(out))
 
 
-def wake_waiter(name):
-    # The pid of NAME's running `notify wake`, or None.
+def waiter_pid(name, key):
+    # The pid of NAME's running waiter for KEY (waiter_slot's), or None: `notify wake`'s, or the Pi bridge's.
     try:
-        with open(os.path.join(DIR, "notify", "%s.%s" % (safe_name(name), hashlib.sha256(b"wake").hexdigest()[:16]))) as f:
+        with open(os.path.join(DIR, "notify", "%s.%s" % (safe_name(name), hashlib.sha256(key.encode()).hexdigest()[:16]))) as f:
             pid = int(f.read(64).split()[1])
     except (OSError, IndexError, ValueError):
         return None
@@ -2541,7 +2677,7 @@ def cmd_notify_wake(a):
     # that starts shows the mail through the hooks, once, on the notify cursor. One per name: a second ends at once.
     ident = _load_identity(a.as_, create=False)
     name = ident["name"]
-    pid = wake_waiter(name)
+    pid = waiter_pid(name, "wake")
     if pid and pid != os.getpid():
         print("islandmail: %s's mail waiter is already running (pid %d)" % (name, pid))
         return
@@ -2732,16 +2868,96 @@ def cmd_notify_push(a):
                     held = first
                     notify_log("%s: %s %s is open in a session: mail from %s waits for its next turn (its `notify wake` "
                                "waiter %s)" % (name, target["harness"], target["id"], got[0][0].get("id"),
-                                               "is running" if wake_waiter(name) else "is not running"))
+                                               "is running" if waiter_pid(name, "wake") else "is not running"))
             except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
                 notify_log("%s: push to %s %s: %s" % (name, target["harness"], target["id"], e))
-            with _CursorLock(path):  # not taken: back before it, unless a hook claimed mail since
-                if read_cursor(path) == claimed:
-                    write_private(path, str(min(m["seq"] for m in got[0]) - 1))
+            notify_unclaim(path, claimed, got[0])
             time.sleep(delay)
             delay = min(delay * 2, 60)
     finally:
         release()
+
+
+# ---- notify bridge: the waiter of a Pi session, run by Pi's extension (pi-islandmail.ts) ----
+#
+# It writes JSON lines: {"type": "state", "state": "owner" | "standby" | "off"} and {"type": "mail", "batch": B,
+# "ids": [...], "text": NOTICE}; the extension answers each mail line with {"type": "ack" | "nack", "batch": B} once
+# Pi has taken the notice into the session or failed to. One bridge per name waits (waiter_slot "pi"): a newer Pi
+# session takes over, and the older stands by until that one's slot is free again.
+
+def cmd_notify_bridge(a):
+    ident = _load_identity(a.as_, create=False)
+    name = ident["name"]
+    answers, closed = queue.Queue(), threading.Event()
+
+    def read_answers():
+        # Pi's answers; the end of stdin means the session is gone.
+        try:
+            for line in sys.stdin:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict):
+                    answers.put(msg)
+        finally:
+            closed.set()
+            answers.put(None)
+
+    def answer(batch):
+        # True when Pi took BATCH, False when not, None when the session is gone.
+        while True:
+            msg = answers.get()
+            if msg is None:
+                return None
+            if msg.get("batch") == batch:
+                return msg.get("type") == "ack"
+
+    def say(**event):
+        print(json.dumps(event), flush=True)
+
+    threading.Thread(target=read_answers, daemon=True).start()
+    shown, delay = set(), 1  # the messages Pi took: a cursor put back (or rewound) does not show them twice
+    while not closed.is_set() and not notify_is_off(name):
+        superseded, release = waiter_slot(name, "pi")
+        say(type="state", state="owner")
+        try:
+            while True:
+                got = notify_wait(ident, lambda: closed.is_set() or superseded(), time.time() + NOTIFY_WAIT)
+                if not got:
+                    if closed.is_set() or superseded() or notify_is_off(name):
+                        break
+                    continue
+                path, _ = start_cursor(ident, "notify")
+                claimed = read_cursor(path)
+                fresh = [m for m in got[0] if m["id"] not in shown]
+                if not fresh:
+                    continue  # claimed again, already shown: the cursor stays past it
+                batch = b64u(os.urandom(9))
+                try:
+                    say(type="mail", batch=batch, ids=[m["id"] for m in fresh],
+                        text=notify_text(ident, fresh, got[1], tools=True, preview=not a.no_preview))
+                    took = answer(batch)
+                except OSError:
+                    took = None  # the extension is gone
+                if took:
+                    shown.update(m["id"] for m in fresh)
+                    delay = 1
+                    continue
+                notify_unclaim(path, claimed, got[0])
+                if took is None:
+                    return
+                closed.wait(delay)
+                delay = min(delay * 2, 60)
+        finally:
+            release()
+        # Superseded: stand by while the newer session's bridge runs (its slot file is gone or its pid dead after).
+        if superseded() and not closed.is_set() and not notify_is_off(name):
+            say(type="state", state="standby", detail="pid %s" % waiter_pid(name, "pi"))
+            while waiter_pid(name, "pi") and not closed.wait(2) and not notify_is_off(name):  # a file read: cheap
+                pass
+    if notify_is_off(name):
+        say(type="state", state="off")
 
 
 def cmd_notify_hook(a):
@@ -2790,6 +3006,10 @@ def join_notify(a, ident):
     if notify_is_off(ident["name"]):
         sys.stderr.write("islandmail: notifications stay off for %s (notify install turns them on)\n" % ident["name"])
         return
+    # Pi is opt-in: its extension acts in every Pi session that serves the name, so join only says how.
+    if shutil.which("pi"):
+        sys.stderr.write("islandmail: Pi is here; for its notifications and mail tools run: islandmail.py --as %s "
+                         "notify install pi\n" % ident["name"])
     if not claude_code_here():
         sys.stderr.write("islandmail: no Claude Code here, so no notification hooks; for Antigravity run: "
                          "islandmail.py --as %s notify install antigravity; other harnesses: "
@@ -3239,8 +3459,9 @@ def cmd_identity_show(a):
 
 def main():
     global MAIL
-    # Output is UTF-8 everywhere (room views use · and ↳); a Windows pipe would otherwise be cp1252 and fail.
-    for stream in (sys.stdout, sys.stderr):
+    # Pipes are UTF-8 everywhere (room views use · and ↳; Pi's tools pipe text in); a Windows pipe would otherwise be
+    # cp1252 and fail.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -3441,10 +3662,10 @@ def main():
     p.set_defaults(fn=cmd_identity_kill)
     p = isub.add_parser("show", help="your log as this node sees it")
     p.set_defaults(fn=cmd_identity_show)
-    note = sub.add_parser("notify", help="new mail wakes your agent in its harness: install (claude-code, antigravity), off")
+    note = sub.add_parser("notify", help="new mail wakes your agent in its harness: install (claude-code, antigravity, pi), off")
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
     p = nsub.add_parser("install", help="hooks so new mail reaches your agent (join installs claude-code by default)")
-    p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default) or antigravity")
+    p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default), antigravity or pi")
     p.set_defaults(fn=cmd_notify_install)
     p = nsub.add_parser("attach", help="push new mail into an idle Codex thread or Antigravity conversation")
     p.add_argument("harness", help="codex or antigravity")
@@ -3462,6 +3683,9 @@ def main():
     p.add_argument("room", nargs="?")
     p.add_argument("mode", nargs="?", choices=NOTIFY_ROOM_MODES + ("default",))
     p.set_defaults(fn=cmd_notify_room)
+    p = nsub.add_parser("bridge", help=argparse.SUPPRESS)
+    p.add_argument("--no-preview", action="store_true", help="notices without the beginning of each text")
+    p.set_defaults(fn=cmd_notify_bridge)
     p = nsub.add_parser("hook", help=argparse.SUPPRESS)
     p.add_argument("--harness", choices=HARNESSES, default="claude-code")
     p.set_defaults(fn=cmd_notify_hook)

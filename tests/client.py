@@ -8,6 +8,7 @@ import http.server
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -774,22 +775,11 @@ def antigravity():
     print("ok: Antigravity notify hooks (%d checks, run with %s)" % (len(checks), "cmd /c" if os.name == "nt" else "sh -c"))
 
 
-def pushes():
-    """notify attach: mail pushed into a Codex thread through a fake app-server (a WebSocket on a unix socket) and into
-    an Antigravity conversation through a fake agy, by the real detached waiter, against a fake node."""
-    im = load()
-    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
-        print("ok: notify attach (Codex and agy pushes need unix sockets and flock: skipped)")
-        return
-    import fcntl
+def fake_node(im, state):
+    # A node on loopback as the notify waiters meet it: it proves its key, streams nothing (and soon ends the stream, so
+    # the waiter looks again), and serves STATE's messages after a cursor. Returns the running server.
     node = Ed25519PrivateKey.generate()
     node_key = "ed25519:" + im.b64u(node.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
-    state = {"seq": 0, "messages": []}
-
-    def post(text, mid):
-        state["seq"] += 1
-        state["messages"].append({"id": mid, "seq": state["seq"], "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice",
-                                  "thread": "work", "kind": "message", "mode": "private", "text": text})
 
     class FakeNode(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -820,6 +810,26 @@ def pushes():
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeNode)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def pushes():
+    """notify attach: mail pushed into a Codex thread through a fake app-server (a WebSocket on a unix socket) and into
+    an Antigravity conversation through a fake agy, by the real detached waiter, against a fake node."""
+    im = load()
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        print("ok: notify attach (Codex and agy pushes need unix sockets and flock: skipped)")
+        return
+    import fcntl
+    state = {"seq": 0, "messages": []}
+
+    def post(text, mid):
+        state["seq"] += 1
+        state["messages"].append({"id": mid, "seq": state["seq"], "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice",
+                                  "thread": "work", "kind": "message", "mode": "private", "text": text})
 
     calls, fail = [], {"turn": 0}
 
@@ -872,8 +882,7 @@ def pushes():
         finally:
             conn.close()
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeNode)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv = fake_node(im, state)
     d = tempfile.mkdtemp(prefix="imp", dir="/tmp")  # short: a unix socket path has ~100 bytes
     sock = socket.socket(socket.AF_UNIX)
     os.makedirs(os.path.join(d, "codex", "app-server-control"))
@@ -1013,6 +1022,173 @@ def pushes():
           "open conversation, whose notify wake ends on the mail, then one headless turn; off ends the waiter)")
 
 
+def pi():
+    """notify install pi / off (extension, config, skill), and the real `notify bridge` as Pi's extension runs it,
+    against a fake node: notices for Pi's tools, with or without the preview; acks, nacks and the end of stdin; no
+    message shown twice after the cursor goes back; room settings; a newer session takes over, the older stands by."""
+    im = load()
+    state = {"seq": 0, "messages": []}
+
+    def post(text, mid, **k):
+        state["seq"] += 1
+        state["messages"].append(dict({"id": mid, "seq": state["seq"], "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice",
+                                       "thread": "work", "kind": "message", "mode": "private", "text": text}, **k))
+        return state["seq"]
+
+    srv = fake_node(im, state)
+    d = tempfile.mkdtemp()
+    keys, pi_dir, claude = os.path.join(d, "keys"), os.path.join(d, "pi"), os.path.join(d, "claude")
+    seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                                      serialization.NoEncryption())
+    im.DIR = keys
+    im.write_private(im.ident_path("t.alice"), json.dumps({"name": "t.alice", "sub": "agent:t.alice", "seed": seed.hex()}))
+    env = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % srv.server_address[1], ISLANDMAIL_DIR=keys,
+               PI_CODING_AGENT_DIR=pi_dir, CLAUDE_CONFIG_DIR=claude)
+    client = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "islandmail.py"))
+    ext, config, skill = (os.path.join(pi_dir, "extensions", "pi-islandmail.ts"),
+                          os.path.join(pi_dir, "extensions", "pi-islandmail.config.json"),
+                          os.path.join(pi_dir, "skills", "islandmail", "SKILL.md"))
+    bridges = []
+
+    def cl(*args):
+        p = subprocess.run([sys.executable, client, "--as", "t.alice"] + list(args), env=env, capture_output=True,
+                           text=True, timeout=60)
+        return p.returncode, p.stdout + p.stderr
+
+    def bridge(*args):
+        # As the extension runs it: JSON lines out, answers in; a reader thread so a test can wait with a timeout.
+        p = subprocess.Popen([sys.executable, client, "--as", "t.alice", "notify", "bridge"] + list(args), env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        p.lines = queue.Queue()
+        threading.Thread(target=lambda: [p.lines.put(json.loads(l)) for l in p.stdout], daemon=True).start()
+        bridges.append(p)
+        return p
+
+    def line(p, secs=20):
+        try:
+            return p.lines.get(timeout=secs)
+        except queue.Empty:
+            return None
+
+    def answer(p, kind, event):
+        p.stdin.write(json.dumps({"type": kind, "batch": event["batch"]}) + "\n")
+        p.stdin.flush()
+
+    def cursor_path():
+        return os.path.join(keys, [f for f in os.listdir(keys) if f.endswith("-t.alice-notify.last")][0])
+
+    def notify_cursor():
+        return int(open(cursor_path()).read())
+
+    try:
+        # Install: the extension as shipped, its config (preview on, the name pinned to this client), the skill.
+        rc, out = cl("notify", "install", "pi")
+        assert rc == 0 and "installed Pi notifications for t.alice" in out, out
+        assert open(ext).read() == open(os.path.join(os.path.dirname(client), "pi-islandmail.ts")).read()
+        cfg = json.load(open(config))
+        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "client": client,
+                                                                "url": env["ISLANDMAIL_URL"], "dir": keys}], cfg
+        body = open(skill).read()
+        # Claude Code's skill as it is, then the part for Pi.
+        assert "--as t.alice COMMAND" in body and body.index("this skill goes with them.") < body.index("## In Pi") \
+            and "ISLANDMAIL_AS" in body and "islandmail_reply {id, text}" in body, body
+        assert not os.path.exists(os.path.join(claude, "skills")), "Claude Code's skill is not Pi's business"
+        cfg["preview"] = False
+        cfg["identities"].append(dict(cfg["identities"][0], name="t.carol"))
+        json.dump(cfg, open(config, "w"))
+        rc, out = cl("notify", "install", "pi")
+        cfg = json.load(open(config))
+        assert rc == 0 and "updated" in out and "t.carol also set up" in out and cfg["preview"] is False \
+            and [i["name"] for i in cfg["identities"]] == ["t.alice", "t.carol"], (out, cfg)
+        assert "**t.alice**, **t.carol**" in open(skill).read()
+
+        # The bridge: a notice for Pi's tools, with the preview; acked, it is not shown again.
+        a = bridge()
+        assert line(a) == {"type": "state", "state": "owner"}
+        post('caf\u00e9 "quoted" $(echo pwned)', "aaaa1111")
+        ev = line(a)
+        assert ev["type"] == "mail" and ev["ids"] == ["aaaa1111"] and ev["text"].startswith(im.UNTRUSTED), ev
+        assert "Sender's text begins: \"caf\u00e9 'quoted' $(echo pwned)\"" in ev["text"], ev["text"]
+        assert 'islandmail_read {"id": "aaaa1111"}' in ev["text"] and "get aaaa1111" not in ev["text"], ev["text"]
+        answer(a, "ack", ev)
+
+        # A nack puts the mail back: it comes again, once.
+        b_seq = post("second", "bbbb2222")
+        ev = line(a)
+        assert ev["ids"] == ["bbbb2222"], ev
+        answer(a, "nack", ev)
+        ev = line(a)
+        assert ev["ids"] == ["bbbb2222"], ev
+        answer(a, "ack", ev)
+
+        # The cursor put back before what Pi took: only the new mail is shown; with nothing new, nothing is.
+        assert line(a, 3) is None and notify_cursor() == b_seq
+        im.write_private(cursor_path(), "0")
+        post("third", "cccc3333")
+        ev = line(a)
+        assert ev["ids"] == ["cccc3333"] and "aaaa1111" not in ev["text"] and "1 new message" in ev["text"], ev
+        answer(a, "ack", ev)
+        im.write_private(cursor_path(), "0")
+        assert line(a, 4) is None and notify_cursor() >= state["seq"], "a batch shown in full stays silent"
+
+        # A room set to off: a post there that does not name the agent wakes nothing; mail to it does.
+        im.write_private(os.path.join(keys, "notify.json"), json.dumps({"rooms": {"t.alice": {"t.bob/lab": "off"}}}))
+        post("chatter", "room1111", to="room:t.bob/lab", room="t.bob/lab")
+        assert line(a, 4) is None
+        post("for you", "dddd4444")
+        ev = line(a)
+        assert ev["ids"] == ["dddd4444"], ev
+        answer(a, "ack", ev)
+
+        # A newer session takes over (here without previews); the older stands by.
+        b = bridge("--no-preview")
+        assert line(b) == {"type": "state", "state": "owner"}
+        ev = line(a)
+        assert ev["type"] == "state" and ev["state"] == "standby" and str(b.pid) in ev["detail"], ev
+        post("private words", "eeee5555")
+        ev = line(b)
+        assert ev["ids"] == ["eeee5555"] and "private words" not in ev["text"] and "begins" not in ev["text"] \
+            and "eeee5555 from t.bob" in ev["text"], ev
+        answer(b, "ack", ev)
+
+        # The session ends with a notice not taken: it goes back, and the standby session takes over and shows it.
+        f_seq = post("last", "ffff6666")
+        ev = line(b)
+        assert ev["ids"] == ["ffff6666"], ev
+        b.stdin.close()
+        assert b.wait(20) == 0 and line(a) == {"type": "state", "state": "owner"}
+        ev = line(a)
+        assert ev["ids"] == ["ffff6666"] and "Sender's text begins: \"last\"" in ev["text"], ev
+        answer(a, "ack", ev)
+        assert line(a, 3) is None and notify_cursor() == f_seq
+
+        # notify off: the bridge says so and ends; t.carol keeps the extension and the skill, the last name takes them.
+        rc, out = cl("notify", "off")
+        assert rc == 0 and "removed t.alice from Pi's Islandmail config" in out, out
+        assert line(a) == {"type": "state", "state": "off"} and a.wait(20) == 0
+        assert os.path.exists(ext) and [i["name"] for i in json.load(open(config))["identities"]] == ["t.carol"] \
+            and "t.alice" not in open(skill).read()
+        rc, out = cl("notify", "install", "pi")
+        cfg = json.load(open(config))
+        cfg["identities"] = [i for i in cfg["identities"] if i["name"] == "t.alice"]
+        json.dump(cfg, open(config, "w"))
+        rc, out = cl("notify", "off")
+        assert rc == 0 and not any(os.path.exists(f) for f in (ext, config, skill)), out
+
+        # Someone's own extension file is never replaced.
+        os.makedirs(os.path.dirname(ext), exist_ok=True)
+        open(ext, "w").write("// my own\n")
+        rc, out = cl("notify", "install", "pi")
+        assert rc == 1 and "not the one islandmail.py wrote" in out and open(ext).read() == "// my own\n", out
+    finally:
+        for p in bridges:
+            p.kill()
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+    print("ok: Pi (install and off; the bridge's notices with and without the preview, acked, nacked or left at the end "
+          "of stdin; nothing shown twice; room settings; a newer session takes over, the older one stands by)")
+
+
 def networks():
     """An identity is for one network: new ones name it, and using it on another network fails until reuse is asked."""
     im = load()
@@ -1051,4 +1227,5 @@ if __name__ == "__main__":
     room_wake()
     antigravity()
     pushes()
+    pi()
     networks()

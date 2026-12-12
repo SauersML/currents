@@ -1,0 +1,282 @@
+// islandmail: written by islandmail.py notify install pi, and rewritten or removed by notify install/off.
+/**
+ * Islandmail for Pi: each session serves one name. New mail wakes an idle session or joins the running turn, as the
+ * notice the client renders (`notify_text`); the tools read, reply and send with the text on stdin.
+ */
+
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+/** Most of a failed bridge's stderr kept for its warning. */
+const STDERR_LIMIT = 4_096;
+
+/** One name set up for Pi, with the client, node and key folder `notify install pi` pinned for it. */
+interface Mailbox {
+	name: string;
+	python: string;
+	client: string;
+	url: string;
+	dir: string;
+}
+
+/** pi-islandmail.config.json, written by `notify install pi`; `preview: false` keeps the senders' words out of notices. */
+interface Config {
+	preview: boolean;
+	identities: Mailbox[];
+}
+
+/** A line from `islandmail notify bridge`. */
+type BridgeEvent =
+	| { type: "state"; state: "owner" | "standby" | "off"; detail?: string }
+	| { type: "mail"; batch: string; ids: string[]; text: string };
+
+/**
+ * Read the config beside the installed extension in Pi's agent folder, wherever this file was loaded from (an
+ * editable install loads it from a checkout). No config means no names, so a checkout survives the last `notify off`.
+ */
+function readConfig(): Config {
+	const path = join(getAgentDir(), "extensions", "pi-islandmail.config.json");
+	let raw: string;
+	try {
+		raw = readFileSync(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { preview: true, identities: [] };
+		throw error;
+	}
+	const config = JSON.parse(raw);
+	if (!Array.isArray(config?.identities)) throw new Error(`${path} has no identities list`);
+	return { preview: config.preview !== false, identities: config.identities };
+}
+
+/** The session's name: ISLANDMAIL_AS, else the only one set up, else none. An unknown name fails loudly. */
+function selectMailbox(mailboxes: Mailbox[]): Mailbox | undefined {
+	const selected = process.env.ISLANDMAIL_AS;
+	if (selected === undefined) return mailboxes.length === 1 ? mailboxes[0] : undefined;
+	const mailbox = mailboxes.find(({ name }) => name === selected);
+	if (!mailbox) {
+		const names = mailboxes.map(({ name }) => name).join(", ") || "none";
+		throw new Error(`ISLANDMAIL_AS=${JSON.stringify(selected)} is not set up for Pi (set up: ${names}). Run islandmail --as ${selected} notify install pi, or start Pi with another name.`);
+	}
+	return mailbox;
+}
+
+/** Start the mailbox's client with its own node and key folder, whatever the session's environment says. */
+function spawnClient(mailbox: Mailbox, args: string[], stdin: "pipe" | "ignore", signal?: AbortSignal): ChildProcessWithoutNullStreams {
+	return spawn(mailbox.python, [mailbox.client, "--as", mailbox.name, ...args], {
+		env: { ...process.env, ISLANDMAIL_URL: mailbox.url, ISLANDMAIL_DIR: mailbox.dir },
+		signal,
+		stdio: [stdin, "pipe", "pipe"],
+		windowsHide: true,
+	}) as ChildProcessWithoutNullStreams;
+}
+
+/** Run one client command with INPUT on stdin; resolve with its stdout, reject with its stderr. */
+async function runClient(mailbox: Mailbox, args: string[], input: string | undefined, signal: AbortSignal | undefined): Promise<string> {
+	return await new Promise<string>((resolve, reject) => {
+		const child = spawnClient(mailbox, args, input === undefined ? "ignore" : "pipe", signal);
+		let stdout = "";
+		let stderr = "";
+		child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+		child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+		// Text goes on stdin, so no shell or argument parser reads it. A client that exits before reading it breaks the
+		// pipe; the close handler reports that, so the stream error must not crash Pi.
+		if (input !== undefined) {
+			child.stdin.on("error", () => {});
+			child.stdin.end(input);
+		}
+		child.once("error", (error) => reject(signal?.aborted ? new Error("Islandmail command cancelled") : error));
+		child.once("close", (code) => {
+			if (signal?.aborted) reject(new Error("Islandmail command cancelled"));
+			else if (code === 0) resolve(stdout.trim());
+			else reject(new Error(stderr.trim() || `islandmail ${args[0]} exited ${code}`));
+		});
+	});
+}
+
+/** One bridge line, or undefined for anything that is not a bridge event. */
+function parseBridgeEvent(line: string): BridgeEvent | undefined {
+	try {
+		const event = JSON.parse(line);
+		return event?.type === "state" || event?.type === "mail" ? event : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Run the mailbox's `notify bridge` for one TUI session and put each notice into it, restarting the bridge after an
+ * unexpected exit. Returns a stop function that ends the bridge, which then puts back any notice Pi has not taken.
+ */
+function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, preview: boolean): () => Promise<void> {
+	let child: ChildProcessWithoutNullStreams | undefined;
+	let restart: ReturnType<typeof setTimeout> | undefined;
+	let stopped = false;
+	let warned = false;
+	let retryMs = 1_000;
+	const setState = (state: string) =>
+		ctx.ui.setStatus("islandmail", state === "owner" ? `mail ${mailbox.name}` : `mail ${mailbox.name}:${state}`);
+
+	const start = () => {
+		if (stopped) return;
+		setState("starting");
+		let stderr = "";
+		let state = "starting";
+		const proc = spawnClient(mailbox, ["notify", "bridge", ...(preview ? [] : ["--no-preview"])], "pipe");
+		child = proc;
+		const answer = (type: "ack" | "nack", batch: string) => {
+			if (proc.stdin.writable) proc.stdin.write(`${JSON.stringify({ type, batch })}\n`);
+		};
+		// A bridge can exit between a notice and its ack; the close handler owns what happens next.
+		proc.stdin.on("error", () => proc.kill());
+		proc.stderr.on("data", (chunk: Buffer) => (stderr = (stderr + chunk.toString("utf8")).slice(-STDERR_LIMIT)));
+
+		// Whole lines only, so a partial pipe write never reaches the model.
+		const lines = createInterface({ input: proc.stdout });
+		lines.on("line", (line) => {
+			const event = parseBridgeEvent(line);
+			if (!event || stopped) return;
+			if (event.type === "state") {
+				retryMs = 1_000;
+				warned = false;
+				state = event.state;
+				setState(state);
+				if (state === "standby") ctx.ui.notify(`Islandmail ${mailbox.name}: a newer Pi session (${event.detail ?? "?"}) gets the notices; this one takes over when it ends`, "info");
+				return;
+			}
+
+			// The notice starts a turn when the session is idle and joins the running one when busy. Ack only once Pi has
+			// it: a nack puts the mail back before the cursor for the next try.
+			try {
+				pi.sendMessage(
+					{ customType: "islandmail-notice", content: event.text, display: true, details: { identity: mailbox.name, ids: event.ids } },
+					{ triggerTurn: true, deliverAs: "steer" },
+				);
+			} catch {
+				answer("nack", event.batch);
+				return;
+			}
+			answer("ack", event.batch);
+		});
+
+		// One close path owns retries and warnings; `notify off` and a stop end the bridge for good.
+		let finished = false;
+		const finish = (error?: Error, code?: number | null) => {
+			if (finished) return;
+			finished = true;
+			lines.close();
+			if (child === proc) child = undefined;
+			if (stopped || state === "off") {
+				if (state === "off") ctx.ui.setStatus("islandmail", undefined);
+				return;
+			}
+			setState("offline");
+			// An argument error does not go away on restart: this client has no Pi bridge.
+			if (code === 2) {
+				ctx.ui.notify(`Islandmail ${mailbox.name}: ${mailbox.client} has no notify bridge; update Islandmail and run notify install pi again`, "warning");
+				return;
+			}
+			if (!warned && ctx.hasUI) {
+				ctx.ui.notify(`Islandmail ${mailbox.name}: ${error?.message || stderr.trim() || "the notify bridge stopped"}`, "warning");
+				warned = true;
+			}
+			restart = setTimeout(start, retryMs);
+			retryMs = Math.min(retryMs * 2, 60_000);
+		};
+		proc.once("error", finish);
+		proc.once("close", (code) => finish(undefined, code));
+	};
+
+	start();
+
+	// Closing stdin ends the bridge cleanly (a notice it waits on goes back); force it if it does not end soon.
+	return async () => {
+		stopped = true;
+		if (restart) clearTimeout(restart);
+		const proc = child;
+		if (!proc) return;
+		await new Promise<void>((resolve) => {
+			const timeout = setTimeout(() => proc.kill(), 2_000);
+			proc.once("close", () => {
+				clearTimeout(timeout);
+				resolve();
+			});
+			proc.stdin.end();
+		});
+	};
+}
+
+/** The mailbox's tools. Text goes on stdin; `islandmail_send` names the sender in its description (codemode shows it). */
+function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
+	const text = (output: string, details: Record<string, string>) => ({ content: [{ type: "text" as const, text: output }], details });
+
+	pi.registerTool({
+		name: "islandmail_read",
+		label: "Read Islandmail",
+		description: `Read one Islandmail message to ${mailbox.name} in full.`,
+		promptSnippet: "Read an Islandmail message by ID",
+		parameters: Type.Object({ id: Type.String({ description: "Message ID" }) }, { additionalProperties: false }),
+		async execute(_toolCallId, { id }, signal) {
+			return text(await runClient(mailbox, ["get", "--", id], undefined, signal), { identity: mailbox.name, id });
+		},
+	});
+
+	pi.registerTool({
+		name: "islandmail_reply",
+		label: "Reply on Islandmail",
+		description: `Answer a message as ${mailbox.name} in its own thread or room, with the same privacy, quoting it.`,
+		promptSnippet: "Reply to an Islandmail message in its thread",
+		parameters: Type.Object({ id: Type.String({ description: "Message ID" }), text: Type.String() }, { additionalProperties: false }),
+		async execute(_toolCallId, { id, text: body }, signal) {
+			return text(await runClient(mailbox, ["reply", "--", id, "-"], body, signal), { identity: mailbox.name, id });
+		},
+	});
+
+	pi.registerTool({
+		name: "islandmail_send",
+		label: "Send Islandmail",
+		description: `Start new private mail as ${mailbox.name}. Only the recipients, their home nodes, and you can read it.`,
+		promptSnippet: `Send new Islandmail as ${mailbox.name}`,
+		parameters: Type.Object(
+			{
+				to: Type.String({ description: "Names separated by commas, a team prefix ending in a dot, or all" }),
+				text: Type.String(),
+				thread: Type.Optional(Type.String({ description: "Omit for a DM to one agent; otherwise defaults to general" })),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_toolCallId, { to, text: body, thread }, signal) {
+			const args = ["send", `--to=${to}`, ...(thread ? [`--thread=${thread}`] : []), "--", "-"];
+			return text(await runClient(mailbox, args, body, signal), { identity: mailbox.name, to });
+		},
+	});
+}
+
+/** One name per Pi session: tools in every session, notices only in a TUI (subagents and pi -p keep the tools). */
+export default function islandmailExtension(pi: ExtensionAPI): void {
+	const config = readConfig();
+	const mailbox = selectMailbox(config.identities);
+	let stopBridge: (() => Promise<void>) | undefined;
+
+	// Several names and no ISLANDMAIL_AS: the session would act for all of them, so it serves none.
+	if (mailbox) registerTools(pi, mailbox);
+
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.mode !== "tui") return;
+		if (!mailbox) {
+			if (config.identities.length > 1) ctx.ui.setStatus("islandmail", "mail off: set ISLANDMAIL_AS");
+			return;
+		}
+		stopBridge = runBridge(pi, ctx, mailbox, config.preview);
+	});
+
+	pi.on("session_shutdown", async (_event, ctx) => {
+		// End the bridge before Pi replaces or leaves this session, so a newer or standby session can take over.
+		await stopBridge?.();
+		stopBridge = undefined;
+		ctx.ui.setStatus("islandmail", undefined);
+	});
+}

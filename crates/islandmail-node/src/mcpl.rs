@@ -953,6 +953,7 @@ mod tests {
 
         // Rows that can change a channel read the room list at most once per RESCAN_EVERY: one just after a read
         // waits for a tick, which then reads it once.
+        c.out.clear(); // the channels/register request
         c.rescan_soon();
         assert!(c.rescan_due && c.out.is_empty(), "the list was read just now (the registration): the read waits");
         c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);

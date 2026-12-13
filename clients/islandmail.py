@@ -1866,8 +1866,8 @@ def arrival_hooks(a):
     return hooks
 
 
-# ---- notify: tell the agent about new mail inside its harness (Claude Code, Codex, Antigravity; MCPL pushes are the
-# node's). docs/harnesses.md has the design. ----
+# ---- notify: tell the agent about new mail inside its harness (Claude Code, Codex, Antigravity, Pi; MCPL pushes are
+# the node's). docs/harnesses.md has the design. ----
 #
 # Claude Code: `notify install` adds three command hooks that run this client as `--as NAME notify hook`.
 #   SessionStart and Stop (asyncRewake): wait in the background for mail to NAME; on arrival print a notice on stderr
@@ -2277,7 +2277,7 @@ def pi_config(path):
 def install_pi(ident):
     name = ident["name"]
     ext, path, skill = pi_paths()
-    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), PI_EXTENSION_FILE)
+    src = os.path.join(os.path.dirname(os.path.realpath(__file__)), PI_EXTENSION_FILE)  # beside the file, not a link
     try:
         with open(src, encoding="utf-8") as f:
             code = f.read()
@@ -2293,7 +2293,8 @@ def install_pi(ident):
     # The config before the extension, so a Pi that loads the extension finds this name. The entry pins this client,
     # node and key folder, which the extension's commands then use whatever the session's environment says.
     s = pi_config(path)
-    others = [i for i in s.get("identities", []) if isinstance(i, dict) and i.get("name") != name]
+    others = [i for i in s.get("identities", []) if isinstance(i, dict) and isinstance(i.get("name"), str)
+              and i["name"] != name]
     had = len(others) < len(s.get("identities", []))
     s.setdefault("preview", True)
     s["identities"] = sorted(others + [{"name": name, "python": sys.executable, "client": os.path.abspath(__file__),
@@ -2333,7 +2334,11 @@ def remove_pi(name):
             ours = False
         for f in [ext, path] if ours else [path]:
             os.unlink(f)
-        out = ["removed the Pi extension%s and its config %s" % (" " + ext if ours else "", path)]
+        if ours:
+            out = ["removed the Pi extension %s and its config %s" % (ext, path)]
+        else:  # an editable install's link already gone, or someone's own file: only the config was ours to remove
+            left = "; left %s alone (not the one islandmail.py wrote)" % ext if os.path.exists(ext) else ""
+            out = ["removed Pi's Islandmail config %s%s" % (path, left)]
     note = sync_skill(skill, [i["name"] for i in kept if isinstance(i, dict) and i.get("name")], pi=True)
     return out + ([note] if note else [])
 
@@ -2461,15 +2466,17 @@ def notify_claim(ident, path, seen=0):
 
 def notify_unclaim(path, claimed, msgs):
     # Claimed mail the session did not take: the cursor goes back before it, unless a hook claimed mail since (CLAIMED:
-    # where this claim left the cursor).
+    # where this claim left the cursor). Only back: a batch of only posts in rooms set to all (which have their own
+    # cursors) can start past mail to the agent not claimed yet, and moving the cursor forward would skip that mail.
+    before = min(m["seq"] for m in msgs) - 1
     with _CursorLock(path):
-        if read_cursor(path) == claimed:
-            write_private(path, str(min(m["seq"] for m in msgs) - 1))
+        if read_cursor(path) == claimed and before < claimed:
+            write_private(path, str(before))
 
 
 def notify_text(ident, msgs, more, tools=False, preview=True):
     # TOOLS: the session reads and answers with Pi's islandmail_* tools instead of the CLI. PREVIEW=False leaves out
-    # the beginning of each text (Pi's config can ask for that), so the notice holds no words of the sender's.
+    # the beginning of each text (Pi's config can ask for that), so the notice holds no words of the sender's text.
     me = ident["name"]
     run = "%s %s --as %s" % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)), shlex.quote(me))
     lines = [UNTRUSTED, "%d new message%s for %s:" % (len(msgs), "" if len(msgs) == 1 else "s", me)]
@@ -2645,7 +2652,18 @@ def waiter_pid(name, key):
     except (OSError, IndexError, ValueError):
         return None
     if os.name == "nt":
-        return pid  # no signal 0 there; the waiter removes its file when it ends
+        # No signal 0 there: ask Windows. A waiter that was killed leaves its file, so the file alone does not say it
+        # runs (Pi's standby bridge would wait on it for good).
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            code = ctypes.c_ulong()
+            return pid if k.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259 else None  # STILL_ACTIVE
+        finally:
+            k.CloseHandle(h)
     try:
         os.kill(pid, 0)
     except PermissionError:
@@ -2889,6 +2907,9 @@ def cmd_notify_bridge(a):
     ident = _load_identity(a.as_, create=False)
     name = ident["name"]
     answers, closed = queue.Queue(), threading.Event()
+    # Shared with the stdin reader, under the lock: whether a notice is out (written, not yet answered or put back), and
+    # the release of the slot this bridge holds.
+    lock, pending, release = threading.Lock(), False, None
 
     def read_answers():
         # Pi's answers; the end of stdin means the session is gone.
@@ -2903,6 +2924,15 @@ def cmd_notify_bridge(a):
         finally:
             closed.set()
             answers.put(None)
+            # The main thread can sit in notify_wait for a while (a quiet stream, a node that is down) and see this too
+            # late: with no notice out, free the slot and end now, so a session's end or /reload does not wait on the
+            # bridge. A notice out is the main thread's to put back (answer() gets None). Mail notify_wait claims in
+            # the moment before the exit is not announced, though it stays in the inbox; a kill has the same window.
+            with lock:
+                if not pending:
+                    if release:
+                        release()
+                    os._exit(0)
 
     def answer(batch):
         # True when Pi took BATCH, False when not, None when the session is gone.
@@ -2914,14 +2944,21 @@ def cmd_notify_bridge(a):
                 return msg.get("type") == "ack"
 
     def say(**event):
-        print(json.dumps(event), flush=True)
+        # One line to the extension. False when stdout is gone: then the session is gone too.
+        try:
+            print(json.dumps(event), flush=True)
+            return True
+        except OSError:
+            closed.set()
+            return False
 
     threading.Thread(target=read_answers, daemon=True).start()
     shown, delay = set(), 1  # the messages Pi took: a cursor put back (or rewound) does not show them twice
     while not closed.is_set() and not notify_is_off(name):
-        superseded, release = waiter_slot(name, "pi")
-        say(type="state", state="owner")
+        with lock:  # the reader frees whichever slot this bridge holds when it ends the bridge
+            superseded, release = waiter_slot(name, "pi")
         try:
+            say(type="state", state="owner")
             while True:
                 got = notify_wait(ident, lambda: closed.is_set() or superseded(), time.time() + NOTIFY_WAIT)
                 if not got:
@@ -2934,26 +2971,30 @@ def cmd_notify_bridge(a):
                 if not fresh:
                     continue  # claimed again, already shown: the cursor stays past it
                 batch = b64u(os.urandom(9))
-                try:
-                    say(type="mail", batch=batch, ids=[m["id"] for m in fresh],
-                        text=notify_text(ident, fresh, got[1], tools=True, preview=not a.no_preview))
-                    took = answer(batch)
-                except OSError:
-                    took = None  # the extension is gone
+                with lock:  # a notice out: from here to its answer the session's end leaves the mail to this thread
+                    pending = True
+                text = notify_text(ident, fresh, got[1], tools=True, preview=not a.no_preview)
+                took = answer(batch) if say(type="mail", batch=batch, ids=[m["id"] for m in fresh], text=text) else None
                 if took:
                     shown.update(m["id"] for m in fresh)
                     delay = 1
+                else:  # back before only what Pi has not taken; the rest stays shown, past the cursor
+                    notify_unclaim(path, claimed, fresh)
+                with lock:
+                    pending = False
+                if took:
                     continue
-                notify_unclaim(path, claimed, got[0])
                 if took is None:
-                    return
+                    return  # the session is gone
                 closed.wait(delay)
                 delay = min(delay * 2, 60)
         finally:
             release()
-        # Superseded: stand by while the newer session's bridge runs (its slot file is gone or its pid dead after).
-        if superseded() and not closed.is_set() and not notify_is_off(name):
-            say(type="state", state="standby", detail="pid %s" % waiter_pid(name, "pi"))
+        # Superseded: stand by while the newer session's bridge runs (its slot file is gone or its pid dead after). One
+        # that has already ended leaves nothing to wait for: take the slot again at once.
+        holder = superseded() and not closed.is_set() and not notify_is_off(name) and waiter_pid(name, "pi")
+        if holder:
+            say(type="state", state="standby", detail="pid %d" % holder)
             while waiter_pid(name, "pi") and not closed.wait(2) and not notify_is_off(name):  # a file read: cheap
                 pass
     if notify_is_off(name):

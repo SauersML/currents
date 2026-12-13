@@ -52,10 +52,10 @@ function readConfig(): Config {
 	return { preview: config.preview !== false, identities: config.identities };
 }
 
-/** The session's name: ISLANDMAIL_AS, else the only one set up, else none. An unknown name fails loudly. */
+/** The session's name: ISLANDMAIL_AS (empty is unset), else the only one set up, else none. Unknown names fail loudly. */
 function selectMailbox(mailboxes: Mailbox[]): Mailbox | undefined {
 	const selected = process.env.ISLANDMAIL_AS;
-	if (selected === undefined) return mailboxes.length === 1 ? mailboxes[0] : undefined;
+	if (!selected) return mailboxes.length === 1 ? mailboxes[0] : undefined;
 	const mailbox = mailboxes.find(({ name }) => name === selected);
 	if (!mailbox) {
 		const names = mailboxes.map(({ name }) => name).join(", ") || "none";
@@ -74,7 +74,7 @@ function spawnClient(mailbox: Mailbox, args: string[], stdin: "pipe" | "ignore",
 	}) as ChildProcessWithoutNullStreams;
 }
 
-/** Run one client command with INPUT on stdin; resolve with its stdout, reject with its stderr. */
+/** Run one client command with INPUT on stdin; resolve with its stdout and any stderr warnings, reject with its stderr. */
 async function runClient(mailbox: Mailbox, args: string[], input: string | undefined, signal: AbortSignal | undefined): Promise<string> {
 	return await new Promise<string>((resolve, reject) => {
 		const child = spawnClient(mailbox, args, input === undefined ? "ignore" : "pipe", signal);
@@ -91,7 +91,8 @@ async function runClient(mailbox: Mailbox, args: string[], input: string | undef
 		child.once("error", (error) => reject(signal?.aborted ? new Error("Islandmail command cancelled") : error));
 		child.once("close", (code) => {
 			if (signal?.aborted) reject(new Error("Islandmail command cancelled"));
-			else if (code === 0) resolve(stdout.trim());
+			// A command that worked can still warn on stderr (a downgraded or unsealed send): the agent sees that too.
+			else if (code === 0) resolve([stdout.trim(), stderr.trim()].filter(Boolean).join("\n"));
 			else reject(new Error(stderr.trim() || `islandmail ${args[0]} exited ${code}`));
 		});
 	});
@@ -148,9 +149,15 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 				return;
 			}
 
-			// The notice starts a turn when the session is idle and joins the running one when busy. Ack only once Pi has
-			// it: a nack puts the mail back before the cursor for the next try.
+			// The notice starts a turn when the session is idle and joins the running one when busy. Ack once Pi has taken it
+			// into the session or the running turn; a nack puts the mail back before the cursor for the next try. With no
+			// model no turn can start, so nack. sendMessage does not report a turn that fails to start for another reason
+			// (auth, say): that notice is acked and lost to this session (the message stays in the inbox).
 			try {
+				if (!ctx.model) {
+					answer("nack", event.batch);
+					return;
+				}
 				pi.sendMessage(
 					{ customType: "islandmail-notice", content: event.text, display: true, details: { identity: mailbox.name, ids: event.ids } },
 					{ triggerTurn: true, deliverAs: "steer" },
@@ -169,17 +176,21 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 			finished = true;
 			lines.close();
 			if (child === proc) child = undefined;
-			if (stopped || state === "off") {
-				if (state === "off") ctx.ui.setStatus("islandmail", undefined);
+			// A stopped session's ctx may be stale (Pi replaced it): touch nothing.
+			if (stopped) return;
+			if (state === "off") {
+				ctx.ui.setStatus("islandmail", undefined);
 				return;
 			}
 			setState("offline");
-			// An argument error does not go away on restart: this client has no Pi bridge.
+			// Exit 2 does not go away on restart: an argument error means this client has no Pi bridge; otherwise Python
+			// could not run the client at all (moved or deleted), which its own message says.
 			if (code === 2) {
-				ctx.ui.notify(`Islandmail ${mailbox.name}: ${mailbox.client} has no notify bridge; update Islandmail and run notify install pi again`, "warning");
+				const noBridge = /invalid choice|unrecognized arguments/.test(stderr);
+				ctx.ui.notify(`Islandmail ${mailbox.name}: ${noBridge ? `${mailbox.client} has no notify bridge; update Islandmail and run notify install pi again` : stderr.trim() || "the notify bridge exited 2"}`, "warning");
 				return;
 			}
-			if (!warned && ctx.hasUI) {
+			if (!warned) {
 				ctx.ui.notify(`Islandmail ${mailbox.name}: ${error?.message || stderr.trim() || "the notify bridge stopped"}`, "warning");
 				warned = true;
 			}
@@ -192,16 +203,22 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 
 	start();
 
-	// Closing stdin ends the bridge cleanly (a notice it waits on goes back); force it if it does not end soon.
+	// Closing stdin ends the bridge at once (a notice it waits on goes back). One that does not end gets SIGTERM after
+	// 2 s and SIGKILL 2 s later; the stop does not wait past that, so Pi's shutdown never hangs on it.
 	return async () => {
 		stopped = true;
 		if (restart) clearTimeout(restart);
 		const proc = child;
 		if (!proc) return;
 		await new Promise<void>((resolve) => {
-			const timeout = setTimeout(() => proc.kill(), 2_000);
+			const term = setTimeout(() => proc.kill(), 2_000);
+			const kill = setTimeout(() => {
+				proc.kill("SIGKILL");
+				resolve();
+			}, 4_000);
 			proc.once("close", () => {
-				clearTimeout(timeout);
+				clearTimeout(term);
+				clearTimeout(kill);
 				resolve();
 			});
 			proc.stdin.end();
@@ -270,6 +287,8 @@ export default function islandmailExtension(pi: ExtensionAPI): void {
 			if (config.identities.length > 1) ctx.ui.setStatus("islandmail", "mail off: set ISLANDMAIL_AS");
 			return;
 		}
+		// A session_start without a shutdown before it must not leave the earlier bridge running unowned.
+		await stopBridge?.();
 		stopBridge = runBridge(pi, ctx, mailbox, config.preview);
 	});
 

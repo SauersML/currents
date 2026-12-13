@@ -43,7 +43,8 @@ def main():
     project = os.path.join(work, "project")
     os.makedirs(claude)
     os.makedirs(project)
-    env = net.env("n", CLAUDE_CONFIG_DIR=claude)
+    # notify off also cleans up Pi's files: keep it in a throwaway Pi folder, never the user's.
+    env = net.env("n", CLAUDE_CONFIG_DIR=claude, PI_CODING_AGENT_DIR=os.path.join(work, "pi-home"))
     for k in ("CLAUDECODE",):
         env.pop(k, None)
     user_settings = os.path.join(claude, "settings.json")

@@ -4,14 +4,16 @@
 //   node --experimental-strip-types tests/pi_extension.mjs clients/pi-islandmail.ts
 //
 // Prints one "ok"/"FAIL" line per check and exits 1 when any check fails. The bridge itself (claims, dedupe, room
-// settings, superseding) is tested against real nodes in tests/notify.py.
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+// settings, superseding, ending with stdin) is tested against a fake node in tests/client.py (pi).
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const source = resolve(process.argv[2] ?? "clients/pi-islandmail.ts");
 const work = mkdtempSync(join(tmpdir(), "islandmail-pi-ext-"));
+// Gone however the run ends, a failed check or a thrown error included.
+process.on("exit", () => rmSync(work, { recursive: true, force: true }));
 let failures = 0;
 
 /** Record one named check, printing the detail only when it fails. */
@@ -48,7 +50,8 @@ const extension = join(work, "extension.ts");
 copyFileSync(source, extension);
 
 // The fake client logs every invocation; as a bridge it plays FAKE_NOTICES (one mail line each, the next after the
-// previous one's answer), then FAKE_END (a last state line), and logs each answer.
+// previous one's answer), then FAKE_END (a last state line), and logs each answer. With FAKE_EXIT it fails at once
+// instead: FAKE_STDERR on stderr, exit code FAKE_EXIT. A command with "noted" in it warns on stderr and succeeds.
 const log = join(work, "client.log");
 const client = join(work, "fake-client.mjs");
 writeFileSync(client, `
@@ -58,6 +61,10 @@ const args = process.argv.slice(2);
 const record = (entry) => appendFileSync(process.env.FAKE_LOG, JSON.stringify(entry) + "\\n");
 if (args[2] === "notify" && args[3] === "bridge") {
 	record({ args });
+	if (process.env.FAKE_EXIT) {
+		process.stderr.write(process.env.FAKE_STDERR);
+		process.exit(Number(process.env.FAKE_EXIT));
+	}
 	const notices = JSON.parse(process.env.FAKE_NOTICES || "[]");
 	const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
 	emit({ type: "state", state: "owner" });
@@ -77,6 +84,7 @@ if (args[2] === "notify" && args[3] === "bridge") {
 	process.stdin.setEncoding("utf8").on("data", (c) => (stdin += c)).on("end", () => {
 		record({ args, stdin });
 		if (args.includes("missing")) { process.stderr.write("islandmail: no message missing\\n"); process.exit(1); }
+		if (args.includes("noted")) process.stderr.write("islandmail: note: sent unsealed\\n");
 		process.stdout.write("ok " + args[2] + "\\n");
 	});
 }
@@ -87,8 +95,8 @@ const entries = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split(
 const piHome = join(work, "pi-home");
 mkdirSync(join(piHome, "extensions"), { recursive: true });
 const mailbox = (name) => ({ name, python: process.execPath, client, url: "http://127.0.0.1:1", dir: work });
-const config = (preview) => writeFileSync(join(piHome, "extensions", "pi-islandmail.config.json"),
-	JSON.stringify({ preview, identities: [mailbox("alice"), mailbox("bob")] }));
+const config = (preview, names = ["alice", "bob"]) => writeFileSync(join(piHome, "extensions", "pi-islandmail.config.json"),
+	JSON.stringify({ preview, identities: names.map(mailbox) }));
 config(true);
 process.env.PI_CODING_AGENT_DIR = piHome;
 process.env.FAKE_LOG = log;
@@ -112,10 +120,10 @@ function load(as) {
 	islandmail(pi);
 	return pi;
 }
-/** A fake TUI context that records status updates. */
-function tui(mode = "tui") {
+/** A fake TUI context that records status updates; MODEL null is a session with no model selected. */
+function tui(mode = "tui", model = { id: "fake" }) {
 	const statuses = [], notes = [];
-	return { mode, hasUI: true, statuses, notes, ui: { setStatus: (_key, value) => statuses.push(value), notify: (text) => notes.push(text) } };
+	return { mode, model, hasUI: true, statuses, notes, ui: { setStatus: (_key, value) => statuses.push(value), notify: (text) => notes.push(text) } };
 }
 const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 
@@ -130,6 +138,19 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	let error = "";
 	try { load("carol"); } catch (e) { error = e.message; }
 	check("an unknown ISLANDMAIL_AS fails loudly with the names set up", error.includes("set up: alice, bob"), error);
+	error = "";
+	let tools = -1;
+	try { tools = load("").tools.size; } catch (e) { error = e.message; }
+	check("an empty ISLANDMAIL_AS counts as unset", tools === 0 && !error, error);
+}
+
+// A single mailbox set up serves the session without ISLANDMAIL_AS.
+{
+	config(true, ["alice"]);
+	const pi = load(undefined);
+	check("the only mailbox set up is selected without ISLANDMAIL_AS", pi.tools.get("islandmail_send")?.description.includes("as alice"),
+		pi.tools.get("islandmail_send")?.description);
+	config(true);
 }
 
 // The bridge's notices go into the session as they are, each acked once Pi has it; a newer session's takeover shows.
@@ -166,8 +187,53 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	await new Promise((r) => setTimeout(r, 1_500));
 	check("notify off ends the bridge without a restart", bridgeRuns().length === 2 && ctx.statuses.at(-1) === undefined, JSON.stringify([bridgeRuns().length, ctx.statuses]));
 	await pi.handlers.session_shutdown({}, ctx);
+}
+
+// With no model selected no turn can start: the notice is nacked, not sent.
+{
+	const pi = load("bob");
+	const ctx = tui("tui", null);
+	const before = entries().length;
+	await pi.handlers.session_start({}, ctx);
+	const nack = await until(() => entries().slice(before).find((e) => e.reply));
+	check("a session with no model nacks the notice", nack?.reply?.type === "nack" && pi.sent.length === 0, JSON.stringify([nack, pi.sent]));
+	await pi.handlers.session_shutdown({}, ctx);
 	delete process.env.FAKE_NOTICES;
 	delete process.env.FAKE_END;
+}
+
+// A bridge exit with code 2: an argument error means a client without the bridge, anything else is shown as it is;
+// neither is retried. Any other exit warns once and restarts with backoff.
+for (const [stderr, shown] of [
+	["usage: islandmail.py\nislandmail.py: error: argument notify_cmd: invalid choice: 'bridge'\n", "has no notify bridge"],
+	["python3: can't open file '/gone/islandmail.py': [Errno 2] No such file or directory\n", "can't open file"],
+]) {
+	process.env.FAKE_EXIT = "2";
+	process.env.FAKE_STDERR = stderr;
+	const pi = load("bob");
+	const ctx = tui();
+	const before = bridgeRuns().length;
+	await pi.handlers.session_start({}, ctx);
+	await until(() => ctx.notes.length);
+	await new Promise((r) => setTimeout(r, 1_500));
+	check(`exit 2 is not restarted and says why (${shown})`, bridgeRuns().length === before + 1 && ctx.notes.length === 1
+		&& ctx.notes[0].includes(shown), JSON.stringify([bridgeRuns().length - before, ctx.notes]));
+	await pi.handlers.session_shutdown({}, ctx);
+}
+{
+	process.env.FAKE_EXIT = "1";
+	process.env.FAKE_STDERR = "islandmail: boom\n";
+	const pi = load("bob");
+	const ctx = tui();
+	const before = bridgeRuns().length;
+	await pi.handlers.session_start({}, ctx);
+	// Restarts after 1 s, then 2 s: three runs, one warning.
+	const runs = await until(() => bridgeRuns().length - before >= 3 && bridgeRuns().length - before, 6_000);
+	check("an unexpected bridge exit warns once and restarts", runs >= 3 && ctx.notes.length === 1 && ctx.notes[0].includes("boom"),
+		JSON.stringify([runs, ctx.notes]));
+	await pi.handlers.session_shutdown({}, ctx);
+	delete process.env.FAKE_EXIT;
+	delete process.env.FAKE_STDERR;
 }
 
 // preview: false in the config starts the bridge without previews.
@@ -196,6 +262,11 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 		&& calls[1].args.join(" ") === "--as bob reply -- abcdefgh -" && calls[1].stdin === text, JSON.stringify(calls[1]));
 	check("send passes recipients and thread as single options and the text on stdin", sent === "ok send"
 		&& calls[2].args.join(" ") === "--as bob send --to=alice,ops. --thread=launch -- -" && calls[2].stdin === text, JSON.stringify(calls[2]));
+	await run("islandmail_send", { to: "alice", text });
+	const dm = entries().at(-1);
+	check("send without a thread passes no --thread", dm.args.join(" ") === "--as bob send --to=alice -- -", JSON.stringify(dm));
+	const noted = await run("islandmail_read", { id: "noted" });
+	check("a command's warning on stderr reaches the agent", noted === "ok get\nislandmail: note: sent unsealed", noted);
 	let error = "";
 	try { await run("islandmail_read", { id: "missing" }); } catch (e) { error = e.message; }
 	check("a failed command throws the client's message", error === "islandmail: no message missing", error);

@@ -516,7 +516,7 @@ def antigravity():
             }))
 
             env = dict(os.environ, ISLANDMAIL_URL=url, ISLANDMAIL_DIR=keys,
-                       ANTIGRAVITY_CONFIG_DIR=ag_cfg, CLAUDE_CONFIG_DIR=cc_cfg)
+                       ANTIGRAVITY_CONFIG_DIR=ag_cfg, CLAUDE_CONFIG_DIR=cc_cfg, PI_CODING_AGENT_DIR=os.path.join(d, "pi"))
             # Strip ISLANDMAIL_URL / ISLANDMAIL_DIR when running the installed hook command so the test proves the
             # command itself exports them via `set` (Windows) or `VAR=val` (Unix).
             hook_env = {k: v for k, v in env.items() if k not in ("ISLANDMAIL_URL", "ISLANDMAIL_DIR")}
@@ -775,10 +775,13 @@ def antigravity():
     print("ok: Antigravity notify hooks (%d checks, run with %s)" % (len(checks), "cmd /c" if os.name == "nt" else "sh -c"))
 
 
-def fake_node(im, state):
-    # A node on loopback as the notify waiters meet it: it proves its key, streams nothing (and soon ends the stream, so
-    # the waiter looks again), and serves STATE's messages after a cursor. Returns the running server.
+def fake_node(im, state, live=False):
+    # A node on loopback as the notify waiters meet it: it proves its key and serves STATE's messages after a cursor.
+    # Its stream sends nothing and soon ends (the waiter looks again); LIVE makes it the real node's: open, sending each
+    # message after the cursor as the node's SSE does, until ~15 s pass (the waiters' recheck). A test that posts while
+    # a stream is open does so under state["posted"] and notifies it. Returns the running server.
     node = Ed25519PrivateKey.generate()
+    posted = state.setdefault("posted", threading.Condition())
     node_key = "ed25519:" + im.b64u(node.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
 
     class FakeNode(http.server.BaseHTTPRequestHandler):
@@ -788,11 +791,29 @@ def fake_node(im, state):
         def do_GET(self):
             url = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(url.query))
-            if url.path == "/api/stream":  # a quiet stream the node soon ends; the waiter looks again
+            if url.path == "/api/stream":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                time.sleep(0.5)
+                if not live:
+                    time.sleep(0.5)  # a quiet stream the node soon ends; the waiter looks again
+                    return
+                after, end, chunk = int(q.get("after", "0")), time.time() + 15, "retry: 2000\n: connected\n\n"
+                try:
+                    while True:
+                        with posted:
+                            new = [m for m in state["messages"] if m["seq"] > after]
+                            if not new and not chunk and not posted.wait(end - time.time()):
+                                return
+                        for m in new:
+                            chunk += "id: %d\ndata: %s\n\n" % (m["seq"], json.dumps(m))
+                            after = m["seq"]
+                        if chunk:
+                            self.wfile.write(chunk.encode())
+                            self.wfile.flush()
+                            chunk = ""
+                except OSError:
+                    return  # the waiter hung up
                 return
             if url.path == "/api/node":
                 ts = im.canon_ts()
@@ -1025,17 +1046,21 @@ def pushes():
 def pi():
     """notify install pi / off (extension, config, skill), and the real `notify bridge` as Pi's extension runs it,
     against a fake node: notices for Pi's tools, with or without the preview; acks, nacks and the end of stdin; no
-    message shown twice after the cursor goes back; room settings; a newer session takes over, the older stands by."""
+    message shown twice after the cursor goes back; room settings; a newer session takes over, the older stands by; an
+    idle bridge ends at once with stdin."""
     im = load()
     state = {"seq": 0, "messages": []}
 
     def post(text, mid, **k):
-        state["seq"] += 1
-        state["messages"].append(dict({"id": mid, "seq": state["seq"], "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice",
-                                       "thread": "work", "kind": "message", "mode": "private", "text": text}, **k))
-        return state["seq"]
+        with state["posted"]:  # into the open stream at once, as the node streams it
+            state["seq"] += 1
+            state["messages"].append(dict({"id": mid, "seq": state["seq"], "from": "t.bob", "sub": "agent:t.bob",
+                                           "to": "t.alice", "thread": "work", "kind": "message", "mode": "private",
+                                           "text": text}, **k))
+            state["posted"].notify_all()
+            return state["seq"]
 
-    srv = fake_node(im, state)
+    srv = fake_node(im, state, live=True)
     d = tempfile.mkdtemp()
     keys, pi_dir, claude = os.path.join(d, "keys"), os.path.join(d, "pi"), os.path.join(d, "claude")
     seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
@@ -1129,7 +1154,11 @@ def pi():
         assert ev["ids"] == ["cccc3333"] and "aaaa1111" not in ev["text"] and "1 new message" in ev["text"], ev
         answer(a, "ack", ev)
         im.write_private(cursor_path(), "0")
-        assert line(a, 4) is None and notify_cursor() >= state["seq"], "a batch shown in full stays silent"
+        # Nothing new comes, so only the waiter's recheck (the stream ends after ~15 s) claims the batch again.
+        end = time.time() + 25
+        while notify_cursor() < state["seq"] and time.time() < end:
+            time.sleep(0.2)
+        assert notify_cursor() >= state["seq"] and line(a, 1) is None, "a batch shown in full stays silent"
 
         # A room set to off: a post there that does not name the agent wakes nothing; mail to it does.
         im.write_private(os.path.join(keys, "notify.json"), json.dumps({"rooms": {"t.alice": {"t.bob/lab": "off"}}}))
@@ -1140,18 +1169,21 @@ def pi():
         assert ev["ids"] == ["dddd4444"], ev
         answer(a, "ack", ev)
 
-        # A newer session takes over (here without previews); the older stands by.
+        # A newer session takes over (here without previews); the older stands by, seeing that at the next message (or
+        # its recheck), which goes to the newer one.
         b = bridge("--no-preview")
         assert line(b) == {"type": "state", "state": "owner"}
+        e_seq = post("private words", "eeee5555")
         ev = line(a)
-        assert ev["type"] == "state" and ev["state"] == "standby" and str(b.pid) in ev["detail"], ev
-        post("private words", "eeee5555")
+        assert ev == {"type": "state", "state": "standby", "detail": "pid %d" % b.pid}, ev
         ev = line(b)
         assert ev["ids"] == ["eeee5555"] and "private words" not in ev["text"] and "begins" not in ev["text"] \
             and "eeee5555 from t.bob" in ev["text"], ev
         answer(b, "ack", ev)
 
-        # The session ends with a notice not taken: it goes back, and the standby session takes over and shows it.
+        # The session ends with a notice not taken: only that goes back (not what it took in the same claim), and the
+        # standby session, which never showed eeee5555, takes over and shows the rest.
+        im.write_private(cursor_path(), str(e_seq - 1))
         f_seq = post("last", "ffff6666")
         ev = line(b)
         assert ev["ids"] == ["ffff6666"], ev
@@ -1162,9 +1194,25 @@ def pi():
         answer(a, "ack", ev)
         assert line(a, 3) is None and notify_cursor() == f_seq
 
-        # notify off: the bridge says so and ends; t.carol keeps the extension and the skill, the last name takes them.
+        # A session ends while its bridge waits on a quiet stream: the bridge ends at once and frees its slot.
+        slot = os.path.join(keys, "notify", "%s.%s" % (im.safe_name("t.alice"), hashlib.sha256(b"pi").hexdigest()[:16]))
+        assert os.path.exists(slot)
+        start = time.time()
+        a.stdin.close()
+        try:
+            rc = a.wait(5)
+        except subprocess.TimeoutExpired:
+            rc = None
+        took = time.time() - start
+        assert rc == 0 and took < 1 and not os.path.exists(slot), (rc, took)
+        a = bridge()
+        assert line(a) == {"type": "state", "state": "owner"}
+
+        # notify off: the bridge says so (at the next message, or its recheck) and ends; t.carol keeps the extension and
+        # the skill, the last name takes them.
         rc, out = cl("notify", "off")
         assert rc == 0 and "removed t.alice from Pi's Islandmail config" in out, out
+        post("after off", "gggg7777")
         assert line(a) == {"type": "state", "state": "off"} and a.wait(20) == 0
         assert os.path.exists(ext) and [i["name"] for i in json.load(open(config))["identities"]] == ["t.carol"] \
             and "t.alice" not in open(skill).read()
@@ -1186,7 +1234,8 @@ def pi():
         srv.shutdown()
         shutil.rmtree(d, ignore_errors=True)
     print("ok: Pi (install and off; the bridge's notices with and without the preview, acked, nacked or left at the end "
-          "of stdin; nothing shown twice; room settings; a newer session takes over, the older one stands by)")
+          "of stdin; nothing shown twice; room settings; a newer session takes over, the older one stands by; an idle "
+          "bridge ends at once with stdin)")
 
 
 def networks():

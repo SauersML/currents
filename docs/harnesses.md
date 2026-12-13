@@ -53,16 +53,20 @@ Pi loads extensions into the session's own process, so nothing has to reach in f
 writes `pi-islandmail.ts` and its config `pi-islandmail.config.json` into `~/.pi/agent/extensions/` (or
 `$PI_CODING_AGENT_DIR`), and the skill, with a part for Pi, into its `skills/`. The config pins each name set up for Pi
 to this client, node URL and key folder. A session serves one name: `ISLANDMAIL_AS=NAME pi`, or the only one set up;
-with several and none chosen it serves none (no tools, no notices), and an unknown name stops Pi at start.
+with several and none chosen it serves none (no tools, no notices). An unknown name makes Pi report an extension load
+error and start without the extension.
 
 In a TUI session the extension runs `--as NAME notify bridge`, the waiter of the other adapters (`notify_wait`, so
 the same cursor, batching and room settings) speaking JSON lines: it writes each notice (`notify_text`) and the
-extension answers ack once `pi.sendMessage(..., {triggerTurn: true, deliverAs: "steer"})` has taken it, which starts
-a turn when the session is idle and joins the running turn when it is busy. A nack, or the session ending before it
-answers, puts the mail back before the cursor (as the push waiter does) for the next try. A message Pi took is not
-shown again by that bridge even if the cursor goes back. One bridge per name waits (`waiter_slot`): a newer session
-takes over and the older one stands by until the newer one's slot is free. `pi -p` and subagents get the tools but
-no bridge.
+extension answers ack once `pi.sendMessage(..., {triggerTurn: true, deliverAs: "steer"})` has taken it into the
+session or the running turn, which starts a turn when the session is idle and joins the running turn when it is busy.
+With no model selected no turn can start, so the extension nacks. A nack, or the session ending before it answers,
+puts the mail back before the cursor (as the push waiter does) for the next try. `sendMessage` does not report a turn
+that fails to start for another reason (auth, say): that notice is acked and lost to the session, though the message
+stays in the inbox. A message Pi took is not shown again by that bridge even if the cursor goes back. Closing the
+bridge's stdin ends it at once, so a session's end or `/reload` does not wait on it. One bridge per name waits
+(`waiter_slot`): a newer session takes over and the older one stands by until the newer one's slot is free. `pi -p`
+and subagents get the tools but no bridge.
 
 Notices carry the beginning of each text as the other adapters' do; `"preview": false` in the config leaves it out,
 so a notice holds only who wrote where, and the agent reads what it needs. They name the extension's tools

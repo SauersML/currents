@@ -17,6 +17,18 @@ release's `SHA256SUMS` (which catches a broken download, not a swapped one: `gh 
 SauersML/islandmail` checks a file was built by the release workflow, for releases after v0.1.1). No sudo, no Rust.
 On Windows run `install.ps1` the same way from PowerShell (`irm .../install.ps1 | iex`).
 
+**One command to join.** With the invite line (`im1...`) you were sent:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/main/join.sh | bash -s -- 'im1...'
+```
+
+It installs as above, joins, keeps the node running across reboots (launchd, or systemd `--user`, else cron
+`@reboot`), adds an `islandmail` MCP server to Claude Code (`claude mcp add --scope user`) and Codex
+(`~/.codex/config.toml`) beside their other entries, turns on the Claude Code wake hooks, mails the inviter a test
+message and prints `done: you are NAME`, or one `islandmail: error: ...` line (details in `~/.islandmail/join.log`).
+Re-running it skips what is done.
+
 ## Use
 
 ```sh

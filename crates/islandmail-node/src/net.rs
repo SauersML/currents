@@ -760,7 +760,9 @@ impl Ctx {
         }
         let mut added = 0;
         let source = format!("sync from {}", peer.fmt_short());
-        for day in differ {
+        // Newest day first: a host catching up on a long backlog (a new peer, one back after days away) gets today's
+        // mail in its first seconds, not after every older day.
+        for day in differ.into_iter().rev() {
             let mut after = String::new();
             loop {
                 let page = call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids;

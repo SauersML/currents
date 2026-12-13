@@ -225,6 +225,13 @@ impl MemberGate {
             None => false,
             Some(c) if members.is_node(c.remote_id().as_bytes())
                 && !(c.alpn() == GOSSIP_ALPN && members.is_scoped(c.remote_id().as_bytes())) => true,
+            // Still a member, now scoped: only its gossip goes; its sync connections stay.
+            Some(c) if members.is_node(c.remote_id().as_bytes()) => {
+                tracing::info!("closing gossip to scoped node {} (sync only)", c.remote_id().fmt_short());
+                c.close(403u32.into(), b"scoped node: sync only");
+                closed += 1;
+                false
+            }
             Some(c) => {
                 tracing::warn!("closing connection to {}: no longer on the member list", c.remote_id().fmt_short());
                 c.close(403u32.into(), b"removed from the member list");
@@ -1170,6 +1177,7 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
         let mut blob_cursors = BTreeMap::<EndpointId, String>::new();
         let mut running = tokio::task::JoinSet::new();
         let mut busy = std::collections::BTreeSet::<EndpointId>::new();
+        let failing = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<EndpointId>::new()));
         loop {
             while let Some(done) = running.try_join_next() {
                 if let Ok((peer, after)) = done {
@@ -1183,11 +1191,27 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
                 if !busy.insert(peer) { continue; }
                 let c = c.clone();
                 let mut after = blob_cursors.remove(&peer).unwrap_or_default();
+                let failing = failing.clone();
                 running.spawn(async move {
-                    match tokio::time::timeout(SESSION_TIMEOUT, c.sync_with(peer, &mut after)).await {
+                    // A scoped node gets mail only through sync (no gossip), so a failing sync with one is logged at
+                    // info: its first failure, and when it works again (the failures in between stay at debug).
+                    let scoped = c.node.members.read().unwrap().is_scoped(peer.as_bytes());
+                    let res = tokio::time::timeout(SESSION_TIMEOUT, c.sync_with(peer, &mut after)).await;
+                    let first = match &res {
+                        Ok(Ok(_)) => {
+                            if failing.lock().unwrap().remove(&peer) && scoped {
+                                tracing::info!("periodic sync with scoped node {} works again", peer.fmt_short());
+                            }
+                            false
+                        }
+                        _ => scoped && failing.lock().unwrap().insert(peer),
+                    };
+                    match res {
                         Ok(Ok(k)) if k > 0 => tracing::info!("periodic sync with {}: {k} new", peer.fmt_short()),
                         Ok(Ok(_)) => {}
+                        Ok(Err(e)) if first => tracing::info!("periodic sync with {} failed (scoped node; later failures at debug): {e:#}", peer.fmt_short()),
                         Ok(Err(e)) => tracing::debug!("periodic sync with {} failed: {e:#}", peer.fmt_short()),
+                        Err(_) if first => tracing::info!("periodic sync with {} timed out (scoped node; later failures at debug)", peer.fmt_short()),
                         Err(_) => tracing::debug!("periodic sync with {} timed out", peer.fmt_short()),
                     }
                     (peer, after)

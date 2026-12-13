@@ -306,6 +306,8 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
                       told INTEGER NOT NULL DEFAULT 0);")?;
     // Stores from before `invite revoke` lack the column; adding it twice fails harmlessly.
     let _ = db.execute("ALTER TABLE join_invites ADD COLUMN revoked_ms INTEGER", []);
+    // 1: the joining node is trusted in full (invite --full); 0, the default: for its invited names only (scoped).
+    let _ = db.execute("ALTER TABLE join_invites ADD COLUMN full INTEGER NOT NULL DEFAULT 0", []);
     Ok(())
 }
 
@@ -434,11 +436,15 @@ fn arg_str<'a>(body: &'a Value, k: &str) -> &'a str {
     body.get(k).and_then(|v| v.as_str()).unwrap_or("")
 }
 
-/// POST /api/invites {name, room?, from?, ttl_s?, ts, sig}: a signed invite for one exact name.
+/// POST /api/invites {name, room?, from?, ttl_s?, full?, ts, sig}: a signed invite for one exact name. The joining
+/// node is trusted for the invited names only (`MemberList::scoped`, sharing `from`, else this host's first exact
+/// name) unless `full` (signed as a
+/// trailing "|full"): then it is a full peer that gets every envelope and certificate this node holds.
 pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let (name, room, from, for_key) = (arg_str(body, "name"), arg_str(body, "room"), arg_str(body, "from"), arg_str(body, "key"));
     let ttl = body.get("ttl_s").and_then(|v| v.as_i64()).unwrap_or(0);
-    operator(node, body, "invite", &format!("{name}|{room}|{from}|{ttl}|{for_key}"))?;
+    let full = body.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+    operator(node, body, "invite", &format!("{name}|{room}|{from}|{ttl}|{for_key}{}", if full { "|full" } else { "" }))?;
     let names = split_names(name).map_err(|e| ApiError::new(400, format!("--name: {e}")))?;
     let name = &names.join(",");
     let bound = match for_key {
@@ -472,9 +478,9 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         from: (!from.is_empty()).then(|| from.into()), room: (!room.is_empty()).then(|| room.into()), exp: exp_s as i64 * 1000,
     };
     let s = encode_invite(&inv, node);
-    node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key) VALUES (?, ?, ?, ?, ?, ?)",
-                              rusqlite::params![b64u(&nonce), name, room, from, inv.exp, bound.map(|k| fmt_key(&k))])?;
-    Ok(json!({ "invite": s, "exp": islandmail_core::ts_from_millis(inv.exp) }))
+    node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              rusqlite::params![b64u(&nonce), name, room, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64])?;
+    Ok(json!({ "invite": s, "exp": islandmail_core::ts_from_millis(inv.exp), "full": full }))
 }
 
 /// A join on its way: the checked invite and the reply this node presents to the inviting node.
@@ -574,11 +580,11 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     let name = r.name.clone();
     let mut row: Option<(String, String)> = None;
     let list = edit_trust(node, |list, _, db| {
-        type InviteRow = (String, String, String, i64, Option<String>, Option<String>, Option<i64>);
+        type InviteRow = (String, String, String, i64, Option<String>, Option<String>, Option<i64>, bool);
         let got: Option<InviteRow> = db.query_row(
-            "SELECT name, room, from_, exp, spent_by, for_key, revoked_ms FROM join_invites WHERE nonce = ?", [&nonce],
-            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?, x.get(5)?, x.get(6)?))).ok();
-        let Some((want, room, from, exp, spent, for_key, revoked)) = got else {
+            "SELECT name, room, from_, exp, spent_by, for_key, revoked_ms, full FROM join_invites WHERE nonce = ?", [&nonce],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?, x.get(5)?, x.get(6)?, x.get::<_, i64>(7)? != 0))).ok();
+        let Some((want, room, from, exp, spent, for_key, revoked, full)) = got else {
             return Err(ApiError::new(403, "no such invite here (unknown nonce)"));
         };
         if let Some(t) = revoked {
@@ -604,6 +610,19 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
                 return Err(ApiError::new(409, format!("{n} is already held here by {h}; refusing to hand it to another node")));
             }
         }
+        let known = list.nodes.iter().any(|n| n.key == r.node.key);
+        if !known && !full {
+            // A new node from a scoped invite: its own names only. Shared with it: the inviting agent, else this
+            // host's first exact name, so it has someone to mail.
+            let me = fmt_key(&node.seed.public());
+            let first = list.nodes.iter().find(|n| n.key == me)
+                .and_then(|n| n.names.iter().find(|e| !e.ends_with('.')).cloned());
+            let share = if from.is_empty() { first } else { Some(from.clone()) };
+            list.scoped.push(islandmail_core::ScopedNode {
+                key: r.node.key.clone(),
+                share: share.filter(|e| islandmail_core::cert::valid_namespace_entry(e)).into_iter().collect(),
+            });
+        }
         let entry = match list.nodes.iter().position(|n| n.key == r.node.key) {
             Some(i) => &mut list.nodes[i],
             None => {
@@ -623,9 +642,11 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         Ok(())
     })?;
     let (room, from) = row.expect("set on success");
-    tracing::info!("node {} joined with an invite for {name}", r.node.key);
+    let scoped = list.scoped.iter().any(|s| s.key == r.node.key);
+    tracing::info!("node {} joined with an invite for {name} ({})", r.node.key,
+                   if scoped { "scoped: its own names only" } else { "full trust" });
     Ok(json!({ "ok": true, "name": name, "room": (!room.is_empty()).then_some(room), "from": (!from.is_empty()).then_some(from),
-               "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq }))
+               "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped }))
 }
 
 
@@ -773,7 +794,7 @@ mod tests {
 
     fn node_on(network: [u8; 32], names: &[&str]) -> Node {
         let seed = islandmail_core::keys::Seed::generate();
-        let list = MemberList { network_bound_only: false, v: 1, network: b64u(&network), seq: 1, members: vec![], relays: vec![],
+        let list = MemberList { network_bound_only: false, scoped: vec![], v: 1, network: b64u(&network), seq: 1, members: vec![], relays: vec![],
             nodes: vec![NodeEntry { name: "a".into(), key: fmt_key(&seed.public()), addrs: vec!["192.0.2.7:4433".into()],
                                     names: names.iter().map(|n| n.to_string()).collect() }] };
         let tag = b64u(&islandmail_core::random_bytes::<9>());
@@ -892,6 +913,34 @@ mod tests {
         }
         assert!(answer(&a, &probe, "imr1junk")["error"].as_str().unwrap().contains("too many"));
         assert_eq!(answer(&a, &g, &reply_of(&g, &inv3, "gail"))["ok"], true);
+    }
+
+    #[test]
+    fn a_join_is_scoped_unless_the_invite_says_full() {
+        let a = node_on([5u8; 32], &["hypha", "ops."]);
+        let (b, c, d) = (node_on([5u8; 32], &[]), node_on([5u8; 32], &[]), node_on([5u8; 32], &[]));
+        // Default: scoped, sharing the inviting agent.
+        let inv = make(&a, "kiley.setup", "");
+        assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "kiley.setup"))["scoped"], true);
+        let scope = a.members.read().unwrap().scope(&b.seed.public()).unwrap();
+        assert_eq!((scope.names, scope.share), (vec!["kiley.setup".to_string()], vec!["alice".to_string()]));
+        // No inviting agent: this host's first exact name is shared.
+        let inv = week(&a, "guest");
+        assert_eq!(answer(&a, &c, &reply_of(&c, &inv, "guest"))["scoped"], true);
+        assert_eq!(a.members.read().unwrap().scope(&c.seed.public()).unwrap().share, vec!["hypha".to_string()]);
+        // --full, signed: a full peer.
+        let (name, ttl) = ("lab", 0);
+        let body = json!({ "name": name, "room": "", "from": "", "ttl_s": ttl, "key": "", "full": true });
+        let inv = invite(&a, &signed(&a, "invite", &format!("{name}||{}|{ttl}||full", ""), body)).unwrap()["invite"].as_str().unwrap().to_string();
+        assert_eq!(answer(&a, &d, &reply_of(&d, &inv, "lab"))["scoped"], false);
+        assert!(a.members.read().unwrap().scope(&d.seed.public()).is_none() && a.members.read().unwrap().is_node(&d.seed.public()));
+        // "full" without signing it is refused: the statement differs.
+        let body = json!({ "name": "lab2", "room": "", "from": "", "ttl_s": 0, "key": "", "full": true });
+        assert!(invite(&a, &signed(&a, "invite", "lab2|||0|", body)).is_err());
+        // The trust file on disk holds the scoped entries, and validates.
+        let path = a.opts.members_file.clone().unwrap();
+        let list = crate::config::Config::parse_members(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(list.scoped.len(), 2);
     }
 
     #[test]

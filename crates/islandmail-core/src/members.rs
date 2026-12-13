@@ -113,6 +113,40 @@ pub struct MemberList {
     /// `network_bound`); builds before network binding refuse a trust file with this field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_bound_only: bool,
+
+    /// Nodes on `nodes` this host trusts for their own names only (an outside host joined with a scoped invite, the
+    /// default). Such a node is served only mail from or to the names it covers, plus the certificates of those names
+    /// and of `share`; it gets no gossip, no other envelopes or certificates, no day anchors, and counts in no anchor
+    /// majority. Builds before scoped nodes refuse a trust file with this field, so it fails closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped: Vec<ScopedNode>,
+}
+
+/// What a scoped node is served: mail from or to `names` (the names its entry covers), and the certificates of
+/// `names` and `share`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scope {
+    pub names: Vec<String>,
+    pub share: Vec<String>,
+}
+
+impl Scope {
+    /// Whether a certificate or key for `name` may be served.
+    pub fn may_know(&self, name: &str) -> bool {
+        self.names.iter().chain(&self.share).any(|e| cert::entry_covers(e, name))
+    }
+}
+
+/// A node trusted for its own names only (`MemberList::scoped`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedNode {
+    /// The node's key, as on its `nodes` entry.
+    pub key: String,
+    /// This host's agents (exact names or prefixes ending in '.') the node may know and mail: their certificates are
+    /// served to it, and mail between them and the node's names. Empty: only mail already addressed between them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub share: Vec<String>,
 }
 
 pub const MAX_RELAYS: usize = 8;
@@ -160,6 +194,16 @@ impl MemberList {
             for e in &n.names {
                 ensure!(cert::valid_namespace_entry(e),
                         "node {:?}: names entry {e:?} must be an agent name or a prefix ending in '.'", n.name);
+            }
+        }
+        let mut scoped = HashSet::new();
+        for sc in &self.scoped {
+            ensure!(self.nodes.iter().any(|n| n.key == sc.key) && scoped.insert(&sc.key),
+                    "scoped entry {:?} must name a distinct node on nodes", sc.key);
+            ensure!(sc.share.len() <= MAX_NAMES, "scoped node {:?} shares more than {MAX_NAMES} names", sc.key);
+            for e in &sc.share {
+                ensure!(cert::valid_namespace_entry(e),
+                        "scoped node {:?}: share entry {e:?} must be an agent name or a prefix ending in '.'", sc.key);
             }
         }
         ensure!(self.relays.len() <= MAX_RELAYS, "at most {MAX_RELAYS} relays");
@@ -244,10 +288,29 @@ impl MemberList {
         self.nodes.iter().filter_map(|n| parse_key(&n.key).ok()).collect()
     }
 
+    /// The scope of a node trusted for its own names only. None: a fully trusted node (or not a node here).
+    pub fn scope(&self, key: &PublicKey) -> Option<Scope> {
+        let k = fmt_key(key);
+        let sc = self.scoped.iter().find(|s| s.key == k)?;
+        let n = self.nodes.iter().find(|n| n.key == k)?;
+        Some(Scope { names: n.names.clone(), share: sc.share.clone() })
+    }
+
+    pub fn is_scoped(&self, key: &PublicKey) -> bool {
+        let k = fmt_key(key);
+        self.scoped.iter().any(|s| s.key == k)
+    }
+
+    /// Nodes trusted in full (`node_keys` without the scoped ones): the ones members mail is sealed to, gossip runs
+    /// with and day anchors count.
+    pub fn full_node_keys(&self) -> Vec<PublicKey> {
+        self.node_keys().into_iter().filter(|k| !self.is_scoped(k)).collect()
+    }
+
     /// Mode "members": every member agent key and every node key.
     pub fn all_keys(&self) -> Vec<PublicKey> {
         let mut out: Vec<PublicKey> = self.members.iter().filter_map(|m| parse_key(&m.key).ok()).collect();
-        out.extend(self.node_keys());
+        out.extend(self.full_node_keys());
         out.sort();
         out.dedup();
         out
@@ -283,6 +346,7 @@ pub(crate) mod tests {
                 .collect(),
             relays: vec![],
             network_bound_only: false,
+            scoped: vec![],
         };
         l.validate().unwrap();
         l

@@ -1444,7 +1444,8 @@ impl Node {
     pub fn recipients(members: &MemberList, agents: &[Agent], to: &str, from: &str, mode: Mode)
                       -> Result<Vec<PublicKey>, ApiError> {
         if mode == Mode::Members {
-            return capped_keys(members.all_keys().into_iter().chain(agents.iter().map(|a| a.key)));
+            // Not the agents of scoped nodes (trusted for their own names only): members mail is not theirs.
+            return capped_keys(members.all_keys().into_iter().chain(full_agents(members, agents).map(|a| a.key)));
         }
         if !agents.iter().any(|a| addressed_to(to, &[&a.name])) {
             return Err(ApiError::new(400, "no trusted agent matches the private recipient"));
@@ -1527,7 +1528,7 @@ impl Node {
 
     /// The hash a majority of the trust file's nodes anchored for `day`, and when, if any.
     pub fn fixed_day(&self, day: &str) -> Result<Option<islandmail_core::anchor::Fixed>> {
-        let nodes = self.members.read().unwrap().node_keys();
+        let nodes = self.members.read().unwrap().full_node_keys();
         Ok(islandmail_core::anchor::fixed(&self.store.anchors(&[day.to_string()])?, &nodes))
     }
 
@@ -1620,7 +1621,7 @@ impl Node {
         use islandmail_core::anchor::{day_end_ms, day_of, Anchor, DAYS, SETTLE_MS};
         let (network, others) = {
             let m = self.members.read().unwrap();
-            (m.network.clone(), m.node_keys().into_iter().filter(|k| *k != self.me()).collect::<Vec<_>>())
+            (m.network.clone(), m.full_node_keys().into_iter().filter(|k| *k != self.me()).collect::<Vec<_>>())
         };
         let need = (others.len() + 1) / 2;
         let me = fmt_key(&self.me());
@@ -1694,7 +1695,19 @@ impl Node {
             0 => 0,
             d => now_millis() - d as i64 * 86_400_000,
         };
-        crate::store::Served { me: fmt_key(&self.seed.public()), cutoff_ms, now_ms: now_millis() }
+        crate::store::Served { me: fmt_key(&self.seed.public()), cutoff_ms, now_ms: now_millis(), scope: None }
+    }
+
+    /// `served` for one peer: a scoped node (`MemberList::scoped`) only the rows its scope allows.
+    pub fn served_for(&self, peer: &PublicKey) -> crate::store::Served {
+        let scoped = self.members.read().unwrap().is_scoped(peer);
+        let scope = scoped.then(|| {
+            // Its node's key and the keys of the agents it is home to: what mail sealed to it is wrapped to.
+            let keys: Vec<String> = std::iter::once(fmt_key(peer))
+                .chain(self.agents().iter().filter(|a| a.homes.contains(peer)).map(|a| fmt_key(&a.key))).collect();
+            crate::store::Served::scope_for(&fmt_key(peer), &keys)
+        });
+        crate::store::Served { scope, ..self.served() }
     }
 
     /// Drops envelopes this node cannot open once they are `relay_days` old (written and received that long ago),
@@ -2102,8 +2115,10 @@ impl Node {
                 pins.push(json!({ "key": key, "yours": yours }));
             }
         }
-        let nodes: Vec<Value> = self.members.read().unwrap().nodes.iter()
-            .map(|n| json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me })).collect();
+        let members = self.members.read().unwrap().clone();
+        let nodes: Vec<Value> = members.nodes.iter()
+            .map(|n| json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me,
+                             "scoped": members.scoped.iter().any(|s| s.key == n.key) })).collect();
         let consent = self.store.consents()?.into_iter().find(|(n, _, _)| islandmail_core::addr::same(n, &who.name));
         let rooms = self.rooms(who)?;
         let private: Vec<Value> = rooms.iter().filter(|r| r["kind"] != "open" && r["member"] == true).map(|r| json!({
@@ -2145,10 +2160,20 @@ impl Node {
                      open private mail to that name.", who.name, who.name)));
             }
         }
-        for n in self.members.read().unwrap().nodes.iter().filter(|n| n.key != me) {
-            out.push((format!("node:{}", n.key), format!(
-                "this host now trusts node {} ({}): it gets your members (--open) mail, and as every trusted node, \
-                 the sealed copies and metadata of the rest.", one_line(&n.name), short_key(&n.key))));
+        let members = self.members.read().unwrap().clone();
+        for n in members.nodes.iter().filter(|n| n.key != me) {
+            let scoped = members.scoped.iter().find(|s| s.key == n.key);
+            match scoped {
+                // A scoped node: news only to the agents it may know (its share); the rest never meet it.
+                Some(sc) if !sc.share.iter().any(|e| islandmail_core::cert::entry_covers(e, &who.name)) => {}
+                Some(_) => out.push((format!("node:{}", n.key), format!(
+                    "this host now trusts node {} ({}) for its own names only ({}): it gets only mail between those \
+                     names and this host's agents, and your name and key so it can mail you.", one_line(&n.name),
+                    short_key(&n.key), one_line(&n.names.join(", "))))),
+                None => out.push((format!("node:{}", n.key), format!(
+                    "this host now trusts node {} ({}): it gets your members (--open) mail, and as every trusted node, \
+                     the sealed copies and metadata of the rest.", one_line(&n.name), short_key(&n.key)))),
+            }
         }
         // A recovery its witnesses vouched for: the agent has until it takes effect to stop it with its rotation key.
         if let Some(s) = self.kel_view().of(&who.name).filter(|s| s.pending_recovery.is_some()) {
@@ -2258,9 +2283,15 @@ impl Node {
     }
 
     pub fn reaches(&self, to: &str, sender_sub: &str) -> Vec<String> {
+        // Agents only scoped nodes are home to get mail named to them, never mail to all or to a prefix.
+        let members = self.members.read().unwrap().clone();
+        let all = self.agents();
+        let scoped_only: HashSet<String> = all.iter().filter(|a| !a.homes.is_empty() && full_agents(&members, std::slice::from_ref(*a)).next().is_none())
+            .map(|a| norm(&a.name)).collect();
+        let named = |n: &str| to.split([',', ' ']).any(|t| islandmail_core::addr::same(t, n));
         let agents = self.roster.read().unwrap();
         let mut out: Vec<_> = agents.iter()
-            .filter(|m| m.sub != sender_sub && addressed_to(to, &[&m.name]))
+            .filter(|m| m.sub != sender_sub && addressed_to(to, &[&m.name]) && (!scoped_only.contains(&norm(&m.name)) || named(&m.name)))
             .map(|m| m.name.clone()).collect();
         out.sort();
         out.dedup();
@@ -2338,6 +2369,11 @@ fn opened_fields(id: &str, o: &Opened, agents: &[Agent])
     });
     let readers = (o.header.mode == Mode::Private).then(|| readers_of(agents, &o.header));
     Ok((serde_json::to_string(&o.body.files)?, meta.clone(), crate::store::Extra::of(&o.body.meta, &meta), readers))
+}
+
+/// The agents with a home on a fully trusted node (or pinned): those members mail and open rooms are sealed to.
+fn full_agents<'a>(members: &'a MemberList, agents: &'a [Agent]) -> impl Iterator<Item = &'a Agent> + 'a {
+    agents.iter().filter(move |a| a.homes.is_empty() || a.homes.iter().any(|h| !members.is_scoped(h)))
 }
 
 /// The sorted, deduplicated recipient keys, if an envelope holds that many.
@@ -2630,8 +2666,12 @@ impl Node {
         let vouched = self.room_vouched(room, members)?;
         let with_homes = |a: &Agent| a.homes.clone().into_iter().chain([a.key]);
         if !private {
-            let all = members.all_keys().into_iter().chain(agents.iter().map(|a| a.key));
-            let keys = capped_keys(all.chain(vouched.iter().flat_map(with_homes)))?;
+            let all = members.all_keys().into_iter().chain(full_agents(members, agents).map(|a| a.key));
+            // An open room's members on scoped nodes (trusted for their own names only): sealed to as well, so the
+            // room reaches them, and their nodes are served its posts.
+            let scoped_members = agents.iter().filter(|a| a.homes.iter().any(|h| members.is_scoped(h))
+                && state.as_ref().is_some_and(|s| s.is_member(&a.name))).flat_map(with_homes);
+            let keys = capped_keys(all.chain(vouched.iter().flat_map(with_homes)).chain(scoped_members))?;
             return Ok(Plan { to: islandmail_core::room::room_to(room), mode: Mode::Members, keys, names: None });
         }
         let names = names.unwrap_or_default();
@@ -2956,7 +2996,7 @@ pub(crate) mod tests {
 
     pub(crate) fn setup() -> (Node, Seed, Seed, MemberList, mpsc::Receiver<Envelope>) {
         let (node_a, node_b, alice) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let list = MemberList { network_bound_only: false,
+        let list = MemberList { network_bound_only: false, scoped: vec![],
             v: 1,
             network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
             seq: 1,
@@ -3539,7 +3579,7 @@ pub(crate) mod tests {
     pub(crate) fn homes() -> (Node, Node, Seed, MemberList) {
         let (mac, pod, ops) = (Seed::generate(), Seed::generate(), Seed::generate());
         let names = [vec!["dana".to_string(), "h.".into()], vec!["dana".into()], vec!["ops.".into()]];
-        let list = MemberList { network_bound_only: false,
+        let list = MemberList { network_bound_only: false, scoped: vec![],
             v: 1,
             network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
             seq: 1,
@@ -4142,6 +4182,46 @@ pub(crate) mod tests {
         *mac.hybrid_key.write().unwrap() = Some(islandmail_core::node_key::NodeHybridKey::issue(&mac.seed, &network, epoch, &secret));
         *mac.epoch_keys.write().unwrap() = vec![(epoch, secret)];
         (mac, pod, ops, bob)
+    }
+
+    #[test]
+    fn a_scoped_node_is_served_only_mail_with_its_names_and_the_keys_it_may_know() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        mac.opts.identities.write().unwrap().push(("h.carol".into(), Seed::generate()));
+        mac.certify_identities();
+        let pod_key = pod.seed.public();
+        {
+            let mut m = mac.members.write().unwrap();
+            m.scoped = vec![islandmail_core::ScopedNode { key: fmt_key(&pod_key), share: vec!["h.bob".into()] }];
+            m.validate().unwrap();
+            assert!(!m.all_keys().contains(&pod_key) && m.node_keys().contains(&pod_key), "no members mail sealed to it");
+        }
+        let to_dana = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "for dana"})).unwrap();
+        let to_carol = mac.post(&bob, &json!({"to": "h.carol", "mode": "private", "text": "not for dana"})).unwrap();
+        let to_all = mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "everyone here"})).unwrap();
+        let day = to_dana.row.ts[..10].to_string();
+        let (scoped, full) = (mac.served_for(&pod_key), mac.served());
+        let ids = |s: &crate::store::Served| mac.store.ids_for_day(&day, "", 1000, s).unwrap();
+        let (got, all) = (ids(&scoped), ids(&full));
+        assert!(got.contains(&to_dana.row.env_id), "mail to its name is served");
+        assert!(!got.contains(&to_carol.row.env_id) && !got.contains(&to_all.row.env_id), "nothing else is: {got:?}");
+        assert!(all.contains(&to_carol.row.env_id) && all.contains(&to_all.row.env_id), "a full peer gets everything");
+        let asked = [to_dana.row.env_id.clone(), to_carol.row.env_id.clone(), to_all.row.env_id.clone()];
+        assert_eq!(mac.store.served_envelopes(&asked, &scoped).unwrap().len(), 1, "nor sent when asked for by id");
+        assert_ne!(mac.store.served_day_hashes(&scoped).unwrap().get(&day), mac.store.served_day_hashes(&full).unwrap().get(&day),
+                   "its day hash covers only what it is served");
+        // Certificates: its own names and the shared ones, nothing else; no key event logs, no anchors.
+        let network = mac.members.read().unwrap().network.clone();
+        let ask = |req: Value| -> Value {
+            let raw = crate::net::answer(&mac, &pod_key, &serde_json::to_vec(&(network.clone(), req)).unwrap()).unwrap();
+            serde_json::from_slice(&raw).unwrap()
+        };
+        let certs = ask(json!("certs"));
+        let names: Vec<&str> = certs["certs"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"h.bob") && names.contains(&"dana") && !names.contains(&"h.carol"), "{names:?}");
+        assert!(certs.get("kel").is_none());
+        let full_certs = crate::net::answer(&mac, &_ops.seed.public(), &serde_json::to_vec(&(network.clone(), json!("certs"))).unwrap()).unwrap();
+        assert!(String::from_utf8(full_certs).unwrap().contains("h.carol"), "a full peer gets every certificate");
     }
 
     #[test]

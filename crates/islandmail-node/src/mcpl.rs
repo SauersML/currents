@@ -816,8 +816,13 @@ pub fn readers_text(r: &Value) -> String {
         let key = if p["yours"] == true { "your key".to_string() } else { format!("ANOTHER key {}", s(&p["key"])) };
         out.push(format!("- pinned in this host's trust file: {key}"));
     }
-    let nodes: Vec<String> = r["nodes"].as_array().into_iter().flatten().map(|n| s(&n["name"])).collect();
+    let all = r["nodes"].as_array().cloned().unwrap_or_default();
+    let nodes: Vec<String> = all.iter().filter(|n| n["scoped"] != true).map(|n| s(&n["name"])).collect();
     out.push(format!("Nodes this host trusts (they get your members/--open mail): {}", nodes.join(", ")));
+    let scoped: Vec<String> = all.iter().filter(|n| n["scoped"] == true).map(|n| s(&n["name"])).collect();
+    if !scoped.is_empty() {
+        out.push(format!("Nodes trusted for their own names only (mail with those names, nothing else): {}", scoped.join(", ")));
+    }
     out.push(if r["ui_consent"]["consent"] == true {
         format!("ui-consent: on since {}: your mail shows in your node owners' read-only view", s(&r["ui_consent"]["at"]))
     } else { "ui-consent: off: your mail is hidden from your node owners' read-only view".into() });

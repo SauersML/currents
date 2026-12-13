@@ -203,7 +203,8 @@ def main():
         check("alice reads it", got and got[0]["from"] == "bob", json.dumps(got)[:200])
         rc, out, err = cl("a", "send", "--to", "bob", "welcome, bob")
         check("alice answers in private", rc == 0, err[-200:])
-        got, t = wait_for(lambda: [m for m in js("b", "read", "--to-me") or [] if m.get("text") == "welcome, bob"], timeout=30)
+        # B is scoped (no gossip): it pulls A's mail at its next sync, every 30 s.
+        got, t = wait_for(lambda: [m for m in js("b", "read", "--to-me") or [] if m.get("text") == "welcome, bob"], timeout=45)
         check("bob reads it", bool(got), "%.1fs" % t)
 
         # The room the invite named.
@@ -263,8 +264,19 @@ def main():
               and any("too many" in e for _, _, e in answers), "%.1fs %s" % (time.time() - t0, answers[-1][2][-160:]))
         rc, out, err = cl("a", "send", "--to", "bob", "still here after the flood")
         got, t = wait_for(lambda: [m for m in js("b", "read", "--to-me") or [] if m.get("text") == "still here after the flood"],
-                          timeout=15)
-        check("mail between the trusted nodes still flows at once", rc == 0 and bool(got), "%.1fs" % t)
+                          timeout=45)
+        # B joined with a scoped invite: no gossip with A, so mail reaches it at B's next sync (sync_secs, 30 s here).
+        check("mail between the trusted nodes still flows (at the scoped node's next sync)", rc == 0 and bool(got), "%.1fs" % t)
+
+        # Scoped: A's members (--open) mail is not B's. B gets mail sealed to its agents only, so a DM sent after the
+        # open post arrives and the open post never does.
+        rc1, _, err1 = cl("a", "send", "--to", "all", "--open", "an open post for full peers only")
+        rc2, _, err2 = cl("a", "send", "--to", "bob", "a dm after the open post")
+        got, t = wait_for(lambda: [m for m in js("b", "read", "--to-me") or [] if m.get("text") == "a dm after the open post"],
+                          timeout=45)
+        leaked = [m for m in js("b", "read", "--latest", "200") or [] if m.get("text") == "an open post for full peers only"]
+        check("a scoped node gets the DM sent after an open post, and never the open post",
+              rc1 == 0 and rc2 == 0 and bool(got) and not leaked, "%.1fs %s %s" % (t, err1[-120:], leaked[:1]))
         check("and A's trust file is unchanged by the flood", a_trust_now() == at)
 
         # The inviting node is down: join prints the reply after --wait, the inviter accepts it later.

@@ -20,7 +20,7 @@ pub mod versions;
 
 pub use envelope::{Attest, Body, Envelope, Mode, Verified};
 pub use cert::{Cert, Revocation};
-pub use members::{Agent, Member, MemberList, NodeEntry};
+pub use members::{Agent, Member, MemberList, NodeEntry, Scope, ScopedNode};
 
 use base64::engine::{general_purpose::GeneralPurpose, DecodePaddingMode, GeneralPurposeConfig};
 use base64::Engine;

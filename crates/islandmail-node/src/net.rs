@@ -223,7 +223,8 @@ impl MemberGate {
         let mut closed = 0;
         self.open.lock().unwrap().retain(|w| match w.upgrade() {
             None => false,
-            Some(c) if members.is_node(c.remote_id().as_bytes()) => true,
+            Some(c) if members.is_node(c.remote_id().as_bytes())
+                && !(c.alpn() == GOSSIP_ALPN && members.is_scoped(c.remote_id().as_bytes())) => true,
             Some(c) => {
                 tracing::warn!("closing connection to {}: no longer on the member list", c.remote_id().fmt_short());
                 c.close(403u32.into(), b"removed from the member list");
@@ -237,7 +238,12 @@ impl MemberGate {
 
 impl EndpointHooks for MemberGate {
     async fn before_connect<'a>(&'a self, addr: &'a EndpointAddr, alpn: &'a [u8]) -> BeforeConnectOutcome {
-        if alpn == JOIN_ALPN || self.node.members.read().unwrap().is_node(addr.id.as_bytes()) {
+        let members = self.node.members.read().unwrap();
+        // A scoped node gets no gossip: gossip carries every envelope and certificate to every neighbour.
+        if alpn == GOSSIP_ALPN && members.is_scoped(addr.id.as_bytes()) {
+            return BeforeConnectOutcome::Reject;
+        }
+        if alpn == JOIN_ALPN || members.is_node(addr.id.as_bytes()) {
             BeforeConnectOutcome::Accept
         } else {
             BeforeConnectOutcome::Reject
@@ -251,6 +257,10 @@ impl EndpointHooks for MemberGate {
             return AfterHandshakeOutcome::accept();
         }
         let members = self.node.members.read().unwrap();
+        if conn.alpn() == GOSSIP_ALPN && members.is_scoped(id.as_bytes()) {
+            tracing::debug!("refused gossip from scoped node {}", id.fmt_short());
+            return AfterHandshakeOutcome::Reject { error_code: 403u32.into(), reason: b"scoped node: sync only".to_vec() };
+        }
         if members.is_node(id.as_bytes()) {
             let mut open = self.open.lock().unwrap();
             open.retain(|w| w.upgrade().is_some());
@@ -383,16 +393,19 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     let (network, req): (String, Req) = serde_json::from_slice(req).context("bad sync request")?;
     anyhow::ensure!(network == node.members.read().unwrap().network, "different network");
     let mut r = Resp::default();
+    // A node trusted for its own names only: its envelopes, certificates and nothing else (`MemberList::scoped`).
+    let scope = node.members.read().unwrap().scope(peer);
+    let served = node.served_for(peer);
     match req {
-        Req::Days => r.days = node.store.served_day_hashes(&node.served())?,
-        Req::Ids { day, after } => r.ids = node.store.ids_for_day(&day, &after, IDS_PER_GET, &node.served())?,
+        Req::Days => r.days = node.store.served_day_hashes(&served)?,
+        Req::Ids { day, after } => r.ids = node.store.ids_for_day(&day, &after, IDS_PER_GET, &served)?,
         Req::Get { ids } => {
             let ids: Vec<String> = ids.into_iter().take(IDS_PER_GET).collect();
-            let (envelopes, taken) = get_within(node, &ids, GET_BUDGET)?;
+            let (envelopes, taken) = get_within(node, peer, &ids, GET_BUDGET)?;
             r.envelopes = envelopes;
             r.taken = Some(taken);
         }
-        Req::Blob { id } => r.blob = node.store.served_blob(&id, &node.served())?.map(|b| islandmail_core::b64u(&b)),
+        Req::Blob { id } => r.blob = node.store.served_blob(&id, &served)?.map(|b| islandmail_core::b64u(&b)),
         Req::Certs => {
             // A node with receipts off counts as one that sends, reads and fetches none.
             r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied(), islandmail_core::now_millis());
@@ -401,11 +414,18 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             r.kems = node.kem_records();
             let epoch = islandmail_core::now_millis().div_euclid(islandmail_core::node_key::ROTATION_MS);
             r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
-            (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
-            let (kel, last, more) = node.store.kel_page(0)?;
-            (r.kel, r.kel_more) = (kel, more.then_some(last));
+            if let Some(scope) = &scope {
+                // Only the certificates of its own and its shared names, and their revocations; no key event logs.
+                let (certs, revocations, _) = node.store.sync_trust(None, 1 << 20)?;
+                r.certs = certs.into_iter().filter(|c| scope.may_know(&c.name)).take(crate::store::MAX_SYNC_CERTS).collect();
+                r.revocations = revocations.into_iter().filter(|v| scope.may_know(&v.name)).collect();
+            } else {
+                (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(None, crate::store::MAX_SYNC_CERTS)?;
+                let (kel, last, more) = node.store.kel_page(0)?;
+                (r.kel, r.kel_more) = (kel, more.then_some(last));
+            }
         }
-        Req::Kel { after } => {
+        Req::Kel { after } => if scope.is_none() {
             let (kel, last, more) = node.store.kel_page(after)?;
             (r.kel, r.kel_more) = (kel, more.then_some(last));
         }
@@ -421,7 +441,14 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::CertsFor { issuer } => {
             (r.certs, r.revocations, r.more_trust) = node.store.sync_trust(Some(&issuer), crate::store::MAX_CERTS_PER_NODE as usize)?;
+            if let Some(scope) = &scope {
+                r.certs.retain(|c| scope.may_know(&c.name));
+                r.revocations.retain(|v| scope.may_know(&v.name));
+                r.more_trust = false;
+            }
         }
+        // Day anchors cover every envelope of a day: none for a scoped peer.
+        Req::Anchors { .. } | Req::DayIds { .. } if scope.is_some() => {}
         Req::Anchors { days } => for (day, digest) in days.into_iter().take(ANCHOR_DAYS_PER_REQ) {
             let held = node.store.anchors(&[day])?;
             if islandmail_core::anchor::digest(&held) != digest {
@@ -479,10 +506,10 @@ fn pad_receipts(r: &mut Resp) -> Result<()> {
 }
 
 /// The stored envelopes among `ids`, in order, until `budget` bytes (at least one), and how many ids that covered.
-fn get_within(node: &Node, ids: &[String], budget: usize) -> Result<(Vec<String>, usize)> {
+fn get_within(node: &Node, peer: &[u8; 32], ids: &[String], budget: usize) -> Result<(Vec<String>, usize)> {
     let mut out = Vec::new();
     let mut bytes = 0usize;
-    let served = node.served();
+    let served = node.served_for(peer);
     for (i, id) in ids.iter().enumerate() {
         if let Some(e) = node.store.served_envelopes(std::slice::from_ref(id), &served)?.pop() {
             if !out.is_empty() && bytes + e.len() > budget {
@@ -815,7 +842,7 @@ impl Ctx {
     /// The peer's anchors for `days` where its set differs from this node's (`anchor::digest`).
     async fn take_anchors(&self, conn: &Connection, network: &str, days: &[String]) -> Result<()> {
         let trusted: std::collections::HashSet<String> =
-            self.node.members.read().unwrap().node_keys().iter().map(islandmail_core::keys::fmt_key).collect();
+            self.node.members.read().unwrap().full_node_keys().iter().map(islandmail_core::keys::fmt_key).collect();
         for chunk in days.chunks(ANCHOR_DAYS_PER_REQ) {
             let (n2, c) = (self.node.clone(), chunk.to_vec());
             let mine = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>> {
@@ -1216,7 +1243,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("islandmail-join-cap-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         std::fs::create_dir(&dir)?;
         let key = Seed::generate();
-        let list = islandmail_core::MemberList { network_bound_only: false,
+        let list = islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: Default::default(),
             nodes: vec![NodeEntry { name: "n0".into(), key: fmt_key(&key.public()), addrs: vec![], names: vec![] }],
         };
@@ -1350,7 +1377,7 @@ mod tests {
         }
         // The network's relays come first; a node's config adds its own (n0 only when it opts in).
         let me = Seed::generate();
-        let list = islandmail_core::MemberList { network_bound_only: false, v: 1, network: islandmail_core::b64u(&[1u8; 32]), seq: 1, members: vec![],
+        let list = islandmail_core::MemberList { network_bound_only: false, scoped: vec![], v: 1, network: islandmail_core::b64u(&[1u8; 32]), seq: 1, members: vec![],
             nodes: vec![NodeEntry { name: "n".into(), key: fmt_key(&me.public()), addrs: vec![], names: vec![] }],
             relays: vec![custom.into()] };
         assert_eq!(relay_entries(&list, &[]), vec![custom.to_string()]);
@@ -1371,7 +1398,7 @@ mod tests {
         let keys = [Seed::generate(), Seed::generate()];
         let agents = [Seed::generate(), Seed::generate()];
         let network = islandmail_core::b64u(&islandmail_core::random_bytes::<32>());
-        let list = islandmail_core::MemberList { network_bound_only: false,
+        let list = islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: network.clone(), seq: 1,
             members: vec![islandmail_core::Member { name: "a1".into(), sub: "agent:a1".into(), key: fmt_key(&agents[1].public()), aid: None, kel_sn: None }],
             nodes: keys.iter().enumerate().map(|(i, key)| NodeEntry {
@@ -1492,7 +1519,7 @@ mod tests {
     #[test]
     fn get_answers_stay_within_the_byte_budget() {
         let me = Seed::generate();
-        let list = islandmail_core::MemberList { network_bound_only: false,
+        let list = islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1,
             network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()),
             seq: 1,
@@ -1533,16 +1560,16 @@ mod tests {
         let one = node.store.envelopes(&ids[..1]).unwrap()[0].len();
         // Room for two envelopes: the answer covers the first three ids (the missing one is skipped and counted), and
         // the asker continues from the fourth.
-        let (got, taken) = get_within(&node, &ids, one * 2 + 10).unwrap();
+        let (got, taken) = get_within(&node, &[0u8; 32], &ids, one * 2 + 10).unwrap();
         assert_eq!((got.len(), taken), (2, 3));
-        let (got, taken) = get_within(&node, &ids[3..], one * 2 + 10).unwrap();
+        let (got, taken) = get_within(&node, &[0u8; 32], &ids[3..], one * 2 + 10).unwrap();
         assert_eq!((got.len(), taken), (2, 2));
-        let (got, taken) = get_within(&node, &ids[5..], one * 2 + 10).unwrap();
+        let (got, taken) = get_within(&node, &[0u8; 32], &ids[5..], one * 2 + 10).unwrap();
         assert_eq!((got.len(), taken), (1, 1));
         // Budget smaller than one envelope: still one per answer, so the asker always progresses.
-        let (got, taken) = get_within(&node, &ids, 1).unwrap();
+        let (got, taken) = get_within(&node, &[0u8; 32], &ids, 1).unwrap();
         assert_eq!((got.len(), taken), (1, 1));
-        let (got, taken) = get_within(&node, &ids, usize::MAX).unwrap();
+        let (got, taken) = get_within(&node, &[0u8; 32], &ids, usize::MAX).unwrap();
         assert_eq!((got.len(), taken), (5, 6));
         let _ = std::fs::remove_file(path);
     }
@@ -1597,7 +1624,7 @@ mod tests {
         use crate::node::tests::envelope_dated;
         let (a, b, c, dana) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
         let addrs = [free_udp(), String::new(), free_udp()];
-        let list = islandmail_core::MemberList { network_bound_only: false,
+        let list = islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
             nodes: [&a, &b, &c].iter().zip(&addrs).enumerate().map(|(i, (s, addr))| NodeEntry {
                 name: format!("n{i}"), key: fmt_key(&s.public()), addrs: if addr.is_empty() { vec![] } else { vec![addr.clone()] },
@@ -1650,7 +1677,7 @@ mod tests {
         let addrs = [free_udp(), free_udp()];
         let entry = |i: usize, s: &Seed, addrs: Vec<String>, names: Vec<String>| NodeEntry {
             name: format!("n{i}"), key: fmt_key(&s.public()), addrs, names };
-        let base = islandmail_core::MemberList { network_bound_only: false,
+        let base = islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
             nodes: vec![entry(0, &a, vec![addrs[0].clone()], vec![]), entry(1, &c, vec![addrs[1].clone()], vec!["olga".into()])],
         };
@@ -1683,7 +1710,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("members.json");
         let network = islandmail_core::b64u(&islandmail_core::random_bytes::<32>());
-        let list = |seq: u64, with_alice: bool| islandmail_core::MemberList { network_bound_only: false,
+        let list = |seq: u64, with_alice: bool| islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: network.clone(), seq,
             members: if with_alice {
                 vec![islandmail_core::Member { name: "a.alice".into(), sub: "agent:a.alice".into(), key: fmt_key(&alice.public()), aid: None, kel_sn: None }]

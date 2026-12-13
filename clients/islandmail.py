@@ -1178,7 +1178,7 @@ def first_run(config, inv, a):
                      % (key, folder, inv["network"], json.dumps(inv["relay"]), proc.pid, exe, config))
 
 
-def make_invite(ident, name, room=None, config=None, ttl=0, key=""):
+def make_invite(ident, name, room=None, config=None, ttl=0, key="", full=False):
     # {invite, exp}: a signed invite for NAME (one exact name, or a comma list of several) and optionally a room of
     # ident's, from this host's node: the line `join` takes. KEY (ed25519:…, from `nodekey` on their host) binds it to
     # that node, valid 7 days; without one it is for whoever has it first, valid a day. ttl 0 takes those defaults.
@@ -1192,8 +1192,12 @@ def make_invite(ident, name, room=None, config=None, ttl=0, key=""):
         if room:
             room_info(ident, room)
         frm = ident["name"] if ident else ""
-        return owner_step("invite", config, "%s|%s|%s|%d|%s" % (name, room, frm, ttl, key),
-                          {"name": name, "room": room, "from": frm, "ttl_s": ttl, "key": key})
+        # FULL: their node becomes a full peer (every envelope and certificate here); without it, a node that joins
+        # is trusted for the invited names only (scoped). A node before scoped invites ignores "full" and the
+        # signature then fails, so --full never silently means less.
+        return owner_step("invite", config, "%s|%s|%s|%d|%s%s" % (name, room, frm, ttl, key, "|full" if full else ""),
+                          dict({"name": name, "room": room, "from": frm, "ttl_s": ttl, "key": key},
+                               **({"full": True} if full else {})))
     except (OSError, KeyError) as e:
         raise Fail("cannot read this node's config or key (%s)" % e)
     finally:
@@ -1221,8 +1225,16 @@ def cmd_invite(a):
     except Fail:
         if a.room:
             raise
-    out = make_invite(ident, a.name, a.room, a.config, a.ttl, a.key or "")
+    out = make_invite(ident, a.name, a.room, a.config, a.ttl, a.key or "", a.full)
     print(out["invite"])
+    if "full" not in out:
+        sys.stderr.write("islandmail: warning: this node predates scoped invites: a node that joins with this invite "
+                         "gets FULL trust (every envelope and certificate here); upgrade the node, or revoke it: "
+                         "islandmail.py invite revoke %s\n" % a.name)
+    elif not out["full"]:
+        sys.stderr.write("islandmail: scoped invite: their node gets only mail between %s and this host's agents (and "
+                         "the key of %s); --full for a host you trust with everything\n"
+                         % (a.name, ident["name"] if ident else "this host's first agent"))
     sys.stderr.write("islandmail: invite for %s%s%s, valid until %s. They run: islandmail.py join INVITE; "
                      "their node then joins this one by itself (only if it cannot reach this node, join prints a reply for: "
                      "islandmail.py accept REPLY).\n"
@@ -1324,8 +1336,9 @@ def other_network(ident, network):
 def cmd_accept(a):
     out = owner_step("accept", a.config, a.reply.strip(), {"reply": a.reply.strip()})
     name = out["name"]
-    print("this node now trusts node %r (%s) for exactly %s; trust file seq %d"
-          % (out["node"]["name"], out["node"]["key"], name.replace(",", ", "), out["seq"]))
+    print("this node now trusts node %r (%s) for exactly %s%s; trust file seq %d"
+          % (out["node"]["name"], out["node"]["key"], name.replace(",", ", "),
+             " (scoped: only mail with those names)" if out.get("scoped") else "", out["seq"]))
     if out.get("room"):
         print("this node adds them to %s once their agent's key arrives" % out["room"])
 
@@ -3267,6 +3280,8 @@ def main():
                    "islandmail.py nodekey); recommended")
     p.add_argument("--room", help="a room of yours they are added to when they join")
     p.add_argument("--ttl", type=int, default=0, help="seconds it stays valid (default: 7 days with --key, else 1 day)")
+    p.add_argument("--full", action="store_true", help="trust their node in full: it gets every envelope and "
+                   "certificate here (default: only mail with the invited names)")
     p.add_argument("--config", help="this node's config (default ~/.islandmail/node/config.json)")
     p.set_defaults(fn=cmd_invite)
     p = sub.add_parser("nodekey", help="this host's node key (made now on a fresh host), for an invite bound to it")

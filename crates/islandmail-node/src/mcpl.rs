@@ -192,11 +192,8 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                // Most new rows (receipts, mail in a room the agent has as a channel, from a sender already in
-                // it, mail it cannot read) change no channel: the room list, a scan of every row the agent can
-                // see, is not read again for them.
-                Ok(id) if c.node.store.row_by_id(id).ok().flatten().is_some_and(|r| !c.changes_channels(&r)) => c.flush_backlog(),
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => { c.rescan_soon(); c.flush_backlog() }
+                Ok(id) => c.on_row(Some(id)),
+                Err(broadcast::error::RecvError::Lagged(_)) => c.on_row(None),
                 Err(_) => break,
             },
             _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, EXPIRED) },
@@ -205,11 +202,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
                 Err(_) => break,
             },
             _ = tick.tick() => {
-                if !c.node.active(&c.who) { c.close(4001, EXPIRED); }
-                else if c.rescan_due { c.rescan_soon(); c.flush_backlog() }
-                else if c.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
-                    c.close(4008, "push acknowledgement timed out");
-                }
+                if !c.node.active(&c.who) { c.close(4001, EXPIRED); } else { c.on_tick() }
             },
         }
         loop {
@@ -316,6 +309,10 @@ impl Conn {
                         if d["initiallyOpen"] == json!(true) {
                             self.open.insert(room.clone());
                         }
+                    }
+                    // Rows that came while the registration was in flight may have added rooms.
+                    if self.rescan_due {
+                        self.rescan_soon();
                     }
                     self.flush_backlog();
                 }
@@ -687,13 +684,34 @@ impl Conn {
         }
     }
 
-    /// `sync_channels` for a new row: now, unless the room list was read in the last RESCAN_EVERY; then at a later
-    /// tick, once for every row in between.
+    /// A new row (None: some were missed, the receiver lagged). Most rows (receipts, mail in a room the agent has
+    /// as a channel, from a sender already in it, mail it cannot read) change no channel: the room list, a read of
+    /// every row the agent can see, is not read again for them.
+    fn on_row(&mut self, id: Option<i64>) {
+        match id.and_then(|id| self.node.store.row_by_id(id).ok().flatten()) {
+            Some(r) if !self.changes_channels(&r) => {}
+            _ => self.rescan_soon(),
+        }
+        self.flush_backlog();
+    }
+
+    /// Every 15 s: a room-list read owed since the last one, and the push acknowledgement timeout (each on its own).
+    fn on_tick(&mut self) {
+        if self.rescan_due {
+            self.rescan_soon();
+            self.flush_backlog();
+        }
+        if !self.closed && self.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
+            self.close(4008, "push acknowledgement timed out");
+        }
+    }
+
+    /// `sync_channels` for a new row: now, unless the room list was read in the last RESCAN_EVERY or a registration
+    /// is in flight; then later (a tick, or the registration's answer), once for every row in between.
     fn rescan_soon(&mut self) {
-        if self.last_scan.is_some_and(|t| t.elapsed() < RESCAN_EVERY) {
+        if self.registering.is_some() || self.last_scan.is_some_and(|t| t.elapsed() < RESCAN_EVERY) {
             self.rescan_due = true;
         } else {
-            self.rescan_due = false;
             self.sync_channels();
         }
     }
@@ -703,6 +721,7 @@ impl Conn {
         if !self.ready || !self.channels_allowed() || self.registering.is_some() {
             return;
         }
+        self.rescan_due = false;
         self.last_scan = Some(std::time::Instant::now());
         let Ok(rooms) = self.node.rooms(&self.who) else { return };
         let now: std::collections::BTreeMap<String, Value> = rooms.iter()
@@ -777,6 +796,9 @@ impl Conn {
     /// @mention, a DM or a reply to it, as push/event. Messages for neither are passed over.
     fn flush_backlog(&mut self) {
         if !self.ready || self.pending.is_some() { return; }
+        // A room-list read is owed: a row in a room it would add (and open) must not be passed over as one in no
+        // open room, so the backlog waits for that read.
+        if self.rescan_due && self.registered && self.channels_allowed() { return; }
         let pushing = self.push_allowed();
         let incoming = self.registered && self.channels_allowed();
         if !pushing && !incoming { return; }
@@ -963,6 +985,98 @@ mod tests {
         let sent: Vec<Value> = c.out.drain(..).map(|m| match m { Message::Text(t) => serde_json::from_str(&t).unwrap(), _ => json!(null) }).collect();
         let changed = sent.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
         assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2", "{changed}");
+    }
+
+    /// A connection for alice with channels granted and registered (the host answered channels/register), and the
+    /// node it reads. Its sub differs from the one alice posts with, so her posts read as someone else's here (a
+    /// connection is never pushed its own mail).
+    fn registered_conn() -> (Arc<Node>, Caller, Conn) {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        let mut c = Conn::new(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        c.mcpl = true;
+        c.ready = true;
+        c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.sync_channels();
+        let rpc = c.registering.clone().expect("channels/register sent");
+        c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
+        assert!(c.registered && c.registering.is_none());
+        c.out.clear();
+        (node, who, c)
+    }
+
+    fn sent(c: &mut Conn) -> Vec<Value> {
+        c.out.drain(..).filter_map(|m| match m { Message::Text(t) => serde_json::from_str(&t).ok(), _ => None }).collect()
+    }
+
+    /// Neon's review of #154: a room-adding row within RESCAN_EVERY of the last read defers the read; the backlog
+    /// must wait for it, or a post in the new (open) room is passed over as one in no open room and never delivered.
+    #[test]
+    fn a_post_in_a_room_added_by_a_deferred_read_is_delivered_after_it() {
+        let (node, who, mut c) = registered_conn();
+        let before = node.store.last_id().unwrap();
+        node.new_room(&who, "plan", &[], "", false).unwrap();
+        let post = node.room_send(&who, "a.alice/plan", json!({ "text": "ambient" }), None).unwrap();
+        for id in before + 1..=node.store.last_id().unwrap() {
+            c.on_row(Some(id));
+        }
+        assert!(c.rescan_due, "the read is deferred: the list was read just now");
+        assert!(sent(&mut c).is_empty(), "nothing goes before the read");
+        assert!(node.store.cursor(&c.who.key).unwrap() < post.row.id, "the post is not passed over");
+        // The next tick past RESCAN_EVERY reads the list, opens the room, then delivers the post in it.
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        c.on_tick();
+        let out = sent(&mut c);
+        let changed = out.iter().position(|m| m["method"] == "channels/changed").expect("the room is announced");
+        assert_eq!(out[changed]["params"]["added"][0]["address"]["room"], "a.alice/plan");
+        let incoming = out.iter().position(|m| m["method"] == "channels/incoming").expect("the room's rows are delivered");
+        assert!(changed < incoming, "{out:?}");
+        // The host accepts each; the room's rows (its creation, then the post) arrive in order, the post among them.
+        let mut delivered = vec![];
+        while let Some((rpc, id, _)) = c.pending.clone() {
+            delivered.push(id);
+            c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
+            assert!(delivered.len() < 20);
+        }
+        assert_eq!(delivered.last(), Some(&post.row.id), "{delivered:?}");
+    }
+
+    /// Neon's review of #154: an owed read does not starve the push acknowledgement timeout.
+    #[test]
+    fn a_tick_with_a_read_owed_still_times_out_a_stale_push() {
+        let (_node, _who, mut c) = registered_conn();
+        c.rescan_due = true;
+        c.pending = Some(("incoming-1-x".into(), 1, std::time::Instant::now() - Duration::from_secs(61)));
+        c.on_tick();
+        assert!(c.closed, "the 60 s acknowledgement timeout still closes the connection");
+    }
+
+    /// Neon's review of #154: a channel-changing row while channels/register is in flight keeps the read owed, and
+    /// the registration's answer does it.
+    #[test]
+    fn a_read_owed_during_registration_happens_when_it_is_answered() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        let mut c = Conn::new(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        c.mcpl = true;
+        c.ready = true;
+        c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.sync_channels();
+        let rpc = c.registering.clone().expect("channels/register sent");
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        let fresh = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t2", "text": "new thread" })).unwrap();
+        c.on_row(Some(fresh.row.id));
+        assert!(c.rescan_due, "kept while the registration is in flight");
+        c.out.clear();
+        c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
+        assert!(!c.rescan_due);
+        let out = sent(&mut c);
+        let changed = out.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
+        assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2");
     }
 
     #[test]

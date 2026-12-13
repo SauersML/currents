@@ -140,6 +140,7 @@ async fn run(path: &Path) -> Result<()> {
         identities.len()
     );
     let store = store::Store::open(&cfg.data_dir.join("mail.sqlite"))?;
+    store.set_cache_mb(cfg.cache_mb)?;
     if let Some(rules) = &cfg.withhold {
         store.set_withhold(rules)?;
     }

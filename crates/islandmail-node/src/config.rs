@@ -69,11 +69,15 @@ pub struct Config {
     /// default (`store::DEFAULT_WITHHOLD`); {}: none.
     #[serde(default)]
     pub withhold: Option<std::collections::BTreeMap<String, String>>,
+    /// MiB of decrypted store pages kept in memory (SQLite cache_size). More keeps a large store's rows decrypted
+    /// across reads.
+    #[serde(default = "default_cache_mb")]
+    pub cache_mb: u64,
 }
 
-const KEYS: [&str; 18] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+const KEYS: [&str; 19] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days",
-                          "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold"];
+                          "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb"];
 
 /// Whether env var `name` is set to a true value (1, true, yes, on).
 pub fn env_on(name: &str) -> bool {
@@ -109,6 +113,10 @@ fn default_api() -> String {
 
 fn default_sync() -> u64 {
     30
+}
+
+fn default_cache_mb() -> u64 {
+    crate::store::CACHE_MB
 }
 
 fn default_true() -> bool {

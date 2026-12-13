@@ -1833,12 +1833,6 @@ impl Store {
         row_by(&self.db.lock().unwrap(), "env_id = ?", params![MAX_TEXT, env_id])
     }
 
-    /// Whether row `id` is a receipt: never shown in a room, so no room list changes by it.
-    pub fn is_receipt(&self, id: i64) -> Result<bool> {
-        Ok(self.db.lock().unwrap().query_row("SELECT kind = 'receipt' FROM messages WHERE id = ?", [id], |r| r.get(0))
-            .optional()?.unwrap_or(false))
-    }
-
     pub fn row_by_id(&self, id: i64) -> Result<Option<Row>> {
         row_by(&self.db.lock().unwrap(), "id = ?", params![MAX_TEXT, id])
     }

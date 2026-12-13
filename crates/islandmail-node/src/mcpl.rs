@@ -185,8 +185,10 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                // Receipts (3 of 4 new rows on a busy node) change no room: the room list is not read again for them.
-                Ok(id) if c.node.store.is_receipt(id).unwrap_or(false) => c.flush_backlog(),
+                // Most new rows (receipts, mail in a room the agent has as a channel, from a sender already in
+                // it, mail it cannot read) change no channel: the room list, a scan of every row the agent can
+                // see, is not read again for them.
+                Ok(id) if c.node.store.row_by_id(id).ok().flatten().is_some_and(|r| !c.changes_channels(&r)) => c.flush_backlog(),
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => { c.sync_channels(); c.flush_backlog() }
                 Err(_) => break,
             },
@@ -651,6 +653,30 @@ impl Conn {
                 "capabilities": { "history": { "maxMessages": 100, "supportsBeforeMessage": false } } })
     }
 
+    /// Whether a new row can change what `sync_channels` would announce (a new room, or a room's kind, topic,
+    /// members or history). Room events and key grants can; so can mail in a room that is not a channel yet, or
+    /// from a sender not yet among a room's members (a room without events lists its senders as members). A receipt,
+    /// mail the agent cannot read, and mail outside rooms cannot.
+    fn changes_channels(&self, r: &Row) -> bool {
+        if !self.registered {
+            return true;
+        }
+        match r.kind.as_str() {
+            "receipt" => false,
+            "mail" | "post" => {
+                let Some(room) = r.room() else { return false };
+                if !self.node.store.visible(r, &self.who) {
+                    return false;
+                }
+                let sender = islandmail_core::addr::norm(&r.sender);
+                !self.channels.get(room).and_then(|d| d["metadata"]["members"].as_array()).is_some_and(|m| {
+                    m.iter().any(|n| n.as_str().is_some_and(|n| islandmail_core::addr::norm(n) == sender))
+                })
+            }
+            _ => true,
+        }
+    }
+
     /// Register the agent's rooms as channels once the host grants channels; afterwards announce new ones.
     fn sync_channels(&mut self) {
         if !self.ready || !self.channels_allowed() || self.registering.is_some() {
@@ -866,6 +892,48 @@ mod tests {
         assert!(c.refresh && c.registering.is_none(), "no room scan yet");
         c.after_grant();
         assert!(c.registering.is_some(), "the channels are registered after the reply");
+    }
+
+    /// New rows rebuild the channel list (a scan of every row the agent can see, per connected agent) only when
+    /// they can change it.
+    #[test]
+    fn only_rows_that_can_change_a_channel_rescan_the_rooms() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let first = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        let mut c = Conn::new(node.clone(), who.clone());
+        c.mcpl = true;
+        c.ready = true;
+        c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        assert!(c.changes_channels(&first.row), "before the channels are registered, every row rescans");
+        c.sync_channels();
+        assert!(c.registering.take().is_some(), "the channels are registered");
+        c.registered = true;
+        assert!(c.channels.contains_key("t"), "{:?}", c.channels.keys().collect::<Vec<_>>());
+
+        let again = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "two" })).unwrap();
+        assert!(!c.changes_channels(&again.row), "mail in a channel from one of its members changes nothing");
+        let fresh = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t2", "text": "new thread" })).unwrap();
+        assert!(c.changes_channels(&fresh.row), "mail in a room that is not a channel yet adds one");
+        let mut receipt = again.row.clone();
+        receipt.kind = "receipt".into();
+        assert!(!c.changes_channels(&receipt), "a receipt changes no room");
+        let mut event = again.row.clone();
+        event.kind = "event".into();
+        assert!(c.changes_channels(&event), "a room event can change a room's members or topic");
+        let mut stranger = again.row.clone();
+        stranger.sender = "a.carol".into();
+        assert!(c.changes_channels(&stranger), "a new sender joins a room's members");
+        let mut unreadable = fresh.row.clone();
+        unreadable.text = None;
+        assert!(!c.changes_channels(&unreadable), "mail the agent cannot read changes nothing it sees");
+
+        // And what changes_channels lets through is what sync_channels announces.
+        c.sync_channels();
+        let sent: Vec<Value> = c.out.drain(..).map(|m| match m { Message::Text(t) => serde_json::from_str(&t).unwrap(), _ => json!(null) }).collect();
+        let changed = sent.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
+        assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2", "{changed}");
     }
 
     #[test]

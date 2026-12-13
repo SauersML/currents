@@ -166,7 +166,14 @@ struct Conn {
     /// Refresh the channels and the backlog once the replies already queued are sent (`featureSets/update`): the
     /// room scan never holds up the reply the host waits for.
     refresh: bool,
+    /// When the room list was last read, and whether a row since asked for it again (`rescan_soon`).
+    last_scan: Option<std::time::Instant>,
+    rescan_due: bool,
 }
+
+/// At most one room-list read per connection in this long from new rows; the ones in between are folded into one at
+/// the next tick.
+const RESCAN_EVERY: Duration = Duration::from_secs(15);
 
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();
@@ -189,7 +196,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
                 // it, mail it cannot read) change no channel: the room list, a scan of every row the agent can
                 // see, is not read again for them.
                 Ok(id) if c.node.store.row_by_id(id).ok().flatten().is_some_and(|r| !c.changes_channels(&r)) => c.flush_backlog(),
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => { c.sync_channels(); c.flush_backlog() }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => { c.rescan_soon(); c.flush_backlog() }
                 Err(_) => break,
             },
             _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, EXPIRED) },
@@ -199,6 +206,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             },
             _ = tick.tick() => {
                 if !c.node.active(&c.who) { c.close(4001, EXPIRED); }
+                else if c.rescan_due { c.rescan_soon(); c.flush_backlog() }
                 else if c.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
                     c.close(4008, "push acknowledgement timed out");
                 }
@@ -238,6 +246,8 @@ impl Conn {
             registering: None,
             registered: false,
             refresh: false,
+            last_scan: None,
+            rescan_due: false,
         }
     }
 
@@ -677,11 +687,23 @@ impl Conn {
         }
     }
 
+    /// `sync_channels` for a new row: now, unless the room list was read in the last RESCAN_EVERY; then at a later
+    /// tick, once for every row in between.
+    fn rescan_soon(&mut self) {
+        if self.last_scan.is_some_and(|t| t.elapsed() < RESCAN_EVERY) {
+            self.rescan_due = true;
+        } else {
+            self.rescan_due = false;
+            self.sync_channels();
+        }
+    }
+
     /// Register the agent's rooms as channels once the host grants channels; afterwards announce new ones.
     fn sync_channels(&mut self) {
         if !self.ready || !self.channels_allowed() || self.registering.is_some() {
             return;
         }
+        self.last_scan = Some(std::time::Instant::now());
         let Ok(rooms) = self.node.rooms(&self.who) else { return };
         let now: std::collections::BTreeMap<String, Value> = rooms.iter()
             .map(|r| (r["id"].as_str().unwrap_or("").to_string(), Self::descriptor(r))).collect();
@@ -929,8 +951,14 @@ mod tests {
         unreadable.text = None;
         assert!(!c.changes_channels(&unreadable), "mail the agent cannot read changes nothing it sees");
 
-        // And what changes_channels lets through is what sync_channels announces.
-        c.sync_channels();
+        // Rows that can change a channel read the room list at most once per RESCAN_EVERY: one just after a read
+        // waits for a tick, which then reads it once.
+        c.rescan_soon();
+        assert!(c.rescan_due && c.out.is_empty(), "the list was read just now (the registration): the read waits");
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        // And what changes_channels lets through is what the deferred read announces.
+        c.rescan_soon();
+        assert!(!c.rescan_due);
         let sent: Vec<Value> = c.out.drain(..).map(|m| match m { Message::Text(t) => serde_json::from_str(&t).unwrap(), _ => json!(null) }).collect();
         let changed = sent.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
         assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2", "{changed}");

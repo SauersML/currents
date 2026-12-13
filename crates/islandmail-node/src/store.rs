@@ -1154,8 +1154,7 @@ impl Store {
         Ok(out)
     }
 
-    /// `day_hashes` by hashing every row (the reference `day_hash_cache` is tested against).
-    #[cfg(test)]
+    /// `day_hashes` by hashing every row (the reference `day_hash_cache` is checked against).
     pub(crate) fn day_hashes_scan(&self, served: Option<&Served>) -> Result<BTreeMap<String, String>> {
         let db = self.db.lock().unwrap();
         if let Some(s) = served.filter(|s| s.scope.is_some()) {
@@ -1666,6 +1665,75 @@ impl Store {
         let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// `islandmail-node check-derived`: the room lists (`room_vis`) of every agent with a certificate here and the
+    /// day hashes (`day_hash_cache`, `row_keys`) against the scans they replace. An error names only which part
+    /// differs; the report holds counts and timings, never mail.
+    pub fn check_derived(&self) -> Result<String> {
+        use std::time::{Duration, Instant};
+        fn senders_sorted(mut rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+            for r in &mut rows {
+                let mut v: Vec<String> = r["senders"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                v.sort();
+                r["senders"] = json!(v);
+            }
+            rows
+        }
+        let mut report = vec![];
+        let viewers: Vec<Caller> = self.conn().prepare("SELECT c.key, c.lname, coalesce(n.sub, 'agent:' || c.lname) FROM certs c
+                                                        LEFT JOIN names n ON n.name = c.lname GROUP BY c.key")?
+            .query_map([], |r| Ok(Caller { key: r.get(0)?, name: r.get(1)?, sub: r.get(2)?, exp_ms: i64::MAX }))?
+            .collect::<rusqlite::Result<_>>()?;
+        let (mut t_new, mut t_old, mut rooms) = (Duration::ZERO, Duration::ZERO, 0);
+        for (n, v) in viewers.iter().enumerate() {
+            let t = Instant::now();
+            let new = senders_sorted(self.room_rows(v, 500)?);
+            t_new += t.elapsed();
+            let t = Instant::now();
+            let old = senders_sorted(self.room_rows_scan(v, 500)?);
+            t_old += t.elapsed();
+            anyhow::ensure!(new.len() == old.len(), "viewer {n}: {} rooms from room_vis, {} from the scan", new.len(), old.len());
+            for (i, (a, b)) in new.iter().zip(&old).enumerate() {
+                let fields: Vec<&String> = a.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| a[k.as_str()] != b[k.as_str()]).collect();
+                anyhow::ensure!(fields.is_empty(), "viewer {n}: room row {i} differs in {fields:?}");
+            }
+            rooms += new.len();
+        }
+        report.push(format!("room lists: {} viewers, {rooms} rooms, equal; room_vis {t_new:?}, scan {t_old:?}", viewers.len()));
+        let now = islandmail_core::now_millis();
+        let served = Served { me: String::new(), cutoff_ms: 0, now_ms: now, scope: None };
+        for (what, sv) in [("unserved", None), ("served", Some(&served))] {
+            let t = Instant::now();
+            let first = self.day_hashes_for(sv)?;
+            let t_first = t.elapsed();
+            let t = Instant::now();
+            let again = self.day_hashes_for(sv)?;
+            let t_again = t.elapsed();
+            let t = Instant::now();
+            let scan = self.day_hashes_scan(sv)?;
+            let t_scan = t.elapsed();
+            anyhow::ensure!(first == scan && again == scan, "{what} day hashes differ from the scan");
+            report.push(format!("{what} day hashes: {} days, equal; first {t_first:?}, cached {t_again:?}, scan {t_scan:?}", scan.len()));
+        }
+        let nodes = self.conn().prepare("SELECT node, json_group_array(DISTINCT a.value) FROM messages m, json_each(m.audience) a
+                                         WHERE node != '' GROUP BY node")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let (mut t_new, mut t_old) = (Duration::ZERO, Duration::ZERO);
+        for (n, (node, keys)) in nodes.iter().enumerate() {
+            let keys: Vec<String> = serde_json::from_str(keys)?;
+            let scoped = Served { me: String::new(), cutoff_ms: 0, now_ms: now, scope: Some(Served::scope_for(node, &keys[..keys.len().min(3)])) };
+            let t = Instant::now();
+            let new = self.day_hashes_for(Some(&scoped))?;
+            t_new += t.elapsed();
+            let t = Instant::now();
+            let old = self.day_hashes_scan(Some(&scoped))?;
+            t_old += t.elapsed();
+            anyhow::ensure!(new == old, "scoped day hashes for writer {n} differ from the scan");
+        }
+        report.push(format!("scoped day hashes: {} writers as scoped peers, equal; row_keys {t_new:?}, scan {t_old:?}", nodes.len()));
+        Ok(report.join("\n"))
     }
 
     /// The rooms (threads) with a message the viewer can see, latest first: thread, count, last row fields (the last
@@ -2915,64 +2983,13 @@ mod tests {
         Ok(())
     }
 
-    /// The room lists and day hashes of a copy of a real store (`ISLANDMAIL_EQUIV_STORE`: its mail.sqlite, beside its
-    /// key folder), for every agent with a certificate there, against the scans they replace. Run by hand on a copy,
-    /// never the live store: `cargo test -p islandmail-node -- --ignored real_store`.
+    /// `check_derived` on a copy of a real store (`ISLANDMAIL_EQUIV_STORE`: its mail.sqlite, beside its key folder).
+    /// Run by hand on a copy, never the live store: `cargo test -p islandmail-node -- --ignored real_store`.
     #[test]
     #[ignore]
     fn real_store_room_lists_and_day_hashes_match_the_scans() -> Result<()> {
-        let path = std::path::PathBuf::from(std::env::var("ISLANDMAIL_EQUIV_STORE")?);
-        let t0 = std::time::Instant::now();
-        let s = Store::open(&path)?;
-        println!("opened (fill included) in {:?}", t0.elapsed());
-        let viewers: Vec<Caller> = s.conn().prepare("SELECT c.key, c.lname, coalesce(n.sub, 'agent:' || c.lname) FROM certs c
-                                                     LEFT JOIN names n ON n.name = c.lname GROUP BY c.key")?
-            .query_map([], |r| Ok(Caller { key: r.get(0)?, name: r.get(1)?, sub: r.get(2)?, exp_ms: i64::MAX }))?
-            .collect::<rusqlite::Result<_>>()?;
-        let (mut t_new, mut t_old, mut rooms) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 0);
-        for v in &viewers {
-            let t = std::time::Instant::now();
-            let new = sorted_senders(s.room_rows(v, 500)?);
-            t_new += t.elapsed();
-            let t = std::time::Instant::now();
-            let old = sorted_senders(s.room_rows_scan(v, 500)?);
-            t_old += t.elapsed();
-            assert_eq!(new.len(), old.len(), "a viewer's room count differs");
-            // Mail stays out of the output: a mismatch names only which field of which row.
-            for (i, (a, b)) in new.iter().zip(&old).enumerate() {
-                let fields: Vec<&String> = a.as_object().unwrap().keys().filter(|k| a[k.as_str()] != b[k.as_str()]).collect();
-                assert!(fields.is_empty(), "row {i} of a viewer's room list differs in {fields:?}");
-            }
-            rooms += new.len();
-        }
-        println!("{} viewers, {rooms} rooms: room_vis {t_new:?}, scan {t_old:?}", viewers.len());
-        let now = islandmail_core::now_millis();
-        let served = Served { me: String::new(), cutoff_ms: 0, now_ms: now, scope: None };
-        for sv in [None, Some(&served)] {
-            let t = std::time::Instant::now();
-            let new = s.day_hashes_for(sv)?;
-            let tn = t.elapsed();
-            let t = std::time::Instant::now();
-            let new2 = s.day_hashes_for(sv)?;
-            let tc = t.elapsed();
-            let t = std::time::Instant::now();
-            let old = s.day_hashes_scan(sv)?;
-            println!("{} days: first {tn:?}, cached {tc:?}, scan {:?}", new.len(), t.elapsed());
-            assert!(new == old && new2 == old, "day hashes differ");
-        }
-        let nodes = s.conn().prepare("SELECT node, json_group_array(DISTINCT a.value) FROM messages m, json_each(m.audience) a
-                                      WHERE node != '' GROUP BY node")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        for (node, keys) in nodes {
-            let keys: Vec<String> = serde_json::from_str(&keys)?;
-            let scoped = Served { me: String::new(), cutoff_ms: 0, now_ms: now, scope: Some(Served::scope_for(&node, &keys[..keys.len().min(3)])) };
-            let t = std::time::Instant::now();
-            let new = s.day_hashes_for(Some(&scoped))?;
-            let tn = t.elapsed();
-            let t = std::time::Instant::now();
-            assert!(new == s.day_hashes_scan(Some(&scoped))?, "scoped day hashes differ");
-            println!("scoped: {tn:?} vs scan {:?}", t.elapsed());
-        }
+        let s = Store::open(&std::path::PathBuf::from(std::env::var("ISLANDMAIL_EQUIV_STORE")?))?;
+        println!("{}", s.check_derived()?);
         Ok(())
     }
 }

@@ -2795,7 +2795,9 @@ impl Node {
                     _ => room.to_string(),
                 };
                 let members: Vec<&String> = s.members.keys().collect();
-                let mut info = json!({ "id": room, "label": label, "kind": s.kind, "topic": s.topic, "creator": s.creator,
+                // A topic under the viewer's content rule is not shown to it (`Store::rule_matches`).
+                let topic = if self.store.rule_matches(who, &s.topic) { WITHHELD_TOPIC.to_string() } else { s.topic.clone() };
+                let mut info = json!({ "id": room, "label": label, "kind": s.kind, "topic": topic, "creator": s.creator,
                         "history": s.history.as_str(), "members": members, "former": s.former,
                         "member": s.is_member(&who.name), "created": s.created });
                 // Named a member by someone else and never posted here: not accepted. The creator vouches for the
@@ -2871,7 +2873,7 @@ impl Node {
     pub fn rooms(&self, who: &Caller) -> Result<Vec<Value>, ApiError> {
         let mut out = Vec::new();
         let mut rows = self.store.room_rows(who, 500)?;
-        self.store.screen_snippets(who, &mut rows, "seq")?;
+        self.store.screen_list(who, &mut rows, "seq", "room")?;
         for r in rows {
             let room = r["room"].as_str().unwrap_or("").to_string();
             let senders: Vec<String> = r["senders"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
@@ -2944,6 +2946,9 @@ pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str) -> Strin
     )
 }
 
+/// A room topic shown to a viewer whose content rule it falls under.
+pub const WITHHELD_TOPIC: &str = "[topic withheld by S's content rule]";
+
 /// One message as a push carries it to `viewer`: "ID THREAD HH:MMZ:" (the date only when not today, "to ..." only when
 /// it is addressed to more than the viewer), then the quoted text as in `format_message`. The host's wrapper around
 /// each push already names the signed sender and marks it as external content.
@@ -2956,7 +2961,8 @@ pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str) -> String
         _ => ts.clone(),
     };
     let me = norm(viewer);
-    let to = if r.recipient.split(',').map(|n| norm(n.trim())).all(|n| n.is_empty() || n == me) {
+    // A room post is addressed to its room ("room:THREAD"): the thread already says so.
+    let to = if r.recipient == format!("room:{}", r.thread) || r.recipient.split(',').map(|n| norm(n.trim())).all(|n| n.is_empty() || n == me) {
         String::new()
     } else {
         format!(" to {}", one_line(&r.recipient))

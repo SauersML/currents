@@ -371,8 +371,8 @@ impl Conn {
                     "protocolVersion": pv.unwrap_or_else(|| "2024-11-05".into()),
                     "capabilities": caps,
                     "serverInfo": { "name": "islandmail", "version": concat!("islandmail-node-", env!("CARGO_PKG_VERSION")) },
-                    // The untrusted-content notice once here, not on every pushed message (each one's header already
-                    // says "untrusted mail from", and the host wraps it as external content).
+                    // The untrusted-content notice once here, not on every pushed message (the host wraps each one as
+                    // external content, naming its signed sender).
                     "instructions": format!("{} {INSTRUCTIONS} You are {} ({}).", crate::node::UNTRUSTED, self.who.name, self.who.sub),
                 }));
             }
@@ -1148,6 +1148,50 @@ mod tests {
         }
         assert!(reads[1].contains("lunch at noon") && reads[4].contains("lunch at noon"), "non-matching mail reads as before");
         let _ = miss;
+    }
+
+    /// Neon's review of #156: the rule's own reach. Its default pattern covers serotypes, plurals and compound
+    /// names; a matching thread name, room topic or attachment never reaches the viewer either, nor does a search
+    /// hit on withheld text; and a room post's header does not repeat its room.
+    #[test]
+    fn a_content_rule_covers_names_threads_topics_files_and_search() {
+        let re = regex_automata::meta::Regex::new(crate::store::DEFAULT_WITHHOLD[0].1).unwrap();
+        for hit in ["AAV2 titers", "rAAV prep", "AAV9", "ssAAV", "the capsids", "viruses", "lentivirus", "adenovirus",
+                    "a retrovirus", "virions", "viral vector", "adeno-associated"] {
+            assert!(re.is_match(hit), "{hit}");
+        }
+        for miss in ["unavailable", "a saave", "virtual", "travis", "viralness"] {
+            assert!(!re.is_match(miss), "{miss}");
+        }
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        // A matching thread name: the row reads as withheld, the thread is named "withheld", the thread list leaves it out.
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "capsid-plan", "text": "see you at 3" })).unwrap();
+        let (rows, _) = node.store.query(&Query { after: Some(p.row.id - 1), ..Default::default() }, &hypha, PUSH_TEXT as i64).unwrap();
+        assert_eq!(rows[0].thread, crate::store::WITHHELD_THREAD);
+        assert!(rows[0].text.as_deref().unwrap().starts_with("[withheld from hypha"));
+        assert!(node.fmt_one(&rows[0], PUSH_TEXT, "hypha").find("capsid").is_none());
+        assert!(!node.store.thread_rows(&hypha, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"));
+        assert!(node.store.thread_rows(&who, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"), "others see it");
+        // Search: withheld text is no hit.
+        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "rAAV yields" })).unwrap();
+        let search = |v: &Caller| node.store.query(&Query { q: Some("yields".into()), ..Default::default() }, v, 1000).unwrap().0.len();
+        assert_eq!((search(&hypha), search(&who)), (0, 1));
+        // Attachments of withheld mail are not served to the viewer.
+        let f = node.upload(&who, "notes.txt", "text/plain", b"plain bytes").unwrap()["id"].as_str().unwrap().to_string();
+        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "virions attached", "files": [f] })).unwrap();
+        // (The test's hypha shares alice's key, so both see alice's own upload record; only alice gets the message's file.)
+        let (as_alice, as_hypha) = (node.store.find_files(&f, &who).unwrap().len(), node.store.find_files(&f, &hypha).unwrap().len());
+        assert_eq!(as_hypha + 1, as_alice, "the withheld message's attachment is not served to hypha");
+        // A room topic under the rule.
+        let (room, _) = node.new_room(&who, "lab", &[], "capsid work", false).unwrap();
+        assert_eq!(node.room_info(&hypha, &room, &[]).unwrap()["topic"], crate::node::WITHHELD_TOPIC);
+        assert_eq!(node.room_info(&who, &room, &[]).unwrap()["topic"], "capsid work");
+        // A room post's header names its thread once.
+        let post = node.room_send(&who, &room, json!({ "text": "hello lab" }), None).unwrap();
+        let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
+        assert!(!text.contains(" to room:"), "{text}");
     }
 
     #[test]

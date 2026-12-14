@@ -951,16 +951,29 @@ impl Store {
 
     /// Return rows in local-id order, at most `limit` (1000) or PAGE_CHARS of text, under the viewer's content rule.
     pub fn query(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool)> {
-        let (mut rows, more) = self.query_unscreened(q, viewer, text_cap)?;
+        self.query_upto(q, viewer, text_cap).map(|(rows, more, _)| (rows, more))
+    }
+
+    /// `query`, and how far it looked: every row up to that local id was considered, returned or not. A poller that
+    /// resumes after it does not read again the rows it may not see (others' mail, receipts), so a poll with nothing
+    /// new reads next to nothing.
+    pub fn query_upto(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool, i64)> {
+        let (mut rows, more, upto) = self.query_unscreened(q, viewer, text_cap)?;
         let withheld = self.screen_rows(viewer, &mut rows)?;
         // A search matched the text the viewer may not see: no hit, or the search would tell what it holds.
         if q.q.is_some() {
             rows.retain(|r| !withheld.contains(&r.id));
         }
-        Ok((rows, more))
+        Ok((rows, more, upto))
     }
 
-    fn query_unscreened(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool)> {
+    fn query_unscreened(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool, i64)> {
+        let db = self.db.lock().unwrap();
+        // The rows there are now: the query reads up to this id, so `upto` is exact even as rows arrive meanwhile.
+        let newest: i64 = db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
+        if q.latest.is_none() && q.after.is_some_and(|a| a >= newest) {
+            return Ok((vec![], false, newest));
+        }
         let mut wh = vec![visible_sql(viewer).to_string()];
         let mut args: Vec<Value> = vec![Value::Integer(text_cap), Value::Text(format!(",{},", norm(&viewer.name))),
                                         Value::Text(viewer.key.clone()), Value::Text(viewer.key.clone())];
@@ -975,6 +988,8 @@ impl Store {
             wh.push("id > ?".into());
             args.push(Value::Integer(a));
         }
+        wh.push("id <= ?".into());
+        args.push(Value::Integer(newest));
         if let Some(b) = q.before {
             wh.push("id < ?".into());
             args.push(Value::Integer(b));
@@ -1002,10 +1017,14 @@ impl Store {
             wh.join(" AND "),
             if q.latest.is_some() { "DESC" } else { "ASC" }
         );
-        let db = self.db.lock().unwrap();
         let mut st = db.prepare(&sql)?;
-        let rows = page(st.query_map(params_from_iter(args), read_row)?, limit.max(0) as usize, q.latest.is_some());
-        rows
+        let (rows, more) = page(st.query_map(params_from_iter(args), read_row)?, limit.max(0) as usize, q.latest.is_some())?;
+        // Read in id order up to `newest`, a cut-off page covers up to its last row; newest first, it covers to `newest`.
+        let upto = match rows.last() {
+            Some(r) if more && q.latest.is_none() => r.id,
+            _ => newest,
+        };
+        Ok((rows, more, upto))
     }
 
     pub fn thread_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
@@ -2865,6 +2884,32 @@ mod tests {
             r["senders"] = json!(v);
         }
         rows
+    }
+
+    /// A list says how far it looked (`query_upto`): past the rows its viewer may not see, to the newest row when it
+    /// returned everything, to its last row when cut off. Resumed after that, a poll with nothing new reads nothing.
+    #[test]
+    fn a_list_covers_the_rows_its_viewer_may_not_see() -> Result<()> {
+        let s = derived_store()?;
+        let who = |name: &str, key: &str| Caller { key: key.into(), name: name.into(), sub: format!("agent:{name}"), exp_ms: i64::MAX };
+        let (alice, bob) = (who("a.alice", "kA"), who("a.bob", "kB"));
+        let ts = "2026-12-01T10:00:00.000Z";
+        put_row(&s, "v1", ts, "t", "members", "mail", "a.carol", Some("for both"), None, &["kA", "kB"], None, "n")?;
+        for i in 0..5 {
+            put_row(&s, &format!("b{i}"), ts, "t", "private", "mail", "a.carol", Some("bob only"), Some(",a.bob,"), &["kB"], None, "n")?;
+        }
+        let newest = s.last_id()?;
+        let (rows, more, upto) = s.query_upto(&Query::default(), &alice, 100)?;
+        assert_eq!((rows.len(), more, upto), (1, false, newest), "alice sees one row, and the list looked at all six");
+        let after = Query { after: Some(upto), ..Default::default() };
+        let (rows, more, again) = s.query_upto(&after, &alice, 100)?;
+        assert!(rows.is_empty() && !more && again == newest, "resumed after upto: nothing to read");
+        let (rows, more, upto) = s.query_upto(&Query { limit: Some(2), ..Default::default() }, &bob, 100)?;
+        assert_eq!((rows.len(), more, upto), (2, true, rows[1].id), "a cut-off page covers up to its last row");
+        put_row(&s, "v2", ts, "t", "members", "mail", "a.carol", Some("new"), None, &["kA"], None, "n")?;
+        let (rows, _, upto) = s.query_upto(&after, &alice, 100)?;
+        assert_eq!((rows.len(), upto), (1, s.last_id()?));
+        Ok(())
     }
 
     /// The room list read from `room_vis` is the one a scan of every row gives (senders compared as sets), for every

@@ -402,6 +402,29 @@ def main():
         check("private: carol cannot see it on B", req("GET", pb, "/api/messages?thread=secret", token("B", "carol"))[1]["messages"] == [])
         check("private: carol cannot see it on A", req("GET", pa, "/api/messages?thread=secret", token("A", "carol"))[1]["messages"] == [])
         check("private: alice (sender) sees it on A", len(req("GET", pa, "/api/messages?thread=secret", token("A", "alice"))[1]["messages"]) == 1)
+
+        # Cheap polls: a list says how far it looked (upto), past rows the caller may not see, so a poller resumes after
+        # it instead of reading them again; wait=N holds an empty poll open until mail for the caller arrives.
+        secret_seq = req("GET", pb, "/api/messages?thread=secret", token("B", "bob"))[1]["messages"][0]["seq"]
+        st, r = req("GET", pb, "/api/messages?after=0&limit=50", token("B", "carol"))
+        check("a list's upto covers the rows its caller may not see", st == 200 and not r["more"] and r["upto"] >= secret_seq
+              and all(m["seq"] != secret_seq for m in r["messages"]), r.get("upto"))
+        upto = r["upto"]
+        t0 = time.time()
+        st, r = req("GET", pb, "/api/messages?after=%d&wait=2" % upto, token("B", "carol"))
+        check("an empty poll with wait= waits, then answers with nothing and the same upto",
+              st == 200 and r["messages"] == [] and r["upto"] >= upto and 1.5 <= time.time() - t0 < 10, "%.1fs %s" % (time.time() - t0, r))
+        held = {}
+        poller = threading.Thread(target=lambda: held.update(r=req("GET", pb, "/api/messages?after=%d&wait=20" % r["upto"], token("B", "carol"), timeout=40),
+                                                                 t=time.time()), daemon=True)
+        t0 = time.time()
+        poller.start()
+        time.sleep(1)
+        st, sent = req("POST", pa, "/api/messages", token("A", "alice"), {"to": "u.carol", "thread": "lp", "text": "long-poll hello", "mode": "private"})
+        poller.join(30)
+        got = held.get("r", (0, {}))[1].get("messages", [])
+        check("a held poll answers as soon as mail for its caller arrives", st == 201 and [m["text"] for m in got] == ["long-poll hello"]
+              and held["t"] - t0 < 15, "%.1fs %s" % (held.get("t", t0) - t0, got))
         st, raw = req("GET", pb, "/api/messages?thread=secret", token("B", "bob"))
         check("private: replicated row on B is marked mode private",
               raw["messages"] and raw["messages"][0]["mode"] == "private")

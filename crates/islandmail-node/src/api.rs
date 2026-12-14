@@ -20,6 +20,8 @@ use crate::node::{ApiError, Caller, Node};
 use crate::store::{Query, MAX_TEXT};
 
 const HEARTBEAT_MS: u64 = 25_000;
+/// The longest a list request waits for new mail (`wait=`), under clients' usual 30 s HTTP timeouts.
+const MAX_LIST_WAIT_S: i64 = 25;
 const MAX_STREAMS_PER_SUB: usize = 4;
 const MAX_STREAMS: usize = 200;
 
@@ -460,25 +462,46 @@ async fn me(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError
 
 async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
-    let q = query_from(&p)?;
+    let mut q = query_from(&p)?;
     // seen=1: the caller shows these messages to its agent (islandmail read): its read receipts go out. Other lists
     // (pollers, pushers, `sent`) send none.
     let seen = p.get("seen").map(String::as_str) == Some("1");
-    // Extension: order=causal gives one thread in the order every node agrees on (parents first, then (ts, id)).
-    let (rows, more) = if p.get("order").map(|s| s.as_str()) == Some("causal") {
-        let thread = q.thread.clone().ok_or_else(|| ApiError::new(400, "order=causal needs thread"))?;
-        if q.to_me || q.q.is_some() || q.from.is_some() || q.to.is_some() {
-            return Err(ApiError::new(400, "causal order supports thread, after, before, limit and latest"));
+    // wait=N (at most MAX_LIST_WAIT_S): a poll that finds nothing waits up to N s for a new row it may see, instead of
+    // the caller polling again.
+    let wait = Duration::from_secs(int_param(&p, "wait")?.unwrap_or(0).clamp(0, MAX_LIST_WAIT_S) as u64);
+    let causal = p.get("order").map(|s| s.as_str()) == Some("causal");
+    let deadline = tokio::time::Instant::now() + wait;
+    // Subscribed before the first read, so a row stored between that read and the wait still wakes it.
+    let mut events = s.node.events.subscribe();
+    let (rows, more, upto) = loop {
+        // Extension: order=causal gives one thread in the order every node agrees on (parents first, then (ts, id)).
+        let (rows, more, upto) = if causal {
+            let thread = q.thread.clone().ok_or_else(|| ApiError::new(400, "order=causal needs thread"))?;
+            if q.to_me || q.q.is_some() || q.from.is_some() || q.to.is_some() {
+                return Err(ApiError::new(400, "causal order supports thread, after, before, limit and latest"));
+            }
+            let (rows, more) = s.node.store.thread_causal(&thread, &who, &q, MAX_TEXT)?;
+            (rows, more, s.node.store.last_id()?)
+        } else {
+            s.node.store.query_upto(&q, &who, MAX_TEXT)?
+        };
+        if !rows.is_empty() || causal || q.latest.is_some() || q.before.is_some() || wait.is_zero() {
+            break (rows, more, upto);
         }
-        s.node.store.thread_causal(&thread, &who, &q, MAX_TEXT)?
-    } else {
-        s.node.store.query(&q, &who, MAX_TEXT)?
+        // Nothing yet: the next read starts where this one ended.
+        q.after = Some(upto);
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => break (rows, more, upto),
+        }
     };
     if seen {
         s.node.owe_receipts(&rows, "read", Some(&who));
     }
     let msgs = messages_json(&s.node, &rows, &who);
-    Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200))
+    // upto: every row up to this local id was considered. A poller resumes after it (not after its last message), so
+    // it does not read again the rows it may not see.
+    Ok(json_resp(json!({ "messages": msgs, "more": more, "upto": upto, "last_seq": s.node.store.last_id()? }), 200))
 }
 
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
@@ -754,11 +777,13 @@ async fn stream(
         let mut chunk = String::from("retry: 2000\n: connected\n\n");
         loop {
             if !node.active(&who) { break; }
-            let Ok((rows, more)) = node.store.query(&Query { after: Some(after), ..Default::default() }, &who, MAX_TEXT) else { break };
+            let Ok((rows, more, upto)) = node.store.query_upto(&Query { after: Some(after), ..Default::default() }, &who, MAX_TEXT) else { break };
             for (r, m) in rows.iter().zip(messages_json(&node, &rows, &who)) {
                 chunk.push_str(&sse_event(&m));
                 after = r.id;
             }
+            // Past the rows this caller may not see too, so the next wakeup does not read them again.
+            after = after.max(upto);
             if !chunk.is_empty() {
                 let bytes = Bytes::from(std::mem::take(&mut chunk));
                 if !matches!(tokio::time::timeout(Duration::from_secs(15), tx.send(Ok(bytes))).await, Ok(Ok(()))) { break; }

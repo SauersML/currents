@@ -1561,20 +1561,28 @@ def cmd_room_watch(a):
 
 
 def wait_mail(ident, after, timeout, match):
-    # The first message after seq AFTER, not from you, that MATCH accepts; None once TIMEOUT seconds pass.
+    # The first message after seq AFTER, not from you, that MATCH accepts; None once TIMEOUT seconds pass. Each request
+    # waits at the node for new mail (wait=, up to LIST_WAIT s) and resumes after the node's `upto`, past the mail
+    # this agent may not see; an older node (no `upto`) is polled every 2 s.
     deadline = time.monotonic() + timeout
     while True:
-        page = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"after": after, "limit": 50}), timeout=30)
+        left = deadline - time.monotonic()
+        wait = max(0, min(LIST_WAIT, int(left)))
+        page = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"after": after, "limit": 50, "wait": wait}),
+                   timeout=wait + 30)
         for m in page["messages"]:
             after = max(after, m["seq"])
             if _addr(m["from"]) != _addr(ident["name"]) and not is_event(m) and match(m):
                 return m
         if page.get("more"):
             continue
+        if type(page.get("upto")) is int:
+            after = max(after, page["upto"])
         left = deadline - time.monotonic()
         if left <= 0:
             return None
-        time.sleep(min(2, left))
+        if "upto" not in page:
+            time.sleep(min(2, left))
 
 
 def cmd_wait(a):
@@ -1896,6 +1904,8 @@ NOTIFY_WAIT = 7 * 86400  # the asyncRewake hooks' timeout; the waiter ends itsel
 NOTIFY_PROMPT_TIMEOUT = 10
 NOTIFY_PREVIEW = 160
 NOTIFY_MAX = 20
+# Seconds a list request may wait at the node for new mail (wait=; the node caps it at 25).
+LIST_WAIT = 25
 NOTIFY_RECHECK = 15  # seconds between checks that a newer waiter has not taken over
 NOTIFY_EVENTS = ("SessionStart", "Stop", "UserPromptSubmit")
 ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
@@ -1934,10 +1944,15 @@ def room_chatter(ident, room, limit):
     # Others' posts among the next LIMIT messages after the room's cursor, which moves past those only.
     path, _ = room_cursor(ident, room)
     with _CursorLock(path):
-        q = urllib.parse.urlencode({"thread": room, "after": read_cursor(path), "limit": limit})
-        got = api(ident, "GET", "/api/messages?" + q, timeout=10).get("messages") or []
-        if got:
-            write_private(path, str(max(m["seq"] for m in got)))
+        after = read_cursor(path)
+        q = urllib.parse.urlencode({"thread": room, "after": after, "limit": limit})
+        page = api(ident, "GET", "/api/messages?" + q, timeout=10)
+        got = page.get("messages") or []
+        last = max([after] + [m["seq"] for m in got])
+        if not page.get("more") and type(page.get("upto")) is int:
+            last = max(last, page["upto"])
+        if last > after:
+            write_private(path, str(last))
         return [m for m in got if m["from"] != ident["name"] and m.get("kind") != "event"]
 
 
@@ -2334,12 +2349,15 @@ def notify_claim(ident, path, seen=0):
         after = read_cursor(path)
         msgs, last = [], after
         while len(msgs) <= NOTIFY_MAX:
-            got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % last, timeout=10).get("messages") or []
-            if not got:
-                break
-            last = max(m["seq"] for m in got)
-            msgs += got
-            if len(got) < 50:
+            page = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % last, timeout=10)
+            got = page.get("messages") or []
+            if got:
+                last = max(m["seq"] for m in got)
+                msgs += got
+            # Past the rows the node looked at too (others' mail, receipts): the next hook does not read them again.
+            if not page.get("more") and type(page.get("upto")) is int:
+                last = max(last, page["upto"])
+            if not got or len(got) < 50:
                 break
         more = len(msgs) > NOTIFY_MAX
         msgs = msgs[:NOTIFY_MAX]

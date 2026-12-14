@@ -1180,10 +1180,11 @@ mod tests {
         assert_eq!((search(&hypha), search(&who)), (0, 1));
         // Attachments of withheld mail are not served to the viewer.
         let f = node.upload(&who, "notes.txt", "text/plain", b"plain bytes").unwrap()["id"].as_str().unwrap().to_string();
-        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "virions attached", "files": [f] })).unwrap();
-        // (The test's hypha shares alice's key, so both see alice's own upload record; only alice gets the message's file.)
-        let (as_alice, as_hypha) = (node.store.find_files(&f, &who).unwrap().len(), node.store.find_files(&f, &hypha).unwrap().len());
-        assert_eq!(as_hypha + 1, as_alice, "the withheld message's attachment is not served to hypha");
+        let sent_with = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "virions attached", "files": [f] })).unwrap();
+        // A message sends its attachments under new blob ids: the message's own file.
+        let mf = sent_with.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(node.store.find_files(&mf, &who).unwrap().len(), 1);
+        assert!(node.store.find_files(&mf, &hypha).unwrap().is_empty(), "the withheld message's attachment is not served to hypha");
         // A room topic under the rule.
         let (room, _) = node.new_room(&who, "lab", &[], "capsid work", false).unwrap();
         assert_eq!(node.room_info(&hypha, &room, &[]).unwrap()["topic"], crate::node::WITHHELD_TOPIC);

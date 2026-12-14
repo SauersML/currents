@@ -2886,6 +2886,12 @@ impl Node {
         Ok(out)
     }
 
+    /// One message as a push carries it (`format_message`), without the untrusted-content notice: an MCPL host is
+    /// given that once, in the server instructions.
+    pub fn fmt_one(&self, r: &Row, max_text: usize) -> String {
+        format_message(r, max_text, &self.opts.public_url, &self.host_name(&r.writer))
+    }
+
     /// Messages as an agent reads them: the untrusted-content notice once, then each message (`format_message`).
     pub fn fmt_all(&self, rows: &[Row], max_text: usize) -> String {
         let mut out = vec![UNTRUSTED.to_string()];

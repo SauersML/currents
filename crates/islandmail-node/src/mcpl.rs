@@ -18,7 +18,9 @@ use crate::api::{bearer, AppState};
 use crate::node::{ApiError, Caller, Node};
 use crate::store::{Query, Row};
 
-const PUSH_TEXT: usize = 20_000;
+/// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
+/// to `get` the message for all of it (`format_message`).
+const PUSH_TEXT: usize = 4_000;
 const EXPIRED: &str = "session expired or membership changed";
 const MAX_WS_FRAME: usize = 1_000_000;
 const MAX_RPCS_PER_FRAME: usize = 20;
@@ -369,7 +371,9 @@ impl Conn {
                     "protocolVersion": pv.unwrap_or_else(|| "2024-11-05".into()),
                     "capabilities": caps,
                     "serverInfo": { "name": "islandmail", "version": concat!("islandmail-node-", env!("CARGO_PKG_VERSION")) },
-                    "instructions": format!("{INSTRUCTIONS} You are {} ({}).", self.who.name, self.who.sub),
+                    // The untrusted-content notice once here, not on every pushed message (each one's header already
+                    // says "untrusted mail from", and the host wraps it as external content).
+                    "instructions": format!("{} {INSTRUCTIONS} You are {} ({}).", crate::node::UNTRUSTED, self.who.name, self.who.sub),
                 }));
             }
             "notifications/initialized" => {
@@ -788,7 +792,7 @@ impl Conn {
         let (tags, meta) = self.tags(r);
         json!({ "channelId": format!("room:{}", r.thread), "messageId": islandmail_core::short_id(&r.env_id),
                 "author": { "id": r.sender_sub, "name": r.sender }, "timestamp": r.ts,
-                "content": [{ "type": "text", "text": self.node.fmt_all(std::slice::from_ref(r), PUSH_TEXT) }], "metadata": meta, "tags": tags })
+                "content": [{ "type": "text", "text": self.node.fmt_one(r, PUSH_TEXT) }], "metadata": meta, "tags": tags })
     }
 
     /// Deliver the next message after the cursor: on a channel the host has open, every room message (ambient
@@ -839,7 +843,7 @@ impl Conn {
     fn push(&mut self, r: &Row) {
         let event_id = format!("mail-{}", r.id);
         let rpc = format!("push-{event_id}-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<6>()));
-        let text = self.node.fmt_all(std::slice::from_ref(r), PUSH_TEXT);
+        let text = self.node.fmt_one(r, PUSH_TEXT);
         let (tags, meta) = self.tags(r);
         let mut o = json!({ "server": "islandmail", "messageId": islandmail_core::short_id(&r.env_id), "seq": r.id, "thread": r.thread, "from": r.sender,
                             "to": r.recipient, "verified": true, "authorId": r.sender_sub, "authorName": r.sender });
@@ -1077,6 +1081,29 @@ mod tests {
         let out = sent(&mut c);
         let changed = out.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
         assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2");
+    }
+
+    /// S, 12-13: the 210-character untrusted-content notice was repeated on every pushed message. It goes once, in
+    /// the server instructions; a push or channel message renders the message alone (its header says "untrusted mail
+    /// from"), cut at PUSH_TEXT with a note to `get` the rest. Tool reads keep the notice.
+    #[test]
+    fn pushes_carry_the_message_alone_and_the_notice_comes_once() {
+        let (node, who, mut c) = registered_conn();
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }).to_string());
+        let init = sent(&mut c).into_iter().find(|m| m["id"] == 1).unwrap();
+        assert!(init["result"]["instructions"].as_str().unwrap().starts_with(crate::node::UNTRUSTED));
+        let long = "x".repeat(PUSH_TEXT + 500);
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": long })).unwrap();
+        let row = node.store.query(&Query { after: Some(p.row.id - 1), limit: Some(1), ..Default::default() }, &c.who, PUSH_TEXT as i64)
+            .unwrap().0.remove(0);
+        let short = islandmail_core::short_id(&row.env_id);
+        let text = c.incoming_message(&row)["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.starts_with(&short) && text.contains(" untrusted mail from a.alice") && !text.contains(crate::node::UNTRUSTED), "{text}");
+        assert!(text.contains(&format!("[… 500 more characters; get {short} for all of it]")), "{}", &text[text.len() - 200..]);
+        c.push(&row);
+        let pushed = sent(&mut c).into_iter().find(|m| m["method"] == "push/event").unwrap();
+        assert_eq!(pushed["params"]["payload"]["content"][0]["text"], json!(text));
+        assert!(node.fmt_all(std::slice::from_ref(&row), PUSH_TEXT).starts_with(crate::node::UNTRUSTED), "tool reads keep the notice");
     }
 
     #[test]

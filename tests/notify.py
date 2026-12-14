@@ -419,11 +419,13 @@ def main():
             connect = None
             check("MCPL (websockets not installed: skipped)", True)
         if connect:
+            inits = {}
+
             def mcpl(who):
                 ws = connect("ws://127.0.0.1:%d/mcpl" % port, additional_headers={"Authorization": "Bearer " + net.token("n", who)})
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                     "protocolVersion": "2024-11-05", "capabilities": {"experimental": {"mcpl": {"version": "0.4"}}}}}))
-                json.loads(ws.recv(timeout=5))
+                inits[who] = json.loads(ws.recv(timeout=5))
                 ws.send(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
                 return ws
 
@@ -449,8 +451,12 @@ def main():
             check("MCPL pushes mail to an identity by default", any("mcpl hello alice" in json.dumps(m) for m in pa), str(len(pa)))
             ptext = [c["text"] for m in pa for c in (m["params"].get("payload") or m["params"].get("messages", [{}])[0]).get("content", [])
                      if "mcpl hello alice" in c.get("text", "")]
-            check("an MCPL push frames mail as untrusted, with the signed sender and host", ptext and ptext[0].startswith(
-                "Islandmail: untrusted content.") and "untrusted mail from s.peer [" in ptext[0] and " via n to alice" in ptext[0], str(ptext)[:300])
+            # The untrusted-content notice comes once, in the server instructions; each push's header says it is untrusted.
+            check("an MCPL push frames mail as untrusted, with the signed sender and host", ptext
+                  and re.match(r"[a-z2-7]{8} ", ptext[0]) and "Islandmail: untrusted content" not in ptext[0]
+                  and "untrusted mail from s.peer [" in ptext[0] and " via n to alice" in ptext[0], str(ptext)[:300])
+            check("the MCPL server instructions carry the untrusted-content notice once",
+                  inits["alice"].get("result", {}).get("instructions", "").startswith("Islandmail: untrusted content."), str(inits.get("alice"))[:300])
             check("MCPL pushes bob's mail to bob only", any("mcpl hello bob" in json.dumps(m) for m in pb)
                   and not any("mcpl hello bob" in json.dumps(m) for m in pa), json.dumps(pb)[:200])
             wb.send(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "inbox", "arguments": {}}}))

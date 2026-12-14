@@ -792,7 +792,7 @@ impl Conn {
         let (tags, meta) = self.tags(r);
         json!({ "channelId": format!("room:{}", r.thread), "messageId": islandmail_core::short_id(&r.env_id),
                 "author": { "id": r.sender_sub, "name": r.sender }, "timestamp": r.ts,
-                "content": [{ "type": "text", "text": self.node.fmt_one(r, PUSH_TEXT) }], "metadata": meta, "tags": tags })
+                "content": [{ "type": "text", "text": self.node.fmt_one(r, PUSH_TEXT, &self.who.name) }], "metadata": meta, "tags": tags })
     }
 
     /// Deliver the next message after the cursor: on a channel the host has open, every room message (ambient
@@ -843,7 +843,7 @@ impl Conn {
     fn push(&mut self, r: &Row) {
         let event_id = format!("mail-{}", r.id);
         let rpc = format!("push-{event_id}-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<6>()));
-        let text = self.node.fmt_one(r, PUSH_TEXT);
+        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name);
         let (tags, meta) = self.tags(r);
         let mut o = json!({ "server": "islandmail", "messageId": islandmail_core::short_id(&r.env_id), "seq": r.id, "thread": r.thread, "from": r.sender,
                             "to": r.recipient, "verified": true, "authorId": r.sender_sub, "authorName": r.sender });
@@ -1098,12 +1098,56 @@ mod tests {
             .unwrap().0.remove(0);
         let short = islandmail_core::short_id(&row.env_id);
         let text = c.incoming_message(&row)["content"][0]["text"].as_str().unwrap().to_string();
-        assert!(text.starts_with(&short) && text.contains(" untrusted mail from a.alice") && !text.contains(crate::node::UNTRUSTED), "{text}");
+        // S, 12-14: the header is "ID THREAD HH:MMZ:" (and "to ..." when the mail is addressed to more than the agent);
+        // the host's wrapper already names the signed sender and marks it external.
+        let header = format!("{short} t {}Z to all:", &row.ts[11..16]);
+        assert!(text.starts_with(&format!("{header}\n> xxx")) && !text.contains("untrusted mail from")
+                && !text.contains(crate::node::UNTRUSTED), "{}", &text[..120]);
         assert!(text.contains(&format!("[… 500 more characters; get {short} for all of it]")), "{}", &text[text.len() - 200..]);
         c.push(&row);
         let pushed = sent(&mut c).into_iter().find(|m| m["method"] == "push/event").unwrap();
         assert_eq!(pushed["params"]["payload"]["content"][0]["text"], json!(text));
         assert!(node.fmt_all(std::slice::from_ref(&row), PUSH_TEXT).starts_with(crate::node::UNTRUSTED), "tool reads keep the notice");
+    }
+
+    /// S, 12-14: mail matching a viewer's content rule (config "withhold"; by default one for hypha) reaches that
+    /// viewer only as a stub, in pushes, channel messages and every read; other mail and other viewers are unchanged.
+    #[test]
+    fn a_viewer_under_a_content_rule_gets_only_a_stub() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let hit = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "new AAV capsid data" })).unwrap();
+        let miss = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "lunch at noon" })).unwrap();
+        // The same key read as hypha (the default rule's viewer) and as alice (no rule).
+        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        let stub = crate::store::withheld_stub("hypha", "a.alice", &hit.row.env_id);
+        let q = Query { after: Some(hit.row.id - 1), ..Default::default() };
+        let (rows, _) = node.store.query(&q, &hypha, PUSH_TEXT as i64).unwrap();
+        assert_eq!(rows[0].text.as_deref(), Some(stub.as_str()));
+        assert_eq!(rows[1].text.as_deref(), Some("lunch at noon"), "other mail is unchanged");
+        let (as_alice, _) = node.store.query(&q, &who, PUSH_TEXT as i64).unwrap();
+        assert_eq!(as_alice[0].text.as_deref(), Some("new AAV capsid data"), "other viewers are unaffected");
+        // Push, channel message and the tool reads.
+        let mut c = Conn::new(node.clone(), hypha.clone());
+        c.mcpl = true;
+        let incoming = c.incoming_message(&rows[0])["content"][0]["text"].as_str().unwrap().to_string();
+        c.push(&rows[0]);
+        let pushed = sent(&mut c).into_iter().find(|m| m["method"] == "push/event").unwrap();
+        let pushed = pushed["params"]["payload"]["content"][0]["text"].as_str().unwrap().to_string();
+        let short = islandmail_core::short_id(&hit.row.env_id);
+        let reads = ["inbox", "thread", "threads", "get", "search"].map(|t| {
+            let args = match t { "thread" => json!({ "thread": "t" }), "get" => json!({ "id": short }), "search" => json!({ "q": "lunch" }), _ => json!({}) };
+            c.call_tool(t, &args).map_err(|e| e.message).unwrap()
+        });
+        for (what, text) in [("channel message", &incoming), ("push", &pushed)].into_iter().chain(["inbox", "thread", "threads", "get"].iter().map(|t| *t).zip(reads.iter())) {
+            assert!(!text.to_lowercase().contains("capsid") && !text.contains("AAV"), "{what}: {text}");
+        }
+        for (what, text) in [("channel message", &incoming), ("push", &pushed), ("inbox", &reads[0]), ("thread", &reads[1]), ("get", &reads[3])] {
+            assert!(text.contains(&stub), "{what}: {text}");
+        }
+        assert!(reads[1].contains("lunch at noon") && reads[4].contains("lunch at noon"), "non-matching mail reads as before");
+        let _ = miss;
     }
 
     #[test]

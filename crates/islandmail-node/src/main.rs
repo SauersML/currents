@@ -140,6 +140,9 @@ async fn run(path: &Path) -> Result<()> {
         identities.len()
     );
     let store = store::Store::open(&cfg.data_dir.join("mail.sqlite"))?;
+    if let Some(rules) = &cfg.withhold {
+        store.set_withhold(rules)?;
+    }
     let (out_tx, out_rx) = tokio::sync::mpsc::channel(32);
     let opts = node::Opts {
         identities: std::sync::RwLock::new(identities),

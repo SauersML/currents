@@ -1845,6 +1845,7 @@ dependencies = [
  "islandmail-core",
  "libc",
  "noq-proto",
+ "regex-automata",
  "rusqlite",
  "rustls",
  "serde",

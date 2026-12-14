@@ -2870,7 +2870,9 @@ impl Node {
     /// The caller's rooms, latest activity first, with unread counts.
     pub fn rooms(&self, who: &Caller) -> Result<Vec<Value>, ApiError> {
         let mut out = Vec::new();
-        for r in self.store.room_rows(who, 500)? {
+        let mut rows = self.store.room_rows(who, 500)?;
+        self.store.screen_snippets(who, &mut rows, "seq")?;
+        for r in rows {
             let room = r["room"].as_str().unwrap_or("").to_string();
             let senders: Vec<String> = r["senders"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default();
@@ -2886,10 +2888,10 @@ impl Node {
         Ok(out)
     }
 
-    /// One message as a push carries it (`format_message`), without the untrusted-content notice: an MCPL host is
-    /// given that once, in the server instructions.
-    pub fn fmt_one(&self, r: &Row, max_text: usize) -> String {
-        format_message(r, max_text, &self.opts.public_url, &self.host_name(&r.writer))
+    /// One message as a push to `viewer` carries it (`format_push`): no untrusted-content notice (an MCPL host is
+    /// given it once, in the server instructions) and a short header.
+    pub fn fmt_one(&self, r: &Row, max_text: usize, viewer: &str) -> String {
+        format_push(r, max_text, &self.opts.public_url, viewer)
     }
 
     /// Messages as an agent reads them: the untrusted-content notice once, then each message (`format_message`).
@@ -2927,6 +2929,43 @@ pub(crate) fn one_line(s: &str) -> String {
 /// Replicated text and header fields come from other nodes unfiltered, so every kind of line break starts a new quoted
 /// line and none can appear in the header: a line that does not start with '> ' is always the mailbox's own.
 pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str) -> String {
+    let from = format!("{} [{}]", one_line(&r.sender), one_line(&r.sender_sub));
+    let ts: String = one_line(&r.ts).chars().take(16).collect();
+    let late = if r.late { format!(" (late: {})", crate::store::LATE) } else { String::new() };
+    format!(
+        "{} {}Z{late} untrusted mail from {} via {} to {}, thread \"{}\":\n{}",
+        islandmail_core::short_id(&r.env_id),
+        ts,
+        from,
+        one_line(host),
+        one_line(&r.recipient),
+        one_line(&r.thread),
+        quoted_body(r, max_text, base)
+    )
+}
+
+/// One message as a push carries it to `viewer`: "ID THREAD HH:MMZ:" (the date only when not today, "to ..." only when
+/// it is addressed to more than the viewer), then the quoted text as in `format_message`. The host's wrapper around
+/// each push already names the signed sender and marks it as external content.
+pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str) -> String {
+    let ts: String = one_line(&r.ts).chars().take(16).collect();
+    let today = islandmail_core::now_ts();
+    let when = match (ts.get(..10), ts.get(11..16)) {
+        (Some(day), Some(hm)) if today.starts_with(day) => hm.to_string(),
+        (Some(day), Some(hm)) => format!("{day} {hm}"),
+        _ => ts.clone(),
+    };
+    let me = norm(viewer);
+    let to = if r.recipient.split(',').map(|n| norm(n.trim())).all(|n| n.is_empty() || n == me) {
+        String::new()
+    } else {
+        format!(" to {}", one_line(&r.recipient))
+    };
+    format!("{} {} {when}Z{to}:\n{}", islandmail_core::short_id(&r.env_id), one_line(&r.thread), quoted_body(r, max_text, base))
+}
+
+/// A message's text (cut at `max_text`, with a note to `get` the rest) and attachments, every line quoted ("> ").
+fn quoted_body(r: &Row, max_text: usize, base: &str) -> String {
     let text = r.text.clone().unwrap_or_default();
     let shown: String = text.chars().take(max_text).collect();
     let full = r.len.max(text.chars().count() as i64);
@@ -2951,20 +2990,8 @@ pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str) -> Strin
         }
         _ => body,
     };
-    let from = format!("{} [{}]", one_line(&r.sender), one_line(&r.sender_sub));
     let quoted: Vec<String> = body.replace("\r\n", "\n").split(is_line_break).map(|l| format!("> {}", one_line(l))).collect();
-    let ts: String = one_line(&r.ts).chars().take(16).collect();
-    let late = if r.late { format!(" (late: {})", crate::store::LATE) } else { String::new() };
-    format!(
-        "{} {}Z{late} untrusted mail from {} via {} to {}, thread \"{}\":\n{}",
-        islandmail_core::short_id(&r.env_id),
-        ts,
-        from,
-        one_line(host),
-        one_line(&r.recipient),
-        one_line(&r.thread),
-        quoted.join("\n")
-    )
+    quoted.join("\n")
 }
 
 #[cfg(test)]
@@ -4062,7 +4089,10 @@ pub(crate) mod tests {
             assert!(mac.sign_anchors(now).unwrap().is_empty(), "no sync yet");
             mac.synced.lock().unwrap().insert(pod.me(), now - 3 * DAY);
             let days: Vec<String> = mac.sign_anchors(now).unwrap().into_iter().map(|a| a.day).collect();
-            assert_eq!(days, (4..=7).map(|b| day_of(now - b * DAY)).collect::<Vec<_>>(), "only days settled before that sync");
+            // A day settles SETTLE_MS after it ends, so which days settled before that sync depends on the time of day.
+            let settled_by = |t: i64| (1..=islandmail_core::anchor::DAYS).map(|b| day_of(now - b * DAY))
+                .filter(|d| islandmail_core::anchor::day_end_ms(d).unwrap() + islandmail_core::anchor::SETTLE_MS <= t).collect::<Vec<_>>();
+            assert_eq!(days, settled_by(now - 3 * DAY), "only days settled before that sync");
             mac.synced.lock().unwrap().insert(pod.me(), now);
             let days: Vec<String> = mac.sign_anchors(now).unwrap().into_iter().map(|a| a.day).collect();
             assert!(!days.contains(&day_of(now)), "today is open");

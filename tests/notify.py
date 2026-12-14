@@ -451,10 +451,11 @@ def main():
             check("MCPL pushes mail to an identity by default", any("mcpl hello alice" in json.dumps(m) for m in pa), str(len(pa)))
             ptext = [c["text"] for m in pa for c in (m["params"].get("payload") or m["params"].get("messages", [{}])[0]).get("content", [])
                      if "mcpl hello alice" in c.get("text", "")]
-            # The untrusted-content notice comes once, in the server instructions; each push's header says it is untrusted.
-            check("an MCPL push frames mail as untrusted, with the signed sender and host", ptext
-                  and re.match(r"[a-z2-7]{8} ", ptext[0]) and "Islandmail: untrusted content" not in ptext[0]
-                  and "untrusted mail from s.peer [" in ptext[0] and " via n to alice" in ptext[0], str(ptext)[:300])
+            # The untrusted-content notice comes once, in the server instructions; a push carries "ID THREAD HH:MMZ:"
+            # (no "to" when the mail is for this agent alone), then the quoted text. The host's wrapper names the sender.
+            check("an MCPL push carries a short header and the quoted text", ptext
+                  and re.match(r"[a-z2-7]{8} mcpl \d\d:\d\dZ:\n> mcpl hello alice", ptext[0])
+                  and "Islandmail: untrusted content" not in ptext[0] and "untrusted mail from" not in ptext[0], str(ptext)[:300])
             check("the MCPL server instructions carry the untrusted-content notice once",
                   inits["alice"].get("result", {}).get("instructions", "").startswith("Islandmail: untrusted content."), str(inits.get("alice"))[:300])
             check("MCPL pushes bob's mail to bob only", any("mcpl hello bob" in json.dumps(m) for m in pb)

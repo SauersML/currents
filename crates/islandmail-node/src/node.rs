@@ -161,6 +161,9 @@ pub struct Opts {
     /// The node's data_dir: replaced keys of held identities are kept in its retired-identities folder (none in unit
     /// tests unless set).
     pub data_dir: Option<std::path::PathBuf>,
+    /// Tests: every hold ("delay_s") is this many ms (capped at the hold asked for) instead of a random 0..=delay.
+    #[cfg(test)]
+    pub fixed_hold_ms: Option<i64>,
 }
 
 /// A file reference {id, name, type, size, key} and the plaintext, when the blob is on this node.
@@ -1149,6 +1152,11 @@ impl Node {
         };
         let hold_ms = if delay_s == 0 { 0 } else {
             (u64::from_le_bytes(islandmail_core::random_bytes::<8>()) % (delay_s * 1000 + 1)) as i64
+        };
+        #[cfg(test)]
+        let hold_ms = match self.opts.fixed_hold_ms {
+            Some(h) if delay_s > 0 => h.min(delay_s as i64 * 1000),
+            _ => hold_ms,
         };
         // Never dated before what this node wrote earlier, so nothing that follows a held message (its receipts,
         // a vouch, the next post) shows it early.
@@ -4681,10 +4689,11 @@ pub(crate) mod tests {
         // A room post takes delay_s, and what this node writes after a held message is not dated before it.
         mac.opts.send_delay_s = 0;
         mac.new_room(&bob, "plan", &["dana".to_string()], "", false).unwrap();
-        let held = loop {
-            let p = mac.room_send(&bob, "h.bob/plan", json!({ "text": "later", "delay_s": 300 }), None).unwrap();
-            if p.row.ts > soon() { break p; }
-        };
+        // A fixed hold, not a random one: retrying until a random hold came out long enough could run into the
+        // 120 messages an hour rate limit on a slow machine.
+        mac.opts.fixed_hold_ms = Some(120_000);
+        let held = mac.room_send(&bob, "h.bob/plan", json!({ "text": "later", "delay_s": 300 }), None).unwrap();
+        assert!(held.row.ts > soon(), "the room post is held");
         let next = mac.room_send(&bob, "h.bob/plan", json!({ "text": "now" }), None).unwrap();
         assert!(next.row.ts >= held.row.ts);
     }

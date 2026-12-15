@@ -1175,7 +1175,8 @@ def pi():
         assert line(b) == {"type": "state", "state": "owner"}
         e_seq = post("private words", "eeee5555")
         ev = line(a)
-        assert ev == {"type": "state", "state": "standby", "detail": "pid %d" % b.pid}, ev
+        # The pid in b's slot file: on Windows a venv's python.exe starts the interpreter as a child, so b.pid is not it.
+        assert ev == {"type": "state", "state": "standby", "detail": "pid %d" % im.waiter_pid("t.alice", "pi")}, ev
         ev = line(b)
         assert ev["ids"] == ["eeee5555"] and "private words" not in ev["text"] and "begins" not in ev["text"] \
             and "eeee5555 from t.bob" in ev["text"], ev

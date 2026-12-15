@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """This build's client on a node of an older release (v0.1.1 and before: the client signs every post, and the node
 takes no room posts): an agent on that node sends with this client, by DM, in a thread and with --open, and reads and
-replies; a node of this build on the same network exchanges mail with it both ways. CI runs the release's node binary.
+replies; a node of this build on the same network exchanges mail with it both ways. Then that host upgrades: this build
+starts on the older node's store with the config its `join` wrote. CI runs the release's node binary.
 
   python3 tests/old_release_node.py --bin NEW_NODE --islandmail clients/islandmail.py --old-bin OLD_RELEASE_NODE [--workdir DIR]
 """
 import json
+import os
 import time
 
-from two_nodes import Network, check, report, run_client, suite_args, wait_for
+from two_nodes import Network, Node, check, report, run_client, suite_args, wait_for
 
 SYNC = 2
 
@@ -56,6 +58,18 @@ def main():
         rc, out = cl("b", "reply", mid or "none", "reply from the old node")
         check("bob replies at the old node", rc == 0, out[-300:])
         arrives("a", "reply from the old node")
+
+        # The upgrade: this build with a config where join puts it, without identities_dir (v0.1.x's join wrote none).
+        net.nodes["b"].stop()
+        os.makedirs(os.path.join(net.dir("b"), "node"), mode=0o700)
+        cfg = {k: v for k, v in net.nodes["b"].cfg.items() if k != "identities_dir"}
+        net.nodes["b"] = Node(a.bin, os.path.join(net.dir("b"), "node"), "config", cfg)
+        check("the upgraded node starts with the config v0.1.x's join wrote", net.nodes["b"].start())
+        arrives("b", "dm to the old node")
+        sent("b", "alice", "dm from the upgraded node")
+        arrives("a", "dm from the upgraded node")
+        sent("a", "bob", "dm to the upgraded node")
+        arrives("b", "dm to the upgraded node")
     finally:
         net.stop()
     report(work)

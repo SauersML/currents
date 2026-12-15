@@ -101,9 +101,11 @@ fn build() -> World {
     // scoped peer everything it is served and nothing hidden.
     let (mut full, mut scoped) = (String::new(), String::new());
     for f in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/seeds/sync_request")).unwrap() {
-        let seed = std::fs::read(f.unwrap().path()).unwrap();
-        full += &w.ask(&b, &seed).unwrap();
-        scoped += &w.ask(&c, &seed).unwrap();
+        let path = f.unwrap().path();
+        let seed = std::fs::read(&path).unwrap();
+        for (peer, answers) in [(&b, &mut full), (&c, &mut scoped)] {
+            *answers += &w.ask(peer, &seed).unwrap_or_else(|| panic!("{path:?} is not a valid request"));
+        }
     }
     for h in &w.hidden {
         assert!(full.contains(h), "a full peer is not served {h}");

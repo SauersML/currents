@@ -257,6 +257,7 @@ jobs:
       - name: Assemble
         run: |
           mkdir dist
+          cp install.sh install.ps1 join.sh dist/
           cp artifacts/islandmail-node-x86_64-unknown-linux-gnu/islandmail-node dist/islandmail-node-x86_64-linux
           cp artifacts/islandmail-node-aarch64-unknown-linux-gnu/islandmail-node dist/islandmail-node-aarch64-linux
           cp artifacts/islandmail-node-aarch64-apple-darwin/islandmail-node dist/islandmail-node-aarch64-macos

@@ -653,7 +653,7 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
 /// POST /api/invites/open {ts, sig}: the invites of this node still open (unspent, unexpired, not revoked).
 pub fn open_invites(node: &Node, body: &Value) -> Result<Value, ApiError> {
     operator(node, body, "invites", "")?;
-    let db = node.store.conn();
+    let db = node.store.read();
     let mut st = db.prepare("SELECT name, room, from_, exp, for_key FROM join_invites
                              WHERE spent_by IS NULL AND exp > ? ORDER BY exp")?;
     let rows = st.query_map([now_millis()], |x| Ok(json!({ "name": x.get::<_, String>(0)?, "room": x.get::<_, String>(1)?,
@@ -701,7 +701,7 @@ pub const MAX_JOIN_REQUEST: usize = 1024;
 /// Whether `req` is a well-signed reply naming the nonce of an unspent, unexpired invite of this node.
 fn names_open_invite(node: &Node, req: &[u8]) -> bool {
     let Some(r) = std::str::from_utf8(req).ok().and_then(|r| read_reply(r).ok()) else { return false };
-    node.store.conn().query_row("SELECT 1 FROM join_invites WHERE nonce = ? AND spent_by IS NULL AND exp > ?",
+    node.store.read().query_row("SELECT 1 FROM join_invites WHERE nonce = ? AND spent_by IS NULL AND exp > ?",
                                 rusqlite::params![b64u(&r.nonce), now_millis()], |_| Ok(())).is_ok()
 }
 
@@ -726,7 +726,7 @@ pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
 
 /// GET /api/invites/joined: nodes that joined with an invite `from` this agent, not yet seen by it.
 pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
-    let db = node.store.conn();
+    let db = node.store.read();
     let mut st = db.prepare("SELECT nonce, name, room, spent_by, spent_ms FROM join_invites
                              WHERE spent_by IS NOT NULL AND told = 0 AND lower(from_) = lower(?) ORDER BY spent_ms")?;
     let rows = st.query_map([from], |x| Ok(json!({ "nonce": x.get::<_, String>(0)?, "name": x.get::<_, String>(1)?,
@@ -739,7 +739,7 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
 /// grants as that agent, as its client would, and marks the join seen. Others wait for the agent's own client.
 pub fn complete_held(node: &Node) {
     let rows: Vec<(String, String, String, String)> = {
-        let db = node.store.conn();
+        let db = node.store.read();
         let Ok(mut st) = db.prepare("SELECT nonce, name, room, from_ FROM join_invites
                                      WHERE spent_by IS NOT NULL AND told = 0 AND room != '' AND from_ != ''") else { return };
         st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))

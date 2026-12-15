@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, owner TEXT NOT NULL, na
   size INTEGER NOT NULL, key TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_day ON messages (day, env_id);
 CREATE INDEX IF NOT EXISTS messages_sender ON messages (sender_sub, ts);
--- The few rows that carry attachments: what names an attachment is found among these (`NAMING`), not in every row.
+-- The few rows that carry attachments (`NAMING`).
 CREATE INDEX IF NOT EXISTS messages_blobs ON messages (blobs) WHERE blobs != '[]';
 CREATE TABLE IF NOT EXISTS certs (node TEXT NOT NULL, key TEXT NOT NULL, lname TEXT NOT NULL, json TEXT NOT NULL,
   PRIMARY KEY (node, key));
@@ -205,14 +205,12 @@ CREATE VIEW replicated AS SELECT messages.*, e.env FROM messages LEFT JOIN envel
 
 const STORE_VERSION: i64 = islandmail_core::versions::STORE;
 
-/// The messages `m` naming attachment `b.value`, by the index of rows that carry any.
+/// Each message `m` and attachment id `b.value` it names, without reading the many rows that name none.
 const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b WHERE m.blobs != '[]'";
 
 /// Read-only connections (`Store::read`).
 const READERS: usize = 4;
-/// Pages in the WAL from which it is copied back into the store (`Checkpointer`): SQLite's own default.
-const CHECKPOINT_PAGES: i32 = 1000;
-/// Rows dropped in one transaction (`Store::prune_sealed`), and the pause that lets waiting writers in between two.
+/// Rows dropped in one transaction (`Store::prune_sealed`), and the pause that lets waiting writers in after each.
 const PRUNE_ROWS: usize = 200;
 const PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -371,14 +369,12 @@ pub struct Query {
     pub q: Option<String>,
 }
 
-/// Fields drop in this order: the readers, the writer (which ends the checkpointer's thread), then the process lock.
 pub struct Store {
-    /// Connections for methods that only read (`read`). A read sees the last commit (WAL) and neither waits for a
-    /// write, however large, nor holds one up.
+    /// For methods that only read (`read`): in WAL mode a read sees the last commit, and neither waits for a write nor
+    /// holds one up. Dropped before the writer, which then folds the WAL into the store as it closes.
     readers: Vec<Mutex<Connection>>,
-    /// The one connection that writes.
+    /// The one connection that writes (`conn`).
     db: Mutex<Connection>,
-    _checkpointer: Checkpointer,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -390,40 +386,6 @@ pub struct Store {
     /// attachment names match is shown to that viewer only as a stub (`withheld_stub`).
     withhold: std::sync::RwLock<Vec<(String, regex_automata::meta::Regex)>>,
     _exclusive: std::fs::File,
-}
-
-/// Copies the WAL back into the store on a thread and connection of its own. SQLite otherwise does it inside whichever
-/// commit fills the WAL, so that writer rewrites and syncs all those pages while every other one waits.
-struct Checkpointer(Option<std::thread::JoinHandle<()>>);
-
-impl Checkpointer {
-    /// `own` checkpoints whenever a commit of `writer` leaves the WAL at CHECKPOINT_PAGES or more, until `writer` closes.
-    fn start(writer: &mut Connection, own: Connection) -> Result<Checkpointer> {
-        let (full, wait) = std::sync::mpsc::sync_channel::<()>(1);
-        writer.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, pages: i32| {
-            if pages >= CHECKPOINT_PAGES {
-                let _ = full.try_send(()); // one is already due
-            }
-            Ok(())
-        }))?;
-        let thread = std::thread::Builder::new().name("checkpoint".into()).spawn(move || {
-            while wait.recv().is_ok() {
-                // PASSIVE waits for no reader or writer; what it could not copy, the next one does.
-                if let Err(e) = own.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())) {
-                    tracing::warn!("store checkpoint: {e}");
-                }
-            }
-        })?;
-        Ok(Checkpointer(Some(thread)))
-    }
-}
-
-impl Drop for Checkpointer {
-    fn drop(&mut self) {
-        if let Some(t) = self.0.take() {
-            let _ = t.join();
-        }
-    }
 }
 
 /// The content rule a node applies until its config says otherwise (config "withhold"; `{}` turns it off).
@@ -663,6 +625,7 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let full = plain_absolute(path)?;
         let mut db = open_keyed(&full, flags, &keys)?;
+        // CACHE_MB of decrypted pages while the store is brought up to date below; then `set_cache_mb`.
         db.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; \
                                    PRAGMA cache_size=-{}", CACHE_MB * 1024))?;
         let empty = !db.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
@@ -721,40 +684,40 @@ impl Store {
         }
         crate::invite::init(&db)?;
         let readers = (0..READERS).map(|_| {
-            let r = connect(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW, &keys)?;
+            let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+            set_key(&r, &keys)?;
+            r.execute_batch("PRAGMA trusted_schema=OFF")?;
             add_functions(&r, &aliases, &consent)?;
             Ok(Mutex::new(r))
         }).collect::<Result<Vec<_>>>()?;
-        let checkpointer = Checkpointer::start(&mut db, connect(&full, flags, &keys)?)?;
-        let store = Store { readers, db: Mutex::new(db), _checkpointer: checkpointer, ck_key, consent, aliases,
-                            withhold: Default::default(), _exclusive: exclusive };
+        let store = Store { readers, db: Mutex::new(db), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
     }
 
-    /// Keep `mb` MiB of decrypted pages in memory (config "cache_mb") for the reader used first, and an eighth of that
-    /// for each other connection. Until the config says otherwise, CACHE_MB.
+    /// Keep `mb` MiB of decrypted pages in memory (config "cache_mb"), an equal share for each connection.
     pub fn set_cache_mb(&self, mb: u64) -> Result<()> {
-        let kib = mb.clamp(2, 1 << 20) * 1024;
-        for (i, db) in self.readers.iter().chain([&self.db]).enumerate() {
-            db.lock().unwrap().execute_batch(&format!("PRAGMA cache_size=-{}", if i == 0 { kib } else { kib / 8 }))?;
+        let kib = mb.clamp(2, 1 << 20) * 1024 / (READERS as u64 + 1);
+        for db in self.readers.iter().chain([&self.db]) {
+            db.lock().unwrap().execute_batch(&format!("PRAGMA cache_size=-{kib}"))?;
         }
         Ok(())
     }
 
-    /// A connection to read with: the first one free or, with all of them busy, the last once it is.
+    /// A connection to read with: the first free one or, when all are busy, the last once it is free.
     pub(crate) fn read(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.readers.iter().find_map(|r| r.try_lock().ok()).unwrap_or_else(|| self.readers[READERS - 1].lock().unwrap())
     }
 
+    /// The connection to write with.
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap()
     }
 
     /// A data directory belongs to one node and network. Keep the last accepted local revision across restarts.
     pub fn bind_roster(&self, key: &islandmail_core::keys::PublicKey, list: &islandmail_core::MemberList) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let node = islandmail_core::keys::fmt_key(key);
         let current = tx.query_row("SELECT node, roster FROM local_trust WHERE id=1", [],
@@ -781,40 +744,37 @@ impl Store {
 
     /// Drops envelopes this node cannot open (sealed rows: mail for other hosts) written and received before
     /// `cutoff_ms`, keeping only their ids (`pruned`), and the attachment blobs no remaining message or upload names.
-    /// Sealed rows a key grant names stay. Returns how many envelopes went. They go PRUNE_ROWS at a time, and those with
-    /// attachments one at a time, each batch a transaction of its own: a store with weeks of others' mail to drop
-    /// stays usable meanwhile, and a crash leaves the rest for the next pass.
+    /// Sealed rows a key grant names stay. Returns how many envelopes went. Each batch, at most PRUNE_ROWS and at most
+    /// one with attachments (they can be large), is its own transaction, so other writers get in between.
     pub fn prune_sealed(&self, cutoff_ms: i64) -> Result<usize> {
         let cutoff_ts = islandmail_core::ts_from_millis(cutoff_ms);
         let old = "mode = 'sealed' AND text IS NULL AND ts < ?1 AND received < ?2
                    AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id)";
-        let rows: Vec<(i64, bool)> = self.read().prepare(&format!("SELECT id, blobs != '[]' FROM messages WHERE {old}"))?
+        let rows: Vec<(i64, bool)> = self.read().prepare(&format!("SELECT id, blobs != '[]' FROM messages WHERE {old} ORDER BY id"))?
             .query_map(params![cutoff_ts, cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        let of = |attached: bool| rows.iter().filter(|r| r.1 == attached).map(|r| r.0).collect::<Vec<_>>();
-        let (plain, attached) = (of(false), of(true));
         let mut n = 0;
-        for (i, ids) in plain.chunks(PRUNE_ROWS).chain(attached.chunks(1)).enumerate() {
-            if i > 0 {
-                std::thread::sleep(PRUNE_PAUSE);
-            }
-            let ids = serde_json::to_string(ids)?;
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction()?;
-            // Checked again: a key grant may have come for one since.
-            let these = format!("FROM messages WHERE messages.id IN (SELECT value FROM json_each(?3)) AND {old}");
+        for batch in rows.split_inclusive(|r| r.1).flat_map(|run| run.chunks(PRUNE_ROWS)) {
+            let ids = serde_json::to_string(&batch.iter().map(|r| r.0).collect::<Vec<_>>())?;
+            // `old` again: a key grant may have come for one since.
+            let these = format!("FROM messages WHERE id IN (SELECT value FROM json_each(?3)) AND {old}");
             let args = params![cutoff_ts, cutoff_ms, ids];
-            let blobs: Vec<String> = tx.prepare(&format!("SELECT DISTINCT b.value FROM json_each(?3) i JOIN messages ON messages.id = i.value,
-                                                          json_each(messages.blobs) b WHERE {old}"))?
-                .query_map(args, |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut db = self.conn();
+            let tx = db.transaction()?;
             tx.execute(&format!("INSERT OR IGNORE INTO pruned (env_id, day) SELECT env_id, day {these}"), args)?;
-            n += tx.execute(&format!("DELETE {these}"), args)?;
-            for id in blobs {
-                for t in ["blobs", "pending_blobs"] {
-                    tx.execute(&format!("DELETE FROM {t} WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM {NAMING} AND b.value = ?1)
-                                         AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.id = ?1)"), [&id])?;
+            let gone: Vec<String> = tx.prepare(&format!("DELETE {these} RETURNING blobs"))?
+                .query_map(args, |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            n += gone.len();
+            for blobs in &gone {
+                for id in serde_json::from_str::<Vec<String>>(blobs)? {
+                    for t in ["blobs", "pending_blobs"] {
+                        tx.execute(&format!("DELETE FROM {t} WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM {NAMING} AND b.value = ?1)
+                                             AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.id = ?1)"), [&id])?;
+                    }
                 }
             }
             tx.commit()?;
+            drop(db);
+            std::thread::sleep(PRUNE_PAUSE);
         }
         Ok(n)
     }
@@ -839,8 +799,8 @@ impl Store {
         extra: &Extra,
     ) -> Result<Option<Row>> {
         let json = serde_json::to_string(env)?;
-        let mut db = self.db.lock().unwrap();
-        // One transaction: no reader (or crash) finds a row without its envelope, and one sync instead of two.
+        let mut db = self.conn();
+        // One transaction: no reader, and no crash, finds a row without its envelope.
         let tx = db.transaction()?;
         // A row this node cannot open keeps only what the wire shows (time, size, writer): no sender, thread or text.
         let Some(Read { header: h, v, ck }) = read else {
@@ -911,7 +871,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn set_raw_ck(&self, env_id: &str, ck: Option<&str>) -> Result<()> {
-        self.db.lock().unwrap().execute("UPDATE messages SET ck = ? WHERE env_id = ?", params![ck, env_id])?;
+        self.conn().execute("UPDATE messages SET ck = ? WHERE env_id = ?", params![ck, env_id])?;
         Ok(())
     }
 
@@ -926,7 +886,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn set_received(&self, env_id: &str, ms: i64) -> Result<()> {
-        self.db.lock().unwrap().execute("UPDATE messages SET received = ? WHERE env_id = ?", params![ms, env_id])?;
+        self.conn().execute("UPDATE messages SET received = ? WHERE env_id = ?", params![ms, env_id])?;
         Ok(())
     }
 
@@ -1202,7 +1162,7 @@ impl Store {
         // later, so the days before today hash every id: those come from `day_hash_cache`. Unserved, every day does.
         let (me, now) = served.map_or((String::new(), "~".into()), |s| (s.me.clone(), islandmail_core::ts_from_millis(s.now_ms)));
         let today: String = if served.is_some() { now.chars().take(10).collect() } else { "~".into() };
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction()?;
         let mut out = BTreeMap::<String, String>::new();
         {
@@ -1287,7 +1247,7 @@ impl Store {
 
     /// Marks ids late (`late`): held for `day`, but outside its fixed set.
     pub fn mark_late(&self, day: &str, ids: &[String]) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction()?;
         for id in ids {
             tx.execute("INSERT OR IGNORE INTO late (env_id, day) VALUES (?, ?)", params![id, day])?;
@@ -1299,7 +1259,7 @@ impl Store {
     /// Stores a verified anchor. A node's first hybrid key is pinned; at most two hashes per node and day are kept
     /// (two show that it equivocated). Ok(true) when new.
     pub fn put_anchor(&self, a: &islandmail_core::anchor::Anchor) -> Result<bool> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction()?;
         tx.execute("INSERT OR IGNORE INTO anchor_keys (node, spec) VALUES (?, ?)", params![a.node, a.spec])?;
         let pinned: String = tx.query_row("SELECT spec FROM anchor_keys WHERE node = ?", [&a.node], |r| r.get(0))?;
@@ -1385,7 +1345,7 @@ impl Store {
     /// Records an agent token's jti as used. Ok(false): it was used before (a replay). Rows are kept until the token
     /// expires (plus the clock skew), so the check survives a restart; expired rows are dropped as new ones come in.
     pub fn use_token(&self, name: &str, jti: &str, exp_ms: i64, now_ms: i64) -> Result<bool> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let fresh = db.execute(
             "INSERT OR IGNORE INTO used_tokens (name, jti, exp) VALUES (?, ?, ?)",
             params![norm(name), jti, exp_ms + islandmail_core::agent_token::SKEW_S * 1000],
@@ -1397,7 +1357,7 @@ impl Store {
     }
 
     pub fn seen(&self, name: &str, sub: &str, at_ms: i64) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute(
             "INSERT INTO names (name, sub, seen) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET \
              sub = excluded.sub, seen = MAX(seen, excluded.seen)",
@@ -1408,7 +1368,7 @@ impl Store {
 
     /// The first authenticated public key seen for a peer in an interval survives restarts.
     pub fn remember_encryption_key(&self, key: &islandmail_core::node_key::NodeEncryptionKey) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let record = serde_json::to_string(key)?;
         let changed = db.execute("INSERT INTO node_encryption_keys VALUES (?1,?2,?3)
             ON CONFLICT(node) DO UPDATE SET epoch=excluded.epoch, record=excluded.record
@@ -1424,7 +1384,7 @@ impl Store {
 
     /// `remember_encryption_key` for the hybrid record: the first one seen for a peer in an interval survives restarts.
     pub fn remember_hybrid_key(&self, key: &islandmail_core::node_key::NodeHybridKey) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let record = serde_json::to_string(key)?;
         let changed = db.execute("INSERT INTO node_hybrid_keys VALUES (?1,?2,?3)
             ON CONFLICT(node) DO UPDATE SET epoch=excluded.epoch, record=excluded.record
@@ -1450,7 +1410,7 @@ impl Store {
     /// derives exactly one, so another record for the same key is refused; a network-bound record (`bound`) of the
     /// same key replaces a v1 one. Ok(true) when new.
     pub fn put_identity_kem(&self, r: &islandmail_core::kem::IdentityKem, bound: bool) -> Result<bool> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let held: i64 = db.query_row("SELECT count(*) FROM identity_kems", [], |row| row.get(0))?;
         let known: Option<String> = db.query_row("SELECT record->>'mlkem' FROM identity_kems WHERE key = ?", [&r.key],
                                                  |row| row.get(0)).optional()?;
@@ -1506,7 +1466,7 @@ impl Store {
     /// past MAX_CERTS_PER_NODE from one node, so no node can crowd out the others'; except that a network-bound one
     /// replaces the same node's v1 certificate for that key and name.
     pub fn put_cert(&self, c: &islandmail_core::Cert) -> Result<bool> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         if c.bound() && db.execute("UPDATE certs SET json = ? WHERE node = ? AND key = ? AND lname = ? AND json->>'v' = 1",
                                    params![serde_json::to_string(c)?, c.node, c.key, norm(&c.name)])? > 0 {
             return Ok(true);
@@ -1556,7 +1516,7 @@ impl Store {
 
     /// Ok(true) when new or earlier than the one held (the earliest revocation of a (node, key) counts).
     pub fn put_revocation(&self, r: &islandmail_core::Revocation) -> Result<bool> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         Self::insert_revocation(&db, r)
     }
 
@@ -1574,7 +1534,7 @@ impl Store {
     /// Returning None means the same or a newer request has already been applied to this name.
     pub fn revoke_local(&self, seed: &islandmail_core::keys::Seed, network: Option<&str>, name: &str, signed_ms: i64)
                         -> Result<Option<Vec<islandmail_core::Revocation>>> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction()?;
         let name = norm(name);
         if tx.execute("INSERT INTO revoke_requests(lname,last_ms) VALUES (?,?)
@@ -1619,13 +1579,13 @@ impl Store {
     }
 
     pub fn cursor(&self, sub: &str) -> Result<i64> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute("INSERT OR IGNORE INTO cursors (sub, last_id) SELECT ?, COALESCE(MAX(id), 0) FROM messages", [sub])?;
         Ok(db.query_row("SELECT last_id FROM cursors WHERE sub = ?", [sub], |r| r.get(0))?)
     }
 
     pub fn advance_cursor(&self, sub: &str, id: i64) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute(
             "INSERT INTO cursors (sub, last_id) VALUES (?, ?) ON CONFLICT(sub) DO UPDATE SET \
              last_id = MAX(last_id, excluded.last_id)",
@@ -1637,7 +1597,7 @@ impl Store {
     /* Attachments */
 
     pub fn put_blob(&self, id: &str, data: &[u8], now_ms: i64) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute(
             "INSERT OR IGNORE INTO blobs (id, data, size, created) VALUES (?, ?, ?, ?)",
             params![id, data, data.len() as i64, now_ms],
@@ -1671,7 +1631,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub fn save_upload(&self, id: &str, blob: &[u8], owner: &str, name: &str, ty: &str, size: i64,
                        key: &str, now: i64, quota: i64) -> Result<bool> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let used: i64 = tx.query_row("SELECT COALESCE(SUM(size), 0) FROM uploads WHERE owner=?", [owner], |r| r.get(0))?;
         if size > quota - used { return Ok(false); }
@@ -1901,7 +1861,7 @@ impl Store {
     }
 
     pub fn mark_read(&self, viewer: &Caller, thread: &str, id: i64) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute("INSERT INTO room_reads (viewer, thread, last_id) VALUES (?, ?, ?) ON CONFLICT(viewer, thread) \
                     DO UPDATE SET last_id = MAX(last_id, excluded.last_id)", params![viewer.key, thread, id])?;
         Ok(())
@@ -1979,7 +1939,7 @@ impl Store {
     /// Keeps the content key of a stored envelope that has none yet (under the store key).
     pub fn set_content_key(&self, env_id: &str, ck: &[u8; 32]) -> Result<()> {
         let sealed = seal_ck(&self.ck_key, env_id, ck)?;
-        self.db.lock().unwrap().execute("UPDATE messages SET ck = ? WHERE env_id = ? AND ck IS NULL", params![sealed, env_id])?;
+        self.conn().execute("UPDATE messages SET ck = ? WHERE env_id = ? AND ck IS NULL", params![sealed, env_id])?;
         Ok(())
     }
 
@@ -1995,7 +1955,7 @@ impl Store {
 
     /// Record a key grant: `keys` may now read `env_id` with content key `ck`. Ok(true) when new.
     pub fn put_grant(&self, env_id: &str, keys: &[String], ck: &str, grant_env: &str, thread: &str) -> Result<bool> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction()?;
         // A grant for an envelope dropped after relay_days: forget the drop, so the next sync fetches it again.
         tx.execute("DELETE FROM pruned WHERE env_id = ?", [env_id])?;
@@ -2036,7 +1996,7 @@ impl Store {
 
     /// Forget a grant whose key does not open its envelope (or names another room).
     pub fn drop_grant(&self, env_id: &str, ck: &str) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute("DELETE FROM grants WHERE env_id = ? AND ck = ?", params![env_id, ck])?;
         Ok(())
     }
@@ -2058,7 +2018,7 @@ impl Store {
     /// A row this node could not open, opened through a grant: fill in its header and body. A row whose sender
     /// signature is already here under another envelope stays sealed (a replay).
     pub fn fill_opened(&self, env_id: &str, read: Read<'_>, readers: Option<&str>, text: &str, files: &str, extra: &Extra) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let Read { header: h, v, ck } = read;
         db.execute("UPDATE OR IGNORE messages SET sender = ?, sender_sub = ?, recipient = ?, thread = ?, mode = ?, \
                     parents = ?, audience = ?, agent_key = ?, agent_sig = ?, readers = ?, text = ?, files = ?, kind = ?, \
@@ -2071,7 +2031,7 @@ impl Store {
     }
 
     pub fn add_readers(&self, env_id: &str, names: &[String]) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let cur: Option<String> = db.query_row("SELECT readers FROM messages WHERE env_id = ?", [env_id], |r| r.get(0))
             .optional()?.flatten();
         let mut all: Vec<String> = cur.unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
@@ -2178,15 +2138,7 @@ fn set_key(db: &Connection, keys: &StoreKeys) -> Result<()> {
     Ok(())
 }
 
-/// Another connection to a store that is open, under its key.
-fn connect(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Result<Connection> {
-    let db = Connection::open_with_flags(full, flags)?;
-    set_key(&db, keys)?;
-    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF")?;
-    Ok(db)
-}
-
-/// The SQL functions the queries use.
+/// The SQL functions queries use.
 fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
     db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
@@ -2318,7 +2270,7 @@ impl Store {
 
     /// Records a signed consent (or its withdrawal) of `name`; a later statement replaces an earlier one.
     pub fn set_consent(&self, name: &str, consent: bool, at: &str) -> Result<bool> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let n = db.execute("INSERT INTO ui_consent (name, consent, at) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO UPDATE \
                             SET consent = ?2, at = ?3 WHERE excluded.at > ui_consent.at", params![norm(name), consent, at])?;
         if n > 0 {
@@ -2346,7 +2298,7 @@ impl Store {
     }
 
     pub fn set_receipts_off(&self, agent: &str, off: bool) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
                    params![format!("receipts_off:{}", norm(agent)), if off { "1" } else { "0" }])?;
         Ok(())
@@ -2369,7 +2321,7 @@ impl Store {
 
     /// Marks one receipt sent: true the first time for (message, agent, kind).
     pub fn claim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
@@ -2381,7 +2333,7 @@ impl Store {
 
     /// Keeps the first time of each kind of receipt per (message, agent, writing node).
     pub fn record_receipt(&self, of: &str, agent: &str, node: &str, kind: &str, at: &str) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let (delivered, read) = if kind == "read" { (None, Some(at)) } else { (Some(at), None) };
         db.execute("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE \
                     SET delivered = coalesce(receipts.delivered, excluded.delivered), read = coalesce(receipts.read, excluded.read)",
@@ -2403,7 +2355,7 @@ impl Store {
     /// A node that sends receipts (it said so in sync, or one arrived from it). Returns the receipts that waited for
     /// it to say so (message, agent, kind), which are removed.
     pub fn note_receipt_node(&self, node: &str) -> Result<Vec<(String, String, String)>> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen",
                    params![node, islandmail_core::now_millis()])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)", params![node, islandmail_core::now_millis()])?;
@@ -2415,7 +2367,7 @@ impl Store {
     /// A receipt owed for mail from a node not yet known to read receipts: it waits (up to a week) for that node to
     /// say so in sync.
     pub fn wait_receipt(&self, of: &str, agent: &str, kind: &str, node: &str) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let now = islandmail_core::now_millis();
         db.execute("DELETE FROM receipts_waiting WHERE since < ?", [now - 7 * 86_400_000])?;
         db.execute("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)",
@@ -2440,7 +2392,7 @@ impl Store {
 
     /// Holds a receipt for `node` (once: one it fetched is not held again).
     pub fn hold_receipt(&self, of: &str, agent: &str, kind: &str, node: &str, at: &str) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute("INSERT OR IGNORE INTO receipts_out (of, agent, kind, node, at, since) VALUES (?, ?, ?, ?, ?, ?)",
                    params![of, norm(agent), kind, node, at, islandmail_core::now_millis()])?;
         Ok(())
@@ -2449,7 +2401,7 @@ impl Store {
     /// Marks the receipts `node` fetched (message, agent, kind) and returns the next it has not: (message, agent,
     /// kind, at). Receipts older than a week are dropped, fetched or not.
     pub fn fetch_receipts(&self, node: &str, ack: &[ReceiptKey], limit: usize) -> Result<Vec<HeldReceipt>> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction()?;
         tx.execute("DELETE FROM receipts_out WHERE since < ?", [islandmail_core::now_millis() - 7 * 86_400_000])?;
         for (of, agent, kind) in ack {
@@ -2465,7 +2417,7 @@ impl Store {
 
     /// Nodes that fetch their receipts in sync (they said so; older builds take receipts as mail).
     pub fn set_fetches_receipts(&self, node: &str) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [format!("fetches_receipts:{node}")])?;
         Ok(())
     }
@@ -2478,14 +2430,14 @@ impl Store {
     }
 
     pub fn add_alarm(&self, env_id: &str, due_ms: i64) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         db.execute("INSERT OR IGNORE INTO alarms (env_id, due) VALUES (?, ?)", params![env_id, due_ms])?;
         Ok(())
     }
 
     /// Alarms due by `now_ms`, which are removed: each is checked once.
     pub fn take_due_alarms(&self, now_ms: i64) -> Result<Vec<String>> {
-        let db = self.db.lock().unwrap();
+        let db = self.conn();
         let mut st = db.prepare("DELETE FROM alarms WHERE due <= ? RETURNING env_id")?;
         let rows = st.query_map([now_ms], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
@@ -2503,7 +2455,7 @@ impl Store {
     /// since are forgotten, so one that comes back is new again.
     pub fn audience_notice(&self, agent: &str, to_key: &str, node_key: &str, items: &[(String, String)], summary: &str)
                            -> Result<Option<Row>> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction()?;
         let name = norm(agent);
         let first = tx.execute("INSERT OR IGNORE INTO audience_since (agent, since) VALUES (?, ?)",
@@ -2532,7 +2484,7 @@ impl Store {
     }
 
     pub fn insert_notice(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.conn();
         let tx = db.transaction()?;
         let row = Self::notice_in(&tx, node_key, to, to_key, thread, text)?;
         tx.commit()?;
@@ -2693,8 +2645,7 @@ mod tests {
         Ok(())
     }
 
-    /// #159: one lock covered every use of the store, so while an attachment was being written nothing else was read. The
-    /// write is held open here, so this does not depend on how fast it goes: a read that waits for it never answers.
+    /// The write is held open until the reads have answered, so this does not depend on how fast it goes.
     #[test]
     fn reads_do_not_wait_for_an_attachment_being_stored() -> Result<()> {
         let s = derived_store()?;
@@ -2716,7 +2667,6 @@ mod tests {
                 };
                 let _ = done.send(read());
             });
-            // The minute is only how long a store that makes reads wait takes to fail here.
             let read = answer.recv_timeout(std::time::Duration::from_secs(60)).context("a read waited for the write")??;
             assert_eq!(read, (true, 1, 1, true, true, vec!["big".to_string()]), "and a half-written attachment is not held");
             writing.commit()?;
@@ -2726,8 +2676,7 @@ mod tests {
         Ok(())
     }
 
-    /// Weeks of other hosts' mail to drop went in one transaction, and each attachment in it was looked for in every
-    /// row: 67 s with the store locked, for 7500 envelopes of 50,000. It goes in batches now, which writers get between.
+    /// Weeks of other hosts' mail to drop must not keep every other writer waiting until all of it is gone.
     #[test]
     fn a_backlog_is_pruned_in_batches() -> Result<()> {
         let s = derived_store()?;
@@ -2742,31 +2691,17 @@ mod tests {
         for b in ["b1", "b2", "b3"] {
             s.put_blob(b, b"ciphertext", 0)?;
         }
-        let commits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let c = commits.clone();
-        s.conn().commit_hook(Some(move || { c.fetch_add(1, std::sync::atomic::Ordering::Relaxed); false }))?;
-        assert_eq!(s.prune_sealed(islandmail_core::now_millis())?, 2 * PRUNE_ROWS + 3);
-        assert_eq!(commits.load(std::sync::atomic::Ordering::Relaxed), 3 + 2, "three batches of rows, then each with attachments");
-        assert_eq!(s.count()?, 1);
+        // One row that cannot go stops the pass: only its own batch stays.
+        s.conn().execute_batch(&format!("CREATE TRIGGER stuck BEFORE DELETE ON messages WHEN old.env_id = 's{PRUNE_ROWS}'
+                                         BEGIN SELECT RAISE(ABORT, 'stuck'); END"))?;
+        let now = islandmail_core::now_millis();
+        assert!(s.prune_sealed(now).is_err());
+        assert_eq!(s.count()? as usize, PRUNE_ROWS + 4, "the first batch is gone");
+        s.conn().execute_batch("DROP TRIGGER stuck")?;
+        assert_eq!(s.prune_sealed(now)?, PRUNE_ROWS + 3, "the next pass drops the rest");
         assert!(s.has("s0")? && s.has("x1")?, "their ids are kept");
         assert!(s.get_blob("b1")?.is_none() && s.get_blob("b2")?.is_none(), "named by dropped envelopes only");
         assert!(s.get_blob("b3")?.is_some(), "still named by a message that stays");
-        Ok(())
-    }
-
-    /// The WAL is copied back into the store beside the writer, not by the commit that fills it (`Checkpointer`).
-    #[test]
-    fn a_large_write_reaches_the_store_file_while_it_is_open() -> Result<()> {
-        let s = derived_store()?;
-        let path = std::path::PathBuf::from(s.conn().path().unwrap());
-        s.put_blob("big", &vec![7u8; 8_000_000], 0)?;
-        let started = std::time::Instant::now();
-        while std::fs::metadata(&path)?.len() < 8_000_000 {
-            anyhow::ensure!(started.elapsed().as_secs() < 60, "the WAL was not copied back");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        drop(s);
-        assert_eq!(Store::open(&path)?.get_blob("big")?.map(|b| b.len()), Some(8_000_000));
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Join islandmail with one command (macOS, Linux; no sudo):
 #
-#   curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/main/join.sh | bash -s -- 'im1...'
+# The command to run it: https://github.com/SauersML/islandmail#install
 #
 # Installs islandmail (install.sh), joins with the invite, keeps the node running across reboots (launchd or systemd
 # --user; else cron @reboot), gives Claude Code and Codex an islandmail MCP tool (without touching other entries),
@@ -10,7 +10,8 @@
 #   --test-to NAME   who gets the self-test mail (default: the inviter, else the inviting host's first agent)
 #   --no-test        skip the test mail
 #   --api HOST:PORT  the node's loopback API on a fresh host          --no-service   no autostart (tests)
-#   --ref REF        the git ref install.sh comes from (default main) --from DIR     install.sh --from DIR (CI builds)
+#   --ref REF        the git ref install.sh comes from (default: the latest release's tag)
+#   --from DIR       install.sh --from DIR (CI builds)
 # A log of every step goes to ~/.islandmail/join.log.
 set -euo pipefail
 
@@ -22,7 +23,7 @@ CONFIG="$IM/node/config.json"
 LABEL="${ISLANDMAIL_SERVICE_LABEL:-org.islandmail.node}"
 LOG="$IM/join.log"
 
-INVITE="" TEST_TO="" TEST=1 API="" SERVICE=1 REF=main FROM=""
+INVITE="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM=""
 die() { printf 'islandmail: error: %s (log: %s)\n' "$*" "$LOG" >&2; exit 1; }
 say() { printf 'islandmail: %s\n' "$*"; printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
 while [ $# -gt 0 ]; do
@@ -48,6 +49,11 @@ if [ -x "$BIN_DIR/islandmail" ] && [ -x "$BIN_DIR/islandmail-node" ] && "$BIN_DI
 else
     say "installing islandmail into $BIN_DIR"
     inst=$(mktemp)
+    if [ -z "$REF" ]; then   # the latest release's tag: where its page redirects
+        REF=$(curl -fsSLI --retry 3 --connect-timeout 10 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") \
+            || die "could not find the latest release"
+        REF=${REF##*/}
+    fi
     curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://raw.githubusercontent.com/$REPO/$REF/install.sh" \
         || die "could not download install.sh"
     if [ -n "$FROM" ]; then run bash "$inst" --from "$FROM" || die "install.sh failed"

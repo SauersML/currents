@@ -20,6 +20,7 @@ use islandmail_core::keys::parse_key;
 use islandmail_core::Envelope;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
+use tokio::task::block_in_place;
 
 use crate::config::Config;
 use crate::node::Node;
@@ -669,32 +670,6 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
     }
 }
 
-/// Whether to ask a peer for the missing attachment `id`: not when it was refused, nor when its writer is over its share.
-/// Charges the writer for the largest one; `take_blob` settles that.
-fn want_blob(node: &Node, id: &str, source: &str) -> bool {
-    !node.refused_now(id) && match node.charge_blob(id, crate::node::MAX_BLOB as f64) {
-        Ok(()) => true,
-        Err(e) => { node.note_refused(id, source, &e); false }
-    }
-}
-
-/// The peer's answer to a request for attachment `id`: charged at its real size, and stored if it matches its id.
-fn take_blob(node: &Node, id: &str, answer: Option<String>, peer: EndpointId) -> Result<()> {
-    let sent = answer.is_some();
-    let data = answer.and_then(|b| islandmail_core::b64u_decode(&b))
-        .filter(|d| (40..=crate::node::MAX_BLOB).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
-    let _ = node.charge_blob(id, data.as_ref().map_or(0, Vec::len) as f64 - crate::node::MAX_BLOB as f64);
-    match data {
-        Some(data) => {
-            node.store.put_blob(id, &data, islandmail_core::now_millis())?;
-            tracing::info!("blob {} ({} bytes) from {}", &id[..12], data.len(), peer.fmt_short());
-        }
-        None if sent => tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short()),
-        None => {}
-    }
-    Ok(())
-}
-
 #[derive(Clone)]
 struct Ctx {
     endpoint: Endpoint,
@@ -759,8 +734,7 @@ impl Ctx {
         let day_anchors = trust.can("day_anchors", now);
         let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
-        let (n, net) = (node.clone(), network.clone());
-        let trust = tokio::task::spawn_blocking(move || { take_keys(&n, peer, &net, &trust, now); trust }).await?;
+        block_in_place(|| take_keys(node, peer, &network, &trust, now));
         if trust.more_trust {
             // Only a peer advertising a truncated list receives this request.
             let issuers = node.members.read().unwrap().node_keys();
@@ -870,17 +844,31 @@ impl Ctx {
         }
         // Attachments: blobs our envelopes name that we lack. The id is the hash, so any peer can supply a copy.
         loop {
-            let (n, after) = (node.clone(), blob_after.clone());
-            let pending = tokio::task::spawn_blocking(move || n.store.missing_blobs(&after, IDS_PER_GET)).await??;
+            let pending = block_in_place(|| node.store.missing_blobs(blob_after, IDS_PER_GET))?;
             let last_page = pending.len() < IDS_PER_GET;
             for id in pending {
                 // Remember the attempt even if this connection times out. Retry misses after wrapping around.
                 blob_after.clone_from(&id);
-                let (n, i, src) = (node.clone(), id.clone(), source.clone());
-                if !tokio::task::spawn_blocking(move || want_blob(&n, &i, &src)).await? { continue; }
-                let answer = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob;
-                let n = node.clone();
-                tokio::task::spawn_blocking(move || take_blob(&n, &id, answer, peer)).await??;
+                if node.refused_now(&id) { continue; }
+                let full = crate::node::MAX_BLOB as f64;
+                if let Err(e) = block_in_place(|| node.charge_blob(&id, full)) {
+                    node.note_refused(&id, &source, &e);
+                    continue;
+                }
+                let Some(b64) = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob else {
+                    let _ = block_in_place(|| node.charge_blob(&id, -full));
+                    continue;
+                };
+                let data = islandmail_core::b64u_decode(&b64)
+                    .filter(|d| (40..=crate::node::MAX_BLOB).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
+                let _ = block_in_place(|| node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full));
+                match data {
+                    Some(data) => {
+                        block_in_place(|| node.store.put_blob(&id, &data, islandmail_core::now_millis()))?;
+                        tracing::info!("blob {} ({} bytes) from {}", &id[..12], data.len(), peer.fmt_short());
+                    }
+                    None => tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short()),
+                }
             }
             if last_page {
                 blob_after.clear();
@@ -974,15 +962,12 @@ pub async fn watch_trust_file(cfg: Config, node: Arc<Node>, adopted: impl Fn()) 
             continue;
         }
         refused = false;
-        let (n, bytes) = (node.clone(), raw.clone());
-        let reloaded = tokio::task::spawn_blocking(move || {
-            let new = n.reload_members(&Config::parse_members(&bytes)?)?;
-            // Held identities newly inside this node's names get their certificates now.
-            if new { n.certify_identities(); }
-            anyhow::Ok(new)
-        }).await;
-        match reloaded.map_err(anyhow::Error::from).and_then(|r| r) {
-            Ok(true) => adopted(),
+        match block_in_place(|| Config::parse_members(&raw).and_then(|list| node.reload_members(&list))) {
+            Ok(true) => {
+                // Held identities newly inside this node's names get their certificates now.
+                block_in_place(|| node.certify_identities());
+                adopted()
+            }
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!("local trust file refused: {e:#}");
@@ -1054,7 +1039,7 @@ pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envel
 }
 
 async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Node>, mut outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
-    let keys = Arc::new(crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?);
+    let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
     let network = node.members.read().unwrap().network.clone();
     rotate(&node, &keys, &network, islandmail_core::now_millis())?;
     let gate = MemberGate { node: node.clone(), open: Default::default(), refused: Default::default() };
@@ -1196,11 +1181,8 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
             let now = islandmail_core::now_millis();
             let epoch = now.div_euclid(islandmail_core::node_key::ROTATION_MS);
             if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }
-            let (n, keys, network) = (rotating.clone(), keys.clone(), network.clone());
-            match tokio::task::spawn_blocking(move || rotate(&n, &keys, &network, now)).await {
-                Ok(Err(e)) => tracing::error!("rotating node encryption key: {e:#}"),
-                Err(e) => tracing::error!("rotating node encryption key: {e}"),
-                Ok(Ok(())) => {}
+            if let Err(e) = block_in_place(|| rotate(&rotating, &keys, &network, now)) {
+                tracing::error!("rotating node encryption key: {e:#}");
             }
         }
     }));
@@ -1351,7 +1333,7 @@ mod tests {
     /// Two nodes' endpoints negotiate X25519MLKEM768, seen from both ends. A classical-only peer (an older node: ring,
     /// no ML-KEM) is accepted by default whichever side dials (a network upgrades one node at a time), and refused
     /// with a reason that says to upgrade by a strict (pq_transport_only) node.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn peers_use_post_quantum_tls_and_strict_nodes_refuse_classical_peers() -> Result<()> {
         use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
         const ALPN: &[u8] = b"islandmail/test-pq";
@@ -1449,7 +1431,7 @@ mod tests {
 
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn pinned_nodes_sync_over_a_relay_without_udp() -> Result<()> {
         use iroh_relay::server::{RelayConfig, Server, ServerConfig};
         let mut server = ServerConfig::default();
@@ -1683,7 +1665,7 @@ mod tests {
     ///   late, c took it before it knew of the fixing. Only proving a fixed day whose hash matches marks x late at c.
     /// - day 2 is fixed at a (a and b anchored the empty day), while c holds another hash from b. Only fetching anchors
     ///   for a day already fixed here shows a that b equivocated, so the day is fixed nowhere.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_sync_loop_refetches_fixed_days_and_proves_matching_ones() -> Result<()> {
         use crate::node::tests::envelope_dated;
         let (a, b, c, dana) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
@@ -1733,7 +1715,7 @@ mod tests {
     /// c's trust file lists 40 more nodes than a's, and c holds their anchors for a day. a takes only its own trust
     /// file's anchors from c, so the over-long answer neither aborts the session nor costs a verification each, and
     /// mail that only sync carries (written before a was up) still arrives.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn anchors_from_a_wider_trust_file_do_not_stop_a_sync() -> Result<()> {
         use crate::node::tests::envelope_dated;
         let (a, c, olga) = (Seed::generate(), Seed::generate(), Seed::generate());
@@ -1767,7 +1749,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn trust_file_changes_cut_off_sessions_on_their_own_timer() {
         let (me, alice) = (Seed::generate(), Seed::generate());
         let dir = std::env::temp_dir().join(format!("islandmail-node-trust-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
@@ -1801,12 +1783,9 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&list(2, false)).unwrap()).unwrap();
         tokio::time::timeout(TRUST_POLL * 3, trust.changed()).await.expect("sessions are woken within seconds").unwrap();
         assert!(!node.active(&who), "the removed agent's session is over");
-        tokio::time::timeout(TRUST_POLL * 3, async {
-            while adopted.load(std::sync::atomic::Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.expect("the watcher reports the change it adopted");
-        assert_eq!(adopted.load(std::sync::atomic::Ordering::SeqCst), 1);
         watcher.abort();
         let _ = watcher.await;
+        assert_eq!(adopted.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(node);
         std::fs::remove_dir_all(&dir).unwrap();
     }

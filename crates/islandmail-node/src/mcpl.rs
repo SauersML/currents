@@ -13,6 +13,7 @@ use futures::{SinkExt, StreamExt};
 use islandmail_core::{now_millis, now_ts};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
+use tokio::task::block_in_place;
 
 use crate::api::{bearer, blocking, AppState};
 use crate::node::{ApiError, Caller, Node};
@@ -138,14 +139,16 @@ pub async fn handler(
             .into_response();
     };
     let token = bearer(&headers).unwrap_or_default();
-    let sockets = s.sockets.clone();
     let signed_in = blocking(&s.node, move |n| {
         let who = n.verify(&token)?;
-        let replaced = sockets.register(&who.sub)?;
         let _ = n.store.seen(&who.name, &who.sub, now_millis());
-        Ok((who, replaced))
-    }).await;
-    let (who, replaced) = match signed_in {
+        Ok(who)
+    });
+    let who = match signed_in.await {
+        Ok(w) => w,
+        Err(e) => return e.into_response(),
+    };
+    let replaced = match s.sockets.register(&who.sub) {
         Ok(x) => x,
         Err(e) => return e.into_response(),
     };
@@ -179,12 +182,7 @@ struct Conn {
 /// the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
 
-/// One step of a connection, off the async workers: every step may read or write the store. The connection waits for
-/// it, so pushes, cursor moves and acknowledgements keep their order; a step whose client has gone still finishes.
-async fn step(mut c: Conn, f: impl FnOnce(&mut Conn) + Send + 'static) -> Conn {
-    tokio::task::spawn_blocking(move || { f(&mut c); c }).await.expect("a connection's step panicked")
-}
-
+/// Every step of a connection may use the store, so each runs in `block_in_place`.
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();
     let mut events = node.events.subscribe();
@@ -195,15 +193,15 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
         tokio::select! {
             m = stream.next() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Some(Ok(Message::Text(t))) => c = step(c, move |c| c.frame(t.as_str())).await,
-                Some(Ok(Message::Binary(b))) => c = step(c, move |c| c.frame(&String::from_utf8_lossy(&b))).await,
+                Some(Ok(Message::Text(t))) => block_in_place(|| c.frame(t.as_str())),
+                Some(Ok(Message::Binary(b))) => block_in_place(|| c.frame(&String::from_utf8_lossy(&b))),
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => {}
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Ok(id) => c = step(c, move |c| c.on_row(Some(id))).await,
-                Err(broadcast::error::RecvError::Lagged(_)) => c = step(c, |c| c.on_row(None)).await,
+                Ok(id) => block_in_place(|| c.on_row(Some(id))),
+                Err(broadcast::error::RecvError::Lagged(_)) => block_in_place(|| c.on_row(None)),
                 Err(_) => break,
             },
             _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, EXPIRED) },
@@ -212,7 +210,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
                 Err(_) => break,
             },
             _ = tick.tick() => {
-                if !c.node.active(&c.who) { c.close(4001, EXPIRED); } else { c = step(c, Conn::on_tick).await }
+                if !c.node.active(&c.who) { c.close(4001, EXPIRED); } else { block_in_place(|| c.on_tick()) }
             },
         }
         loop {
@@ -227,7 +225,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             if !std::mem::take(&mut c.refresh) {
                 break;
             }
-            c = step(c, Conn::after_grant).await;
+            block_in_place(|| c.after_grant());
         }
     }
 }

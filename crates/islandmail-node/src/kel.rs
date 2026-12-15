@@ -61,7 +61,7 @@ impl Store {
 
     /// Every object of a log, in the order this node took them.
     pub fn kel_raw(&self, aid: &kel::Digest) -> Result<Vec<Vec<u8>>> {
-        let db = self.conn();
+        let db = self.read();
         let mut st = db.prepare("SELECT raw FROM kel_objects WHERE aid = ? ORDER BY rowid")?;
         let rows = st.query_map([&aid[..]], |r| r.get::<_, Vec<u8>>(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -74,7 +74,7 @@ impl Store {
 
     /// The distinct event digests of `kind` at (aid, sn).
     fn kel_digests(&self, aid: &kel::Digest, sn: u32, kind: i64) -> Result<Vec<kel::Digest>> {
-        let db = self.conn();
+        let db = self.read();
         let mut st = db.prepare("SELECT DISTINCT ref FROM kel_objects WHERE aid = ? AND sn = ? AND kind = ?")?;
         let rows = st.query_map(params![&aid[..], sn, kind], |r| r.get::<_, Vec<u8>>(0))?;
         rows.map(|r| r?.try_into().map_err(|_| anyhow!("bad stored digest"))).collect()
@@ -82,7 +82,7 @@ impl Store {
 
     /// An establishment event of the log with this digest, if held.
     fn kel_event(&self, aid: &kel::Digest, digest: &kel::Digest) -> Result<Option<Event>> {
-        let db = self.conn();
+        let db = self.read();
         let raw: Option<Vec<u8>> = db.query_row(
             "SELECT raw FROM kel_objects WHERE aid = ? AND ref = ? AND kind IN (1, 2, 3) ORDER BY rowid LIMIT 1",
             params![&aid[..], &digest[..]], |r| r.get(0)).optional()?;
@@ -91,7 +91,7 @@ impl Store {
 
     /// The log a name is bound to here (the first acceptable inception this node took for it).
     pub fn kel_binding(&self, name: &str) -> Result<Option<kel::Digest>> {
-        let db = self.conn();
+        let db = self.read();
         let raw: Option<Vec<u8>> = db.query_row("SELECT aid FROM kel_bind WHERE lname = ?", [norm(name)], |r| r.get(0)).optional()?;
         Ok(raw.and_then(|r| r.try_into().ok()))
     }
@@ -102,7 +102,7 @@ impl Store {
     }
 
     pub fn kel_bindings(&self) -> Result<Vec<(String, kel::Digest)>> {
-        let db = self.conn();
+        let db = self.read();
         let mut st = db.prepare("SELECT lname, aid FROM kel_bind ORDER BY lname")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
         Ok(rows.filter_map(|r| r.ok()).filter_map(|(n, a)| Some((n, a.try_into().ok()?))).collect())
@@ -111,7 +111,7 @@ impl Store {
     /// Objects after `after` (a position from an earlier page), at most SYNC_PAGE or about SYNC_PAGE_BYTES: (base64url
     /// objects, the position to ask from next, whether more follow).
     pub fn kel_page(&self, after: i64) -> Result<(Vec<String>, i64, bool)> {
-        let db = self.conn();
+        let db = self.read();
         let mut st = db.prepare("SELECT rowid, raw FROM kel_objects WHERE rowid > ? ORDER BY rowid LIMIT ?")?;
         let rows = st.query_map(params![after, SYNC_PAGE as i64 + 1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
         let (mut out, mut last, mut bytes, mut more) = (Vec::new(), after, 0usize, false);

@@ -170,8 +170,6 @@ async fn run(path: &Path) -> Result<()> {
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));
 
     node.certify_identities();
-    // Counted before the first sync, which may hold the store for long: the API starts at once.
-    let stored = node.store.count()?;
     let net = net::start(&cfg, node.clone(), out_rx).await?;
     tokio::spawn(node.clone().run_receipts());
     // Key event logs change with time too (a recovery takes effect at its `eff`): re-resolve and do what a witness or
@@ -199,8 +197,7 @@ async fn run(path: &Path) -> Result<()> {
             let now = held_cfg.identities_stamp();
             if now == stamp { continue; }
             stamp = now;
-            let n = held_node.clone();
-            let _ = tokio::task::spawn_blocking(move || n.reload_identities()).await;
+            tokio::task::block_in_place(|| held_node.reload_identities());
         }
     });
 
@@ -215,7 +212,7 @@ async fn run(path: &Path) -> Result<()> {
         tracing::info!("read-only UI on http://{addr}/ui");
         tokio::spawn(api::serve(l, api::ui_router(state.clone()), 64, std::future::pending()));
     }
-    tracing::info!("HTTP API on http://{} ({} envelopes stored)", cfg.api_listen, stored);
+    tracing::info!("HTTP API on http://{} ({} envelopes stored)", cfg.api_listen, node.store.count()?);
     let cap = api::max_connections(open_files);
     let hosts = api::allowed_hosts(listen);
     tracing::info!("API: at most {cap} connections at once ({open_files} open files allowed); Host {}", hosts.join(", "));

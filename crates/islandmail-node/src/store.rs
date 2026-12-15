@@ -358,8 +358,36 @@ pub struct Query {
     pub q: Option<String>,
 }
 
+/// The store's one connection, behind its one lock.
+struct Db {
+    lock: Mutex<Connection>,
+    /// Calls waiting for the lock, and calls that got it (stall.rs).
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    taken: std::sync::atomic::AtomicUsize,
+}
+
+impl Db {
+    fn new(db: Connection) -> Db {
+        Db { lock: Mutex::new(db), #[cfg(test)] waiting: Default::default(), #[cfg(test)] taken: Default::default() }
+    }
+
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Connection>> {
+        #[cfg(test)]
+        self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let db = self.lock.lock();
+        #[cfg(test)]
+        {
+            self.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        db
+    }
+}
+
 pub struct Store {
-    db: Mutex<Connection>,
+    db: Db,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -687,7 +715,7 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
-        let store = Store { db: Mutex::new(db), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
+        let store = Store { db: Db::new(db), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
     }
@@ -700,6 +728,13 @@ impl Store {
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap()
+    }
+
+    /// How many store calls wait for the lock now, and how many have had it.
+    #[cfg(test)]
+    pub(crate) fn lock_counts(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.db.waiting.load(SeqCst), self.db.taken.load(SeqCst))
     }
 
     /// A data directory belongs to one node and network. Keep the last accepted local revision across restarts.

@@ -10,5 +10,7 @@ pub mod meter;
 pub mod net;
 pub mod node;
 pub mod private_fs;
+#[cfg(test)]
+mod stall;
 pub mod store;
 pub mod ui;

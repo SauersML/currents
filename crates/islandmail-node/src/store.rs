@@ -358,7 +358,8 @@ pub struct Query {
     pub q: Option<String>,
 }
 
-/// The store's one connection, behind its one lock.
+/// The store's one connection, behind its one lock. A call that waits for it on an async worker stops everything else
+/// on that worker, and enough of them stop the whole API (#159): use the store in `spawn_blocking`.
 struct Db {
     lock: Mutex<Connection>,
     /// Calls waiting for the lock, and calls that got it (stall.rs).
@@ -374,6 +375,10 @@ impl Db {
     }
 
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Connection>> {
+        // Debug builds (the tests, and the node the suites run) panic in a task on a worker: tokio's own blocking lock
+        // refuses such a thread. A task in `spawn_blocking`, and code outside any task, may wait.
+        #[cfg(debug_assertions)]
+        if tokio::task::try_id().is_some() { drop(tokio::sync::Mutex::new(()).blocking_lock()); }
         #[cfg(test)]
         self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let db = self.lock.lock();

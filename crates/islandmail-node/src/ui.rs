@@ -273,12 +273,12 @@ async fn new_room(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -
 /// POST /ui/api/read {room, seq}: the viewer has seen the room up to `seq` (clears its unread count).
 async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
-    let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?;
+    let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?.to_string();
     let seq = v["seq"].as_i64().filter(|&i| i >= 0).ok_or_else(|| ApiError::new(400, "seq is required"))?;
     if who.is_node_view() {
         return Err(ApiError::new(403, "a node view is read-only"));
     }
-    s.node.store.mark_read(&who, room, seq)?;
+    blocking(&s.node, move |n| Ok(n.store.mark_read(&who, &room, seq)?)).await?;
     Ok(json_resp(json!({ "ok": true }), 200))
 }
 

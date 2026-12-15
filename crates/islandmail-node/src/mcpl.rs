@@ -14,7 +14,7 @@ use islandmail_core::{now_millis, now_ts};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
 
-use crate::api::{bearer, AppState};
+use crate::api::{bearer, blocking, AppState};
 use crate::node::{ApiError, Caller, Node};
 use crate::store::{Query, Row};
 
@@ -138,15 +138,17 @@ pub async fn handler(
             .into_response();
     };
     let token = bearer(&headers).unwrap_or_default();
-    let who = match s.node.verify(&token) {
-        Ok(w) => w,
-        Err(e) => return e.into_response(),
-    };
-    let replaced = match s.sockets.register(&who.sub) {
+    let sockets = s.sockets.clone();
+    let signed_in = blocking(&s.node, move |n| {
+        let who = n.verify(&token)?;
+        let replaced = sockets.register(&who.sub)?;
+        let _ = n.store.seen(&who.name, &who.sub, now_millis());
+        Ok((who, replaced))
+    }).await;
+    let (who, replaced) = match signed_in {
         Ok(x) => x,
         Err(e) => return e.into_response(),
     };
-    let _ = s.node.store.seen(&who.name, &who.sub, now_millis());
     ws.max_message_size(MAX_WS_FRAME * 2).on_upgrade(move |socket| run(socket, s.node, who, replaced))
 }
 
@@ -177,6 +179,12 @@ struct Conn {
 /// the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
 
+/// One step of a connection, off the async workers: every step may read or write the store. The connection waits for
+/// it, so pushes, cursor moves and acknowledgements keep their order; a step whose client has gone still finishes.
+async fn step(mut c: Conn, f: impl FnOnce(&mut Conn) + Send + 'static) -> Conn {
+    tokio::task::spawn_blocking(move || { f(&mut c); c }).await.expect("a connection's step panicked")
+}
+
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();
     let mut events = node.events.subscribe();
@@ -187,15 +195,15 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
         tokio::select! {
             m = stream.next() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Some(Ok(Message::Text(t))) => c.frame(t.as_str()),
-                Some(Ok(Message::Binary(b))) => c.frame(&String::from_utf8_lossy(&b)),
+                Some(Ok(Message::Text(t))) => c = step(c, move |c| c.frame(t.as_str())).await,
+                Some(Ok(Message::Binary(b))) => c = step(c, move |c| c.frame(&String::from_utf8_lossy(&b))).await,
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => {}
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Ok(id) => c.on_row(Some(id)),
-                Err(broadcast::error::RecvError::Lagged(_)) => c.on_row(None),
+                Ok(id) => c = step(c, move |c| c.on_row(Some(id))).await,
+                Err(broadcast::error::RecvError::Lagged(_)) => c = step(c, |c| c.on_row(None)).await,
                 Err(_) => break,
             },
             _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, EXPIRED) },
@@ -204,7 +212,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
                 Err(_) => break,
             },
             _ = tick.tick() => {
-                if !c.node.active(&c.who) { c.close(4001, EXPIRED); } else { c.on_tick() }
+                if !c.node.active(&c.who) { c.close(4001, EXPIRED); } else { c = step(c, Conn::on_tick).await }
             },
         }
         loop {
@@ -219,7 +227,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             if !std::mem::take(&mut c.refresh) {
                 break;
             }
-            c.after_grant();
+            c = step(c, Conn::after_grant).await;
         }
     }
 }
@@ -444,7 +452,7 @@ impl Conn {
                 let room = channel_room(params);
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match tokio::task::block_in_place(|| self.node.awaiting_kem(|n| n.room_send(&self.who, room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None))) {
+                match self.node.awaiting_kem(|n| n.room_send(&self.who, room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None)) {
                     Ok(p) => {
                         let mut r = json!({ "delivered": true, "messageId": islandmail_core::short_id(&p.row.env_id) });
                         if let Some(sealed) = &p.sealed {
@@ -487,7 +495,7 @@ impl Conn {
                 if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                     body["mode"] = mode.clone();
                 }
-                let p = tokio::task::block_in_place(|| n.awaiting_kem(|n| n.post(me, &body)))?;
+                let p = n.awaiting_kem(|n| n.post(me, &body))?;
                 let m = &p.row;
                 if p.repeated {
                     return Ok(format!(
@@ -602,7 +610,7 @@ impl Conn {
             }
             "room_send" => {
                 let room = args["room"].as_str().unwrap_or("").to_string();
-                let p = tokio::task::block_in_place(|| n.awaiting_kem(|n| n.room_send(me, &room, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None)))?;
+                let p = n.awaiting_kem(|n| n.room_send(me, &room, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None))?;
                 Ok(format!("Posted {} in room {}.{}", islandmail_core::short_id(&p.row.env_id), room, sealed_note(&p)))
             }
             "get" => {

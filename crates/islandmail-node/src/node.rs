@@ -210,6 +210,8 @@ pub struct Node {
     pub kel: RwLock<crate::kel::KelView>,
     /// Serialize local issuance decisions with other claims, owner revocations and namespace edits.
     issuance: Mutex<()>,
+    /// One `refresh` at a time.
+    refreshing: Mutex<()>,
     /// Bumped on every trust change, so open sessions re-check their caller at once.
     pub trust: watch::Sender<u64>,
     /// Certificates and revocations to gossip (JSON, tagged {"cert": …} or {"revocation": …}).
@@ -331,6 +333,7 @@ impl Node {
             roster: RwLock::new(Vec::new()),
             kel: RwLock::new(Default::default()),
             issuance: Mutex::new(()),
+            refreshing: Mutex::new(()),
             trust: watch::channel(0).0,
             trust_out,
             members: RwLock::new(members),
@@ -362,15 +365,17 @@ impl Node {
 
     /// Recompute who this host accepts (now: any known revocation counts) and wake open sessions.
     pub fn refresh(&self) {
-        let list = self.members.read().unwrap();
-        let mut roster = self.roster.write().unwrap();
         // Serialize snapshot publication so a slow refresh cannot reinstate a revoked certificate.
+        let _one = self.refreshing.lock().unwrap();
+        // The async workers read `members` and `roster`: neither lock is held while this waits for the store (#159).
+        let list = self.members.read().unwrap().clone();
         let certs = self.store.certs_at(None, i64::MAX).unwrap_or_else(|e| {
             tracing::error!("reading certificate state: {e:#}");
             vec![]
         });
         let view = self.kel_resolve(&list);
         let base = list.agents(&certs, &|_| None, i64::MAX);
+        let mut roster = self.roster.write().unwrap();
         *roster = self.kel_roster(&view, &list, base, &certs);
         self.store.set_aliases(view.states.values().filter_map(|s| {
             let current = fmt_key(&s.signing_key()?.id());
@@ -516,7 +521,7 @@ impl Node {
                     Some(target) => out.push(Wrap { key: *n, target, epoch: true }),
                     None => {
                         tracing::info!("no recent hybrid encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
-                        out.push(Wrap { key: *n, target: self.identity_target(n, true)?, epoch: false });
+                        out.push(Wrap { key: *n, target: self.identity_target(n, members, true)?, epoch: false });
                     }
                 }
             }
@@ -532,7 +537,7 @@ impl Node {
                     Some(x) => out.push(Wrap { key: *n, target: Target { x, kem: None }, epoch: true }),
                     None => {
                         tracing::info!("no recent encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
-                        out.push(Wrap { key: *n, target: self.identity_target(n, false)?, epoch: false });
+                        out.push(Wrap { key: *n, target: self.identity_target(n, members, false)?, epoch: false });
                     }
                 }
             }
@@ -540,7 +545,7 @@ impl Node {
         for k in audience.iter().filter(|k| !node_keys.contains(*k)) {
             let homed = agents.iter().filter(|a| a.key == *k).any(|a| a.homes.iter().any(|h| listed.contains(h)));
             if !homed {
-                out.push(Wrap { key: *k, target: self.identity_target(k, hybrid)?, epoch: false });
+                out.push(Wrap { key: *k, target: self.identity_target(k, members, hybrid)?, epoch: false });
             }
         }
         Ok(out)
@@ -548,7 +553,7 @@ impl Node {
 
     /// An identity's long-lived wrap target: X25519 from its Ed25519 key and, with `hybrid`, its ML-KEM key (derived
     /// here for this node and the identities it holds, else from the identity's signed record, if one has arrived).
-    fn identity_target(&self, key: &PublicKey, hybrid: bool) -> Result<Target> {
+    fn identity_target(&self, key: &PublicKey, members: &MemberList, hybrid: bool) -> Result<Target> {
         let x = islandmail_core::keys::x25519_public(key)?;
         if !hybrid {
             return Ok(Target { x, kem: None });
@@ -557,7 +562,7 @@ impl Node {
                     else { self.held().into_iter().map(|(_, s)| s).find(|s| s.public() == *key) };
         let kem = match local {
             Some(seed) => Some(seed.kem().public()),
-            None => self.store.identity_kem(key, &self.members.read().unwrap(), self.kel_view().hybrid_key(key).as_ref())?,
+            None => self.store.identity_kem(key, members, self.kel_view().hybrid_key(key).as_ref())?,
         };
         Ok(Target { x, kem })
     }
@@ -621,7 +626,8 @@ impl Node {
     /// Charges (or with negative `bytes`, refunds) attachment bytes to the node that wrote the envelope naming it.
     pub fn charge_blob(&self, id: &str, bytes: f64) -> Result<()> {
         let Some(writer) = self.store.blob_writer(id)? else { return Ok(()) };
-        self.charge(&writer, [0.0, bytes], &self.members.read().unwrap().clone())
+        let members = self.members.read().unwrap().clone();
+        self.charge(&writer, [0.0, bytes], &members)
     }
 
     fn vouched_agents(&self, members: &MemberList) -> Vec<Agent> {
@@ -677,13 +683,13 @@ impl Node {
     /// Reload only from the local configuration file. Remote input never changes peer trust.
     pub fn reload_members(&self, list: &MemberList) -> Result<bool> {
         let _guard = self.issuance.lock().unwrap();
-        let mut cur = self.members.write().unwrap();
-        if *list == *cur { return Ok(false); }
+        let cur = self.members.read().unwrap().clone();
+        if *list == cur { return Ok(false); }
         anyhow::ensure!(list.network == cur.network && list.seq > cur.seq, "trust changes require the same network and a higher revision");
         anyhow::ensure!(list.is_node(&self.seed.public()), "local node key missing from trust file");
+        // Before the lock that every request reads the list under (`issuance` keeps other edits out meanwhile).
         self.store.bind_roster(&self.seed.public(), list)?;
-        *cur = list.clone();
-        drop(cur);
+        *self.members.write().unwrap() = list.clone();
         self.refresh();
         self.rebind();
         for m in &list.members {
@@ -2524,7 +2530,8 @@ impl Node {
         if self.opts.identities_dir.is_empty() {
             return false; // no folder (tests): the identities given at start are all there is
         }
-        let ids = crate::config::held(&self.opts.identities_dir, &self.members.read().unwrap());
+        let list = self.members.read().unwrap().clone();
+        let ids = crate::config::held(&self.opts.identities_dir, &list);
         let key = |v: &[(String, Seed)]| v.iter().map(|(n, s)| (n.clone(), fmt_key(&s.public()))).collect::<Vec<_>>();
         let mut cur = self.opts.identities.write().unwrap();
         if key(&cur) == key(&ids) { return false; }

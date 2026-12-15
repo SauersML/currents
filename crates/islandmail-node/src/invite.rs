@@ -470,11 +470,13 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let network = node.members.read().unwrap().network.clone();
     let exp_s = ((now_millis() + 999) / 1000 + ttl) as u32;
     let nonce = islandmail_core::random_bytes::<16>();
+    // Not inside `inv`, which reads the trust list too: a change of the list waiting between two reads stops both.
+    let me = own_entry(node)?;
     let inv = Invite {
         nonce,
         for_key: bound.map(|k| k[..4].try_into().unwrap()),
         relay: crate::net::relay_entries(&node.members.read().unwrap(), &node.opts.relay),
-        network, node: own_entry(node)?, name: name.into(),
+        network, node: me, name: name.into(),
         from: (!from.is_empty()).then(|| from.into()), room: (!room.is_empty()).then(|| room.into()), exp: exp_s as i64 * 1000,
     };
     let s = encode_invite(&inv, node);

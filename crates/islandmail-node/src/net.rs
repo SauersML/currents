@@ -624,6 +624,77 @@ fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Ro
     node.ingest(env).unwrap_or_else(|e| { node.note_refused(&id, source, &e); None })
 }
 
+/// What `peer`'s `certs` answer says of itself (whether it takes part in receipts) and the encryption keys in it.
+fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i64) {
+    if trust.can("receipts", now) {
+        let key = islandmail_core::keys::fmt_key(peer.as_bytes());
+        if trust.can("fetches_receipts", now) { let _ = node.store.set_fetches_receipts(&key); }
+        node.receipt_node(&key);
+    }
+    if let Some(record) = &trust.encryption_key {
+        // A stale announcement near a clock boundary must not interrupt mail or revocation sync.
+        if let Err(e) = record.verify(peer.as_bytes(), network, islandmail_core::now_millis())
+            .and_then(|_| node.store.remember_encryption_key(record)) {
+            tracing::warn!("refused encryption key from {}: {e:#}", peer.fmt_short());
+        }
+    }
+    if let Some(record) = &trust.hybrid_key {
+        if let Err(e) = record.verify(peer.as_bytes(), network, islandmail_core::now_millis())
+            .and_then(|_| node.store.remember_hybrid_key(record)) {
+            tracing::warn!("refused hybrid encryption key from {}: {e:#}", peer.fmt_short());
+        }
+    }
+    // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
+    let (known, members) = (node.known_identities(), node.members.read().unwrap().clone());
+    for record in trust.kems.iter().take(MAX_KEMS) {
+        let hybrid = parse_key(&record.key).ok().and_then(|k| node.kel_view().hybrid_key(&k));
+        let checked = record.verify(&members, hybrid.as_ref()).and_then(|(key, _, bound)| {
+            anyhow::ensure!(known.contains(&key), "not an identity this node knows");
+            node.store.put_identity_kem(record, bound)
+        });
+        if let Err(e) = checked {
+            tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
+        }
+    }
+    let member_nodes: std::collections::HashSet<_> = members.node_keys().into_iter().collect();
+    for record in trust.hybrid_keys.iter().take(MAX_HYBRID_KEYS) {
+        let checked = parse_key(&record.node).and_then(|n| {
+            anyhow::ensure!(member_nodes.contains(&n) && n != node.me(), "not another member node");
+            record.verify(&n, network, islandmail_core::now_millis())?;
+            node.store.remember_hybrid_key(record)
+        });
+        if let Err(e) = checked {
+            tracing::debug!("refused a relayed hybrid key record from {}: {e:#}", peer.fmt_short());
+        }
+    }
+}
+
+/// Whether to ask a peer for the missing attachment `id`: not when it was refused, nor when its writer is over its share.
+/// Charges the writer for the largest one; `take_blob` settles that.
+fn want_blob(node: &Node, id: &str, source: &str) -> bool {
+    !node.refused_now(id) && match node.charge_blob(id, crate::node::MAX_BLOB as f64) {
+        Ok(()) => true,
+        Err(e) => { node.note_refused(id, source, &e); false }
+    }
+}
+
+/// The peer's answer to a request for attachment `id`: charged at its real size, and stored if it matches its id.
+fn take_blob(node: &Node, id: &str, answer: Option<String>, peer: EndpointId) -> Result<()> {
+    let sent = answer.is_some();
+    let data = answer.and_then(|b| islandmail_core::b64u_decode(&b))
+        .filter(|d| (40..=crate::node::MAX_BLOB).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
+    let _ = node.charge_blob(id, data.as_ref().map_or(0, Vec::len) as f64 - crate::node::MAX_BLOB as f64);
+    match data {
+        Some(data) => {
+            node.store.put_blob(id, &data, islandmail_core::now_millis())?;
+            tracing::info!("blob {} ({} bytes) from {}", &id[..12], data.len(), peer.fmt_short());
+        }
+        None if sent => tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short()),
+        None => {}
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct Ctx {
     endpoint: Endpoint,
@@ -688,49 +759,8 @@ impl Ctx {
         let day_anchors = trust.can("day_anchors", now);
         let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
-        if trust.can("receipts", now) {
-            let (n, key, fetches) = (node.clone(), key.clone(), fetches_receipts);
-            tokio::task::spawn_blocking(move || {
-                if fetches { let _ = n.store.set_fetches_receipts(&key); }
-                n.receipt_node(&key)
-            }).await?;
-        }
-        if let Some(record) = &trust.encryption_key {
-            // A stale announcement near a clock boundary must not interrupt mail or revocation sync.
-            if let Err(e) = record.verify(peer.as_bytes(), &network, islandmail_core::now_millis())
-                .and_then(|_| node.store.remember_encryption_key(record)) {
-                tracing::warn!("refused encryption key from {}: {e:#}", peer.fmt_short());
-            }
-        }
-        if let Some(record) = &trust.hybrid_key {
-            if let Err(e) = record.verify(peer.as_bytes(), &network, islandmail_core::now_millis())
-                .and_then(|_| node.store.remember_hybrid_key(record)) {
-                tracing::warn!("refused hybrid encryption key from {}: {e:#}", peer.fmt_short());
-            }
-        }
-        // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
-        let known = node.known_identities();
-        for record in trust.kems.iter().take(MAX_KEMS) {
-            let hybrid = islandmail_core::keys::parse_key(&record.key).ok().and_then(|k| node.kel_view().hybrid_key(&k));
-            let checked = record.verify(&node.members.read().unwrap(), hybrid.as_ref()).and_then(|(key, _, bound)| {
-                anyhow::ensure!(known.contains(&key), "not an identity this node knows");
-                node.store.put_identity_kem(record, bound)
-            });
-            if let Err(e) = checked {
-                tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
-            }
-        }
-        let member_nodes: std::collections::HashSet<_> = node.members.read().unwrap().node_keys().into_iter().collect();
-        for record in trust.hybrid_keys.iter().take(MAX_HYBRID_KEYS) {
-            let checked = islandmail_core::keys::parse_key(&record.node).and_then(|n| {
-                anyhow::ensure!(member_nodes.contains(&n) && n != node.me(), "not another member node");
-                record.verify(&n, &network, islandmail_core::now_millis())?;
-                node.store.remember_hybrid_key(record)
-            });
-            if let Err(e) = checked {
-                tracing::debug!("refused a relayed hybrid key record from {}: {e:#}", peer.fmt_short());
-            }
-        }
+        let (n, net) = (node.clone(), network.clone());
+        let trust = tokio::task::spawn_blocking(move || { take_keys(&n, peer, &net, &trust, now); trust }).await?;
         if trust.more_trust {
             // Only a peer advertising a truncated list receives this request.
             let issuers = node.members.read().unwrap().node_keys();
@@ -840,31 +870,17 @@ impl Ctx {
         }
         // Attachments: blobs our envelopes name that we lack. The id is the hash, so any peer can supply a copy.
         loop {
-            let pending = node.store.missing_blobs(blob_after, IDS_PER_GET)?;
+            let (n, after) = (node.clone(), blob_after.clone());
+            let pending = tokio::task::spawn_blocking(move || n.store.missing_blobs(&after, IDS_PER_GET)).await??;
             let last_page = pending.len() < IDS_PER_GET;
             for id in pending {
                 // Remember the attempt even if this connection times out. Retry misses after wrapping around.
                 blob_after.clone_from(&id);
-                if node.refused_now(&id) { continue; }
-                let full = crate::node::MAX_BLOB as f64;
-                if let Err(e) = node.charge_blob(&id, full) {
-                    node.note_refused(&id, &source, &e);
-                    continue;
-                }
-                let Some(b64) = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob else {
-                    let _ = node.charge_blob(&id, -full);
-                    continue;
-                };
-                let data = islandmail_core::b64u_decode(&b64)
-                    .filter(|d| (40..=crate::node::MAX_BLOB).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
-                let _ = node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full);
-                match data {
-                    Some(data) => {
-                        node.store.put_blob(&id, &data, islandmail_core::now_millis())?;
-                        tracing::info!("blob {} ({} bytes) from {}", &id[..12], data.len(), peer.fmt_short());
-                    }
-                    None => tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short()),
-                }
+                let (n, i, src) = (node.clone(), id.clone(), source.clone());
+                if !tokio::task::spawn_blocking(move || want_blob(&n, &i, &src)).await? { continue; }
+                let answer = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob;
+                let n = node.clone();
+                tokio::task::spawn_blocking(move || take_blob(&n, &id, answer, peer)).await??;
             }
             if last_page {
                 blob_after.clear();
@@ -958,12 +974,15 @@ pub async fn watch_trust_file(cfg: Config, node: Arc<Node>, adopted: impl Fn()) 
             continue;
         }
         refused = false;
-        match Config::parse_members(&raw).and_then(|list| node.reload_members(&list)) {
-            Ok(true) => {
-                // Held identities newly inside this node's names get their certificates now.
-                node.certify_identities();
-                adopted()
-            }
+        let (n, bytes) = (node.clone(), raw.clone());
+        let reloaded = tokio::task::spawn_blocking(move || {
+            let new = n.reload_members(&Config::parse_members(&bytes)?)?;
+            // Held identities newly inside this node's names get their certificates now.
+            if new { n.certify_identities(); }
+            anyhow::Ok(new)
+        }).await;
+        match reloaded.map_err(anyhow::Error::from).and_then(|r| r) {
+            Ok(true) => adopted(),
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!("local trust file refused: {e:#}");
@@ -1035,7 +1054,7 @@ pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envel
 }
 
 async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Node>, mut outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
-    let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
+    let keys = Arc::new(crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?);
     let network = node.members.read().unwrap().network.clone();
     rotate(&node, &keys, &network, islandmail_core::now_millis())?;
     let gate = MemberGate { node: node.clone(), open: Default::default(), refused: Default::default() };
@@ -1177,8 +1196,11 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
             let now = islandmail_core::now_millis();
             let epoch = now.div_euclid(islandmail_core::node_key::ROTATION_MS);
             if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }
-            if let Err(e) = rotate(&rotating, &keys, &network, now) {
-                tracing::error!("rotating node encryption key: {e:#}");
+            let (n, keys, network) = (rotating.clone(), keys.clone(), network.clone());
+            match tokio::task::spawn_blocking(move || rotate(&n, &keys, &network, now)).await {
+                Ok(Err(e)) => tracing::error!("rotating node encryption key: {e:#}"),
+                Err(e) => tracing::error!("rotating node encryption key: {e}"),
+                Ok(Ok(())) => {}
             }
         }
     }));
@@ -1779,6 +1801,9 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&list(2, false)).unwrap()).unwrap();
         tokio::time::timeout(TRUST_POLL * 3, trust.changed()).await.expect("sessions are woken within seconds").unwrap();
         assert!(!node.active(&who), "the removed agent's session is over");
+        tokio::time::timeout(TRUST_POLL * 3, async {
+            while adopted.load(std::sync::atomic::Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.expect("the watcher reports the change it adopted");
         assert_eq!(adopted.load(std::sync::atomic::Ordering::SeqCst), 1);
         watcher.abort();
         let _ = watcher.await;

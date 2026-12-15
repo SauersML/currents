@@ -332,6 +332,7 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
 /// The domain of what a node signs to show a client it holds its key (GET /api/node?nonce=).
 pub const NODE_PROOF: &str = "islandmail-node-proof";
 
+/// Runs `f`, which uses the store, off the async workers. If the client goes away first, `f` still finishes.
 pub async fn blocking<T: Send + 'static>(node: &Arc<Node>, f: impl FnOnce(&Node) -> Result<T, ApiError> + Send + 'static)
                                         -> Result<T, ApiError> {
     let node = node.clone();
@@ -633,8 +634,8 @@ async fn receipts_setting(State(s): State<AppState>, who: Caller) -> Result<Resp
 
 /// GET /api/ui-consent: every name that consented or withdrew, as this node knows it, and the agents it holds.
 async fn ui_consents(State(s): State<AppState>, _who: Caller) -> Result<Response, ApiError> {
-    let known: Vec<Value> = s.node.store.consents()?.into_iter()
-        .map(|(name, consent, at)| json!({ "name": name, "consent": consent, "at": at })).collect();
+    let known = blocking(&s.node, |n| Ok(n.store.consents()?)).await?;
+    let known: Vec<Value> = known.into_iter().map(|(name, consent, at)| json!({ "name": name, "consent": consent, "at": at })).collect();
     let held: Vec<String> = s.node.held().into_iter().map(|(n, _)| n).collect();
     Ok(json_resp(json!({ "consents": known, "held": held }), 200))
 }
@@ -647,16 +648,14 @@ async fn ui_consents(State(s): State<AppState>, _who: Caller) -> Result<Response
 async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let token = bearer(&headers).ok_or_else(|| ApiError::new(401, "sign in first"))?;
     let v = if body.is_empty() { json!({}) } else { parse_json(&body)? };
-    let post = v["post"] == json!(true);
-    let who = if v["node"] == json!(true) {
+    let (node_view, post) = (v["node"] == json!(true), v["post"] == json!(true));
+    if node_view {
         loopback_host(&headers)?;
         if post {
             return Err(ApiError::new(400, "a node view is read-only"));
         }
-        s.node.verify_node(&token)?
-    } else {
-        s.node.verify(&token)?
-    };
+    }
+    let who = blocking(&s.node, move |n| if node_view { n.verify_node(&token) } else { n.verify(&token) }).await?;
     let seed = if post {
         let hex = v["seed"].as_str().ok_or_else(|| ApiError::new(400, "a posting key needs the agent's seed"))?;
         Some(islandmail_core::keys::Seed::from_hex(hex).map_err(|_| ApiError::new(400, "seed must be 64 hex digits"))?)

@@ -1083,6 +1083,63 @@ mod tests {
         assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2");
     }
 
+    /// A new connection of a host that grants pushes and channels, up to its unanswered channels/register.
+    fn connect(node: &Arc<Node>, who: &Caller) -> Conn {
+        let mut c = Conn::new(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        for m in [json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": { "capabilities": { "experimental": { "mcpl": { "version": "0.5" } } } } }),
+                  json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                  json!({ "jsonrpc": "2.0", "id": 2, "method": "featureSets/update",
+                          "params": { "effectiveCapabilities": ["pushEvents", "channels"] } })] {
+            c.frame(&m.to_string());
+        }
+        c.after_grant();
+        assert!(c.registering.is_some(), "channels/register sent");
+        c
+    }
+
+    fn answer_registration(c: &mut Conn, mut answer: Value) {
+        answer["id"] = json!(c.registering);
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        c.frame(&answer.to_string());
+    }
+
+    /// Accepts every push in turn: their texts.
+    fn accept_all(c: &mut Conn) -> Vec<String> {
+        let mut got = vec![];
+        while let Some((rpc, id, _)) = c.pending.clone() {
+            got.push(c.node.store.row_by_id(id).unwrap().unwrap().text.unwrap());
+            c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": { "accepted": true } }).to_string());
+            assert!(got.len() < 20, "{got:?}");
+        }
+        got
+    }
+
+    /// A host that reconnects gets the room message it had not answered and those it missed, once each and in order.
+    #[test]
+    fn a_reconnect_delivers_the_room_messages_missed() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let (room, _) = node.new_room(&who, "plan", &[], "", false).unwrap();
+        let post = |text: &str| Some(node.room_send(&who, &room, json!({ "text": text }), None).unwrap().row.id);
+
+        let mut c = connect(&node, &who);
+        c.on_row(post("during the first registration"));
+        answer_registration(&mut c, json!({ "result": {} }));
+        let first = accept_all(&mut c);
+        c.on_row(post("not answered"));
+        drop(c);
+
+        post("missed one");
+        post("missed two");
+        let mut c = connect(&node, &who);
+        c.on_row(post("during the registration"));
+        answer_registration(&mut c, json!({ "result": {} }));
+        assert_eq!((first, accept_all(&mut c)), (vec!["during the first registration".to_string()],
+                   ["not answered", "missed one", "missed two", "during the registration"].map(String::from).to_vec()));
+    }
+
     /// S, 12-13: the 210-character untrusted-content notice was repeated on every pushed message. It goes once, in
     /// the server instructions; a push or channel message renders the message alone (its header says "untrusted mail
     /// from"), cut at PUSH_TEXT with a note to `get` the rest. Tool reads keep the notice.

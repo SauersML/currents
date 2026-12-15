@@ -23,10 +23,13 @@ struct World {
 }
 
 impl World {
+    /// `data` is a whole request, or only its body (anything not starting with '['), so mutations are not spent on the
+    /// network id.
     fn ask(&self, peer: &Seed, data: &[u8]) -> Option<String> {
         let mut req = data.to_vec();
         if let Ok(s) = std::str::from_utf8(data) {
-            req = self.ids.iter().enumerate().fold(s.to_string(), |s, (i, id)| s.replace(&format!("#{i}"), id)).into();
+            let s = if s.starts_with('[') { s.to_string() } else { format!(r#"["{}",{s}]"#, world::network()) };
+            req = self.ids.iter().enumerate().fold(s, |s, (i, id)| s.replace(&format!("#{i}"), id)).into();
         }
         islandmail_node::net::answer(&self.node, &peer.public(), &req).ok().map(|r| String::from_utf8(r).unwrap())
     }

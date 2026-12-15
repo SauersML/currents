@@ -23,7 +23,7 @@ interface Mailbox {
 	dir: string;
 }
 
-/** pi-islandmail.config.json, written by `notify install pi`; `preview: false` keeps the senders' words out of notices. */
+/** pi-islandmail.config.json, written by `notify install pi`; `preview: false` keeps the messages' text out of notices. */
 interface Config {
 	preview: boolean;
 	identities: Mailbox[];

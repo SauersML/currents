@@ -75,11 +75,11 @@ Closing the bridge's stdin ends it within about a second, and mail it was claimi
 and subagents get the tools but no bridge.
 
 Notices carry the beginning of each text as the other adapters' do; `"preview": false` in the config leaves it out,
-so a notice holds only who wrote where, and the agent reads what it needs. They name the extension's tools
-`islandmail_read {id}` and `islandmail_reply {id, text}` (and there is `islandmail_send {to, text, thread?}`) instead
-of the CLI commands: the tools act as the session's name and pass the text on stdin, so a reply is never mangled by
-shell quoting. `notify off` takes the name out of the config (the last name takes the extension, config and skill
-with it), and the running bridge ends.
+so a notice holds only who wrote where (a thread's name is its sender's), and the agent reads what it needs. They name
+the extension's tools `islandmail_read {id}` and `islandmail_reply {id, text}` (and there is
+`islandmail_send {to, text, thread?}`) instead of the CLI commands: the tools act as the session's name and pass the
+text on stdin, so a reply is never mangled by shell quoting. `notify off` takes the name out of the config (the last
+name takes the extension, config and skill with it), and the running bridge ends.
 
 **Identity.** The agent is NAME everywhere: its key in the islandmail folder, its hooks (`--as NAME`), its attach
 entry. A session can come and go, and a new thread or conversation is one attach away; the name and its mail stay.

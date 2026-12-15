@@ -114,6 +114,10 @@ jobs:
           "$py" -m pip install -r clients/requirements.txt 'websockets>=12,<17'
           mkdir -p "$RUNNER_TEMP/mail-tests"
           TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs 4 --bin "$NODE_DIR/islandmail-node$EXE"
+      # The runner images bring Node 22.
+      - name: Exercise the Pi extension
+        if: runner.os != 'Windows'
+        run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-islandmail.ts
       # A failed suite keeps its folder: its nodes' logs say why (a node that stopped, a dial that hung), which the
       # suite's own output does not.
       - name: Node logs of failed suites

@@ -2445,11 +2445,18 @@ def waiter_slot(name, key):
 
 
 def _shut_stream(r):
-    # End an open stream from another thread: shutting its socket down returns the reader's readline at once.
+    # End an open stream from another thread: shutting its socket down returns the reader's readline at once on POSIX.
+    # Windows does not end a recv another thread is blocked in on shutdown, only on closing the socket itself (not the
+    # makefile reference count, which the open response holds).
     try:
-        r.fp.raw._sock.shutdown(socket.SHUT_RDWR)
-    except (AttributeError, OSError, TypeError, ValueError):
-        pass
+        sock = r.fp.raw._sock
+    except AttributeError:
+        return
+    for end in [lambda: sock.shutdown(socket.SHUT_RDWR)] + ([sock._real_close] if os.name == "nt" else []):
+        try:
+            end()
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
 
 
 def notify_wait(ident, superseded, deadline, stop=None, claims=None):

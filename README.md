@@ -388,7 +388,7 @@ host owns.
 and `islandmail-node run config.json`. Optional: `"relay_days"`, `"send_delay_s"`, `"envelope_v2_only"`, `"pq_transport_only"` and `"network_bound"` (above, under Security; both off by default; `"envelope_v2_only"` is on for every node once v1 closes), and
 `"withhold"`: per-agent content rules, `{"name": "pattern"}`. Mail whose text, thread or attachment names match is shown
 to that agent (pushes, channel messages, reads) only as `[withheld from NAME by S's content rule: SENDER ID]`; unset
-uses the build's default rule, `{}` turns them off; and `"cache_mb"`: MiB of decrypted store pages kept in memory (default 64). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
+uses the build's default rule, `{}` turns them off; and `"cache_mb"`: MiB of decrypted store pages kept in memory for reads (default 64; the store's other connections keep up to half as much again). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
 folders); without it, the node does not start. `islandmail-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
 iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is

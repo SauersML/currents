@@ -598,6 +598,25 @@ fn addr_of(id: EndpointId, addrs: &[String], relays: &[RelayUrl]) -> EndpointAdd
     a
 }
 
+/// One gossip message: a certificate, revocation or key event, or an envelope to store.
+fn gossip_received(node: &Node, content: &[u8]) {
+    if let Some(r) = trust_message(node, content) {
+        match r {
+            Ok(true) => tracing::info!("gossip: new certificate, revocation or key event"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("gossip: refused a certificate, revocation or key event: {e:#}"),
+        }
+        return;
+    }
+    let env = match serde_json::from_slice::<Envelope>(content) {
+        Ok(env) => env,
+        Err(e) => { tracing::debug!("gossip: not an envelope: {e}"); return; }
+    };
+    if let Some(r) = take(node, env, "gossip") {
+        tracing::info!("gossip: stored #{} {}", r.id, &r.env_id[..12]);
+    }
+}
+
 /// Stores `env` from `source` unless it was refused and nothing changed since; remembers a refusal.
 fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Row>> {
     let id = env.id.clone();
@@ -774,25 +793,34 @@ impl Ctx {
             loop {
                 let page = call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids;
                 anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
-                let mut missing = Vec::new();
                 for id in &page {
                     anyhow::ensure!(islandmail_core::envelope::is_id(id) && id > &after, "invalid peer id page");
                     after.clone_from(id);
-                    if !node.store.has(id)? && !node.refused_now(id) {
-                        missing.push(id.clone());
-                    }
                 }
+                let (n, ids) = (node.clone(), page.clone());
+                let missing = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+                    let mut missing = Vec::new();
+                    for id in ids {
+                        if !n.store.has(&id)? && !n.refused_now(&id) {
+                            missing.push(id);
+                        }
+                    }
+                    Ok(missing)
+                }).await??;
                 let mut rest = missing.as_slice();
                 while !rest.is_empty() {
                     let resp = call(&conn, &network, &Req::Get { ids: rest.to_vec() }).await?;
                     let taken = resp.taken.context("missing envelope count")?;
                     anyhow::ensure!((1..=rest.len()).contains(&taken) && resp.envelopes.len() <= taken,
                                     "invalid envelope count");
+                    let mut envs = Vec::with_capacity(resp.envelopes.len());
                     for raw in resp.envelopes {
                         let env: Envelope = serde_json::from_str(&raw)?;
                         anyhow::ensure!(rest[..taken].contains(&env.id), "unsolicited envelope");
-                        added += take(node, env, &source).is_some() as usize;
+                        envs.push(env);
                     }
+                    let (n, src) = (node.clone(), source.clone());
+                    added += tokio::task::spawn_blocking(move || envs.into_iter().filter_map(|e| take(&n, e, &src)).count()).await?;
                     rest = &rest[taken..];
                 }
                 if page.len() < IDS_PER_GET {
@@ -1052,21 +1080,9 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
         while let Some(ev) = receiver.next().await {
             match ev {
                 Ok(Event::Received(msg)) => {
-                    if let Some(r) = trust_message(&c.node, &msg.content) {
-                        match r {
-                            Ok(true) => tracing::info!("gossip: new certificate, revocation or key event"),
-                            Ok(false) => {}
-                            Err(e) => tracing::warn!("gossip: refused a certificate, revocation or key event: {e:#}"),
-                        }
-                        continue;
-                    }
-                    let env = match serde_json::from_slice::<Envelope>(&msg.content) {
-                        Ok(env) => env,
-                        Err(e) => { tracing::debug!("gossip: not an envelope: {e}"); continue; }
-                    };
-                    if let Some(r) = take(&c.node, env, "gossip") {
-                        tracing::info!("gossip: stored #{} {}", r.id, &r.env_id[..12]);
-                    }
+                    // Stored off the async workers: a write waits on the store's one lock.
+                    let n = c.node.clone();
+                    let _ = tokio::task::spawn_blocking(move || gossip_received(&n, &msg.content)).await;
                 }
                 Ok(Event::NeighborUp(peer)) => tracing::debug!("gossip neighbor up {}", peer.fmt_short()),
                 Ok(Event::NeighborDown(peer)) => tracing::debug!("gossip neighbor down {}", peer.fmt_short()),

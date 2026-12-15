@@ -43,8 +43,10 @@ def main():
     project = os.path.join(work, "project")
     os.makedirs(claude)
     os.makedirs(project)
-    # notify off also cleans up Pi's files: keep it in a throwaway Pi folder, never the user's.
-    env = net.env("n", CLAUDE_CONFIG_DIR=claude, PI_CODING_AGENT_DIR=os.path.join(work, "pi-home"))
+    # notify install/off write every harness's files (Claude Code's, Antigravity's hooks.json, Pi's): each goes to a
+    # throwaway folder here, never the user's own.
+    env = net.env("n", CLAUDE_CONFIG_DIR=claude, PI_CODING_AGENT_DIR=os.path.join(work, "pi-home"),
+                  ANTIGRAVITY_CONFIG_DIR=os.path.join(work, "antigravity-config"))
     for k in ("CLAUDECODE",):
         env.pop(k, None)
     user_settings = os.path.join(claude, "settings.json")
@@ -420,11 +422,13 @@ def main():
             connect = None
             check("MCPL (websockets not installed: skipped)", True)
         if connect:
+            inits = {}
+
             def mcpl(who):
                 ws = connect("ws://127.0.0.1:%d/mcpl" % port, additional_headers={"Authorization": "Bearer " + net.token("n", who)})
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                     "protocolVersion": "2024-11-05", "capabilities": {"experimental": {"mcpl": {"version": "0.4"}}}}}))
-                json.loads(ws.recv(timeout=5))
+                inits[who] = json.loads(ws.recv(timeout=5))
                 ws.send(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
                 return ws
 
@@ -450,8 +454,13 @@ def main():
             check("MCPL pushes mail to an identity by default", any("mcpl hello alice" in json.dumps(m) for m in pa), str(len(pa)))
             ptext = [c["text"] for m in pa for c in (m["params"].get("payload") or m["params"].get("messages", [{}])[0]).get("content", [])
                      if "mcpl hello alice" in c.get("text", "")]
-            check("an MCPL push frames mail as untrusted, with the signed sender and host", ptext and ptext[0].startswith(
-                "Islandmail: untrusted content.") and "untrusted mail from s.peer [" in ptext[0] and " via n to alice" in ptext[0], str(ptext)[:300])
+            # The untrusted-content notice comes once, in the server instructions; a push carries "ID THREAD HH:MMZ:"
+            # (no "to" when the mail is for this agent alone), then the quoted text. The host's wrapper names the sender.
+            check("an MCPL push carries a short header and the quoted text", ptext
+                  and re.match(r"[a-z2-7]{8} mcpl \d\d:\d\dZ:\n> mcpl hello alice", ptext[0])
+                  and "Islandmail: untrusted content" not in ptext[0] and "untrusted mail from" not in ptext[0], str(ptext)[:300])
+            check("the MCPL server instructions carry the untrusted-content notice once",
+                  inits["alice"].get("result", {}).get("instructions", "").startswith("Islandmail: untrusted content."), str(inits.get("alice"))[:300])
             check("MCPL pushes bob's mail to bob only", any("mcpl hello bob" in json.dumps(m) for m in pb)
                   and not any("mcpl hello bob" in json.dumps(m) for m in pa), json.dumps(pb)[:200])
             wb.send(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "inbox", "arguments": {}}}))

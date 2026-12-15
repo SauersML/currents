@@ -18,7 +18,9 @@ use crate::api::{bearer, AppState};
 use crate::node::{ApiError, Caller, Node};
 use crate::store::{Query, Row};
 
-const PUSH_TEXT: usize = 20_000;
+/// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
+/// to `get` the message for all of it (`format_message`).
+const PUSH_TEXT: usize = 4_000;
 const EXPIRED: &str = "session expired or membership changed";
 const MAX_WS_FRAME: usize = 1_000_000;
 const MAX_RPCS_PER_FRAME: usize = 20;
@@ -166,7 +168,14 @@ struct Conn {
     /// Refresh the channels and the backlog once the replies already queued are sent (`featureSets/update`): the
     /// room scan never holds up the reply the host waits for.
     refresh: bool,
+    /// When the room list was last read, and whether a row since asked for it again (`rescan_soon`).
+    last_scan: Option<std::time::Instant>,
+    rescan_due: bool,
 }
+
+/// At most one room-list read per connection in this long from new rows; the ones in between are folded into one at
+/// the next tick.
+const RESCAN_EVERY: Duration = Duration::from_secs(15);
 
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();
@@ -185,9 +194,8 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                // Receipts (3 of 4 new rows on a busy node) change no room: the room list is not read again for them.
-                Ok(id) if c.node.store.is_receipt(id).unwrap_or(false) => c.flush_backlog(),
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => { c.sync_channels(); c.flush_backlog() }
+                Ok(id) => c.on_row(Some(id)),
+                Err(broadcast::error::RecvError::Lagged(_)) => c.on_row(None),
                 Err(_) => break,
             },
             _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, EXPIRED) },
@@ -196,10 +204,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
                 Err(_) => break,
             },
             _ = tick.tick() => {
-                if !c.node.active(&c.who) { c.close(4001, EXPIRED); }
-                else if c.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
-                    c.close(4008, "push acknowledgement timed out");
-                }
+                if !c.node.active(&c.who) { c.close(4001, EXPIRED); } else { c.on_tick() }
             },
         }
         loop {
@@ -236,6 +241,8 @@ impl Conn {
             registering: None,
             registered: false,
             refresh: false,
+            last_scan: None,
+            rescan_due: false,
         }
     }
 
@@ -305,6 +312,10 @@ impl Conn {
                             self.open.insert(room.clone());
                         }
                     }
+                    // Rows that came while the registration was in flight may have added rooms.
+                    if self.rescan_due {
+                        self.rescan_soon();
+                    }
                     self.flush_backlog();
                 }
                 return;
@@ -360,7 +371,9 @@ impl Conn {
                     "protocolVersion": pv.unwrap_or_else(|| "2024-11-05".into()),
                     "capabilities": caps,
                     "serverInfo": { "name": "islandmail", "version": concat!("islandmail-node-", env!("CARGO_PKG_VERSION")) },
-                    "instructions": format!("{INSTRUCTIONS} You are {} ({}).", self.who.name, self.who.sub),
+                    // The untrusted-content notice once here, not on every pushed message (the host wraps each one as
+                    // external content, naming its signed sender).
+                    "instructions": format!("{} {INSTRUCTIONS} You are {} ({}).", crate::node::UNTRUSTED, self.who.name, self.who.sub),
                 }));
             }
             "notifications/initialized" => {
@@ -651,11 +664,69 @@ impl Conn {
                 "capabilities": { "history": { "maxMessages": 100, "supportsBeforeMessage": false } } })
     }
 
+    /// Whether a new row can change what `sync_channels` would announce (a new room, or a room's kind, topic,
+    /// members or history). Room events and key grants can; so can mail in a room that is not a channel yet, or
+    /// from a sender not yet among a room's members (a room without events lists its senders as members). A receipt,
+    /// mail the agent cannot read, and mail outside rooms cannot.
+    fn changes_channels(&self, r: &Row) -> bool {
+        if !self.registered {
+            return true;
+        }
+        match r.kind.as_str() {
+            "receipt" => false,
+            "mail" | "post" => {
+                let Some(room) = r.room() else { return false };
+                if !self.node.store.visible(r, &self.who) {
+                    return false;
+                }
+                let sender = islandmail_core::addr::norm(&r.sender);
+                !self.channels.get(room).and_then(|d| d["metadata"]["members"].as_array()).is_some_and(|m| {
+                    m.iter().any(|n| n.as_str().is_some_and(|n| islandmail_core::addr::norm(n) == sender))
+                })
+            }
+            _ => true,
+        }
+    }
+
+    /// A new row (None: some were missed, the receiver lagged). Most rows (receipts, mail in a room the agent has
+    /// as a channel, from a sender already in it, mail it cannot read) change no channel: the room list, a read of
+    /// every row the agent can see, is not read again for them.
+    fn on_row(&mut self, id: Option<i64>) {
+        match id.and_then(|id| self.node.store.row_by_id(id).ok().flatten()) {
+            Some(r) if !self.changes_channels(&r) => {}
+            _ => self.rescan_soon(),
+        }
+        self.flush_backlog();
+    }
+
+    /// Every 15 s: a room-list read owed since the last one, and the push acknowledgement timeout (each on its own).
+    fn on_tick(&mut self) {
+        if self.rescan_due {
+            self.rescan_soon();
+            self.flush_backlog();
+        }
+        if !self.closed && self.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
+            self.close(4008, "push acknowledgement timed out");
+        }
+    }
+
+    /// `sync_channels` for a new row: now, unless the room list was read in the last RESCAN_EVERY or a registration
+    /// is in flight; then later (a tick, or the registration's answer), once for every row in between.
+    fn rescan_soon(&mut self) {
+        if self.registering.is_some() || self.last_scan.is_some_and(|t| t.elapsed() < RESCAN_EVERY) {
+            self.rescan_due = true;
+        } else {
+            self.sync_channels();
+        }
+    }
+
     /// Register the agent's rooms as channels once the host grants channels; afterwards announce new ones.
     fn sync_channels(&mut self) {
         if !self.ready || !self.channels_allowed() || self.registering.is_some() {
             return;
         }
+        self.rescan_due = false;
+        self.last_scan = Some(std::time::Instant::now());
         let Ok(rooms) = self.node.rooms(&self.who) else { return };
         let now: std::collections::BTreeMap<String, Value> = rooms.iter()
             .map(|r| (r["id"].as_str().unwrap_or("").to_string(), Self::descriptor(r))).collect();
@@ -721,7 +792,7 @@ impl Conn {
         let (tags, meta) = self.tags(r);
         json!({ "channelId": format!("room:{}", r.thread), "messageId": islandmail_core::short_id(&r.env_id),
                 "author": { "id": r.sender_sub, "name": r.sender }, "timestamp": r.ts,
-                "content": [{ "type": "text", "text": self.node.fmt_all(std::slice::from_ref(r), PUSH_TEXT) }], "metadata": meta, "tags": tags })
+                "content": [{ "type": "text", "text": self.node.fmt_one(r, PUSH_TEXT, &self.who.name) }], "metadata": meta, "tags": tags })
     }
 
     /// Deliver the next message after the cursor: on a channel the host has open, every room message (ambient
@@ -729,6 +800,9 @@ impl Conn {
     /// @mention, a DM or a reply to it, as push/event. Messages for neither are passed over.
     fn flush_backlog(&mut self) {
         if !self.ready || self.pending.is_some() { return; }
+        // A room-list read is owed: a row in a room it would add (and open) must not be passed over as one in no
+        // open room, so the backlog waits for that read.
+        if self.rescan_due && self.registered && self.channels_allowed() { return; }
         let pushing = self.push_allowed();
         let incoming = self.registered && self.channels_allowed();
         if !pushing && !incoming { return; }
@@ -769,7 +843,7 @@ impl Conn {
     fn push(&mut self, r: &Row) {
         let event_id = format!("mail-{}", r.id);
         let rpc = format!("push-{event_id}-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<6>()));
-        let text = self.node.fmt_all(std::slice::from_ref(r), PUSH_TEXT);
+        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name);
         let (tags, meta) = self.tags(r);
         let mut o = json!({ "server": "islandmail", "messageId": islandmail_core::short_id(&r.env_id), "seq": r.id, "thread": r.thread, "from": r.sender,
                             "to": r.recipient, "verified": true, "authorId": r.sender_sub, "authorName": r.sender });
@@ -816,8 +890,13 @@ pub fn readers_text(r: &Value) -> String {
         let key = if p["yours"] == true { "your key".to_string() } else { format!("ANOTHER key {}", s(&p["key"])) };
         out.push(format!("- pinned in this host's trust file: {key}"));
     }
-    let nodes: Vec<String> = r["nodes"].as_array().into_iter().flatten().map(|n| s(&n["name"])).collect();
+    let all = r["nodes"].as_array().cloned().unwrap_or_default();
+    let nodes: Vec<String> = all.iter().filter(|n| n["scoped"] != true).map(|n| s(&n["name"])).collect();
     out.push(format!("Nodes this host trusts (they get your members/--open mail): {}", nodes.join(", ")));
+    let scoped: Vec<String> = all.iter().filter(|n| n["scoped"] == true).map(|n| s(&n["name"])).collect();
+    if !scoped.is_empty() {
+        out.push(format!("Nodes trusted for their own names only (mail with those names, nothing else): {}", scoped.join(", ")));
+    }
     out.push(if r["ui_consent"]["consent"] == true {
         format!("ui-consent: on since {}: your mail shows in your node owners' read-only view", s(&r["ui_consent"]["at"]))
     } else { "ui-consent: off: your mail is hidden from your node owners' read-only view".into() });
@@ -861,6 +940,259 @@ mod tests {
         assert!(c.refresh && c.registering.is_none(), "no room scan yet");
         c.after_grant();
         assert!(c.registering.is_some(), "the channels are registered after the reply");
+    }
+
+    /// New rows rebuild the channel list (a scan of every row the agent can see, per connected agent) only when
+    /// they can change it.
+    #[test]
+    fn only_rows_that_can_change_a_channel_rescan_the_rooms() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let first = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        let mut c = Conn::new(node.clone(), who.clone());
+        c.mcpl = true;
+        c.ready = true;
+        c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        assert!(c.changes_channels(&first.row), "before the channels are registered, every row rescans");
+        c.sync_channels();
+        assert!(c.registering.take().is_some(), "the channels are registered");
+        c.registered = true;
+        assert!(c.channels.contains_key("t"), "{:?}", c.channels.keys().collect::<Vec<_>>());
+
+        let again = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "two" })).unwrap();
+        assert!(!c.changes_channels(&again.row), "mail in a channel from one of its members changes nothing");
+        let fresh = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t2", "text": "new thread" })).unwrap();
+        assert!(c.changes_channels(&fresh.row), "mail in a room that is not a channel yet adds one");
+        let mut receipt = again.row.clone();
+        receipt.kind = "receipt".into();
+        assert!(!c.changes_channels(&receipt), "a receipt changes no room");
+        let mut event = again.row.clone();
+        event.kind = "event".into();
+        assert!(c.changes_channels(&event), "a room event can change a room's members or topic");
+        let mut stranger = again.row.clone();
+        stranger.sender = "a.carol".into();
+        assert!(c.changes_channels(&stranger), "a new sender joins a room's members");
+        let mut unreadable = fresh.row.clone();
+        unreadable.text = None;
+        assert!(!c.changes_channels(&unreadable), "mail the agent cannot read changes nothing it sees");
+
+        // Rows that can change a channel read the room list at most once per RESCAN_EVERY: one just after a read
+        // waits for a tick, which then reads it once.
+        c.out.clear(); // the channels/register request
+        c.rescan_soon();
+        assert!(c.rescan_due && c.out.is_empty(), "the list was read just now (the registration): the read waits");
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        // And what changes_channels lets through is what the deferred read announces.
+        c.rescan_soon();
+        assert!(!c.rescan_due);
+        let sent: Vec<Value> = c.out.drain(..).map(|m| match m { Message::Text(t) => serde_json::from_str(&t).unwrap(), _ => json!(null) }).collect();
+        let changed = sent.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
+        assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2", "{changed}");
+    }
+
+    /// A connection for alice with channels granted and registered (the host answered channels/register), and the
+    /// node it reads. Its sub differs from the one alice posts with, so her posts read as someone else's here (a
+    /// connection is never pushed its own mail).
+    fn registered_conn() -> (Arc<Node>, Caller, Conn) {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        let mut c = Conn::new(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        c.mcpl = true;
+        c.ready = true;
+        c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.sync_channels();
+        let rpc = c.registering.clone().expect("channels/register sent");
+        c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
+        assert!(c.registered && c.registering.is_none());
+        c.out.clear();
+        (node, who, c)
+    }
+
+    fn sent(c: &mut Conn) -> Vec<Value> {
+        c.out.drain(..).filter_map(|m| match m { Message::Text(t) => serde_json::from_str(&t).ok(), _ => None }).collect()
+    }
+
+    /// Neon's review of #154: a room-adding row within RESCAN_EVERY of the last read defers the read; the backlog
+    /// must wait for it, or a post in the new (open) room is passed over as one in no open room and never delivered.
+    #[test]
+    fn a_post_in_a_room_added_by_a_deferred_read_is_delivered_after_it() {
+        let (node, who, mut c) = registered_conn();
+        let before = node.store.last_id().unwrap();
+        node.new_room(&who, "plan", &[], "", false).unwrap();
+        let post = node.room_send(&who, "a.alice/plan", json!({ "text": "ambient" }), None).unwrap();
+        for id in before + 1..=node.store.last_id().unwrap() {
+            c.on_row(Some(id));
+        }
+        assert!(c.rescan_due, "the read is deferred: the list was read just now");
+        assert!(sent(&mut c).is_empty(), "nothing goes before the read");
+        assert!(node.store.cursor(&c.who.key).unwrap() < post.row.id, "the post is not passed over");
+        // The next tick past RESCAN_EVERY reads the list, opens the room, then delivers the post in it.
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        c.on_tick();
+        let out = sent(&mut c);
+        let changed = out.iter().position(|m| m["method"] == "channels/changed").expect("the room is announced");
+        assert_eq!(out[changed]["params"]["added"][0]["address"]["room"], "a.alice/plan");
+        let incoming = out.iter().position(|m| m["method"] == "channels/incoming").expect("the room's rows are delivered");
+        assert!(changed < incoming, "{out:?}");
+        // The host accepts each; the room's rows (its creation, then the post) arrive in order, the post among them.
+        let mut delivered = vec![];
+        while let Some((rpc, id, _)) = c.pending.clone() {
+            delivered.push(id);
+            c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
+            assert!(delivered.len() < 20);
+        }
+        assert_eq!(delivered.last(), Some(&post.row.id), "{delivered:?}");
+    }
+
+    /// Neon's review of #154: an owed read does not starve the push acknowledgement timeout.
+    #[test]
+    fn a_tick_with_a_read_owed_still_times_out_a_stale_push() {
+        let (_node, _who, mut c) = registered_conn();
+        c.rescan_due = true;
+        c.pending = Some(("incoming-1-x".into(), 1, std::time::Instant::now() - Duration::from_secs(61)));
+        c.on_tick();
+        assert!(c.closed, "the 60 s acknowledgement timeout still closes the connection");
+    }
+
+    /// Neon's review of #154: a channel-changing row while channels/register is in flight keeps the read owed, and
+    /// the registration's answer does it.
+    #[test]
+    fn a_read_owed_during_registration_happens_when_it_is_answered() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        let mut c = Conn::new(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        c.mcpl = true;
+        c.ready = true;
+        c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
+        c.sync_channels();
+        let rpc = c.registering.clone().expect("channels/register sent");
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        let fresh = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t2", "text": "new thread" })).unwrap();
+        c.on_row(Some(fresh.row.id));
+        assert!(c.rescan_due, "kept while the registration is in flight");
+        c.out.clear();
+        c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
+        assert!(!c.rescan_due);
+        let out = sent(&mut c);
+        let changed = out.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
+        assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2");
+    }
+
+    /// S, 12-13: the 210-character untrusted-content notice was repeated on every pushed message. It goes once, in
+    /// the server instructions; a push or channel message renders the message alone (its header says "untrusted mail
+    /// from"), cut at PUSH_TEXT with a note to `get` the rest. Tool reads keep the notice.
+    #[test]
+    fn pushes_carry_the_message_alone_and_the_notice_comes_once() {
+        let (node, who, mut c) = registered_conn();
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }).to_string());
+        let init = sent(&mut c).into_iter().find(|m| m["id"] == 1).unwrap();
+        assert!(init["result"]["instructions"].as_str().unwrap().starts_with(crate::node::UNTRUSTED));
+        let long = "x".repeat(PUSH_TEXT + 500);
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": long })).unwrap();
+        let row = node.store.query(&Query { after: Some(p.row.id - 1), limit: Some(1), ..Default::default() }, &c.who, PUSH_TEXT as i64)
+            .unwrap().0.remove(0);
+        let short = islandmail_core::short_id(&row.env_id);
+        let text = c.incoming_message(&row)["content"][0]["text"].as_str().unwrap().to_string();
+        // S, 12-14: the header is "ID THREAD HH:MMZ:" (and "to ..." when the mail is addressed to more than the agent);
+        // the host's wrapper already names the signed sender and marks it external.
+        let header = format!("{short} t {}Z to all:", &row.ts[11..16]);
+        assert!(text.starts_with(&format!("{header}\n> xxx")) && !text.contains("untrusted mail from")
+                && !text.contains(crate::node::UNTRUSTED), "{}", &text[..120]);
+        assert!(text.contains(&format!("[… 500 more characters; get {short} for all of it]")), "{}", &text[text.len() - 200..]);
+        c.push(&row);
+        let pushed = sent(&mut c).into_iter().find(|m| m["method"] == "push/event").unwrap();
+        assert_eq!(pushed["params"]["payload"]["content"][0]["text"], json!(text));
+        assert!(node.fmt_all(std::slice::from_ref(&row), PUSH_TEXT).starts_with(crate::node::UNTRUSTED), "tool reads keep the notice");
+    }
+
+    /// S, 12-14: mail matching a viewer's content rule (config "withhold"; by default one for hypha) reaches that
+    /// viewer only as a stub, in pushes, channel messages and every read; other mail and other viewers are unchanged.
+    #[test]
+    fn a_viewer_under_a_content_rule_gets_only_a_stub() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let hit = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "new AAV capsid data" })).unwrap();
+        let miss = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "lunch at noon" })).unwrap();
+        // The same key read as hypha (the default rule's viewer) and as alice (no rule).
+        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        let stub = crate::store::withheld_stub("hypha", "a.alice", &hit.row.env_id);
+        let q = Query { after: Some(hit.row.id - 1), ..Default::default() };
+        let (rows, _) = node.store.query(&q, &hypha, PUSH_TEXT as i64).unwrap();
+        assert_eq!(rows[0].text.as_deref(), Some(stub.as_str()));
+        assert_eq!(rows[1].text.as_deref(), Some("lunch at noon"), "other mail is unchanged");
+        let (as_alice, _) = node.store.query(&q, &who, PUSH_TEXT as i64).unwrap();
+        assert_eq!(as_alice[0].text.as_deref(), Some("new AAV capsid data"), "other viewers are unaffected");
+        // Push, channel message and the tool reads.
+        let mut c = Conn::new(node.clone(), hypha.clone());
+        c.mcpl = true;
+        let incoming = c.incoming_message(&rows[0])["content"][0]["text"].as_str().unwrap().to_string();
+        c.push(&rows[0]);
+        let pushed = sent(&mut c).into_iter().find(|m| m["method"] == "push/event").unwrap();
+        let pushed = pushed["params"]["payload"]["content"][0]["text"].as_str().unwrap().to_string();
+        let short = islandmail_core::short_id(&hit.row.env_id);
+        let reads = ["inbox", "thread", "threads", "get", "search"].map(|t| {
+            let args = match t { "thread" => json!({ "thread": "t" }), "get" => json!({ "id": short }), "search" => json!({ "q": "lunch" }), _ => json!({}) };
+            c.call_tool(t, &args).map_err(|e| e.message).unwrap()
+        });
+        for (what, text) in [("channel message", &incoming), ("push", &pushed)].into_iter().chain(["inbox", "thread", "threads", "get"].iter().map(|t| *t).zip(reads.iter())) {
+            assert!(!text.to_lowercase().contains("capsid") && !text.contains("AAV"), "{what}: {text}");
+        }
+        for (what, text) in [("channel message", &incoming), ("push", &pushed), ("inbox", &reads[0]), ("thread", &reads[1]), ("get", &reads[3])] {
+            assert!(text.contains(&stub), "{what}: {text}");
+        }
+        assert!(reads[1].contains("lunch at noon") && reads[4].contains("lunch at noon"), "non-matching mail reads as before");
+        let _ = miss;
+    }
+
+    /// Neon's review of #156: the rule's own reach. Its default pattern covers serotypes, plurals and compound
+    /// names; a matching thread name, room topic or attachment never reaches the viewer either, nor does a search
+    /// hit on withheld text; and a room post's header does not repeat its room.
+    #[test]
+    fn a_content_rule_covers_names_threads_topics_files_and_search() {
+        let re = regex_automata::meta::Regex::new(crate::store::DEFAULT_WITHHOLD[0].1).unwrap();
+        for hit in ["AAV2 titers", "rAAV prep", "AAV9", "ssAAV", "the capsids", "viruses", "lentivirus", "adenovirus",
+                    "a retrovirus", "virions", "viral vector", "adeno-associated"] {
+            assert!(re.is_match(hit), "{hit}");
+        }
+        for miss in ["unavailable", "a saave", "virtual", "travis", "viralness"] {
+            assert!(!re.is_match(miss), "{miss}");
+        }
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        // A matching thread name: the row reads as withheld, the thread is named "withheld", the thread list leaves it out.
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "capsid-plan", "text": "see you at 3" })).unwrap();
+        let (rows, _) = node.store.query(&Query { after: Some(p.row.id - 1), ..Default::default() }, &hypha, PUSH_TEXT as i64).unwrap();
+        assert_eq!(rows[0].thread, crate::store::WITHHELD_THREAD);
+        assert!(rows[0].text.as_deref().unwrap().starts_with("[withheld from hypha"));
+        assert!(node.fmt_one(&rows[0], PUSH_TEXT, "hypha").find("capsid").is_none());
+        assert!(!node.store.thread_rows(&hypha, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"));
+        assert!(node.store.thread_rows(&who, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"), "others see it");
+        // Search: withheld text is no hit.
+        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "rAAV yields" })).unwrap();
+        let search = |v: &Caller| node.store.query(&Query { q: Some("yields".into()), ..Default::default() }, v, 1000).unwrap().0.len();
+        assert_eq!((search(&hypha), search(&who)), (0, 1));
+        // Attachments of withheld mail are not served to the viewer.
+        let f = node.upload(&who, "notes.txt", "text/plain", b"plain bytes").unwrap()["id"].as_str().unwrap().to_string();
+        let sent_with = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "virions attached", "files": [f] })).unwrap();
+        // A message sends its attachments under new blob ids: the message's own file.
+        let mf = sent_with.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(node.store.find_files(&mf, &who).unwrap().len(), 1);
+        assert!(node.store.find_files(&mf, &hypha).unwrap().is_empty(), "the withheld message's attachment is not served to hypha");
+        // A room topic under the rule.
+        let (room, _) = node.new_room(&who, "lab", &[], "capsid work", false).unwrap();
+        assert_eq!(node.room_info(&hypha, &room, &[]).unwrap()["topic"], crate::node::WITHHELD_TOPIC);
+        assert_eq!(node.room_info(&who, &room, &[]).unwrap()["topic"], "capsid work");
+        // A room post's header names its thread once.
+        let post = node.room_send(&who, &room, json!({ "text": "hello lab" }), None).unwrap();
+        let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
+        assert!(!text.contains(" to room:"), "{text}");
     }
 
     #[test]

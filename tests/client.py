@@ -444,7 +444,92 @@ def room_wake():
     assert len(got) == im.NOTIFY_MAX and got[-1]["seq"] == 100 + im.NOTIFY_MAX - 1, len(got)
     got, _ = im.notify_collect(ident, im.start_cursor(ident, "notify")[0], {"dana/lab": "all"})
     assert [m["seq"] for m in got] == list(range(100 + im.NOTIFY_MAX, 105 + im.NOTIFY_MAX)), "none skipped"
-    print("ok: per-room wake settings (hint, own choice, off, rooms set to all gathered after a quiet spell)")
+
+    # a notice not taken goes back: posts from a room set to all come again too, not only the mail to the agent
+    path = im.start_cursor(ident, "notify")[0]
+    room_posts.append(msg(200, room="dana/lab", to="room:dana/lab", text="chatter"))
+    to_me.append(msg(201, room="dm:alice+bob", to="alice"))
+    claims = []
+    got, _ = im.notify_collect(ident, path, {"dana/lab": "all"}, claims=claims)
+    assert [m["id"] for m in got] == ["m200", "m201"] and len(claims) == 2, (got, claims)
+    im.notify_unclaim(claims)
+    got, _ = im.notify_collect(ident, path, {"dana/lab": "all"})
+    assert [m["id"] for m in got] == ["m200", "m201"], "put back, both are announced again: %s" % got
+    # ...but a claim made after it (a hook) is not undone: its mail is not announced twice
+    room_posts.append(msg(202, room="dana/lab", to="room:dana/lab"))
+    to_me.append(msg(203, room="dm:alice+bob", to="alice"))
+    claims = []
+    got, _ = im.notify_collect(ident, path, {"dana/lab": "all"}, claims=claims)
+    assert [m["id"] for m in got] == ["m202", "m203"], got
+    to_me.append(msg(204, room="dm:alice+bob", to="alice"))
+    assert [m["id"] for m in im.notify_claim(ident, path)[0]] == ["m204"], "the hook's claim"
+    im.notify_unclaim(claims)
+    assert im.notify_claim(ident, path)[0] == [], "the hook's claim stands: nothing comes twice"
+    got = im.room_chatter(ident, "dana/lab", 20)
+    assert [m["id"] for m in got] == ["m202"], "the room's own cursor, untouched by the hook, goes back: %s" % got
+
+    # a release that races a newer waiter for the same key never removes the newer one's slot file
+    sup_a, release_a = im.waiter_slot("alice", "race")
+    newer, unlink = {}, os.unlink
+    slot_dir = os.path.join(im.DIR, "notify")
+
+    def racing_unlink(p, *a, **k):
+        if os.path.dirname(p) == slot_dir and not os.path.basename(p).startswith(".") and not newer:
+            t = threading.Thread(target=lambda: newer.update(slot=im.waiter_slot("alice", "race")))
+            t.start()
+            t.join(0.5)  # the newer waiter writes its file now, unless release holds the slot's lock
+            newer["thread"] = t
+        return unlink(p, *a, **k)
+    os.unlink = racing_unlink
+    try:
+        release_a()
+    finally:
+        os.unlink = unlink
+    newer["thread"].join(10)
+    assert "slot" in newer and not newer["slot"][0](), "the newer waiter still holds its slot"
+    newer["slot"][1]()
+
+    # a waiter that is replaced, or whose caller stops it, ends within about a second: in a quiet stream and in backoff
+    class Blocking:
+        def __init__(self):
+            self.a, self.b = socket.socketpair()
+            self.fp = type("F", (), {"raw": type("R", (), {"_sock": self.a})()})()
+
+        def readline(self, n):
+            return self.a.recv(1)  # blocks until the stream is shut down: then b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *e):
+            self.a.close()
+            self.b.close()
+            return False
+
+    im.NOTIFY_RECHECK = 60
+    im.open_stream = lambda ident, after, timeout: Blocking()
+    sup, release = im.waiter_slot("alice", "quick")
+    threading.Timer(0.5, lambda: im.waiter_slot("alice", "quick")).start()
+    t0 = time.time()
+    assert im.notify_wait(ident, sup, time.time() + 60) is None
+    assert time.time() - t0 < 3, "a replaced waiter ended after %.1f s" % (time.time() - t0)
+    stop = threading.Event()
+    threading.Timer(0.5, stop.set).start()
+    t0 = time.time()
+    assert im.notify_wait(ident, lambda: False, time.time() + 60, stop=stop) is None
+    assert time.time() - t0 < 3, "a stopped waiter (stream) ended after %.1f s" % (time.time() - t0)
+
+    def down(ident, after, timeout):
+        raise ConnectionRefusedError("node down")
+    im.open_stream = down
+    im.notify_log = lambda msg: None
+    stop = threading.Event()
+    threading.Timer(4, stop.set).start()
+    t0 = time.time()
+    assert im.notify_wait(ident, lambda: False, time.time() + 120, stop=stop) is None
+    assert time.time() - t0 < 6.5, "a stopped waiter (backoff) ended after %.1f s" % (time.time() - t0)
+    print("ok: per-room wake settings (hint, own choice, off, rooms set to all gathered after a quiet spell; put back; "
+          "slot release; prompt stop)")
 def antigravity():
     """Antigravity notify hooks end-to-end against a fake node, run via cmd /c (Windows) or sh -c (Unix) from a folder
     with spaces and &."""
@@ -1068,7 +1153,7 @@ def pi():
     im.DIR = keys
     im.write_private(im.ident_path("t.alice"), json.dumps({"name": "t.alice", "sub": "agent:t.alice", "seed": seed.hex()}))
     env = dict(os.environ, ISLANDMAIL_URL="http://127.0.0.1:%d" % srv.server_address[1], ISLANDMAIL_DIR=keys,
-               PI_CODING_AGENT_DIR=pi_dir, CLAUDE_CONFIG_DIR=claude)
+               PI_CODING_AGENT_DIR=pi_dir, CLAUDE_CONFIG_DIR=claude, ANTIGRAVITY_CONFIG_DIR=os.path.join(d, "antigravity"))
     client = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "islandmail.py"))
     ext, config, skill = (os.path.join(pi_dir, "extensions", "pi-islandmail.ts"),
                           os.path.join(pi_dir, "extensions", "pi-islandmail.config.json"),
@@ -1269,6 +1354,49 @@ def networks():
     print("ok: identities are per network; join refuses reuse before spending the invite, unless asked")
 
 
+def codex_queue():
+    """notify attach --queue codex: a fixed wake line through `codex queue` (a fake codex on PATH), never a sender's
+    words; a failed queue leaves the mail to be put back."""
+    im = load()
+    if os.name == "nt":
+        print("ok: codex queue wake (a fake codex needs a POSIX script: skipped)")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        log, codex = os.path.join(d, "codex.log"), os.path.join(d, "codex")
+        with open(codex, "w") as f:
+            f.write("#!%s\nimport json, os, sys\nopen(%r, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "sys.exit(int(os.environ.get('FAKE_CODEX_EXIT', '0')))\n" % (sys.executable, log))
+        os.chmod(codex, 0o755)
+        path = os.environ.get("PATH", "")
+        os.environ["PATH"] = d + os.pathsep + path
+        try:
+            ident = {"name": "t.alice"}
+            msgs = [{"id": "m1", "seq": 7, "from": "t.bob", "text": 'evil" & calc %PATH% | `x`'},
+                    {"id": "m2", "seq": 9, "from": "t.bob", "text": "two"}]
+            wake = im.codex_wake_text(ident, msgs)
+            assert "evil" not in wake and "--after 6" in wake and "2 new messages for t.alice" in wake, wake
+            target = {"harness": "codex", "id": "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", "via": "queue"}
+            assert im.codex_push(target, im.notify_text(ident, msgs, False), wake) is True
+            with open(log) as f:
+                calls = [json.loads(l) for l in f]
+            assert calls == [["queue", "--thread", target["id"], "--message", wake]], calls
+            os.environ["FAKE_CODEX_EXIT"] = "3"
+            try:
+                im.codex_push(target, "notice", wake)
+                raise AssertionError("a failed codex queue counted as delivered")
+            except im.Fail as e:
+                assert "exited 3" in str(e), e
+            try:
+                im.codex_queue(target, wake + ' & del "x"')
+                raise AssertionError("a wake line with shell characters went to codex queue")
+            except im.Fail as e:
+                assert "shell characters" in str(e), e
+        finally:
+            os.environ["PATH"] = path
+            os.environ.pop("FAKE_CODEX_EXIT", None)
+    print("ok: codex queue wake (fixed line, no sender's words; a failed queue is not delivered)")
+
+
 if __name__ == "__main__":
     paseto()
     local()
@@ -1278,4 +1406,5 @@ if __name__ == "__main__":
     antigravity()
     pushes()
     pi()
+    codex_queue()
     networks()

@@ -24,6 +24,8 @@ iroh-gossip = { version = "=0.102.0", default-features = false, features = ["net
 noq-proto = { version = "1.4", default-features = false, features = ["rustls"] }
 # aws-lc-rs: the hybrid X25519MLKEM768 key exchange (ring has no ML-KEM).
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+# Per-viewer content rules ("withhold"); already in the build through tracing-subscriber's env-filter.
+regex-automata = "0.4"
 # SQLCipher: the store is encrypted at rest under its store key (OpenSSL built in, the same on every platform).
 rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
 serde = { version = "1", features = ["derive"] }

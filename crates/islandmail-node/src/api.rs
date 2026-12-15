@@ -20,6 +20,8 @@ use crate::node::{ApiError, Caller, Node};
 use crate::store::{Query, MAX_TEXT};
 
 const HEARTBEAT_MS: u64 = 25_000;
+/// The longest a list request waits for new mail (`wait=`), under clients' usual 30 s HTTP timeouts.
+const MAX_LIST_WAIT_S: i64 = 25;
 const MAX_STREAMS_PER_SUB: usize = 4;
 const MAX_STREAMS: usize = 200;
 
@@ -249,7 +251,9 @@ impl FromRequestParts<AppState> for Caller {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let token = bearer(&parts.headers).ok_or_else(|| ApiError::new(401, "sign in first"))?;
-        state.node.verify(&token)
+        // verify records the token's use in the store (a synced write behind the store's one lock): off the async
+        // workers, so requests waiting on that lock never leave the runtime without a thread to accept or answer.
+        blocking(&state.node, move |n| n.verify(&token)).await
     }
 }
 
@@ -444,41 +448,70 @@ async fn join(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Res
 }
 
 async fn joined(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
-    Ok(json_resp(crate::invite::joined_for(&s.node, &who.name)?, 200))
+    Ok(json_resp(blocking(&s.node, move |n| crate::invite::joined_for(n, &who.name)).await?, 200))
 }
 
 async fn joined_seen(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v: Value = serde_json::from_slice(&body).map_err(|_| ApiError::new(400, "body must be JSON {nonce}"))?;
-    Ok(json_resp(crate::invite::joined_seen(&s.node, &who.name, v["nonce"].as_str().unwrap_or(""))?, 200))
+    Ok(json_resp(blocking(&s.node, move |n| crate::invite::joined_seen(n, &who.name, v["nonce"].as_str().unwrap_or(""))).await?, 200))
 }
 
 async fn me(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
     let (island, seq) = { let m = s.node.members.read().unwrap(); (m.network.clone(), m.seq) };
-    Ok(json_resp(json!({ "name": who.name, "sub": who.sub, "island": island, "last_seq": s.node.store.last_id()?,
+    let last = blocking(&s.node, |n| Ok(n.store.last_id()?)).await?;
+    Ok(json_resp(json!({ "name": who.name, "sub": who.sub, "island": island, "last_seq": last,
                          "node": islandmail_core::keys::fmt_key(&s.node.seed.public()), "members_seq": seq }), 200))
 }
 
 async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
-    let q = query_from(&p)?;
+    let mut q = query_from(&p)?;
     // seen=1: the caller shows these messages to its agent (islandmail read): its read receipts go out. Other lists
     // (pollers, pushers, `sent`) send none.
     let seen = p.get("seen").map(String::as_str) == Some("1");
-    // Extension: order=causal gives one thread in the order every node agrees on (parents first, then (ts, id)).
-    let (rows, more) = if p.get("order").map(|s| s.as_str()) == Some("causal") {
-        let thread = q.thread.clone().ok_or_else(|| ApiError::new(400, "order=causal needs thread"))?;
-        if q.to_me || q.q.is_some() || q.from.is_some() || q.to.is_some() {
-            return Err(ApiError::new(400, "causal order supports thread, after, before, limit and latest"));
+    // wait=N (at most MAX_LIST_WAIT_S): a poll that finds nothing waits up to N s for a new row it may see, instead of
+    // the caller polling again.
+    let wait = Duration::from_secs(int_param(&p, "wait")?.unwrap_or(0).clamp(0, MAX_LIST_WAIT_S) as u64);
+    let causal = p.get("order").map(|s| s.as_str()) == Some("causal");
+    let deadline = tokio::time::Instant::now() + wait;
+    // Subscribed before the first read, so a row stored between that read and the wait still wakes it.
+    let mut events = s.node.events.subscribe();
+    let (rows, more, upto) = loop {
+        // Extension: order=causal gives one thread in the order every node agrees on (parents first, then (ts, id)).
+        // Store reads run off the async workers (see Caller).
+        let (rows, more, upto) = if causal {
+            let thread = q.thread.clone().ok_or_else(|| ApiError::new(400, "order=causal needs thread"))?;
+            if q.to_me || q.q.is_some() || q.from.is_some() || q.to.is_some() {
+                return Err(ApiError::new(400, "causal order supports thread, after, before, limit and latest"));
+            }
+            let (qq, w) = (q.clone(), who.clone());
+            blocking(&s.node, move |n| {
+                let (rows, more) = n.store.thread_causal(&thread, &w, &qq, MAX_TEXT)?;
+                Ok((rows, more, n.store.last_id()?))
+            }).await?
+        } else {
+            let (qq, w) = (q.clone(), who.clone());
+            blocking(&s.node, move |n| Ok(n.store.query_upto(&qq, &w, MAX_TEXT)?)).await?
+        };
+        if !rows.is_empty() || causal || q.latest.is_some() || q.before.is_some() || wait.is_zero() {
+            break (rows, more, upto);
         }
-        s.node.store.thread_causal(&thread, &who, &q, MAX_TEXT)?
-    } else {
-        s.node.store.query(&q, &who, MAX_TEXT)?
+        // Nothing yet: the next read starts where this one ended.
+        q.after = Some(upto);
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => break (rows, more, upto),
+        }
     };
-    if seen {
-        s.node.owe_receipts(&rows, "read", Some(&who));
-    }
-    let msgs = messages_json(&s.node, &rows, &who);
-    Ok(json_resp(json!({ "messages": msgs, "more": more, "last_seq": s.node.store.last_id()? }), 200))
+    let (msgs, last) = blocking(&s.node, move |n| {
+        if seen {
+            n.owe_receipts(&rows, "read", Some(&who));
+        }
+        Ok((messages_json(n, &rows, &who), n.store.last_id()?))
+    }).await?;
+    // upto: every row up to this local id was considered. A poller resumes after it (not after its last message), so
+    // it does not read again the rows it may not see.
+    Ok(json_resp(json!({ "messages": msgs, "more": more, "upto": upto, "last_seq": last }), 200))
 }
 
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
@@ -523,9 +556,12 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
 
 /// GET /api/messages/ID: ID is any unique prefix of a message's shared id (or its envelope hash).
 async fn one(State(s): State<AppState>, who: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Result<Response, ApiError> {
-    let row = resolve(&s.node, &id, &who)?;
-    s.node.owe_receipts(std::slice::from_ref(&row), "read", Some(&who));
-    Ok(json_resp(json!({ "message": messages_json(&s.node, &[row], &who).pop() }), 200))
+    let msg = blocking(&s.node, move |n| {
+        let row = resolve(n, &id, &who)?;
+        n.owe_receipts(std::slice::from_ref(&row), "read", Some(&who));
+        Ok(messages_json(n, &[row], &who).pop())
+    }).await?;
+    Ok(json_resp(json!({ "message": msg }), 200))
 }
 
 /// The one message the viewer can see whose id starts with `id`: 404 for none, 409 when the prefix is ambiguous.
@@ -546,8 +582,8 @@ async fn rooms(State(s): State<AppState>, who: Caller) -> Result<Response, ApiEr
 
 async fn room(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
-    let id = p.get("id").ok_or_else(|| ApiError::new(400, "missing id"))?;
-    Ok(json_resp(json!({ "room": s.node.room_view(&who, id)? }), 200))
+    let id = p.get("id").ok_or_else(|| ApiError::new(400, "missing id"))?.clone();
+    Ok(json_resp(json!({ "room": blocking(&s.node, move |n| n.room_view(&who, &id)).await? }), 200))
 }
 
 async fn room_ops(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
@@ -559,9 +595,9 @@ async fn room_ops(State(s): State<AppState>, who: Caller, body: Bytes) -> Result
 /// POST /api/room-read {room, seq}: the caller has read the room up to local seq `seq`.
 async fn room_read(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
-    let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?;
+    let room = v["room"].as_str().ok_or_else(|| ApiError::new(400, "room is required"))?.to_string();
     let id = v["seq"].as_i64().filter(|&i| i >= 0).ok_or_else(|| ApiError::new(400, "seq is required"))?;
-    s.node.store.mark_read(&who, room, id)?;
+    blocking(&s.node, move |n| Ok(n.store.mark_read(&who, &room, id)?)).await?;
     Ok(json_resp(json!({ "ok": true }), 200))
 }
 
@@ -635,8 +671,8 @@ async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
 }
 
 async fn names(State(s): State<AppState>, _: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
-    let p = params(&raw);
-    Ok(json_resp(json!({ "names": s.node.names_list(p.get("prefix").map(|s| s.as_str()).unwrap_or(""))? }), 200))
+    let prefix = params(&raw).remove("prefix").unwrap_or_default();
+    Ok(json_resp(json!({ "names": blocking(&s.node, move |n| Ok(n.names_list(&prefix)?)).await? }), 200))
 }
 
 async fn upload(
@@ -740,7 +776,7 @@ async fn stream(
         .or_else(|| p.get("after").cloned());
     let after = match given.and_then(|g| g.trim().parse::<i64>().ok()) {
         Some(a) if a >= 0 => a,
-        _ => s.node.store.last_id()?,
+        _ => blocking(&s.node, |n| Ok(n.store.last_id()?)).await?,
     };
     let mut rx = s.node.events.subscribe();
     let mut trust = s.node.trust.subscribe();
@@ -753,12 +789,21 @@ async fn stream(
         beat.tick().await;
         let mut chunk = String::from("retry: 2000\n: connected\n\n");
         loop {
-            if !node.active(&who) { break; }
-            let Ok((rows, more)) = node.store.query(&Query { after: Some(after), ..Default::default() }, &who, MAX_TEXT) else { break };
-            for (r, m) in rows.iter().zip(messages_json(&node, &rows, &who)) {
+            // The caller's standing and the next rows, off the async workers (see Caller).
+            let (n, w) = (node.clone(), who.clone());
+            let read = tokio::task::spawn_blocking(move || -> Option<_> {
+                if !n.active(&w) { return None; }
+                let (rows, more, upto) = n.store.query_upto(&Query { after: Some(after), ..Default::default() }, &w, MAX_TEXT).ok()?;
+                let msgs = messages_json(&n, &rows, &w);
+                Some((rows.iter().map(|r| r.id).collect::<Vec<_>>(), msgs, more, upto))
+            }).await;
+            let Ok(Some((ids, msgs, more, upto))) = read else { break };
+            for (id, m) in ids.into_iter().zip(msgs) {
                 chunk.push_str(&sse_event(&m));
-                after = r.id;
+                after = id;
             }
+            // Past the rows this caller may not see too, so the next wakeup does not read them again.
+            after = after.max(upto);
             if !chunk.is_empty() {
                 let bytes = Bytes::from(std::mem::take(&mut chunk));
                 if !matches!(tokio::time::timeout(Duration::from_secs(15), tx.send(Ok(bytes))).await, Ok(Ok(()))) { break; }

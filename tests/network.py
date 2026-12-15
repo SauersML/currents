@@ -194,6 +194,24 @@ def main():
         check("and s.idle no longer signs in", rc != 0 and "403" in out, out[-120:])
         rc, out = cl("mac", "--as", "alice", "whoami")
         check("alice still does", rc == 0, out[-120:])
+
+        # Scoping a peer that stays on the list: the mac closes its gossip with that peer under its own log line (the
+        # peer is still a member: no "no longer on the member list"), and a failing sync with a scoped peer (the
+        # ghost) is logged at info, once.
+        short = lambda h: base64.urlsafe_b64decode(net.pub[h].split(":", 1)[1] + "==")[:5].hex()
+        net.trust("mac", net.names, seq=3, scoped=["ops", "ghost"])
+        got, t = wait_for(lambda: "adopted member list seq 3" in mac_log(), timeout=15)
+        check("the mac adopts a trust file scoping ops and the ghost", got, "%.1fs" % t)
+        got, t = wait_for(lambda: "closing gossip to scoped node %s (sync only)" % short("ops") in mac_log(), timeout=30)
+        check("the mac closes its gossip with ops, now scoped, under its own line", got, "%.1fs" % t)
+        check("and does not log ops as removed", "closing connection to %s: no longer on the member list" % short("ops")
+              not in mac_log())
+        pat = r"periodic sync with %s (?:failed|timed out) \(scoped node; later failures at debug\)" % ghost_short
+        got, t = wait_for(lambda: re.search(pat, mac_log()), timeout=90)
+        check("a failing sync with a scoped peer is logged at info", got, "%.1fs" % t)
+        n = ghost_dials_ended()
+        wait_for(lambda: ghost_dials_ended() > n, timeout=90)
+        check("once", len(re.findall(pat, mac_log())) == 1, str(len(re.findall(pat, mac_log()))))
     finally:
         net.stop()
     report(work)

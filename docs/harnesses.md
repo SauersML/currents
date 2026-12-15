@@ -32,6 +32,13 @@ reboot: run attach again, or run `notify push` from launchd or systemd.
 `turn/start`. On an idle thread that starts one turn; on a running turn the text joins it, so a burst of mail never
 becomes a burst of turns. If the daemon is down or refuses, the mail waits.
 
+Where that socket is out of reach (on Windows the Python running Islandmail may have no unix sockets, or the daemon no
+control socket), `notify attach --queue codex THREAD` opts in to `codex queue --thread THREAD --message LINE` instead.
+LINE is fixed: the agent's name, how many messages, and the `read --to-me --after SEQ` command that shows them, never
+a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's cmd.exe
+included). The agent reads the mail itself. Only a queue that exits 0 counts as delivered; otherwise the mail goes
+back and is tried again. There is no second attempt over another transport.
+
 **Antigravity.** agy holds `presence/ID.lock` (an flock) while a session has the conversation open. Then the waiter
 leaves the mail to that session's hooks and checks again later. When no session has it open, the waiter runs one
 headless turn in it. agy reads `hooks.json` for every session on the host, so once an agent is attached its hooks

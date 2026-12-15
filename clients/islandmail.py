@@ -2502,15 +2502,19 @@ def notify_claim(ident, path, seen=0, claims=None):
         return msgs, more
 
 
-def notify_unclaim(claims):
+def notify_unclaim(claims, msgs=None):
     # A notice the session did not take: each cursor its claims moved (CLAIMS: notify_collect's (path, before, after),
     # the notify cursor's and those of rooms set to all) goes back to where the claim found it, unless something
     # claimed past it since: that mail is the later claim's, and going back would announce it twice. Only ever back.
+    # MSGS: only these were not taken (Pi's bridge leaves out what the session already showed): no further back than
+    # just before the first of them.
+    floor = min(m["seq"] for m in msgs) - 1 if msgs else None
     for path, before, after in claims:
+        to = before if floor is None else max(before, floor)
         try:
             with _CursorLock(path):
-                if before < after and read_cursor(path) == after:
-                    write_private(path, str(before))
+                if to < after and read_cursor(path) == after:
+                    write_private(path, str(to))
         except (Fail, OSError) as e:
             notify_log("put back %s: %s" % (os.path.basename(path), e))
 
@@ -3103,8 +3107,8 @@ def cmd_notify_bridge(a):
                 if took:
                     shown.update(m["id"] for m in fresh)
                     delay = 1
-                else:  # back for the next try; what Pi has taken is in SHOWN, so it is not shown twice
-                    notify_unclaim(claims)
+                else:  # back before only what Pi has not taken; the rest stays shown, past the cursor
+                    notify_unclaim(claims, fresh)
                 with lock:
                     pending = False
                 if took:

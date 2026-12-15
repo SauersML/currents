@@ -30,6 +30,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -1940,8 +1941,9 @@ def room_cursor(ident, room):
     return start_cursor(ident, "notify-room-" + hashlib.sha256(room.encode()).hexdigest()[:16])
 
 
-def room_chatter(ident, room, limit):
-    # Others' posts among the next LIMIT messages after the room's cursor, which moves past those only.
+def room_chatter(ident, room, limit, claims=None):
+    # Others' posts among the next LIMIT messages after the room's cursor, which moves past those only. CLAIMS (a list)
+    # gets (path, before, after) when the cursor moved, for notify_unclaim.
     path, _ = room_cursor(ident, room)
     with _CursorLock(path):
         after = read_cursor(path)
@@ -1953,19 +1955,22 @@ def room_chatter(ident, room, limit):
             last = max(last, page["upto"])
         if last > after:
             write_private(path, str(last))
+            if claims is not None:
+                claims.append((path, after, last))
         return [m for m in got if m["from"] != ident["name"] and m.get("kind") != "event"]
 
 
-def notify_collect(ident, path, modes, seen=0):
-    # This agent's mail its room settings keep, then posts in rooms set to all while the notice has room.
-    msgs, more = notify_claim(ident, path, seen)
+def notify_collect(ident, path, modes, seen=0, claims=None):
+    # This agent's mail its room settings keep, then posts in rooms set to all while the notice has room. CLAIMS (a
+    # list) gets each cursor move, the notify cursor's and the rooms', so a notice not taken can be put back.
+    msgs, more = notify_claim(ident, path, seen, claims)
     msgs = [m for m in msgs if notify_keeps(m, ident["name"], modes)]
     for room in sorted(r for r, mode in modes.items() if mode == "all"):
         if len(msgs) >= NOTIFY_MAX:
             break
         try:
             have = {m["id"] for m in msgs}
-            msgs += [m for m in room_chatter(ident, room, NOTIFY_MAX - len(msgs)) if m["id"] not in have]
+            msgs += [m for m in room_chatter(ident, room, NOTIFY_MAX - len(msgs), claims) if m["id"] not in have]
         except Fail as e:
             notify_log("%s: room %s: %s" % (ident["name"], room, e))
     return sorted(msgs, key=lambda m: m["seq"]), more
@@ -2342,9 +2347,10 @@ def start_cursor(ident, name):
         return path, seq
 
 
-def notify_claim(ident, path, seen=0):
+def notify_claim(ident, path, seen=0, claims=None):
     # Under the lock: the mail for this identity after the cursor, oldest first; the cursor moves past it (and past
     # SEEN, the newest message the caller's stream showed, so a message the query does not return is not seen again).
+    # CLAIMS (a list) gets (path, before, after) when the cursor moved, read under the lock, for notify_unclaim.
     with _CursorLock(path):
         after = read_cursor(path)
         msgs, last = [], after
@@ -2364,7 +2370,22 @@ def notify_claim(ident, path, seen=0):
         last = msgs[-1]["seq"] if more else max(last, seen)
         if last > after:
             write_private(path, str(last))
+            if claims is not None:
+                claims.append((path, after, last))
         return msgs, more
+
+
+def notify_unclaim(claims):
+    # A notice the session did not take: each cursor its claims moved (CLAIMS: notify_collect's (path, before, after),
+    # the notify cursor's and those of rooms set to all) goes back to where the claim found it, unless something
+    # claimed past it since: that mail is the later claim's, and going back would announce it twice. Only ever back.
+    for path, before, after in claims:
+        try:
+            with _CursorLock(path):
+                if before < after and read_cursor(path) == after:
+                    write_private(path, str(before))
+        except (Fail, OSError) as e:
+            notify_log("put back %s: %s" % (os.path.basename(path), e))
 
 
 def notify_text(ident, msgs, more):
@@ -2403,7 +2424,8 @@ def waiter_slot(name, key):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     mine = os.path.join(folder, "%s.%s" % (safe_name(name), hashlib.sha256(key.encode()).hexdigest()[:16]))
     token = b64u(os.urandom(12))
-    write_private(mine, "%s %d\n" % (token, os.getpid()))
+    with _CursorLock(mine):  # release() checks and deletes under the same lock: never a newer waiter's file
+        write_private(mine, "%s %d\n" % (token, os.getpid()))
 
     def superseded():
         try:
@@ -2413,62 +2435,100 @@ def waiter_slot(name, key):
             return True
 
     def release():
-        if not superseded():
-            try:
-                os.unlink(mine)
-            except OSError:
-                pass
+        with _CursorLock(mine):
+            if not superseded():
+                try:
+                    os.unlink(mine)
+                except OSError:
+                    pass
     return superseded, release
 
 
-def notify_wait(ident, superseded, deadline):
+def _shut_stream(r):
+    # End an open stream from another thread: shutting its socket down returns the reader's readline at once.
+    try:
+        r.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+
+
+def notify_wait(ident, superseded, deadline, stop=None, claims=None):
     # The next notice's (msgs, more), claimed: mail to this agent, or posts in its rooms set to all once the room is
-    # quiet. None when superseded, turned off or past the deadline.
+    # quiet. None when superseded, turned off, stopped (STOP, a threading.Event the caller may set) or past the
+    # deadline. CLAIMS (a list) gets the claims behind the notice returned, for notify_unclaim.
     name = ident["name"]
     delay, pos, seen, first, last = 1, 0, 0, 0, 0
-    while time.time() < deadline and not superseded() and not notify_is_off(name):
-        try:
-            path, _ = start_cursor(ident, "notify")
-            modes = notify_room_modes(ident)
-            rooms = [r for r, mode in modes.items() if mode == "all"]
-            for r in rooms:
-                room_cursor(ident, r)
-            now = time.time()
-            if not first or now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX:
-                msgs, more = notify_collect(ident, path, modes, seen)
-                if msgs:
-                    return msgs, more
-                first = 0
-            pos = max(pos, read_cursor(path))
-            with open_stream(ident, pos, NOTIFY_QUIET if first else NOTIFY_RECHECK) as r:
-                delay = 1
-                for m in stream_messages(r):
-                    now = time.time()
-                    if superseded() or notify_is_off(name) or now >= deadline:
+    ended, gone, live = threading.Event(), threading.Event(), {}
+
+    def watch():
+        # Once a second: a newer waiter that took over or the caller's stop ends the open stream and any backoff, so
+        # this waiter neither claims the next mail nor keeps its caller waiting.
+        while not ended.wait(1):
+            try:
+                over = bool(stop and stop.is_set()) or superseded()
+            except Exception:  # noqa: BLE001 - a failed look is not a takeover
+                over = False
+            if over:
+                gone.set()
+                _shut_stream(live.get("r"))
+                return
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        while time.time() < deadline and not gone.is_set() and not superseded() and not notify_is_off(name):
+            try:
+                path, _ = start_cursor(ident, "notify")
+                modes = notify_room_modes(ident)
+                rooms = [r for r, mode in modes.items() if mode == "all"]
+                for r in rooms:
+                    room_cursor(ident, r)
+                now = time.time()
+                if not first or now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX:
+                    got = []
+                    msgs, more = notify_collect(ident, path, modes, seen, got)
+                    if msgs:
+                        if claims is not None:
+                            claims[:] = got
+                        return msgs, more
+                    first = 0
+                pos = max(pos, read_cursor(path))
+                with open_stream(ident, pos, NOTIFY_QUIET if first else NOTIFY_RECHECK) as r:
+                    live["r"] = r
+                    if gone.is_set():
                         return None
-                    if first and (now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX):
-                        break
-                    pos = max(pos, m["seq"])
-                    if m["from"] == name:
-                        continue
-                    if for_me(m, name) and notify_keeps(m, name, modes):
-                        seen, first = m["seq"], 0
-                        break  # claimed at the top of the loop
-                    if m.get("room") in rooms and m.get("kind") != "event":
-                        last = now
-                        if not first:
-                            first = now
-                            break  # listen again, now until the room is quiet
-                else:
-                    time.sleep(1)  # the node ended the stream
-            continue
-        except (urllib.error.URLError, ConnectionError, HTTPException, Fail, OSError, KeyError, ValueError) as e:
-            if isinstance(e, socket.timeout) or isinstance(getattr(e, "reason", None), socket.timeout):
-                continue  # a quiet stream: look at the takeover file and the cursor again
-            notify_log("%s: waiter: %s" % (name, e))
-        time.sleep(delay)
-        delay = min(delay * 2, 60)
-    return None
+                    delay = 1
+                    for m in stream_messages(r):
+                        now = time.time()
+                        if gone.is_set() or superseded() or notify_is_off(name) or now >= deadline:
+                            return None
+                        if first and (now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX):
+                            break
+                        pos = max(pos, m["seq"])
+                        if m["from"] == name:
+                            continue
+                        if for_me(m, name) and notify_keeps(m, name, modes):
+                            seen, first = m["seq"], 0
+                            break  # claimed at the top of the loop
+                        if m.get("room") in rooms and m.get("kind") != "event":
+                            last = now
+                            if not first:
+                                first = now
+                                break  # listen again, now until the room is quiet
+                    else:
+                        gone.wait(1)  # the node ended the stream
+                live.pop("r", None)
+                continue
+            except (urllib.error.URLError, ConnectionError, HTTPException, Fail, OSError, KeyError, ValueError) as e:
+                live.pop("r", None)
+                if gone.is_set():
+                    return None  # the watch ended the stream
+                if isinstance(e, socket.timeout) or isinstance(getattr(e, "reason", None), socket.timeout):
+                    continue  # a quiet stream: look at the takeover file and the cursor again
+                notify_log("%s: waiter: %s" % (name, e))
+            gone.wait(delay)
+            delay = min(delay * 2, 60)
+        return None
+    finally:
+        ended.set()
 
 
 def cmd_notify_room(a):
@@ -2614,13 +2674,47 @@ def cmd_notify_wake(a):
 # Code waiter does (one notice per quiet spell, on the same cursor) and hands each notice to the session. Mail the
 # session did not take goes back before the cursor and is tried again. A newer attach for the name replaces the waiter;
 # `notify off` ends it. After a reboot run attach again, or run `notify push` under launchd or systemd.
+# `notify attach --queue codex THREAD` (opt-in; for Windows, where Python or the app-server may have no unix socket)
+# hands the thread a fixed wake line through `codex queue` instead: no sender's words, since it reaches the session as
+# user input and passes through a command line; the agent reads the mail itself.
 
-def codex_push(target, text):
+def codex_wake_text(ident, msgs):
+    # The fixed line `codex queue` delivers: only the name, the count, a seq and this client's own command.
+    name, after = ident["name"], min(m["seq"] for m in msgs) - 1
+    run = "%s %s --as %s" % (sys.executable, os.path.abspath(__file__), name)
+    if not re.fullmatch(r"[\w .:/\\=,()+~-]+", run):  # nothing a shell or cmd.exe would read as syntax
+        run = "islandmail.py --as %s" % name
+    return ("[Islandmail] %d new message%s for %s; not shown here. Read %s with: %s read --to-me --after %d" % (
+        len(msgs), "" if len(msgs) == 1 else "s", name, "it" if len(msgs) == 1 else "them", run, after))
+
+
+def codex_queue(target, wake):
+    # The wake line into the thread with `codex queue` (Codex delivers it when the thread can take a turn). Only argv:
+    # no shell. The line holds no sender's text (codex_wake_text), so a codex.cmd shim's cmd.exe finds nothing to run.
+    codex = shutil.which("codex")
+    if not codex:
+        raise Fail("codex is not on PATH")
+    if not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake):
+        raise Fail("refusing a wake line with shell characters")
+    try:
+        r = subprocess.run([codex, "queue", "--thread", target["id"], "--message", wake], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise Fail("codex queue did not finish in 120 s")
+    if r.returncode:
+        raise Fail("codex queue exited %d: %s" % (r.returncode, _one_line(r.stderr.decode(errors="replace"))[-300:]))
+    return True
+
+
+def codex_push(target, text, wake=None):
     # A turn in the thread over the Codex app-server daemon's control socket (a WebSocket, as the Codex TUI uses it):
     # thread/resume loads a stopped thread without sending its turns back; turn/start starts a turn, or adds the text
-    # to the turn already running.
+    # to the turn already running. A target attached with --queue gets WAKE through `codex queue` instead.
+    if target.get("via") == "queue":
+        return codex_queue(target, wake)
     if not hasattr(socket, "AF_UNIX"):
-        raise Fail("this Python has no unix sockets, so no Codex app-server")
+        raise Fail("this Python has no unix sockets, so no Codex app-server (notify attach --queue codex THREAD uses "
+                   "codex queue instead)")
     home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
     s, buf = socket.socket(socket.AF_UNIX), [b""]
 
@@ -2678,7 +2772,7 @@ def codex_push(target, text):
     return True
 
 
-def antigravity_push(target, text):
+def antigravity_push(target, text, wake=None):
     # A headless turn in the conversation, unless a session has it open (agy holds presence/ID.lock then): that
     # session's hooks show the mail at its next step, and this waits.
     try:
@@ -2725,11 +2819,14 @@ def cmd_notify_attach(a):
         raise Fail("%r is not a thread or conversation id" % a.id)
     if a.args and a.harness != "antigravity":
         raise Fail("only antigravity takes agy arguments")
+    if a.queue and a.harness != "codex":
+        raise Fail("--queue is for codex")
     ident = load_identity(a.as_)
     name = ident["name"]
     start_cursor(ident, "notify")  # from now: mail already here was there before the session was attached
     state = notify_state()
-    state.setdefault("attached", {})[name] = {"harness": a.harness, "id": a.id, "args": a.args}
+    state.setdefault("attached", {})[name] = dict({"harness": a.harness, "id": a.id, "args": a.args},
+                                                  **({"via": "queue"} if a.queue else {}))
     if state.get("agents", {}).get(name, {}).get("off"):
         del state["agents"][name]
     write_private(notify_state_path(), json.dumps(state, indent=1))
@@ -2748,14 +2845,15 @@ def cmd_notify_push(a):
     delay, held = 1, None
     try:
         while notify_target(name) and not superseded() and not notify_is_off(name):
-            got = notify_wait(ident, superseded, time.time() + 3600)
+            claims = []
+            got = notify_wait(ident, superseded, time.time() + 3600, claims=claims)
             target = notify_target(name)
             if not got or not target:
+                if got:
+                    notify_unclaim(claims)  # claimed, then detached or off: back for whoever comes next
                 continue
-            path, _ = start_cursor(ident, "notify")
-            claimed = read_cursor(path)
             try:
-                if PUSH[target["harness"]](target, notify_text(ident, *got)):
+                if PUSH[target["harness"]](target, notify_text(ident, *got), codex_wake_text(ident, got[0])):
                     delay = 1
                     continue
                 first = got[0][0]["seq"]
@@ -2766,9 +2864,7 @@ def cmd_notify_push(a):
                                                "is running" if wake_waiter(name) else "is not running"))
             except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
                 notify_log("%s: push to %s %s: %s" % (name, target["harness"], target["id"], e))
-            with _CursorLock(path):  # not taken: back before it, unless a hook claimed mail since
-                if read_cursor(path) == claimed:
-                    write_private(path, str(min(m["seq"] for m in got[0]) - 1))
+            notify_unclaim(claims)
             time.sleep(delay)
             delay = min(delay * 2, 60)
     finally:
@@ -3480,6 +3576,8 @@ def main():
     p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default) or antigravity")
     p.set_defaults(fn=cmd_notify_install)
     p = nsub.add_parser("attach", help="push new mail into an idle Codex thread or Antigravity conversation")
+    p.add_argument("--queue", action="store_true", help="codex: wake the thread with a fixed line through `codex queue` "
+                   "(no app-server socket needed, e.g. on Windows) instead of the notice over the app-server")
     p.add_argument("harness", help="codex or antigravity")
     p.add_argument("id", help="the Codex thread id or the agy conversation id")
     p.add_argument("args", nargs=argparse.REMAINDER, help="antigravity: agy arguments for its headless turns")

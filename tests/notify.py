@@ -43,7 +43,9 @@ def main():
     project = os.path.join(work, "project")
     os.makedirs(claude)
     os.makedirs(project)
-    env = net.env("n", CLAUDE_CONFIG_DIR=claude)
+    # notify install/off write every harness's files (Claude Code's, Antigravity's hooks.json): each goes to a
+    # throwaway folder here, never the user's own.
+    env = net.env("n", CLAUDE_CONFIG_DIR=claude, ANTIGRAVITY_CONFIG_DIR=os.path.join(work, "antigravity-config"))
     for k in ("CLAUDECODE",):
         env.pop(k, None)
     user_settings = os.path.join(claude, "settings.json")

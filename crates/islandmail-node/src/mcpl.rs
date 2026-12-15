@@ -177,6 +177,9 @@ struct Conn {
 /// the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
 
+/// How long the backlog waits for the host to answer channels/register before it goes on without channels.
+const REGISTER_WAIT: Duration = Duration::from_secs(30);
+
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();
     let mut events = node.events.subscribe();
@@ -246,14 +249,10 @@ impl Conn {
         }
     }
 
-    /// What a new grant starts: the backlog it allows pushed, the rooms registered as channels.
+    /// What a new grant starts: the rooms registered as channels, then the backlog it allows pushed.
     fn after_grant(&mut self) {
-        if self.ready && self.push_allowed() {
-            self.flush_backlog();
-        }
-        if self.ready {
-            self.sync_channels();
-        }
+        self.sync_channels();
+        self.flush_backlog();
     }
 
     fn send(&mut self, v: Value) {
@@ -316,8 +315,8 @@ impl Conn {
                     if self.rescan_due {
                         self.rescan_soon();
                     }
-                    self.flush_backlog();
                 }
+                self.flush_backlog();
                 return;
             }
             let Some((rpc, m, _)) = self.pending.as_ref() else { return };
@@ -705,6 +704,9 @@ impl Conn {
             self.rescan_soon();
             self.flush_backlog();
         }
+        if self.registering.is_some() {
+            self.flush_backlog(); // REGISTER_WAIT may have passed
+        }
         if !self.closed && self.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
             self.close(4008, "push acknowledgement timed out");
         }
@@ -800,6 +802,12 @@ impl Conn {
     /// @mention, a DM or a reply to it, as push/event. Messages for neither are passed over.
     fn flush_backlog(&mut self) {
         if !self.ready || self.pending.is_some() { return; }
+        // The host opens rooms by answering channels/register (sent at `last_scan`): until then their rows must not be
+        // passed over. Reading the cursor starts an agent's first connection here, not at the answer.
+        if self.registering.is_some() && self.last_scan.is_some_and(|t| t.elapsed() < REGISTER_WAIT) {
+            let _ = self.node.store.cursor(&self.who.key);
+            return;
+        }
         // A room-list read is owed: a row in a room it would add (and open) must not be passed over as one in no
         // open room, so the backlog waits for that read.
         if self.rescan_due && self.registered && self.channels_allowed() { return; }
@@ -1138,6 +1146,25 @@ mod tests {
         answer_registration(&mut c, json!({ "result": {} }));
         assert_eq!((first, accept_all(&mut c)), (vec!["during the first registration".to_string()],
                    ["not answered", "missed one", "missed two", "during the registration"].map(String::from).to_vec()));
+    }
+
+    /// A host that refuses channels/register, or never answers it, still gets its mail.
+    #[test]
+    fn mail_arrives_without_a_registration() {
+        for refused in [true, false] {
+            let (node, alice, ..) = crate::node::tests::setup();
+            let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+            let node = Arc::new(node);
+            let mut c = connect(&node, &who);
+            c.on_row(Some(node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "mail" })).unwrap().row.id));
+            if refused {
+                answer_registration(&mut c, json!({ "error": { "code": -32000, "message": "no" } }));
+            } else {
+                c.last_scan = Some(std::time::Instant::now() - REGISTER_WAIT);
+                c.on_tick();
+            }
+            assert_eq!(accept_all(&mut c), ["mail"], "refused: {refused}");
+        }
     }
 
     /// S, 12-13: the 210-character untrusted-content notice was repeated on every pushed message. It goes once, in

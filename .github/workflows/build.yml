@@ -238,8 +238,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install -r clients/requirements.txt
           "$RUNNER_TEMP/venv/bin/python" tests/old_release_node.py --bin target/debug/islandmail-node \
             --islandmail clients/islandmail.py --old-bin "$RUNNER_TEMP/old-node"
-      # fuzz/ is a workspace of its own that only the nightly fuzz run (fuzz.yml) builds: check that it still compiles.
-      # In this job because it is the shortest; in its target folder, so main's cache holds the checked dependencies.
+      # fuzz/ is a workspace of its own: nothing above compiles it.
       - name: Fuzz targets compile
         run: |
           cp Cargo.lock fuzz/

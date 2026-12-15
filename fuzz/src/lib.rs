@@ -16,8 +16,8 @@ use islandmail_node::store::Store;
 
 pub const NETWORK: [u8; 32] = [7; 32];
 
-/// Nodes A and B (full peers) and C (scoped: its own names, and carol's certificate), then agents: alice and bob (pinned,
-/// a.alice and a.bob), carol and dave (certified by node A, c.carol and c.dave), erin (certified by node C, e.erin).
+/// Nodes A, B and C (scoped, sharing c.carol), then agents: alice and bob (pinned, a.alice and a.bob), carol and dave
+/// (certified by node A, c.carol and c.dave), erin (certified by node C, e.erin).
 pub fn seed(i: u8) -> Seed {
     Seed::from_bytes([i + 1; 32])
 }
@@ -84,7 +84,7 @@ pub fn node(seed: Seed) -> Node {
     Node::new(store, list.clone(), seed, opts, tokio::sync::mpsc::channel(1 << 16).0)
 }
 
-/// Alice's message to `to` ("all": members mail, else private), audience `keys`, with `blob` attached; `seal` seals it.
+/// A message from alice to `to` (members mail if "all", else private) for the audience `keys`.
 fn message(text: &str, to: &str, keys: &[PublicKey], blob: Option<&[u8]>, ts_ms: i64, salt: u8,
            seal: impl FnOnce(Draft<'_>) -> Envelope) -> Envelope {
     let (from, sub, thread, salt) = ("a.alice", "agent:alice@test", "t", [salt; 16]);
@@ -105,7 +105,6 @@ pub fn blob_id(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
-/// `message` as envelope v1, written by `node`.
 pub fn plain(node: &Seed, to: &str, keys: &[PublicKey], blob: Option<&[u8]>, ts_ms: i64) -> Envelope {
     message("hello", to, keys, blob, ts_ms, 0, |d| Envelope::seal(d, node).unwrap())
 }

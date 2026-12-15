@@ -112,10 +112,14 @@ function load(as) {
 		registerTool(tool) { this.tools.set(tool.name, tool); },
 		on(event, handler) { this.handlers[event] = handler; },
 		fail: false,
+		busy: false,
 		sendMessage(message, options) {
 			if (this.fail) throw new Error("stale session");
 			this.sent.push({ message, options });
+			if (!this.busy) this.show();
 		},
+		/** The last notice enters the session: at once when Pi is idle, at the running turn's next step when it is busy. */
+		show() { this.handlers.message_end({ message: { role: "custom", ...this.sent.at(-1).message } }); },
 	};
 	islandmail(pi);
 	return pi;
@@ -123,7 +127,7 @@ function load(as) {
 /** A fake TUI context that records status updates; MODEL null is a session with no model selected. */
 function tui(mode = "tui", model = { id: "fake" }) {
 	const statuses = [], notes = [];
-	return { mode, model, hasUI: true, statuses, notes, ui: { setStatus: (_key, value) => statuses.push(value), notify: (text) => notes.push(text) } };
+	return { mode, model, idle: true, isIdle() { return this.idle; }, hasUI: true, statuses, notes, ui: { setStatus: (_key, value) => statuses.push(value), notify: (text) => notes.push(text) } };
 }
 const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 
@@ -200,6 +204,30 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	await pi.handlers.session_shutdown({}, ctx);
 	delete process.env.FAKE_NOTICES;
 	delete process.env.FAKE_END;
+}
+
+// A busy Pi only queues a notice, and Escape clears that queue: neither may count as taken.
+{
+	process.env.FAKE_NOTICES = JSON.stringify(["dropped by Escape", "shown"]);
+	const pi = load("bob");
+	pi.busy = true;
+	const ctx = tui();
+	ctx.idle = false;
+	const before = entries().length;
+	const replies = () => entries().slice(before).filter((e) => e.reply).map((e) => e.reply.type).join();
+	await pi.handlers.session_start({}, ctx);
+	await until(() => pi.sent.length === 1);
+	await new Promise((r) => setTimeout(r, 1_200));
+	check("a notice still queued in a busy session is not acked", replies() === "", replies());
+	ctx.idle = true;
+	await until(() => pi.sent.length === 2);
+	ctx.idle = false;
+	check("a notice Escape dropped is nacked, so its mail is announced again", replies() === "nack", replies());
+	pi.show();
+	await until(() => replies() === "nack,ack");
+	check("a queued notice is acked once it is in the session", replies() === "nack,ack", replies());
+	await pi.handlers.session_shutdown({}, ctx);
+	delete process.env.FAKE_NOTICES;
 }
 
 // A bridge exit with code 2: an argument error means a client without the bridge, anything else is shown as it is;

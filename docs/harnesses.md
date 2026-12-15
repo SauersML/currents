@@ -65,13 +65,12 @@ error and start without the extension.
 
 In a TUI session the extension runs `--as NAME notify bridge`, the waiter of the other adapters (`notify_wait`, so
 the same cursor, batching and room settings) speaking JSON lines: it writes each notice (`notify_text`) and the
-extension answers ack once `pi.sendMessage(..., {triggerTurn: true, deliverAs: "steer"})` has taken it into the
-session or the running turn, which starts a turn when the session is idle and joins the running turn when it is busy.
-With no model selected no turn can start, so the extension nacks. A nack, or the session ending before it answers,
-puts the mail back before the cursor (as the push waiter does) for the next try. `sendMessage` does not report a turn
-that fails to start for another reason (auth, say): that notice is acked and lost to the session, though the message
-stays in the inbox. A message Pi took is not shown again by that bridge even if the cursor goes back. Closing the
-bridge's stdin ends it at once, so a session's end or `/reload` does not wait on it. One bridge per name waits
+extension passes it to `pi.sendMessage(..., {triggerTurn: true, deliverAs: "steer"})`, which starts a turn when the
+session is idle and joins the running turn when it is busy. A busy Pi only queues it, and Escape clears that queue, so
+the extension acks when the notice enters the session (`message_end`) and nacks when the session is idle without it, or
+no model is selected. A nack, or the session ending before it answers, puts the mail back before the cursor (as the
+push waiter does) for the next try. A message Pi took is not shown again by that bridge even if the cursor goes back.
+Closing the bridge's stdin ends it at once, so a session's end or `/reload` does not wait on it. One bridge per name waits
 (`waiter_slot`): a newer session takes over and the older one stands by until the newer one's slot is free. `pi -p`
 and subagents get the tools but no bridge.
 

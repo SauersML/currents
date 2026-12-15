@@ -118,8 +118,21 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 	let stopped = false;
 	let warned = false;
 	let retryMs = 1_000;
+	let handed: string | undefined; // the batch given to Pi and not in the session yet
 	const setState = (state: string) =>
 		ctx.ui.setStatus("islandmail", state === "owner" ? `mail ${mailbox.name}` : `mail ${mailbox.name}:${state}`);
+	const settle = (type: "ack" | "nack") => {
+		if (handed && child?.stdin.writable) child.stdin.write(`${JSON.stringify({ type, batch: handed })}\n`);
+		handed = undefined;
+	};
+	// A busy Pi only queues the notice, and Escape clears that queue: ack once the notice is in the session, nack when
+	// the session is idle without it.
+	pi.on("message_end", ({ message }) => {
+		if (message.role === "custom" && (message.details as { batch?: string } | undefined)?.batch === handed) settle("ack");
+	});
+	const unshown = setInterval(() => {
+		if (handed && ctx.isIdle()) settle("nack");
+	}, 1_000);
 
 	const start = () => {
 		if (stopped) return;
@@ -128,9 +141,6 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 		let state = "starting";
 		const proc = spawnClient(mailbox, ["notify", "bridge", ...(preview ? [] : ["--no-preview"])], "pipe");
 		child = proc;
-		const answer = (type: "ack" | "nack", batch: string) => {
-			if (proc.stdin.writable) proc.stdin.write(`${JSON.stringify({ type, batch })}\n`);
-		};
 		// A bridge can exit between a notice and its ack; the close handler owns what happens next.
 		proc.stdin.on("error", () => proc.kill());
 		proc.stderr.on("data", (chunk: Buffer) => (stderr = (stderr + chunk.toString("utf8")).slice(-STDERR_LIMIT)));
@@ -149,24 +159,21 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 				return;
 			}
 
-			// The notice starts a turn when the session is idle and joins the running one when busy. Ack once Pi has taken it
-			// into the session or the running turn; a nack puts the mail back before the cursor for the next try. With no
-			// model no turn can start, so nack. sendMessage does not report a turn that fails to start for another reason
-			// (auth, say): that notice is acked and lost to this session (the message stays in the inbox).
+			// The notice starts a turn when the session is idle and joins the running one when busy. A nack puts the mail
+			// back before the cursor for the next try. With no model no turn can start, so nack.
+			handed = event.batch;
 			try {
 				if (!ctx.model) {
-					answer("nack", event.batch);
+					settle("nack");
 					return;
 				}
 				pi.sendMessage(
-					{ customType: "islandmail-notice", content: event.text, display: true, details: { identity: mailbox.name, ids: event.ids } },
+					{ customType: "islandmail-notice", content: event.text, display: true, details: { identity: mailbox.name, ids: event.ids, batch: event.batch } },
 					{ triggerTurn: true, deliverAs: "steer" },
 				);
 			} catch {
-				answer("nack", event.batch);
-				return;
+				settle("nack");
 			}
-			answer("ack", event.batch);
 		});
 
 		// One close path owns retries and warnings; `notify off` and a stop end the bridge for good.
@@ -207,6 +214,7 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 	// 2 s and SIGKILL 2 s later; the stop does not wait past that, so Pi's shutdown never hangs on it.
 	return async () => {
 		stopped = true;
+		clearInterval(unshown);
 		if (restart) clearTimeout(restart);
 		const proc = child;
 		if (!proc) return;

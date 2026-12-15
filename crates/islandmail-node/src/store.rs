@@ -375,10 +375,8 @@ impl Db {
     }
 
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Connection>> {
-        // Debug builds (the tests, and the node the suites run) panic in a task on a worker: tokio's own blocking lock
-        // refuses such a thread. A task in `spawn_blocking`, and code outside any task, may wait.
         #[cfg(debug_assertions)]
-        if tokio::task::try_id().is_some() { drop(tokio::sync::Mutex::new(()).blocking_lock()); }
+        off_the_workers();
         #[cfg(test)]
         self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let db = self.lock.lock();
@@ -388,6 +386,21 @@ impl Db {
             self.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
         db
+    }
+}
+
+/// Debug builds (the tests, and the node the suites run) stop here in a task on an async worker: tokio's own blocking
+/// lock refuses such a thread. A task in `spawn_blocking`, and code outside any task, may wait. The whole process stops,
+/// because a panic in a background task would end only that task, and no test would see it.
+#[cfg(debug_assertions)]
+fn off_the_workers() {
+    if tokio::task::try_id().is_none() { return }
+    if std::panic::catch_unwind(|| { drop(tokio::sync::Mutex::new(()).blocking_lock()); }).is_err() {
+        use std::io::Write;
+        // Not eprintln: the test harness would keep it.
+        let _ = writeln!(std::io::stderr(), "the store was used on an async worker; use spawn_blocking (#159)\n{}",
+                         std::backtrace::Backtrace::force_capture());
+        std::process::abort();
     }
 }
 

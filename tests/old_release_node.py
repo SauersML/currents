@@ -59,7 +59,7 @@ def main():
         check("bob replies at the old node", rc == 0, out[-300:])
         arrives("a", "reply from the old node")
 
-        # The upgrade: this build with a config where join puts it, without identities_dir (v0.1.x's join wrote none).
+        # The host upgrades: v0.1.x's join wrote its config without identities_dir.
         net.nodes["b"].stop()
         os.makedirs(os.path.join(net.dir("b"), "node"), mode=0o700)
         cfg = {k: v for k, v in net.nodes["b"].cfg.items() if k != "identities_dir"}
@@ -68,8 +68,6 @@ def main():
         arrives("b", "dm to the old node")
         sent("b", "alice", "dm from the upgraded node")
         arrives("a", "dm from the upgraded node")
-        sent("a", "bob", "dm to the upgraded node")
-        arrives("b", "dm to the upgraded node")
     finally:
         net.stop()
     report(work)

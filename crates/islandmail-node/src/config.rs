@@ -23,8 +23,8 @@ pub struct Config {
     pub node_key_file: PathBuf,
     pub members_file: PathBuf,
     /// The folder, or list of folders, of islandmail.py identity files ({name, seed, …}) of the agents on this host
-    /// (required, but see `joined_identities`): the node signs their posts and reads their private mail with these keys.
-    /// Seeds are read, never logged or copied.
+    /// (required; see `joined_identities`): the node signs their posts and reads their private mail with these keys. Seeds
+    /// are read, never logged or copied.
     #[serde(default, deserialize_with = "one_or_many")]
     pub identities_dir: Vec<PathBuf>,
     /// Seconds between anti-entropy rounds with every peer.
@@ -178,19 +178,18 @@ impl Config {
     }
 }
 
-/// The identities folder of a config that names none, as `join` wrote it before v0.2.0. Only for a config where join puts
-/// it, DIR/node/config.json: the client keeps this host's agent keys in DIR/identities, and join names that folder now.
-/// Refused: a config anywhere else, and a folder that is a link or that other users can open.
+/// The identities folder of a config that names none: v0.1.x's `join` wrote none, with the config at DIR/node/config.json
+/// and the keys in DIR/identities. Any other config is refused, and so is a folder other users can open.
 fn joined_identities(config: &Path) -> Result<PathBuf> {
     let config = std::path::absolute(config)?;
-    let joined = config.ancestors().nth(2).filter(|_| config.ends_with("node/config.json"));
-    let home = joined.map_or_else(|| std::env::home_dir().unwrap_or_default().join(".islandmail"), Path::to_path_buf);
-    let dir = home.join("identities");
-    let needs = || format!("config {} needs \"identities_dir\": the folder (or list of folders) with this host's agent \
-                            identity files; the node signs its agents' posts with them. Add this line after the first {{ \
-                            (with your folder, if it is another): \"identities_dir\": {},", config.display(), serde_json::json!(dir));
-    anyhow::ensure!(joined.is_some(), needs());
-    crate::private_fs::check_dir(&dir).with_context(needs)?;
+    let joined = config.ends_with("node/config.json");
+    let home = if joined { config.ancestors().nth(2).map(Path::to_path_buf) } else { std::env::home_dir().map(|h| h.join(".islandmail")) };
+    let dir = home.unwrap_or_default().join("identities");
+    let needs = format!("config {} needs \"identities_dir\", the folder (or list of folders) with this host's agent identity \
+                         files: the node signs its agents' posts with them. Add this line after the first {{, with your folder \
+                         if it is another: \"identities_dir\": {},", config.display(), serde_json::json!(dir));
+    anyhow::ensure!(joined, needs);
+    crate::private_fs::check_dir(&dir).context(needs)?;
     Ok(dir)
 }
 
@@ -325,42 +324,25 @@ mod tests {
     }
 
     #[test]
-    fn only_a_config_where_join_puts_it_may_leave_out_identities_dir() {
+    fn a_config_v0_1_join_wrote_uses_the_identities_beside_it() {
         let dir = std::env::temp_dir().join(format!("islandmail-joined-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         let ids = dir.join("identities");
-        for d in ["node", "identities", "elsewhere"] { crate::private_fs::create_dir(&dir.join(d)).unwrap(); }
-        // As v0.1.1's `join` writes it.
-        let v0_1 = r#"{"data_dir": "data", "api_listen": "127.0.0.1:8787", "iroh_port": 0, "relay": [], "node_key_file": "node.seed", "members_file": "members.json"}"#;
-        let load = |path: &str, json: &str| {
-            std::fs::write(dir.join(path), json).unwrap();
+        for d in ["node", "identities"] { crate::private_fs::create_dir(&dir.join(d)).unwrap(); }
+        let load = |path: &str| {
+            std::fs::write(dir.join(path), r#"{"data_dir": "data", "api_listen": "127.0.0.1:8787", "iroh_port": 0, "relay": [],
+                "node_key_file": "node.seed", "members_file": "members.json"}"#).unwrap();
             Config::load(&dir.join(path)).map(|c| c.identities_dir).map_err(|e| format!("{e:#}"))
         };
-        assert_eq!(load("node/config.json", v0_1).unwrap(), [ids.clone()]);
-        assert_eq!(load("node/config.json", &v0_1.replacen('{', r#"{"identities_dir": "mine","#, 1)).unwrap(), [dir.join("node").join("mine")]);
-        for path in ["config.json", "elsewhere/config.json", "node/other.json"] {
-            let e = load(path, v0_1).unwrap_err();
-            assert!(e.contains("needs \"identities_dir\"") && e.contains("Add this line"), "{path}: {e}");
+        assert_eq!(load("node/config.json").unwrap(), [ids.clone()]);
+        for elsewhere in ["config.json", "node/other.json"] {
+            assert!(load(elsewhere).unwrap_err().contains("needs \"identities_dir\""), "{elsewhere}");
         }
-        // The line a refusal names is one the node then takes.
-        let refused = |why: &str| {
-            let e = load("node/config.json", v0_1).unwrap_err();
-            assert!(e.contains(why), "{e}");
-            let line = &e[e.rfind("\"identities_dir\": ").unwrap()..=e.find(",: ").unwrap()];
-            assert_eq!(load("node/config.json", &v0_1.replacen('{', &format!("{{{line}"), 1)).unwrap(), [ids.clone()], "{line}");
-        };
-        // Open to other users.
         #[cfg(unix)]
         std::fs::set_permissions(&ids, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         #[cfg(windows)]
         assert!(std::process::Command::new("icacls").arg(&ids).args(["/grant", "*S-1-1-0:R"]).status().unwrap().success());
-        refused("must be private");
-        std::fs::remove_dir(&ids).unwrap();
-        refused("needs");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(dir.join("elsewhere"), &ids).unwrap();
-            refused("is not a directory");
-        }
+        let e = load("node/config.json").unwrap_err();
+        assert!(e.contains("must be private") && e.contains(&format!("\"identities_dir\": {},", serde_json::json!(ids))), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

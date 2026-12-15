@@ -210,8 +210,8 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 
 	start();
 
-	// Closing stdin ends the bridge at once (a notice it waits on goes back). One that does not end gets SIGTERM after
-	// 2 s and SIGKILL 2 s later; the stop does not wait past that, so Pi's shutdown never hangs on it.
+	// Closing stdin ends the bridge within about a second (mail Pi has not taken goes back). One that does not end gets
+	// SIGTERM after 2 s and SIGKILL 2 s later; the stop does not wait past that, so Pi's shutdown never hangs on it.
 	return async () => {
 		stopped = true;
 		clearInterval(unshown);

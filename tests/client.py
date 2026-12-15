@@ -907,7 +907,10 @@ def fake_node(im, state, live=False):
             elif url.path == "/api/me":
                 body = {"last_seq": state["seq"]}
             elif url.path == "/api/messages":
-                body = {"messages": [m for m in state["messages"] if m["seq"] > int(q.get("after", "0"))]}
+                if "thread" in q:
+                    time.sleep(state.get("slow", 0))
+                body = {"messages": [m for m in state["messages"] if m["seq"] > int(q.get("after", "0"))
+                                     and q.get("thread") in (None, m.get("room"))]}
             else:
                 body = {"error": "not found"}
             data = json.dumps(body).encode()
@@ -1131,8 +1134,8 @@ def pushes():
 def pi():
     """notify install pi / off (extension, config, skill), and the real `notify bridge` as Pi's extension runs it,
     against a fake node: notices for Pi's tools, with or without the preview; acks, nacks and the end of stdin; no
-    message shown twice after the cursor goes back; room settings; a newer session takes over, the older stands by; an
-    idle bridge ends at once with stdin."""
+    message shown twice after the cursor goes back; room settings; a newer session takes over, the older stands by; a
+    bridge ends soon after stdin, and mail it was claiming then is shown by the next one."""
     im = load()
     state = {"seq": 0, "messages": []}
 
@@ -1280,7 +1283,8 @@ def pi():
         answer(a, "ack", ev)
         assert line(a, 3) is None and notify_cursor() == f_seq
 
-        # A session ends while its bridge waits on a quiet stream: the bridge ends at once and frees its slot.
+        # A session ends while its bridge waits on a quiet stream: the bridge ends before Pi would kill it (2 s) and
+        # frees its slot.
         slot = os.path.join(keys, "notify", "%s.%s" % (im.safe_name("t.alice"), hashlib.sha256(b"pi").hexdigest()[:16]))
         assert os.path.exists(slot)
         start = time.time()
@@ -1290,9 +1294,25 @@ def pi():
         except subprocess.TimeoutExpired:
             rc = None
         took = time.time() - start
-        assert rc == 0 and took < 1 and not os.path.exists(slot), (rc, took)
+        assert rc == 0 and took < 2 and not os.path.exists(slot), (rc, took)
         a = bridge()
         assert line(a) == {"type": "state", "state": "owner"}
+
+        # A session ends while its bridge claims mail (the cursor is past it, a room's answer is still to come): the
+        # next session shows it.
+        im.write_private(os.path.join(keys, "notify.json"), json.dumps({"rooms": {"t.alice": {"t.bob/lab": "all"}}}))
+        state["slow"] = 1
+        h_seq, end = post("as you quit", "hhhh8888"), time.time() + 20
+        while notify_cursor() < h_seq and time.time() < end:
+            time.sleep(0.02)
+        a.stdin.close()
+        assert a.wait(20) == 0
+        state["slow"] = 0
+        a = bridge()
+        assert line(a) == {"type": "state", "state": "owner"}
+        ev = line(a)
+        assert ev and ev["ids"] == ["hhhh8888"], ("mail claimed as the session ended is announced next time", ev)
+        answer(a, "ack", ev)
 
         # notify off: the bridge says so (at the next message, or its recheck) and ends; t.carol keeps the extension and
         # the skill, the last name takes them.
@@ -1320,8 +1340,8 @@ def pi():
         srv.shutdown()
         shutil.rmtree(d, ignore_errors=True)
     print("ok: Pi (install and off; the bridge's notices with and without the preview, acked, nacked or left at the end "
-          "of stdin; nothing shown twice; room settings; a newer session takes over, the older one stands by; an idle "
-          "bridge ends at once with stdin)")
+          "of stdin; nothing shown twice; room settings; a newer session takes over, the older one stands by; a "
+          "bridge ends soon after stdin, putting back mail it was claiming)")
 
 
 def networks():

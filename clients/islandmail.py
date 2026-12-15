@@ -3036,12 +3036,9 @@ def cmd_notify_bridge(a):
     ident = _load_identity(a.as_, create=False)
     name = ident["name"]
     answers, closed = queue.Queue(), threading.Event()
-    # Shared with the stdin reader, under the lock: whether a notice is out (written, not yet answered or put back), and
-    # the release of the slot this bridge holds.
-    lock, pending, release = threading.Lock(), False, None
 
     def read_answers():
-        # Pi's answers; the end of stdin means the session is gone.
+        # Pi's answers; the end of stdin means the session is gone, which also ends notify_wait (its STOP).
         try:
             for line in sys.stdin:
                 try:
@@ -3053,15 +3050,6 @@ def cmd_notify_bridge(a):
         finally:
             closed.set()
             answers.put(None)
-            # The main thread can sit in notify_wait for a while (a quiet stream, a node that is down) and see this too
-            # late: with no notice out, free the slot and end now, so a session's end or /reload does not wait on the
-            # bridge. A notice out is the main thread's to put back (answer() gets None). Mail notify_wait claims in
-            # the moment before the exit is not announced, though it stays in the inbox; a kill has the same window.
-            with lock:
-                if not pending:
-                    if release:
-                        release()
-                    os._exit(0)
 
     def answer(batch):
         # True when Pi took BATCH, False when not, None when the session is gone.
@@ -3084,8 +3072,7 @@ def cmd_notify_bridge(a):
     threading.Thread(target=read_answers, daemon=True).start()
     shown, delay = set(), 1  # the messages Pi took: a cursor put back (or rewound) does not show them twice
     while not closed.is_set() and not notify_is_off(name):
-        with lock:  # the reader frees whichever slot this bridge holds when it ends the bridge
-            superseded, release = waiter_slot(name, "pi")
+        superseded, release = waiter_slot(name, "pi")
         try:
             say(type="state", state="owner")
             while True:
@@ -3100,8 +3087,6 @@ def cmd_notify_bridge(a):
                 if not fresh:
                     continue  # claimed again, already shown: the cursor stays past it
                 batch = b64u(os.urandom(9))
-                with lock:  # a notice out: from here to its answer the session's end leaves the mail to this thread
-                    pending = True
                 text = notify_text(ident, fresh, got[1], tools=True, preview=not a.no_preview)
                 took = answer(batch) if say(type="mail", batch=batch, ids=[m["id"] for m in fresh], text=text) else None
                 if took:
@@ -3109,8 +3094,6 @@ def cmd_notify_bridge(a):
                     delay = 1
                 else:  # back before only what Pi has not taken; the rest stays shown, past the cursor
                     notify_unclaim(claims, fresh)
-                with lock:
-                    pending = False
                 if took:
                     continue
                 if took is None:

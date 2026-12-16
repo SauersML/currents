@@ -165,6 +165,8 @@ struct Conn {
     open: std::collections::HashSet<String>,
     registering: Option<String>,
     registered: bool,
+    /// Until when the backlog waits for `registered` (REGISTER_WAIT from the first request).
+    rooms_by: Option<std::time::Instant>,
     /// Refresh the channels and the backlog once the replies already queued are sent (`featureSets/update`): the
     /// room scan never holds up the reply the host waits for.
     refresh: bool,
@@ -177,9 +179,9 @@ struct Conn {
 /// the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
 
-/// How long the backlog waits for the host to answer channels/register before it goes on without channels. Long: a host
-/// that is starting may answer only once all its servers have connected.
-const REGISTER_WAIT: Duration = Duration::from_secs(120);
+/// How long the backlog waits for the host to accept channels/register before it goes on without the rooms. Long: a host
+/// that is starting may answer only once it has tried all its servers, at 30 s for each that is down.
+const REGISTER_WAIT: Duration = Duration::from_secs(300);
 
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();
@@ -244,6 +246,7 @@ impl Conn {
             open: Default::default(),
             registering: None,
             registered: false,
+            rooms_by: None,
             refresh: false,
             last_scan: None,
             rescan_due: false,
@@ -316,8 +319,8 @@ impl Conn {
                     if self.rescan_due {
                         self.rescan_soon();
                     }
+                    self.flush_backlog();
                 }
-                self.flush_backlog();
                 return;
             }
             let Some((rpc, m, _)) = self.pending.as_ref() else { return };
@@ -705,7 +708,7 @@ impl Conn {
             self.rescan_soon();
             self.flush_backlog();
         }
-        if self.registering.is_some() {
+        if self.rooms_by.is_some() && !self.registered {
             self.flush_backlog(); // REGISTER_WAIT may have passed
         }
         if !self.closed && self.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
@@ -739,6 +742,7 @@ impl Conn {
             let list: Vec<Value> = self.channels.values().cloned().collect();
             self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "channels/register", "params": { "channels": list } }));
             self.registering = Some(rpc);
+            self.rooms_by.get_or_insert_with(|| std::time::Instant::now() + REGISTER_WAIT);
             return;
         }
         let added: Vec<Value> = now.iter().filter(|(k, _)| !self.channels.contains_key(*k)).map(|(_, d)| d.clone()).collect();
@@ -803,9 +807,9 @@ impl Conn {
     /// @mention, a DM or a reply to it, as push/event. Messages for neither are passed over.
     fn flush_backlog(&mut self) {
         if !self.ready || self.pending.is_some() { return; }
-        // The host opens rooms by answering channels/register (sent at `last_scan`): until then their rows must not be
-        // passed over. Reading the cursor starts an agent's first connection here, not at the answer.
-        if self.registering.is_some() && self.last_scan.is_some_and(|t| t.elapsed() < REGISTER_WAIT) {
+        // The host opens the rooms by accepting channels/register: until then their rows must not be passed over (a
+        // host that is stopping refuses it). Reading the cursor starts an agent's first connection here, not then.
+        if self.channels_allowed() && !self.registered && self.rooms_by.is_some_and(|t| std::time::Instant::now() < t) {
             let _ = self.node.store.cursor(&self.who.key);
             return;
         }
@@ -1149,7 +1153,7 @@ mod tests {
                    ["not answered", "missed one", "missed two", "during the registration"].map(String::from).to_vec()));
     }
 
-    /// A host that refuses channels/register, or never answers it, still gets its mail.
+    /// A host that refuses channels/register, or never answers it, gets its mail once the wait for its rooms is over.
     #[test]
     fn mail_arrives_without_a_registration() {
         for refused in [true, false] {
@@ -1159,11 +1163,11 @@ mod tests {
             let mut c = connect(&node, &who);
             c.on_row(Some(node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "mail" })).unwrap().row.id));
             if refused {
-                answer_registration(&mut c, json!({ "error": { "code": -32000, "message": "no" } }));
-            } else {
-                c.last_scan = Some(std::time::Instant::now() - REGISTER_WAIT);
-                c.on_tick();
+                answer_registration(&mut c, json!({ "error": { "code": -32000, "message": "the host is stopping" } }));
             }
+            assert!(c.pending.is_none(), "nothing passes the rooms' messages yet");
+            c.rooms_by = Some(std::time::Instant::now());
+            c.on_tick();
             assert_eq!(accept_all(&mut c), ["mail"], "refused: {refused}");
         }
     }

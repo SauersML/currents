@@ -177,8 +177,9 @@ struct Conn {
 /// the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
 
-/// How long the backlog waits for the host to answer channels/register before it goes on without channels.
-const REGISTER_WAIT: Duration = Duration::from_secs(30);
+/// How long the backlog waits for the host to answer channels/register before it goes on without channels. Long: a host
+/// that is starting may answer only once all its servers have connected.
+const REGISTER_WAIT: Duration = Duration::from_secs(120);
 
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();

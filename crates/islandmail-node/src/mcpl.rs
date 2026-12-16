@@ -170,6 +170,8 @@ struct Conn {
     open: std::collections::HashSet<String>,
     registering: Option<String>,
     registered: bool,
+    /// Until when the backlog waits for `registered`: REGISTER_WAIT from the first request, REFUSED_WAIT from a refusal.
+    rooms_by: Option<std::time::Instant>,
     /// Refresh the channels and the backlog once the replies already queued are sent (`featureSets/update`): the
     /// room scan never holds up the reply the host waits for.
     refresh: bool,
@@ -181,6 +183,13 @@ struct Conn {
 /// At most one room-list read per connection in this long from new rows; the ones in between are folded into one at
 /// the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
+
+/// How long the backlog waits for the host to accept channels/register before it goes on without the rooms. Long: a host
+/// that is starting may answer only once it has tried all its servers, at 30 s for each that is down.
+const REGISTER_WAIT: Duration = Duration::from_secs(300);
+
+/// The same once the host has refused: time for one that is stopping to close the connection, its rooms' messages unread.
+const REFUSED_WAIT: Duration = Duration::from_secs(30);
 
 /// Every step of a connection may use the store, so each runs in `block_in_place`.
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
@@ -246,20 +255,17 @@ impl Conn {
             open: Default::default(),
             registering: None,
             registered: false,
+            rooms_by: None,
             refresh: false,
             last_scan: None,
             rescan_due: false,
         }
     }
 
-    /// What a new grant starts: the backlog it allows pushed, the rooms registered as channels.
+    /// What a new grant starts: the rooms registered as channels, then the backlog it allows pushed.
     fn after_grant(&mut self) {
-        if self.ready && self.push_allowed() {
-            self.flush_backlog();
-        }
-        if self.ready {
-            self.sync_channels();
-        }
+        self.sync_channels();
+        self.flush_backlog();
     }
 
     fn send(&mut self, v: Value) {
@@ -323,6 +329,9 @@ impl Conn {
                         self.rescan_soon();
                     }
                     self.flush_backlog();
+                } else {
+                    let by = std::time::Instant::now() + REFUSED_WAIT;
+                    self.rooms_by = self.rooms_by.map(|t| t.min(by));
                 }
                 return;
             }
@@ -715,6 +724,9 @@ impl Conn {
             self.rescan_soon();
             self.flush_backlog();
         }
+        if self.rooms_by.is_some() && !self.registered {
+            self.flush_backlog(); // the wait may be over
+        }
         if !self.closed && self.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
             self.close(4008, "push acknowledgement timed out");
         }
@@ -746,6 +758,7 @@ impl Conn {
             let list: Vec<Value> = self.channels.values().cloned().collect();
             self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "channels/register", "params": { "channels": list } }));
             self.registering = Some(rpc);
+            self.rooms_by.get_or_insert_with(|| std::time::Instant::now() + REGISTER_WAIT);
             return;
         }
         let added: Vec<Value> = now.iter().filter(|(k, _)| !self.channels.contains_key(*k)).map(|(_, d)| d.clone()).collect();
@@ -810,6 +823,12 @@ impl Conn {
     /// @mention, a DM or a reply to it, as push/event. Messages for neither are passed over.
     fn flush_backlog(&mut self) {
         if !self.ready || self.pending.is_some() { return; }
+        // The host opens the rooms by accepting channels/register: until then their rows must not be passed over (a
+        // host that is stopping refuses it). Reading the cursor starts an agent's first connection here, not then.
+        if self.channels_allowed() && !self.registered && self.rooms_by.is_some_and(|t| std::time::Instant::now() < t) {
+            let _ = self.node.store.cursor(&self.who.key);
+            return;
+        }
         // A room-list read is owed: a row in a room it would add (and open) must not be passed over as one in no
         // open room, so the backlog waits for that read.
         if self.rescan_due && self.registered && self.channels_allowed() { return; }
@@ -1110,6 +1129,82 @@ mod tests {
         let out = sent(&mut c);
         let changed = out.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
         assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2");
+    }
+
+    /// A new connection of a host that grants pushes and channels, up to its unanswered channels/register.
+    fn connect(node: &Arc<Node>, who: &Caller) -> Conn {
+        let mut c = Conn::new(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        for m in [json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": { "capabilities": { "experimental": { "mcpl": { "version": "0.5" } } } } }),
+                  json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                  json!({ "jsonrpc": "2.0", "id": 2, "method": "featureSets/update",
+                          "params": { "effectiveCapabilities": ["pushEvents", "channels"] } })] {
+            c.frame(&m.to_string());
+        }
+        c.after_grant();
+        assert!(c.registering.is_some(), "channels/register sent");
+        c
+    }
+
+    fn answer_registration(c: &mut Conn, mut answer: Value) {
+        answer["id"] = json!(c.registering);
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        c.frame(&answer.to_string());
+    }
+
+    /// Accepts every push in turn: their texts.
+    fn accept_all(c: &mut Conn) -> Vec<String> {
+        let mut got = vec![];
+        while let Some((rpc, id, _)) = c.pending.clone() {
+            got.push(c.node.store.row_by_id(id).unwrap().unwrap().text.unwrap());
+            c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": { "accepted": true } }).to_string());
+            assert!(got.len() < 20, "{got:?}");
+        }
+        got
+    }
+
+    /// A host that reconnects gets the room message it had not answered and those it missed, once each and in order.
+    #[test]
+    fn a_reconnect_delivers_the_room_messages_missed() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let (room, _) = node.new_room(&who, "plan", &[], "", false).unwrap();
+        let post = |text: &str| Some(node.room_send(&who, &room, json!({ "text": text }), None).unwrap().row.id);
+
+        let mut c = connect(&node, &who);
+        c.on_row(post("during the first registration"));
+        answer_registration(&mut c, json!({ "result": {} }));
+        let first = accept_all(&mut c);
+        c.on_row(post("not answered"));
+        drop(c);
+
+        post("missed one");
+        post("missed two");
+        let mut c = connect(&node, &who);
+        c.on_row(post("during the registration"));
+        answer_registration(&mut c, json!({ "result": {} }));
+        assert_eq!((first, accept_all(&mut c)), (vec!["during the first registration".to_string()],
+                   ["not answered", "missed one", "missed two", "during the registration"].map(String::from).to_vec()));
+    }
+
+    /// A host that refuses channels/register, or never answers it, gets its mail once the wait for its rooms is over.
+    #[test]
+    fn mail_arrives_without_a_registration() {
+        for (refused, wait) in [(true, REFUSED_WAIT), (false, REGISTER_WAIT)] {
+            let (node, alice, ..) = crate::node::tests::setup();
+            let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+            let node = Arc::new(node);
+            let mut c = connect(&node, &who);
+            c.on_row(Some(node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "mail" })).unwrap().row.id));
+            if refused {
+                answer_registration(&mut c, json!({ "error": { "code": -32000, "message": "the host is stopping" } }));
+            }
+            assert!(c.pending.is_none(), "nothing passes the rooms' messages yet");
+            c.rooms_by = c.rooms_by.map(|t| t - wait); // as if `wait` had passed
+            c.on_tick();
+            assert_eq!(accept_all(&mut c), ["mail"], "refused: {refused}");
+        }
     }
 
     /// S, 12-13: the 210-character untrusted-content notice was repeated on every pushed message. It goes once, in

@@ -319,9 +319,8 @@ if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     if grep -qs '^\[mcp_servers\.islandmail\]' "$toml"; then tools="$tools Codex (islandmail MCP was already there)"
     else
         [ ! -f "$toml" ] || cp -p "$toml" "$toml.bak-islandmail"
-        { cat "$toml" 2>/dev/null || true
-          printf '\n[mcp_servers.islandmail]\ncommand = "%s"\nargs = ["%s", "--as", "%s"]\n' "$PY" "$MCP" "$NAME"
-        } >"$toml.new" && mv -f "$toml.new" "$toml" && tools="$tools Codex"
+        printf '\n[mcp_servers.islandmail]\ncommand = "%s"\nargs = ["%s", "--as", "%s"]\n' "$PY" "$MCP" "$NAME" >>"$toml" &&
+            tools="$tools Codex"  # appended, so the file keeps its permissions
     fi
 fi
 [ -n "$tools" ] && say "mail tool (MCP) for:$tools; restart the agent's session to load it" \

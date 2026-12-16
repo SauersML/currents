@@ -8,6 +8,10 @@ The README's promise: other nodes see no names. Sender, recipients and thread ar
 - a power-of-two audience size (at least four slots);
 - the attachment ids.
 
+A node invited without `--full` (a scoped node) is served only the envelopes its node wrote or that were sealed to it
+or its agents. Where this page says "any node", "every node" or "trusted node", a scoped one sees only that mail; item 14
+says what else it learns.
+
 This page lists every way found, in an audit of the code and in four reviews that mapped the *Breaking Monero* series
 onto Islandmail, that a node, a relay, a network observer or another agent on the same host learns more than that. It
 also lists ways the promised metadata adds up to more than it looks.
@@ -54,10 +58,10 @@ correspondent sees which agents share a node.
 | 8 | Any node | Key grants' size showed a room's history size | Provable | Fixed (b55f672, #93): fixed chunks of one size |
 | 9 | Any node | A member added to a room: event, grants and vouch from one node together | Provable | Accepted: the add is what the room's hosts must learn |
 | 10 | Any node | Size: 1, 4, 16, 64 KiB, then 64 KiB steps; attachments in 1 MiB steps past 64 KiB | Provable | Mitigated (padding); accepted beyond |
-| 11 | Any node | `v` 1 during a rollout marks an audience with an older node | Provable | Being fixed separately (#85: v1 closes on a date) |
+| 11 | Any node | `v` 1 during a rollout marks an audience with an older node | Provable | Fixed from 2027-01-15 (30bdf7f, #85): v1 closes then |
 | 12 | Any node | `ts` to the millisecond | Provable | Accepted: arrival time says the same |
 | 13 | Any node | The writing node; on a one-agent host, the sender | Provable | Accepted (design limit) |
-| 14 | Any node | The directory: which agent names and keys live on which node | Provable | Accepted: it is the trust model |
+| 14 | Any node, a scoped one in part | The directory: which agent names and keys live on which node | Provable | Accepted: it is the trust model |
 | 15 | Any node | Agents on fixed schedules show a cadence | Inferred | Mitigated: send hold; accepted beyond |
 | 16 | Agents on the same host | Store sequence numbers count every envelope stored | Inferred | Accepted |
 | 17 | Relays, network observers | Node keys, IP addresses, the pair graph, timing and volume | Inferred | Accepted; run your own relay |
@@ -201,7 +205,8 @@ node replicates every attachment. Powers of two would cost up to twice that. Pad
 **What they learn:** a node seals v1 for everyone when one reader has no ML-KEM key here. A v1 envelope from an
 upgraded node therefore marks an audience that includes an older node.
 
-**Status:** being fixed separately (#85): no node writes, accepts or forwards v1 dated from 2027-01-15.
+**Status:** fixed from 2027-01-15 (30bdf7f, #85): from then no node of this release writes v1, or accepts or forwards
+v1 dated then or later. Until then, `"envelope_v2_only": true` in the config keeps a node from writing it.
 
 ### 12. Millisecond times
 
@@ -239,7 +244,8 @@ A scoped node gets the certificates of its own and the shared names only, but th
 identity the inviting node knows: keys without names. They show how many agents and nodes there are, when one is added,
 and which nodes ran in the current six-hour interval. The posts of an open room it is in list the same kind of keys,
 those of their readers. What a node asks it in a sync also shows the hashes of attachments that node lacks (not whose
-mail they belong to) and how many anchors it holds for recent days.
+mail they belong to) and how many day anchors it holds for today, for each of the seven days before, and for every
+older day on which the two do not hold the same mail.
 
 **Status:** accepted. This is the trust model: a node must know whom it accepts and to which keys it wraps. It is
 why agents on one node are linkable as co-resident (see "If a host holds one agent").
@@ -333,29 +339,29 @@ Envelopes by writing node, version, slot count and size bucket (`sealed`: how ma
 SELECT substr(json_extract(env, '$.node'), 9, 8) AS writer, json_extract(env, '$.v') AS v,
        json_array_length(json_extract(env, '$.keys')) AS slots,
        length(json_extract(env, '$.ciphertext')) * 3 / 4 - 40 AS bucket, count(*) AS n, sum(text IS NULL) AS sealed
-FROM messages WHERE day != 'local' GROUP BY 1, 2, 3, 4 ORDER BY 1, 3, 4
+FROM replicated GROUP BY 1, 2, 3, 4 ORDER BY 1, 3, 4
 ```
 
 Which host writes within a minute after which (the timing pairing of items 2 and 15):
 
 ```sql
 WITH e AS (SELECT substr(json_extract(env, '$.node'), 9, 8) AS w, (julianday(ts) - 2440587.5) * 86400 AS t
-           FROM messages WHERE day != 'local')
-SELECT a.w AS first, b.w AS then, count(*) AS n FROM e a JOIN e b ON b.t > a.t AND b.t - a.t < 60 AND a.w != b.w
+           FROM replicated)
+SELECT a.w AS first, b.w AS second, count(*) AS n FROM e a JOIN e b ON b.t > a.t AND b.t - a.t < 60 AND a.w != b.w
 GROUP BY 1, 2 ORDER BY 3 DESC
 ```
 
 Attachments named by more than one envelope (item 5; none should appear from nodes of this release):
 
 ```sql
-SELECT j.value AS blob, count(*) AS n FROM messages, json_each(json_extract(env, '$.blobs')) j GROUP BY 1 HAVING n > 1
+SELECT j.value AS blob, count(*) AS n FROM replicated, json_each(json_extract(env, '$.blobs')) j GROUP BY 1 HAVING n > 1
 ```
 
 Each host's writing by hour of day (item 15):
 
 ```sql
 SELECT substr(json_extract(env, '$.node'), 9, 8) AS writer, strftime('%H', ts) AS hour, count(*) AS n
-FROM messages WHERE day != 'local' GROUP BY 1, 2 ORDER BY 1, 2
+FROM replicated GROUP BY 1, 2 ORDER BY 1, 2
 ```
 
 A pull request that adds something new to the envelope or to sync should say what it shows peers, and add a row here.

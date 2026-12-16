@@ -703,8 +703,9 @@ impl Node {
         let now = now_millis();
         use islandmail_core::agent_token::Refusal;
         let checked = {
-            let roster = self.roster.read().unwrap();
-            islandmail_core::agent_token::verify(token, &roster, &self.seed.public(), now, &self.members.read().unwrap())
+            // In the order `refresh` takes them, or the two could wait for each other.
+            let (members, roster) = (self.members.read().unwrap(), self.roster.read().unwrap());
+            islandmail_core::agent_token::verify(token, &roster, &self.seed.public(), now, &members)
         };
         let c = checked.map_err(|r| match r {
             Refusal::NotMember(s) => ApiError::new(403, format!(

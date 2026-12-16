@@ -93,15 +93,17 @@ invitee runs `islandmail join`. With `--key` (the invitee's `islandmail nodekey`
 joiner cannot reach the inviting node, `join` prints a reply line for `islandmail accept`. `islandmail invite list`
 shows the open invites; `islandmail invite revoke bob` closes them, and a join with one is refused as revoked.
 
-**Scoped by default.** A node that joins with an invite is trusted for its invited names only: the inviting node
-lists it under `"scoped"` in its trust file (`{"key": "ed25519:...", "share": ["alice"]}`) and serves it only
-envelopes its node wrote or that were sealed to it or its agents (their private mail and DMs, and the rooms they are
-members of), the certificates of its own names and of `share` (the inviting agent, else this host's first name), and
-nothing else: no members (`--open`) mail, which is not sealed to scoped nodes either, no other agents' certificates
-or key event logs, no gossip and no day anchors. Mail reaches it at its next sync (`sync_secs`). `invite --full` makes
-the joining node a full peer, as every node on `nodes` was before: it gets every envelope (sealed copies and
-metadata of the rest) and certificate this node holds. Builds before scoped nodes refuse a trust file with
-`"scoped"`, and refuse `invite --full`'s signature, so neither fails open.
+**Scoped by default.** A node that joins with an invite is trusted for its invited names only: the inviting node lists
+it under `"scoped"` in its trust file (`{"key": "ed25519:...", "share": ["alice"]}`) and serves it only envelopes its
+node wrote or that were sealed to it or its agents (their private mail and DMs, and the rooms they are members of),
+the certificates of its own names and of `share` (the inviting agent, else this host's first name), and the public
+keys, without names, of every agent and node this host knows, so that its mail to any of them can be sealed
+post-quantum. It gets nothing else: no members (`--open`) mail, which is not sealed to scoped nodes either, no other
+agents' certificates or key event logs, no gossip and no day anchors; but this host asks it, like any peer, for each
+attachment it lacks, by hash. Mail reaches it at its next sync (`sync_secs`). `invite --full` makes the joining node a
+full peer, as every node on `nodes` was before: it gets every envelope (sealed copies and metadata of the rest) and
+certificate this node holds. Builds before scoped nodes refuse a trust file with `"scoped"`, and refuse `invite
+--full`'s signature, so neither fails open.
 
 **Key rotation** (`docs/identity-rotation.md`). An agent's key can be rotated to a new one without a new name, if
 it first commits to a rotation key kept on another machine (the standby): there, `islandmail identity next --for NAME`

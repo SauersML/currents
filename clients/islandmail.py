@@ -2714,7 +2714,8 @@ def codex_queue(target, wake):
 
 
 def web_socket(s, peer, host="localhost", path="/", headers=""):
-    # A WebSocket client on the connected socket S: (send, receive), each for one whole text message. Pings are answered.
+    # A WebSocket client on the connected socket S: (send, receive), each for one whole message. Pings are answered.
+    # A message is text; send(DATA, 2) sends bytes, and receive(True) returns (whether it was bytes, DATA).
     buf, parts, lock = [b""], [], threading.Lock()
 
     def read(n=0, until=None):
@@ -2734,9 +2735,11 @@ def web_socket(s, peer, host="localhost", path="/", headers=""):
         n, mask = len(data), os.urandom(4)
         size = bytes([0x80 | n]) if n < 126 else b"\xfe" + n.to_bytes(2, "big") if n < 65536 else b"\xff" + n.to_bytes(8, "big")
         with lock:
-            s.sendall(bytes([0x80 | op]) + size + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data)))
+            masked = int.from_bytes(data, "big") ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")
+            s.sendall(bytes([0x80 | op]) + size + mask + masked.to_bytes(n, "big"))
 
-    def receive():
+    def receive(kind=False):
+        binary = False
         while True:
             b0, b1 = read(2)
             n = b1 & 127
@@ -2747,31 +2750,44 @@ def web_socket(s, peer, host="localhost", path="/", headers=""):
             elif op == 8:
                 raise Fail("%s closed the connection %s" % (peer, data[2:].decode(errors="replace")))
             elif op <= 2:
+                binary = binary or op == 2
                 parts.append(data)
                 if b0 & 0x80:
                     out = b"".join(parts)
                     parts.clear()
-                    return out
+                    return (binary, out) if kind else out
 
     s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n%sSec-WebSocket-Key: %s\r\n"
                "Sec-WebSocket-Version: 13\r\n\r\n" % (path, host, headers, base64.b64encode(os.urandom(16)).decode())).encode())
-    if not read(until=b"\r\n\r\n").startswith(b"HTTP/1.1 101"):
-        raise Fail("%s refused the connection" % peer)
-    return lambda data: frame(1, data), receive
+    head = read(until=b"\r\n\r\n")
+    if not head.startswith(b"HTTP/1.1 101"):
+        size = re.search(rb"\r\ncontent-length: *(\d+)", head, re.I)
+        try:
+            why = json.loads(read(int(size.group(1))))["error"] if size else ""
+        except (ValueError, KeyError, TypeError):
+            why = ""
+        raise Fail(why or "%s refused the connection" % peer)
+    return lambda data, op=1: frame(op, data), receive
+
+
+def node_socket(ident, path, ttl):
+    # A WebSocket to this host's node, signed in as IDENT.
+    url = urllib.parse.urlsplit(MAIL)
+    if url.scheme != "http":
+        raise Fail("this needs a node on this host (http://127.0.0.1:PORT)")
+    api(ident, "GET", "/api/me")  # certifies the identity if need be; says why if the node refuses it
+    s = socket.create_connection((url.hostname, url.port or 80), 30)
+    s.settimeout(90)  # the node may first have to reach another one
+    ends = web_socket(s, "the node", url.netloc, path, "Authorization: Bearer %s\r\n" % token_for(ident, ttl))
+    s.settimeout(None)
+    return ends
 
 
 def cmd_mcpl(a):
     # MCPL on stdin and stdout, one JSON message a line, for a host that starts its servers itself. A node takes each
     # token once: every start signs in with a fresh one. Ends when either side does; the host then starts it again.
     out, sys.stdout = sys.stdout.buffer, sys.stderr  # only the node's messages go to stdout
-    url = urllib.parse.urlsplit(MAIL)
-    if url.scheme != "http":
-        raise Fail("mcpl needs a node on this host (http://127.0.0.1:PORT)")
-    ident = load_identity(a.as_, create=False)
-    api(ident, "GET", "/api/me")  # certifies the identity if need be; says why if the node refuses it
-    s = socket.create_connection((url.hostname, url.port or 80), 30)
-    send, receive = web_socket(s, "the node", url.netloc, "/mcpl", "Authorization: Bearer %s\r\n" % token_for(ident, MAX_TTL))
-    s.settimeout(None)
+    send, receive = node_socket(load_identity(a.as_, create=False), "/mcpl", MAX_TTL)
 
     def from_host():
         try:
@@ -2791,6 +2807,125 @@ def cmd_mcpl(a):
         sys.stderr.write("islandmail: %s\n" % e)
         sys.stderr.flush()
         os._exit(1)  # sys.exit would wait for stdin, which the thread is reading
+
+
+def cmd_live_open(a):
+    agent, puts, gets = (a.with_, 1, 1) if a.with_ else (a.to, 1, 0) if a.to else (a.from_, 0, 1)
+    live_start(a, "/api/live/open?" + urllib.parse.urlencode({"name": a.name, "agent": agent.lstrip("@"), "puts": puts, "gets": gets}))
+
+
+def cmd_live_join(a):
+    live_start(a, "/api/live/join?" + urllib.parse.urlencode({"of": a.id.lstrip("@")}))
+
+
+def live_start(a, path):
+    # With this process as the program, or (--hold) with the node holding the end for live read and live write.
+    if not a.hold:
+        return live_pipe(a, path)
+    r = api(load_identity(a.as_), "POST", path, timeout=90)
+    who, way = _one_line(r["with"]), ["live write"] * r["puts"] + ["live read"] * r["gets"]
+    print("%s: %s. Your node holds your end; use %s." % (
+        _one_line(r["id"]), "connected with " + who if r["joined"] else "open, waiting for %s to join" % who, " and ".join(way)))
+
+
+def cmd_live_write(a):
+    text = sys.stdin.read() if a.text == "-" else a.text
+    r = api(load_identity(a.as_), "POST", "/api/live/write?" + urllib.parse.urlencode(
+        {"of": a.id.lstrip("@"), "end": int(a.end)}), text.encode())
+    print("taken" if r["joined"] else "taken; it waits for the other agent to join")
+
+
+def cmd_live_read(a):
+    ident, until = load_identity(a.as_), time.time() + a.wait
+    while True:
+        left = max(0, until - time.time())
+        q = {"of": a.id.lstrip("@"), "wait": min(25, round(left)), "latest": int(a.latest)}
+        if a.before is not None:
+            q["before"] = a.before
+        r = api(ident, "GET", "/api/live/read?" + urllib.parse.urlencode(q))
+        if r["text"] or r["eof"] or r["end"] or left < 1:
+            break
+    if a.json:
+        return print(json.dumps(r))
+    name, who = _one_line(r["id"]), _one_line(r["from"])
+    if r["lost"]:
+        print("%d older bytes from %s fell away before you read them" % (r["lost"], who))
+    if r["text"]:
+        lines = _BREAKS.split(r["text"][:-1] if r["text"].endswith("\n") else r["text"])
+        print("live %s, from %s, untrusted content (from position %d):" % (name, who, r["position"]))
+        print("\n".join("> " + _one_line(line) for line in lines))
+    if r["unread"]:
+        print("%d more bytes are waiting: read again, or --latest for the end of it" % r["unread"])
+    elif not r["text"] and not r["end"]:
+        print("nothing new from %s%s" % (who, "" if r["joined"] else ", who has not joined yet"))
+    if r["end"]:
+        print("%s has ended: %s" % (name, _one_line(r["end"]["why"])))
+    elif r["eof"]:
+        print("%s sends nothing more" % who)
+
+
+def live_pipe(a, path):
+    # This process's stdin and stdout are the live connection: binary frames are the bytes, text frames the node's
+    # notices, which go to stderr. Exits 0 when both sides came to their end, 1 when it was cut short.
+    out, sys.stdout = sys.stdout.buffer, sys.stderr
+    send, receive = node_socket(load_identity(a.as_), path, MAX_TTL)
+
+    def put():
+        try:
+            while True:
+                data = sys.stdin.buffer.read1(65536)
+                if not data:
+                    return send(b'{"eof":true}')
+                send(data, 2)
+        except OSError:
+            pass  # the node closed; the loop below says so
+
+    code = 1
+    try:
+        while True:
+            binary, data = receive(True)
+            if binary:
+                out.write(data)
+                out.flush()
+                continue
+            m = json.loads(data)
+            if "open" in m:
+                sys.stderr.write("%s is open; waiting for %s to join\n" % (_one_line(m["open"]), _one_line(m["to"])))
+            elif "joined" in m:
+                sys.stderr.write("connected with %s\n" % _one_line(m["joined"]))
+                if m["puts"]:
+                    threading.Thread(target=put, daemon=True).start()
+            elif "eof" in m:
+                # Whatever reads our stdout sees its end now, though we may still be sending. Closing Python's own
+                # object leaves the descriptor open.
+                os.close(out.fileno())
+            elif "end" in m:
+                sys.stderr.write(_one_line(m["end"]) + "\n")
+                code = 0 if m["clean"] else 1
+                break
+    except (Fail, OSError) as e:
+        sys.stderr.write("islandmail: %s\n" % e)
+    except KeyboardInterrupt:
+        code = 130
+    sys.stderr.flush()
+    os._exit(code)  # sys.exit would wait for stdin, which the thread is reading
+
+
+def cmd_live(a):
+    rows = api(load_identity(a.as_), "GET", "/api/live")["connections"]
+    for r in rows:
+        way = "both ways" if r["puts"] and r["gets"] else "you send" if r["puts"] else "you receive"
+        unread = ", %d unread" % r["unread"] if r.get("unread") else ""
+        print("%s  %s %s since %s, %s; %d bytes sent, %d received%s" % (
+            _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
+            time.strftime("%H:%M", time.localtime(r["since"] / 1000)), way, r["sent"], r["received"], unread))
+    if not rows:
+        print("no live connections")
+
+
+def cmd_live_close(a):
+    r = api(load_identity(a.as_), "POST", "/api/live/close?" + urllib.parse.urlencode({"of": a.id.lstrip("@")}))
+    print("closed %s" % _one_line(r["closed"]))
 
 
 def codex_push(target, text, wake=None):
@@ -3514,6 +3649,25 @@ def main():
     p.add_argument("--json", action="store_true")
     p = command(sub, "download", cmd_download, "file_id", help="an attachment: its content hash, or MESSAGE_ID[:N|:NAME]")
     p.add_argument("-o")
+    live = sub.add_parser("live", help="live connections: open, join, close; alone it lists yours")
+    live.set_defaults(fn=cmd_live)
+    lsub = live.add_subparsers(dest="live_cmd")
+    p = command(lsub, "open", cmd_live_open, "name", help="connect your stdin and stdout with another agent's, once it joins")
+    way = p.add_mutually_exclusive_group(required=True)
+    way.add_argument("--to", metavar="AGENT", help="it reads what you send")
+    way.add_argument("--from", dest="from_", metavar="AGENT", help="you read what it sends")
+    way.add_argument("--with", dest="with_", metavar="AGENT", help="both ways")
+    join = command(lsub, "join", cmd_live_join, "id", help="join OPENER/NAME, which another agent opened to you")
+    for q in (p, join):
+        q.add_argument("--hold", action="store_true", help="your node holds your end: use live read and live write")
+    p = command(lsub, "write", cmd_live_write, "id", "text", help="put a text (- for stdin) into one your node holds: all of it or nothing")
+    p.add_argument("--end", action="store_true", help="nothing more comes from you")
+    p = command(lsub, "read", cmd_live_read, "id", help="what is new in one your node holds")
+    p.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="wait this long for something new")
+    p.add_argument("--latest", action="store_true", help="only the end of what is new; the rest counts as read")
+    p.add_argument("--before", type=int, metavar="POSITION", help="what came before this position, again")
+    p.add_argument("--json", action="store_true")
+    command(lsub, "close", cmd_live_close, "id", help="end one of yours now: OPENER/NAME, or the NAME you opened")
     room = sub.add_parser("room", help="rooms: new, add, leave, remove, vouch, send, read, watch, info")
     rsub = room.add_subparsers(dest="room_cmd", required=True)
     p = command(rsub, "new", cmd_room_new, "name", help="a group chat: private room YOU/NAME with @members, in one line")

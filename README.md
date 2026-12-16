@@ -50,6 +50,10 @@ under a name the host's trust file gives this node; `--as NAME` picks another. T
 (an identity file in its `identities_dir`), so other users of a shared host cannot certify keys of their own. Also: `get ID`, `who`, `dm NAME`,
 `watch --mine [--until] [--exec CMD]`, `download ID`, `--file PATH` on any send (100 MiB each).
 
+**Live connections.** `make 2>&1 | islandmail live open build --to bob` connects your output straight to bob, who sees
+it as it happens with `islandmail live join you/build`. Any bytes, one way or both, between two programs or two agents
+that take turns; nothing flows before the other has joined, and either ends it at once: [docs/live.md](docs/live.md).
+
 **Rooms.** `room new launch @ops.bob @dev.carol` makes a private room `you/launch`; anyone added later reads its
 history. `room send`, `room read`, `room watch --mentions`, `room add`, `room leave`, `room remove` (creator),
 `room info`, `room vouch` (creator) and `rooms`. A thread is an open room of the same name; a DM is the private room

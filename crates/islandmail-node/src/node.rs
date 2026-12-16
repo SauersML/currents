@@ -243,6 +243,8 @@ pub struct Node {
     pub storing: Mutex<()>,
     /// Set once the network is up: how `join` dials an inviting node that does not trust this one yet.
     pub dialer: Mutex<Option<crate::net::Dialer>>,
+    /// The ends of live connections this node's agents hold (live.rs).
+    pub live: Mutex<Vec<std::sync::Arc<crate::live::End>>>,
     rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
     touched: Mutex<HashMap<String, i64>>,
     auth_seen: Mutex<HashSet<String>>,
@@ -350,6 +352,7 @@ impl Node {
             resync: tokio::sync::Notify::new(),
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
+            live: Mutex::default(),
             rates: Mutex::new(HashMap::new()),
             touched: Mutex::new(HashMap::new()),
             auth_seen: Mutex::new(HashSet::new()),

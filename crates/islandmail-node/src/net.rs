@@ -339,17 +339,22 @@ pub struct Dialer {
     relays: Vec<RelayUrl>,
 }
 
+impl Dialer {
+    /// A new connection to the node TO for the protocol ALPN.
+    pub async fn connect(&self, to: &islandmail_core::NodeEntry, alpn: &[u8]) -> Result<Connection> {
+        let id = EndpointId::from_bytes(&parse_key(&to.key)?)?;
+        self.lookup.set_endpoint_info(addr_of(id, &to.addrs, &self.relays));
+        Ok(self.endpoint.connect(EndpointAddr::new(id), alpn).await?)
+    }
+}
+
 /// Presents `reply` to the inviting node `to` on JOIN_ALPN and returns its answer, or why it could not be reached
 /// within `wait`.
 pub async fn dial_join(node: &Node, to: &islandmail_core::NodeEntry, reply: &str, wait: Duration) -> crate::invite::Outcome {
     use crate::invite::Outcome;
     let Some(d) = node.dialer.lock().unwrap().clone() else { return Outcome::Unreachable("the network is not up".into()) };
-    let Ok(id) = parse_key(&to.key).map_err(|_| ()).and_then(|k| EndpointId::from_bytes(&k).map_err(|_| ())) else {
-        return Outcome::Unreachable("invalid node key".into());
-    };
-    d.lookup.set_endpoint_info(addr_of(id, &to.addrs, &d.relays));
     let attempt = async {
-        let conn = d.endpoint.connect(EndpointAddr::new(id), JOIN_ALPN).await?;
+        let conn = d.connect(to, JOIN_ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(reply.as_bytes()).await?;
         send.finish()?;
@@ -1104,6 +1109,7 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
     let router = Router::builder(endpoint.clone()).accept(GOSSIP_ALPN, gossip.clone())
         .accept(SYNC_ALPN, SyncProto { node: node.clone() })
         .accept(JOIN_ALPN, JoinProto::new(node.clone()))
+        .accept(crate::live::LIVE_ALPN, crate::live::LiveProto::new(node.clone()))
         .spawn();
     *node.dialer.lock().unwrap() = Some(Dialer { endpoint: endpoint.clone(), lookup: lookup.clone(), relays: relays.clone() });
 

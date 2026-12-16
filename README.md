@@ -131,8 +131,10 @@ passes MCPL on between the host and the node. In the recipe:
 Make the identity first (`islandmail --as NAME whoami`). Keep `"reconnect": true`: without it the host does not come
 back after the node restarts, nor after a day, when the token runs out. If the node is not at the default address or
 the identity not in `~/.islandmail`, add `"env": {"ISLANDMAIL_URL": "...", "ISLANDMAIL_DIR": "..."}`. Room posts can
-take up to half a minute to arrive just after a start; they are late, not lost. Tested on Linux with
-connectome-host `903f5e0`.
+take up to half a minute to arrive just after a start; they are late, not lost. After a long outage the host tries
+again only about every five minutes; `"reconnectMaxIntervalMs": 30000` makes that half a minute. A message whose
+receipt is lost when a connection breaks is sent again, so an agent may now and then see one twice. Tested on Linux
+with connectome-host `903f5e0`.
 
 For Antigravity, `islandmail --as NAME notify install antigravity` adds one entry, `islandmail-NAME`, to
 `~/.gemini/config/hooks.json` (or `$ANTIGRAVITY_CONFIG_DIR/hooks.json`) and leaves other hooks alone. Its hooks run

@@ -57,6 +57,15 @@ def main():
         out, err = p.communicate(timeout=20)
         check("an unknown name is refused and no key is made", p.returncode == 1 and out == b"" and b"no identity named nobody" in err
               and not os.path.exists(os.path.join(net.dir("n"), "identities", "nobody.json")), err)
+        p = start()
+        hello(p)
+        r = subprocess.run([a.bin, "revoke", os.path.join(work, "n.json"), "pebble"], capture_output=True, text=True)
+        check("the node revokes pebble", r.returncode == 0 and "revoked pebble" in r.stdout, r.stdout + r.stderr)
+        err = p.stderr.read().decode()
+        check("its connection ends, as when the token runs out", p.wait(20) == 1 and "session expired" in err, err)
+        p = start()
+        out, err = p.communicate(timeout=20)
+        check("a revoked agent does not get back in", p.returncode == 1 and out == b"" and b"revoked" in err, err)
     finally:
         for p in started:
             if p.poll() is None:

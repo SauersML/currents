@@ -1809,6 +1809,97 @@ mod tests {
         Ok(())
     }
 
+    /// A node that was off gets more than two batches of one day, and some of the evening before, in one sync. It stores
+    /// them in the order they were written, though their ids (the order they are fetched in) are random; each two
+    /// written in the same millisecond, by id. Agents read, and are pushed, mail in the order it was stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mail_missed_while_away_is_stored_in_the_order_it_was_written() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        let (away, up, olga) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let list = two_nodes([&away, &up], "olga");
+        let day = 86_400_000;
+        let now = islandmail_core::now_millis();
+        let midnight = (now / day - 1) * day;
+        let cert = islandmail_core::Cert::issue(&up, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 10 * day));
+        let nodes = stopped(&[list.clone(), list], &[away, up], std::slice::from_ref(&cert))?;
+        let (away, up) = (nodes[0].0.clone(), nodes[1].0.clone());
+        let mail = nodes[0].2.data_dir.with_file_name("0.sqlite");
+        let (before, after) = (30, 2 * IDS_PER_GET as i64 + 40);
+        let mut written = Vec::new();
+        for i in -before..after {
+            let ts = islandmail_core::ts_from_millis(midnight + i.div_euclid(2) * 1000);
+            let e = envelope_dated(&up, &olga, "olga", &i.to_string(), Some(cert.clone()), ts);
+            written.push((e.ts.clone(), e.id.clone()));
+            up.ingest(e)?.context("stored where it was written")?;
+        }
+        written.sort();
+        let nodes = running(nodes).await?;
+        until("the node that was away has all of it", || written.iter().all(|(_, id)| away.store.has(id).unwrap())).await;
+        let stored: Vec<String> = crate::store::query(&mail, "SELECT env_id FROM messages ORDER BY id")?
+            .into_iter().map(|r| r[0].as_str().unwrap().to_string()).collect();
+        let place = |id: &String| written.iter().position(|(_, w)| w == id);
+        assert!(stored.iter().map(place).eq((0..written.len()).map(Some)),
+                "stored in the order {:?}", stored.iter().map(place).map(|p| p.map_or(-1, |p| p as i64)).collect::<Vec<_>>());
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// A sync that breaks off keeps what it had fetched: a peer that answers for the newest day and then with nonsense,
+    /// every time, still delivers that day.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_that_breaks_off_keeps_what_it_fetched() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        #[derive(Debug)]
+        struct BreaksOff(Envelope);
+        impl ProtocolHandler for BreaksOff {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let mut resp = Resp::default();
+                    match req {
+                        Req::Days => resp.days = [(self.0.day().to_string(), "x".into()), ("2026-01-01".to_string(), "x".into())].into(),
+                        Req::Ids { day, .. } if day == self.0.day() => resp.ids = vec![self.0.id.clone()],
+                        Req::Ids { .. } => resp.ids = vec!["nonsense".into()],
+                        Req::Get { .. } => (resp.envelopes, resp.taken) = (vec![serde_json::to_string(&self.0).unwrap()], Some(1)),
+                        _ => {}
+                    }
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c, olga) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let list = two_nodes([&a, &c], "olga");
+        let now = islandmail_core::now_millis();
+        let cert = islandmail_core::Cert::issue(&c, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 86_400_000));
+        let mut nodes = stopped(&[list.clone(), list.clone()], &[a, c.clone()], std::slice::from_ref(&cert))?;
+        let (writer, addr, ..) = nodes.pop().unwrap();
+        let m = envelope_dated(&writer, &olga, "olga", "fetched before it broke off", Some(cert), islandmail_core::now_ts());
+        let peer = endpoint_builder(false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, BreaksOff(m.clone())).spawn();
+        let nodes = running(nodes).await?;
+        until("the day fetched before the sync broke off is kept", || nodes[0].0.store.has(&m.id).unwrap()).await;
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// A trust file of two nodes on loopback, the second home to `name`.
+    fn two_nodes(seeds: [&Seed; 2], name: &str) -> islandmail_core::MemberList {
+        islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
+            v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
+            nodes: seeds.iter().zip([vec![], vec![name.to_string()]]).enumerate().map(|(i, (s, names))| NodeEntry {
+                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: vec![free_udp()], names }).collect(),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn trust_file_changes_cut_off_sessions_on_their_own_timer() {
         let (me, alice) = (Seed::generate(), Seed::generate());

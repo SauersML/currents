@@ -277,6 +277,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # With --draft, gh does not check for an existing release, and a failed upload leaves its draft behind.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$TAG already has a release or a draft. Delete a leftover draft, then run this again." >&2
+            exit 1
+          fi
           # A tag with a hyphen (v0.2.0-rc1) is a prerelease.
           pre=()
           case "$TAG" in *-*) pre=(--prerelease) ;; esac

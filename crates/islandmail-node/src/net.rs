@@ -61,10 +61,10 @@ enum Req {
     Certs,
     CertsFor { issuer: String },
     /// For each (day, `anchor::digest` of the asker's anchors for it), at most ANCHOR_DAYS_PER_REQ: every anchor held
-    /// for the days where the digest differs. Sent only to peers that set `day_anchors`.
+    /// for the days where the digest differs. Sent only to full peers that set `day_anchors`.
     Anchors { days: Vec<(String, String)> },
-    /// A page of a settled day's anchored id set (`Store::anchored_ids`), to prove a fixed day. Only to `day_anchors`
-    /// peers.
+    /// A page of a settled day's anchored id set (`Store::anchored_ids`), to prove a fixed day. Only to full
+    /// `day_anchors` peers.
     DayIds { day: String, after: String },
     /// The receipts the peer holds for this node, having taken `ack` (message, agent, kind) from its last answer.
     Receipts { ack: Vec<crate::store::ReceiptKey> },
@@ -744,7 +744,8 @@ impl Ctx {
         let network = node.members.read().unwrap().network.clone();
         let mut trust = call(&conn, &network, &Req::Certs).await?;
         let now = islandmail_core::now_millis();
-        let day_anchors = trust.can("day_anchors", now);
+        // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
+        let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
         block_in_place(|| take_keys(node, peer, &network, &trust, now));
@@ -1789,18 +1790,24 @@ mod tests {
     }
 
     /// A question for one issuer's certificates names a node of our trust file, so a scoped peer that says its list was
-    /// cut short is asked for its own alone.
+    /// cut short is asked for its own alone. Its anchors do not count, so it gets neither question about them. A full
+    /// peer that gives the same answers gets all of these questions.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_scoped_peer_is_asked_only_for_its_own_certificates() -> Result<()> {
+    async fn a_scoped_peer_is_asked_for_its_own_certificates_and_no_anchors() -> Result<()> {
+        /// Says that its certificate list was cut short, that it knows day anchors and that it has mail on `day`.
         #[derive(Debug)]
-        struct CutShort(mpsc::UnboundedSender<Req>);
-        impl ProtocolHandler for CutShort {
+        struct Peer { day: String, hash: String, asked: mpsc::UnboundedSender<Req> }
+        impl ProtocolHandler for Peer {
             async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                     let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
                     let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
-                    let resp = Resp { more_trust: matches!(req, Req::Certs), ..Default::default() };
-                    let _ = self.0.send(req);
+                    let resp = match req {
+                        Req::Certs => Resp { more_trust: true, caps: vec!["day_anchors".into()], ..Default::default() },
+                        Req::Days => Resp { days: [(self.day.clone(), self.hash.clone())].into(), ..Default::default() },
+                        _ => Resp::default(),
+                    };
+                    let _ = self.asked.send(req);
                     send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
                     send.finish().map_err(AcceptError::from_err)?;
                 }
@@ -1808,31 +1815,55 @@ mod tests {
             }
         }
         let (a, b, c) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let addrs = [vec![free_udp()], vec![], vec![free_udp()]];
+        let addrs = [free_udp(), free_udp(), free_udp()];
         let list = islandmail_core::MemberList { network_bound_only: false,
             scoped: vec![islandmail_core::ScopedNode { key: fmt_key(&c.public()), share: vec![] }],
             v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
-            nodes: [&a, &b, &c].iter().zip(&addrs).enumerate().map(|(i, (s, addrs))| NodeEntry {
-                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: addrs.clone(), names: vec![format!("n{i}.")] }).collect(),
+            nodes: [&a, &b, &c].iter().zip(&addrs).enumerate().map(|(i, (s, addr))| NodeEntry {
+                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: vec![addr.clone()], names: vec![format!("n{i}.")] }).collect(),
         };
-        let peer = endpoint_builder(false).bind_addr(addrs[2][0].parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
-            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
-        let (tx, mut asked) = mpsc::unbounded_channel();
-        let router = Router::builder(peer).accept(SYNC_ALPN, CutShort(tx)).spawn();
-        let nodes = running(stopped(std::slice::from_ref(&list), &[a], &[])?).await?;
-        let mut issuers = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(40), asked.recv()).await?.context("the peer stopped")? {
-                Req::CertsFor { issuer } => issuers.push(issuer),
-                Req::Days => break,
-                _ => {}
-            }
+        // Both full nodes anchored a set of `day` that a does not have, so a wants it proved.
+        let now = islandmail_core::now_millis();
+        let (day, hash) = (islandmail_core::anchor::day_of(now - 3 * 86_400_000), format!("1:{}", "0".repeat(64)));
+        let nodes = stopped(std::slice::from_ref(&list), std::slice::from_ref(&a), &[])?;
+        for s in [&a, &b] {
+            nodes[0].0.take_anchor(&day_anchor(s, &list.network, &day, &hash, now - 86_400_000), now)?;
         }
-        assert_eq!(issuers, [fmt_key(&c.public())], "asked about");
+        assert!(nodes[0].0.needs_proof(&day)?);
+        let mut peers = Vec::new();
+        for (s, addr) in [(&b, &addrs[1]), (&c, &addrs[2])] {
+            let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+                .secret_key(SecretKey::from_bytes(s.bytes())).bind().await?;
+            let (tx, asked) = mpsc::unbounded_channel();
+            peers.push((Router::builder(peer).accept(SYNC_ALPN, Peer { day: day.clone(), hash: hash.clone(), asked: tx }).spawn(), asked));
+        }
+        let nodes = running(nodes).await?;
+        let mut got = Vec::new();
+        for (_, asked) in &mut peers {
+            let (mut issuers, mut anchors, mut proofs) = (Vec::new(), false, Vec::new());
+            loop {
+                match tokio::time::timeout(Duration::from_secs(40), asked.recv()).await?.context("the peer stopped")? {
+                    // A sync starts here: one that broke off does not count.
+                    Req::Certs => (issuers, anchors, proofs) = Default::default(),
+                    Req::CertsFor { issuer } => issuers.push(issuer),
+                    Req::Anchors { .. } => anchors = true,
+                    Req::DayIds { day, .. } => proofs.push(day),
+                    // The day's mail is asked for after all of these.
+                    Req::Ids { .. } => break,
+                    _ => {}
+                }
+            }
+            got.push((issuers, anchors, proofs));
+        }
+        let all = [&a, &b, &c].map(|s| fmt_key(&s.public())).to_vec();
+        assert_eq!(got[0], (all, true, vec![day]), "a full peer: certificates by, anchors, proofs of");
+        assert_eq!(got[1], (vec![fmt_key(&c.public())], false, vec![]), "a scoped peer: certificates by, anchors, proofs of");
         for (_, net) in nodes {
             net.shutdown().await?;
         }
-        router.shutdown().await?;
+        for (router, _) in peers {
+            router.shutdown().await?;
+        }
         Ok(())
     }
 

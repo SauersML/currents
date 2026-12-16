@@ -34,6 +34,14 @@ type BridgeEvent =
 	| { type: "state"; state: "owner" | "standby" | "off"; detail?: string }
 	| { type: "mail"; batch: string; ids: string[]; text: string };
 
+/** A bridge's mail as the message Pi puts into the session. */
+interface Notice {
+	customType: string;
+	content: string;
+	display: boolean;
+	details: { identity: string; ids: string[]; batch: string };
+}
+
 /**
  * Read the config beside the installed extension in Pi's agent folder, wherever this file was loaded from (an
  * editable install loads it from a checkout). No config means no names, so a checkout survives the last `notify off`.
@@ -118,20 +126,27 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 	let stopped = false;
 	let warned = false;
 	let retryMs = 1_000;
-	let handed: string | undefined; // the batch given to Pi and not in the session yet
+	let handed: Notice | undefined; // given to Pi and not in the session yet
 	const setState = (state: string) =>
 		ctx.ui.setStatus("islandmail", state === "owner" ? `mail ${mailbox.name}` : `mail ${mailbox.name}:${state}`);
 	const settle = (type: "ack" | "nack") => {
-		if (handed && child?.stdin.writable) child.stdin.write(`${JSON.stringify({ type, batch: handed })}\n`);
+		if (handed && child?.stdin.writable) child.stdin.write(`${JSON.stringify({ type, batch: handed.details.batch })}\n`);
 		handed = undefined;
 	};
-	// A busy Pi only queues the notice, and Escape clears that queue: ack once the notice is in the session, nack when
-	// the session is idle without it.
+	// A busy Pi only queues the notice, and Escape clears that queue: ack once the notice is in the session. When the
+	// session is idle without it, put it in without starting a turn, for the agent's next one, and ack at once: Pi sends
+	// extensions no message_end for that.
 	pi.on("message_end", ({ message }) => {
-		if (message.role === "custom" && (message.details as { batch?: string } | undefined)?.batch === handed) settle("ack");
+		if (message.role === "custom" && (message.details as { batch?: string } | undefined)?.batch === handed?.details.batch) settle("ack");
 	});
 	const unshown = setInterval(() => {
-		if (handed && ctx.isIdle()) settle("nack");
+		if (!handed || !ctx.isIdle()) return;
+		try {
+			pi.sendMessage(handed, { triggerTurn: false });
+			settle("ack");
+		} catch {
+			settle("nack");
+		}
 	}, 1_000);
 
 	const start = () => {
@@ -161,16 +176,13 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 
 			// The notice starts a turn when the session is idle and joins the running one when busy. A nack puts the mail
 			// back before the cursor for the next try. With no model no turn can start, so nack.
-			handed = event.batch;
+			handed = { customType: "islandmail-notice", content: event.text, display: true, details: { identity: mailbox.name, ids: event.ids, batch: event.batch } };
 			try {
 				if (!ctx.model) {
 					settle("nack");
 					return;
 				}
-				pi.sendMessage(
-					{ customType: "islandmail-notice", content: event.text, display: true, details: { identity: mailbox.name, ids: event.ids, batch: event.batch } },
-					{ triggerTurn: true, deliverAs: "steer" },
-				);
+				pi.sendMessage(handed, { triggerTurn: true, deliverAs: "steer" });
 			} catch {
 				settle("nack");
 			}

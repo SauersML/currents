@@ -116,7 +116,8 @@ function load(as) {
 		sendMessage(message, options) {
 			if (this.fail) throw new Error("stale session");
 			this.sent.push({ message, options });
-			if (!this.busy) this.show();
+			// Without triggerTurn an idle Pi takes the message and tells extensions nothing.
+			if (options.triggerTurn && !this.busy) this.show();
 		},
 		/** The last notice enters the session: at once when Pi is idle, at the running turn's next step when it is busy. */
 		show() { this.handlers.message_end({ message: { role: "custom", ...this.sent.at(-1).message } }); },
@@ -206,7 +207,8 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	delete process.env.FAKE_END;
 }
 
-// A busy Pi only queues a notice, and Escape clears that queue: neither may count as taken.
+// A busy Pi only queues a notice, which does not count as taken. Escape clears that queue: the notice then goes in
+// without starting a turn.
 {
 	process.env.FAKE_NOTICES = JSON.stringify(["dropped by Escape", "shown"]);
 	const pi = load("bob");
@@ -220,12 +222,14 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	await new Promise((r) => setTimeout(r, 1_200));
 	check("a notice still queued in a busy session is not acked", replies() === "", replies());
 	ctx.idle = true;
-	await until(() => pi.sent.length === 2);
+	await until(() => pi.sent.length === 3);
 	ctx.idle = false;
-	check("a notice Escape dropped is nacked, so its mail is announced again", replies() === "nack", replies());
+	check("a notice Escape dropped goes in once, without starting a turn, and is acked",
+		pi.sent.map(({ message, options }) => `${message.content}:${options.triggerTurn}`).join() === "dropped by Escape:true,dropped by Escape:false,shown:true"
+		&& replies() === "ack", JSON.stringify([pi.sent, replies()]));
 	pi.show();
-	await until(() => replies() === "nack,ack");
-	check("a queued notice is acked once it is in the session", replies() === "nack,ack", replies());
+	await until(() => replies() === "ack,ack");
+	check("a queued notice is acked once it is in the session", replies() === "ack,ack", replies());
 	await pi.handlers.session_shutdown({}, ctx);
 	delete process.env.FAKE_NOTICES;
 }

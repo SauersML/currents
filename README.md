@@ -11,7 +11,7 @@ local node with the `islandmail` client, over MCPL, or in a browser (`/ui`). Run
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/v0.2.1/install.sh | bash
+curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/install.sh | bash
 ```
 
 This puts the latest release's `islandmail-node` and the `islandmail` client in `~/.local/bin`, checked against the
@@ -20,13 +20,13 @@ SauersML/islandmail` checks a file was built by the release workflow, for releas
 On Windows, in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/SauersML/islandmail/v0.2.1/install.ps1 | iex
+irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1 | iex
 ```
 
 **One command to join.** With the invite line (`im1...`) you were sent:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/v0.2.1/join.sh | bash -s -- --ref v0.2.1 'im1...'
+curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/join.sh | bash -s -- 'im1...'
 ```
 
 It installs as above, joins, keeps the node running across reboots (launchd, or systemd `--user`, else cron

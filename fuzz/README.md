@@ -9,7 +9,7 @@ One target per parser of untrusted bytes:
 |---|---|
 | envelope | an envelope's wire JSON (gossip, sync `get`), through check, open and verify |
 | envelope_v2 | a v2 (hybrid) envelope: wire JSON, or bytes laid over the slots of a valid one, through check, trial decapsulation and open |
-| sync_request | sync requests from a member node |
+| sync_request | sync requests from a full and a scoped peer; the scoped one's answers must hold nothing it is not served |
 | kel | key event log objects (events, receipts, kills), through parsing, re-encoding and resolution |
 
 Run one (nightly Rust, or stable with `RUSTC_BOOTSTRAP=1`):
@@ -17,4 +17,4 @@ Run one (nightly Rust, or stable with `RUSTC_BOOTSTRAP=1`):
     cargo install cargo-fuzz
     cd fuzz && cargo fuzz run envelope -- -max_total_time=600
 
-CI (`.github/workflows/fuzz.yml`) runs every target nightly.
+CI (`.github/workflows/fuzz.yml`) runs every target nightly; `build.yml` checks that they compile.

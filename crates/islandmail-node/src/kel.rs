@@ -461,11 +461,11 @@ impl Node {
         }
         if !receipted.is_empty() {
             ensure!(log.revealed_after(s).len() >= 2,
-                    "this node receipted a rotation at sn {}; it vouches there only with proof that the rotation key                      signed twice (a stolen rotation key)", e.sn);
+                    "this node receipted a rotation at sn {}; it vouches there only with proof that the rotation key signed twice (a stolen rotation key)", e.sn);
         }
         log.add(Object::Event(e.clone()));
         ensure!(log.recoveries_after(s).iter().any(|r| r.digest() == e.digest()),
-                "not a valid recovery of {}: its K signature, a key the log never used, a suite no lower, eff 72 h on, and                  witnesses that allow recovery (2 or more)", s.name);
+                "not a valid recovery of {}: its K signature, a key the log never used, a suite no lower, eff 72 h on, and witnesses that allow recovery (2 or more)", s.name);
         let name = s.name.clone();
         let v = Receipt::sign(&self.seed, kel::VOUCH, &e, now.max(0) as u64);
         self.take_kel(&v.encode(), true)?;

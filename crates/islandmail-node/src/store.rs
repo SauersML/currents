@@ -1336,10 +1336,10 @@ impl Store {
     }
 
     /// The same sender's identical message within the repeat window (a client resending after a dropped answer).
-    pub fn repeat(&self, who: &Caller, since_ts: &str, to: &str, thread: &str, text: &str) -> Result<Option<Row>> {
+    pub fn repeat(&self, who: &Caller, since_ts: &str, to: &str, thread: &str, text: &str, reply_to: Option<&str>) -> Result<Option<Row>> {
         row_by(&self.read(), "sender_sub = ? AND sender = ? AND agent_key = ? AND ts > ? AND recipient = ? \
-               AND thread = ? AND text = ? AND files = '[]' ORDER BY id DESC LIMIT 1",
-               params![MAX_TEXT, who.sub, who.name, who.key, since_ts, to, thread, text])
+               AND thread = ? AND text = ? AND reply_to IS ? AND files = '[]' ORDER BY id DESC LIMIT 1",
+               params![MAX_TEXT, who.sub, who.name, who.key, since_ts, to, thread, text, reply_to])
     }
 
     /// Records an agent token's jti as used. Ok(false): it was used before (a replay). Rows are kept until the token

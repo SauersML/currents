@@ -189,7 +189,9 @@ fn joined_identities(config: &Path) -> Result<PathBuf> {
                          files: the node signs its agents' posts with them. Add this line after the first {{, with your folder \
                          if it is another: \"identities_dir\": {},", config.display(), serde_json::json!(dir));
     anyhow::ensure!(joined, needs);
-    crate::private_fs::check_dir(&dir).context(needs)?;
+    // The folder's own fix first: naming it in the config would start the node and leave the folder open.
+    crate::private_fs::check_dir(&dir)
+        .map_err(|e| anyhow::anyhow!("{e:#}. Only if the agent identity files are in another folder: {needs}"))?;
     Ok(dir)
 }
 
@@ -342,7 +344,9 @@ mod tests {
         #[cfg(windows)]
         assert!(std::process::Command::new("icacls").arg(&ids).args(["/grant", "*S-1-1-0:R"]).status().unwrap().success());
         let e = load("node/config.json").unwrap_err();
-        assert!(e.contains("must be private") && e.contains(&format!("\"identities_dir\": {},", serde_json::json!(ids))), "{e}");
+        let line = e.find(&format!("\"identities_dir\": {},", serde_json::json!(ids)));
+        let private = e.find("must be private");
+        assert!(private.is_some() && private < line, "how to close the folder comes first: {e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

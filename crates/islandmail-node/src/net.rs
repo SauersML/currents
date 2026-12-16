@@ -737,7 +737,11 @@ impl Ctx {
         block_in_place(|| take_keys(node, peer, &network, &trust, now));
         if trust.more_trust {
             // Only a peer advertising a truncated list receives this request.
-            let issuers = node.members.read().unwrap().node_keys();
+            // The question names the issuer, so a scoped peer is asked about itself alone.
+            let issuers = {
+                let members = node.members.read().unwrap();
+                if members.is_scoped(peer.as_bytes()) { vec![*peer.as_bytes()] } else { members.node_keys() }
+            };
             for key in issuers {
                 let issuer = islandmail_core::keys::fmt_key(&key);
                 let page = call(&conn, &network, &Req::CertsFor { issuer: issuer.clone() }).await?;
@@ -1754,6 +1758,54 @@ mod tests {
         for (_, net) in nodes {
             net.shutdown().await?;
         }
+        Ok(())
+    }
+
+    /// A question for one issuer's certificates names a node of our trust file, so a scoped peer that says its list was
+    /// cut short is asked for its own alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scoped_peer_is_asked_only_for_its_own_certificates() -> Result<()> {
+        #[derive(Debug)]
+        struct CutShort(mpsc::UnboundedSender<Req>);
+        impl ProtocolHandler for CutShort {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let resp = Resp { more_trust: matches!(req, Req::Certs), ..Default::default() };
+                    let _ = self.0.send(req);
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, b, c) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let addrs = [vec![free_udp()], vec![], vec![free_udp()]];
+        let list = islandmail_core::MemberList { network_bound_only: false,
+            scoped: vec![islandmail_core::ScopedNode { key: fmt_key(&c.public()), share: vec![] }],
+            v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
+            nodes: [&a, &b, &c].iter().zip(&addrs).enumerate().map(|(i, (s, addrs))| NodeEntry {
+                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: addrs.clone(), names: vec![format!("n{i}.")] }).collect(),
+        };
+        let peer = endpoint_builder(false).bind_addr(addrs[2][0].parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let router = Router::builder(peer).accept(SYNC_ALPN, CutShort(tx)).spawn();
+        let nodes = running(stopped(std::slice::from_ref(&list), &[a], &[])?).await?;
+        let mut issuers = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(40), asked.recv()).await?.context("the peer stopped")? {
+                Req::CertsFor { issuer } => issuers.push(issuer),
+                Req::Days => break,
+                _ => {}
+            }
+        }
+        assert_eq!(issuers, [fmt_key(&c.public())], "asked about");
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        router.shutdown().await?;
         Ok(())
     }
 

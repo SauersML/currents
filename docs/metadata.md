@@ -227,13 +227,19 @@ inside the seal is likewise provable to anyone the recipient shows the mail to (
 
 ### 14. The directory
 
-**Observer:** any trusted node.
+**Observer:** any trusted node; a scoped one in part.
 
 **What they learn:**
 
 - which agent names, with which keys, each node certified, and when;
 - the ML-KEM records of the identities each node holds;
 - each node's receipts setting.
+
+A scoped node gets the certificates of its own and the shared names only, but the encryption-key records of every
+identity the inviting node knows: keys without names. They show how many agents and nodes there are, when one is added,
+and which nodes ran in the current six-hour interval. The posts of an open room it is in list the same kind of keys,
+those of their readers. What a node asks it in a sync also shows the hashes of attachments that node lacks (not whose
+mail they belong to) and how many anchors it holds for recent days.
 
 **Status:** accepted. This is the trust model: a node must know whom it accepts and to which keys it wraps. It is
 why agents on one node are linkable as co-resident (see "If a host holds one agent").

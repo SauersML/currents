@@ -1620,9 +1620,10 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Running nodes on loopback whose trust files are `lists[i]`, syncing every second.
-    async fn running(lists: &[islandmail_core::MemberList], seeds: &[Seed], certs: &[islandmail_core::Cert])
-        -> Result<Vec<(Arc<Node>, Net)>> {
+    type Stopped = (Arc<Node>, SocketAddrV4, Config, mpsc::Receiver<Envelope>);
+
+    /// Nodes for loopback whose trust files are `lists[i]`. A test fills their stores, then lets them sync (`running`).
+    fn stopped(lists: &[islandmail_core::MemberList], seeds: &[Seed], certs: &[islandmail_core::Cert]) -> Result<Vec<Stopped>> {
         let dir = std::env::temp_dir().join(format!("islandmail-anchor-loop-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         let mut out = Vec::new();
         for (i, (list, seed)) in lists.iter().zip(seeds).enumerate() {
@@ -1633,10 +1634,15 @@ mod tests {
             let node = Arc::new(Node::new(Store::open(&dir.join(format!("{i}.sqlite")))?, list.clone(), seed.clone(), Opts::default(), tx));
             certs.iter().for_each(|c| { node.take_cert(c).unwrap(); });
             let addr: SocketAddrV4 = list.nodes.iter().find(|n| n.key == fmt_key(&seed.public())).unwrap().addrs[0].parse()?;
-            out.push((node.clone(), (addr, cfg, rx)));
+            out.push((node, addr, cfg, rx));
         }
+        Ok(out)
+    }
+
+    /// The same nodes, syncing every second.
+    async fn running(nodes: Vec<Stopped>) -> Result<Vec<(Arc<Node>, Net)>> {
         let mut nets = Vec::new();
-        for (node, (addr, cfg, rx)) in out {
+        for (node, addr, cfg, rx) in nodes {
             let net = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, node.clone(), rx).await?;
             nets.push((node, net));
         }
@@ -1679,8 +1685,8 @@ mod tests {
         let now = islandmail_core::now_millis();
         let day = 86_400_000;
         let cert = islandmail_core::Cert::issue(&a, None, "dana", &dana.public(), &islandmail_core::ts_from_millis(now - 10 * day));
-        let nodes = running(&[list.clone(), list.clone()], &[a.clone(), c.clone()], std::slice::from_ref(&cert)).await?;
-        let (na, nc) = (&nodes[0].0, &nodes[1].0);
+        let nodes = stopped(&[list.clone(), list.clone()], &[a.clone(), c.clone()], std::slice::from_ref(&cert))?;
+        let (na, nc) = (&nodes[0].0.clone(), &nodes[1].0.clone());
         let net = &list.network;
         let d1 = islandmail_core::anchor::day_of(now - 3 * day);
         let e = envelope_dated(na, &dana, "dana", "e", Some(cert.clone()), islandmail_core::ts_from_millis(now - 3 * day));
@@ -1702,6 +1708,7 @@ mod tests {
         nc.take_anchor(&day_anchor(&b, net, &d2, &other(1), now - day), now)?;
         nc.take_anchor(&day_anchor(&c, net, &d2, &other(2), now - day), now)?;
         assert!(na.fixed_day(&d2)?.is_some());
+        let nodes = running(nodes).await?;
         until("c marks x late, proving day 1 although its day hash matches a's",
               || nc.store.arrival(&x.id).unwrap().unwrap().1).await;
         until("a fetches day 2's anchors though the day is fixed there, and sees b equivocate",
@@ -1732,8 +1739,8 @@ mod tests {
         let now = islandmail_core::now_millis();
         let day = 86_400_000;
         let cert = islandmail_core::Cert::issue(&c, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 10 * day));
-        let nodes = running(&[base.clone(), wide], &[a, c], std::slice::from_ref(&cert)).await?;
-        let (na, nc) = (&nodes[0].0, &nodes[1].0);
+        let nodes = stopped(&[base.clone(), wide], &[a, c], std::slice::from_ref(&cert))?;
+        let (na, nc) = (&nodes[0].0.clone(), &nodes[1].0.clone());
         let d = islandmail_core::anchor::day_of(now - 3 * day);
         let h = nc.store.anchored_hash(&d)?;
         for s in &extra {
@@ -1741,6 +1748,7 @@ mod tests {
         }
         let m = envelope_dated(nc, &olga, "olga", "only sync carries this", Some(cert), islandmail_core::ts_from_millis(now - 5 * day));
         nc.ingest(m.clone())?.context("m at c")?;
+        let nodes = running(nodes).await?;
         until("a gets m from c by sync", || na.store.has(&m.id).unwrap()).await;
         assert!(na.store.anchors(std::slice::from_ref(&d))?.iter().all(|x| x.node != fmt_key(&extra[0].public())));
         for (_, net) in nodes {

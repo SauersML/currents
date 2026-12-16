@@ -362,16 +362,19 @@ impl Node {
 
     /// Recompute who this host accepts (now: any known revocation counts) and wake open sessions.
     pub fn refresh(&self) {
-        let list = self.members.read().unwrap();
+        self.refresh_from(&self.members.read().unwrap());
+    }
+
+    fn refresh_from(&self, list: &MemberList) {
         let mut roster = self.roster.write().unwrap();
         // Serialize snapshot publication so a slow refresh cannot reinstate a revoked certificate.
         let certs = self.store.certs_at(None, i64::MAX).unwrap_or_else(|e| {
             tracing::error!("reading certificate state: {e:#}");
             vec![]
         });
-        let view = self.kel_resolve(&list);
+        let view = self.kel_resolve(list);
         let base = list.agents(&certs, &|_| None, i64::MAX);
-        *roster = self.kel_roster(&view, &list, base, &certs);
+        *roster = self.kel_roster(&view, list, base, &certs);
         self.store.set_aliases(view.states.values().filter_map(|s| {
             let current = fmt_key(&s.signing_key()?.id());
             Some((current, s.eras.iter().map(|e| fmt_key(&e.key.id())).collect()))
@@ -683,8 +686,12 @@ impl Node {
         anyhow::ensure!(list.is_node(&self.seed.public()), "local node key missing from trust file");
         // Before the list's lock, which every request takes: this waits for the store's writer.
         self.store.bind_roster(&self.seed.public(), list)?;
-        *self.members.write().unwrap() = list.clone();
-        self.refresh();
+        {
+            // One step: whoever sees the new list finds the agents it drops already refused.
+            let mut members = self.members.write().unwrap();
+            *members = list.clone();
+            self.refresh_from(&members);
+        }
         self.rebind();
         for m in &list.members {
             let _ = self.store.seen(&m.name, &m.sub, 0);
@@ -700,8 +707,9 @@ impl Node {
         let now = now_millis();
         use islandmail_core::agent_token::Refusal;
         let checked = {
-            let roster = self.roster.read().unwrap();
-            islandmail_core::agent_token::verify(token, &roster, &self.seed.public(), now, &self.members.read().unwrap())
+            // In the order `refresh` takes them, or the two could wait for each other.
+            let (members, roster) = (self.members.read().unwrap(), self.roster.read().unwrap());
+            islandmail_core::agent_token::verify(token, &roster, &self.seed.public(), now, &members)
         };
         let c = checked.map_err(|r| match r {
             Refusal::NotMember(s) => ApiError::new(403, format!(
@@ -3310,6 +3318,28 @@ pub(crate) mod tests {
             assert!(change.join().unwrap(), "the new list is adopted");
             assert!(readable, "the list in use is readable meanwhile");
         });
+    }
+
+    /// An agent the new trust file leaves out is refused from the moment its list shows, however busy the store is.
+    #[test]
+    fn a_removed_agent_is_refused_once_the_new_list_shows() {
+        use std::time::Duration;
+        let (node, agent, _node_b, mut list, _rx) = setup();
+        let alice = node.verify(&agent_token(&agent, &node.seed.public())).unwrap();
+        assert!(node.active(&alice));
+        (list.seq, list.members) = (2, vec![]);
+        let busy: Vec<_> = (0..crate::store::READERS).map(|_| node.store.read()).collect();
+        let active = std::thread::scope(|s| {
+            s.spawn(|| node.reload_members(&list).unwrap());
+            let after = s.spawn(|| {
+                while node.members.read().unwrap().seq < list.seq { std::thread::sleep(Duration::from_millis(1)); }
+                node.active(&alice)
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(busy);
+            after.join().unwrap()
+        });
+        assert!(!active, "the removed agent is still served under the new list");
     }
 
     #[test]

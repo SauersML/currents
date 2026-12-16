@@ -209,7 +209,7 @@ const STORE_VERSION: i64 = islandmail_core::versions::STORE;
 const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b WHERE m.blobs != '[]'";
 
 /// Read-only connections (`Store::read`).
-const READERS: usize = 4;
+pub(crate) const READERS: usize = 4;
 /// Rows dropped in one transaction (`Store::prune_sealed`), and the pause that lets waiting writers in after each.
 const PRUNE_ROWS: usize = 200;
 const PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);

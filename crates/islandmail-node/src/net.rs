@@ -792,8 +792,13 @@ impl Ctx {
             (kel, more) = (page.kel, page.kel_more);
         }
         let theirs = call(&conn, &network, &Req::Days).await?.days;
-        let n2 = node.clone();
-        let mine = tokio::task::spawn_blocking(move || n2.store.served_day_hashes(&n2.served())).await??;
+        // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff: old
+        // mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good: mail
+        // dropped here, or granted but too old to be served.
+        let (n2, peer_key) = (node.clone(), *peer.as_bytes());
+        let mine = tokio::task::spawn_blocking(move || {
+            n2.store.served_day_hashes(&crate::store::Served { cutoff_ms: 0, ..n2.served_for(&peer_key) })
+        }).await??;
         let differ: Vec<String> = theirs.iter().filter(|(d, h)| mine.get(*d) != Some(*h)).map(|(d, _)| d.clone()).collect();
         if day_anchors {
             let now = islandmail_core::now_millis();
@@ -1786,6 +1791,80 @@ mod tests {
         for (_, net) in nodes {
             net.shutdown().await?;
         }
+        Ok(())
+    }
+
+    /// An invited (scoped) node holds only part of the mail here. Its ids for a day are fetched when that part differs,
+    /// not at every sync because of the rest. That holds for old mail too, which relay_days keeps us from serving.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scoped_peers_ids_are_fetched_once() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        /// Answers as `node` would, and passes on every question.
+        #[derive(Debug)]
+        struct Listen { node: Arc<Node>, asked: mpsc::UnboundedSender<Req> }
+        impl ProtocolHandler for Listen {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                let from = *conn.remote_id().as_bytes();
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let raw = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&raw).map_err(AcceptError::from_err)?;
+                    let _ = self.asked.send(req);
+                    let resp = block_in_place(|| answer(&self.node, &from, &raw)).map_err(|e| AcceptError::from_boxed(e.into()))?;
+                    send.write_all(&resp).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c, dana, cara) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let at_c = islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
+            v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
+            nodes: [(&a, "dana"), (&c, "cara")].map(|(s, name)| NodeEntry {
+                name: format!("{name}-host"), key: fmt_key(&s.public()), addrs: vec![free_udp()], names: vec![name.into()] }).to_vec(),
+        };
+        let mut at_a = at_c.clone();
+        at_a.scoped = vec![islandmail_core::ScopedNode { key: fmt_key(&c.public()), share: vec![] }];
+        let day = 86_400_000;
+        let now = islandmail_core::now_millis();
+        let certs = [(&a, "dana", &dana), (&c, "cara", &cara)].map(|(node, name, agent)|
+            islandmail_core::Cert::issue(node, None, name, &agent.public(), &islandmail_core::ts_from_millis(now - 30 * day)));
+        let mut nodes = stopped(&[at_a, at_c], &[a, c.clone()], &certs)?;
+        let (nc, addr, _cfg, _rx) = nodes.pop().unwrap();
+        Arc::get_mut(&mut nodes[0].0).unwrap().opts.relay_days = 14;
+        let na = nodes[0].0.clone();
+        // On both days each node has mail of its own. a took c's old mail long ago and has yet to get the recent one.
+        let (old, recent) = (now - 20 * day, now - 3 * day);
+        let post = |n: &Node, agent: &Seed, name: &str, cert: &islandmail_core::Cert, ms: i64|
+            envelope_dated(n, agent, name, "x", Some(cert.clone()), islandmail_core::ts_from_millis(ms));
+        for ms in [old, recent] {
+            na.ingest(post(&na, &dana, "dana", &certs[0], ms))?.context("dana's mail at a")?;
+        }
+        let (c_old, c_recent) = (post(&nc, &cara, "cara", &certs[1], old), post(&nc, &cara, "cara", &certs[1], recent));
+        nc.ingest(c_old.clone())?.context("old mail at c")?;
+        nc.ingest(c_recent.clone())?.context("recent mail at c")?;
+        na.ingest(c_old.clone())?.context("old mail at a")?;
+        na.store.conn().execute("UPDATE messages SET received = ?1 WHERE env_id = ?2", rusqlite::params![old, c_old.id])?;
+        assert!(na.store.served_envelopes(&[c_old.id.clone()], &na.served_for(&c.public()))?.is_empty(), "too old to be served");
+        let endpoint = endpoint_builder(false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let router = Router::builder(endpoint).accept(SYNC_ALPN, Listen { node: nc, asked: tx }).spawn();
+        let nodes = running(nodes).await?;
+        // The days whose ids each sync asks for; a sync starts with the certificates.
+        let mut syncs: Vec<Vec<String>> = Vec::new();
+        while syncs.len() < 4 {
+            match tokio::time::timeout(Duration::from_secs(40), asked.recv()).await?.context("the peer stopped")? {
+                Req::Certs => syncs.push(Vec::new()),
+                Req::Ids { day, .. } => syncs.last_mut().context("ids before certificates")?.push(day),
+                _ => {}
+            }
+        }
+        assert!(na.store.has(&c_recent.id)?, "a has c's recent mail");
+        assert_eq!(syncs[..3], [vec![c_recent.day().to_string()], vec![], vec![]], "days whose ids each sync asked for");
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        router.shutdown().await?;
         Ok(())
     }
 

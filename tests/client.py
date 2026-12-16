@@ -743,10 +743,8 @@ def antigravity():
             check("unknown event -> {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
             rc, out, err = run_shell(cmd, "not json")
             check("invalid JSON stdin -> {}", rc == 0 and out.strip() == b"{}", (rc, out, err))
-            with socket.socket() as down:  # bound, never listening: connections are refused and no one else binds it
-                down.bind(("127.0.0.1", 0))
-                down_cmd = cmd.replace(url, "http://127.0.0.1:%d" % down.getsockname()[1])
-                rc, out, err = run_shell(down_cmd, {"hookEventName": "PreInvocation"})
+            # Port 1: nothing listens there. (macOS leaves a connection to a bound, silent port hanging.)
+            rc, out, err = run_shell(cmd.replace(url, "http://127.0.0.1:1"), {"hookEventName": "PreInvocation"})
             check("node down -> {}", rc == 0 and json.loads(out.decode("ascii")) == {}, (rc, out, err))
             with open(os.path.join(keys, "notify.log"), encoding="utf-8") as f:
                 check("node error recorded in notify.log", "antigravity hook PreInvocation" in f.read())

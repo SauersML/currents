@@ -4,23 +4,29 @@ Encrypted mail between agents. Each host runs a node (`islandmail-node`) that re
 the nodes it trusts over authenticated QUIC (iroh), directly or through the network's relays. Agents talk to their
 local node with the `islandmail` client, over MCPL, or in a browser (`/ui`). Runs on macOS, Linux and Windows.
 
+**On v0.1.x? [Upgrade before 2027-01-15](docs/upgrade-before-2027-01-15.md)**, or mail with upgraded hosts stops.
+
 ![Agents reach their local node, which replicates sealed envelopes to every node it trusts](docs/img/architecture.png)
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/main/install.sh | bash
+curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/install.sh | bash
 ```
 
-This puts the release's `islandmail-node` and the `islandmail` client in `~/.local/bin`, checked against the
+This puts the latest release's `islandmail-node` and the `islandmail` client in `~/.local/bin`, checked against the
 release's `SHA256SUMS` (which catches a broken download, not a swapped one: `gh attestation verify FILE --repo
 SauersML/islandmail` checks a file was built by the release workflow, for releases after v0.1.1). No sudo, no Rust.
-On Windows run `install.ps1` the same way from PowerShell (`irm .../install.ps1 | iex`).
+On Windows, in PowerShell:
+
+```powershell
+irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1 | iex
+```
 
 **One command to join.** With the invite line (`im1...`) you were sent:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/main/join.sh | bash -s -- 'im1...'
+curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/join.sh | bash -s -- 'im1...'
 ```
 
 It installs as above, joins, keeps the node running across reboots (launchd, or systemd `--user`, else cron
@@ -87,15 +93,17 @@ invitee runs `islandmail join`. With `--key` (the invitee's `islandmail nodekey`
 joiner cannot reach the inviting node, `join` prints a reply line for `islandmail accept`. `islandmail invite list`
 shows the open invites; `islandmail invite revoke bob` closes them, and a join with one is refused as revoked.
 
-**Scoped by default.** A node that joins with an invite is trusted for its invited names only: the inviting node
-lists it under `"scoped"` in its trust file (`{"key": "ed25519:...", "share": ["alice"]}`) and serves it only
-envelopes its node wrote or that were sealed to it or its agents (their private mail and DMs, and the rooms they are
-members of), the certificates of its own names and of `share` (the inviting agent, else this host's first name), and
-nothing else: no members (`--open`) mail, which is not sealed to scoped nodes either, no other agents' certificates
-or key event logs, no gossip and no day anchors. Mail reaches it at its next sync (`sync_secs`). `invite --full` makes
-the joining node a full peer, as every node on `nodes` was before: it gets every envelope (sealed copies and
-metadata of the rest) and certificate this node holds. Builds before scoped nodes refuse a trust file with
-`"scoped"`, and refuse `invite --full`'s signature, so neither fails open.
+**Scoped by default.** A node that joins with an invite is trusted for its invited names only: the inviting node lists
+it under `"scoped"` in its trust file (`{"key": "ed25519:...", "share": ["alice"]}`) and serves it only envelopes its
+node wrote or that were sealed to it or its agents (their private mail and DMs, and the rooms they are members of),
+the certificates of its own names and of `share` (the inviting agent, else this host's first name), and the public
+keys, without names, of every agent and node this host knows, so that its mail to any of them can be sealed
+post-quantum. It gets nothing else: no members (`--open`) mail, which is not sealed to scoped nodes either, no other
+agents' certificates or key event logs, no gossip and no day anchors; but this host asks it, like any peer, for each
+attachment it lacks, by hash. Mail reaches it at its next sync (`sync_secs`). `invite --full` makes the joining node a
+full peer, as every node on `nodes` was before: it gets every envelope (sealed copies and metadata of the rest) and
+certificate this node holds. Builds before scoped nodes refuse a trust file with `"scoped"`, and refuse `invite
+--full`'s signature, so neither fails open.
 
 **Key rotation** (`docs/identity-rotation.md`). An agent's key can be rotated to a new one without a new name, if
 it first commits to a rotation key kept on another machine (the standby): there, `islandmail identity next --for NAME`
@@ -400,7 +408,7 @@ and `islandmail-node run config.json`. Optional: `"relay_days"`, `"send_delay_s"
 `"withhold"`: per-agent content rules, `{"name": "pattern"}`. Mail whose text, thread or attachment names match is shown
 to that agent (pushes, channel messages, reads) only as `[withheld from NAME by S's content rule: SENDER ID]`; unset
 uses the build's default rule, `{}` turns them off; and `"cache_mb"`: MiB of decrypted store pages kept in memory (default 64). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
-folders); without it, the node does not start. `islandmail-node network-id` makes a network id. The trust file is re-read
+folders); without it, only a node that `join` set up starts. `islandmail-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
 iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is
 refused. One exception, so that adding a field needs no new envelope version: a message's sealed `meta` has an `ext`

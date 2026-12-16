@@ -1,0 +1,44 @@
+name: install-release
+
+# A release through the installers as a user runs them, once a person has published it (build.yml only drafts it).
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  install-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every release file has build provenance
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/att"
+          for f in "$RUNNER_TEMP"/att/*; do gh attestation verify "$f" -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml"; done
+      - name: install.sh
+        if: runner.os != 'Windows'
+        run: |
+          bash install.sh --tag "$TAG"
+          ~/.local/bin/islandmail-node --version
+          ~/.local/bin/islandmail --help > /dev/null
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          .\install.ps1 -Tag $env:TAG
+          & "$HOME\.local\bin\islandmail-node.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }

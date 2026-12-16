@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Islandmail installer for macOS and Linux: the node binary and the client into ~/.local/bin, no sudo, no Rust.
 #
-#   curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/main/install.sh | bash
+# The command to run it: https://github.com/SauersML/islandmail#install
 #
 # Options (curl ... | bash -s -- OPTIONS):
 #   --tag TAG   install that release (default: the latest release with node binaries; prereleases count
@@ -46,7 +46,7 @@ case "$os/$arch" in
         # A shell under Rosetta on Apple silicon reports x86_64; the native binary is the right one.
         if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then plat=aarch64-macos; else plat=x86_64-macos; fi ;;
     MINGW*|MSYS*|CYGWIN*)
-        die "on Windows run in PowerShell: irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" ;;
+        die "on Windows run install.ps1 in PowerShell: https://github.com/$REPO#install" ;;
     *) die "no prebuilt binary for $os/$arch; build from source: cargo build --locked --release -p islandmail-node" ;;
 esac
 NODE_ASSET="islandmail-node-$plat"

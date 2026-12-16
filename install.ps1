@@ -1,6 +1,6 @@
 # Islandmail installer for Windows: the node binary and the client into ~\.local\bin, no admin rights, no Rust.
 #
-#   irm https://raw.githubusercontent.com/SauersML/islandmail/main/install.ps1 | iex
+# The command to run it: https://github.com/SauersML/islandmail#install
 #
 # Saved as a file: install.ps1 [-Tag TAG] [-From DIR]
 #   -Tag TAG   install that release (default: the latest release with node binaries; prereleases count when no

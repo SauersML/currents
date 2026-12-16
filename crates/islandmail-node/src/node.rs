@@ -228,6 +228,8 @@ pub struct Node {
     kem_warned: Mutex<HashMap<PublicKey, i64>>,
     /// The time of the latest envelope this node wrote (`post`).
     last_written: Mutex<i64>,
+    /// Held by a send from its repeat check until it is stored (`post`).
+    sending: Mutex<()>,
     pub seed: Seed,
     pub opts: Opts,
     pub events: broadcast::Sender<i64>,
@@ -328,6 +330,7 @@ impl Node {
             kem_missing: Mutex::new(HashMap::new()),
             kem_warned: Mutex::new(HashMap::new()),
             last_written: Mutex::new(0),
+            sending: Mutex::new(()),
             roster: RwLock::new(Vec::new()),
             kel: RwLock::new(Default::default()),
             issuance: Mutex::new(()),
@@ -700,8 +703,9 @@ impl Node {
         let now = now_millis();
         use islandmail_core::agent_token::Refusal;
         let checked = {
-            let roster = self.roster.read().unwrap();
-            islandmail_core::agent_token::verify(token, &roster, &self.seed.public(), now, &self.members.read().unwrap())
+            // In the order `refresh` takes them, or the two could wait for each other.
+            let (members, roster) = (self.members.read().unwrap(), self.roster.read().unwrap());
+            islandmail_core::agent_token::verify(token, &roster, &self.seed.public(), now, &members)
         };
         let c = checked.map_err(|r| match r {
             Refusal::NotMember(s) => ApiError::new(403, format!(
@@ -1072,9 +1076,12 @@ impl Node {
         let (key, seed) = self.local_key(who).ok_or_else(|| ApiError::new(400, format!(
             "this node does not hold {}'s agent key: add identities_dir to its config (the folder with the identity files)",
             who.name)))?;
-        if file_ids.is_empty() && meta.event.is_none() && meta.grant.is_empty() {
+        let repeatable = file_ids.is_empty() && meta.event.is_none() && meta.grant.is_empty();
+        // A resend while the first try is still being sealed waits here, then finds it stored.
+        let sending = repeatable.then(|| self.sending.lock().unwrap());
+        if repeatable {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
-            if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text)?
+            if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text, meta.reply_to.as_deref())?
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
                 return Ok(Posted { reaches: self.reaches(&row.recipient, &who.sub), row, repeated: true, sealed: None });
             }
@@ -1235,6 +1242,7 @@ impl Node {
                 return Ok(Posted { row, reaches, repeated: true, sealed: None });
             }
         };
+        drop(sending);
         if !meta.grant.is_empty() {
             self.apply_grant(&env, &o.header, &meta, &agents)?;
         }
@@ -3199,7 +3207,7 @@ pub(crate) mod tests {
         };
         assert!(node.store.get(row.id, &viewer).unwrap().is_some());
         assert_eq!(node.store.query(&Default::default(), &viewer, 100).unwrap().0.len(), 1);
-        assert!(node.store.repeat(&viewer, "", "all", "t", "padded keys").unwrap().is_some());
+        assert!(node.store.repeat(&viewer, "", "all", "t", "padded keys", None).unwrap().is_some());
     }
 
     #[test]
@@ -3509,6 +3517,21 @@ pub(crate) mod tests {
         assert_eq!(rx.try_recv().unwrap().open_for([&node.seed]).unwrap().unwrap().header.parents, vec![p.row.env_id.clone()],
                    "parents = thread heads");
         assert!(p3.row.id > p.row.id);
+    }
+
+    /// A host whose link dropped sends again while its first try is still running.
+    #[test]
+    fn the_same_message_sent_at_once_goes_out_once() {
+        let (node, alice, _node_b, _list, mut rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
+        let msg = json!({ "to": "all", "mode": "members", "thread": "t", "text": "hi" });
+        let start = std::sync::Barrier::new(4);
+        let ids: HashSet<String> = std::thread::scope(|s| {
+            let tries: Vec<_> = (0..4).map(|_| s.spawn(|| { start.wait(); node.post(&who, &msg).unwrap().row.env_id })).collect();
+            tries.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(ids.len(), 1, "every try is answered with the one message");
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1, "gossiped once");
     }
 
     #[test]

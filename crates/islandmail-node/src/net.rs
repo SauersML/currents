@@ -45,6 +45,11 @@ const MAX_HYBRID_KEYS: usize = 1000;
 /// A `get` answer stops adding envelopes past this many bytes (it always carries at least one), so it stays under
 /// 64 MiB even when every envelope is near the size limit (200 of those are ~110 MiB); the asker requests the rest.
 const GET_BUDGET: usize = 32 << 20;
+/// A sync stores what it fetched once it has all of it, oldest first, or in parts when that is more than this many bytes
+/// or takes longer than this: a long backlog, or a thin link, then brings the newest days' mail first, and a session
+/// cut off is not all for nothing.
+const HOLD_BYTES: usize = 64 << 20;
+const HOLD_TIME: Duration = Duration::from_secs(60);
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Req {
@@ -625,6 +630,12 @@ fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Ro
     node.ingest(env).unwrap_or_else(|e| { node.note_refused(&id, source, &e); None })
 }
 
+/// Stores envelopes oldest first, those of the same millisecond by id. Returns how many were new here.
+fn take_in_order(node: &Node, mut envs: Vec<Envelope>, source: &str) -> usize {
+    envs.sort_by(|a, b| (&a.ts, &a.id).cmp(&(&b.ts, &b.id)));
+    envs.into_iter().filter_map(|e| take(node, e, source)).count()
+}
+
 /// What `peer`'s `certs` answer says of itself (whether it takes part in receipts) and the encryption keys in it.
 fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i64) {
     if trust.can("receipts", now) {
@@ -794,48 +805,61 @@ impl Ctx {
         }
         let mut added = 0;
         let source = format!("sync from {}", peer.fmt_short());
-        // Newest day first: a host catching up on a long backlog (a new peer, one back after days away) gets today's
-        // mail in its first seconds, not after every older day.
-        for day in differ.into_iter().rev() {
-            let mut after = String::new();
-            loop {
-                let page = call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids;
-                anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
-                for id in &page {
-                    anyhow::ensure!(islandmail_core::envelope::is_id(id) && id > &after, "invalid peer id page");
-                    after.clone_from(id);
-                }
-                let (n, ids) = (node.clone(), page.clone());
-                let missing = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-                    let mut missing = Vec::new();
-                    for id in ids {
-                        if !n.store.has(&id)? && !n.refused_now(&id) {
-                            missing.push(id);
+        // Agents read mail in the order it was stored, and ids, the order it is fetched in, are random.
+        let (mut held, mut bytes, mut since) = (Vec::new(), 0, std::time::Instant::now());
+        let store = |envs| {
+            let (n, src) = (node.clone(), source.clone());
+            tokio::task::spawn_blocking(move || take_in_order(&n, envs, &src))
+        };
+        // Newest day first: of a backlog too long to hold (a new peer, one back after days away) today's mail comes in
+        // the first part, not after every older day.
+        let fetched: Result<()> = async {
+            for day in differ.into_iter().rev() {
+                let mut after = String::new();
+                loop {
+                    let page = call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids;
+                    anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
+                    for id in &page {
+                        anyhow::ensure!(islandmail_core::envelope::is_id(id) && id > &after, "invalid peer id page");
+                        after.clone_from(id);
+                    }
+                    let (n, ids) = (node.clone(), page.clone());
+                    let missing = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+                        let mut missing = Vec::new();
+                        for id in ids {
+                            if !n.store.has(&id)? && !n.refused_now(&id) {
+                                missing.push(id);
+                            }
                         }
+                        Ok(missing)
+                    }).await??;
+                    let mut rest = missing.as_slice();
+                    while !rest.is_empty() {
+                        let resp = call(&conn, &network, &Req::Get { ids: rest.to_vec() }).await?;
+                        let taken = resp.taken.context("missing envelope count")?;
+                        anyhow::ensure!((1..=rest.len()).contains(&taken) && resp.envelopes.len() <= taken,
+                                        "invalid envelope count");
+                        for raw in resp.envelopes {
+                            let env: Envelope = serde_json::from_str(&raw)?;
+                            anyhow::ensure!(rest[..taken].contains(&env.id), "unsolicited envelope");
+                            bytes += raw.len();
+                            held.push(env);
+                        }
+                        if bytes > HOLD_BYTES || since.elapsed() > HOLD_TIME {
+                            added += store(std::mem::take(&mut held)).await?;
+                            (bytes, since) = (0, std::time::Instant::now());
+                        }
+                        rest = &rest[taken..];
                     }
-                    Ok(missing)
-                }).await??;
-                let mut rest = missing.as_slice();
-                while !rest.is_empty() {
-                    let resp = call(&conn, &network, &Req::Get { ids: rest.to_vec() }).await?;
-                    let taken = resp.taken.context("missing envelope count")?;
-                    anyhow::ensure!((1..=rest.len()).contains(&taken) && resp.envelopes.len() <= taken,
-                                    "invalid envelope count");
-                    let mut envs = Vec::with_capacity(resp.envelopes.len());
-                    for raw in resp.envelopes {
-                        let env: Envelope = serde_json::from_str(&raw)?;
-                        anyhow::ensure!(rest[..taken].contains(&env.id), "unsolicited envelope");
-                        envs.push(env);
+                    if page.len() < IDS_PER_GET {
+                        break;
                     }
-                    let (n, src) = (node.clone(), source.clone());
-                    added += tokio::task::spawn_blocking(move || envs.into_iter().filter_map(|e| take(&n, e, &src)).count()).await?;
-                    rest = &rest[taken..];
-                }
-                if page.len() < IDS_PER_GET {
-                    break;
                 }
             }
-        }
+            Ok(())
+        }.await;
+        added += store(held).await?; // also when the peer stopped answering halfway
+        fetched?;
         // Receipts last, once this exchange brought the certificates and mail they refer to. One fetch per sync, whether
         // or not anything is held, acknowledging the last: the exchange looks the same.
         if fetches_receipts && !node.opts.no_receipts {

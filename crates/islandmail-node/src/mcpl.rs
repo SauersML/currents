@@ -165,7 +165,7 @@ struct Conn {
     open: std::collections::HashSet<String>,
     registering: Option<String>,
     registered: bool,
-    /// Until when the backlog waits for `registered` (REGISTER_WAIT from the first request).
+    /// Until when the backlog waits for `registered`: REGISTER_WAIT from the first request, REFUSED_WAIT from a refusal.
     rooms_by: Option<std::time::Instant>,
     /// Refresh the channels and the backlog once the replies already queued are sent (`featureSets/update`): the
     /// room scan never holds up the reply the host waits for.
@@ -182,6 +182,9 @@ const RESCAN_EVERY: Duration = Duration::from_secs(15);
 /// How long the backlog waits for the host to accept channels/register before it goes on without the rooms. Long: a host
 /// that is starting may answer only once it has tried all its servers, at 30 s for each that is down.
 const REGISTER_WAIT: Duration = Duration::from_secs(300);
+
+/// The same once the host has refused: time for one that is stopping to close the connection, its rooms' messages unread.
+const REFUSED_WAIT: Duration = Duration::from_secs(30);
 
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();
@@ -320,6 +323,9 @@ impl Conn {
                         self.rescan_soon();
                     }
                     self.flush_backlog();
+                } else {
+                    let by = std::time::Instant::now() + REFUSED_WAIT;
+                    self.rooms_by = self.rooms_by.map(|t| t.min(by));
                 }
                 return;
             }
@@ -709,7 +715,7 @@ impl Conn {
             self.flush_backlog();
         }
         if self.rooms_by.is_some() && !self.registered {
-            self.flush_backlog(); // REGISTER_WAIT may have passed
+            self.flush_backlog(); // the wait may be over
         }
         if !self.closed && self.pending.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(60)) {
             self.close(4008, "push acknowledgement timed out");
@@ -1156,7 +1162,7 @@ mod tests {
     /// A host that refuses channels/register, or never answers it, gets its mail once the wait for its rooms is over.
     #[test]
     fn mail_arrives_without_a_registration() {
-        for refused in [true, false] {
+        for (refused, wait) in [(true, REFUSED_WAIT), (false, REGISTER_WAIT)] {
             let (node, alice, ..) = crate::node::tests::setup();
             let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
             let node = Arc::new(node);
@@ -1166,7 +1172,7 @@ mod tests {
                 answer_registration(&mut c, json!({ "error": { "code": -32000, "message": "the host is stopping" } }));
             }
             assert!(c.pending.is_none(), "nothing passes the rooms' messages yet");
-            c.rooms_by = Some(std::time::Instant::now());
+            c.rooms_by = c.rooms_by.map(|t| t - wait); // as if `wait` had passed
             c.on_tick();
             assert_eq!(accept_all(&mut c), ["mail"], "refused: {refused}");
         }

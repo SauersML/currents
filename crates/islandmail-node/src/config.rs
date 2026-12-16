@@ -23,8 +23,8 @@ pub struct Config {
     pub node_key_file: PathBuf,
     pub members_file: PathBuf,
     /// The folder, or list of folders, of islandmail.py identity files ({name, seed, …}) of the agents on this host
-    /// (required): the node signs their posts and reads their private mail with these keys. Seeds are read, never
-    /// logged or copied.
+    /// (required; see `joined_identities`): the node signs their posts and reads their private mail with these keys. Seeds
+    /// are read, never logged or copied.
     #[serde(default, deserialize_with = "one_or_many")]
     pub identities_dir: Vec<PathBuf>,
     /// Seconds between anti-entropy rounds with every peer.
@@ -142,9 +142,10 @@ impl Config {
             tracing::warn!("config {}: ignoring unknown keys {}", path.display(), unknown.join(", "));
         }
         let mut c: Config = serde_json::from_value(v.into()).context("config is not valid")?;
-        anyhow::ensure!(!c.identities_dir.is_empty(), "config {} needs \"identities_dir\": the folder (or list of \
-                        folders) with this host's agent identity files (~/.islandmail/identities); the node signs its \
-                        agents' posts with them", path.display());
+        if c.identities_dir.is_empty() {
+            c.identities_dir.push(joined_identities(path)?);
+            tracing::info!("config {} has no \"identities_dir\": using {}", path.display(), c.identities_dir[0].display());
+        }
         let base = path.parent().unwrap_or(Path::new("."));
         let fix = |p: &mut PathBuf| if p.is_relative() { *p = base.join(&*p) };
         fix(&mut c.data_dir);
@@ -175,6 +176,21 @@ impl Config {
         v.sort();
         v
     }
+}
+
+/// The identities folder of a config that names none: v0.1.x's `join` wrote none, with the config at DIR/node/config.json
+/// and the keys in DIR/identities. Any other config is refused, and so is a folder other users can open.
+fn joined_identities(config: &Path) -> Result<PathBuf> {
+    let config = std::path::absolute(config)?;
+    let joined = config.ends_with("node/config.json");
+    let home = if joined { config.ancestors().nth(2).map(Path::to_path_buf) } else { std::env::home_dir().map(|h| h.join(".islandmail")) };
+    let dir = home.unwrap_or_default().join("identities");
+    let needs = format!("config {} needs \"identities_dir\", the folder (or list of folders) with this host's agent identity \
+                         files: the node signs its agents' posts with them. Add this line after the first {{, with your folder \
+                         if it is another: \"identities_dir\": {},", config.display(), serde_json::json!(dir));
+    anyhow::ensure!(joined, needs);
+    crate::private_fs::check_dir(&dir).context(needs)?;
+    Ok(dir)
 }
 
 /// (name, seed) of each identity file the node may hold (and of its pending rotation's new key, if any): those whose sub is the one this host knows the name by
@@ -304,6 +320,29 @@ mod tests {
         assert_eq!(Config::load(&path).unwrap().identities_dir, vec![dir.join("a"), dir.join("b")]);
         std::fs::write(&path, r#"{"data_dir": "d", "node_key_file": "k", "members_file": "m"}"#).unwrap();
         assert!(format!("{:#}", Config::load(&path).unwrap_err()).contains("identities_dir"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_v0_1_join_wrote_uses_the_identities_beside_it() {
+        let dir = std::env::temp_dir().join(format!("islandmail-joined-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
+        let ids = dir.join("identities");
+        for d in ["node", "identities"] { crate::private_fs::create_dir(&dir.join(d)).unwrap(); }
+        let load = |path: &str| {
+            std::fs::write(dir.join(path), r#"{"data_dir": "data", "api_listen": "127.0.0.1:8787", "iroh_port": 0, "relay": [],
+                "node_key_file": "node.seed", "members_file": "members.json"}"#).unwrap();
+            Config::load(&dir.join(path)).map(|c| c.identities_dir).map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(load("node/config.json").unwrap(), [ids.clone()]);
+        for elsewhere in ["config.json", "node/other.json"] {
+            assert!(load(elsewhere).unwrap_err().contains("needs \"identities_dir\""), "{elsewhere}");
+        }
+        #[cfg(unix)]
+        std::fs::set_permissions(&ids, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("icacls").arg(&ids).args(["/grant", "*S-1-1-0:R"]).status().unwrap().success());
+        let e = load("node/config.json").unwrap_err();
+        assert!(e.contains("must be private") && e.contains(&format!("\"identities_dir\": {},", serde_json::json!(ids))), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

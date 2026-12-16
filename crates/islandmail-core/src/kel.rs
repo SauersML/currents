@@ -29,8 +29,6 @@ pub const MAX_EVENT: usize = 16 * 1024;
 pub const MAX_WITNESSES: usize = 7;
 /// A recovery takes effect this long after its `ts` at the earliest.
 pub const RECOVERY_WAIT_MS: u64 = 72 * 3600 * 1000;
-/// How far a recovery's `ts` may be from a vouching witness's clock.
-pub const VOUCH_SKEW_MS: u64 = 300_000;
 
 pub const KIND_INCEPTION: u8 = 1;
 pub const KIND_ROTATION: u8 = 2;
@@ -663,10 +661,6 @@ pub struct State {
 }
 
 impl State {
-    pub fn inception_key(&self) -> &KeySpec {
-        &self.eras[0].key
-    }
-
     /// The key that signs for the identity now: None when frozen, dead, or the current key was killed.
     pub fn signing_key(&self) -> Option<&KeySpec> {
         (self.status == Status::Live && self.eras.last().is_some_and(|e| e.killed.is_none())).then_some(&self.key)
@@ -865,11 +859,6 @@ impl Log {
     /// The valid recoveries at `s.sn + 1` (what an operator may vouch for), whatever their vouches.
     pub fn recoveries_after(&self, s: &State) -> Vec<&Event> {
         self.candidates(s).2
-    }
-
-    /// Whether `e` (any copy) carries a valid signature for `role` by `key`.
-    pub fn has_signature(&self, e: &Event, role: u8, key: &KeySpec) -> bool {
-        self.signed(&e.digest(), role, key)
     }
 
     /// The key state of log `aid` at `now_ms`. Err when the set holds no valid inception for `aid`.

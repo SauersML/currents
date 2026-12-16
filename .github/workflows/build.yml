@@ -224,7 +224,7 @@ jobs:
       - run: rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: old-release-node
+          key: old-release-node-fuzz
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build this node; fetch the release's
         run: |
@@ -238,6 +238,11 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install -r clients/requirements.txt
           "$RUNNER_TEMP/venv/bin/python" tests/old_release_node.py --bin target/debug/islandmail-node \
             --islandmail clients/islandmail.py --old-bin "$RUNNER_TEMP/old-node"
+      # fuzz/ is a workspace of its own: nothing above compiles it.
+      - name: Fuzz targets compile
+        run: |
+          cp Cargo.lock fuzz/
+          cargo check --manifest-path fuzz/Cargo.toml --target-dir target
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

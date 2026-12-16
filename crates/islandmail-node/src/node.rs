@@ -236,6 +236,8 @@ pub struct Node {
     pub outbound: mpsc::Sender<Envelope>,
     /// Wakes the periodic sync early: a newly trusted peer, or a key grant for envelopes not here yet.
     pub resync: tokio::sync::Notify,
+    /// Held while a sync session stores what it fetched (`net::take_in_order`).
+    pub storing: Mutex<()>,
     /// Set once the network is up: how `join` dials an inviting node that does not trust this one yet.
     pub dialer: Mutex<Option<crate::net::Dialer>>,
     rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
@@ -342,6 +344,7 @@ impl Node {
             events,
             outbound,
             resync: tokio::sync::Notify::new(),
+            storing: Mutex::new(()),
             dialer: Mutex::new(None),
             rates: Mutex::new(HashMap::new()),
             touched: Mutex::new(HashMap::new()),

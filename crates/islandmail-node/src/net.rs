@@ -630,9 +630,11 @@ fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Ro
     node.ingest(env).unwrap_or_else(|e| { node.note_refused(&id, source, &e); None })
 }
 
-/// Stores envelopes oldest first, those of the same millisecond by id. Returns how many were new here.
+/// Stores envelopes oldest first, those of the same millisecond by id. Returns how many were new here. One session at a
+/// time: the sessions after an absence all bring the same mail, and two storing it at once would each charge its writer.
 fn take_in_order(node: &Node, mut envs: Vec<Envelope>, source: &str) -> usize {
     envs.sort_by(|a, b| (&a.ts, &a.id).cmp(&(&b.ts, &b.id)));
+    let _one = node.storing.lock().unwrap_or_else(|e| e.into_inner());
     envs.into_iter().filter_map(|e| take(node, e, source)).count()
 }
 
@@ -812,7 +814,8 @@ impl Ctx {
             tokio::task::spawn_blocking(move || take_in_order(&n, envs, &src))
         };
         // Newest day first: of a backlog too long to hold (a new peer, one back after days away) today's mail comes in
-        // the first part, not after every older day.
+        // the first part, not after every older day. Within a part it comes last, so when a writer is over its share
+        // (`Node::charge`), its newest mail is what waits.
         let fetched: Result<()> = async {
             for day in differ.into_iter().rev() {
                 let mut after = String::new();
@@ -1840,7 +1843,7 @@ mod tests {
     async fn mail_missed_while_away_is_stored_in_the_order_it_was_written() -> Result<()> {
         use crate::node::tests::envelope_dated;
         let (away, up, olga) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let list = two_nodes([&away, &up], "olga");
+        let list = on_loopback(&[&away, &up], "olga");
         let day = 86_400_000;
         let now = islandmail_core::now_millis();
         let midnight = (now / day - 1) * day;
@@ -1859,8 +1862,7 @@ mod tests {
         written.sort();
         let nodes = running(nodes).await?;
         until("the node that was away has all of it", || written.iter().all(|(_, id)| away.store.has(id).unwrap())).await;
-        let stored: Vec<String> = crate::store::query(&mail, "SELECT env_id FROM messages ORDER BY id")?
-            .into_iter().map(|r| r[0].as_str().unwrap().to_string()).collect();
+        let stored = stored(&mail)?;
         let place = |id: &String| written.iter().position(|(_, w)| w == id);
         assert!(stored.iter().map(place).eq((0..written.len()).map(Some)),
                 "stored in the order {:?}", stored.iter().map(place).map(|p| p.map_or(-1, |p| p as i64)).collect::<Vec<_>>());
@@ -1897,7 +1899,7 @@ mod tests {
             }
         }
         let (a, c, olga) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let list = two_nodes([&a, &c], "olga");
+        let list = on_loopback(&[&a, &c], "olga");
         let now = islandmail_core::now_millis();
         let cert = islandmail_core::Cert::issue(&c, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 86_400_000));
         let mut nodes = stopped(&[list.clone(), list.clone()], &[a, c.clone()], std::slice::from_ref(&cert))?;
@@ -1915,12 +1917,53 @@ mod tests {
         Ok(())
     }
 
-    /// A trust file of two nodes on loopback, the second home to `name`.
-    fn two_nodes(seeds: [&Seed; 2], name: &str) -> islandmail_core::MemberList {
+    /// Two peers hold the same missed mail, nearly all of its writer's share. Both sync with the node that was away at once,
+    /// and the writer is charged for each message once: all of it comes in the first round, in order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mail_two_peers_bring_at_once_is_charged_once() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        let (away, up, peer, olga) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let mut list = on_loopback(&[&away, &up, &peer], "olga");
+        // 70 more nodes in the audience: 128 slots a message, so 64 messages are a share.
+        list.nodes.extend((0..70).map(|i| NodeEntry {
+            name: format!("x{i}"), key: fmt_key(&Seed::generate().public()), addrs: vec![], names: vec![] }));
+        let now = islandmail_core::now_millis();
+        let cert = islandmail_core::Cert::issue(&up, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 86_400_000));
+        let nodes = stopped(&[list.clone(), list.clone(), list], &[away, up, peer], std::slice::from_ref(&cert))?;
+        let mut written = Vec::new();
+        for i in 0..63 {
+            let ts = islandmail_core::ts_from_millis(now - 3_600_000 + i * 1000);
+            let e = envelope_dated(&nodes[1].0, &olga, "olga", &i.to_string(), Some(cert.clone()), ts);
+            assert_eq!(e.keys.len(), 128);
+            written.push(e.id.clone());
+            nodes[2].0.ingest(e.clone())?.context("stored at the other peer")?;
+            nodes[1].0.ingest(e)?.context("stored where it was written")?;
+        }
+        let (away, mail) = (nodes[0].0.clone(), nodes[0].2.data_dir.with_file_name("0.sqlite"));
+        let nodes = running(nodes).await?;
+        let put_off = || written.iter().filter(|id| away.refused_now(id)).count();
+        until("all of it is here, or some is put off", || put_off() > 0 || written.iter().all(|id| away.store.has(id).unwrap())).await;
+        assert_eq!(put_off(), 0, "put off: over the writer's share");
+        assert_eq!(stored(&mail)?, written);
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// The ids of the mail in the store at `path`, in the order it was stored.
+    fn stored(path: &std::path::Path) -> Result<Vec<String>> {
+        Ok(crate::store::query(path, "SELECT env_id FROM messages ORDER BY id")?
+            .into_iter().map(|r| r[0].as_str().unwrap().to_string()).collect())
+    }
+
+    /// A trust file of nodes on loopback, the second home to `name`.
+    fn on_loopback(seeds: &[&Seed], name: &str) -> islandmail_core::MemberList {
         islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
-            nodes: seeds.iter().zip([vec![], vec![name.to_string()]]).enumerate().map(|(i, (s, names))| NodeEntry {
-                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: vec![free_udp()], names }).collect(),
+            nodes: seeds.iter().enumerate().map(|(i, s)| NodeEntry {
+                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: vec![free_udp()],
+                names: if i == 1 { vec![name.into()] } else { vec![] } }).collect(),
         }
     }
 

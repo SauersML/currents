@@ -128,7 +128,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS finish_blob AFTER INSERT ON blobs BEGIN
   DELETE FROM pending_blobs WHERE id=NEW.id;
 END;
--- Who may see which row in a room list (`Store::room_rows`), kept beside the rows so the list never scans them: one
+-- Who may see which row in a list of rooms or threads, kept beside the rows so those lists never scan them: one
 -- entry per key a shown row is sealed to (its audience and its key grants), with the few fields the list counts.
 -- `readers` is NULL for members mail, the reader list (possibly empty) for private mail. Triggers keep it exact.
 CREATE TABLE IF NOT EXISTS room_vis (key TEXT NOT NULL, thread TEXT NOT NULL, id INTEGER NOT NULL, readers TEXT,
@@ -1068,22 +1068,28 @@ impl Store {
         Ok((rows, more, upto))
     }
 
+    /// The threads with a message the viewer can see, latest first: an agent's from `room_vis`, as `room_rows`.
     pub fn thread_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
-        let mut rows = self.thread_rows_unscreened(viewer, limit)?;
+        let mut rows = self.thread_rows_unscreened(viewer, limit, viewer.is_node_view())?;
         self.screen_list(viewer, &mut rows, "seq", "thread")?;
         Ok(rows)
     }
 
-    fn thread_rows_unscreened(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
+    fn thread_rows_unscreened(&self, viewer: &Caller, limit: i64, scan: bool) -> Result<Vec<serde_json::Value>> {
+        let (seen, keys) = if scan {
+            (format!("messages WHERE {}", visible_sql(viewer)), viewer.key.clone())
+        } else {
+            ("(SELECT DISTINCT rv.thread, rv.id FROM json_each(?3) k JOIN room_vis rv ON rv.key = k.value
+               WHERE rv.readers IS NULL OR instr(rv.readers, ?1) > 0)".to_string(), self.keys_of(viewer)?)
+        };
         let db = self.read();
         let mut st = db.prepare(&format!(
             "SELECT m.thread, t.n, m.id, m.ts, m.sender, m.recipient, substr(m.text, 1, 300) AS snippet, m.env_id
-             FROM (SELECT thread, COUNT(*) AS n, MAX(id) AS last FROM messages WHERE {} GROUP BY thread) t
-             JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?",
-            visible_sql(viewer)
+             FROM (SELECT thread, COUNT(*) AS n, MAX(id) AS last FROM {seen} GROUP BY thread) t
+             JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?4"
         ))?;
         let rows = st
-            .query_map(params![format!(",{},", norm(&viewer.name)), viewer.key, viewer.key, limit], |r| {
+            .query_map(params![format!(",{},", norm(&viewer.name)), viewer.key, keys, limit], |r| {
                 Ok(json!({
                     "thread": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?, "seq": r.get::<_, i64>(2)?,
                     "id": islandmail_core::short_id(&r.get::<_, String>(7)?),
@@ -1798,6 +1804,12 @@ impl Store {
         Ok(report.join("\n"))
     }
 
+    /// The viewer's key and the keys its key event log replaced (`reads_as`), as JSON.
+    fn keys_of(&self, viewer: &Caller) -> Result<String> {
+        let aliases = self.aliases.read().unwrap();
+        Ok(serde_json::to_string(&aliases.get(&viewer.key).into_iter().flatten().chain([&viewer.key]).collect::<Vec<_>>())?)
+    }
+
     /// The rooms (threads) with a message the viewer can see, latest first: thread, count, last row fields (the last
     /// message, else the last membership event), the viewer's unread count (after its read cursor, not its own), and
     /// the distinct senders. Read from `room_vis` (the viewer's keys' entries), never by a scan of the rows.
@@ -1805,10 +1817,7 @@ impl Store {
         if viewer.is_node_view() {
             return self.room_rows_scan(viewer, limit);
         }
-        // `reads_as`: the viewer's key and the keys its key event log replaced.
-        let mut keys = vec![viewer.key.clone()];
-        keys.extend(self.aliases.read().unwrap().get(&viewer.key).into_iter().flatten().cloned());
-        let keys = serde_json::to_string(&keys)?;
+        let keys = self.keys_of(viewer)?;
         let db = self.read();
         let name = format!(",{},", norm(&viewer.name));
         let mut st = db.prepare(&format!(
@@ -3084,6 +3093,8 @@ mod tests {
         for v in viewers {
             let (new, old) = (sorted_senders(s.room_rows(v, 500)?), sorted_senders(s.room_rows_scan(v, 500)?));
             assert_eq!(new, old, "room list of {}", v.name);
+            let threads = |scan| s.thread_rows_unscreened(v, 500, scan);
+            assert_eq!(threads(v.is_node_view())?, threads(true)?, "thread list of {}", v.name);
         }
         Ok(())
     }
@@ -3105,6 +3116,7 @@ mod tests {
         put_row(&s, "e8", ts, "", "sealed", "mail", "", None, None, &[], None, "n")?;
         put_row(&s, "e9", ts, "t3", "members", "mail", "a.dora", Some("to an old key"), None, &["kOld"], None, "n")?;
         put_row(&s, "e10", ts, "t4", "members", "mail", "a.carol", Some("granted later"), None, &["kC"], None, "n")?;
+        put_row(&s, "e11", ts, "t6", "members", "mail", "a.dora", Some("to both keys"), None, &["kA", "kOld"], None, "n")?;
         s.conn().execute("INSERT INTO room_reads (viewer, thread, last_id) VALUES ('kA', 't', 1)", [])?;
         assert_room_lists_match(&s, &all)?;
         // Key aliases (`reads_as`): alice's key replaced kOld.

@@ -2713,6 +2713,86 @@ def codex_queue(target, wake):
     return True
 
 
+def web_socket(s, peer, host="localhost", path="/", headers=""):
+    # A WebSocket client on the connected socket S: (send, receive), each for one whole text message. Pings are answered.
+    buf, parts, lock = [b""], [], threading.Lock()
+
+    def read(n=0, until=None):
+        while (until not in buf[0]) if until else len(buf[0]) < n:
+            try:
+                d = s.recv(65536)
+            except ConnectionError:  # how Windows reports a peer that ended
+                d = b""
+            if not d:
+                raise Fail("%s closed the connection" % peer)
+            buf[0] += d
+        n = buf[0].index(until) + len(until) if until else n
+        out, buf[0] = buf[0][:n], buf[0][n:]
+        return out
+
+    def frame(op, data):
+        n, mask = len(data), os.urandom(4)
+        size = bytes([0x80 | n]) if n < 126 else b"\xfe" + n.to_bytes(2, "big") if n < 65536 else b"\xff" + n.to_bytes(8, "big")
+        with lock:
+            s.sendall(bytes([0x80 | op]) + size + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data)))
+
+    def receive():
+        while True:
+            b0, b1 = read(2)
+            n = b1 & 127
+            n = int.from_bytes(read(2 if n == 126 else 8), "big") if n >= 126 else n
+            data, op = read(n), b0 & 15
+            if op == 9:
+                frame(10, data)
+            elif op == 8:
+                raise Fail("%s closed the connection %s" % (peer, data[2:].decode(errors="replace")))
+            elif op <= 2:
+                parts.append(data)
+                if b0 & 0x80:
+                    out = b"".join(parts)
+                    parts.clear()
+                    return out
+
+    s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n%sSec-WebSocket-Key: %s\r\n"
+               "Sec-WebSocket-Version: 13\r\n\r\n" % (path, host, headers, base64.b64encode(os.urandom(16)).decode())).encode())
+    if not read(until=b"\r\n\r\n").startswith(b"HTTP/1.1 101"):
+        raise Fail("%s refused the connection" % peer)
+    return lambda data: frame(1, data), receive
+
+
+def cmd_mcpl(a):
+    # MCPL on stdin and stdout, one JSON message a line, for a host that starts its servers itself. A node takes each
+    # token once: every start signs in with a fresh one. Ends when either side does; the host then starts it again.
+    out, sys.stdout = sys.stdout.buffer, sys.stderr  # only the node's messages go to stdout
+    url = urllib.parse.urlsplit(MAIL)
+    if url.scheme != "http":
+        raise Fail("mcpl needs a node on this host (http://127.0.0.1:PORT)")
+    ident = load_identity(a.as_, create=False)
+    api(ident, "GET", "/api/me")  # certifies the identity if need be; says why if the node refuses it
+    s = socket.create_connection((url.hostname, url.port or 80), 30)
+    send, receive = web_socket(s, "the node", url.netloc, "/mcpl", "Authorization: Bearer %s\r\n" % token_for(ident, MAX_TTL))
+    s.settimeout(None)
+
+    def from_host():
+        try:
+            for line in sys.stdin.buffer:
+                if line.strip():
+                    send(line.strip())
+        except OSError:
+            return  # the node closed; the loop below says so
+        os._exit(0)  # the host closed stdin
+
+    threading.Thread(target=from_host, daemon=True).start()
+    try:
+        while True:
+            out.write(receive() + b"\n")
+            out.flush()
+    except (Fail, OSError, KeyboardInterrupt) as e:
+        sys.stderr.write("islandmail: %s\n" % e)
+        sys.stderr.flush()
+        os._exit(1)  # sys.exit would wait for stdin, which the thread is reading
+
+
 def codex_push(target, text, wake=None):
     # A turn in the thread over the Codex app-server daemon's control socket (a WebSocket, as the Codex TUI uses it):
     # thread/resume loads a stopped thread without sending its turns back; turn/start starts a turn, or adds the text
@@ -2723,54 +2803,24 @@ def codex_push(target, text, wake=None):
         raise Fail("this Python has no unix sockets, so no Codex app-server (notify attach --queue codex THREAD uses "
                    "codex queue instead)")
     home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
-    s, buf = socket.socket(socket.AF_UNIX), [b""]
-
-    def read(n=0, until=None):
-        while (until not in buf[0]) if until else len(buf[0]) < n:
-            d = s.recv(65536)
-            if not d:
-                raise Fail("the Codex app-server closed the connection")
-            buf[0] += d
-        n = buf[0].index(until) + len(until) if until else n
-        out, buf[0] = buf[0][:n], buf[0][n:]
-        return out
-
-    def frame(op, data):
-        n, mask = len(data), os.urandom(4)
-        size = bytes([0x80 | n]) if n < 126 else b"\xfe" + n.to_bytes(2, "big") if n < 65536 else b"\xff" + n.to_bytes(8, "big")
-        s.sendall(bytes([0x80 | op]) + size + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data)))
+    s = socket.socket(socket.AF_UNIX)
 
     def call(rid, method, params):
-        frame(1, json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode())
-        parts = []
+        send(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode())
         while True:  # the answer to RID; notices and the server's own requests are the session's client's
-            b0, b1 = read(2)
-            n = b1 & 127
-            n = int.from_bytes(read(2 if n == 126 else 8), "big") if n >= 126 else n
-            data, op = read(n), b0 & 15
-            if op == 9:
-                frame(10, data)
-            elif op == 8:
-                raise Fail("the Codex app-server closed the connection")
-            elif op <= 2:
-                parts.append(data)
-                if b0 & 0x80:
-                    m, parts = json.loads(b"".join(parts)), []
-                    if m.get("id") == rid and "method" not in m:
-                        if m.get("error"):
-                            raise Fail("Codex %s: %s" % (method, m["error"].get("message", m["error"])))
-                        return m.get("result")
+            m = json.loads(receive())
+            if m.get("id") == rid and "method" not in m:
+                if m.get("error"):
+                    raise Fail("Codex %s: %s" % (method, m["error"].get("message", m["error"])))
+                return m.get("result")
 
     try:
         s.settimeout(30)
         s.connect(os.path.join(home, "app-server-control", "app-server-control.sock"))
-        s.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                  b"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % base64.b64encode(os.urandom(16)))
-        if not read(until=b"\r\n\r\n").startswith(b"HTTP/1.1 101"):
-            raise Fail("the Codex app-server refused the connection")
+        send, receive = web_socket(s, "the Codex app-server")
         call(1, "initialize", {"clientInfo": {"name": "islandmail", "title": "Islandmail", "version": "2"},
                                "capabilities": {"experimentalApi": True, "requestAttestation": False}})
-        frame(1, b'{"jsonrpc": "2.0", "method": "initialized"}')
+        send(b'{"jsonrpc": "2.0", "method": "initialized"}')
         call(2, "thread/resume", {"threadId": target["id"], "excludeTurns": True})
         call(3, "turn/start", {"threadId": target["id"], "clientUserMessageId": str(uuid.uuid4()),
                                "input": [{"type": "text", "text": text, "text_elements": []}]})
@@ -3577,6 +3627,8 @@ def main():
     p.set_defaults(fn=cmd_identity_kill)
     p = isub.add_parser("show", help="your log as this node sees it")
     p.set_defaults(fn=cmd_identity_show)
+    p = sub.add_parser("mcpl", help="MCPL on stdin and stdout, for a host that starts its servers itself (a Connectome host)")
+    p.set_defaults(fn=cmd_mcpl)
     note = sub.add_parser("notify", help="new mail wakes your agent in its harness: install (claude-code, antigravity), off")
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
     p = nsub.add_parser("install", help="hooks so new mail reaches your agent (join installs claude-code by default)")

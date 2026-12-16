@@ -603,6 +603,10 @@ impl Conn {
             "room_send" => {
                 let room = args["room"].as_str().unwrap_or("").to_string();
                 let p = tokio::task::block_in_place(|| n.awaiting_kem(|n| n.room_send(me, &room, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None)))?;
+                if p.repeated {
+                    return Ok(format!("Already posted as {} in room {} at {}; this identical message wasn't sent again.",
+                                      islandmail_core::short_id(&p.row.env_id), room, p.row.ts));
+                }
                 Ok(format!("Posted {} in room {}.{}", islandmail_core::short_id(&p.row.env_id), room, sealed_note(&p)))
             }
             "get" => {
@@ -940,6 +944,25 @@ mod tests {
         assert!(c.refresh && c.registering.is_none(), "no room scan yet");
         c.after_grant();
         assert!(c.registering.is_some(), "the channels are registered after the reply");
+    }
+
+    /// "yes" to two questions is two messages. The same answer sent again goes out once, and the tool says so.
+    #[test]
+    fn the_same_answer_to_two_messages_goes_out_twice() {
+        let (node, alice, _b, _l, mut rx) = crate::node::tests::setup();
+        let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let node = Arc::new(node);
+        let ask = |text: &str| node.room_send(&who, "t", json!({ "text": text }), None).unwrap().row.env_id;
+        let (lunch, dinner) = (ask("lunch?"), ask("dinner?"));
+        let c = Conn::new(node.clone(), who.clone());
+        let yes = |to: &str| c.call_tool("room_send", &json!({ "room": "t", "text": "yes", "reply_to": to })).map_err(|e| e.message).unwrap();
+        let mut gossiped = || std::iter::from_fn(|| rx.try_recv().ok()).count();
+        yes(&lunch);
+        yes(&dinner);
+        assert_eq!(gossiped(), 4, "two questions and two answers");
+        let again = yes(&lunch);
+        assert!(again.starts_with("Already posted"), "{again}");
+        assert_eq!(gossiped(), 0);
     }
 
     /// New rows rebuild the channel list (a scan of every row the agent can see, per connected agent) only when

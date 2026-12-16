@@ -17,28 +17,22 @@ is still accepted after it. You keep your keys and don't rejoin.
 
 ## Upgrade
 
-The installer replaces the files, but the running node stays on the old version until you restart it. v0.1.x `join`
-also left a setting out of the config that newer nodes won't start without (`identities_dir`); the middle step adds it.
+The installer replaces the files, but the running node stays on the old version until you restart it.
 
 macOS and Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/v0.2.1/install.sh | bash
-cfg=~/.islandmail/node/config.json
-grep -q identities_dir $cfg || sed -i.bak '1s|{|{ "identities_dir": "../identities",|' $cfg
+curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/install.sh | bash
 pkill -x islandmail-node; sleep 3
-nohup ~/.local/bin/islandmail-node run $cfg >>~/.islandmail/node/node.log 2>&1 &
+nohup ~/.local/bin/islandmail-node run ~/.islandmail/node/config.json >>~/.islandmail/node/node.log 2>&1 &
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/SauersML/islandmail/v0.2.1/install.ps1 | iex
-$cfg = "$HOME\.islandmail\node\config.json"
-$c = [IO.File]::ReadAllText($cfg)
-if ($c -notmatch 'identities_dir') { [IO.File]::WriteAllText($cfg, ([regex]'{').Replace($c, '{ "identities_dir": "../identities",', 1)) }
+irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1 | iex
 Stop-Process -Name islandmail-node; Start-Sleep 3
-Start-Process -WindowStyle Hidden "$HOME\.local\bin\islandmail-node.exe" "run `"$cfg`""
+Start-Process -WindowStyle Hidden "$HOME\.local\bin\islandmail-node.exe" "run `"$HOME\.islandmail\node\config.json`""
 ```
 
 If a service (launchd, systemd) runs your node, restart that service in place of the last two lines. Then check the

@@ -210,6 +210,8 @@ const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b
 
 /// Read-only connections (`Store::read`).
 pub(crate) const READERS: usize = 4;
+/// The WAL's size, in pages of 4 KiB, from which a write waits for the reads that keep it from starting over: 64 MiB.
+const WAL_PAGES: i32 = 16_384;
 /// Rows dropped in one transaction (`Store::prune_sealed`), and the pause that lets waiting writers in after each.
 const PRUNE_ROWS: usize = 200;
 const PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
@@ -371,11 +373,10 @@ pub struct Query {
 
 pub struct Store {
     /// For methods that only read (`read`): in WAL mode a read sees the last commit, and neither waits for a write nor
-    /// holds one up.
+    /// holds one up. Dropped before the writer, which then folds the WAL into the store as it closes.
     readers: Vec<Mutex<Connection>>,
-    /// The one connection that writes (`conn`). Dropped before the checkpointer, whose thread ends with it.
+    /// The one connection that writes (`conn`).
     db: Mutex<Connection>,
-    _checkpointer: Checkpointer,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -387,39 +388,6 @@ pub struct Store {
     /// attachment names match is shown to that viewer only as a stub (`withheld_stub`).
     withhold: std::sync::RwLock<Vec<(String, regex_automata::meta::Regex)>>,
     _exclusive: std::fs::File,
-}
-
-/// Copies the WAL back into the store on a thread and connection of its own. SQLite otherwise does it inside whichever
-/// commit fills the WAL, and every other write waits for that.
-struct Checkpointer(Option<std::thread::JoinHandle<()>>);
-
-impl Checkpointer {
-    fn start(writer: &mut Connection, own: Connection) -> Result<Checkpointer> {
-        let (full, wait) = std::sync::mpsc::sync_channel::<()>(1);
-        writer.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, pages: i32| {
-            if pages >= 1000 { // SQLite's own default
-                let _ = full.try_send(()); // an error: one is already due
-            }
-            Ok(())
-        }))?;
-        let thread = std::thread::Builder::new().name("checkpoint".into()).spawn(move || {
-            while wait.recv().is_ok() {
-                // PASSIVE waits for no reader or writer; what it could not copy, the next one does.
-                if let Err(e) = own.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())) {
-                    tracing::warn!("store checkpoint: {e}");
-                }
-            }
-        })?;
-        Ok(Checkpointer(Some(thread)))
-    }
-}
-
-impl Drop for Checkpointer {
-    fn drop(&mut self) {
-        if let Some(t) = self.0.take() {
-            let _ = t.join();
-        }
-    }
 }
 
 /// The content rule a node applies until its config says otherwise (config "withhold"; `{}` turns it off).
@@ -730,13 +698,23 @@ impl Store {
         }
         crate::invite::init(&db)?;
         let readers = (0..READERS).map(|_| {
-            let r = connect(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW, &keys)?;
+            let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+            set_key(&r, &keys)?;
+            r.execute_batch("PRAGMA trusted_schema=OFF")?;
             add_functions(&r, &aliases, &consent)?;
             Ok(Mutex::new(r))
         }).collect::<Result<Vec<_>>>()?;
-        let checkpointer = Checkpointer::start(&mut db, connect(&full, flags, &keys)?)?;
-        let store = Store { readers, db: Mutex::new(db), _checkpointer: checkpointer, ck_key, consent, aliases,
-                            withhold: Default::default(), _exclusive: exclusive };
+        // SQLite's own checkpoint, at 1000 pages, waits for no read, and the WAL starts over only when no read uses it:
+        // with busy readers it would grow without end. Past WAL_PAGES this one waits for them; if it fails, the next
+        // commit tries again.
+        db.wal_hook(Some(|wal: &mut rusqlite::hooks::Wal, pages| {
+            use rusqlite::wal::CheckpointMode;
+            if pages >= 1000 {
+                let _ = wal.checkpoint_v2(if pages < WAL_PAGES { CheckpointMode::PASSIVE } else { CheckpointMode::TRUNCATE });
+            }
+            Ok(())
+        }))?;
+        let store = Store { readers, db: Mutex::new(db), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -2186,14 +2164,6 @@ fn set_key(db: &Connection, keys: &StoreKeys) -> Result<()> {
     Ok(())
 }
 
-/// Another connection to a store that is open.
-fn connect(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Result<Connection> {
-    let db = Connection::open_with_flags(full, flags)?;
-    set_key(&db, keys)?;
-    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF")?;
-    Ok(db)
-}
-
 /// The SQL functions queries use.
 fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
@@ -2761,17 +2731,35 @@ mod tests {
         Ok(())
     }
 
-    /// The hook turns SQLite's own checkpoints off, so without the thread the WAL would grow for as long as the node runs.
     #[test]
-    fn a_large_write_reaches_the_store_file_while_it_is_open() -> Result<()> {
+    fn busy_readers_do_not_let_the_wal_grow() -> Result<()> {
         let s = derived_store()?;
         let path = std::path::PathBuf::from(s.conn().path().unwrap());
-        s.put_blob("big", &vec![7u8; 8_000_000], 0)?;
-        let started = std::time::Instant::now();
-        while std::fs::metadata(&path)?.len() < 8_000_000 {
-            anyhow::ensure!(started.elapsed().as_secs() < 60, "the WAL was not copied back");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let wal = format!("{}-wal", path.display());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let most = std::thread::scope(|threads| -> Result<u64> {
+            // Two reads that overlap: at any time one of them began before the last write.
+            for (r, ms) in s.readers.iter().zip([50, 70]) {
+                let stop = &stop;
+                threads.spawn(move || while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let r = r.lock().unwrap();
+                    r.execute_batch("BEGIN; SELECT count(*) FROM messages").unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    r.execute_batch("COMMIT").unwrap();
+                });
+            }
+            let mut most = 0;
+            let wrote = (0..100).try_for_each(|i| -> Result<()> {
+                s.put_blob(&format!("b{i}"), &vec![7u8; 1 << 20], 0)?;
+                most = most.max(std::fs::metadata(&wal)?.len());
+                Ok(())
+            });
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            wrote.map(|()| most)
+        })?;
+        assert!(most < 80 << 20, "100 MiB written, {} MiB of them in the WAL at once", most >> 20);
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
         Ok(())
     }
 

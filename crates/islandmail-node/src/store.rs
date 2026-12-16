@@ -381,9 +381,10 @@ pub struct Store {
     /// Only for the small reads a refresh of the agents needs (`read_trust`), with 1 MiB of cache of its own. Searches
     /// can keep all of `readers` busy for seconds, and until that refresh is done a revoked session is still accepted.
     trust: Mutex<Connection>,
-    /// The one connection that writes (`conn`), and its WAL.
+    /// The one connection that writes (`conn`), its WAL, and the size at which that last could not be emptied.
     db: Mutex<Connection>,
     wal: std::path::PathBuf,
+    wal_stuck: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -715,7 +716,7 @@ impl Store {
         trust.lock().unwrap().execute_batch("PRAGMA cache_size=-1024")?;
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let store = Store { readers, trust, db: Mutex::new(db), wal: wal.into(), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
+        let store = Store { readers, trust, db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -746,8 +747,11 @@ impl Store {
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         off_the_workers();
         let db = self.db.lock().unwrap();
-        if std::fs::metadata(&self.wal).is_ok_and(|m| m.len() >= WAL_MAX) {
-            let _ = empty_wal(&db); // if it can't, the next write tries again
+        let size = || std::fs::metadata(&self.wal).map_or(0, |m| m.len());
+        // If it can't be emptied, only once more was written: many callers write nothing, as for a certificate already here.
+        if size() >= WAL_MAX && size() != self.wal_stuck.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = empty_wal(&db);
+            self.wal_stuck.store(size(), std::sync::atomic::Ordering::Relaxed);
         }
         db
     }
@@ -2813,6 +2817,28 @@ mod tests {
             }
             write.join().unwrap()
         })?;
+        let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
+        assert!(left < 1 << 20, "{} MiB left in the WAL", left >> 20);
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_that_writes_nothing_does_not_wait_for_a_stuck_wal_again() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        assert!(s.use_token("a", "once", 0, 0)?);
+        s.readers[0].lock().unwrap().execute_batch("BEGIN; SELECT count(*) FROM messages")?;
+        s.put_blob("large", &vec![7u8; 65 << 20], 0)?;
+        assert!(!s.use_token("a", "once", 0, 0)?);
+        let start = std::time::Instant::now();
+        for _ in 0..3 { assert!(!s.use_token("a", "once", 0, 0)?); }
+        assert!(start.elapsed().as_secs() < 5, "waited {:?}", start.elapsed());
+        // Once the read is over and more was written, the next call empties it.
+        s.readers[0].lock().unwrap().execute_batch("COMMIT")?;
+        s.put_blob("more", &vec![7u8; 1 << 20], 0)?;
+        assert!(!s.use_token("a", "once", 0, 0)?);
         let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
         assert!(left < 1 << 20, "{} MiB left in the WAL", left >> 20);
         drop(s);

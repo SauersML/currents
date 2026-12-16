@@ -1045,7 +1045,8 @@ mod tests {
         let a = pod.agents().into_iter().find(|a| a.name == "dana").unwrap();
         assert_eq!((a.key, a.homes.clone()), (k1.public(), vec![mac.me()]));
         // A kill is: the home node revokes the killed key, so pre-KEL nodes stop accepting it too.
-        mac.take_kel(&Kill::sign(&KeyPair::ed25519(k1.clone()), &rot, now(), now()).unwrap().encode(), true).unwrap();
+        let at = now();
+        mac.take_kel(&Kill::sign(&KeyPair::ed25519(k1.clone()), &rot, at, at).unwrap().encode(), true).unwrap();
         assert!(mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&k1.public())).unwrap().is_some());
     }
 

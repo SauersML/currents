@@ -621,8 +621,9 @@ fn gossip_received(node: &Node, content: &[u8]) {
 /// Stores `env` from `source` unless it was refused and nothing changed since; remembers a refusal.
 fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Row>> {
     let id = env.id.clone();
+    let trust = *node.trust.borrow();
     if node.refused_now(&id) { return None; }
-    node.ingest(env).unwrap_or_else(|e| { node.note_refused(&id, source, &e); None })
+    node.ingest(env).unwrap_or_else(|e| { node.note_refused(&id, source, trust, &e); None })
 }
 
 /// What `peer`'s `certs` answer says of itself (whether it takes part in receipts) and the encryption keys in it.
@@ -854,9 +855,9 @@ impl Ctx {
                 // Remember the attempt even if this connection times out. Retry misses after wrapping around.
                 blob_after.clone_from(&id);
                 if node.refused_now(&id) { continue; }
-                let full = crate::node::MAX_BLOB as f64;
+                let (full, trust) = (crate::node::MAX_BLOB as f64, *node.trust.borrow());
                 if let Err(e) = block_in_place(|| node.charge_blob(&id, full)) {
-                    node.note_refused(&id, &source, &e);
+                    node.note_refused(&id, &source, trust, &e);
                     continue;
                 }
                 let Some(b64) = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob else {
@@ -1260,6 +1261,24 @@ mod tests {
     use islandmail_core::envelope::Draft;
     use islandmail_core::keys::{fmt_key, Seed};
     use islandmail_core::{Attest, Body, Mode, NodeEntry, Verified};
+
+    /// Refused while the trust file changed, perhaps by the old one: the next sync asks for it again.
+    #[test]
+    fn mail_refused_while_trust_changes_is_asked_for_again() {
+        let (node, agent, _, list, _rx) = crate::node::tests::setup();
+        let asked_again = || std::thread::scope(|s| {
+            let env = crate::node::tests::envelope_at(&Seed::generate(), &list, &agent, "x", islandmail_core::now_ts(), "");
+            let (id, node) = (env.id.clone(), &node);
+            let busy: Vec<_> = (0..crate::store::READERS).map(|_| node.store.read()).collect();
+            let taken = s.spawn(move || take(node, env, "test").is_some());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            node.trust.send_modify(|g| *g += 1);
+            drop(busy);
+            assert!(!taken.join().unwrap());
+            !node.refused_now(&id)
+        });
+        assert!((0..5).any(|_| asked_again()), "skipped until trust changes once more");
+    }
 
     /// Capabilities travel as one list; a peer of a build before it, which sends booleans, is read the same, and is
     /// sent them; a name this build does not know is ignored, and a node with receipts off claims no receipt one.

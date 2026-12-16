@@ -208,6 +208,9 @@ pub struct Node {
     /// The key event logs this host accepts, resolved (`kel`): kept current by `refresh`, which applies them to the
     /// roster.
     pub kel: RwLock<crate::kel::KelView>,
+    /// Held while the two above are worked out and replaced, so a slow refresh cannot overwrite a newer one and
+    /// reinstate a revoked certificate. Taken before `members`.
+    refreshing: Mutex<()>,
     /// Serialize local issuance decisions with other claims, owner revocations and namespace edits.
     issuance: Mutex<()>,
     /// Bumped on every trust change, so open sessions re-check their caller at once.
@@ -332,6 +335,7 @@ impl Node {
             last_written: Mutex::new(0),
             sending: Mutex::new(()),
             roster: RwLock::new(Vec::new()),
+            refreshing: Mutex::new(()),
             kel: RwLock::new(Default::default()),
             issuance: Mutex::new(()),
             trust: watch::channel(0).0,
@@ -365,23 +369,31 @@ impl Node {
 
     /// Recompute who this host accepts (now: any known revocation counts) and wake open sessions.
     pub fn refresh(&self) {
-        self.refresh_from(&self.members.read().unwrap());
+        let _turn = self.refreshing.lock().unwrap();
+        let members = self.members.read().unwrap();
+        self.publish(self.accepted(&members));
     }
 
-    fn refresh_from(&self, list: &MemberList) {
-        let mut roster = self.roster.write().unwrap();
-        // Serialize snapshot publication so a slow refresh cannot reinstate a revoked certificate.
+    /// Who `list` accepts, by what the store holds now. For `publish`, with `refreshing` held across both.
+    fn accepted(&self, list: &MemberList) -> (Vec<Agent>, crate::kel::KelView) {
         let certs = self.store.certs_at(None, i64::MAX).unwrap_or_else(|e| {
             tracing::error!("reading certificate state: {e:#}");
             vec![]
         });
         let view = self.kel_resolve(list);
         let base = list.agents(&certs, &|_| None, i64::MAX);
-        *roster = self.kel_roster(&view, list, base, &certs);
-        self.store.set_aliases(view.states.values().filter_map(|s| {
+        (self.kel_roster(&view, list, base, &certs), view)
+    }
+
+    /// Reads nothing from the store: requests wait for the roster's lock.
+    fn publish(&self, (agents, view): (Vec<Agent>, crate::kel::KelView)) {
+        let aliases = view.states.values().filter_map(|s| {
             let current = fmt_key(&s.signing_key()?.id());
             Some((current, s.eras.iter().map(|e| fmt_key(&e.key.id())).collect()))
-        }).collect());
+        }).collect();
+        let mut roster = self.roster.write().unwrap();
+        *roster = agents;
+        self.store.set_aliases(aliases);
         *self.kel.write().unwrap() = view;
         self.trust.send_modify(|g| *g += 1);
     }
@@ -392,13 +404,13 @@ impl Node {
         self.refused.lock().unwrap().get(id).is_some_and(|&(g, until)| if until < i64::MAX { now_millis() < until } else { g == generation })
     }
 
-    /// Remember a refused envelope (retried after the next trust change) and log it the first time only.
-    pub fn note_refused(&self, id: &str, from: &str, e: &anyhow::Error) {
+    /// Remember a refused envelope (retried after the next trust change) and log it the first time only. `generation` is
+    /// `trust` from before it was judged: a change since then counts as the next one.
+    pub fn note_refused(&self, id: &str, from: &str, generation: u64, e: &anyhow::Error) {
         if e.downcast_ref::<rusqlite::Error>().is_some() {
             // A local database failure says nothing about the envelope: fetch it again next time.
             return tracing::warn!("{from}: could not store envelope {}: {e:#}", id.get(..12).unwrap_or(id));
         }
-        let generation = *self.trust.borrow();
         let until = e.downcast_ref::<Deferred>().map_or(i64::MAX, |d| d.0);
         let mut refused = self.refused.lock().unwrap();
         if refused.len() >= 100_000 {
@@ -690,10 +702,12 @@ impl Node {
         // Before the list's lock, which every request takes: this waits for the store's writer.
         self.store.bind_roster(&self.seed.public(), list)?;
         {
+            let _turn = self.refreshing.lock().unwrap();
+            let accepted = self.accepted(list);
             // One step: whoever sees the new list finds the agents it drops already refused.
             let mut members = self.members.write().unwrap();
             *members = list.clone();
-            self.refresh_from(&members);
+            self.publish(accepted);
         }
         self.rebind();
         for m in &list.members {
@@ -1036,7 +1050,7 @@ impl Node {
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the room fields")),
         };
         let meta = islandmail_core::room::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
-        let extra = crate::store::Extra::of(&meta_raw, &meta);
+        let extra = crate::store::Extra { fresh: true, ..crate::store::Extra::of(&meta_raw, &meta) };
         // What the node writes itself, not the agent: no message allowance, no default hold.
         let bookkeeping = matches!(extra.kind, "grant" | "receipt" | "consent")
             || matches!(meta.event, Some(islandmail_core::room::Event::Vouch { .. }));
@@ -1243,8 +1257,9 @@ impl Node {
             Some(row) => row,
             None => {
                 let Attest { sig, .. } = &o.header.attest;
-                let row = self.store.by_agent_sig(sig)?.filter(|r| self.store.visible(r, who))
-                    .ok_or_else(|| ApiError::new(409, "signed message already stored"))?;
+                // Not here at all: the sender was revoked, and the roster learns of it at the end of a refresh.
+                let row = self.store.by_agent_sig(sig)?.ok_or_else(|| ApiError::new(401, "session expired or membership changed"))?;
+                if !self.store.visible(&row, who) { return Err(ApiError::new(409, "signed message already stored")); }
                 let reaches = self.reaches(&to, &who.sub);
                 return Ok(Posted { row, reaches, repeated: true, sealed: None });
             }
@@ -3335,7 +3350,7 @@ pub(crate) mod tests {
         let alice = node.verify(&agent_token(&agent, &node.seed.public())).unwrap();
         assert!(node.active(&alice));
         (list.seq, list.members) = (2, vec![]);
-        let busy: Vec<_> = (0..crate::store::READERS).map(|_| node.store.read()).collect();
+        let busy = node.store.read_trust();
         let active = std::thread::scope(|s| {
             s.spawn(|| node.reload_members(&list).unwrap());
             let after = s.spawn(|| {
@@ -3347,6 +3362,140 @@ pub(crate) mod tests {
             after.join().unwrap()
         });
         assert!(!active, "the removed agent is still served under the new list");
+    }
+
+    /// However long the store keeps a refresh or a new trust file waiting, sessions are checked meanwhile.
+    #[test]
+    fn checking_a_session_does_not_wait_for_a_refresh() {
+        use std::time::Duration;
+        let (node, agent, _node_b, mut list, _rx) = setup();
+        let alice = node.verify(&agent_token(&agent, &node.seed.public())).unwrap();
+        list.seq += 1;
+        for new_list in [false, true] {
+            let busy = node.store.read_trust();
+            let active = std::thread::scope(|s| {
+                s.spawn(|| if new_list { node.reload_members(&list).unwrap(); } else { node.refresh() });
+                std::thread::sleep(Duration::from_millis(100));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (node, alice) = (&node, &alice);
+                s.spawn(move || tx.send(node.active(alice)));
+                let active = rx.recv_timeout(Duration::from_secs(5));
+                drop(busy);
+                active
+            });
+            assert_eq!(active, Ok(true), "new trust file: {new_list}");
+        }
+    }
+
+    /// A refresh or a new trust file that read the certificates before a revocation came does not have the last word.
+    #[test]
+    fn a_slow_refresh_does_not_bring_back_a_revoked_certificate() {
+        for new_list in [false, true] {
+            let (mut mac, ..) = homes();
+            let dana = Seed::generate();
+            mac.opts.identities.get_mut().unwrap().push(("dana".into(), dana.clone()));
+            mac.certify(&proof(&dana, "dana", &mac)).unwrap();
+            let who = mac.verify(&token(&dana, "dana", &mac)).unwrap();
+            let mut list = mac.members.read().unwrap().clone();
+            list.seq += 1;
+            let revoked = Revocation::sign(&mac.seed, mac.bound_network(&list).as_deref(), "dana", &dana.public(), &now_ts());
+            // Looked up one by one after the certificates are read: the first refresh is still at it when the second is done.
+            mac.store.conn().execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000) \
+                                      INSERT INTO kel_bind (lname, aid, at) SELECT 'x' || i, randomblob(32), 0 FROM n", []).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| if new_list { mac.reload_members(&list).unwrap(); } else { mac.refresh() });
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                mac.store.conn().execute("DELETE FROM kel_bind", []).unwrap();
+                assert!(mac.take_revocation(&revoked).unwrap());
+                assert!(!mac.active(&who), "refused once the revocation is in");
+            });
+            assert!(!mac.active(&who), "the slower one brought it back; new trust file: {new_list}");
+        }
+    }
+
+    /// What an operator relies on: `revoke` and a new trust file return once the session they end is refused, and it stays
+    /// refused, with the store busy and other refreshes under way.
+    #[test]
+    fn a_session_is_over_once_revoke_or_a_new_trust_file_returns() {
+        use std::{sync::atomic::{AtomicBool, Ordering::Relaxed}, thread::sleep, time::Duration};
+        fn over_after(node: &Node, who: &Caller, end: impl FnOnce()) -> bool {
+            struct Done<'a>(&'a AtomicBool);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) { self.0.store(true, Relaxed) }
+            }
+            let done = &AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let _done = Done(done);
+                for i in 0..3 {
+                    s.spawn(move || while !done.load(Relaxed) {
+                        if i < 2 { node.refresh() } else { let held = node.store.read_trust(); sleep(Duration::from_millis(1)); drop(held) }
+                        sleep(Duration::from_micros(200));
+                    });
+                }
+                sleep(Duration::from_millis(5));
+                end();
+                (0..100).all(|_| { let active = node.active(who); sleep(Duration::from_micros(200)); !active })
+            })
+        }
+        for _ in 0..10 {
+            let (mut mac, ..) = homes();
+            let dana = Seed::generate();
+            mac.opts.identities.get_mut().unwrap().push(("dana".into(), dana.clone()));
+            mac.certify(&proof(&dana, "dana", &mac)).unwrap();
+            let who = mac.verify(&token(&dana, "dana", &mac)).unwrap();
+            assert!(over_after(&mac, &who, || { mac.revoke(&revoke_request(&mac, "dana")).unwrap(); }), "revoked, and still served");
+
+            let (node, agent, _node_b, mut list, _rx) = setup();
+            let alice = node.verify(&agent_token(&agent, &node.seed.public())).unwrap();
+            (list.seq, list.members) = (2, vec![]);
+            assert!(over_after(&node, &alice, || { node.reload_members(&list).unwrap(); }), "removed, and still served");
+        }
+    }
+
+    /// Searches that keep all their connections busy don't keep a revoked agent signed in: a refresh has its own.
+    #[test]
+    fn a_revocation_does_not_wait_for_searches() {
+        let (mac, ..) = homes();
+        let dana = Seed::generate();
+        hold(&mac, "dana", &dana);
+        mac.certify(&proof(&dana, "dana", &mac)).unwrap();
+        let who = mac.verify(&token(&dana, "dana", &mac)).unwrap();
+        let busy: Vec<_> = (0..crate::store::READERS).map(|_| mac.store.read()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let active = std::thread::scope(|s| {
+            let (mac, who) = (&mac, &who);
+            s.spawn(move || { mac.revoke(&revoke_request(mac, "dana")).unwrap(); tx.send(mac.active(who)) });
+            let active = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(busy);
+            active
+        });
+        assert_eq!(active, Ok(false), "the revocation waited for the searches");
+    }
+
+    /// While a refresh is held up a revoked agent still has its session, but writes no mail: other nodes would refuse it.
+    #[test]
+    fn a_revoked_agent_writes_no_mail_while_a_refresh_is_held_up() {
+        let (mac, ..) = homes();
+        let dana = Seed::generate();
+        hold(&mac, "dana", &dana);
+        mac.certify(&proof(&dana, "dana", &mac)).unwrap();
+        let who = mac.verify(&token(&dana, "dana", &mac)).unwrap();
+        let post = |text: &str| status(mac.post(&who, &json!({ "to": "all", "mode": "members", "text": text })));
+        assert_eq!(post("before"), 0);
+        let stored = mac.store.count().unwrap();
+        std::thread::scope(|s| {
+            let slow = mac.refreshing.lock().unwrap();
+            let revoke = s.spawn(|| mac.revoke(&revoke_request(&mac, "dana")));
+            while mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().is_none() {
+                assert!(!revoke.is_finished(), "nothing was revoked");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(mac.active(&who), "the refresh is still held up");
+            assert_eq!(post("after"), 401, "revoked, and still writing");
+            assert_eq!(mac.store.count().unwrap(), stored, "refused, and stored all the same");
+            drop(slow);
+            revoke.join().unwrap().unwrap();
+        });
     }
 
     #[test]
@@ -3442,7 +3591,8 @@ pub(crate) mod tests {
     /// What `net::take` does with an envelope.
     fn take(node: &Node, env: Envelope) -> Result<Option<Arc<Row>>> {
         let id = env.id.clone();
-        node.ingest(env).inspect_err(|e| node.note_refused(&id, "test", e))
+        let trust = *node.trust.borrow();
+        node.ingest(env).inspect_err(|e| node.note_refused(&id, "test", trust, e))
     }
 
     #[test]
@@ -4098,7 +4248,7 @@ pub(crate) mod tests {
             }
             assert!(ops.needs_proof(&day_of(d)).unwrap() && ops.standing(&honest).unwrap() == Standing::Unknown);
             let e = ops.ingest(honest.clone()).unwrap_err();
-            ops.note_refused(&honest.id, "test", &e);
+            ops.note_refused(&honest.id, "test", *ops.trust.borrow(), &e);
             assert!(ops.refused_now(&honest.id), "not proved yet: a revoked certificate does not count");
             assert!(!ops.take_proof(&day_of(d), vec![honest.id.clone(), offline.id.clone()]).unwrap(), "a list that is not the fixed set proves nothing");
             assert!(ops.take_proof(&day_of(d), mac.store.anchored_ids(&day_of(d), "", 200).unwrap()).unwrap());

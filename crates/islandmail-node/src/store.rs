@@ -265,6 +265,8 @@ pub struct Extra {
     pub meta: Option<String>,
     pub mentions: Option<String>,
     pub reply_to: Option<String>,
+    /// Written here just now: not stored once its sender's certificate is revoked.
+    pub fresh: bool,
 }
 
 impl Extra {
@@ -277,7 +279,7 @@ impl Extra {
                    else if meta.room.is_some() { "post" } else { "mail" };
         let mentions = (!meta.mentions.is_empty())
             .then(|| format!(",{},", meta.mentions.iter().map(|m| norm(m)).collect::<Vec<_>>().join(",")));
-        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone() }
+        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), fresh: false }
     }
 }
 
@@ -375,6 +377,9 @@ pub struct Store {
     /// For methods that only read (`read`): in WAL mode a read sees the last commit, and neither waits for a write nor
     /// holds one up. Dropped before the writer, which then folds the WAL into the store as it closes.
     readers: Vec<Mutex<Connection>>,
+    /// Only for the small reads a refresh of the agents needs (`read_trust`), with 1 MiB of cache of its own. Searches
+    /// can keep all of `readers` busy for seconds, and until that refresh is done a revoked session is still accepted.
+    trust: Mutex<Connection>,
     /// The one connection that writes (`conn`).
     db: Mutex<Connection>,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
@@ -697,13 +702,15 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
-        let readers = (0..READERS).map(|_| {
+        let mut readers = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
             r.execute_batch("PRAGMA trusted_schema=OFF")?;
             add_functions(&r, &aliases, &consent)?;
             Ok(Mutex::new(r))
         }).collect::<Result<Vec<_>>>()?;
+        let trust = readers.pop().unwrap();
+        trust.lock().unwrap().execute_batch("PRAGMA cache_size=-1024")?;
         // SQLite's own checkpoint, at 1000 pages, waits for no read, and the WAL starts over only when no read uses it:
         // with busy readers it would grow without end. Past WAL_PAGES this one waits for them; if it fails, the next
         // commit tries again.
@@ -714,13 +721,13 @@ impl Store {
             }
             Ok(())
         }))?;
-        let store = Store { readers, db: Mutex::new(db), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
+        let store = Store { readers, trust, db: Mutex::new(db), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
     }
 
-    /// Keep `mb` MiB of decrypted pages in memory (config "cache_mb"), an equal share for each connection.
+    /// Keep `mb` MiB of decrypted pages in memory (config "cache_mb"), an equal share for each connection but `trust`.
     pub fn set_cache_mb(&self, mb: u64) -> Result<()> {
         let kib = mb.clamp(2, 1 << 20) * 1024 / (READERS as u64 + 1);
         for db in self.readers.iter().chain([&self.db]) {
@@ -733,6 +740,12 @@ impl Store {
     pub(crate) fn read(&self) -> std::sync::MutexGuard<'_, Connection> {
         off_the_workers();
         self.readers.iter().find_map(|r| r.try_lock().ok()).unwrap_or_else(|| self.readers[READERS - 1].lock().unwrap())
+    }
+
+    /// The connection for what a refresh reads. No search takes it.
+    pub(crate) fn read_trust(&self) -> std::sync::MutexGuard<'_, Connection> {
+        off_the_workers();
+        self.trust.lock().unwrap()
     }
 
     /// The connection to write with.
@@ -812,7 +825,7 @@ impl Store {
 
     /// Stores a verified envelope with the body's room fields. Returns None if it was already here (the envelope id is
     /// the dedupe key), or if it is another envelope carrying an agent-signed message already here (stored hidden, see
-    /// agent_sig).
+    /// agent_sig), or if it is `fresh` and its sender's certificate is revoked (not stored).
     #[allow(clippy::too_many_arguments)]
     pub fn insert_with(
         &self,
@@ -842,7 +855,10 @@ impl Store {
             return row_by(&db, "env_id = ?", params![MAX_TEXT, env.id]);
         };
         let parents = serde_json::to_string(&h.parents)?;
-        let islandmail_core::Attest { sig, key, .. } = &h.attest;
+        let islandmail_core::Attest { sig, key, cert, .. } = &h.attest;
+        if let Some(c) = cert.as_ref().filter(|_| extra.fresh) {
+            if tx.prepare("SELECT 1 FROM revocations WHERE node = ? AND key = ?")?.exists([&c.node, &c.key])? { return Ok(None); }
+        }
         let replay = tx.prepare("SELECT 1 FROM messages WHERE agent_sig = ?")?.exists([sig])?;
         let n = tx.execute(
             "INSERT OR IGNORE INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, \
@@ -1504,7 +1520,7 @@ impl Store {
     }
 
     fn trust_rows<T: serde::de::DeserializeOwned>(&self, table: &str, clause: &str, args: &[&dyn rusqlite::ToSql], limit: i64) -> Result<Vec<T>> {
-        let db = self.read();
+        let db = self.read_trust();
         let mut st = db.prepare(&format!("SELECT json FROM {table} {clause} ORDER BY node, key LIMIT {limit}"))?;
         let rows = st.query_map(args, |r| r.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()

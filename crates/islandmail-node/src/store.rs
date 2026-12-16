@@ -209,9 +209,10 @@ const STORE_VERSION: i64 = islandmail_core::versions::STORE;
 const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b WHERE m.blobs != '[]'";
 
 /// Read-only connections (`Store::read`).
-const READERS: usize = 4;
-/// The WAL's size, in pages of 4 KiB, from which a write waits for the reads that keep it from starting over: 64 MiB.
-const WAL_PAGES: i32 = 16_384;
+pub(crate) const READERS: usize = 4;
+/// The WAL's size from which a write empties it first (`empty_wal`). SQLite's own checkpoints wait for no read, so busy
+/// readers would let it grow without end.
+const WAL_MAX: u64 = 64 << 20;
 /// Rows dropped in one transaction (`Store::prune_sealed`), and the pause that lets waiting writers in after each.
 const PRUNE_ROWS: usize = 200;
 const PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
@@ -265,6 +266,8 @@ pub struct Extra {
     pub meta: Option<String>,
     pub mentions: Option<String>,
     pub reply_to: Option<String>,
+    /// Written here just now: not stored once its sender's certificate is revoked.
+    pub fresh: bool,
 }
 
 impl Extra {
@@ -277,7 +280,7 @@ impl Extra {
                    else if meta.room.is_some() { "post" } else { "mail" };
         let mentions = (!meta.mentions.is_empty())
             .then(|| format!(",{},", meta.mentions.iter().map(|m| norm(m)).collect::<Vec<_>>().join(",")));
-        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone() }
+        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), fresh: false }
     }
 }
 
@@ -375,8 +378,13 @@ pub struct Store {
     /// For methods that only read (`read`): in WAL mode a read sees the last commit, and neither waits for a write nor
     /// holds one up. Dropped before the writer, which then folds the WAL into the store as it closes.
     readers: Vec<Mutex<Connection>>,
-    /// The one connection that writes (`conn`).
+    /// Only for the small reads a refresh of the agents needs (`read_trust`), with 1 MiB of cache of its own. Searches
+    /// can keep all of `readers` busy for seconds, and until that refresh is done a revoked session is still accepted.
+    trust: Mutex<Connection>,
+    /// The one connection that writes (`conn`), its WAL, and the size at which that last could not be emptied.
     db: Mutex<Connection>,
+    wal: std::path::PathBuf,
+    wal_stuck: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -580,6 +588,18 @@ fn page(rows: impl IntoIterator<Item = rusqlite::Result<Row>>, limit: usize, lat
     Ok((out, more))
 }
 
+/// Using the store on an async worker keeps every other task on that worker waiting, so a debug build stops there: use
+/// `spawn_blocking` or `block_in_place`. It aborts because a panic would end only that task, and no test would see it.
+fn off_the_workers() {
+    #[cfg(debug_assertions)]
+    if tokio::task::try_id().is_some() && std::panic::catch_unwind(|| drop(tokio::sync::Mutex::new(()).blocking_lock())).is_err() {
+        use std::io::Write;
+        // Not eprintln, which the test harness would keep.
+        let _ = writeln!(std::io::stderr(), "the store was used on an async worker\n{}", std::backtrace::Backtrace::force_capture());
+        std::process::abort();
+    }
+}
+
 fn like_prefix(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -685,30 +705,24 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
-        let readers = (0..READERS).map(|_| {
+        let mut readers = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
             r.execute_batch("PRAGMA trusted_schema=OFF")?;
             add_functions(&r, &aliases, &consent)?;
             Ok(Mutex::new(r))
         }).collect::<Result<Vec<_>>>()?;
-        // SQLite's own checkpoint, at 1000 pages, waits for no read, and the WAL starts over only when no read uses it:
-        // with busy readers it would grow without end. Past WAL_PAGES this one waits for them; if it fails, the next
-        // commit tries again.
-        db.wal_hook(Some(|wal: &mut rusqlite::hooks::Wal, pages| {
-            use rusqlite::wal::CheckpointMode;
-            if pages >= 1000 {
-                let _ = wal.checkpoint_v2(if pages < WAL_PAGES { CheckpointMode::PASSIVE } else { CheckpointMode::TRUNCATE });
-            }
-            Ok(())
-        }))?;
-        let store = Store { readers, db: Mutex::new(db), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
+        let trust = readers.pop().unwrap();
+        trust.lock().unwrap().execute_batch("PRAGMA cache_size=-1024")?;
+        let mut wal = full.into_os_string();
+        wal.push("-wal");
+        let store = Store { readers, trust, db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), ck_key, consent, aliases, withhold: Default::default(), _exclusive: exclusive };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
     }
 
-    /// Keep `mb` MiB of decrypted pages in memory (config "cache_mb"), an equal share for each connection.
+    /// Keep `mb` MiB of decrypted pages in memory (config "cache_mb"), an equal share for each connection but `trust`.
     pub fn set_cache_mb(&self, mb: u64) -> Result<()> {
         let kib = mb.clamp(2, 1 << 20) * 1024 / (READERS as u64 + 1);
         for db in self.readers.iter().chain([&self.db]) {
@@ -719,12 +733,27 @@ impl Store {
 
     /// A connection to read with: the first free one or, when all are busy, the last once it is free.
     pub(crate) fn read(&self) -> std::sync::MutexGuard<'_, Connection> {
+        off_the_workers();
         self.readers.iter().find_map(|r| r.try_lock().ok()).unwrap_or_else(|| self.readers[READERS - 1].lock().unwrap())
     }
 
-    /// The connection to write with.
+    /// The connection for what a refresh reads. No search takes it.
+    pub(crate) fn read_trust(&self) -> std::sync::MutexGuard<'_, Connection> {
+        off_the_workers();
+        self.trust.lock().unwrap()
+    }
+
+    /// The connection to write with, its WAL emptied if it was full.
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.db.lock().unwrap()
+        off_the_workers();
+        let db = self.db.lock().unwrap();
+        let size = || std::fs::metadata(&self.wal).map_or(0, |m| m.len());
+        // If it can't be emptied, only once more was written: many callers write nothing, as for a certificate already here.
+        if size() >= WAL_MAX && size() != self.wal_stuck.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = empty_wal(&db);
+            self.wal_stuck.store(size(), std::sync::atomic::Ordering::Relaxed);
+        }
+        db
     }
 
     /// A data directory belongs to one node and network. Keep the last accepted local revision across restarts.
@@ -798,7 +827,7 @@ impl Store {
 
     /// Stores a verified envelope with the body's room fields. Returns None if it was already here (the envelope id is
     /// the dedupe key), or if it is another envelope carrying an agent-signed message already here (stored hidden, see
-    /// agent_sig).
+    /// agent_sig), or if it is `fresh` and its sender's certificate is revoked (not stored).
     #[allow(clippy::too_many_arguments)]
     pub fn insert_with(
         &self,
@@ -828,7 +857,10 @@ impl Store {
             return row_by(&db, "env_id = ?", params![MAX_TEXT, env.id]);
         };
         let parents = serde_json::to_string(&h.parents)?;
-        let islandmail_core::Attest { sig, key, .. } = &h.attest;
+        let islandmail_core::Attest { sig, key, cert, .. } = &h.attest;
+        if let Some(c) = cert.as_ref().filter(|_| extra.fresh) {
+            if tx.prepare("SELECT 1 FROM revocations WHERE node = ? AND key = ?")?.exists([&c.node, &c.key])? { return Ok(None); }
+        }
         let replay = tx.prepare("SELECT 1 FROM messages WHERE agent_sig = ?")?.exists([sig])?;
         let n = tx.execute(
             "INSERT OR IGNORE INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, \
@@ -1496,7 +1528,7 @@ impl Store {
     }
 
     fn trust_rows<T: serde::de::DeserializeOwned>(&self, table: &str, clause: &str, args: &[&dyn rusqlite::ToSql], limit: i64) -> Result<Vec<T>> {
-        let db = self.read();
+        let db = self.read_trust();
         let mut st = db.prepare(&format!("SELECT json FROM {table} {clause} ORDER BY node, key LIMIT {limit}"))?;
         let rows = st.query_map(args, |r| r.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
@@ -2159,6 +2191,19 @@ fn set_key(db: &Connection, keys: &StoreKeys) -> Result<()> {
     Ok(())
 }
 
+/// Waits up to 5 s for the reads under way, then empties the WAL. It asks every millisecond, without SQLite's own waiting:
+/// that is for one read slot, which new reads, though they do no harm, can keep taking.
+fn empty_wal(db: &Connection) -> rusqlite::Result<()> {
+    use std::time::{Duration, Instant};
+    let patience = Duration::from_secs(5);
+    let until = Instant::now() + patience;
+    db.busy_timeout(Duration::ZERO)?;
+    while db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |busy| busy.get(0)).unwrap_or(false) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    db.busy_timeout(patience)
+}
+
 /// The SQL functions queries use.
 fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
@@ -2753,6 +2798,58 @@ mod tests {
             wrote.map(|()| most)
         })?;
         assert!(most < 80 << 20, "100 MiB written, {} MiB of them in the WAL at once", most >> 20);
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_wal_is_emptied_while_reads_go_on() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        let read = |i: usize, sql: &str| s.readers[i].lock().unwrap().execute_batch(sql);
+        let (begin, ms) = ("BEGIN; SELECT count(*) FROM messages", std::time::Duration::from_millis);
+        read(0, begin)?;
+        s.put_blob("large", &vec![7u8; 65 << 20], 0)?;
+        std::thread::scope(|threads| -> Result<()> {
+            let write = threads.spawn(|| s.put_blob("small", b"x", 0));
+            std::thread::sleep(ms(100));
+            // The next read takes the slot the write waits for, and from then on one read begins before the other ends.
+            read(0, "COMMIT")?;
+            read(0, begin)?;
+            let mut open = 0;
+            while !write.is_finished() {
+                read(1 - open, begin)?;
+                std::thread::sleep(ms(20));
+                read(open, "COMMIT")?;
+                open = 1 - open;
+            }
+            write.join().unwrap()
+        })?;
+        let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
+        assert!(left < 1 << 20, "{} MiB left in the WAL", left >> 20);
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_that_writes_nothing_does_not_wait_for_a_stuck_wal_again() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        assert!(s.use_token("a", "once", 0, 0)?);
+        s.readers[0].lock().unwrap().execute_batch("BEGIN; SELECT count(*) FROM messages")?;
+        s.put_blob("large", &vec![7u8; 65 << 20], 0)?;
+        assert!(!s.use_token("a", "once", 0, 0)?);
+        let start = std::time::Instant::now();
+        for _ in 0..3 { assert!(!s.use_token("a", "once", 0, 0)?); }
+        assert!(start.elapsed().as_secs() < 5, "waited {:?}", start.elapsed());
+        // Once the read is over and more was written, the next call empties it.
+        s.readers[0].lock().unwrap().execute_batch("COMMIT")?;
+        s.put_blob("more", &vec![7u8; 1 << 20], 0)?;
+        assert!(!s.use_token("a", "once", 0, 0)?);
+        let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
+        assert!(left < 1 << 20, "{} MiB left in the WAL", left >> 20);
         drop(s);
         std::fs::remove_dir_all(path.parent().unwrap())?;
         Ok(())

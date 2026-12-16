@@ -61,7 +61,7 @@ impl Store {
 
     /// Every object of a log, in the order this node took them.
     pub fn kel_raw(&self, aid: &kel::Digest) -> Result<Vec<Vec<u8>>> {
-        let db = self.read();
+        let db = self.read_trust();
         let mut st = db.prepare("SELECT raw FROM kel_objects WHERE aid = ? ORDER BY rowid")?;
         let rows = st.query_map([&aid[..]], |r| r.get::<_, Vec<u8>>(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -102,7 +102,7 @@ impl Store {
     }
 
     pub fn kel_bindings(&self) -> Result<Vec<(String, kel::Digest)>> {
-        let db = self.read();
+        let db = self.read_trust();
         let mut st = db.prepare("SELECT lname, aid FROM kel_bind ORDER BY lname")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
         Ok(rows.filter_map(|r| r.ok()).filter_map(|(n, a)| Some((n, a.try_into().ok()?))).collect())

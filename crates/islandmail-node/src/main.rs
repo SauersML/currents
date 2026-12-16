@@ -197,7 +197,7 @@ async fn run(path: &Path) -> Result<()> {
             let now = held_cfg.identities_stamp();
             if now == stamp { continue; }
             stamp = now;
-            held_node.reload_identities();
+            tokio::task::block_in_place(|| held_node.reload_identities());
         }
     });
 

@@ -13,8 +13,9 @@ use futures::{SinkExt, StreamExt};
 use islandmail_core::{now_millis, now_ts};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
+use tokio::task::block_in_place;
 
-use crate::api::{bearer, AppState};
+use crate::api::{bearer, blocking, AppState};
 use crate::node::{ApiError, Caller, Node};
 use crate::store::{Query, Row};
 
@@ -138,7 +139,12 @@ pub async fn handler(
             .into_response();
     };
     let token = bearer(&headers).unwrap_or_default();
-    let who = match s.node.verify(&token) {
+    let signed_in = blocking(&s.node, move |n| {
+        let who = n.verify(&token)?;
+        let _ = n.store.seen(&who.name, &who.sub, now_millis());
+        Ok(who)
+    });
+    let who = match signed_in.await {
         Ok(w) => w,
         Err(e) => return e.into_response(),
     };
@@ -146,7 +152,6 @@ pub async fn handler(
         Ok(x) => x,
         Err(e) => return e.into_response(),
     };
-    let _ = s.node.store.seen(&who.name, &who.sub, now_millis());
     ws.max_message_size(MAX_WS_FRAME * 2).on_upgrade(move |socket| run(socket, s.node, who, replaced))
 }
 
@@ -186,6 +191,7 @@ const REGISTER_WAIT: Duration = Duration::from_secs(300);
 /// The same once the host has refused: time for one that is stopping to close the connection, its rooms' messages unread.
 const REFUSED_WAIT: Duration = Duration::from_secs(30);
 
+/// Every step of a connection may use the store, so each runs in `block_in_place`.
 async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: oneshot::Receiver<()>) {
     let (mut sink, mut stream) = socket.split();
     let mut events = node.events.subscribe();
@@ -196,15 +202,15 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
         tokio::select! {
             m = stream.next() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Some(Ok(Message::Text(t))) => c.frame(t.as_str()),
-                Some(Ok(Message::Binary(b))) => c.frame(&String::from_utf8_lossy(&b)),
+                Some(Ok(Message::Text(t))) => block_in_place(|| c.frame(t.as_str())),
+                Some(Ok(Message::Binary(b))) => block_in_place(|| c.frame(&String::from_utf8_lossy(&b))),
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => {}
             },
             ev = events.recv() => match ev {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
-                Ok(id) => c.on_row(Some(id)),
-                Err(broadcast::error::RecvError::Lagged(_)) => c.on_row(None),
+                Ok(id) => block_in_place(|| c.on_row(Some(id))),
+                Err(broadcast::error::RecvError::Lagged(_)) => block_in_place(|| c.on_row(None)),
                 Err(_) => break,
             },
             _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, EXPIRED) },
@@ -213,7 +219,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
                 Err(_) => break,
             },
             _ = tick.tick() => {
-                if !c.node.active(&c.who) { c.close(4001, EXPIRED); } else { c.on_tick() }
+                if !c.node.active(&c.who) { c.close(4001, EXPIRED); } else { block_in_place(|| c.on_tick()) }
             },
         }
         loop {
@@ -228,7 +234,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             if !std::mem::take(&mut c.refresh) {
                 break;
             }
-            c.after_grant();
+            block_in_place(|| c.after_grant());
         }
     }
 }
@@ -453,7 +459,7 @@ impl Conn {
                 let room = channel_room(params);
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match tokio::task::block_in_place(|| self.node.awaiting_kem(|n| n.room_send(&self.who, room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None))) {
+                match self.node.awaiting_kem(|n| n.room_send(&self.who, room, json!({ "text": text.join("\n"), "reply_to": params["replyTo"] }), None)) {
                     Ok(p) => {
                         let mut r = json!({ "delivered": true, "messageId": islandmail_core::short_id(&p.row.env_id) });
                         if let Some(sealed) = &p.sealed {
@@ -496,7 +502,7 @@ impl Conn {
                 if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                     body["mode"] = mode.clone();
                 }
-                let p = tokio::task::block_in_place(|| n.awaiting_kem(|n| n.post(me, &body)))?;
+                let p = n.awaiting_kem(|n| n.post(me, &body))?;
                 let m = &p.row;
                 if p.repeated {
                     return Ok(format!(
@@ -611,7 +617,7 @@ impl Conn {
             }
             "room_send" => {
                 let room = args["room"].as_str().unwrap_or("").to_string();
-                let p = tokio::task::block_in_place(|| n.awaiting_kem(|n| n.room_send(me, &room, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None)))?;
+                let p = n.awaiting_kem(|n| n.room_send(me, &room, json!({ "text": args["text"], "reply_to": args["reply_to"] }), None))?;
                 if p.repeated {
                     return Ok(format!("Already posted as {} in room {} at {}; this identical message wasn't sent again.",
                                       islandmail_core::short_id(&p.row.env_id), room, p.row.ts));

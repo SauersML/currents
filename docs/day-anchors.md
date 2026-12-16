@@ -25,6 +25,8 @@ included, late ids left out):
 - Anchors travel in sync. For the last 8 days and each day whose hash differs, the asker sends a digest of the
   (node, hash) pairs it holds, and the peer returns its anchors only for days where the digests differ. So hosts
   converge on the same anchors, equivocations included, without resending what they have.
+- A scoped node (invited without `--full`) takes no part: its anchors do not count, and it is neither sent anchors or
+  proofs nor asked for them.
 
 ## Fixed days
 

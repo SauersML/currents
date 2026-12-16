@@ -633,7 +633,7 @@ async fn receipts_setting(State(s): State<AppState>, who: Caller) -> Result<Resp
 
 /// GET /api/ui-consent: every name that consented or withdrew, as this node knows it, and the agents it holds.
 async fn ui_consents(State(s): State<AppState>, _who: Caller) -> Result<Response, ApiError> {
-    let known: Vec<Value> = s.node.store.consents()?.into_iter()
+    let known: Vec<Value> = blocking(&s.node, |n| Ok(n.store.consents()?)).await?.into_iter()
         .map(|(name, consent, at)| json!({ "name": name, "consent": consent, "at": at })).collect();
     let held: Vec<String> = s.node.held().into_iter().map(|(n, _)| n).collect();
     Ok(json_resp(json!({ "consents": known, "held": held }), 200))
@@ -653,9 +653,9 @@ async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
         if post {
             return Err(ApiError::new(400, "a node view is read-only"));
         }
-        s.node.verify_node(&token)?
+        blocking(&s.node, move |n| n.verify_node(&token)).await?
     } else {
-        s.node.verify(&token)?
+        blocking(&s.node, move |n| n.verify(&token)).await?
     };
     let seed = if post {
         let hex = v["seed"].as_str().ok_or_else(|| ApiError::new(400, "a posting key needs the agent's seed"))?;

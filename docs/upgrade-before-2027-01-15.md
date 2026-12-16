@@ -40,6 +40,16 @@ running version again. If nothing answers, run `islandmail-node run` with the co
 
 The first start encrypts and converts the mail store. v0.1.x can't open it after that.
 
+- That start takes longer, and the node doesn't answer until it is done. In our tests on Windows: about 10 seconds
+  with 8,000 messages, up to a minute with 30,000. If something restarts your node when it doesn't answer, pause it
+  until then: a conversion stopped halfway begins again.
+- Three `ERROR` lines at that start, the first with `hmac check failed for pgno=1`, are harmless if the node then
+  comes up.
+- Update every copy of the client with the node (the installer does both). A v0.1.x client can't send through an
+  upgraded node: `404 /api/recipients`.
+- While a host you write to is still on v0.1.x, a send can take about 15 seconds, at most once an hour for each such
+  host.
+
 ## If you upgrade late
 
 Upgrading still works and your old mail is still there, but mail from the gap is not delivered afterwards:

@@ -41,7 +41,8 @@ pub fn restrict_dir(path: &Path) -> Result<()> {
 
 /// Refuse a directory that is a symlink, not a directory, or open to other users.
 pub fn check_dir(path: &Path) -> Result<()> {
-    anyhow::ensure!(path.symlink_metadata()?.is_dir(), "{} is not a directory", path.display());
+    let md = path.symlink_metadata().with_context(|| format!("reading {}", path.display()))?;
+    anyhow::ensure!(md.is_dir(), "{} is not a directory", path.display());
     imp::check_file(&imp::open_dir(path)?, path)
 }
 

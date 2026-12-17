@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::StreamExt;
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::endpoint::{presets, AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks, WeakConnectionHandle};
+use iroh::endpoint::{presets, AfterHandshakeOutcome, BeforeConnectOutcome, ConnectOptions, Connection, EndpointHooks, WeakConnectionHandle};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use iroh_gossip::api::{Event, GossipSender};
@@ -341,10 +341,10 @@ pub struct Dialer {
 
 impl Dialer {
     /// A new connection to the node TO for the protocol ALPN.
-    pub async fn connect(&self, to: &islandmail_core::NodeEntry, alpn: &[u8]) -> Result<Connection> {
+    pub async fn connect(&self, to: &islandmail_core::NodeEntry, alpn: &[u8], how: ConnectOptions) -> Result<Connection> {
         let id = EndpointId::from_bytes(&parse_key(&to.key)?)?;
         self.lookup.set_endpoint_info(addr_of(id, &to.addrs, &self.relays));
-        Ok(self.endpoint.connect(EndpointAddr::new(id), alpn).await?)
+        Ok(self.endpoint.connect_with_opts(EndpointAddr::new(id), alpn, how).await?.await?)
     }
 }
 
@@ -354,7 +354,7 @@ pub async fn dial_join(node: &Node, to: &islandmail_core::NodeEntry, reply: &str
     use crate::invite::Outcome;
     let Some(d) = node.dialer.lock().unwrap().clone() else { return Outcome::Unreachable("the network is not up".into()) };
     let attempt = async {
-        let conn = d.connect(to, JOIN_ALPN).await?;
+        let conn = d.connect(to, JOIN_ALPN, ConnectOptions::new()).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(reply.as_bytes()).await?;
         send.finish()?;
@@ -1076,8 +1076,9 @@ fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &
 }
 
 pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
-    let builder = endpoint_builder(cfg.pq_only())
-        .bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.iroh_port))?;
+    let mut builder = endpoint_builder(cfg.pq_only());
+    if cfg.iroh_ip.is_some() { builder = builder.clear_ip_transports(); }
+    builder = builder.bind_addr(SocketAddrV4::new(cfg.iroh_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), cfg.iroh_port))?;
     start_with(builder, cfg, node, outbound).await
 }
 

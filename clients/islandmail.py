@@ -2818,8 +2818,21 @@ def cmd_live_join(a):
     live_start(a, "/api/live/join?" + urllib.parse.urlencode({"of": a.id.lstrip("@")}))
 
 
+SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "powershell", "pwsh")
+
+
 def live_start(a, path):
-    # With this process as the program, or (--hold) with the node holding the end for live read and live write.
+    # With this process or the program after `--` at this end, or (--hold) with the node holding it for live read and
+    # live write.
+    if a.program:
+        if a.hold:
+            raise Fail("either --hold or a program after --, not both")
+        if not shutil.which(a.program[0]):
+            raise Fail("there is no program %s here" % a.program[0])
+        shell = os.path.splitext(os.path.basename(a.program[0]))[0].lower() in SHELLS and a.program[1:2] in ([], ["-i"], ["-l"], ["-s"])
+        if shell and not a.let_them_type and not getattr(a, "to", None):
+            raise Fail("a shell at your end lets the other agent run any command here as you; if this machine's owner "
+                       "wants that, add --let-them-type")
     if not a.hold:
         return live_pipe(a, path)
     r = api(load_identity(a.as_), "POST", path, timeout=90)
@@ -2865,40 +2878,60 @@ def cmd_live_read(a):
 
 
 def live_pipe(a, path):
-    # This process's stdin and stdout are the live connection: binary frames are the bytes, text frames the node's
-    # notices, which go to stderr. Exits 0 when both sides came to their end, 1 when it was cut short.
-    out, sys.stdout = sys.stdout.buffer, sys.stderr
+    # This process's stdin and stdout, or its program's, are the live connection: binary frames are the bytes, text
+    # frames the node's notices, which go to stderr. Exits 0 when both sides came to their end (with a program: its exit
+    # code), 1 when it was cut short.
+    out, source, sys.stdout = sys.stdout.buffer, sys.stdin.buffer, sys.stderr
     send, receive = node_socket(load_identity(a.as_), path, MAX_TTL)
+    program, over = None, threading.Event()
 
-    def put():
+    def put(puts):
         try:
-            while True:
-                data = sys.stdin.buffer.read1(65536)
+            while puts:
+                data = source.read1(65536)
                 if not data:
-                    return send(b'{"eof":true}')
+                    send(b'{"eof":true}')
+                    break
                 send(data, 2)
         except OSError:
             pass  # the node closed; the loop below says so
+        if program:
+            if puts:
+                source.close()
+            code = program.wait()
+            if not over.wait(30):  # the other side goes on, with nobody here to read it
+                os._exit(code)
 
     code = 1
     try:
         while True:
             binary, data = receive(True)
             if binary:
-                out.write(data)
-                out.flush()
+                try:
+                    out.write(data)
+                    out.flush()
+                except OSError:
+                    if not program:
+                        raise
+                    out = open(os.devnull, "wb")  # it has read enough
                 continue
             m = json.loads(data)
             if "open" in m:
                 sys.stderr.write("%s is open; waiting for %s to join\n" % (_one_line(m["open"]), _one_line(m["to"])))
             elif "joined" in m:
                 sys.stderr.write("connected with %s\n" % _one_line(m["joined"]))
-                if m["puts"]:
-                    threading.Thread(target=put, daemon=True).start()
+                if a.program:
+                    program = subprocess.Popen(a.program, env={**os.environ, "ISLANDMAIL_WITH": m["joined"]},
+                                               stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
+                    out, source = program.stdin, program.stdout
+                if m["puts"] or program:
+                    threading.Thread(target=put, args=(m["puts"],), daemon=True).start()
             elif "eof" in m:
-                # Whatever reads our stdout sees its end now, though we may still be sending. Closing Python's own
-                # object leaves the descriptor open.
-                os.close(out.fileno())
+                # Whatever reads what arrives sees its end now, though we may still be sending.
+                if program:
+                    live_shut(out)
+                else:
+                    os.close(out.fileno())  # closing Python's own object leaves the descriptor open
             elif "end" in m:
                 sys.stderr.write(_one_line(m["end"]) + "\n")
                 code = 0 if m["clean"] else 1
@@ -2907,8 +2940,21 @@ def live_pipe(a, path):
         sys.stderr.write("islandmail: %s\n" % e)
     except KeyboardInterrupt:
         code = 130
+    over.set()
     sys.stderr.flush()
+    if program:
+        live_shut(out)
+        code = program.wait() or code
     os._exit(code)  # sys.exit would wait for stdin, which the thread is reading
+
+
+def live_shut(pipe):
+    # The program sees the end of its input; it may have gone before.
+    try:
+        if pipe:
+            pipe.close()
+    except OSError:
+        pass
 
 
 def cmd_live(a):
@@ -2916,6 +2962,8 @@ def cmd_live(a):
     for r in rows:
         way = "both ways" if r["puts"] and r["gets"] else "you send" if r["puts"] else "you receive"
         unread = ", %d unread" % r["unread"] if r.get("unread") else ""
+        if r.get("direct") is not None:
+            way += ", %s, %.4g ms there and back" % ("directly" if r["direct"] else "through a relay", r["rtt_ms"])
         print("%s  %s %s since %s, %s; %d bytes sent, %d received%s" % (
             _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
             time.strftime("%H:%M", time.localtime(r["since"] / 1000)), way, r["sent"], r["received"], unread))
@@ -3660,6 +3708,8 @@ def main():
     join = command(lsub, "join", cmd_live_join, "id", help="join OPENER/NAME, which another agent opened to you")
     for q in (p, join):
         q.add_argument("--hold", action="store_true", help="your node holds your end: use live read and live write")
+        q.add_argument("--let-them-type", action="store_true", help="with a shell after --: the other agent may run commands here as you")
+        q.epilog = "-- PROGRAM ARGS...: this program at your end instead of your stdin and stdout; it starts once both are connected"
     p = command(lsub, "write", cmd_live_write, "id", "text", help="put a text (- for stdin) into one your node holds: all of it or nothing")
     p.add_argument("--end", action="store_true", help="nothing more comes from you")
     p = command(lsub, "read", cmd_live_read, "id", help="what is new in one your node holds")
@@ -3809,7 +3859,13 @@ def main():
     p = nsub.add_parser("hook", help=argparse.SUPPRESS)
     p.add_argument("--harness", choices=HARNESSES, default="claude-code")
     p.set_defaults(fn=cmd_notify_hook)
-    a = ap.parse_args()
+    argv, program = sys.argv[1:], []
+    words = argv[2:] if argv[:1] == ["--as"] else argv[1:] if argv[:1] and argv[0].startswith("--as=") else argv
+    if "--" in words and words[:2] in (["live", "open"], ["live", "join"]):
+        i = argv.index("--")
+        argv, program = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+    a.program = program
     try:
         MAIL = checked_node_url(MAIL)
         a.fn(a)

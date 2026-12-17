@@ -16,6 +16,10 @@ pub struct Config {
     /// UDP port for iroh (0 = any)
     #[serde(default)]
     pub iroh_port: u16,
+    /// The one IPv4 address the node listens on for other nodes, e.g. "127.0.0.1" for nodes on this machine only.
+    /// Unset: every address, IPv6 too.
+    #[serde(default)]
+    pub iroh_ip: Option<std::net::Ipv4Addr>,
     /// Relay origins shared by peers, or "n0" for iroh's public relay set. Empty means direct only.
     #[serde(default)]
     pub relay: Vec<String>,
@@ -75,7 +79,7 @@ pub struct Config {
     pub cache_mb: u64,
 }
 
-const KEYS: [&str; 19] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
+const KEYS: [&str; 20] = ["data_dir", "api_listen", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days",
                           "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb"];
 

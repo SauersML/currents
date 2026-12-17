@@ -12,7 +12,7 @@ mod held;
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -22,7 +22,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures::future::ready;
 use futures::{Sink, SinkExt, Stream, StreamExt};
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
+use iroh::endpoint::{ConnectOptions, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, WeakConnectionHandle};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use islandmail_core::addr::{norm, same};
 use islandmail_core::keys::{fmt_key, PublicKey};
@@ -45,6 +45,10 @@ const CHUNK: usize = 64 * 1024;
 const MAX_ENDS: usize = 32;
 const MAX_ENDS_PER_AGENT: usize = 8;
 const HEAD_WAIT: Duration = Duration::from_secs(10);
+/// A node silent for this long has vanished; one that is there says so every QUIET / 4. What this side sends into the
+/// silence starts the time once more, so it is noticed after twice this at most. The shorter time of the two nodes
+/// counts for both, so the joining one sets it.
+const QUIET: Duration = Duration::from_millis(4500);
 /// Requests to join one node may have open here at once.
 const MAX_ASKS: usize = 8;
 const DIAL_WAIT: Duration = Duration::from_secs(20);
@@ -144,10 +148,11 @@ pub struct End {
     received: AtomicU64,
     /// Where the opener waits for the one join it allows.
     slot: Mutex<Option<oneshot::Sender<Line>>>,
-    stop: Notify,
+    stop: Arc<Notify>,
     /// When it ends at the latest: with the program's token, or a day after a held end began.
     until: i64,
     held: Option<Arc<held::Held>>,
+    conn: OnceLock<WeakConnectionHandle>,
 }
 
 /// The near side of an end: what its agent puts in, and where what arrives goes.
@@ -173,6 +178,14 @@ impl End {
 
     fn id(&self) -> String {
         format!("{}/{}", self.opener, self.name)
+    }
+
+    /// How the bytes go now: directly (or through a relay), and the milliseconds there and back.
+    fn path(&self) -> Option<(bool, f64)> {
+        let conn = self.conn.get()?.upgrade()?;
+        let paths = conn.paths();
+        let now = paths.iter().find(|p| p.is_selected()).map(|p| (p.is_ip(), (p.rtt().as_secs_f64() * 10_000.0).round() / 10.0));
+        now
     }
 }
 
@@ -310,7 +323,10 @@ impl LiveProto {
     /// Whether the other node's request ended in a join.
     async fn greet(&self, conn: &Connection) -> Result<bool> {
         post_quantum(conn)?;
-        let (send, recv) = conn.accept_bi().await?;
+        let (send, recv) = tokio::select! {
+            s = conn.accept_bi() => s?,
+            s = conn.accept_uni() => { s?; bail!("it opened a one-way stream") }
+        };
         tokio::select! {
             joined = self.answer(conn, send, recv) => joined,
             _ = another_stream(conn) => bail!("it opened a second stream"),
@@ -378,7 +394,8 @@ impl ProtocolHandler for LiveProto {
 /// Asks at the node HOME: the joined line and what the asking agent may do, or None when it is not open to it there.
 async fn ask_at(node: &Node, dialer: &crate::net::Dialer, home: &PublicKey, who: &Caller, ask: &Ask) -> Result<Option<(Line, bool, bool)>> {
     let entry = node.members.read().unwrap().node_by_key(home).cloned().ok_or_else(|| anyhow!("it is not on this node's trust file"))?;
-    let conn = dialer.connect(&entry, LIVE_ALPN).await?;
+    let quick = QuicTransportConfig::builder().max_idle_timeout(Some(QUIET.try_into()?)).keep_alive_interval(QUIET / 4).build();
+    let conn = dialer.connect(&entry, LIVE_ALPN, ConnectOptions::new().with_transport_config(quick)).await?;
     post_quantum(&conn)?;
     let (mut send, mut recv) = conn.open_bi().await?;
     write_head(&mut send, ask).await?;
@@ -452,6 +469,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
     let (end, far) = (&seat.end, line.far);
     let mut trust = seat.node.trust.subscribe();
     end.joined.store(true, Relaxed);
+    let _ = end.conn.set(line.conn.weak_handle());
     let hello = note(json!({ "joined": end.other, "puts": end.puts, "gets": end.gets }));
     if !seat.stands(Some(&far)) {
         return say_end(&mut program, REFUSED, false).await;
@@ -601,7 +619,7 @@ async fn opened(s: &AppState, who: Caller, raw: &Option<String>, until: i64, hel
     let me = who.name.clone();
     let seat = Seat::take(&s.node, End {
         who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, puts, gets, since: now_millis(), joined: false.into(),
-        sent: 0.into(), received: 0.into(), slot: Mutex::new(Some(slot)), stop: Notify::new(), until, held,
+        sent: 0.into(), received: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until, held, conn: OnceLock::new(),
     })?;
     let id = seat.end.id();
     let can = match (puts, gets) {
@@ -621,15 +639,17 @@ async fn joining(s: &AppState, who: Caller, raw: &Option<String>, until: i64, he
     let p = params(raw);
     let (opener, name) = p.get("of").and_then(|v| v.trim().split_once('/')).ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
     let (opener, name) = (norm(opener), valid_name(name)?);
+    let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
         who: who.clone(), other: opener.clone(), keys, opener: opener.clone(), name: name.clone(), puts, gets, since: now_millis(),
-        joined: joined.into(), sent: 0.into(), received: 0.into(), slot: Mutex::new(None), stop: Notify::new(), until, held,
+        joined: joined.into(), sent: 0.into(), received: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until, held,
+        conn: OnceLock::new(),
     };
     // Its place here comes first: a join this node could not keep would use up the opener's connection.
     let mut seat = Seat::take(&s.node, end(false, vec![], false, false, None))?;
     let (line, reads, writes) = tokio::select! {
         joined = dial(&s.node, &who, &opener, &name) => joined?,
-        _ = seat.end.stop.notified() => return Err(ApiError::new(409, "you closed it before it was joined")),
+        _ = stop.notified() => return Err(ApiError::new(409, "you closed it before it was joined")),
     };
     seat.becomes(end(true, vec![line.far.key], writes, reads, held));
     Ok((seat, line))
@@ -723,8 +743,8 @@ fn mine<'a>(ends: &'a [Arc<End>], who: &'a Caller) -> impl Iterator<Item = &'a A
 pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     let mut ends = s.node.live.lock().unwrap();
     forget(&mut ends);
-    let rows: Vec<Value> = mine(&ends, &who).map(|e| json!({
-        "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "since": e.since,
+    let rows: Vec<Value> = mine(&ends, &who).map(|e| (e, e.path())).map(|(e, path)| json!({
+        "direct": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "since": e.since,
         "sent": e.sent.load(Relaxed), "received": e.received.load(Relaxed), "unread": e.held.as_ref().map(|h| h.unread()),
     })).collect();
     json_resp(json!({ "connections": rows }), 200)
@@ -774,7 +794,8 @@ mod tests {
         let seat = Seat::take(&node, End {
             who: Caller { key: "none".into(), name: "alice".into(), sub: "agent:alice".into(), exp_ms: i64::MAX }, opener: "alice".into(),
             name: "x".into(), other: "bob".into(), keys: vec![Seed::generate().public()], puts: true, gets: true, since: 0,
-            joined: false.into(), sent: 0.into(), received: 0.into(), slot: Mutex::new(Some(slot)), stop: Notify::new(), until: i64::MAX, held: None,
+            joined: false.into(), sent: 0.into(), received: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX, held: None,
+            conn: OnceLock::new(),
         }).ok().context("a place")?;
         let here = endpoint(&mine).await?;
         let router = Router::builder(here.clone()).accept(LIVE_ALPN, LiveProto::new(node.clone())).spawn();
@@ -793,6 +814,11 @@ mod tests {
         let mut second = conn.open_uni().await?;
         second.write_all(b"2").await?;
         timeout(Duration::from_secs(3), conn.closed()).await.context("a second stream was let in")?;
+
+        let conn = peer.connect(addr.clone(), LIVE_ALPN).await?;
+        let mut only = conn.open_uni().await?;
+        only.write_all(b"1").await?;
+        timeout(Duration::from_secs(3), conn.closed()).await.context("a one-way stream was let in")?;
 
         let extra = 4;
         let mut open = Vec::new();

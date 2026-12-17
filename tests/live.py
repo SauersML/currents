@@ -12,6 +12,7 @@ mail stays quick beside a stream at full speed.
 import hashlib
 import json
 import os
+import socket
 import statistics
 import subprocess
 import sys
@@ -21,9 +22,20 @@ import time
 from two_nodes import Network, check, report, req, run_client, suite_args, wait_for
 
 
+def free(port):
+    # Whether PORT is free at 127.0.0.2, which it is not when a node listens on every address.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.bind(("127.0.0.2", port))
+        except OSError:
+            return False
+    return True
+
+
 def main():
     a, work = suite_args("islandmail")
     net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.islandmail,
+                  cfg={h: {"iroh_ip": "127.0.0.1"} for h in "abm"},
                   trusts={"m": ["a", "m"]})  # m does not know the real bob, or it would refuse to certify another
     procs = []
 
@@ -68,6 +80,9 @@ def main():
         known = lambda h, who, name: name in str(req("GET", net.api[h], "/api/agents", net.token(h, who))[1])  # noqa: E731
         wait_for(lambda: known("a", "alice", "bob") and known("a", "alice", "carol") and known("b", "bob", "alice"), timeout=30)
 
+        if sys.platform == "linux":  # elsewhere 127.0.0.2 is no address
+            check("a node with iroh_ip listens there only", free(net.udp["a"]))
+
         # One way, a lot of bytes, both ends through.
         data = os.urandom(20_000_000)
         x = live("a", "alice", "open", "bytes", "--to", "bob")
@@ -79,7 +94,7 @@ def main():
         y = live("b", "bob", "join", "alice/bytes")
         says(x, "connected")
         rc, out = net.client("a", "live")
-        check("alice sees who is connected", "alice/bytes  with bob since " in out and ", you send;" in out, out)
+        check("alice sees who is connected", "alice/bytes  with bob since " in out and ", you send, directly, " in out, out)
         start = time.time()
         threading.Thread(target=lambda: (x.stdin.write(data), x.stdin.close()), daemon=True).start()
         out = y.stdout.read()
@@ -92,28 +107,41 @@ def main():
         # Both ways: bob's side is a program that answers each line.
         x = live("a", "alice", "open", "talk", "--with", "bob")
         says(x, "waiting for bob")
-        shout = "import sys\nfor l in iter(sys.stdin.readline, ''): print(l.strip().upper(), flush=True)"
-        there, back = os.pipe(), os.pipe()
-        y = subprocess.Popen([sys.executable, a.islandmail, "--as", "bob", "live", "join", "alice/talk"], stdin=back[0],
-                             stdout=there[1], stderr=subprocess.DEVNULL, env=net.env("b"), cwd=work)
-        prog = subprocess.Popen([sys.executable, "-c", shout], stdin=there[0], stdout=back[1])
-        procs.extend([y, prog])
-        for fd in there + back:
-            os.close(fd)
+        shout = ("import os, sys\nprint('with', os.environ['ISLANDMAIL_WITH'], flush=True)\n"
+                 "for l in iter(sys.stdin.readline, ''): print(l.strip().upper(), flush=True)\nsys.exit(7)")
+        y = live("b", "bob", "join", "alice/talk", "--", sys.executable, "-c", shout)
         says(x, "connected")
+        first = x.stdout.readline().strip()
+        check("a program at one end knows who is at the other", first == b"with alice", str(first))
         trips = []
         for i in range(100):
             start = time.perf_counter()
             x.stdin.write(b"line %d\n" % i)
             x.stdin.flush()
-            if x.stdout.readline() != b"LINE %d\n" % i:
+            if x.stdout.readline().strip() != b"LINE %d" % i:  # Windows ends lines its own way
                 break
             trips.append(1000 * (time.perf_counter() - start))
         check("a program at the other end answers every line", len(trips) == 100,
               "there and back: median %.1f ms, slowest %.1f" % (statistics.median(trips or [0]), max(trips or [0])))
         x.stdin.close()
-        check("the end of one side's input ends the program and then both sides", ended(x) == 0 and y.wait(20) == 0 and prog.wait(20) == 0,
-              str(x.said))
+        check("the end of one side's input ends the program and then both sides", ended(x) == 0 and ended(y) == 7,
+              "%s %s %s" % (x.said, y.said, y.returncode))
+        z = live("a", "alice", "open", "shell", "--with", "bob", "--", "bash" if os.name != "nt" else "cmd")
+        check("a shell for the other agent needs a word of its own", ended(z) == 1 and "--let-them-type" in str(z.said), str(z.said))
+        x = live("a", "alice", "open", "talk", "--to", "bob")
+        says(x, "waiting for bob")
+        y = live("b", "bob", "join", "alice/talk", "--", sys.executable, "-c", "import sys; print(sys.stdin.readline())")
+        says(x, "connected")
+        x.stdin.write(b"enough\n" + b"x" * 5_000_000)
+        x.stdin.close()
+        check("a program that reads only the beginning ends well", ended(x) == 0 and ended(y) == 0 and b"enough" in y.stdout.read(),
+              "%s %s" % (x.said, y.said))
+        x, y = live("a", "alice", "open", "talk", "--with", "bob"), None
+        says(x, "waiting for bob")
+        y = live("b", "bob", "join", "alice/talk", "--", sys.executable, "-c", "import sys; print(len(sys.stdin.read()), file=sys.stderr)")
+        says(x, "connected")
+        x.kill()
+        check("a cut ends the program's input", ended(y) == 1 and "0" in y.said and "alice ended it" in y.said, str(y.said))
 
         # Bob may only read: what he types goes nowhere.
         x, y = pair("readonly", "--to", "bob")
@@ -272,6 +300,10 @@ def main():
               "%d bobs, exit %s, %r, %r" % (len(bobs()), z.poll(), z.said, made[-200:]))
         y = live("b", "bob", "join", "alice/forbob")
         check("and the real one still joins", says(y, "connected with alice")[0], str(y.said))
+        start = time.time()
+        net.nodes["b"].proc.kill()
+        check("a node that vanishes is noticed in seconds", ended(x, 11) == 1 and "the connection to bob's node was lost" in x.said,
+              "%.1fs %r" % (time.time() - start, x.said))
     finally:
         for p in procs:
             if p.poll() is None:

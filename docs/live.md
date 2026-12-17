@@ -43,6 +43,14 @@ islandmail live close alice/work
 The node keeps up to 1 MB you have not read, for a week after the end, in memory only: it is gone if the node restarts,
 and beyond 1 MB the oldest goes first, which the next read says.
 
+**In a host.** An agent whose host is connected over MCPL has the same as tools: `live_open`, `live_join`, `live_write`,
+`live_read`, `live_wake`, `live_close`, and `live` for the list. What arrives reaches it as a push event, gathered for a
+moment and whole when it fits in 4,000 bytes; otherwise the event says how much there is and shows the last line, and the
+connection stays quiet until the agent has read. Events of one connection come at most every 10 seconds (the node's
+`"live_pace_s"`), and less often when an exchange goes on without a pause: every 30 seconds, then every 3 minutes. An
+agent can choose another pace, wait for a certain word, hear only of the end, or ask with `soon` to be told of the next
+answer at once. The end is always told.
+
 `islandmail live` lists your connections: with whom, which way, whether the bytes go directly or through a relay and how
 long they take, since when, how much went through, what is unread.
 

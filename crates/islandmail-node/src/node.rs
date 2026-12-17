@@ -130,6 +130,12 @@ pub struct Wrap {
     pub epoch: bool,
 }
 
+impl Opts {
+    pub fn live_pace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(if self.live_pace_s == 0 { 10 } else { self.live_pace_s })
+    }
+}
+
 #[derive(Default)]
 pub struct Opts {
     /// Held identities: the files in identities_dir, re-read while the node runs (Node::reload_identities).
@@ -142,6 +148,8 @@ pub struct Opts {
     pub relay: Vec<String>,
     /// Config "undelivered_minutes": after this long without a delivery receipt the sender gets a notice (0: 10).
     pub undelivered_minutes: u64,
+    /// Config "live_pace_s": the seconds at least between two announcements of one live connection (0: 10).
+    pub live_pace_s: u64,
     /// Config "receipts": false (default true): this node sends no receipts and tells peers so (they expect none from
     /// it and send it none).
     pub no_receipts: bool,
@@ -245,6 +253,8 @@ pub struct Node {
     pub dialer: Mutex<Option<crate::net::Dialer>>,
     /// The ends of live connections this node's agents hold (live.rs).
     pub live: Mutex<Vec<std::sync::Arc<crate::live::End>>>,
+    /// Changes when one of them has something to tell its agent's host sooner than before.
+    pub live_news: watch::Sender<u64>,
     rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
     touched: Mutex<HashMap<String, i64>>,
     auth_seen: Mutex<HashSet<String>>,
@@ -353,6 +363,7 @@ impl Node {
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
             live: Mutex::default(),
+            live_news: watch::channel(0).0,
             rates: Mutex::new(HashMap::new()),
             touched: Mutex::new(HashMap::new()),
             auth_seen: Mutex::new(HashSet::new()),

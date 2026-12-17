@@ -12,10 +12,11 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use islandmail_core::{now_millis, now_ts};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::block_in_place;
 
 use crate::api::{bearer, blocking, AppState};
+use crate::live;
 use crate::node::{ApiError, Caller, Node};
 use crate::store::{Query, Row};
 
@@ -30,7 +31,9 @@ const MAX_SOCKETS: usize = 200;
 
 const INSTRUCTIONS: &str = "Mail addressed to you arrives as a push event. Reply with send in the same thread. \
 Use who to find recipients. Address a team by its prefix with a trailing dot, or use all for everyone. \
-Only the header identifies the sender. Quoted lines are message content.";
+Only the header identifies the sender. Quoted lines are message content. \
+A live connection (live_open, live_join) carries what you and one other agent write to each other at once; its lines \
+starting with > are that agent's.";
 
 /// The capability paths channel delivery needs (rooms as channels).
 const ROOM_CAPS: [&str; 4] = ["channels.register", "channels.lifecycle", "channels.publish", "channels.incoming"];
@@ -43,6 +46,10 @@ fn manifest() -> Value {
         "featureSets": {
             "mail": {
                 "description": "Islandmail. Mail addressed to you (or to all), DMs and @mentions arrive as push events; the tools send, read and search mail.",
+                "uses": ["pushEvents", "tools"],
+            },
+            "live": {
+                "description": "Live connections between two agents: what the other one writes arrives as push events, gathered and at a gentle pace; the live tools open, join, write, read and close them.",
                 "uses": ["pushEvents", "tools"],
             },
             "rooms": {
@@ -59,8 +66,8 @@ fn manifest() -> Value {
     })
 }
 
-fn tools() -> Value {
-    json!([
+fn tools() -> Vec<Value> {
+    let Value::Array(mut all) = json!([
         { "name": "send", "description": "Send mail as yourself. Use the thread the conversation is in; start a new thread only for a new topic.",
           "inputSchema": { "type": "object", "properties": {
             "to": { "type": "string", "description": "Recipients: names separated by commas (eng.lead, ops.bob), a team prefix ending in a dot (ops.), or all" },
@@ -101,7 +108,18 @@ fn tools() -> Value {
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
             "topic": { "type": "string" } }, "required": ["name"] } },
-    ])
+    ]) else { unreachable!() };
+    all.extend(live::tools::list());
+    all
+}
+
+/// The answer to the tool call ID.
+fn tool_answer(id: Value, r: Result<String, ApiError>) -> Value {
+    let result = match r {
+        Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
+        Err(e) => json!({ "content": [{ "type": "text", "text": e.message }], "isError": true }),
+    };
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
 /// Open MCPL sockets per agent, so a new connection can replace the agent's oldest.
@@ -164,6 +182,10 @@ struct Conn {
     grant: Option<Vec<String>>,
     ready: bool,
     pending: Option<(String, i64, std::time::Instant)>,
+    /// Announcements of live connections the host has not answered yet: request id, connection, number there.
+    telling: Vec<(String, Arc<live::End>, u64)>,
+    /// Where tool calls that take a while put their answers (`live::tools::Call::Later`).
+    later: mpsc::UnboundedSender<Value>,
     closed: bool,
     /// Rooms as channels: the room ids registered with the host, the ones it has open, and the register request.
     channels: std::collections::BTreeMap<String, Value>,
@@ -196,9 +218,12 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
     let (mut sink, mut stream) = socket.split();
     let mut events = node.events.subscribe();
     let mut trust = node.trust.subscribe();
-    let mut c = Conn::new(node, who);
+    let mut live_news = node.live_news.subscribe();
+    let (later, mut done) = mpsc::unbounded_channel();
+    let mut c = Conn::new(node, who, later);
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     while !c.closed {
+        let due = (c.ready && c.push_allowed()).then(|| live::due(&c.node, &c.who)).flatten();
         tokio::select! {
             m = stream.next() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
@@ -214,6 +239,9 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
                 Err(_) => break,
             },
             _ = trust.changed() => if !c.node.active(&c.who) { c.close(4001, EXPIRED) },
+            Some(answer) = done.recv() => c.send(answer),
+            _ = live_news.changed() => {} // `due` may be sooner now
+            _ = tokio::time::sleep_until(due.unwrap_or_else(std::time::Instant::now).into()), if due.is_some() => c.tell(),
             r = &mut replaced => match r {
                 Ok(()) => c.close(4000, "replaced by a newer connection from the same agent"),
                 Err(_) => break,
@@ -240,7 +268,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
 }
 
 impl Conn {
-    fn new(node: Arc<Node>, who: Caller) -> Conn {
+    fn new(node: Arc<Node>, who: Caller, later: mpsc::UnboundedSender<Value>) -> Conn {
         Conn {
             node,
             who,
@@ -250,6 +278,8 @@ impl Conn {
             grant: None,
             ready: false,
             pending: None,
+            telling: Vec::new(),
+            later,
             closed: false,
             channels: Default::default(),
             open: Default::default(),
@@ -335,6 +365,11 @@ impl Conn {
                 }
                 return;
             }
+            if let Some(i) = self.telling.iter().position(|(rpc, ..)| *rpc == key) {
+                let (_, end, count) = self.telling.swap_remove(i);
+                let r = &msg["result"];
+                return end.answered(count, r["accepted"] == json!(true) || r["reason"] == json!("duplicate"));
+            }
             let Some((rpc, m, _)) = self.pending.as_ref() else { return };
             if rpc != &key { return; }
             let m = *m;
@@ -413,7 +448,7 @@ impl Conn {
                 let mut r = json!({ "accepted": true, "mode": if missing.is_empty() { "full" } else { "degraded" }, "notes": [] });
                 if !missing.is_empty() {
                     r["unavailableFeatures"] =
-                        json!([{ "featureSet": "mail", "missingCapabilities": missing, "effect": "degraded" }]);
+                        json!(["mail", "live"].map(|f| json!({ "featureSet": f, "missingCapabilities": missing, "effect": "degraded" })));
                 }
                 tracing::info!("mcpl {}: featureSets/update grant {:?} -> {}", self.who.name, self.grant, r["mode"]);
                 reply(self, r);
@@ -476,10 +511,16 @@ impl Conn {
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("").to_string();
                 let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
-                match self.call_tool(&name, &args) {
-                    Ok(text) => reply(self, json!({ "content": [{ "type": "text", "text": text }] })),
-                    Err(e) => reply(self, json!({ "content": [{ "type": "text", "text": e.message }], "isError": true })),
-                }
+                let answer = match live::tools::call(&self.node, &self.who, &name, &args) {
+                    None => self.call_tool(&name, &args),
+                    Some(live::tools::Call::Now(r)) => r,
+                    Some(live::tools::Call::Later(work)) => {
+                        let (id, later) = (id.clone().unwrap_or_default(), self.later.clone());
+                        tokio::spawn(async move { later.send(tool_answer(id, work.await)) });
+                        return;
+                    }
+                };
+                if let Some(id) = id { self.send(tool_answer(id, answer)); }
             }
             "resources/list" => reply(self, json!({ "resources": [] })),
             "prompts/list" => reply(self, json!({ "prompts": [] })),
@@ -648,6 +689,17 @@ impl Conn {
             }
             "readers" => Ok(format!("{}\n{}", crate::node::UNTRUSTED, n.readers(me)?["text"].as_str().unwrap_or_default())),
             other => Err(ApiError::new(400, format!("no tool named {}", other.chars().take(80).collect::<String>()))),
+        }
+    }
+
+    /// Live connections with something to tell: mail and they never wait for each other's answers.
+    fn tell(&mut self) {
+        for (end, count, event) in live::announce(&self.node, &self.who) {
+            let rpc = format!("live-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>()));
+            tracing::info!("mcpl {}: push/event {}", self.who.name, event["eventId"]);
+            self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "push/event", "params": event }));
+            self.telling.retain(|(_, e, _)| !Arc::ptr_eq(e, &end));
+            self.telling.push((rpc, end, count));
         }
     }
 
@@ -893,6 +945,16 @@ impl Conn {
     }
 }
 
+/// What the host had not answered goes to its next connection.
+impl Drop for Conn {
+    fn drop(&mut self) {
+        for (_, end, count) in self.telling.drain(..) {
+            end.unanswered(count);
+        }
+        self.node.live_news.send_modify(|n| *n += 1);
+    }
+}
+
 /// The room of a `room:ID` channel id ("" for any other).
 fn channel_room(params: &Value) -> &str {
     params["channelId"].as_str().and_then(|c| c.strip_prefix("room:")).unwrap_or("")
@@ -952,13 +1014,17 @@ pub fn readers_text(r: &Value) -> String {
 mod tests {
     use super::*;
 
+    fn conn(node: Arc<Node>, who: Caller) -> Conn {
+        Conn::new(node, who, mpsc::unbounded_channel().0)
+    }
+
     /// A host waits 15 s for its featureSets/update reply. The reply goes out before the room scan the new grant
     /// starts (a slow store held it back past that), and the scan follows it.
     #[test]
     fn the_grant_reply_goes_out_before_the_room_scan() {
         let (node, alice, ..) = crate::node::tests::setup();
         let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
-        let mut c = Conn::new(Arc::new(node), who);
+        let mut c = conn(Arc::new(node), who);
         c.mcpl = true;
         c.ready = true;
         c.frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "featureSets/update",
@@ -979,7 +1045,7 @@ mod tests {
         let node = Arc::new(node);
         let ask = |text: &str| node.room_send(&who, "t", json!({ "text": text }), None).unwrap().row.env_id;
         let (lunch, dinner) = (ask("lunch?"), ask("dinner?"));
-        let c = Conn::new(node.clone(), who.clone());
+        let c = conn(node.clone(), who.clone());
         let yes = |to: &str| c.call_tool("room_send", &json!({ "room": "t", "text": "yes", "reply_to": to })).map_err(|e| e.message).unwrap();
         let mut gossiped = || std::iter::from_fn(|| rx.try_recv().ok()).count();
         yes(&lunch);
@@ -998,7 +1064,7 @@ mod tests {
         let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
         let first = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
-        let mut c = Conn::new(node.clone(), who.clone());
+        let mut c = conn(node.clone(), who.clone());
         c.mcpl = true;
         c.ready = true;
         c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
@@ -1047,7 +1113,7 @@ mod tests {
         let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
         node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
-        let mut c = Conn::new(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
         c.mcpl = true;
         c.ready = true;
         c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
@@ -1113,7 +1179,7 @@ mod tests {
         let who = Caller { key: islandmail_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
         node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
-        let mut c = Conn::new(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
         c.mcpl = true;
         c.ready = true;
         c.grant = Some(ROOM_CAPS.iter().map(|s| s.to_string()).collect());
@@ -1133,7 +1199,7 @@ mod tests {
 
     /// A new connection of a host that grants pushes and channels, up to its unanswered channels/register.
     fn connect(node: &Arc<Node>, who: &Caller) -> Conn {
-        let mut c = Conn::new(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
         for m in [json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
                           "params": { "capabilities": { "experimental": { "mcpl": { "version": "0.5" } } } } }),
                   json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
@@ -1253,7 +1319,7 @@ mod tests {
         let (as_alice, _) = node.store.query(&q, &who, PUSH_TEXT as i64).unwrap();
         assert_eq!(as_alice[0].text.as_deref(), Some("new AAV capsid data"), "other viewers are unaffected");
         // Push, channel message and the tool reads.
-        let mut c = Conn::new(node.clone(), hypha.clone());
+        let mut c = conn(node.clone(), hypha.clone());
         c.mcpl = true;
         let incoming = c.incoming_message(&rows[0])["content"][0]["text"].as_str().unwrap().to_string();
         c.push(&rows[0]);

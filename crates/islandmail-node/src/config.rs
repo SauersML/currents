@@ -46,6 +46,10 @@ pub struct Config {
     /// delivery receipt (default 10).
     #[serde(default = "default_undelivered")]
     pub undelivered_minutes: u64,
+    /// Seconds at least between two announcements of one live connection to an agent's host (default 10); an agent can
+    /// choose more, not less.
+    #[serde(default)]
+    pub live_pace_s: u64,
     #[serde(default = "default_true")]
     pub receipts: bool,
     /// Days this node keeps envelopes it cannot open (mail for other hosts, kept to pass on to peers that missed it);
@@ -79,8 +83,8 @@ pub struct Config {
     pub cache_mb: u64,
 }
 
-const KEYS: [&str; 20] = ["data_dir", "api_listen", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
-                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days",
+const KEYS: [&str; 21] = ["data_dir", "api_listen", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
+                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "live_pace_s", "receipts", "relay_days",
                           "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb"];
 
 /// Whether env var `name` is set to a true value (1, true, yes, on).

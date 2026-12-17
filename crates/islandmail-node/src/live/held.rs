@@ -13,8 +13,9 @@ use islandmail_core::now_millis;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
+use super::tell::{Tell, Wishes};
 use super::{note, End, Program};
-use crate::node::ApiError;
+use crate::node::{ApiError, Node};
 
 /// Bytes kept unread for one connection (older ones fall away, and `read` says how many), and the most that may wait to
 /// be sent.
@@ -28,30 +29,30 @@ pub struct Held {
     put: mpsc::UnboundedSender<Message>,
     /// Bytes `write` took; what the other node has of them is `End::sent`.
     taken: AtomicU64,
-    log: Mutex<Log>,
+    pub(super) log: Mutex<Log>,
     pub news: Notify,
 }
 
 /// What arrived. Positions count bytes from the connection's start.
-#[derive(Default)]
-struct Log {
-    kept: VecDeque<u8>,
-    first: u64,
-    read: u64,
+pub(super) struct Log {
+    pub kept: VecDeque<u8>,
+    pub first: u64,
+    pub read: u64,
     /// The other agent said nothing more comes; this agent said so; this agent closed it.
     eof: bool,
     done_writing: bool,
-    closed: bool,
-    /// Why it ended, whether everything went through, and when.
-    end: Option<(String, bool, i64)>,
+    pub closed: bool,
+    /// Why it ended, in words and in one (`live::reason`), and when.
+    pub end: Option<(String, String, i64)>,
+    pub tell: Tell,
 }
 
 impl Log {
-    fn total(&self) -> u64 {
+    pub fn total(&self) -> u64 {
         self.first + self.kept.len() as u64
     }
 
-    fn unread(&self) -> u64 {
+    pub fn unread(&self) -> u64 {
         self.total() - self.read.max(self.first)
     }
 
@@ -62,12 +63,13 @@ impl Log {
                 let over = self.kept.len().saturating_sub(KEEP);
                 self.kept.drain(..over);
                 self.first += over as u64;
+                self.arrived(b.len());
             }
             Message::Text(t) => {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap_or_default();
                 self.eof |= v["eof"] == true;
                 if let Some(why) = v["end"].as_str() {
-                    self.end = Some((why.into(), v["clean"] == true, now_millis()));
+                    self.end = Some((why.into(), v["reason"].as_str().unwrap_or_default().into(), now_millis()));
                 }
             }
             _ => {}
@@ -75,7 +77,7 @@ impl Log {
     }
 
     /// From START, at most READ bytes: whole lines when more follow, and never half a character.
-    fn piece(&self, start: u64) -> Vec<u8> {
+    pub fn piece(&self, start: u64) -> Vec<u8> {
         let from = (start - self.first) as usize;
         let mut out: Vec<u8> = self.kept.iter().skip(from).take(READ).copied().collect();
         let more = from + out.len() < self.kept.len();
@@ -94,24 +96,34 @@ impl Log {
 
 impl Held {
     /// A held end, and the program side of it for `live::carry`.
-    pub(super) fn new() -> (Arc<Held>, Program) {
+    pub(super) fn new(node: &Arc<Node>, wishes: Wishes) -> (Arc<Held>, Program) {
         let (put, stream) = mpsc::unbounded();
         let (sink, mut arrives) = mpsc::channel(4);
-        let held = Arc::new(Held { put, taken: 0.into(), log: Mutex::default(), news: Notify::new() });
-        let keeper = held.clone();
+        let log = Log { kept: VecDeque::new(), first: 0, read: 0, eof: false, done_writing: false, closed: false, end: None,
+                        tell: Tell::new(wishes, node.opts.live_pace()) };
+        let held = Arc::new(Held { put, taken: 0.into(), log: Mutex::new(log), news: Notify::new() });
+        let (keeper, node) = (held.clone(), node.clone());
         tokio::spawn(async move {
             while let Some(m) = arrives.next().await {
-                keeper.log.lock().unwrap().take_in(m);
+                let sooner = {
+                    let mut log = keeper.log.lock().unwrap();
+                    let before = log.due();
+                    log.take_in(m);
+                    log.due().is_some_and(|d| before.is_none_or(|b| d < b))
+                };
                 keeper.news.notify_waiters();
+                if sooner {
+                    node.live_news.send_modify(|n| *n += 1);
+                }
             }
         });
         (held, Program { sink: Box::pin(sink.sink_map_err(|_| ())), stream: Box::pin(stream) })
     }
 
-    /// Whether nothing is left to tell the agent: it ended, and the agent closed it and has read all, or a week passed.
+    /// Whether nothing is left to tell the agent: it ended, the agent knows and has read all, or a week passed.
     pub(super) fn over(&self) -> bool {
         let log = self.log.lock().unwrap();
-        log.end.as_ref().is_some_and(|(_, _, at)| (log.closed && log.unread() == 0) || now_millis() - at > KEPT_MS)
+        log.end.as_ref().is_some_and(|(_, _, at)| ((log.closed || log.tell.ended()) && log.unread() == 0) || now_millis() - at > KEPT_MS)
     }
 
     /// Takes TEXT for the other agent, all of it or nothing; LAST: nothing more comes after it.
@@ -183,7 +195,7 @@ impl Held {
         json!({
             "id": end.id(), "from": end.other, "text": String::from_utf8_lossy(&piece), "position": start, "lost": lost,
             "unread": log.unread(), "joined": end.joined.load(Relaxed), "eof": log.eof,
-            "end": log.end.as_ref().map(|(why, clean, _)| json!({ "why": why, "clean": clean })),
+            "end": log.end.as_ref().map(|(why, reason, _)| json!({ "why": why, "reason": reason })),
         })
     }
 

@@ -6,7 +6,8 @@
 Hosts: "a" (alice), "b" (bob, carol), "m" (also trusted with the name bob). Checks: the other agent hears of an open connection by mail and it starts only once it
 joins; 20 MB arrive unchanged and in order; both ways through a program; an agent that was not named, and one that may
 only read, get nowhere, nor does another trusted node's agent that takes bob's name later; close, a killed program and a node taken off the trust file end it at both sides within
-seconds, and the end says whether everything went through; agents without a program write and read through their nodes;
+seconds, and the end says whether everything went through; agents without a program write and read through their nodes, and agents in
+hosts (MCPL) hear of what arrives, at a measured pace;
 mail stays quick beside a stream at full speed.
 """
 import hashlib
@@ -32,10 +33,54 @@ def free(port):
     return True
 
 
+class Host:
+    """An agent's host over MCPL: it takes what its node pushes, or leaves live announcements unanswered."""
+
+    def __init__(self, p):
+        self.p, self.takes, self.events, self.answers, self.n = p, True, [], {}, 0
+        threading.Thread(target=self.listen, daemon=True).start()
+        self.ask("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "test", "version": "1"},
+                                "capabilities": {"experimental": {"mcpl": {"version": "0.5"}}}})
+        self.say({"method": "notifications/initialized"})
+        self.ask("featureSets/update", {"effectiveCapabilities": ["pushEvents", "tools"], "deniedCapabilities": []})
+
+    def say(self, m):
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", **m}).encode() + b"\n")
+        self.p.stdin.flush()
+
+    def listen(self):
+        for line in self.p.stdout:
+            m = json.loads(line)
+            if m.get("method") == "push/event":
+                e = m["params"]
+                e["at"], e["text"] = time.time(), e["payload"]["content"][0]["text"]
+                self.events.append(e)
+                if self.takes or e["featureSet"] != "live":
+                    self.say({"id": m["id"], "result": {"accepted": True}})
+            elif "id" in m:
+                self.answers[m["id"]] = m
+
+    def ask(self, method, params):
+        self.n += 1
+        n = self.n
+        self.say({"id": n, "method": method, "params": params})
+        wait_for(lambda: n in self.answers, timeout=30, every=0.02)
+        return self.answers.get(n, {}).get("result", {})
+
+    def call(self, tool, **args):
+        r = self.ask("tools/call", {"name": tool, "arguments": args})
+        return r["content"][0]["text"] if r else "no answer"
+
+    def told(self, text, timeout=20, kind="live"):
+        # The first push of this kind that contains TEXT.
+        find = lambda: next((e for e in list(self.events) if e["featureSet"] == kind and text in e["text"]), None)  # noqa: E731
+        return wait_for(find, timeout=timeout, every=0.02)[0]
+
+
 def main():
     a, work = suite_args("islandmail")
     net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.islandmail,
-                  cfg={h: {"iroh_ip": "127.0.0.1"} for h in "abm"},
+                  cfg={h: {"iroh_ip": "127.0.0.1", "live_pace_s": 2} for h in "abm"},
                   trusts={"m": ["a", "m"]})  # m does not know the real bob, or it would refuse to certify another
     procs = []
 
@@ -277,6 +322,76 @@ def main():
         out = json.loads(bo("read", "alice/half", "--json"))["text"]
         check("half a character waits for its other half", r["text"] == "" and r["unread"] == 1 and out == "\u00e9\n", "%r then %r" % (r, out))
         check("and that end finishes", ended(x) == 0, str(x.said))
+
+        # Two agents in hosts, over MCPL.
+        def host(h, who):
+            p = subprocess.Popen([sys.executable, a.islandmail, "--as", who, "mcpl"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=net.env(h), cwd=work)
+            procs.append(p)
+            return Host(p)
+        ha, hb = host("a", "alice"), host("b", "bob")
+        desk = {"id": "alice/desk"}
+        out = ha.call("live_open", name="desk", agent="bob")
+        check("an agent in a host opens one", "alice/desk is open" in out, out)
+        check("the other hears of it by mail", hb.told("live join alice/desk", kind="mail"))
+        out = ha.call("live_write", text="before you came", **desk)
+        check("and can write at once", "bob has not joined yet" in out, out)
+        out = hb.call("live_join", **desk)
+        check("the other joins", "Connected with alice as alice/desk: both ways." in out, out)
+        e = hb.told("> before you came") or {"origin": {}, "tags": []}
+        o = e["origin"]
+        check("what arrives is pushed whole, with who it is from", o.get("from") == "alice" and str(o.get("fromId")).startswith("agent:alice")
+              and o.get("whole") is True and o.get("lines") == 1 and "islandmail:live" in e["tags"], str(e))
+        out = hb.call("live_read", **desk)
+        check("and counts as read", out == "Nothing new from alice.", out)
+        ha.call("live_write", text="second", **desk)
+        ha.call("live_write", text="third", **desk)
+        e2 = hb.told("> second\n> third")
+        check("the next push gathers what came and keeps its distance", e2 and e2["at"] - e["at"] > 1.9, "%s" % (e2 and e2["at"] - e["at"]))
+        out = hb.call("live_wake", pace=60, **desk)
+        ha.call("live_write", text="no hurry", **desk)
+        check("an agent chooses a slower pace", "at most every 60 s" in out and not hb.told("> no hurry", 4), out)
+        hb.call("live_write", text="and?", soon=True, **desk)
+        check("its question arrives", ha.told("> and?"))
+        ha.call("live_write", text="an answer", **desk)
+        check("an answer it waits for comes at once", hb.told("> no hurry\n> an answer", 5))
+        hb.call("live_wake", pace=0, **desk)
+        ha.call("live_write", text=long, **desk)
+        e = hb.told("1200 new lines")
+        check("more than fits is only announced", e and "> row 1199" in e["text"] and "row 7" not in e["text"] and e["origin"]["whole"] is False, str(e))
+        ha.call("live_write", text="still there?", **desk)
+        check("then it is quiet until the agent has read", not hb.told("still there?", 4))
+        out = "".join(hb.call("live_read", **desk) for _ in range(4))
+        check("live_read gives all of it", all("> row %d\n" % i in out for i in range(1199)) and "> still there?" in out, out[-200:])
+        out = hb.call("live")
+        check("live shows how things stand", "alice/desk  with alice since " in out and "0 bytes unread; told " in out and "directly" in out, out)
+        hb.takes = False
+        ha.call("live_write", text="did you get this", **desk)
+        e = hb.told("> did you get this")
+        ha.call("send", to="bob", thread="t", text="mail beside it")
+        check("mail does not wait for an unanswered announcement", hb.told("mail beside it", kind="mail"))
+        hb.p.stdin.close()
+        hb.p.wait(20)
+        hb = host("b", "bob")
+        again = hb.told("> did you get this")
+        check("a host that comes back hears it again, as the same event", e and again and e["eventId"] == again["eventId"], "%s %s" % (e, again))
+        out = hb.call("live_wake", wake_text="fire", **desk)
+        ha.call("live_write", text="all calm", **desk)
+        check("an agent can wait for a word", "of what contains \"fire\"" in out and not hb.told("> all calm", 4), out)
+        ha.call("live_write", text="fire!", **desk)
+        check("and hears of it", hb.told("> all calm\n> fire!"))
+        hb.call("live_wake", wake="end", wake_text="", **desk)
+        ha.call("live_write", text="goodbye", **desk)
+        ha.call("live_close", **desk)
+        e = hb.told("ended at")
+        check("the end is always told, with what was still unread", e and "> goodbye" in e["text"] and "alice ended it" in e["text"]
+              and e["origin"]["event"] == "end" and e["origin"]["reason"] == "ended" and e["origin"]["clean"] is False, str(e))
+        gone = [wait_for(lambda: f("live") == "No live connections.", timeout=10)[0] for f in (ha.call, hb.call)]
+        check("then nothing is left at either side", all(gone), "%s %s" % (ha.call("live"), hb.call("live")))
+        out = hb.call("live_write", text="hello?", **desk)
+        check("and a write says so", "you have no live connection alice/desk" in out, out)
+        for h in (ha, hb):
+            h.p.stdin.close()
 
         # Three ways to end it early.
         x, y = pair("closed", "--with", "bob")

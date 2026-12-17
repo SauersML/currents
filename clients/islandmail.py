@@ -2950,7 +2950,7 @@ def live_pipe(a, path):
                     os.close(out.fileno())  # closing Python's own object leaves the descriptor open
             elif "end" in m:
                 sys.stderr.write(_one_line(m["end"]) + "\n")
-                code, lost = 0 if m["clean"] else 1, m["lost"]
+                code, lost = int(m["reason"] != "finished"), m["reason"] == "lost"
                 break
     except (Fail, OSError) as e:
         sys.stderr.write("islandmail: %s\n" % e)

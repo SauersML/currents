@@ -207,37 +207,62 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	delete process.env.FAKE_END;
 }
 
-// A busy Pi only queues a notice, which does not count as taken. Escape clears that queue: the notice then goes in
-// without starting a turn, and so does mail behind it, until the next turn.
+// A busy Pi only queues a notice, and the user can empty that queue. If the run then ends by itself, the notice is nacked.
+// If Escape stopped it, the notice goes in without starting a turn, as does mail behind it, until the next turn.
 {
-	process.env.FAKE_NOTICES = JSON.stringify(["queued", "dropped by Escape", "behind it", "after the next turn"]);
+	process.env.FAKE_NOTICES = JSON.stringify(["queued", "taken back", "dropped by Escape", "in the next turn", "while stopping", "behind it"]);
 	const pi = load("bob");
 	pi.busy = true;
 	const ctx = tui();
 	ctx.idle = false;
 	const before = entries().length;
-	const replies = () => entries().slice(before).filter((e) => e.reply).map((e) => e.reply.type).join();
-	await pi.handlers.session_start({}, ctx);
-	await until(() => pi.sent.length === 1);
-	await new Promise((r) => setTimeout(r, 1_200));
-	check("a notice still queued in a busy session is not acked", replies() === "", replies());
-	pi.show();
-	await until(() => pi.sent.length === 2);
-	check("a queued notice is acked once it is in the session", replies() === "ack", replies());
-	// Escape; then a turn starts and ends once both notices are in.
-	const { sendMessage } = pi;
-	pi.sendMessage = function (message, options) {
-		sendMessage.call(this, message, options);
-		if (this.sent.length === 4) this.handlers.agent_start();
+	const want = [[], []];
+	/** Since the last step, Pi was given exactly the notices SENT (with triggerTurn) and the bridge the answers REPLIES. */
+	const step = async (name, sent, replies, wait = 0) => {
+		want[0].push(...sent);
+		want[1].push(...replies);
+		const seen = () => JSON.stringify([pi.sent.map(({ message, options }) => `${message.content}:${options.triggerTurn}`),
+			entries().slice(before).filter((e) => e.reply).map((e) => e.reply.type)]);
+		await until(() => seen() === JSON.stringify(want));
+		await new Promise((r) => setTimeout(r, wait));
+		check(name, seen() === JSON.stringify(want), seen());
 	};
-	pi.busy = false;
+	await pi.handlers.session_start({}, ctx);
+	await step("a notice still queued in a busy session is not acked", ["queued:true"], [], 1_200);
+	pi.show();
+	await step("a queued notice is acked once it is in the session", ["taken back:true"], ["ack"]);
+	pi.handlers.agent_settled({ aborted: false });
 	ctx.idle = true;
-	await until(() => replies() === "ack,ack,ack,ack");
-	check("after Escape a notice and the mail behind it go in once, are acked and start no turn; mail after the next turn does",
-		pi.sent.slice(1).map(({ message, options }) => `${message.content}:${options.triggerTurn}`).join()
-		=== "dropped by Escape:true,dropped by Escape:false,behind it:false,after the next turn:true"
-		&& replies() === "ack,ack,ack,ack", JSON.stringify([pi.sent, replies()]));
+	await step("a notice taken out of the queue is nacked when the run ends by itself", ["dropped by Escape:true"], ["nack"]);
+	ctx.idle = false;
+	pi.handlers.agent_settled({ aborted: true });
+	pi.handlers.before_agent_start();
+	await step("a prompt right after Escape has the notice it dropped, and mail joins that turn", ["dropped by Escape:false", "in the next turn:true"], ["ack"]);
+	ctx.signal = { aborted: true };
+	pi.show();
+	await step("mail that comes while Escape stops a run is not queued", [], ["ack"], 300);
+	ctx.signal = undefined;
+	pi.handlers.agent_settled({ aborted: true });
+	ctx.idle = true;
+	await step("it goes in once and starts no turn, and so does mail behind it", ["while stopping:false", "behind it:false"], ["ack", "ack"]);
 	await pi.handlers.session_shutdown({}, ctx);
+}
+
+// Quitting stops a run as Escape does, and then ends the session: its notice is for the next one.
+{
+	process.env.FAKE_NOTICES = JSON.stringify(["as you quit"]);
+	const pi = load("bob");
+	pi.busy = true;
+	const ctx = tui();
+	const before = entries().length;
+	await pi.handlers.session_start({}, ctx);
+	ctx.idle = false;
+	await until(() => pi.sent.length);
+	pi.handlers.agent_settled({ aborted: true });
+	ctx.idle = true;
+	await pi.handlers.session_shutdown({}, ctx);
+	const replies = entries().slice(before).filter((e) => e.reply);
+	check("a notice still queued when the session ends is neither put into it nor acked", pi.sent.length === 1 && !replies.length, JSON.stringify([pi.sent, replies]));
 	delete process.env.FAKE_NOTICES;
 }
 

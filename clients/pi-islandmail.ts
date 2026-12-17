@@ -126,17 +126,20 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 	let stopped = false;
 	let warned = false;
 	let retryMs = 1_000;
-	let handed: Notice | undefined; // given to Pi and not in the session yet
-	let resting = false; // from an Escape that dropped a notice to the next turn: mail starts none
+	let handed: Notice | undefined; // the bridge's notice, not in the session yet
+	let resting = false; // Escape stopped a run before the notice was in: until the next turn, mail starts none
 	const setState = (state: string) =>
 		ctx.ui.setStatus("islandmail", state === "owner" ? `mail ${mailbox.name}` : `mail ${mailbox.name}:${state}`);
 	const settle = (type: "ack" | "nack") => {
 		if (handed && child?.stdin.writable) child.stdin.write(`${JSON.stringify({ type, batch: handed.details.batch })}\n`);
 		handed = undefined;
 	};
-	// For the agent's next turn, without starting one. Pi sends extensions no message_end for that, so ack at once.
+	// A busy Pi only queues the notice, so ack once it is in the session.
+	pi.on("message_end", ({ message }) => {
+		if (message.role === "custom" && (message.details as { batch?: string } | undefined)?.batch === handed?.details.batch) settle("ack");
+	});
+	// Without starting a turn. Pi sends extensions no message_end for that, so ack at once.
 	const putIn = (notice: Notice) => {
-		resting = true;
 		try {
 			pi.sendMessage(notice, { triggerTurn: false });
 			settle("ack");
@@ -144,16 +147,19 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 			settle("nack");
 		}
 	};
-	pi.on("agent_start", () => {
+	// Escape clears Pi's queue. Quitting ends a run the same way, so only note it here: then the mail is for the next session.
+	pi.on("agent_settled", ({ aborted }) => {
+		if (handed && aborted) resting = true;
+	});
+	pi.on("before_agent_start", () => {
+		if (handed && resting) putIn(handed);
 		resting = false;
 	});
-	// A busy Pi only queues the notice, and Escape clears that queue: ack once the notice is in the session, and put it
-	// in when the session is idle without it.
-	pi.on("message_end", ({ message }) => {
-		if (message.role === "custom" && (message.details as { batch?: string } | undefined)?.batch === handed?.details.batch) settle("ack");
-	});
+	// Idle without the notice and no Escape: the user took the queue back to edit it, or no turn could start. Try again.
 	const unshown = setInterval(() => {
-		if (handed && ctx.isIdle()) putIn(handed);
+		if (!handed || !ctx.isIdle()) return;
+		if (resting) putIn(handed);
+		else settle("nack");
 	}, 1_000);
 
 	const start = () => {
@@ -189,8 +195,8 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 					settle("nack");
 					return;
 				}
-				if (resting && ctx.isIdle()) putIn(handed);
-				else pi.sendMessage(handed, { triggerTurn: true, deliverAs: "steer" });
+				// After Escape it goes in without a turn, above: a run that is still stopping would keep it queued.
+				if (!resting && !ctx.signal?.aborted) pi.sendMessage(handed, { triggerTurn: true, deliverAs: "steer" });
 			} catch {
 				settle("nack");
 			}

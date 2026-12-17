@@ -1722,8 +1722,9 @@ mod tests {
         islandmail_core::anchor::Anchor::sign(&key, network, day, hash, &islandmail_core::ts_from_millis(ms))
     }
 
+    /// The limit only catches a hang: a busy machine may need its time.
     async fn until(what: &str, f: impl Fn() -> bool) {
-        let ok = tokio::time::timeout(Duration::from_secs(40), async {
+        let ok = tokio::time::timeout(Duration::from_secs(180), async {
             while !f() { tokio::time::sleep(Duration::from_millis(200)).await; }
         }).await;
         assert!(ok.is_ok(), "{what}");

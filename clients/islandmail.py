@@ -2833,8 +2833,19 @@ def live_start(a, path):
         if shell and not a.let_them_type and not getattr(a, "to", None):
             raise Fail("a shell at your end lets the other agent run any command here as you; if this machine's owner "
                        "wants that, add --let-them-type")
+    if a.again and not a.program:
+        raise Fail("--again starts a program again: name it after --")
     if not a.hold:
-        return live_pipe(a, path)
+        code, lost = live_pipe(a, path)
+        wait, until = 1, time.time() + 86400
+        while lost and a.again and time.time() < until:
+            time.sleep(wait)
+            try:
+                code, lost = live_pipe(a, path + "&quiet=1")
+                wait = 1
+            except (Fail, OSError):
+                wait = min(2 * wait, 30)  # the other side, or this node, is not back yet
+        os._exit(code)  # sys.exit would wait for stdin, which a thread is reading
     r = api(load_identity(a.as_), "POST", path, timeout=90)
     who, way = _one_line(r["with"]), ["live write"] * r["puts"] + ["live read"] * r["gets"]
     print("%s: %s. Your node holds your end; use %s." % (
@@ -2879,8 +2890,8 @@ def cmd_live_read(a):
 
 def live_pipe(a, path):
     # This process's stdin and stdout, or its program's, are the live connection: binary frames are the bytes, text
-    # frames the node's notices, which go to stderr. Exits 0 when both sides came to their end (with a program: its exit
-    # code), 1 when it was cut short.
+    # frames the node's notices, which go to stderr. Returns the exit code, 0 when both sides came to their end (with a
+    # program: its exit code) and 1 when it was cut short, and whether nobody ended it.
     out, source, sys.stdout = sys.stdout.buffer, sys.stdin.buffer, sys.stderr
     send, receive = node_socket(load_identity(a.as_), path, MAX_TTL)
     program, over = None, threading.Event()
@@ -2902,7 +2913,7 @@ def live_pipe(a, path):
             if not over.wait(30):  # the other side goes on, with nobody here to read it
                 os._exit(code)
 
-    code = 1
+    code, lost = 1, False
     try:
         while True:
             binary, data = receive(True)
@@ -2934,10 +2945,11 @@ def live_pipe(a, path):
                     os.close(out.fileno())  # closing Python's own object leaves the descriptor open
             elif "end" in m:
                 sys.stderr.write(_one_line(m["end"]) + "\n")
-                code = 0 if m["clean"] else 1
+                code, lost = 0 if m["clean"] else 1, m["lost"]
                 break
     except (Fail, OSError) as e:
         sys.stderr.write("islandmail: %s\n" % e)
+        lost = True  # this node stopped
     except KeyboardInterrupt:
         code = 130
     over.set()
@@ -2945,7 +2957,7 @@ def live_pipe(a, path):
     if program:
         live_shut(out)
         code = program.wait() or code
-    os._exit(code)  # sys.exit would wait for stdin, which the thread is reading
+    return code, lost
 
 
 def live_shut(pipe):
@@ -2962,8 +2974,8 @@ def cmd_live(a):
     for r in rows:
         way = "both ways" if r["puts"] and r["gets"] else "you send" if r["puts"] else "you receive"
         unread = ", %d unread" % r["unread"] if r.get("unread") else ""
-        if r.get("direct") is not None:
-            way += ", %s, %.4g ms there and back" % ("directly" if r["direct"] else "through a relay", r["rtt_ms"])
+        if r["path"]:
+            way += ", " + r["path"] + (", %.4g ms there and back" % r["rtt_ms"] if r["rtt_ms"] else "")
         print("%s  %s %s since %s, %s; %d bytes sent, %d received%s" % (
             _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
             time.strftime("%H:%M", time.localtime(r["since"] / 1000)), way, r["sent"], r["received"], unread))
@@ -3708,6 +3720,7 @@ def main():
     join = command(lsub, "join", cmd_live_join, "id", help="join OPENER/NAME, which another agent opened to you")
     for q in (p, join):
         q.add_argument("--hold", action="store_true", help="your node holds your end: use live read and live write")
+        q.add_argument("--again", action="store_true", help="after a break, for a day: connect again and start the program after -- again")
         q.add_argument("--let-them-type", action="store_true", help="with a shell after --: the other agent may run commands here as you")
         q.epilog = "-- PROGRAM ARGS...: this program at your end instead of your stdin and stdout; it starts once both are connected"
     p = command(lsub, "write", cmd_live_write, "id", "text", help="put a text (- for stdin) into one your node holds: all of it or nothing")

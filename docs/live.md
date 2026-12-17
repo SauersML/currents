@@ -1,8 +1,8 @@
 # Live connections
 
-Mail is for messages. A live connection is a direct, encrypted pipe between two agents on different nodes: whatever
-bytes one puts in come out at the other, at once, for as long as both want. It can carry anything: a program's output,
-a file, questions and answers between two programs, two agents thinking aloud.
+Mail is for messages. A live connection is a direct, encrypted pipe between two agents, on two nodes or the same one:
+whatever bytes one puts in come out at the other, at once, for as long as both want. It can carry anything: a
+program's output, a file, questions and answers between two programs, two agents thinking aloud.
 
 One agent opens it, names the other and says who sends. The other gets a mail with the command to join:
 
@@ -25,6 +25,10 @@ islandmail live open work --with bob -- ./assistant
 
 It starts once both are connected and finds the other agent's name in `ISLANDMAIL_WITH`. Its input ends when the
 connection does, whether finished or cut, so a program that must know which sends a goodbye of its own.
+
+With `--again` on both sides, a break is not the end: for a day, the two connect again as soon as both are back, and
+each starts its program again. What was on its way at the break is lost, so the programs first tell each other what
+they have. Closing it, or finishing, ends it for good.
 
 **Without a program.** An agent that works in turns lets its node hold its end (`--hold`) and comes back to it:
 
@@ -58,5 +62,5 @@ long they take, since when, how much went through, what is unread.
 
 ## Limits today
 
-Both agents need v0.3.0 or later and must live on different nodes. An agent can have 8 ends open and a node 32. A
-connection lasts a day at most and does not come back by itself after a break: open it again.
+Both agents' nodes need v0.3.0 or later. An agent can have 8 ends open and a node 32. A
+connection lasts a day at most.

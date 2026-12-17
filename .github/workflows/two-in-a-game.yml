@@ -1,0 +1,108 @@
+name: two in a game
+
+on:
+  push:
+    branches: [ci-tmp/two-in-a-game]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: two-in-a-game
+  cancel-in-progress: true
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  older-nodes: # this name finds main's build cache
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 two/game/test_game.py
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: older-nodes
+          workspaces: |
+            . -> target
+            old -> target
+          save-if: false
+      - run: cargo build --locked -p islandmail-node && strip target/debug/islandmail-node
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node
+          path: target/debug/islandmail-node
+          retention-days: 1
+
+  play:
+    needs: older-nodes
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { side: left, other: right }
+          - { side: right, other: left }
+    name: ${{ matrix.side }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SIDE: ${{ matrix.side }}
+      OTHER: ${{ matrix.other }}
+      WORK: /tmp/take
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: This machine's own keys
+        run: |
+          python3 -m pip install -q --break-system-packages -r clients/requirements.txt
+          gh run download "$GITHUB_RUN_ID" -n node -D bin && chmod +x bin/islandmail-node
+          python3 two/game/two.py keys "$WORK" "$SIDE" --repo . --bin bin/islandmail-node
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-${{ matrix.side }}
+          path: /tmp/take/public.json
+          retention-days: 1
+      - name: Play
+        run: |
+          for i in $(seq 240); do
+            gh run download "$GITHUB_RUN_ID" -n "public-$OTHER" -D other 2>/dev/null && break
+            sleep 10
+          done
+          python3 -u two/game/two.py play "$WORK" "$SIDE" --repo . --bin bin/islandmail-node --other other/public.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: take-${{ matrix.side }}
+          path: |
+            /tmp/take/out/*.jsonl
+            /tmp/take/out/game
+          retention-days: 7
+
+  film:
+    needs: play
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get install -y -qq ffmpeg > /dev/null
+          (cd two/film && npm ci --no-audit --no-fund)
+          for s in left right; do gh run download "$GITHUB_RUN_ID" -n "take-$s" -D take; done
+          node two/film/film.mjs take film.mp4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: film
+          path: film.mp4
+          retention-days: 7
+      - name: A break after every message
+        run: python3 two/game/test_game.py breaks

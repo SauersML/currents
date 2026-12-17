@@ -300,6 +300,11 @@ def main():
               "%d bobs, exit %s, %r, %r" % (len(bobs()), z.poll(), z.said, made[-200:]))
         y = live("b", "bob", "join", "alice/forbob")
         check("and the real one still joins", says(y, "connected with alice")[0], str(y.said))
+        net.nodes["b"].stop()
+        check("a node that stops has not finished", ended(x, 11) == 1 and "the connection to bob's node was lost" in x.said, str(x.said))
+        net.nodes["b"].start()
+        wait_for(lambda: known("b", "bob", "alice"), timeout=30)
+        x, y = pair("gone", "--to", "bob")
         start = time.time()
         net.nodes["b"].proc.kill()
         check("a node that vanishes is noticed in seconds", ended(x, 11) == 1 and "the connection to bob's node was lost" in x.said,

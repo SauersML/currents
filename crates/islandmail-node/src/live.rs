@@ -61,7 +61,8 @@ const MAX_READ_WAIT: u64 = 25;
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
 /// Close codes. The other node's words are never shown to an agent, only what this node makes of its code (`told`).
-const FINISHED: u32 = 0;
+/// Code 0 is none of them: a node that stops closes all its connections with it.
+const FINISHED: u32 = 200;
 const ENDED: u32 = 1;
 const NOT_TRUSTED: u32 = 403;
 
@@ -459,7 +460,7 @@ fn told(e: &ConnectionError, other: &str) -> (String, bool) {
     match e {
         ConnectionError::ApplicationClosed(c) if c.error_code == FINISHED.into() => ("finished".into(), true),
         ConnectionError::ApplicationClosed(c) if c.error_code == NOT_TRUSTED.into() => (format!("{other}'s node no longer accepts it"), false),
-        ConnectionError::ApplicationClosed(_) => (format!("{other} ended it"), false),
+        ConnectionError::ApplicationClosed(c) if c.error_code != 0u32.into() => (format!("{other} ended it"), false),
         _ => (format!("the connection to {other}'s node was lost"), false),
     }
 }

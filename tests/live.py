@@ -550,6 +550,20 @@ def main():
         check("without another mail", mails == again == 1, "%d, %d" % (mails, again))
         net.client("a", "live", "close", "again")
         check("a close ends it for good", ended(x) is not None and ended(y) is not None, "%r %r" % (x.said, y.said))
+        # bob's host has a program of alice's as a server. His node stops, and the host starts its command again.
+        def serve():
+            procs.append(subprocess.Popen([sys.executable, a.islandmail, "--as", "bob", "mcpl", "alice/server"], stdin=subprocess.PIPE,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=net.env("b"), cwd=work))
+        x = live("a", "alice", "open", "server", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
+        serve()
+        says(x, "connected with bob")
+        net.nodes["b"].stop()
+        net.nodes["b"].start()
+        serve()
+        back, t = wait_for(lambda: x.said.count("connected with bob") == 2, timeout=unsaid + 40)
+        check("a host's server comes back after the host's node restarts", back, "%.1fs %r" % (t, x.said))
+        net.client("a", "live", "close", "server")
+        ended(x)
         x = live("a", "alice", "open", "turned", "--to", "bob")
         says(x, "waiting for bob")
         y = live("b", "bob", "join", "alice/turned", "--again", "--", sys.executable, "-c", "import sys; sys.stdin.read()")

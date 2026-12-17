@@ -72,7 +72,11 @@ fn join(node: &Arc<Node>, who: &Caller, id: &str, wait: Duration) -> Joining {
     })
 }
 
-async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, id: String, mut replaced: oneshot::Receiver<()>) {
+async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, id: String, replaced: oneshot::Receiver<()>) {
+    // An error here is the node stopping. It says so itself when it closes its connections; leaving before that would
+    // tell the other side that this agent ended it.
+    let replaced = async { if replaced.await.is_err() { std::future::pending().await } };
+    tokio::pin!(replaced);
     let (mut sink, mut stream) = socket.split();
     let (mut trust, mut tick) = (node.trust.subscribe(), tokio::time::interval(Duration::from_secs(1)));
     let mut between = Between::new(&id);
@@ -128,7 +132,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, id: String, mut re
             },
             _ = trust.changed() => {}
             _ = tick.tick() => between.late(),
-            r = &mut replaced => break if r.is_ok() { (4000, "replaced by a newer connection from the same agent") } else { return },
+            _ = &mut replaced => break (4000, "replaced by a newer connection from the same agent"),
         }
         if !node.active(&who) {
             break (4001, EXPIRED);

@@ -485,7 +485,7 @@ def main():
         x = live("a", "alice", "open", "turned", "--to", "bob")
         says(x, "waiting for bob")
         y = live("b", "bob", "join", "alice/turned", "--again", "--", sys.executable, "-c", "import sys; sys.stdin.read()")
-        says(x, "connected with bob")
+        says(x, "connected with bob"), says(y, "connected with alice")
         net.nodes["b"].stop()
         ended(x)
         net.nodes["b"].start()

@@ -69,9 +69,9 @@ extension passes it to `pi.sendMessage(..., {triggerTurn: true, deliverAs: "stee
 session is idle and joins the running turn when it is busy. A busy Pi only queues it, and Escape clears that queue, so
 the extension acks when the notice enters the session (`message_end`). When the session is idle without it, the
 extension puts it in with `triggerTurn: false` and acks: after Escape that mail starts no turn, and the agent sees it
-at its next one. (Mail still waiting behind it is a new notice, which can start a turn.) With no model selected it
-nacks. A nack, or the session ending before it answers, puts the mail back before the cursor (as the push waiter does)
-for the next try. A message Pi took is not shown again by that bridge even if the cursor goes back.
+at its next one. Until then, mail that follows goes in the same way. With no model selected it nacks. A nack, or the
+session ending before it answers, puts the mail back before the cursor (as the push waiter does) for the next try. A
+message Pi took is not shown again by that bridge even if the cursor goes back.
 Closing the bridge's stdin ends it within about a second, and mail it was claiming goes back. One bridge per name waits
 (`waiter_slot`): a newer session takes over and the older one stands by until the newer one's slot is free. `pi -p`
 and subagents get the tools but no bridge.

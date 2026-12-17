@@ -208,9 +208,9 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 }
 
 // A busy Pi only queues a notice, which does not count as taken. Escape clears that queue: the notice then goes in
-// without starting a turn.
+// without starting a turn, and so does mail behind it, until the next turn.
 {
-	process.env.FAKE_NOTICES = JSON.stringify(["dropped by Escape", "shown"]);
+	process.env.FAKE_NOTICES = JSON.stringify(["queued", "dropped by Escape", "behind it", "after the next turn"]);
 	const pi = load("bob");
 	pi.busy = true;
 	const ctx = tui();
@@ -221,15 +221,22 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	await until(() => pi.sent.length === 1);
 	await new Promise((r) => setTimeout(r, 1_200));
 	check("a notice still queued in a busy session is not acked", replies() === "", replies());
-	ctx.idle = true;
-	await until(() => pi.sent.length === 3);
-	ctx.idle = false;
-	check("a notice Escape dropped goes in once, without starting a turn, and is acked",
-		pi.sent.map(({ message, options }) => `${message.content}:${options.triggerTurn}`).join() === "dropped by Escape:true,dropped by Escape:false,shown:true"
-		&& replies() === "ack", JSON.stringify([pi.sent, replies()]));
 	pi.show();
-	await until(() => replies() === "ack,ack");
-	check("a queued notice is acked once it is in the session", replies() === "ack,ack", replies());
+	await until(() => pi.sent.length === 2);
+	check("a queued notice is acked once it is in the session", replies() === "ack", replies());
+	// Escape; then a turn starts and ends once both notices are in.
+	const { sendMessage } = pi;
+	pi.sendMessage = function (message, options) {
+		sendMessage.call(this, message, options);
+		if (this.sent.length === 4) this.handlers.agent_start();
+	};
+	pi.busy = false;
+	ctx.idle = true;
+	await until(() => replies() === "ack,ack,ack,ack");
+	check("after Escape a notice and the mail behind it go in once, are acked and start no turn; mail after the next turn does",
+		pi.sent.slice(1).map(({ message, options }) => `${message.content}:${options.triggerTurn}`).join()
+		=== "dropped by Escape:true,dropped by Escape:false,behind it:false,after the next turn:true"
+		&& replies() === "ack,ack,ack,ack", JSON.stringify([pi.sent, replies()]));
 	await pi.handlers.session_shutdown({}, ctx);
 	delete process.env.FAKE_NOTICES;
 }

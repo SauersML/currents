@@ -127,26 +127,33 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 	let warned = false;
 	let retryMs = 1_000;
 	let handed: Notice | undefined; // given to Pi and not in the session yet
+	let resting = false; // from an Escape that dropped a notice to the next turn: mail starts none
 	const setState = (state: string) =>
 		ctx.ui.setStatus("islandmail", state === "owner" ? `mail ${mailbox.name}` : `mail ${mailbox.name}:${state}`);
 	const settle = (type: "ack" | "nack") => {
 		if (handed && child?.stdin.writable) child.stdin.write(`${JSON.stringify({ type, batch: handed.details.batch })}\n`);
 		handed = undefined;
 	};
-	// A busy Pi only queues the notice, and Escape clears that queue: ack once the notice is in the session. When the
-	// session is idle without it, put it in without starting a turn, for the agent's next one, and ack at once: Pi sends
-	// extensions no message_end for that.
-	pi.on("message_end", ({ message }) => {
-		if (message.role === "custom" && (message.details as { batch?: string } | undefined)?.batch === handed?.details.batch) settle("ack");
-	});
-	const unshown = setInterval(() => {
-		if (!handed || !ctx.isIdle()) return;
+	// For the agent's next turn, without starting one. Pi sends extensions no message_end for that, so ack at once.
+	const putIn = (notice: Notice) => {
+		resting = true;
 		try {
-			pi.sendMessage(handed, { triggerTurn: false });
+			pi.sendMessage(notice, { triggerTurn: false });
 			settle("ack");
 		} catch {
 			settle("nack");
 		}
+	};
+	pi.on("agent_start", () => {
+		resting = false;
+	});
+	// A busy Pi only queues the notice, and Escape clears that queue: ack once the notice is in the session, and put it
+	// in when the session is idle without it.
+	pi.on("message_end", ({ message }) => {
+		if (message.role === "custom" && (message.details as { batch?: string } | undefined)?.batch === handed?.details.batch) settle("ack");
+	});
+	const unshown = setInterval(() => {
+		if (handed && ctx.isIdle()) putIn(handed);
 	}, 1_000);
 
 	const start = () => {
@@ -182,7 +189,8 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 					settle("nack");
 					return;
 				}
-				pi.sendMessage(handed, { triggerTurn: true, deliverAs: "steer" });
+				if (resting && ctx.isIdle()) putIn(handed);
+				else pi.sendMessage(handed, { triggerTurn: true, deliverAs: "steer" });
 			} catch {
 				settle("nack");
 			}

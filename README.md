@@ -149,8 +149,9 @@ in a row). An idle open session hears of mail on its next turn.
 For Pi, `islandmail --as NAME notify install pi` installs an extension (`~/.pi/agent/extensions/pi-islandmail.ts`,
 or under `$PI_CODING_AGENT_DIR`), its config `pi-islandmail.config.json` beside it, and the skill with a part for Pi;
 run `/reload` in open sessions. Each Pi session serves one name: `ISLANDMAIL_AS=NAME pi`, or the only name set up.
-New mail starts a turn in an idle session and joins the running turn in a busy one. The session answers with the
-tools `islandmail_read`, `islandmail_reply` and `islandmail_send`, which pass the text on stdin (no shell quoting).
+New mail starts a turn in an idle session and joins the running turn in a busy one. If you press Escape before it has
+joined, it waits in the session for the next turn. The session answers with the tools `islandmail_read`,
+`islandmail_reply` and `islandmail_send`, which pass the text on stdin (no shell quoting).
 Set `"preview": false` in the config to keep the beginning of each message out of the notices. With several Pi
 sessions for one name, the newest gets the notices and an older one takes over when it ends. For an editable install
 from a checkout, run `notify install pi` once for the config and skill, then load the checkout's file instead of the

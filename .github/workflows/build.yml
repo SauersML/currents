@@ -10,11 +10,12 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request or branch cancels that ref's older runs. main, tags, schedules and manual runs each
-# get a group of their own (the run id), so they are never cancelled or replaced while pending.
+# A newer push to a pull request or branch cancels that ref's older runs. On main one run works and one waits: a newer
+# merge replaces the waiting one, so a wave of merges is tested at its last commit. Tags and manual runs each get a
+# group of their own (the run id), so they are never cancelled or replaced while pending.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main')) && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/'))) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # What this run needs to build. A pull request that only touches docs skips the build (the job reports "skipped",
@@ -170,15 +171,17 @@ jobs:
           path: out/
           if-no-files-found: error
 
-  # Mixed releases: this build's node and one built from a31b891 (before post-quantum TLS and envelope v2) exchange
-  # mail both ways on one network, as during a rollout one node at a time (tests/interop.py).
-  interop:
+  # This build with older ones: two checks in one job, because both need this node built and each job waits for a
+  # machine of its own. The second runs also when the first has failed.
+  older-nodes:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
       OLD_REF: a31b8910aa39486271b103eeb0413ce5c6458b16
+      OLD_TAG: v0.1.1
+      OLD_SHA256: 299427cbb93ad7d53a5042ccc2afe226b2df7a393d2e85dd2768cb43adbbe16a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -187,61 +190,77 @@ jobs:
       - run: rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: interop
+          key: older-nodes
           workspaces: |
             . -> target
             old -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build this node and the older one
+      - name: Build this node
+        id: node
+        run: cargo build --locked -p islandmail-node
+      - name: Python for both checks
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -r clients/requirements.txt
+      # Mixed releases: this build's node and one built from a31b891 (before post-quantum TLS and envelope v2) exchange
+      # mail both ways on one network, as during a rollout one node at a time (tests/interop.py).
+      - name: Build the older node
         run: |
           # The cache restores old/target before the worktree exists, and git worktree add refuses a folder that
           # is there already: move the cached build aside and back.
           if [ -e old ]; then mv old "$RUNNER_TEMP/old-cached"; fi
           git worktree add old "$OLD_REF"
           if [ -d "$RUNNER_TEMP/old-cached/target" ]; then mv "$RUNNER_TEMP/old-cached/target" old/target; fi
-          cargo build --locked -p islandmail-node
           (cd old && cargo build --locked -p islandmail-node)
       - name: Old and new nodes exchange mail
         run: |
-          python3 -m venv "$RUNNER_TEMP/interop"
-          "$RUNNER_TEMP/interop/bin/python" -m pip install -r clients/requirements.txt
-          "$RUNNER_TEMP/interop/bin/python" tests/interop.py --bin target/debug/islandmail-node \
+          "$RUNNER_TEMP/venv/bin/python" tests/interop.py --bin target/debug/islandmail-node \
             --islandmail clients/islandmail.py --old-bin old/target/debug/islandmail-node \
             --old-islandmail old/clients/islandmail.py
-
-  # This build's client on a node of release v0.1.1 (the client signs every post there; the node takes no room
-  # posts): a host that installed that release and then updated its client still sends, by DM, thread and --open.
-  old-release-node:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    env:
-      OLD_TAG: v0.1.1
-      OLD_SHA256: 299427cbb93ad7d53a5042ccc2afe226b2df7a393d2e85dd2768cb43adbbe16a
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: old-release-node-fuzz
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build this node; fetch the release's
+      # This build's client on a node of release v0.1.1 (the client signs every post there; the node takes no room
+      # posts): a host that installed that release and then updated its client still sends, by DM, thread and --open.
+      - name: This client on the release's node
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: |
-          cargo build --locked -p islandmail-node
           curl -fsSL -o "$RUNNER_TEMP/old-node" "https://github.com/${{ github.repository }}/releases/download/$OLD_TAG/islandmail-node-x86_64-linux"
           echo "$OLD_SHA256  $RUNNER_TEMP/old-node" | sha256sum -c -
           chmod 755 "$RUNNER_TEMP/old-node"
-      - name: This client on the release's node
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install -r clients/requirements.txt
           "$RUNNER_TEMP/venv/bin/python" tests/old_release_node.py --bin target/debug/islandmail-node \
             --islandmail clients/islandmail.py --old-bin "$RUNNER_TEMP/old-node"
+      # A real Connectome host, its commit pinned, gets its mail through `islandmail mcpl` (tests/connectome_host.py).
+      # In this job because it publishes nothing: the host and its npm packages never run where a release is packed.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        with:
+          node-version: '22.12.0'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        with:
+          bun-version: '1.4.3'
+      - name: Mail to a Connectome host
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        env:
+          HOST_REF: 903f5e029e9b7497809b1cf174ca53ae20ed879d
+        run: |
+          git init -q "$RUNNER_TEMP/connectome-host"
+          cd "$RUNNER_TEMP/connectome-host"
+          git fetch -q --depth 1 https://github.com/anima-research/connectome-host "$HOST_REF"
+          git checkout -q FETCH_HEAD
+          npm ci --ignore-scripts --no-audit --no-fund
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/venv/bin/python" tests/connectome_host.py --bin target/debug/islandmail-node \
+            --islandmail clients/islandmail.py --host "$RUNNER_TEMP/connectome-host" --workdir "$RUNNER_TEMP/connectome-test"
+      - name: Logs of a failed Connectome test
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-connectome-host
+          path: ${{ runner.temp }}/connectome-test/**/*.log
+          if-no-files-found: ignore
+          retention-days: 14
       # fuzz/ is a workspace of its own: nothing above compiles it.
       - name: Fuzz targets compile
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: |
           cp Cargo.lock fuzz/
           cargo check --manifest-path fuzz/Cargo.toml --target-dir target

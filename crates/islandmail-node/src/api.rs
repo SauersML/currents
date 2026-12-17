@@ -85,6 +85,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/files/{id}", get(download))
         .route("/mcpl", get(mcpl::handler))
+        .route("/api/live", get(crate::live::list))
+        .route("/api/live/open", get(crate::live::open).post(crate::live::open_held))
+        .route("/api/live/join", get(crate::live::join).post(crate::live::join_held))
+        .route("/api/live/write", axum::routing::post(crate::live::write))
+        .route("/api/live/read", get(crate::live::read))
+        .route("/api/live/close", axum::routing::post(crate::live::close))
+        .route("/api/live/mcpl", get(crate::live::friend::handler))
         .fallback(|| async { ApiError::new(404, "no such endpoint") })
         .with_state(state)
 }
@@ -633,7 +640,7 @@ async fn receipts_setting(State(s): State<AppState>, who: Caller) -> Result<Resp
 
 /// GET /api/ui-consent: every name that consented or withdrew, as this node knows it, and the agents it holds.
 async fn ui_consents(State(s): State<AppState>, _who: Caller) -> Result<Response, ApiError> {
-    let known: Vec<Value> = s.node.store.consents()?.into_iter()
+    let known: Vec<Value> = blocking(&s.node, |n| Ok(n.store.consents()?)).await?.into_iter()
         .map(|(name, consent, at)| json!({ "name": name, "consent": consent, "at": at })).collect();
     let held: Vec<String> = s.node.held().into_iter().map(|(n, _)| n).collect();
     Ok(json_resp(json!({ "consents": known, "held": held }), 200))
@@ -653,9 +660,9 @@ async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
         if post {
             return Err(ApiError::new(400, "a node view is read-only"));
         }
-        s.node.verify_node(&token)?
+        blocking(&s.node, move |n| n.verify_node(&token)).await?
     } else {
-        s.node.verify(&token)?
+        blocking(&s.node, move |n| n.verify(&token)).await?
     };
     let seed = if post {
         let hex = v["seed"].as_str().ok_or_else(|| ApiError::new(400, "a posting key needs the agent's seed"))?;

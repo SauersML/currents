@@ -34,6 +34,10 @@ def main():
         rc, out = cl(h, "send", *flags, "--to", to, text)
         return check("%s sends %r to %s at %s" % (agent[h], text, to, h), rc == 0, out[-300:])
 
+    def log(h):
+        with open(os.path.join(net.nodes[h].work, net.nodes[h].name + ".log")) as f:
+            return f.read()
+
     def arrives(h, text, timeout=60):
         got, t = wait_for(lambda: text in texts(h), timeout=timeout, every=0.5)
         return check("%s reads %r at %s" % (agent[h], text, h), got, "%.1fs" % t)
@@ -65,6 +69,9 @@ def main():
         cfg = {k: v for k, v in net.nodes["b"].cfg.items() if k != "identities_dir"}
         net.nodes["b"] = Node(a.bin, os.path.join(net.dir("b"), "node"), "config", cfg)
         check("the upgraded node starts with the config v0.1.x's join wrote", net.nodes["b"].start())
+        check("it says that it encrypts the older node's store", "encrypting the mail store once" in log("b"), log("b")[-600:])
+        check("it never tries its key on that store before", "hmac check failed" not in log("b"), log("b")[:600])
+        check("a new store needs no such step", "encrypting the mail store" not in log("a"))
         arrives("b", "dm to the old node")
         sent("b", "alice", "dm from the upgraded node")
         arrives("a", "dm from the upgraded node")

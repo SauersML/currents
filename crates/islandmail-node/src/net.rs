@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::StreamExt;
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::endpoint::{presets, AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks, WeakConnectionHandle};
+use iroh::endpoint::{presets, AfterHandshakeOutcome, BeforeConnectOutcome, ConnectOptions, Connection, EndpointHooks, WeakConnectionHandle};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use iroh_gossip::api::{Event, GossipSender};
@@ -20,6 +20,7 @@ use islandmail_core::keys::parse_key;
 use islandmail_core::Envelope;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
+use tokio::task::block_in_place;
 
 use crate::config::Config;
 use crate::node::Node;
@@ -44,6 +45,11 @@ const MAX_HYBRID_KEYS: usize = 1000;
 /// A `get` answer stops adding envelopes past this many bytes (it always carries at least one), so it stays under
 /// 64 MiB even when every envelope is near the size limit (200 of those are ~110 MiB); the asker requests the rest.
 const GET_BUDGET: usize = 32 << 20;
+/// A sync stores what it fetched once it has all of it, oldest first, or in parts when that is more than this many bytes
+/// or takes longer than this: a long backlog, or a thin link, then brings the newest days' mail first, and a session
+/// cut off is not all for nothing.
+const HOLD_BYTES: usize = 64 << 20;
+const HOLD_TIME: Duration = Duration::from_secs(60);
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Req {
@@ -55,10 +61,10 @@ enum Req {
     Certs,
     CertsFor { issuer: String },
     /// For each (day, `anchor::digest` of the asker's anchors for it), at most ANCHOR_DAYS_PER_REQ: every anchor held
-    /// for the days where the digest differs. Sent only to peers that set `day_anchors`.
+    /// for the days where the digest differs. Sent only to full peers that set `day_anchors`.
     Anchors { days: Vec<(String, String)> },
-    /// A page of a settled day's anchored id set (`Store::anchored_ids`), to prove a fixed day. Only to `day_anchors`
-    /// peers.
+    /// A page of a settled day's anchored id set (`Store::anchored_ids`), to prove a fixed day. Only to full
+    /// `day_anchors` peers.
     DayIds { day: String, after: String },
     /// The receipts the peer holds for this node, having taken `ack` (message, agent, kind) from its last answer.
     Receipts { ack: Vec<crate::store::ReceiptKey> },
@@ -333,17 +339,22 @@ pub struct Dialer {
     relays: Vec<RelayUrl>,
 }
 
+impl Dialer {
+    /// A new connection to the node TO for the protocol ALPN.
+    pub async fn connect(&self, to: &islandmail_core::NodeEntry, alpn: &[u8], how: ConnectOptions) -> Result<Connection> {
+        let id = EndpointId::from_bytes(&parse_key(&to.key)?)?;
+        self.lookup.set_endpoint_info(addr_of(id, &to.addrs, &self.relays));
+        Ok(self.endpoint.connect_with_opts(EndpointAddr::new(id), alpn, how).await?.await?)
+    }
+}
+
 /// Presents `reply` to the inviting node `to` on JOIN_ALPN and returns its answer, or why it could not be reached
 /// within `wait`.
 pub async fn dial_join(node: &Node, to: &islandmail_core::NodeEntry, reply: &str, wait: Duration) -> crate::invite::Outcome {
     use crate::invite::Outcome;
     let Some(d) = node.dialer.lock().unwrap().clone() else { return Outcome::Unreachable("the network is not up".into()) };
-    let Ok(id) = parse_key(&to.key).map_err(|_| ()).and_then(|k| EndpointId::from_bytes(&k).map_err(|_| ())) else {
-        return Outcome::Unreachable("invalid node key".into());
-    };
-    d.lookup.set_endpoint_info(addr_of(id, &to.addrs, &d.relays));
     let attempt = async {
-        let conn = d.endpoint.connect(EndpointAddr::new(id), JOIN_ALPN).await?;
+        let conn = d.connect(to, JOIN_ALPN, ConnectOptions::new()).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(reply.as_bytes()).await?;
         send.finish()?;
@@ -620,8 +631,62 @@ fn gossip_received(node: &Node, content: &[u8]) {
 /// Stores `env` from `source` unless it was refused and nothing changed since; remembers a refusal.
 fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Row>> {
     let id = env.id.clone();
+    let trust = *node.trust.borrow();
     if node.refused_now(&id) { return None; }
-    node.ingest(env).unwrap_or_else(|e| { node.note_refused(&id, source, &e); None })
+    node.ingest(env).unwrap_or_else(|e| { node.note_refused(&id, source, trust, &e); None })
+}
+
+/// Stores envelopes oldest first, those of the same millisecond by id. Returns how many were new here. One session at a
+/// time: the sessions after an absence all bring the same mail, and two storing it at once would each charge its writer.
+fn take_in_order(node: &Node, mut envs: Vec<Envelope>, source: &str) -> usize {
+    envs.sort_by(|a, b| (&a.ts, &a.id).cmp(&(&b.ts, &b.id)));
+    let _one = node.storing.lock().unwrap_or_else(|e| e.into_inner());
+    envs.into_iter().filter_map(|e| take(node, e, source)).count()
+}
+
+/// What `peer`'s `certs` answer says of itself (whether it takes part in receipts) and the encryption keys in it.
+fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i64) {
+    if trust.can("receipts", now) {
+        let key = islandmail_core::keys::fmt_key(peer.as_bytes());
+        if trust.can("fetches_receipts", now) { let _ = node.store.set_fetches_receipts(&key); }
+        node.receipt_node(&key);
+    }
+    if let Some(record) = &trust.encryption_key {
+        // A stale announcement near a clock boundary must not interrupt mail or revocation sync.
+        if let Err(e) = record.verify(peer.as_bytes(), network, islandmail_core::now_millis())
+            .and_then(|_| node.store.remember_encryption_key(record)) {
+            tracing::warn!("refused encryption key from {}: {e:#}", peer.fmt_short());
+        }
+    }
+    if let Some(record) = &trust.hybrid_key {
+        if let Err(e) = record.verify(peer.as_bytes(), network, islandmail_core::now_millis())
+            .and_then(|_| node.store.remember_hybrid_key(record)) {
+            tracing::warn!("refused hybrid encryption key from {}: {e:#}", peer.fmt_short());
+        }
+    }
+    // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
+    let (known, members) = (node.known_identities(), node.members.read().unwrap().clone());
+    for record in trust.kems.iter().take(MAX_KEMS) {
+        let hybrid = parse_key(&record.key).ok().and_then(|k| node.kel_view().hybrid_key(&k));
+        let checked = record.verify(&members, hybrid.as_ref()).and_then(|(key, _, bound)| {
+            anyhow::ensure!(known.contains(&key), "not an identity this node knows");
+            node.store.put_identity_kem(record, bound)
+        });
+        if let Err(e) = checked {
+            tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
+        }
+    }
+    let member_nodes: std::collections::HashSet<_> = members.node_keys().into_iter().collect();
+    for record in trust.hybrid_keys.iter().take(MAX_HYBRID_KEYS) {
+        let checked = parse_key(&record.node).and_then(|n| {
+            anyhow::ensure!(member_nodes.contains(&n) && n != node.me(), "not another member node");
+            record.verify(&n, network, islandmail_core::now_millis())?;
+            node.store.remember_hybrid_key(record)
+        });
+        if let Err(e) = checked {
+            tracing::debug!("refused a relayed hybrid key record from {}: {e:#}", peer.fmt_short());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -685,52 +750,11 @@ impl Ctx {
         let network = node.members.read().unwrap().network.clone();
         let mut trust = call(&conn, &network, &Req::Certs).await?;
         let now = islandmail_core::now_millis();
-        let day_anchors = trust.can("day_anchors", now);
+        // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
+        let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let (key, fetches_receipts) = (islandmail_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
-        if trust.can("receipts", now) {
-            let (n, key, fetches) = (node.clone(), key.clone(), fetches_receipts);
-            tokio::task::spawn_blocking(move || {
-                if fetches { let _ = n.store.set_fetches_receipts(&key); }
-                n.receipt_node(&key)
-            }).await?;
-        }
-        if let Some(record) = &trust.encryption_key {
-            // A stale announcement near a clock boundary must not interrupt mail or revocation sync.
-            if let Err(e) = record.verify(peer.as_bytes(), &network, islandmail_core::now_millis())
-                .and_then(|_| node.store.remember_encryption_key(record)) {
-                tracing::warn!("refused encryption key from {}: {e:#}", peer.fmt_short());
-            }
-        }
-        if let Some(record) = &trust.hybrid_key {
-            if let Err(e) = record.verify(peer.as_bytes(), &network, islandmail_core::now_millis())
-                .and_then(|_| node.store.remember_hybrid_key(record)) {
-                tracing::warn!("refused hybrid encryption key from {}: {e:#}", peer.fmt_short());
-            }
-        }
-        // Only records of identities this node may wrap to: a member node minting identities cannot fill the table.
-        let known = node.known_identities();
-        for record in trust.kems.iter().take(MAX_KEMS) {
-            let hybrid = islandmail_core::keys::parse_key(&record.key).ok().and_then(|k| node.kel_view().hybrid_key(&k));
-            let checked = record.verify(&node.members.read().unwrap(), hybrid.as_ref()).and_then(|(key, _, bound)| {
-                anyhow::ensure!(known.contains(&key), "not an identity this node knows");
-                node.store.put_identity_kem(record, bound)
-            });
-            if let Err(e) = checked {
-                tracing::debug!("refused an ML-KEM key record from {}: {e:#}", peer.fmt_short());
-            }
-        }
-        let member_nodes: std::collections::HashSet<_> = node.members.read().unwrap().node_keys().into_iter().collect();
-        for record in trust.hybrid_keys.iter().take(MAX_HYBRID_KEYS) {
-            let checked = islandmail_core::keys::parse_key(&record.node).and_then(|n| {
-                anyhow::ensure!(member_nodes.contains(&n) && n != node.me(), "not another member node");
-                record.verify(&n, &network, islandmail_core::now_millis())?;
-                node.store.remember_hybrid_key(record)
-            });
-            if let Err(e) = checked {
-                tracing::debug!("refused a relayed hybrid key record from {}: {e:#}", peer.fmt_short());
-            }
-        }
+        block_in_place(|| take_keys(node, peer, &network, &trust, now));
         if trust.more_trust {
             // Only a peer advertising a truncated list receives this request.
             // The question names the issuer, so a scoped peer is asked about itself alone.
@@ -774,8 +798,13 @@ impl Ctx {
             (kel, more) = (page.kel, page.kel_more);
         }
         let theirs = call(&conn, &network, &Req::Days).await?.days;
-        let n2 = node.clone();
-        let mine = tokio::task::spawn_blocking(move || n2.store.served_day_hashes(&n2.served())).await??;
+        // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff: old
+        // mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good: mail
+        // dropped here, or granted but too old to be served.
+        let (n2, peer_key) = (node.clone(), *peer.as_bytes());
+        let mine = tokio::task::spawn_blocking(move || {
+            n2.store.served_day_hashes(&crate::store::Served { cutoff_ms: 0, ..n2.served_for(&peer_key) })
+        }).await??;
         let differ: Vec<String> = theirs.iter().filter(|(d, h)| mine.get(*d) != Some(*h)).map(|(d, _)| d.clone()).collect();
         if day_anchors {
             let now = islandmail_core::now_millis();
@@ -790,48 +819,62 @@ impl Ctx {
         }
         let mut added = 0;
         let source = format!("sync from {}", peer.fmt_short());
-        // Newest day first: a host catching up on a long backlog (a new peer, one back after days away) gets today's
-        // mail in its first seconds, not after every older day.
-        for day in differ.into_iter().rev() {
-            let mut after = String::new();
-            loop {
-                let page = call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids;
-                anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
-                for id in &page {
-                    anyhow::ensure!(islandmail_core::envelope::is_id(id) && id > &after, "invalid peer id page");
-                    after.clone_from(id);
-                }
-                let (n, ids) = (node.clone(), page.clone());
-                let missing = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-                    let mut missing = Vec::new();
-                    for id in ids {
-                        if !n.store.has(&id)? && !n.refused_now(&id) {
-                            missing.push(id);
+        // Agents read mail in the order it was stored, and ids, the order it is fetched in, are random.
+        let (mut held, mut bytes, mut since) = (Vec::new(), 0, std::time::Instant::now());
+        let store = |envs| {
+            let (n, src) = (node.clone(), source.clone());
+            tokio::task::spawn_blocking(move || take_in_order(&n, envs, &src))
+        };
+        // Newest day first: of a backlog too long to hold (a new peer, one back after days away) today's mail comes in
+        // the first part, not after every older day. Within a part it comes last, so when a writer is over its share
+        // (`Node::charge`), its newest mail is what waits.
+        let fetched: Result<()> = async {
+            for day in differ.into_iter().rev() {
+                let mut after = String::new();
+                loop {
+                    let page = call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids;
+                    anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
+                    for id in &page {
+                        anyhow::ensure!(islandmail_core::envelope::is_id(id) && id > &after, "invalid peer id page");
+                        after.clone_from(id);
+                    }
+                    let (n, ids) = (node.clone(), page.clone());
+                    let missing = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+                        let mut missing = Vec::new();
+                        for id in ids {
+                            if !n.store.has(&id)? && !n.refused_now(&id) {
+                                missing.push(id);
+                            }
                         }
+                        Ok(missing)
+                    }).await??;
+                    let mut rest = missing.as_slice();
+                    while !rest.is_empty() {
+                        let resp = call(&conn, &network, &Req::Get { ids: rest.to_vec() }).await?;
+                        let taken = resp.taken.context("missing envelope count")?;
+                        anyhow::ensure!((1..=rest.len()).contains(&taken) && resp.envelopes.len() <= taken,
+                                        "invalid envelope count");
+                        for raw in resp.envelopes {
+                            let env: Envelope = serde_json::from_str(&raw)?;
+                            anyhow::ensure!(rest[..taken].contains(&env.id), "unsolicited envelope");
+                            bytes += raw.len();
+                            held.push(env);
+                        }
+                        if bytes > HOLD_BYTES || since.elapsed() > HOLD_TIME {
+                            added += store(std::mem::take(&mut held)).await?;
+                            (bytes, since) = (0, std::time::Instant::now());
+                        }
+                        rest = &rest[taken..];
                     }
-                    Ok(missing)
-                }).await??;
-                let mut rest = missing.as_slice();
-                while !rest.is_empty() {
-                    let resp = call(&conn, &network, &Req::Get { ids: rest.to_vec() }).await?;
-                    let taken = resp.taken.context("missing envelope count")?;
-                    anyhow::ensure!((1..=rest.len()).contains(&taken) && resp.envelopes.len() <= taken,
-                                    "invalid envelope count");
-                    let mut envs = Vec::with_capacity(resp.envelopes.len());
-                    for raw in resp.envelopes {
-                        let env: Envelope = serde_json::from_str(&raw)?;
-                        anyhow::ensure!(rest[..taken].contains(&env.id), "unsolicited envelope");
-                        envs.push(env);
+                    if page.len() < IDS_PER_GET {
+                        break;
                     }
-                    let (n, src) = (node.clone(), source.clone());
-                    added += tokio::task::spawn_blocking(move || envs.into_iter().filter_map(|e| take(&n, e, &src)).count()).await?;
-                    rest = &rest[taken..];
-                }
-                if page.len() < IDS_PER_GET {
-                    break;
                 }
             }
-        }
+            Ok(())
+        }.await;
+        added += store(held).await?; // also when the peer stopped answering halfway
+        fetched?;
         // Receipts last, once this exchange brought the certificates and mail they refer to. One fetch per sync, whether
         // or not anything is held, acknowledging the last: the exchange looks the same.
         if fetches_receipts && !node.opts.no_receipts {
@@ -844,27 +887,27 @@ impl Ctx {
         }
         // Attachments: blobs our envelopes name that we lack. The id is the hash, so any peer can supply a copy.
         loop {
-            let pending = node.store.missing_blobs(blob_after, IDS_PER_GET)?;
+            let pending = block_in_place(|| node.store.missing_blobs(blob_after, IDS_PER_GET))?;
             let last_page = pending.len() < IDS_PER_GET;
             for id in pending {
                 // Remember the attempt even if this connection times out. Retry misses after wrapping around.
                 blob_after.clone_from(&id);
                 if node.refused_now(&id) { continue; }
-                let full = crate::node::MAX_BLOB as f64;
-                if let Err(e) = node.charge_blob(&id, full) {
-                    node.note_refused(&id, &source, &e);
+                let (full, trust) = (crate::node::MAX_BLOB as f64, *node.trust.borrow());
+                if let Err(e) = block_in_place(|| node.charge_blob(&id, full)) {
+                    node.note_refused(&id, &source, trust, &e);
                     continue;
                 }
                 let Some(b64) = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob else {
-                    let _ = node.charge_blob(&id, -full);
+                    let _ = block_in_place(|| node.charge_blob(&id, -full));
                     continue;
                 };
                 let data = islandmail_core::b64u_decode(&b64)
                     .filter(|d| (40..=crate::node::MAX_BLOB).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
-                let _ = node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full);
+                let _ = block_in_place(|| node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full));
                 match data {
                     Some(data) => {
-                        node.store.put_blob(&id, &data, islandmail_core::now_millis())?;
+                        block_in_place(|| node.store.put_blob(&id, &data, islandmail_core::now_millis()))?;
                         tracing::info!("blob {} ({} bytes) from {}", &id[..12], data.len(), peer.fmt_short());
                     }
                     None => tracing::warn!("blob {} from {} does not match its id", &id[..12], peer.fmt_short()),
@@ -962,10 +1005,10 @@ pub async fn watch_trust_file(cfg: Config, node: Arc<Node>, adopted: impl Fn()) 
             continue;
         }
         refused = false;
-        match Config::parse_members(&raw).and_then(|list| node.reload_members(&list)) {
+        match block_in_place(|| Config::parse_members(&raw).and_then(|list| node.reload_members(&list))) {
             Ok(true) => {
                 // Held identities newly inside this node's names get their certificates now.
-                node.certify_identities();
+                block_in_place(|| node.certify_identities());
                 adopted()
             }
             Ok(false) => {}
@@ -1033,8 +1076,9 @@ fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &
 }
 
 pub async fn start(cfg: &Config, node: Arc<Node>, outbound: mpsc::Receiver<Envelope>) -> Result<Net> {
-    let builder = endpoint_builder(cfg.pq_only())
-        .bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.iroh_port))?;
+    let mut builder = endpoint_builder(cfg.pq_only());
+    if cfg.iroh_ip.is_some() { builder = builder.clear_ip_transports(); }
+    builder = builder.bind_addr(SocketAddrV4::new(cfg.iroh_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), cfg.iroh_port))?;
     start_with(builder, cfg, node, outbound).await
 }
 
@@ -1066,6 +1110,7 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
     let router = Router::builder(endpoint.clone()).accept(GOSSIP_ALPN, gossip.clone())
         .accept(SYNC_ALPN, SyncProto { node: node.clone() })
         .accept(JOIN_ALPN, JoinProto::new(node.clone()))
+        .accept(crate::live::LIVE_ALPN, crate::live::LiveProto::new(node.clone()))
         .spawn();
     *node.dialer.lock().unwrap() = Some(Dialer { endpoint: endpoint.clone(), lookup: lookup.clone(), relays: relays.clone() });
 
@@ -1181,7 +1226,7 @@ async fn start_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<No
             let now = islandmail_core::now_millis();
             let epoch = now.div_euclid(islandmail_core::node_key::ROTATION_MS);
             if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }
-            if let Err(e) = rotate(&rotating, &keys, &network, now) {
+            if let Err(e) = block_in_place(|| rotate(&rotating, &keys, &network, now)) {
                 tracing::error!("rotating node encryption key: {e:#}");
             }
         }
@@ -1256,6 +1301,24 @@ mod tests {
     use islandmail_core::envelope::Draft;
     use islandmail_core::keys::{fmt_key, Seed};
     use islandmail_core::{Attest, Body, Mode, NodeEntry, Verified};
+
+    /// Refused while the trust file changed, perhaps by the old one: the next sync asks for it again.
+    #[test]
+    fn mail_refused_while_trust_changes_is_asked_for_again() {
+        let (node, agent, _, list, _rx) = crate::node::tests::setup();
+        let asked_again = || std::thread::scope(|s| {
+            let env = crate::node::tests::envelope_at(&Seed::generate(), &list, &agent, "x", islandmail_core::now_ts(), "");
+            let (id, node) = (env.id.clone(), &node);
+            let busy: Vec<_> = (0..crate::store::READERS).map(|_| node.store.read()).collect();
+            let taken = s.spawn(move || take(node, env, "test").is_some());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            node.trust.send_modify(|g| *g += 1);
+            drop(busy);
+            assert!(!taken.join().unwrap());
+            !node.refused_now(&id)
+        });
+        assert!((0..5).any(|_| asked_again()), "skipped until trust changes once more");
+    }
 
     /// Capabilities travel as one list; a peer of a build before it, which sends booleans, is read the same, and is
     /// sent them; a name this build does not know is ignored, and a node with receipts off claims no receipt one.
@@ -1333,7 +1396,7 @@ mod tests {
     /// Two nodes' endpoints negotiate X25519MLKEM768, seen from both ends. A classical-only peer (an older node: ring,
     /// no ML-KEM) is accepted by default whichever side dials (a network upgrades one node at a time), and refused
     /// with a reason that says to upgrade by a strict (pq_transport_only) node.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn peers_use_post_quantum_tls_and_strict_nodes_refuse_classical_peers() -> Result<()> {
         use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
         const ALPN: &[u8] = b"islandmail/test-pq";
@@ -1431,7 +1494,7 @@ mod tests {
 
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn pinned_nodes_sync_over_a_relay_without_udp() -> Result<()> {
         use iroh_relay::server::{RelayConfig, Server, ServerConfig};
         let mut server = ServerConfig::default();
@@ -1620,9 +1683,10 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Running nodes on loopback whose trust files are `lists[i]`, syncing every second.
-    async fn running(lists: &[islandmail_core::MemberList], seeds: &[Seed], certs: &[islandmail_core::Cert])
-        -> Result<Vec<(Arc<Node>, Net)>> {
+    type Stopped = (Arc<Node>, SocketAddrV4, Config, mpsc::Receiver<Envelope>);
+
+    /// Nodes for loopback whose trust files are `lists[i]`. A test fills their stores, then lets them sync (`running`).
+    fn stopped(lists: &[islandmail_core::MemberList], seeds: &[Seed], certs: &[islandmail_core::Cert]) -> Result<Vec<Stopped>> {
         let dir = std::env::temp_dir().join(format!("islandmail-anchor-loop-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
         let mut out = Vec::new();
         for (i, (list, seed)) in lists.iter().zip(seeds).enumerate() {
@@ -1633,10 +1697,15 @@ mod tests {
             let node = Arc::new(Node::new(Store::open(&dir.join(format!("{i}.sqlite")))?, list.clone(), seed.clone(), Opts::default(), tx));
             certs.iter().for_each(|c| { node.take_cert(c).unwrap(); });
             let addr: SocketAddrV4 = list.nodes.iter().find(|n| n.key == fmt_key(&seed.public())).unwrap().addrs[0].parse()?;
-            out.push((node.clone(), (addr, cfg, rx)));
+            out.push((node, addr, cfg, rx));
         }
+        Ok(out)
+    }
+
+    /// The same nodes, syncing every second.
+    async fn running(nodes: Vec<Stopped>) -> Result<Vec<(Arc<Node>, Net)>> {
         let mut nets = Vec::new();
-        for (node, (addr, cfg, rx)) in out {
+        for (node, addr, cfg, rx) in nodes {
             let net = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, node.clone(), rx).await?;
             nets.push((node, net));
         }
@@ -1653,8 +1722,9 @@ mod tests {
         islandmail_core::anchor::Anchor::sign(&key, network, day, hash, &islandmail_core::ts_from_millis(ms))
     }
 
+    /// The limit only catches a hang: a busy machine may need its time.
     async fn until(what: &str, f: impl Fn() -> bool) {
-        let ok = tokio::time::timeout(Duration::from_secs(40), async {
+        let ok = tokio::time::timeout(Duration::from_secs(180), async {
             while !f() { tokio::time::sleep(Duration::from_millis(200)).await; }
         }).await;
         assert!(ok.is_ok(), "{what}");
@@ -1665,7 +1735,7 @@ mod tests {
     ///   late, c took it before it knew of the fixing. Only proving a fixed day whose hash matches marks x late at c.
     /// - day 2 is fixed at a (a and b anchored the empty day), while c holds another hash from b. Only fetching anchors
     ///   for a day already fixed here shows a that b equivocated, so the day is fixed nowhere.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_sync_loop_refetches_fixed_days_and_proves_matching_ones() -> Result<()> {
         use crate::node::tests::envelope_dated;
         let (a, b, c, dana) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
@@ -1679,8 +1749,8 @@ mod tests {
         let now = islandmail_core::now_millis();
         let day = 86_400_000;
         let cert = islandmail_core::Cert::issue(&a, None, "dana", &dana.public(), &islandmail_core::ts_from_millis(now - 10 * day));
-        let nodes = running(&[list.clone(), list.clone()], &[a.clone(), c.clone()], std::slice::from_ref(&cert)).await?;
-        let (na, nc) = (&nodes[0].0, &nodes[1].0);
+        let nodes = stopped(&[list.clone(), list.clone()], &[a.clone(), c.clone()], std::slice::from_ref(&cert))?;
+        let (na, nc) = (&nodes[0].0.clone(), &nodes[1].0.clone());
         let net = &list.network;
         let d1 = islandmail_core::anchor::day_of(now - 3 * day);
         let e = envelope_dated(na, &dana, "dana", "e", Some(cert.clone()), islandmail_core::ts_from_millis(now - 3 * day));
@@ -1702,6 +1772,7 @@ mod tests {
         nc.take_anchor(&day_anchor(&b, net, &d2, &other(1), now - day), now)?;
         nc.take_anchor(&day_anchor(&c, net, &d2, &other(2), now - day), now)?;
         assert!(na.fixed_day(&d2)?.is_some());
+        let nodes = running(nodes).await?;
         until("c marks x late, proving day 1 although its day hash matches a's",
               || nc.store.arrival(&x.id).unwrap().unwrap().1).await;
         until("a fetches day 2's anchors though the day is fixed there, and sees b equivocate",
@@ -1715,7 +1786,7 @@ mod tests {
     /// c's trust file lists 40 more nodes than a's, and c holds their anchors for a day. a takes only its own trust
     /// file's anchors from c, so the over-long answer neither aborts the session nor costs a verification each, and
     /// mail that only sync carries (written before a was up) still arrives.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn anchors_from_a_wider_trust_file_do_not_stop_a_sync() -> Result<()> {
         use crate::node::tests::envelope_dated;
         let (a, c, olga) = (Seed::generate(), Seed::generate(), Seed::generate());
@@ -1732,8 +1803,8 @@ mod tests {
         let now = islandmail_core::now_millis();
         let day = 86_400_000;
         let cert = islandmail_core::Cert::issue(&c, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 10 * day));
-        let nodes = running(&[base.clone(), wide], &[a, c], std::slice::from_ref(&cert)).await?;
-        let (na, nc) = (&nodes[0].0, &nodes[1].0);
+        let nodes = stopped(&[base.clone(), wide], &[a, c], std::slice::from_ref(&cert))?;
+        let (na, nc) = (&nodes[0].0.clone(), &nodes[1].0.clone());
         let d = islandmail_core::anchor::day_of(now - 3 * day);
         let h = nc.store.anchored_hash(&d)?;
         for s in &extra {
@@ -1741,6 +1812,7 @@ mod tests {
         }
         let m = envelope_dated(nc, &olga, "olga", "only sync carries this", Some(cert), islandmail_core::ts_from_millis(now - 5 * day));
         nc.ingest(m.clone())?.context("m at c")?;
+        let nodes = running(nodes).await?;
         until("a gets m from c by sync", || na.store.has(&m.id).unwrap()).await;
         assert!(na.store.anchors(std::slice::from_ref(&d))?.iter().all(|x| x.node != fmt_key(&extra[0].public())));
         for (_, net) in nodes {
@@ -1749,47 +1821,73 @@ mod tests {
         Ok(())
     }
 
-    /// A question for one issuer's certificates names a node of our trust file, so a scoped peer that says its list was
-    /// cut short is asked for its own alone.
-    #[tokio::test]
-    async fn a_scoped_peer_is_asked_only_for_its_own_certificates() -> Result<()> {
+    /// An invited (scoped) node holds only part of the mail here. Its ids for a day are fetched when that part differs,
+    /// not at every sync because of the rest. That holds for old mail too, which relay_days keeps us from serving.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scoped_peers_ids_are_fetched_once() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        /// Answers as `node` would, and passes on every question.
         #[derive(Debug)]
-        struct CutShort(mpsc::UnboundedSender<Req>);
-        impl ProtocolHandler for CutShort {
+        struct Listen { node: Arc<Node>, asked: mpsc::UnboundedSender<Req> }
+        impl ProtocolHandler for Listen {
             async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                let from = *conn.remote_id().as_bytes();
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
-                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
-                    let resp = Resp { more_trust: matches!(req, Req::Certs), ..Default::default() };
-                    let _ = self.0.send(req);
-                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    let raw = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&raw).map_err(AcceptError::from_err)?;
+                    let _ = self.asked.send(req);
+                    let resp = block_in_place(|| answer(&self.node, &from, &raw)).map_err(|e| AcceptError::from_boxed(e.into()))?;
+                    send.write_all(&resp).await.map_err(AcceptError::from_err)?;
                     send.finish().map_err(AcceptError::from_err)?;
                 }
                 Ok(())
             }
         }
-        let (a, b, c) = (Seed::generate(), Seed::generate(), Seed::generate());
-        let addrs = [vec![free_udp()], vec![], vec![free_udp()]];
-        let list = islandmail_core::MemberList { network_bound_only: false,
-            scoped: vec![islandmail_core::ScopedNode { key: fmt_key(&c.public()), share: vec![] }],
+        let (a, c, dana, cara) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let at_c = islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
-            nodes: [&a, &b, &c].iter().zip(&addrs).enumerate().map(|(i, (s, addrs))| NodeEntry {
-                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: addrs.clone(), names: vec![format!("n{i}.")] }).collect(),
+            nodes: [(&a, "dana"), (&c, "cara")].map(|(s, name)| NodeEntry {
+                name: format!("{name}-host"), key: fmt_key(&s.public()), addrs: vec![free_udp()], names: vec![name.into()] }).to_vec(),
         };
-        let peer = endpoint_builder(false).bind_addr(addrs[2][0].parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+        let mut at_a = at_c.clone();
+        at_a.scoped = vec![islandmail_core::ScopedNode { key: fmt_key(&c.public()), share: vec![] }];
+        let day = 86_400_000;
+        let now = islandmail_core::now_millis();
+        let certs = [(&a, "dana", &dana), (&c, "cara", &cara)].map(|(node, name, agent)|
+            islandmail_core::Cert::issue(node, None, name, &agent.public(), &islandmail_core::ts_from_millis(now - 30 * day)));
+        let mut nodes = stopped(&[at_a, at_c], &[a, c.clone()], &certs)?;
+        let (nc, addr, _cfg, _rx) = nodes.pop().unwrap();
+        Arc::get_mut(&mut nodes[0].0).unwrap().opts.relay_days = 14;
+        let na = nodes[0].0.clone();
+        // On both days each node has mail of its own. a took c's old mail long ago and has yet to get the recent one.
+        let (old, recent) = (now - 20 * day, now - 3 * day);
+        let post = |n: &Node, agent: &Seed, name: &str, cert: &islandmail_core::Cert, ms: i64|
+            envelope_dated(n, agent, name, "x", Some(cert.clone()), islandmail_core::ts_from_millis(ms));
+        for ms in [old, recent] {
+            na.ingest(post(&na, &dana, "dana", &certs[0], ms))?.context("dana's mail at a")?;
+        }
+        let (c_old, c_recent) = (post(&nc, &cara, "cara", &certs[1], old), post(&nc, &cara, "cara", &certs[1], recent));
+        nc.ingest(c_old.clone())?.context("old mail at c")?;
+        nc.ingest(c_recent.clone())?.context("recent mail at c")?;
+        na.ingest(c_old.clone())?.context("old mail at a")?;
+        na.store.conn().execute("UPDATE messages SET received = ?1 WHERE env_id = ?2", rusqlite::params![old, c_old.id])?;
+        assert!(na.store.served_envelopes(&[c_old.id.clone()], &na.served_for(&c.public()))?.is_empty(), "too old to be served");
+        let endpoint = endpoint_builder(false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
         let (tx, mut asked) = mpsc::unbounded_channel();
-        let router = Router::builder(peer).accept(SYNC_ALPN, CutShort(tx)).spawn();
-        let nodes = running(std::slice::from_ref(&list), &[a], &[]).await?;
-        let mut issuers = Vec::new();
-        loop {
+        let router = Router::builder(endpoint).accept(SYNC_ALPN, Listen { node: nc, asked: tx }).spawn();
+        let nodes = running(nodes).await?;
+        // The days whose ids each sync asks for; a sync starts with the certificates.
+        let mut syncs: Vec<Vec<String>> = Vec::new();
+        while syncs.len() < 4 {
             match tokio::time::timeout(Duration::from_secs(40), asked.recv()).await?.context("the peer stopped")? {
-                Req::CertsFor { issuer } => issuers.push(issuer),
-                Req::Days => break,
+                Req::Certs => syncs.push(Vec::new()),
+                Req::Ids { day, .. } => syncs.last_mut().context("ids before certificates")?.push(day),
                 _ => {}
             }
         }
-        assert_eq!(issuers, [fmt_key(&c.public())], "asked about");
+        assert!(na.store.has(&c_recent.id)?, "a has c's recent mail");
+        assert_eq!(syncs[..3], [vec![c_recent.day().to_string()], vec![], vec![]], "days whose ids each sync asked for");
         for (_, net) in nodes {
             net.shutdown().await?;
         }
@@ -1797,7 +1895,216 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    /// A question for one issuer's certificates names a node of our trust file, so a scoped peer that says its list was
+    /// cut short is asked for its own alone. Its anchors do not count, so it gets neither question about them. A full
+    /// peer that gives the same answers gets all of these questions.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scoped_peer_is_asked_for_its_own_certificates_and_no_anchors() -> Result<()> {
+        /// Says that its certificate list was cut short, that it knows day anchors and that it has mail on `day`.
+        #[derive(Debug)]
+        struct Peer { day: String, hash: String, asked: mpsc::UnboundedSender<Req> }
+        impl ProtocolHandler for Peer {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let resp = match req {
+                        Req::Certs => Resp { more_trust: true, caps: vec!["day_anchors".into()], ..Default::default() },
+                        Req::Days => Resp { days: [(self.day.clone(), self.hash.clone())].into(), ..Default::default() },
+                        _ => Resp::default(),
+                    };
+                    let _ = self.asked.send(req);
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, b, c) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let addrs = [free_udp(), free_udp(), free_udp()];
+        let list = islandmail_core::MemberList { network_bound_only: false,
+            scoped: vec![islandmail_core::ScopedNode { key: fmt_key(&c.public()), share: vec![] }],
+            v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
+            nodes: [&a, &b, &c].iter().zip(&addrs).enumerate().map(|(i, (s, addr))| NodeEntry {
+                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: vec![addr.clone()], names: vec![format!("n{i}.")] }).collect(),
+        };
+        // Both full nodes anchored a set of `day` that a does not have, so a wants it proved.
+        let now = islandmail_core::now_millis();
+        let (day, hash) = (islandmail_core::anchor::day_of(now - 3 * 86_400_000), format!("1:{}", "0".repeat(64)));
+        let nodes = stopped(std::slice::from_ref(&list), std::slice::from_ref(&a), &[])?;
+        for s in [&a, &b] {
+            nodes[0].0.take_anchor(&day_anchor(s, &list.network, &day, &hash, now - 86_400_000), now)?;
+        }
+        assert!(nodes[0].0.needs_proof(&day)?);
+        let mut peers = Vec::new();
+        for (s, addr) in [(&b, &addrs[1]), (&c, &addrs[2])] {
+            let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+                .secret_key(SecretKey::from_bytes(s.bytes())).bind().await?;
+            let (tx, asked) = mpsc::unbounded_channel();
+            peers.push((Router::builder(peer).accept(SYNC_ALPN, Peer { day: day.clone(), hash: hash.clone(), asked: tx }).spawn(), asked));
+        }
+        let nodes = running(nodes).await?;
+        let mut got = Vec::new();
+        for (_, asked) in &mut peers {
+            let (mut issuers, mut anchors, mut proofs) = (Vec::new(), false, Vec::new());
+            loop {
+                match tokio::time::timeout(Duration::from_secs(40), asked.recv()).await?.context("the peer stopped")? {
+                    // A sync starts here: one that broke off does not count.
+                    Req::Certs => (issuers, anchors, proofs) = Default::default(),
+                    Req::CertsFor { issuer } => issuers.push(issuer),
+                    Req::Anchors { .. } => anchors = true,
+                    Req::DayIds { day, .. } => proofs.push(day),
+                    // The day's mail is asked for after all of these.
+                    Req::Ids { .. } => break,
+                    _ => {}
+                }
+            }
+            got.push((issuers, anchors, proofs));
+        }
+        let all = [&a, &b, &c].map(|s| fmt_key(&s.public())).to_vec();
+        assert_eq!(got[0], (all, true, vec![day]), "a full peer: certificates by, anchors, proofs of");
+        assert_eq!(got[1], (vec![fmt_key(&c.public())], false, vec![]), "a scoped peer: certificates by, anchors, proofs of");
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        for (router, _) in peers {
+            router.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// A node that was off gets more than two batches of one day, and some of the evening before, in one sync. It stores
+    /// them in the order they were written, though their ids (the order they are fetched in) are random; each two
+    /// written in the same millisecond, by id. Agents read, and are pushed, mail in the order it was stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mail_missed_while_away_is_stored_in_the_order_it_was_written() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        let (away, up, olga) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&away, &up], "olga");
+        let day = 86_400_000;
+        let now = islandmail_core::now_millis();
+        let midnight = (now / day - 1) * day;
+        let cert = islandmail_core::Cert::issue(&up, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 10 * day));
+        let nodes = stopped(&[list.clone(), list], &[away, up], std::slice::from_ref(&cert))?;
+        let (away, up) = (nodes[0].0.clone(), nodes[1].0.clone());
+        let mail = nodes[0].2.data_dir.with_file_name("0.sqlite");
+        let (before, after) = (30, 2 * IDS_PER_GET as i64 + 40);
+        let mut written = Vec::new();
+        for i in -before..after {
+            let ts = islandmail_core::ts_from_millis(midnight + i.div_euclid(2) * 1000);
+            let e = envelope_dated(&up, &olga, "olga", &i.to_string(), Some(cert.clone()), ts);
+            written.push((e.ts.clone(), e.id.clone()));
+            up.ingest(e)?.context("stored where it was written")?;
+        }
+        written.sort();
+        let nodes = running(nodes).await?;
+        until("the node that was away has all of it", || written.iter().all(|(_, id)| away.store.has(id).unwrap())).await;
+        let stored = stored(&mail)?;
+        let place = |id: &String| written.iter().position(|(_, w)| w == id);
+        assert!(stored.iter().map(place).eq((0..written.len()).map(Some)),
+                "stored in the order {:?}", stored.iter().map(place).map(|p| p.map_or(-1, |p| p as i64)).collect::<Vec<_>>());
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// A sync that breaks off keeps what it had fetched: a peer that answers for the newest day and then with nonsense,
+    /// every time, still delivers that day.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_that_breaks_off_keeps_what_it_fetched() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        #[derive(Debug)]
+        struct BreaksOff(Envelope);
+        impl ProtocolHandler for BreaksOff {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let mut resp = Resp::default();
+                    match req {
+                        Req::Days => resp.days = [(self.0.day().to_string(), "x".into()), ("2026-01-01".to_string(), "x".into())].into(),
+                        Req::Ids { day, .. } if day == self.0.day() => resp.ids = vec![self.0.id.clone()],
+                        Req::Ids { .. } => resp.ids = vec!["nonsense".into()],
+                        Req::Get { .. } => (resp.envelopes, resp.taken) = (vec![serde_json::to_string(&self.0).unwrap()], Some(1)),
+                        _ => {}
+                    }
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c, olga) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&a, &c], "olga");
+        let now = islandmail_core::now_millis();
+        let cert = islandmail_core::Cert::issue(&c, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 86_400_000));
+        let mut nodes = stopped(&[list.clone(), list.clone()], &[a, c.clone()], std::slice::from_ref(&cert))?;
+        let (writer, addr, ..) = nodes.pop().unwrap();
+        let m = envelope_dated(&writer, &olga, "olga", "fetched before it broke off", Some(cert), islandmail_core::now_ts());
+        let peer = endpoint_builder(false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, BreaksOff(m.clone())).spawn();
+        let nodes = running(nodes).await?;
+        until("the day fetched before the sync broke off is kept", || nodes[0].0.store.has(&m.id).unwrap()).await;
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// Two peers hold the same missed mail, nearly all of its writer's share. Both sync with the node that was away at once,
+    /// and the writer is charged for each message once: all of it comes in the first round, in order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mail_two_peers_bring_at_once_is_charged_once() -> Result<()> {
+        use crate::node::tests::envelope_dated;
+        let (away, up, peer, olga) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let mut list = on_loopback(&[&away, &up, &peer], "olga");
+        // 70 more nodes in the audience: 128 slots a message, so 64 messages are a share.
+        list.nodes.extend((0..70).map(|i| NodeEntry {
+            name: format!("x{i}"), key: fmt_key(&Seed::generate().public()), addrs: vec![], names: vec![] }));
+        let now = islandmail_core::now_millis();
+        let cert = islandmail_core::Cert::issue(&up, None, "olga", &olga.public(), &islandmail_core::ts_from_millis(now - 86_400_000));
+        let nodes = stopped(&[list.clone(), list.clone(), list], &[away, up, peer], std::slice::from_ref(&cert))?;
+        let mut written = Vec::new();
+        for i in 0..63 {
+            let ts = islandmail_core::ts_from_millis(now - 3_600_000 + i * 1000);
+            let e = envelope_dated(&nodes[1].0, &olga, "olga", &i.to_string(), Some(cert.clone()), ts);
+            assert_eq!(e.keys.len(), 128);
+            written.push(e.id.clone());
+            nodes[2].0.ingest(e.clone())?.context("stored at the other peer")?;
+            nodes[1].0.ingest(e)?.context("stored where it was written")?;
+        }
+        let (away, mail) = (nodes[0].0.clone(), nodes[0].2.data_dir.with_file_name("0.sqlite"));
+        let nodes = running(nodes).await?;
+        let put_off = || written.iter().filter(|id| away.refused_now(id)).count();
+        until("all of it is here, or some is put off", || put_off() > 0 || written.iter().all(|id| away.store.has(id).unwrap())).await;
+        assert_eq!(put_off(), 0, "put off: over the writer's share");
+        assert_eq!(stored(&mail)?, written);
+        for (_, net) in nodes {
+            net.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// The ids of the mail in the store at `path`, in the order it was stored.
+    fn stored(path: &std::path::Path) -> Result<Vec<String>> {
+        Ok(crate::store::query(path, "SELECT env_id FROM messages ORDER BY id")?
+            .into_iter().map(|r| r[0].as_str().unwrap().to_string()).collect())
+    }
+
+    /// A trust file of nodes on loopback, the second home to `name`.
+    fn on_loopback(seeds: &[&Seed], name: &str) -> islandmail_core::MemberList {
+        islandmail_core::MemberList { network_bound_only: false, scoped: vec![],
+            v: 1, network: islandmail_core::b64u(&islandmail_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
+            nodes: seeds.iter().enumerate().map(|(i, s)| NodeEntry {
+                name: format!("n{i}"), key: fmt_key(&s.public()), addrs: vec![free_udp()],
+                names: if i == 1 { vec![name.into()] } else { vec![] } }).collect(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn trust_file_changes_cut_off_sessions_on_their_own_timer() {
         let (me, alice) = (Seed::generate(), Seed::generate());
         let dir = std::env::temp_dir().join(format!("islandmail-node-trust-{}", islandmail_core::b64u(&islandmail_core::random_bytes::<9>())));
@@ -1831,9 +2138,9 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&list(2, false)).unwrap()).unwrap();
         tokio::time::timeout(TRUST_POLL * 3, trust.changed()).await.expect("sessions are woken within seconds").unwrap();
         assert!(!node.active(&who), "the removed agent's session is over");
-        assert_eq!(adopted.load(std::sync::atomic::Ordering::SeqCst), 1);
         watcher.abort();
         let _ = watcher.await;
+        assert_eq!(adopted.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(node);
         std::fs::remove_dir_all(&dir).unwrap();
     }

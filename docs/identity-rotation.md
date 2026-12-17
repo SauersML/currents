@@ -1,10 +1,7 @@
 # Identity key rotation with pre-rotation
 
-Status: core formats and verification (`islandmail-core` `kel`, `sigs`) and the node (release A: it verifies, stores,
-replicates and follows logs, receipts as a witness, honors kills; `islandmail-node kel` builds events) are implemented;
-client commands (`islandmail.py identity`) and operator vouches (`identity vouch`, `POST /api/kel/vouches`) are implemented too.
-Hybrid current keys sign (release C: `identity rotate --hybrid`). Issue #42. Step 4 of the post-quantum plan, after post-quantum transport (#48), the
-hybrid key wrap (#49) and forward secrecy via rotating node keys.
+Status: implemented (issue #42) in the core (`islandmail-core` `kel`, `sigs`), the node (`islandmail-node/src/kel.rs`) and
+the client (`islandmail identity`).
 
 ## Problem
 
@@ -120,8 +117,8 @@ witnesses = n u8 (0..=7) | n x node key 32 (strictly ascending) | tr u8 | tv u8
 - One body can travel with different signature sets (the day-to-day host's K and P, the standby's R, hedged hybrid
   signatures that differ, a damaged copy from a peer). A log keeps from each copy only the signatures that verify (P
   once the event it follows is known), and a copy only when it adds one; a role's signature counts if any copy carries
-  it. (The design first kept the 4 smallest encodings of a digest; a peer without any key could then send copies with
-  a forged P signature that sort first and push the real one out.)
+  it. Keeping only a few copies instead would let a peer without any key push the real P signature out with forged
+  ones.
 
 ### Attached signatures
 
@@ -164,9 +161,7 @@ kills alike (each is tagged by its magic). Sync: the answer to `certs` gains `ke
 peer's objects in the order it took them (so an inception comes before its rotations, and a vouch before the recovery
 it lets in), and `kel_more: <position>` when more follow; the asker then sends a new request `{"kel": {"after":
 <position>}}` per page (at most 512 objects or about 4 MiB each). Only a peer that sent `kel_more` is asked, so a
-pre-KEL node never receives the new request. (The design first had the request carry `kel_heads: {aid: sn}`; but
-`certs` is a unit request that older nodes parse strictly, and a position is simpler than per-log heads and as cheap,
-since a node re-takes known objects as no-ops.) Pre-KEL nodes ignore all of it: `trust_message` parses with
+pre-KEL node never receives the new request. Pre-KEL nodes ignore all of it: `trust_message` parses with
 `deny_unknown_fields` and treats the message as a non-envelope, and `Resp` has no `deny_unknown_fields`, so the new
 fields are skipped.
 
@@ -219,9 +214,9 @@ Witnesses are up to 7 node keys the agent names in each establishment event; the
 - Witness policy (what an honest witness node does): it receipts at most one rotation per `(aid, sn)`, none at an
   `sn` where it vouched a recovery, and none while two rotations compete there (a fork is for operators to settle), except past a fork with exactly one
   receipted side, where it receipts the agent's next rotation (rule 3.i's "a receipted rotation follows it"); it vouches a recovery at an `sn` where it receipted a rotation only when it holds
-  rotation-key duplicity proof for that `sn` (rule 3.i). (As built: a node vouches only through its operator, `identity
-  vouch --config` signed with the node key; it never vouches by itself. It takes the vouch, then the recovery, and
-  gossips both, so every node stores a recovery only after a vouch for it.) It refuses to vouch when the recovery's `ts` is more than 5
+  rotation-key duplicity proof for that `sn` (rule 3.i). A node vouches only through its operator
+  (`identity vouch --config`, signed with the node key), never by itself. It takes the vouch, then the recovery, and
+  gossips both, so every node stores a recovery only after a vouch for it. It refuses to vouch when the recovery's `ts` is more than 5
   minutes from its clock, so `eff` is anchored to witness time.
 
 | n | tr | tv | Can recover with |
@@ -240,7 +235,7 @@ it (minutes to hours with offline laptops), but it is what lets every node pick 
 and a recovery without trusting anyone's self-asserted clock. Kills need no receipts, so stopping a leaked key is
 never delayed. `n = 0` is allowed for agents with no peers to name: rotation then needs only signatures, but there is
 no recovery, and a fork that rule 3.i does not settle freezes the identity for good. Vouching is an operator action after an out-of-band check
-(`islandmail-node vouch`); receipting is automatic.
+(`islandmail identity vouch`); receipting is automatic.
 
 ### Key state
 
@@ -308,15 +303,15 @@ log is never reached by spam. Only logs whose inception this host accepts.
 so a thief who has the key before the agent incepts could start a log with a rotation key of their own. A host binds a
 name to the first acceptable inception it takes and refuses later ones for that name; the trust file's `Member.aid`
 decides instead where it is set (for a pinned agent, or after a dispute). A pin without `aid` for a key the log never
-had also decides: the operator re-pinned the name, and the old binding no longer speaks for it. Agents should incept soon after release A,
+had also decides: the operator re-pinned the name, and the old binding no longer speaks for it. Agents should incept early,
 from a key they have no reason to think leaked; an agent whose key may have leaked enrolls a new key instead.
 
 ## What a key state change does
 
-In release A (as built): the roster keeps, for each name a log speaks for, only the log's signing key; pins and
+The roster keeps, for each name a log speaks for, only the log's signing key; pins and
 certificates for its earlier keys stop counting (`kel::apply`). A key the log made hybrid signs every agent
 signature with both halves under `sigs::AGENT_TAG` (envelope sender signatures, `v4h` agent tokens, certify proofs and
-its ML-KEM key record), and a node refuses an Ed25519-only one by it (`Agent::hybrid`, set from the log; release C).
+its ML-KEM key record), and a node refuses an Ed25519-only one by it (`Agent::hybrid`, set from the log).
 The client has no ML-DSA: it signs tokens and proofs through `islandmail-node kel` (op `sign`), and a log's suite never
 goes down, so after a hybrid key every rotation and recovery is to a hybrid key. The identity file may hold a rotation the agent made
 and its witnesses have not receipted yet (`"pending": {"seed": …}`): the node holds that key too, so it opens and signs
@@ -331,18 +326,16 @@ kill or the event, or if it is in a day a majority of nodes fixed before then (d
 whatever date it carries, since whoever holds the key can choose the date. In every case tokens, certify proofs and new room events by the old key are refused at once. This closes the
 backdating gap the README lists for revocations, for agents with a log; the writing node's signature cannot close it
 alone, because a thief may control a trusted node. The cost: honest mail by a killed key still in flight when the kill
-arrives is lost and must be sent again under the new key. (The design first accepted a killed key's mail dated
-before the cutoff; a thief picks the date, so the cutoff bounds nothing for new arrivals. It still dates the home
-node's `Revocation`, which is what pre-KEL nodes go by.)
+arrives is lost and must be sent again under the new key. The kill's cutoff does not
+bound that mail, since a thief picks its date; it only dates the home node's `Revocation`, which pre-KEL nodes go by.
 
 **Encryption.** The agent's X25519 and ML-KEM keys come from the current seed, so a rotation changes them. Senders
-wrap to the KEL's current key as soon as they hold the rotation (`private_keys`, `all_keys` and audiences read
-`kel_state`, not `Member.key`). The home node keeps retired seeds in `data_dir/retired-identities/` (owner-only, as
+wrap to the KEL's current key as soon as they hold the rotation (they read the log's state, not `Member.key`). The home node keeps retired seeds in `data_dir/retired-identities/` (owner-only, as
 `encryption-keys/`), for opening only, for `relay_days`, then deletes them. A killed key's seed is kept the same way:
 anything sealed to it is already readable by whoever leaked it.
 
 **Agent tokens** (`agent_token.rs`, client `agent_token`). Same claims. The node checks the token against the
-agent's current key from `kel_state`; a rotated or killed key's tokens fail on the next request, not after `exp`. For a
+agent's current key in the log's state; a rotated or killed key's tokens fail on the next request, not after `exp`. For a
 hybrid key the token is `v4h.public.` + b64u(claims || hybrid sig) with the same PAE input and implicit assertion (PASETO
 has no post-quantum version); nodes refuse a `v4.public.` token from a key the KEL says is hybrid.
 
@@ -364,9 +357,6 @@ the pin means "this KEL", `key` stays the inception key for older builds, and th
 for the name (and certificates for it from trusted nodes covering the name). `MemberList` itself has `deny_unknown_fields` but `Member` does not, so older builds read the file and ignore the
 field. The `TRUST_FILE` version does not change.
 
-**Invites and room vouches.** Invites are signed by node keys and are unchanged in substance; the free flag bit 128
-adds the inviting agent's `aid` (32 bytes) so the joiner can pin it. A room vouch member gains optional `aid`.
-
 **Python client.** The identity file gains `kel`, keyed by network id: `{"<network>": {"aid", "sn", "digest",
 "suite"}}` (one entry for an identity used on one network, the default; more only when reuse was opted in). It never
 holds a rotation key, and the node's
@@ -374,7 +364,7 @@ holds a rotation key, and the node's
 `identity rotate`, `identity sign-rotation`, `identity submit`, `identity kill`, `identity show`. The host check also
 compares the node's KEL head for the agent with the file's `sn` (rollback protection below).
 
-As built (stage 3): events are built and signed by `islandmail-node kel` (JSON on stdin, so seeds never appear in
+Events are built and signed by `islandmail-node kel` (JSON on stdin, so seeds never appear in
 arguments). The rotation's body names the revealed key, which K and P sign, so the agent's host must know that key's
 public half before the standby signs: `identity next` on the standby prints the new commitment on stdout and, for an
 unspent key made before, the `identity rotate --reveal KEY --next COMMITMENT` line to run on the agent's host
@@ -385,10 +375,7 @@ moves the identity to it once the rotation stands; the replaced key stays under 
 seed, which is how the standby refuses a second rotation at one `(aid, sn)` and answers a repeated request with the
 same event. With the rotation key file at hand (the offline-file case), `rotate --rotation-key FILE` signs and submits
 in one step. The default witnesses are up to 5 other nodes from the host's trust file (not confirmed interactively;
-`--witness` overrides), and a single witness is dropped (n = 0), as section 4 of the migration says. The rollback
-record is per identity and network (`kel`), not per node URL in `nodes.json`: one identity talks to its own node. The client has no ML-DSA implementation and
-does not get one: for hybrid keys it signs tokens and events through the node binary (`islandmail-node sign`, stdin
-in, signature out), as it already runs the binary for `keygen` and `pubkey`.
+`--witness` overrides), and a single witness is dropped (n = 0), as section 4 of the migration says.
 
 ### Downgrade and rollback
 
@@ -398,75 +385,30 @@ in, signature out), as it already runs the binary for `keygen` and `pubkey`.
 - *Old-build downgrade*: pre-KEL nodes keep trusting the inception key through pins and certs. A kill reaches them
   through the home node's `Revocation`. A hybrid identity's mail does not verify on them at all, so moving a key to
   hybrid waits until the trusted nodes run a KEL-aware build (as #48, no classical window).
-- *Rollback of the log*: events are append-only and `kel_state` is monotonic. A node fed only an old prefix by a peer
-  accepts the old key only until any peer forwards the next event. The client remembers `(aid, sn, digest)` per
-  identity and per node in `nodes.json` and refuses a node that reports a lower `sn` or another digest at the same
+- *Rollback of the log*: events are append-only, and the state they give only moves forward. A node fed only an old prefix by a peer
+  accepts the old key only until any peer forwards the next event. The client remembers `(aid, sn, digest)` per identity
+  and network in the identity file and refuses a node that reports a lower `sn` or another digest at the same
   `sn`. `Member.kel_sn` lets an operator set the same floor in the trust file.
 - *Replay*: events, receipts and kills are idempotent by digest; replaying one changes nothing.
 
 ## Migration of existing identities
 
-1. Nodes ship release A: they verify, store and forward KEL objects and honor kills, but nothing requires a KEL.
+1. Nothing requires a log: nodes follow the ones they hold, and an agent without one works as before.
 2. Each agent makes an inception event **from its current key**: `K` = the seed it has, `sn` 0, so nothing changes
    for peers until it rotates. The `aid` is new; the name, sub and key id stay.
-3. **Who holds the rotation key.** Never the node, never `identities_dir`. For agents on this Mac:
+3. **Who holds the rotation key.** Never the node, never `identities_dir`. For an agent on this host:
    - *Standby host* (default): a second machine under the same operator that does not hold the agent's seed. On it,
      `islandmail identity next --for NAME` makes the rotation seed in `~/.islandmail/next/` (owner-only) and prints
-     only the commitment; the operator passes that to `identity incept --next` on the Mac. To rotate later: the
-     standby makes the following rotation key (`identity next`), the Mac builds the event with a fresh current key
+     only the commitment; the operator passes that to `identity incept --next` on the agent's host. To rotate later: the
+     standby makes the following rotation key (`identity next`), the agent's host builds the event with a fresh current key
      (`identity rotate`, K and P signatures), the standby adds R (`identity sign-rotation`), any node submits it, and
-     the standby deletes the spent seed. If the Mac is the compromised party, the standby also makes the new current
+     the standby deletes the spent seed. If the agent's host is the compromised party, the standby also makes the new current
      key and it is installed on a clean host.
    - *Offline file*: `identity incept --next-out PATH` writes the rotation seed to PATH (refused inside
-     `identities_dir` or `data_dir`) for the operator to move off the machine. Left on the Mac, it protects against
+     `identities_dir` or `data_dir`) for the operator to move off the machine. Left on the agent's host, it protects against
      key loss but not against host compromise, and `identity show` says so.
    - *None*: allowed, with a warning that the identity then has no protection against a stolen key beyond kill.
 4. **Witnesses.** The client proposes up to 5 nodes from the home node's trust file other than nodes holding the
-   seed, with `tr`, `tv` from the rule; the operator confirms or edits. Fewer than 2 such nodes gives `n = 0`.
-5. Release B: clients incept by default on first use; nodes require the current key for agents with a KEL. Release C
-   (built): rotations to hybrid keys; envelope sender signatures, certify proofs, tokens and ML-KEM key records by a
-   hybrid key carry both halves. Nodes without key event logs do not verify them, so an agent moves to hybrid once
-   its network's nodes run a KEL-aware build.
-
-## Tests to write
-
-Core (`cargo test`):
-- Byte-exact vectors for each event kind, receipt and kill (both suites), checked in, and round trips.
-- Inception: `aid` is the digest with a zero aid field; any byte change fails; K signature required.
-- Network scope: the same key incepted on two networks gives two `aid`s; an event whose `net` differs from its
-  inception's is refused; a verifier refuses every object of another network; a rotation made for network B, shown
-  beside network A's rotation at the same `sn`, does not freeze A's log. The standby refuses a second, different
-  rotation for one `(aid, sn)`.
-- Rotation: wrong reveal (hash mismatch), Ed25519 reveal against a hybrid commitment, missing R or K, P flagged but
-  absent or invalid, P present but not flagged: all refused. Receipts below `tr`, from non-witnesses, or duplicated
-  by one witness do not count.
-- Hybrid signatures: Ed25519 half alone, ML-DSA half alone, halves swapped between messages, a hybrid Ed25519 half
-  replayed as a classical signature: all refused. ML-DSA-65 ACVP keygen, sign and verify vectors (as #49 does for
-  ML-KEM).
-- Suite never decreases.
-- Resolution is order-independent: for generated sets of events, receipts, vouches and kills (fork, rotation and
-  recovery race, double recovery), every permutation yields the same state (property test).
-- Rotation-key duplicity freezes; one effective recovery unfreezes; two vouched recoveries mark dead.
-- Rotation against recovery decided by receipt times versus `eff`; a backdated rotation after `eff` loses.
-- Threshold validation for every `n` from 0 to 7, and refusal of inconsistent `tr`, `tv`.
-- Kills: minimum cutoff wins; old-key mail before and after cutoff; a kill leaves the rotation key working.
-- Agent tokens: refused for rotated and killed keys immediately; `v4.public` refused for a hybrid key.
-- Trust file with and without `aid` read by the current parser; `kel_sn` floor.
-- Fuzz target for the event, receipt and kill parsers (beside `envelope` and `sync_request`).
-
-Node and network (`tests/*.py`):
-- Three nodes: inception, rotation with receipts, gossip and sync bring every node to the same head; a node offline
-  during the rotation catches up through sync.
-- Senders wrap to the new key after rotation; mail sealed to the old key still opens on the home node until
-  `relay_days`; the retired seed is deleted after.
-- Kill: tokens and MCPL sessions refused at once on every node; the home node's `Revocation` reaches a node that
-  ignores KEL messages.
-- A pre-KEL node in the network: logs nothing above debug and keeps syncing envelopes.
-- Recovery with `tv` operator vouches after `eff`; a rotation in the window wins.
-- Rollback: the client refuses a node whose KEL head is behind its identity file.
-- A node refuses KEL objects gossiped or synced from a node of another network (a copy of the trust file under a new
-  network id that lists the same node keys).
-
-Client:
-- Migration from an existing identity file; `held()` refuses a file with `"role": "next"`; `--next-out` refused
-  inside `identities_dir`; standby flow end to end with two `ISLANDMAIL_DIR`s.
+   seed, with `tr`, `tv` from the rule; `--witness` overrides. Fewer than 2 such nodes gives `n = 0`.
+5. A rotation to a hybrid key (`identity rotate --hybrid`) waits until the network's nodes run a KEL-aware build: others
+   do not verify its signatures.

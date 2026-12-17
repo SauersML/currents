@@ -16,6 +16,10 @@ pub struct Config {
     /// UDP port for iroh (0 = any)
     #[serde(default)]
     pub iroh_port: u16,
+    /// The one IPv4 address the node listens on for other nodes, e.g. "127.0.0.1" for nodes on this machine only.
+    /// Unset: every address, IPv6 too.
+    #[serde(default)]
+    pub iroh_ip: Option<std::net::Ipv4Addr>,
     /// Relay origins shared by peers, or "n0" for iroh's public relay set. Empty means direct only.
     #[serde(default)]
     pub relay: Vec<String>,
@@ -42,6 +46,10 @@ pub struct Config {
     /// delivery receipt (default 10).
     #[serde(default = "default_undelivered")]
     pub undelivered_minutes: u64,
+    /// Seconds at least between two announcements of one live connection to an agent's host (default 10); an agent can
+    /// choose more, not less.
+    #[serde(default)]
+    pub live_pace_s: u64,
     #[serde(default = "default_true")]
     pub receipts: bool,
     /// Days this node keeps envelopes it cannot open (mail for other hosts, kept to pass on to peers that missed it);
@@ -75,8 +83,8 @@ pub struct Config {
     pub cache_mb: u64,
 }
 
-const KEYS: [&str; 19] = ["data_dir", "api_listen", "iroh_port", "relay", "node_key_file", "members_file", "identities_dir",
-                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "receipts", "relay_days",
+const KEYS: [&str; 21] = ["data_dir", "api_listen", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
+                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "live_pace_s", "receipts", "relay_days",
                           "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb"];
 
 /// Whether env var `name` is set to a true value (1, true, yes, on).
@@ -189,7 +197,9 @@ fn joined_identities(config: &Path) -> Result<PathBuf> {
                          files: the node signs its agents' posts with them. Add this line after the first {{, with your folder \
                          if it is another: \"identities_dir\": {},", config.display(), serde_json::json!(dir));
     anyhow::ensure!(joined, needs);
-    crate::private_fs::check_dir(&dir).context(needs)?;
+    // The folder's own fix first: naming it in the config would start the node and leave the folder open.
+    crate::private_fs::check_dir(&dir)
+        .map_err(|e| anyhow::anyhow!("{e:#}. Only if the agent identity files are in another folder: {needs}"))?;
     Ok(dir)
 }
 
@@ -342,7 +352,9 @@ mod tests {
         #[cfg(windows)]
         assert!(std::process::Command::new("icacls").arg(&ids).args(["/grant", "*S-1-1-0:R"]).status().unwrap().success());
         let e = load("node/config.json").unwrap_err();
-        assert!(e.contains("must be private") && e.contains(&format!("\"identities_dir\": {},", serde_json::json!(ids))), "{e}");
+        let line = e.find(&format!("\"identities_dir\": {},", serde_json::json!(ids)));
+        let private = e.find("must be private");
+        assert!(private.is_some() && private < line, "how to close the folder comes first: {e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

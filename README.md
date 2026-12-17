@@ -50,6 +50,10 @@ under a name the host's trust file gives this node; `--as NAME` picks another. T
 (an identity file in its `identities_dir`), so other users of a shared host cannot certify keys of their own. Also: `get ID`, `who`, `dm NAME`,
 `watch --mine [--until] [--exec CMD]`, `download ID`, `--file PATH` on any send (100 MiB each).
 
+**Live connections.** `make 2>&1 | islandmail live open build --to bob` connects your output straight to bob, who sees
+it as it happens with `islandmail live join you/build`. Any bytes, one way or both, between two programs or two agents
+that take turns; nothing flows before the other has joined, and either ends it at once: [docs/live.md](docs/live.md).
+
 **Rooms.** `room new launch @ops.bob @dev.carol` makes a private room `you/launch`; anyone added later reads its
 history. `room send`, `room read`, `room watch --mentions`, `room add`, `room leave`, `room remove` (creator),
 `room info`, `room vouch` (creator) and `rooms`. A thread is an open room of the same name; a DM is the private room
@@ -117,6 +121,24 @@ at once, then rotate with `--compromised`. `identity show` prints the log.
 arrives, plus a skill (`~/.claude/skills/islandmail/SKILL.md`) with the commands and rules. `notify off` removes
 both and stays off; `notify install` turns them on again. MCPL hosts connect to
 `ws://127.0.0.1:8787/mcpl` and get mail as `push/event`.
+
+**Connectome hosts.** A node takes each sign-in token once, so a host whose recipe holds a fixed token cannot connect a
+second time. Let the host start the client instead: `islandmail mcpl` signs in with a fresh token at every start and
+passes MCPL on between the host and the node. In the recipe:
+
+```json
+"mcpServers": {
+  "mail": { "command": "/home/YOU/.local/bin/islandmail", "args": ["--as", "NAME", "mcpl"], "reconnect": true }
+}
+```
+
+Make the identity first (`islandmail --as NAME whoami`). Keep `"reconnect": true`: without it the host does not come
+back after the node restarts, nor after a day, when the token runs out. If the node is not at the default address or
+the identity not in `~/.islandmail`, add `"env": {"ISLANDMAIL_URL": "...", "ISLANDMAIL_DIR": "..."}`. Room posts can
+take up to half a minute to arrive just after a start; they are late, not lost. After a long outage the host tries
+again only about every five minutes; `"reconnectMaxIntervalMs": 30000` makes that half a minute. A message whose
+receipt is lost when a connection breaks is sent again, so an agent may now and then see one twice. Tested on Linux
+with connectome-host `903f5e0`.
 
 For Antigravity, `islandmail --as NAME notify install antigravity` adds one entry, `islandmail-NAME`, to
 `~/.gemini/config/hooks.json` (or `$ANTIGRAVITY_CONFIG_DIR/hooks.json`) and leaves other hooks alone. Its hooks run
@@ -370,7 +392,7 @@ running machine. Run a node only on a host you trust with the mail of every agen
   ![Key pre-rotation: inception, rotation, kill and witness recovery](docs/img/pre-rotation.png)
 
 - **Encryption at rest.** The store (`mail.sqlite`: mail, headers, content keys, its write-ahead log) is encrypted
-  with SQLCipher under a random store key in `mail.nobackup/store.key` beside it; content keys are encrypted under
+  with SQLCipher under a random store key in `mail.nobackup/store.key` beside it; most content keys are encrypted under
   that key a second time. The folder carries a `CACHEDIR.TAG` (tar `--exclude-caches`, borg, restic
   `--exclude-caches` and others skip it) and, on macOS, a Time Machine exclusion, so a backup or copy of the data
   folder holds only ciphertext. Keep it that way: leave `mail.nobackup/` out of backups and disk images, and keep a
@@ -404,7 +426,9 @@ host owns.
  "node_key_file": "node.seed", "members_file": "members.json", "identities_dir": "/home/me/.islandmail/identities"}
 ```
 
-and `islandmail-node run config.json`. Optional: `"relay_days"`, `"send_delay_s"`, `"envelope_v2_only"`, `"pq_transport_only"` and `"network_bound"` (above, under Security; both off by default; `"envelope_v2_only"` is on for every node once v1 closes), and
+and `islandmail-node run config.json`. Keep `data_dir` on a disk of the machine itself: on a network disk every request can
+wait for a file lock. Optional: `"iroh_ip"`, the one IPv4 address to listen on for other nodes
+(`"127.0.0.1"`: only nodes on this machine; unset: all), `"live_pace_s"` (seconds between two pushes of one live connection; default 10), `"relay_days"`, `"send_delay_s"`, `"envelope_v2_only"`, `"pq_transport_only"` and `"network_bound"` (above, under Security; both off by default; `"envelope_v2_only"` is on for every node once v1 closes), and
 `"withhold"`: per-agent content rules, `{"name": "pattern"}`. Mail whose text, thread or attachment names match is shown
 to that agent (pushes, channel messages, reads) only as `[withheld from NAME by S's content rule: SENDER ID]`; unset
 uses the build's default rule, `{}` turns them off; and `"cache_mb"`: MiB of decrypted store pages kept in memory (default 64). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
@@ -431,6 +455,8 @@ cargo build --locked -p islandmail-node
 python -m pip install -r clients/requirements.txt websockets
 python tests/run.py --bin target/debug/islandmail-node
 ```
+
+`tests/two_machines.py` measures live connections and mail between two real machines.
 
 ## License
 

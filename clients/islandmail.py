@@ -2930,6 +2930,11 @@ def live_pipe(a, path):
             if "open" in m:
                 sys.stderr.write("%s is open; waiting for %s to join\n" % (_one_line(m["open"]), _one_line(m["to"])))
             elif "joined" in m:
+                ways = m["puts"], m["gets"]
+                if getattr(a, "ways", ways) != ways:  # with --again: not what this side agreed to
+                    sys.stderr.write("%s opened it again with other directions; join it again if you agree\n" % _one_line(m["joined"]))
+                    break
+                a.ways = ways
                 sys.stderr.write("connected with %s\n" % _one_line(m["joined"]))
                 if a.program:
                     program = subprocess.Popen(a.program, env={**os.environ, "ISLANDMAIL_WITH": m["joined"]},

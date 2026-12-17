@@ -284,7 +284,7 @@ impl Line {
     }
 
     /// Two ends on this node, for the agents with the keys ONE and TWO: each gets the line to the other.
-    fn near(node: &Node, one: PublicKey, two: PublicKey) -> [Line; 2] {
+    fn near(me: PublicKey, one: PublicKey, two: PublicKey) -> [Line; 2] {
         let (a, b) = tokio::io::duplex(4 * CHUNK);
         let near = Arc::new(Near::default());
         let line = |far: PublicKey, side: usize, half: tokio::io::DuplexStream| {
@@ -294,7 +294,7 @@ impl Line {
                 let all = read.wait_for(|all| *all).await.is_ok();
                 all
             };
-            Line { far: Far { key: far, node: node.me() }, conn: Conn::Near(near.clone(), side), send: Box::pin(send), recv: Box::pin(recv), arrived: Box::pin(arrived) }
+            Line { far: Far { key: far, node: me }, conn: Conn::Near(near.clone(), side), send: Box::pin(send), recv: Box::pin(recv), arrived: Box::pin(arrived) }
         };
         [line(two, 0, a), line(one, 1, b)]
     }
@@ -318,6 +318,8 @@ struct Near {
     closed: watch::Sender<Option<u32>>,
     /// Whether each side has read all that comes from the other.
     read: [watch::Sender<bool>; 2],
+    /// Whether each side said that nothing more comes from it.
+    done: [AtomicBool; 2],
 }
 
 impl Conn {
@@ -346,6 +348,16 @@ impl Conn {
     /// This side has read all there is; QUIC says so by itself.
     fn read_all(&self) {
         if let Conn::Near(n, side) = self { n.read[*side].send_replace(true); }
+    }
+
+    /// This side is about to say that nothing more comes from it; QUIC tells that from a cut by itself.
+    fn done(&self) {
+        if let Conn::Near(n, side) = self { n.done[*side].store(true, Relaxed); }
+    }
+
+    /// Whether the end of what comes is a cut: the other side is gone and never said it was done.
+    fn cut(&self) -> bool {
+        matches!(self, Conn::Near(n, side) if !n.done[1 - side].load(Relaxed))
     }
 
     async fn misused(&self) {
@@ -495,7 +507,7 @@ fn join_here(node: &Node, who: &Caller, opener: &str, name: &str) -> Option<(Lin
     let end = node.live.lock().unwrap().iter().find(|e| e.opened_here() && same(&e.opener, opener) && e.name == name
         && same(&e.other, &who.name) && e.keys.contains(&key) && e.slot.lock().unwrap().is_some()).cloned()?;
     let (its, slot) = (parse_key(&end.who.key).ok()?, end.slot.lock().unwrap().take()?);
-    let [line, theirs] = Line::near(node, key, its);
+    let [line, theirs] = Line::near(node.me(), key, its);
     slot.send(theirs).ok()?;
     Some((line, end.puts, end.gets))
 }
@@ -568,6 +580,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
         return;
     }
     if !end.puts {
+        line.conn.done();
         let _ = line.send.shutdown().await;
     }
     if !end.gets {
@@ -590,6 +603,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                     },
                     Message::Text(_) if open => {
                         open = false;
+                        conn.done();
                         let _ = send.shutdown().await;
                     }
                     Message::Close(_) => break,
@@ -607,6 +621,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                         end.received.fetch_add(n as u64, Relaxed);
                         sink.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.ok()?;
                     }
+                    Ok(_) if conn.cut() => break false,
                     Ok(_) => { conn.read_all(); break true }
                     Err(_) => break false,
                 }
@@ -868,6 +883,23 @@ mod tests {
     async fn endpoint(key: &Seed) -> Result<Endpoint> {
         Ok(crate::net::endpoint_builder(false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(key.bytes())).bind().await?)
+    }
+
+    #[tokio::test]
+    async fn on_one_node_a_side_that_is_gone_has_not_finished() -> Result<()> {
+        let key = || Seed::generate().public();
+        let mut buf = [0u8; 8];
+        let [mut one, mut two] = Line::near(key(), key(), key());
+        one.send.write_all(b"half").await?;
+        drop(one);
+        assert_eq!((two.recv.read(&mut buf).await?, two.recv.read(&mut buf).await?), (4, 0));
+        assert!(two.conn.cut());
+        let [mut one, mut two] = Line::near(key(), key(), key());
+        one.conn.done();
+        one.send.shutdown().await?;
+        assert_eq!(two.recv.read(&mut buf).await?, 0);
+        assert!(!two.conn.cut());
+        Ok(())
     }
 
     /// A trusted node that is no home of the named agent: a plain no (the opener signs nothing for it), no second

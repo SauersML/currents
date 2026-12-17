@@ -224,6 +224,24 @@ def main():
         says(x, "connected with carol")
         net.client("b", "--as", "carol", "live", "close", "bob/near")
         check("and either ends it at once", ended(x) == 1 and "carol ended it" in x.said, str(x.said))
+        ends = []
+        for i in range(12):
+            x = live("b", "bob", "open", "cut%d" % i, "--to", "carol")
+            says(x, "waiting for carol")
+            y = live("b", "carol", "join", "bob/cut%d" % i, stdout=subprocess.DEVNULL)
+            says(x, "connected with carol")
+
+            def endless(pipe=x.stdin):
+                try:
+                    while True:
+                        pipe.write(data)
+                except (OSError, ValueError):
+                    pass
+            threading.Thread(target=endless, daemon=True).start()
+            time.sleep(0.05 * (i % 4 + 1))
+            x.kill()
+            ends.append((ended(y), y.said[-1]))
+        check("a sender killed on the way never looks finished", set(ends) == {(1, "bob ended it")}, str(ends))
 
         # An old connection that bob has not read to its end keeps its name at his node.
         news = lambda what: wait_for(lambda: what in bo(), timeout=10)[0]  # noqa: E731
@@ -349,6 +367,15 @@ def main():
         check("without another mail", mails == again == 1, "%d, %d" % (mails, again))
         net.client("a", "live", "close", "again")
         check("a close ends it for good", ended(x) is not None and ended(y) is not None, "%r %r" % (x.said, y.said))
+        x = live("a", "alice", "open", "turned", "--to", "bob")
+        says(x, "waiting for bob")
+        y = live("b", "bob", "join", "alice/turned", "--again", "--", sys.executable, "-c", "import sys; sys.stdin.read()")
+        says(x, "connected with bob")
+        net.nodes["b"].stop()
+        ended(x)
+        net.nodes["b"].start()
+        x = live("a", "alice", "open", "turned", "--from", "bob")
+        check("it does not come back with other directions than agreed", ended(y, 60) == 1 and "other directions" in str(y.said), str(y.said))
         x, y = pair("gone", "--to", "bob")
         start = time.time()
         net.nodes["b"].proc.kill()

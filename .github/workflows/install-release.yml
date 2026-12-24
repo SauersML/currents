@@ -1,9 +1,15 @@
 name: install-release
 
 # A release through the installers as a user runs them, once a person has published it (build.yml only drafts it).
+# By hand: the latest release again, for example after a change at GitHub or in the README.
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The latest release's tag, such as v0.5.1
+        required: true
 
 permissions:
   contents: read
@@ -17,7 +23,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.event.release.tag_name }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
       CURRENTS_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,3 +67,25 @@ jobs:
           if ($version -ne "currents-node $($env:TAG.TrimStart('v'))") { throw "$env:TAG is out, but the README's line installed: $version" }
           currents --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: The address from before the new name
+        if: runner.os != 'Windows' && !github.event.release.prerelease
+        run: |
+          # Old invites and pages still name it. A home of its own, with nothing installed.
+          export HOME="$RUNNER_TEMP/old-address"
+          mkdir "$HOME"
+          curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/install.sh | bash
+          [ "$(~/.local/bin/currents-node --version)" = "currents-node ${TAG#v}" ]
+          ~/.local/bin/islandmail --help > /dev/null
+      - name: The address from before the new name, and a first node, on Windows
+        if: runner.os == 'Windows' && !github.event.release.prerelease
+        shell: powershell
+        run: |
+          Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
+          irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1 | iex
+          $version = currents-node --version
+          if ($version -ne "currents-node $($env:TAG.TrimStart('v'))") { throw "the old address installed: $version" }
+          # What the README says for Windows after installing.
+          currents start alice
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $invite = @(currents invite --name bob)
+          if ($LASTEXITCODE -ne 0 -or -not $invite[0].StartsWith("im1")) { throw "no invite" }

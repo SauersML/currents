@@ -581,6 +581,7 @@ def quiet_commands():
     assert run(*im.tool_command("wake_from", {"names": ["all"]})[0])[1][1] == {"do": "from", "names": ["all"]}
     assert im.tool_command("search", {"words": "--json ferry", "from": "--as", "since": "3d"})[0] == [
         "search", "--latest", "20", "--from=--as", "--since=3d", "--", "--json ferry"]
+    assert im.tool_command("waiting", {})[0] == ["sent", "--waiting"]
     assert im.size_of("20G") == 20 << 30 and im.size_text(im.size_of("256M")) == "256M"
     print("ok: mute, block and notify from, as commands and as tools")
 

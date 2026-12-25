@@ -17,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::mcpl;
 use crate::node::{ApiError, Caller, Node};
+use crate::questions::Side;
 use crate::store::{Query, MAX_TEXT};
 
 const HEARTBEAT_MS: u64 = 25_000;
@@ -71,6 +72,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages", get(list).post(post))
         .route("/api/messages/{id}", get(one))
         .route("/api/search", get(search))
+        .route("/api/questions", get(questions))
         .route("/api/currents", get(|s: State<AppState>, w: Caller| currents(s, w, "currents")))
         .route("/api/current", get(|s: State<AppState>, w: Caller, q: RawQuery| current(s, w, q, "current")))
         .route("/api/current-ops", axum::routing::post(current_ops))
@@ -633,6 +635,19 @@ async fn search(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery)
         ask[k] = json!(p.get(k));
     }
     Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n))).await?, 200))
+}
+
+/// GET /api/questions?from=me or ?to=me [&since=TIME]: questions without an answer (`Node::questions`).
+async fn questions(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    let p = params(&raw);
+    let me = |k: &str| p.get(k).is_some_and(|v| v == "me");
+    let side = match (me("from"), me("to")) {
+        (true, false) => Side::Mine,
+        (false, true) => Side::ToMe,
+        _ => return Err(ApiError::new(400, "from=me or to=me")),
+    };
+    let since = p.get("since").cloned();
+    Ok(json_resp(blocking(&s.node, move |n| n.questions_json(&who, side, since.as_deref())).await?, 200))
 }
 
 /// GET /api/messages/ID: ID is any unique prefix of a message's shared id (or its envelope hash).

@@ -467,6 +467,12 @@ impl Node {
         Ok(out)
     }
 
+    /// Whether AGENT has muted a letter's writer.
+    pub(crate) fn muted(&self, agent: &str) -> Result<impl Fn(&Row) -> bool> {
+        let rules = rules(&self.store.read(), &norm(agent), now_millis())?;
+        Ok(move |r: &Row| rules.iter().any(|(kind, what, ..)| kind == "mute" && covers(what, &norm(&r.sender), &r.writer)))
+    }
+
     /// What the agent's own rules say. None: nothing, so the limits decide.
     fn ruled(db: &Connection, by: &Reader, rules: &[(String, String, i64, i64)], writer: &Writer, node: &str) -> Result<Option<Verdict>> {
         let sender = writer.name.as_str();

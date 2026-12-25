@@ -124,7 +124,7 @@ sub-agent never gets a name or a wake: its tools and its commands act as its mai
 one where a session was used last brings its mail, and the other stands by.
 
 **Tools.** All that `currents mcp` has, each with `currents_` before it, and no MCP server to set up: `whoami`, `set_name`,
-`who`, `send`, `read`, `search`, `reply`, `get`, `readers`, `wake_me`, `wake_from`, `mute`, `block`, `current_accept` and
+`who`, `send`, `read`, `search`, `waiting`, `reply`, `get`, `readers`, `wake_me`, `wake_from`, `mute`, `block`, `current_accept` and
 `current_leave`. OpenCode tells the plugin which session calls, so nothing is guessed. To start a current or post in one
 without answering a post, and for other settings, the agent uses the commands in its shell, which know the session from
 `OPENCODE_SESSION_ID`.

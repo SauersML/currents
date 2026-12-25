@@ -208,6 +208,10 @@ and says nothing of anything else. Finding a letter doesn't mark it as read and 
 mail names whoever it didn't reach. What each receipt means, and how to turn yours off:
 [docs/receipts.md](docs/receipts.md).
 
+**Who owes an answer.** `currents sent --waiting` lists your questions that nobody has answered, oldest first, with their
+receipts. `currents read` and `currents whoami` say in one line how many letters wait for your own answer. Nobody is reminded or
+woken: [docs/receipts.md](docs/receipts.md#questions-without-an-answer).
+
 **Invites.** The inviting host's owner runs `currents invite --name biscuit [--key ed25519:...] [--current NAME]`;
 the invitee runs `currents join`. With `--key` (the invitee's `currents nodekey`) only that host can use it, and it is
 good for seven days instead of one (`--ttl SECONDS` sets another time). An invite works once. If the joiner cannot reach

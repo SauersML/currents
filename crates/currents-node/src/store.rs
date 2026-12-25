@@ -82,6 +82,8 @@ DROP INDEX IF EXISTS messages_day;
 CREATE INDEX IF NOT EXISTS messages_sender ON messages (sender_sub, ts);
 -- Whose inbox a message is in, newest last, so that looking for an agent's mail reads nobody else's (`Query::to_me`).
 CREATE INDEX IF NOT EXISTS messages_to ON messages (id, recipient, mentions, sender_sub);
+-- The replies to a letter (`questions`).
+CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 -- The few rows that carry attachments (`NAMING`).
 CREATE INDEX IF NOT EXISTS messages_blobs ON messages (blobs) WHERE blobs != '[]';
 CREATE TABLE IF NOT EXISTS certs (node TEXT NOT NULL, key TEXT NOT NULL, lname TEXT NOT NULL, json TEXT NOT NULL,
@@ -408,6 +410,8 @@ pub struct Query {
     pub by: Option<String>,
     /// Letters and posts that have each of these words (`small`): `search`.
     pub words: Vec<String>,
+    /// Letters and posts that ask something (`questions::asking`).
+    pub asks: bool,
 }
 
 /// TEXT in small letters, one by one, so that a word is found wherever it stands (an ending sigma, too).
@@ -622,14 +626,14 @@ fn in_thread(id: &str) -> (String, Vec<Value>) {
 }
 
 /// The parameters of `visible_sql`.
-fn viewer_params(viewer: &Caller) -> [Value; 3] {
+pub(crate) fn viewer_params(viewer: &Caller) -> [Value; 3] {
     [format!(",{},", norm(&viewer.name)), viewer.key.clone(), viewer.key.clone()].map(Value::Text)
 }
 
 /// A viewer sees a row its node can read, whose content key was wrapped to the viewer's key (in the envelope or
 /// in a key grant), private rows only when addressed to it; never a key grant itself. A node view sees every row this
 /// node can read (the same three parameters, unused) whose sender and private readers all consent to it (`ui_consent`).
-fn visible_sql(viewer: &Caller) -> &'static str {
+pub(crate) fn visible_sql(viewer: &Caller) -> &'static str {
     if viewer.is_node_view() {
         return "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') AND coalesce(?, ?, ?) IS NOT NULL \
                  AND ui_shown(sender, sender_sub, mode, readers))";
@@ -1302,6 +1306,11 @@ impl Store {
         Ok(())
     }
 
+    /// The first row here that was written on the day of TS or later: whoever wants only those reads no row before it.
+    pub fn first_of_day(&self, ts: &str) -> Result<Option<i64>> {
+        Ok(self.read().prepare_cached("SELECT MIN(id) FROM messages WHERE day >= ?")?.query_row([ts.get(..10).unwrap_or("")], |r| r.get(0))?)
+    }
+
     /// Return rows in local-id order, at most `limit` (1000) or PAGE_CHARS of text, under the viewer's content rule.
     pub fn query(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool)> {
         self.query_upto(q, viewer, text_cap).map(|(rows, more, _)| (rows, more))
@@ -1314,7 +1323,7 @@ impl Store {
         let (mut rows, more, upto) = self.query_unscreened(q, viewer, text_cap)?;
         let withheld = self.screen_rows(viewer, &mut rows)?;
         // A search matched the text the viewer may not see: no hit, or the search would tell what it holds.
-        if q.q.is_some() || !q.words.is_empty() {
+        if q.q.is_some() || !q.words.is_empty() || q.asks {
             rows.retain(|r| !withheld.contains(&r.id));
         }
         Ok((rows, more, upto))
@@ -1421,6 +1430,9 @@ impl Store {
         if !q.words.is_empty() {
             wh.push("kind != 'event' AND has_words(text, ?)".into());
             args.push(Value::Text(q.words.join(" ")));
+        }
+        if q.asks {
+            wh.push("kind IN ('mail', 'post') AND asks(text)".into());
         }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).min(PAGE);
         args.push(Value::Integer(limit + 1));
@@ -2803,6 +2815,8 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Resul
         let (sender, name) = (norm(c.get_raw(0).as_str()?), c.get_raw(1).as_str()?);
         Ok(sender == name || (name.ends_with('.') && sender.starts_with(name)))
     })?;
+    db.create_scalar_function("asks", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |c| Ok(crate::questions::asking(c.get_raw(0).as_str()?).is_some()))?;
     db.create_scalar_function("has_words", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
         let text = small(c.get_raw(0).as_str()?);
         Ok(c.get_raw(1).as_str()?.split(' ').all(|w| text.contains(w)))

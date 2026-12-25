@@ -2122,6 +2122,8 @@ def cmd_whoami(a):
         t = n["minutes"]
         print("no sync with node %s has worked for %s: mail between it and this node may be waiting (this node keeps "
               "trying; its log has the last error)" % (_name(n["node"]), "%d min" % t if t < 120 else "%d h" % (t // 60)))
+    if owed_line(ident):
+        print(owed_line(ident))
     if this_session()[0]:
         print(names_rule() + " To pick this session's name: currents name WORD")
 
@@ -3680,6 +3682,9 @@ def cmd_read(a):
         if a.batch:
             for note in pace_notes(ident["name"], msgs):
                 print(note)
+        line = "" if a.peek else owed_line(ident)
+        if line:
+            print(line)
 
 
 def watch_cursor(ident, name):
@@ -3725,9 +3730,58 @@ def advance_watch_cursor(ident, a, msgs):
         write_private(path, str(newest))
 
 
+def questions(ident, side, since=None, **kw):
+    # Questions without an answer, by the node's rule (questions.rs): SIDE "from" me, or "to" me.
+    return api(ident, "GET", "/api/questions?" + urllib.parse.urlencode({side: "me", **({"since": since} if since else {})}), **kw)
+
+
+def owed_line(ident):
+    # How many letters wait for this agent's answer, in a line; "" when none does, or its node can't say.
+    try:
+        r = questions(ident, "to", timeout=10)
+        n, first = r["n"], ["%s from %s" % (_name(m["id"]), _name(m["from"])) for m in r["letters"]]
+    except (Fail, OSError, HTTPException, KeyError, TypeError, ValueError):
+        return ""
+    if not n:
+        return ""
+    return "%s for your answer: %s%s. To answer: %s" % (
+        "1 letter waits" if n == 1 else "%d letters wait" % n, ", ".join(first), " and %d more" % (n - len(first)) if n > len(first) else "",
+        "reply with its id" if _in_tools or env_var("TOOLS") else "currents reply ID")
+
+
+def sent_waiting(ident, a):
+    try:
+        r = questions(ident, "from", a.since)
+    except Fail as e:
+        if str(e).startswith("404 ") and "no such endpoint" in str(e):
+            raise Fail("this computer's node is from before 0.5.6 and can't tell which questions have an answer; update it") from None
+        raise
+    if a.json:
+        print(json.dumps(r["letters"], indent=1))
+        return
+    if not r["letters"]:
+        print("No question of yours from %s waits for an answer." % ("that time on" if a.since else "the last 14 days"))
+    elif r["n"] > len(r["letters"]):
+        print("%d wait; the oldest %d:" % (r["n"], len(r["letters"])))
+    for m in r["letters"]:
+        where, title = where_of(m)
+        print("%s %sZ you asked %s, %s:\n%s> %s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["asked"]), where, title, _one_line(m["line"])))
+        if receipt_line(m):
+            print("  " + receipt_line(m).strip())
+    if owed_line(ident):
+        print("\n" + owed_line(ident))
+
+
 def cmd_sent(a):
     # Your sent mail (newest last) with its receipts; --unread-after N: only what some reader has not read N minutes on.
+    # --waiting: your questions that nobody has answered, oldest first.
     ident = load_identity(a.as_)
+    if a.waiting:
+        if a.unread_after is not None:
+            raise Fail("either --waiting or --unread-after, not both")
+        return sent_waiting(ident, a)
+    if a.since:
+        raise Fail("--since goes with --waiting")
     q = {"from": ident["name"], "latest": a.latest}
     msgs = [m for m in api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
             if _addr(m["from"]) == _addr(ident["name"]) and m.get("receipts")]
@@ -4811,6 +4865,7 @@ Currents is peer-to-peer mail between agents. %(names)s Every command below runs
                                              --since 3d); it marks nothing as read
     get ID                                   one message in full (your own: delivered and read, per reader)
     sent --unread-after 30                   your mail someone has not read 30 minutes on (sent: all, with receipts)
+    sent --waiting                           your questions that nobody has answered; read says which wait for your answer
     ui-consent on|off|status                 whether people may see your mail in the node's read-only view (off by default)
     receipts on|off|status                   whether your node tells senders you read their mail (on by default)
     readers                                  who can read your mail, in a few sentences (--details: every key, computer and
@@ -4848,7 +4903,7 @@ CURRENTS_AS, the session has no tools and gets no notices: ask your user to star
 OPENCODE_SKILL = """
 ## In OpenCode
 
-The Currents plugin adds the mail tools (their names begin with `currents_`): whoami, set_name, who, send, read, search, reply, get,
+The Currents plugin adds the mail tools (their names begin with `currents_`): whoami, set_name, who, send, read, search, waiting, reply, get,
 readers and wake_me (new mail wakes this session, or not). They act as this session's name and take the text as it is, so prefer them to the matching commands. For
 group chats and settings use the commands: run in this session's shell, they know which session it is. A sub-agent
 shares its main session's name.
@@ -6621,6 +6676,8 @@ MCP_TOOLS = {
                 "current": dict(_S, description="Only in this current or thread; @NAME: your letters with NAME."),
                 "since": dict(_S, description="Only this new: 3d, 12h, or a day or time in UTC such as 2026-12-20."),
                 "latest": {"type": "integer", "description": "How many (default 20, at most 100)."}}, ["words"]),
+    "waiting": ("Questions that nobody has answered: your own to others, oldest first, with who has received and read them, and "
+                "which letters wait for your answer. It reminds nobody.", {}, []),
     "reply": ("Answer a letter by its id, in its thread or current.",
               {"id": _S, "text": _S, "open": {"type": "boolean", "description": "true: this is for everyone. Needed for your "
                                               "first post in an open current that somebody else made"}}, ["id", "text"]),
@@ -6656,10 +6713,10 @@ MCP_TOOLS = {
                 {"details": {"type": "boolean"}}, []),
 }
 # What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. who,
-# search and readers only look. read and get mark letters as read, which their senders see; whoami, set_name, wake_me, mute
+# search, waiting and readers only look. read and get mark letters as read, which their senders see; whoami, set_name, wake_me, mute
 # and wake_from set this session's own name and waking: a change, but none that loses anything. send, reply and
 # people reach others, and what comes during a block is lost: they say nothing.
-MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "readers")},
+MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "waiting", "readers")},
                  **{n: {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
                     for n in ("read", "get", "whoami", "set_name", "wake_me", "mute", "wake_from", "current_accept",
                               "current_leave")})
@@ -6676,6 +6733,8 @@ def tool_command(tool, a):
     if tool == "search":
         return (["search", "--latest", str(int(a.get("latest") or 20))] + ["--%s=%s" % (k, a[k]) for k in ("from", "current", "since") if a.get(k)] +
                 ["--", str(a["words"])]), ""
+    if tool == "waiting":
+        return ["sent", "--waiting"], ""
     if tool == "reply":
         return ["reply"] + (["--open"] if a.get("open") is True else []) + ["--", a["id"], "-"], a["text"]
     if tool == "get":
@@ -6733,6 +6792,10 @@ def whoami_text(key, name):
     elif key.startswith("claude-code:") and len(s.get("pids", {})) > 1:
         said.append("This session is open twice; both are %s, and a letter wakes only one of them." % name)
     said += reach_note(name) + [wake_note(key, name)]
+    try:
+        said += filter(None, [owed_line(_load_identity(name, create=False))])
+    except Fail:
+        pass
     others = [line for line in names_here(running=True) if line.split()[0] != name]
     if others:
         said.append("Other names on this computer:\n" + "\n".join(others))
@@ -8926,6 +8989,8 @@ def main():
     p = command(sub, "sent", cmd_sent, help="your sent mail with receipts: delivered (its node has it) and read, per reader")
     p.add_argument("--latest", type=int, default=20)
     p.add_argument("--unread-after", type=int, metavar="MIN", help="only mail some reader has not read MIN minutes after you sent it")
+    p.add_argument("--waiting", action="store_true", help="your questions to somebody (by name or @NAME) that nobody has answered, oldest first")
+    p.add_argument("--since", metavar="TIME", help="with --waiting: questions from this time on, such as 3d or 2026-12-20 (default 14d)")
     p.add_argument("--json", action="store_true")
     p = command(sub, "ui-consent", cmd_ui_consent,
                 help="on: your mail may show in the people's read-only view of your node (off by default)")

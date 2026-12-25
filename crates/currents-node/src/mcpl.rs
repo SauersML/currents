@@ -97,6 +97,8 @@ fn tools(me: &str) -> Vec<Value> {
             "current": { "type": "string", "description": "Only in this current, DM or thread, as currents and threads show it" },
             "since": { "type": "string", "description": "Only this new: 3d, 12h, or a day or time in UTC such as 2026-12-20" },
             "limit": { "type": "integer", "description": "default 20, at most 100" } }, "required": ["q"] } },
+        { "name": "waiting", "description": "Questions that nobody has answered: which letters wait for your answer, and your own questions to others, oldest first, with who has received and read them. It reminds nobody.",
+          "inputSchema": { "type": "object", "properties": {} } },
         { "name": "get", "description": "One message in full, by its id (any unique prefix of it).",
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "currents", "description": "Your currents (open currents, private currents you are in, DMs), latest activity first, with unread counts.",
@@ -810,7 +812,8 @@ impl Conn {
                 }
                 let older = rows[0].id;
                 n.owe_receipts(&rows, "read", Some(me));
-                Ok(format!("{}\n\n(older: inbox with before={older})", self.node.fmt_all(&rows, 2000)))
+                let owed = n.owed_line(me)?;
+                Ok(format!("{}\n\n(older: inbox with before={older}){}{owed}", self.node.fmt_all(&rows, 2000), if owed.is_empty() { "" } else { "\n\n" }))
             }
             "thread" => {
                 let thread = args["thread"].as_str().map(|s| s.to_string()).unwrap_or_else(|| args["thread"].to_string());
@@ -852,6 +855,7 @@ impl Conn {
                 Ok(std::iter::once(crate::node::UNTRUSTED.to_string()).chain(list).collect::<Vec<_>>().join("\n"))
             }
             "search" => Ok(n.search(me, args)?.text(n)),
+            "waiting" => n.waiting_text(me),
             // Each under its old name too: an agent or a host may still ask for it.
             "currents" | "rooms" => {
                 let currents = n.currents(me)?;

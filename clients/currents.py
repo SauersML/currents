@@ -3161,7 +3161,9 @@ def node_processes(config):
     if os.name == "nt":
         pid = started_pid(config)
         try:
-            said = _quiet("tasklist", "/FO", "CSV", "/NH", "/FI", "PID eq %d" % pid).stdout if pid else ""
+            # Bytes: what it says when there is none is in the system's language and code page.
+            said = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "PID eq %d" % pid], capture_output=True, timeout=30
+                                  ).stdout.decode("ascii", "replace") if pid else ""
         except (OSError, subprocess.SubprocessError):
             return []
         return [pid] if re.match(r'"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()) else []

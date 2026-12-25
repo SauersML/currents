@@ -31,6 +31,8 @@ pub struct Held {
     taken: AtomicU64,
     pub(super) log: Mutex<Log>,
     pub news: Notify,
+    /// Held while the agent's guard looks at a text, so that its texts go in the order they were written in.
+    pub(super) turn: tokio::sync::Mutex<()>,
 }
 
 /// What arrived. Positions count bytes from the connection's start.
@@ -115,7 +117,7 @@ impl Held {
         let (put, stream) = mpsc::unbounded();
         let (sink, mut arrives) = mpsc::channel(4);
         let log = Mutex::new(Log::new(Tell::new(wishes, node.opts.live_pace())));
-        let held = Arc::new(Held { put, taken: 0.into(), log, news: Notify::new() });
+        let held = Arc::new(Held { put, taken: 0.into(), log, news: Notify::new(), turn: Default::default() });
         let (keeper, node) = (held.clone(), node.clone());
         tokio::spawn(async move {
             while let Some(m) = arrives.next().await {

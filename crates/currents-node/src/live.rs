@@ -1199,7 +1199,7 @@ pub async fn write(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
 
 /// `Held::write`, once the agent's guard has let the text go.
 async fn checked_write(node: &Arc<Node>, end: &Arc<End>, text: String, last: bool) -> Result<Value, ApiError> {
-    held(end)?;
+    let _turn = held(end)?.turn.lock().await;
     if !text.is_empty() {
         let say = json!({ "kind": "live", "to": end.other, "live": end.id(), "readers": [norm(&end.other)], "everybody": false, "text": text });
         let who = end.who.clone();

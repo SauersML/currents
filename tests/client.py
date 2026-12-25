@@ -3273,6 +3273,10 @@ def guard():
         with open(im.guard_path("Moss"), "w") as f:
             f.write("{}")
         assert os.listdir(os.path.join(d, "guard")) == ["moss.json"]
+        assert im.guards_over("moss.tests.two") == ["moss"] and im.guards_over("mossy.tests") == []
+        with open(im.guard_path("moss.tests"), "w") as f:
+            f.write('{"sessions": false}')
+        assert im.guards_over("moss.tests.two") == ["moss"] and im.guards_over("moss.tests") == ["moss.tests", "moss"]
         assert "too old to ask it" in sends(seen=im.Fail("404 no such endpoint"))
         assert "doesn't see it" in sends(seen={"set": False})
         assert "too old" in sends("/api/live/write?of=moss%2Ftalk", im.Fail("404 no such endpoint"))

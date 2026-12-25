@@ -2388,10 +2388,15 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
     // Adds to currents for joins with invites from held identities (invite.rs), once the joined agents' keys are here.
     let held = node.clone();
     tasks.push(tokio::spawn(async move {
+        let mut running: std::collections::HashMap<String, tokio::task::JoinHandle<()>> = Default::default();
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
+            running.retain(|_, t| !t.is_finished());
             let n = held.clone();
-            let _ = tokio::task::spawn_blocking(move || crate::invite::complete_held(&n)).await;
+            for from in tokio::task::spawn_blocking(move || crate::invite::inviters(&n)).await.unwrap_or_default() {
+                let (n, of) = (held.clone(), from.clone());
+                running.entry(from).or_insert_with(|| tokio::task::spawn_blocking(move || crate::invite::complete_held_of(&n, &of)));
+            }
         }
     }));
 

@@ -33,6 +33,8 @@ with open(os.path.join(here, "asked.jsonl"), "a") as f:
 mode = open(os.path.join(here, "mode")).read()
 if mode == "slow":
     time.sleep(60)
+if mode == "nine":
+    time.sleep(9)
 if mode == "crash":
     os.kill(os.getpid(), signal.SIGTERM) if os.name == "nt" else os.abort()
 if "pearl" in json.dumps(v) and (v["everybody"] or set(v["readers"]) - {"bun"}):
@@ -55,8 +57,8 @@ for line in sys.stdin:
 
 def main():
     a, work = suite_args("currents")
-    host = {"moss": "m", "bun": "m", "fern": "b", "gloom": "g"}
-    net = Network(a.bin, work, {"m": ["moss", "bun"], "b": ["fern"], "g": ["gloom"]}, 2, a.currents,
+    host = {"moss": "m", "bun": "m", "moss.tests": "m", "fern": "b", "gloom": "g"}
+    net = Network(a.bin, work, {"m": ["moss", "moss.", "bun"], "b": ["fern"], "g": ["gloom"]}, 2, a.currents,
                   trusts={"m": ["m", "b", "g"], "b": ["b", "m"], "g": ["g", "m"]})
     own = os.path.join(work, "check")
     os.makedirs(own)
@@ -138,10 +140,11 @@ def main():
         check("a program that isn't there is not set", rc == 1 and "there is no program" in out and "no guard" in cl("moss", "guard", "status")[1], out)
         rc, out = cl("moss", "guard", "set", "--", sys.executable, script)
         check("moss sets one", rc == 0 and "from now on each letter is shown to this command" in out, out)
+        check("and reads for whom it holds, and what it doesn't cover", "session called moss.tests" in out and "Not covered: moss on another computer" in out, out)
         path = os.path.join(net.dir("m"), "guard", "moss.json")
         check("in a file only its user can read", os.name == "nt" or stat.S_IMODE(os.stat(path).st_mode) == 0o600)
         rc, out = cl("moss", "guard", "status")
-        check("status names the command", rc == 0 and script in out, out)
+        check("status names the command, and for whom it holds", rc == 0 and script in out and "begins with moss." in out, out)
         status, said = req("GET", net.api["m"], "/api/guard", net.token("m", "bun"))
         check("nobody else has one", status == 200 and said["set"] is False and said["command"] is None, str(said))
 
@@ -278,6 +281,35 @@ def main():
         # It holds moss, and only moss changes it.
         rc, out = cl("bun", "send", "--to", "fern", "bun has a pearl")
         check("bun writes what it likes", rc == 0, out)
+        # moss.tests is a session of moss.
+        rc, out = cl("moss.tests", "send", "--to", "fern", "a pearl from tests")
+        check("the guard holds for moss.tests", rc != 0 and NO in out and asked()[-1]["from"] == "moss.tests", out)
+        rc, out = cl("moss.tests", "guard", "status")
+        check("which its status says", rc == 0 and "set by moss" in out, out)
+        rc, out = cl("moss.tests", "guard", "off")
+        check("and off says whose it is", rc == 0 and "currents --as moss guard off" in out, out)
+        check("moss sets one for itself alone", "holds for moss alone" in cl("moss", "guard", "set", "--only", "--", sys.executable, script)[1])
+        rc, out = cl("moss.tests", "send", "--to", "fern", "a shell from tests, unasked")
+        check("then it isn't asked about moss.tests", rc == 0 and "unasked" not in json.dumps(asked()[-1]), out)
+        cl("moss", "guard", "set", "--", sys.executable, script)
+
+        # It takes its time over one letter; nobody else waits for that.
+        put("mode", "nine")
+        n = len(asked())
+        slow = subprocess.Popen(
+            [sys.executable, a.currents, "--take", "--as", "moss", "send", "--to", "fern", "shell at leisure"], env=net.env("m"), cwd=work,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        started.append(slow)
+        wait_for(lambda: len(asked()) > n, timeout=20, every=0.05)
+        t = time.time()
+        tries = [subprocess.Popen([sys.executable, a.currents, "--take", "--as", "bun", "send", "--to", "fern", "lantern %d" % i], env=net.env("m"),
+                                  cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(10)]
+        started.extend(tries)
+        sent = [p.wait(60) for p in tries]
+        check("ten letters of bun go out meanwhile", sent == [0] * 10 and slow.poll() is None, "%.1f s %s" % (time.time() - t, sent))
+        check("and the letter follows", slow.wait(60) == 0 and arrives("fern", "shell at leisure") and arrives("fern", "lantern 9"))
+        check("asked about once", sum("shell at leisure" in v["text"] for v in asked()) == 1)
+        put("mode", "")
         for method in ("POST", "PUT", "DELETE", "PATCH"):
             status, said = req(method, net.api["m"], "/api/guard", net.token("m", "moss"), {"command": ["true"], "set": False})
             check("%s on the API changes nothing" % method, status in (404, 405), "%s %s" % (status, said))

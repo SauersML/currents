@@ -988,11 +988,24 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
 /// posts the add event and the history grants as that agent, as its client would, and marks the join seen. Others wait
 /// for the agent's own client.
 pub fn complete_held(node: &Node) {
+    for from in inviters(node) { complete_held_of(node, &from); }
+}
+
+/// The agents whose invites have such joins. Each is looked after by itself: one's guard (leaving.rs) may take its time.
+pub fn inviters(node: &Node) -> Vec<String> {
+    let db = node.store.read();
+    let Ok(mut st) = db.prepare("SELECT DISTINCT from_ FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND room != '' AND from_ != ''")
+        else { return vec![] };
+    st.query_map([], |x| x.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
+}
+
+/// `complete_held` for the invites of one agent.
+pub fn complete_held_of(node: &Node, inviter: &str) {
     let rows: Vec<(String, String, String, String)> = {
         let db = node.store.read();
         let Ok(mut st) = db.prepare("SELECT nonce, name, room, from_ FROM join_invites
-                                     WHERE spent_by IS NOT NULL AND told = 0 AND room != '' AND from_ != ''") else { return };
-        st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))
+                                     WHERE spent_by IS NOT NULL AND told = 0 AND room != '' AND from_ = ?") else { return };
+        st.query_map([inviter], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))
             .map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
     };
     static FAILED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);

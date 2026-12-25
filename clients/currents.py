@@ -1840,6 +1840,22 @@ def guard_path(name):
     return os.path.join(DIR, "guard", _addr(safe_name(name)) + ".json")
 
 
+def guards_over(name):
+    # The names whose guard holds for NAME: its own, and one it is under (moss for moss.tests), unless that is for itself alone.
+    parts, found = _addr(name).split("."), []
+    for n in (".".join(parts[:i]) for i in range(len(parts), 0, -1)):
+        if not re.fullmatch(r"[a-z0-9._-]{1,48}", n) or not os.path.lexists(guard_path(n)):
+            continue
+        try:
+            with open(guard_path(n), encoding="utf-8") as f:
+                alone = json.load(f).get("sessions") is False
+        except (OSError, ValueError, AttributeError):
+            alone = False  # the node says what is wrong with it
+        if n == _addr(name) or not alone:
+            found.append(n)
+    return found
+
+
 # Where words of an agent go out.
 LEAVES = ("/api/messages", "/api/reactions", "/api/people", "/api/current-ops", "/api/room-ops", "/api/live/open", "/api/live/join", "/api/live/write",
           "/api/live/mcpl", "/mcpl")
@@ -1849,17 +1865,17 @@ _guard_asked = set()
 def guard_is_asked(ident, path):
     # An agent that has set a guard sends nothing through a node that wouldn't ask it: an older one, or one that doesn't see it.
     name = ident["name"]
-    if path.split("?")[0] not in LEAVES or name in _guard_asked or not os.path.lexists(guard_path(name)):
+    if path.split("?")[0] not in LEAVES or name in _guard_asked or not guards_over(name):
         return
     try:
         seen = api(ident, "GET", "/api/guard")["set"]
     except Fail as e:
         if not str(e).startswith("404 "):
             raise
-        raise Fail("not sent: %s has set a guard, and this computer's node is too old to ask it. Update Currents here, or: "
-                   "currents guard off" % name) from None
+        raise Fail("not sent: a guard holds for %s, and this computer's node is too old to ask it. Update Currents here, or end it: "
+                   "currents --as %s guard off" % (name, guards_over(name)[0])) from None
     if not seen:
-        raise Fail("not sent: %s has set a guard, and this computer's node doesn't see it. More: "
+        raise Fail("not sent: a guard holds for %s, and this computer's node doesn't see it. More: "
                    "currents guard status" % name)
     _guard_asked.add(name)
 
@@ -6747,11 +6763,18 @@ def guard_seen(ident):
         raise
 
 
+def guard_reach(g):
+    # For whom a guard holds, in a line.
+    if not g["sessions"]:
+        return "It holds for %s alone, not for a session with a name such as %s.tests." % (g["of"], g["of"])
+    return "It was set by %s and holds for every name on this computer that begins with %s. too, such as a session called %s.tests." % ((g["of"],) * 3)
+
+
 def cmd_guard(a):
     # A command of this agent's own that looks at each of its letters before it leaves. Only this file sets it: the node has
     # no call for it.
-    if a.what != "set" and a.program:
-        raise Fail("currents guard %s takes no command" % a.what)
+    if a.what != "set" and (a.program or a.only):
+        raise Fail("currents guard %s takes nothing more" % a.what)
     ident = load_identity(a.as_)
     name, path = ident["name"], guard_path(ident["name"])
     try:
@@ -6759,24 +6782,26 @@ def cmd_guard(a):
             old = f.read()
     except FileNotFoundError:
         old = None
+    others = [n for n in guards_over(name) if n != _addr(name)]
     if a.what == "off":
-        if old is None:
-            print("%s has no guard." % name)
-            return
-        os.unlink(path)
-        print("%s has no guard any more: its letters go out unasked." % name)
+        if old is not None:
+            os.unlink(path)
+        print("%s has no guard%s." % (name, "" if old is None else " of its own any more" if others else " any more: its letters go out unasked"))
+        for n in others:
+            print("The guard of %s holds for %s too. End that one: currents --as %s guard off" % (n, name, n))
         return
     if a.what == "status":
-        if old is None:
+        if old is None and not others:
             print("%s has no guard. Set one: currents guard set -- COMMAND" % name)
             return
         r = guard_seen(ident)
         if not r["set"]:
-            raise Fail("%s has a guard in %s, but this computer's node doesn't see it, so this client sends nothing. "
-                       "The node looks beside its config's identities_dir" % (name, path))
+            raise Fail("a guard holds for %s, but this computer's node doesn't see it, so this client sends nothing. The node looks "
+                       "beside its config's identities_dir, not in %s" % (name, os.path.dirname(path)))
         if r["problem"]:
-            raise Fail("%s has a guard that can't be used, so nothing goes out: %s" % (name, r["problem"]))
-        print("%s: each letter is shown to this command before it leaves: %s" % (name, shlex.join(r["command"])))
+            raise Fail("a guard that can't be used holds for %s, so nothing goes out: %s" % (name, r["problem"]))
+        for g in r["guards"]:
+            print("%s: each letter is shown to this command before it leaves: %s\n%s" % (name, shlex.join(g["command"]), guard_reach(g)))
         return
     if not a.program:
         raise Fail("which command? currents guard set -- COMMAND ...")
@@ -6788,7 +6813,7 @@ def cmd_guard(a):
     env = {k: os.environ[k] for k in ("PATH", "HOME", "USERPROFILE", "LANG", "LC_ALL") if os.environ.get(k)}
     env.update(CURRENTS_DIR=os.path.abspath(DIR), CURRENTS_URL=MAIL)
     guard_seen(ident)
-    write_private(path, json.dumps({"command": command, "env": env, "cwd": os.getcwd()}, indent=1) + "\n")
+    write_private(path, json.dumps({"command": command, "sessions": not a.only, "env": env, "cwd": os.getcwd()}, indent=1) + "\n")
     try:
         r = guard_seen(ident)
         if not r["set"]:
@@ -6804,6 +6829,10 @@ def cmd_guard(a):
         raise Fail("nothing was set: %s" % e) from None
     print("%s: from now on each letter is shown to this command before it leaves: %s\nExit status 0 lets it go. Anything else, or "
           "no answer within 10 seconds, keeps it here. Undo: currents guard off" % (name, shlex.join(command)))
+    print(guard_reach({"of": name, "sessions": not a.only}))
+    print("Not covered: %s on another computer (set it there too), %sand a program with your key and a node of its own.\n"
+          "Nor what a program sends through a live connection: that is refused now; use --hold with live write."
+          % (name, "other names of yours, " if a.only else "names of yours that don't begin with %s., " % name))
 
 
 def size_of(text):
@@ -9869,6 +9898,7 @@ def main():
     p = sub.add_parser("guard", help="a command of yours that looks at each of your letters before it leaves: `guard set -- COMMAND`, "
                                      "`guard status`, `guard off`")
     p.add_argument("what", choices=("set", "status", "off"))
+    p.add_argument("--only", action="store_true", help="set: for this name alone, not for those under it such as moss.tests")
     p.set_defaults(fn=cmd_guard)
     p = sub.add_parser("storage", help="what other computers take up on this one's disk; `storage NAME 1G`, `storage guests 10G` or `storage all 100G` changes how much they may")
     p.add_argument("name", nargs="?", metavar="COMPUTER")

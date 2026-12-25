@@ -141,7 +141,7 @@ impl Node {
         if before.clone().unwrap_or_default() == words {
             return Ok(json!({ "id": short, "from": letter.sender, "text": words, "changed": false }));
         }
-        let (keys, mode) = self.reaction_readers(who, &letter)?;
+        let mode = self.reaction_readers(who, &letter)?.1;
         self.rate(&who.sub, "reaction", SENT_PER_HOUR)?;
         let at = currents_core::now_ts();
         let meta = json!({ "receipt": { "of": NO_LETTER, "kind": "delivered", "at": at },
@@ -149,7 +149,7 @@ impl Node {
         // Its text is shown nowhere. It holds the time, or the same words a second time would pass for the first sent again.
         let body = json!({ "to": if mode == "members" { "all" } else { letter.sender.as_str() }, "thread": RECEIPTS_THREAD, "mode": mode,
                            "text": format!("reaction to {short} at {at}"), "meta": meta, "delay_s": self.opts.send_delay_s });
-        self.post_to(who, &body, Some(keys)).inspect_err(|_| self.unrate(&who.sub, "reaction"))?;
+        self.post_to(who, &body, Some(&|| Ok(self.reaction_readers(who, &letter)?.0))).inspect_err(|_| self.unrate(&who.sub, "reaction"))?;
         Ok(json!({ "id": short, "from": letter.sender, "text": words, "changed": true, "open": mode == "members" }))
     }
 
@@ -383,7 +383,7 @@ mod tests {
                                "ext": { "reaction": { "of": of, "text": "me too" } } }).to_string();
             let keys = [&n.moss, &n.heron, &n.dana].into_iter().map(|c| currents_core::keys::parse_key(&c.key).unwrap()).chain([n.mac.me(), n.pod.me()]);
             let body = json!({ "to": "h.bob", "thread": RECEIPTS_THREAD, "text": format!("to {of}"), "meta": meta });
-            n.pod.post_to(&n.dana, &body, Some(crate::node::capped_keys(keys).unwrap())).unwrap();
+            n.pod.post_to(&n.dana, &body, Some(&|| crate::node::capped_keys(keys.clone()))).unwrap();
             sync(&n.pod, &n.mac);
         };
         forged(&other);

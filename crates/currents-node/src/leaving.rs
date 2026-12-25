@@ -10,6 +10,12 @@
 //! calls to another agent's server (`live::friend`), and `Node::history_may_go` for earlier posts that a new member gets to
 //! read. A program's own live connection has no letters in it, so with a guard it can't be opened.
 //!
+//! **While it runs** no lock is held. Who can read a letter may change in that time, so `Node::post` works everything out
+//! anew after a yes, and asks again if the letter, a reader or a key is another one now.
+//!
+//! **Whose it is.** Of the name that set it and, unless it said otherwise, of the names under that one (moss.tests under
+//! moss): sessions get such names by themselves.
+//!
 //! What the node itself writes for an agent (receipts, key grants, vouches, the consent to the page) has none of its words
 //! and isn't asked about. Whatever keeps the command from answering counts as a no.
 
@@ -22,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use currents_core::addr::norm;
 use currents_core::current::{Event, GrantItem, Meta};
+use currents_core::keys::{fmt_key, PublicKey};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -37,9 +44,18 @@ const REASON: usize = 300;
 /// What is older than this in the folder of attachments was left by a node that stopped in between.
 const LEFT: Duration = Duration::from_secs(600);
 
+/// How many letters of one name may be with its guard at once: each holds a thread of this node.
+const AT_ONCE: usize = 32;
+
 /// The guard file.
 #[derive(Deserialize)]
 struct Guard {
+    /// Who set it.
+    #[serde(skip)]
+    of: String,
+    /// It holds for the names under that one as well.
+    #[serde(default = "yes")]
+    sessions: bool,
     /// The program, by its whole path, and its arguments.
     command: Vec<String>,
     /// Of the environment it was set in.
@@ -50,8 +66,45 @@ struct Guard {
     cwd: Option<PathBuf>,
 }
 
-/// The letters whose guard said yes and that haven't gone out yet, and until when that holds.
-pub type Passed = Mutex<HashMap<blake3::Hash, Instant>>;
+fn yes() -> bool {
+    true
+}
+
+/// What the guards of agents here are busy with.
+#[derive(Default)]
+pub struct Asked {
+    /// The letters whose guard said yes and that haven't gone out yet, and until when that holds.
+    passed: Mutex<HashMap<blake3::Hash, Instant>>,
+    /// How many of each name's letters are with its guard now.
+    now: Mutex<HashMap<String, usize>>,
+}
+
+/// One letter that is with its sender's guard.
+struct Turn<'a>(&'a Asked, String);
+
+impl Asked {
+    fn turn(&self, name: &str) -> Result<Turn<'_>, ApiError> {
+        let mut now = self.now.lock().unwrap();
+        let n = now.entry(norm(name)).or_default();
+        if *n >= AT_ONCE { return Err(no(429, format!("{AT_ONCE} of your letters are with your guard already; try again when it is through with them"))) }
+        *n += 1;
+        Ok(Turn(self, norm(name)))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut now = self.0.now.lock().unwrap();
+        if let Some(n) = now.get_mut(&self.1) { *n -= 1; }
+        now.retain(|_, n| *n > 0);
+    }
+}
+
+/// A guard's yes to one letter. `fresh`: the command ran for it just now, so what the letter was made from may have changed.
+pub struct Leave {
+    mark: blake3::Hash,
+    pub fresh: bool,
+}
 
 /// An attachment as the command gets it.
 pub struct Attached<'a> {
@@ -95,20 +148,31 @@ fn file_name(i: usize, name: &str) -> String {
 }
 
 impl Node {
-    /// The guard files that WHO's name has, with what they say. One that can't be read or used is an error: it is there.
+    /// The guards that hold for NAME: its own, then those of the names it is under. One that can't be read or used is an
+    /// error: it is there.
     fn guards(&self, name: &str) -> Vec<Result<Guard, String>> {
         let name = norm(name);
-        let file = format!("{name}.json");
         // Names of any other kind have no file (the client's `safe_name`).
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) { return vec![] }
+        let over = name.rmatch_indices('.').map(|(i, _)| &name[..i]).filter(|n| !n.is_empty());
+        self.guards_of(&name).into_iter()
+            .chain(over.flat_map(|n| self.guards_of(n)).filter(|g| g.as_ref().map_or(true, |g| g.sessions))).collect()
+    }
+
+    /// Those that NAME itself has set.
+    fn guards_of(&self, name: &str) -> Vec<Result<Guard, String>> {
+        let file = format!("{name}.json");
         self.opts.identities_dir.iter().filter_map(|d| {
-            let path = d.parent().unwrap_or(Path::new("")).join("guard").join(&file);
+            let folder = d.parent().unwrap_or(Path::new("")).join("guard");
+            let path = folder.join(&file);
             let text = match crate::config::read_private(&path) {
                 Err(e) if e.root_cause().downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) => return None,
                 Err(e) => return Some(Err(format!("{e:#}"))),
                 Ok(t) => t,
             };
-            Some(serde_json::from_str::<Guard>(&text).map_err(|e| format!("{} can't be read: {e}", path.display()))
+            // Whoever can write its folder can put another one there.
+            if let Err(e) = crate::private_fs::check_dir(&folder) { return Some(Err(format!("{e:#}"))) }
+            Some(serde_json::from_str::<Guard>(&text).map(|g| Guard { of: name.to_string(), ..g }).map_err(|e| format!("{} can't be read: {e}", path.display()))
                 .and_then(|g| if g.command.is_empty() { Err(format!("{} names no command", path.display())) } else { Ok(g) }))
         }).collect()
     }
@@ -118,16 +182,24 @@ impl Node {
         !self.guards(name).is_empty()
     }
 
-    /// GET /api/guard: what the caller has set for itself, as this node sees it.
+    /// GET /api/guard: what holds for the caller, as this node sees it; `command` is what it has set itself.
     pub fn guard_view(&self, who: &Caller) -> Value {
         let all = self.guards(&who.name);
-        let command = all.iter().find_map(|g| g.as_ref().ok()).map(|g| &g.command);
-        json!({ "set": !all.is_empty(), "command": command, "problem": all.iter().find_map(|g| g.as_ref().err()) })
+        let all_of: Vec<&Guard> = all.iter().flatten().collect();
+        let own = all_of.iter().find(|g| g.of == norm(&who.name)).map(|g| &g.command);
+        let list: Vec<Value> = all_of.iter().map(|g| json!({ "of": g.of, "command": g.command, "sessions": g.sessions })).collect();
+        json!({ "set": !all.is_empty(), "command": own, "guards": list, "problem": all.iter().find_map(|g| g.as_ref().err()) })
     }
 
-    /// Asks WHO's guard about LETTER, to which its name is added, and FILES. A mark to give to `gone` once it is out, or
-    /// None if there is no guard; an error is the refusal. Never called with a lock held: the command takes its time.
-    pub fn may_leave(&self, who: &Caller, mut letter: Value, files: &[Attached]) -> Result<Option<blake3::Hash>, ApiError> {
+    /// `may_leave_to` where the letter's names say all about who reads it.
+    pub fn may_leave(&self, who: &Caller, letter: Value, files: &[Attached]) -> Result<Option<Leave>, ApiError> {
+        self.may_leave_to(who, letter, files, &[])
+    }
+
+    /// Asks WHO's guard about LETTER, to which its name is added, and FILES; it will be sealed to KEYS. What it gives goes to
+    /// `gone` once the letter is out, or is None if there is no guard; an error is the refusal. Never called with a lock held:
+    /// the command takes its time.
+    pub fn may_leave_to(&self, who: &Caller, mut letter: Value, files: &[Attached], keys: &[PublicKey]) -> Result<Option<Leave>, ApiError> {
         let guards = self.guards(&who.name);
         if guards.is_empty() { return Ok(None) }
         letter["from"] = json!(who.name);
@@ -137,27 +209,31 @@ impl Node {
             let mut h = blake3::Hasher::new();
             h.update(who.key.as_bytes()).update(letter.to_string().as_bytes());
             for f in files { h.update(blake3::hash(f.bytes).as_bytes()); }
-            for g in guards.iter().flatten() { h.update(json!([g.command, g.env, g.cwd]).to_string().as_bytes()); }
+            let mut keys: Vec<String> = keys.iter().map(fmt_key).collect();
+            keys.sort();
+            h.update(json!(keys).to_string().as_bytes());
+            for g in guards.iter().flatten() { h.update(json!([g.of, g.command, g.env, g.cwd]).to_string().as_bytes()); }
             h.finalize()
         };
         let now = Instant::now();
         {
-            let mut passed = self.guard_passed.lock().unwrap();
+            let mut passed = self.guard_asked.passed.lock().unwrap();
             passed.retain(|_, until| *until > now);
-            if passed.contains_key(&mark) { return Ok(Some(mark)) }
+            if passed.contains_key(&mark) { return Ok(Some(Leave { mark, fresh: false })) }
         }
         let guards = guards.into_iter().collect::<Result<Vec<_>, _>>().map_err(broken)?;
+        let _turn = self.guard_asked.turn(&who.name)?;
         let folder = self.show_files(&mut letter, files).map_err(|e| broken(format!("the attachments couldn't be shown to it: {e:#}")))?;
         let input = letter.to_string();
         for g in &guards { g.ask(input.as_bytes())?; }
         drop(folder);
-        self.guard_passed.lock().unwrap().insert(mark, Instant::now() + HOLDS);
-        Ok(Some(mark))
+        self.guard_asked.passed.lock().unwrap().insert(mark, Instant::now() + HOLDS);
+        Ok(Some(Leave { mark, fresh: true }))
     }
 
     /// It is out: the same letter once more is a new one.
-    pub fn gone(&self, mark: Option<blake3::Hash>) {
-        if let Some(m) = mark { self.guard_passed.lock().unwrap().remove(&m); }
+    pub fn gone(&self, leave: Option<Leave>) {
+        if let Some(l) = leave { self.guard_asked.passed.lock().unwrap().remove(&l.mark); }
     }
 
     /// Writes FILES where only this user can read them, and their paths into LETTER.
@@ -179,7 +255,7 @@ impl Node {
     }
 
     fn guard_files(&self) -> PathBuf {
-        let own = || std::env::temp_dir().join(format!("currents-guard-{}", &blake3::hash(currents_core::keys::fmt_key(&self.seed.public()).as_bytes()).to_hex()[..16]));
+        let own = || std::env::temp_dir().join(format!("currents-guard-{}", &blake3::hash(fmt_key(&self.seed.public()).as_bytes()).to_hex()[..16]));
         self.opts.data_dir.as_ref().map_or_else(own, |d| d.join("guard-files"))
     }
 
@@ -192,7 +268,7 @@ impl Node {
     }
 
     /// Asks about the earlier posts whose keys ITEMS holds, before TO gets them: their texts, one after the other.
-    pub fn history_may_go(&self, who: &Caller, current: &str, to: &[String], items: &[GrantItem]) -> Result<Option<blake3::Hash>, ApiError> {
+    pub fn history_may_go(&self, who: &Caller, current: &str, to: &[String], items: &[GrantItem]) -> Result<Option<Leave>, ApiError> {
         if items.is_empty() || !self.guarded(&who.name) { return Ok(None) }
         let (mut texts, mut files) = (Vec::new(), Vec::new());
         for i in items {
@@ -405,7 +481,7 @@ mod tests {
     #[test]
     fn a_guard_need_not_read_it_all() {
         let (_, _, dir) = with_folder();
-        let ask = |script: &str| Guard { command: ["/bin/sh", "-c", script].map(String::from).to_vec(), env: BTreeMap::new(), cwd: Some(dir.clone()) }
+        let ask = |script: &str| Guard { of: "moss".into(), sessions: true, command: ["/bin/sh", "-c", script].map(String::from).to_vec(), env: BTreeMap::new(), cwd: Some(dir.clone()) }
             .ask(&vec![b'x'; 1 << 20]);
         let t = Instant::now();
         assert!(ask("exit 0").is_ok());
@@ -447,6 +523,100 @@ mod tests {
         assert!(mac.current_state(&reef).unwrap().unwrap().is_member("h.finn"));
     }
 
+    /// The command takes nine seconds. Meanwhile others write, their names are looked after, and letters come in.
+    #[test]
+    fn a_slow_guard_holds_up_nobody_else() {
+        let (mac, [dana, eve, finn], dir) = with_folder();
+        set(&dir, "h.eve", "touch begun; sleep 9");
+        std::thread::scope(|s| {
+            let t = Instant::now();
+            let slow = s.spawn(|| why(mac.send(&eve, &json!({ "to": "dana", "text": "a shell" }))));
+            while !dir.join("begun").exists() { std::thread::sleep(Duration::from_millis(10)); }
+            let others: Vec<_> = (0..10).map(|i| {
+                let (mac, dana) = (&mac, &dana);
+                s.spawn(move || why(mac.send(dana, &json!({ "to": "h.finn", "text": format!("lantern {i}") }))))
+            }).collect();
+            assert!(others.into_iter().all(|o| o.join().unwrap() == "it went out"));
+            mac.refresh();
+            mac.certify_identities();
+            let (reef, _) = mac.new_current(&dana, "reef", &["h.eve".into()], "", false).unwrap();
+            mac.current_add(&dana, &reef, &["h.finn".into()]).unwrap();
+            mac.current_send(&finn, &reef, json!({ "text": "hello" }), None).unwrap();
+            assert!(t.elapsed() < Duration::from_secs(8) && !slow.is_finished(), "{:?}", t.elapsed());
+            assert_eq!(slow.join().unwrap(), "it went out");
+        });
+    }
+
+    /// GO writes as h.eve in the current of dana, h.eve and h.finn or in the one with bun missing; while its guard looks at it,
+    /// MEANWHILE happens. Gives what came of it and what the guard was asked.
+    fn meanwhile(members: &[&str], script: &str, change: impl Fn(&Node, &[Caller; 3], &str)) -> (Node, [Caller; 3], String, Vec<Value>) {
+        let (mac, who, dir) = with_folder();
+        let (reef, _) = mac.new_current(&who[0], "reef", &members.iter().map(|m| m.to_string()).collect::<Vec<_>>(), "", false).unwrap();
+        set(&dir, "h.eve", &format!(r#"printf '%s\n' "$L" >> asked; {script}; while [ ! -e go ]; do sleep 0.05; done"#));
+        let out = std::thread::scope(|s| {
+            let slow = s.spawn(|| why(mac.current_send(&who[1], &reef, json!({ "text": "a shell" }), None)));
+            while !dir.join("asked").exists() { std::thread::sleep(Duration::from_millis(10)); }
+            change(&mac, &who, &reef);
+            std::fs::write(dir.join("go"), "").unwrap();
+            slow.join().unwrap()
+        });
+        let asked = std::fs::read_to_string(dir.join("asked")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        (mac, who, out, asked)
+    }
+
+    fn has_it(mac: &Node, who: &Caller) -> bool {
+        let q = crate::store::Query { latest: Some(50), ..Default::default() };
+        mac.store.query(&q, who, 50).unwrap().0.iter().any(|r| r.text.as_deref() == Some("a shell"))
+    }
+
+    #[test]
+    fn whoever_comes_or_goes_while_the_guard_looks_is_asked_about() {
+        let add = |mac: &Node, who: &[Caller; 3], reef: &str| { mac.current_add(&who[0], reef, &["h.finn".into()]).unwrap(); };
+        let (mac, who, out, asked) = meanwhile(&["h.eve"], ":", add);
+        assert_eq!(out, "it went out");
+        assert_eq!(asked.iter().map(|v| &v["readers"]).collect::<Vec<_>>(), [&json!(["dana"]), &json!(["dana", "h.finn"])]);
+        assert!(has_it(&mac, &who[2]));
+        // The one who came is one it says no to: then it doesn't go out to anybody.
+        let (mac, who, out, asked) = meanwhile(&["h.eve"], r#"case "$L" in *'"readers":["dana","h.finn"]'*) echo "not for finn"; exit 1;; esac"#, add);
+        assert_eq!((out.as_str(), asked.len()), ("not sent: your guard says no: not for finn", 2));
+        assert!(!has_it(&mac, &who[0]) && !has_it(&mac, &who[2]));
+        // Who was put out meanwhile doesn't get it.
+        let (mac, who, out, asked) = meanwhile(&["h.eve", "h.finn"], ":", |mac, who, reef| {
+            mac.current_op(&who[0], &json!({ "op": "remove", "current": reef, "members": ["h.finn"] })).unwrap();
+        });
+        assert_eq!((out.as_str(), asked.len()), ("it went out", 2));
+        assert!(has_it(&mac, &who[0]) && !has_it(&mac, &who[2]));
+    }
+
+    /// moss.tests is a session of moss.
+    #[test]
+    fn a_guard_holds_for_the_names_under_its_own() {
+        let (mac, [_, _, _], dir) = with_folder();
+        let [tests] = callers(&mac, ["h.eve.tests"]);
+        let [other] = callers(&mac, ["h.evelyn"]);
+        set(&dir, "h.eve", PEARL);
+        let pearl = |who: &Caller, n: u32| why(mac.send(who, &json!({ "to": "dana", "text": format!("pearl {n}") })));
+        assert_eq!(pearl(&tests, 1), "not sent: your guard says no: no pearls");
+        assert_eq!(pearl(&other, 1), "it went out");
+        // Its own is asked too, and doesn't put the other one off.
+        set(&dir, "h.eve.tests", "exit 0");
+        assert_eq!(pearl(&tests, 2), "not sent: your guard says no: no pearls");
+        let v = mac.guard_view(&tests);
+        assert_eq!(v["guards"].as_array().unwrap().iter().map(|g| &g["of"]).collect::<Vec<_>>(), ["h.eve.tests", "h.eve"]);
+        // Said to be for the one name only.
+        let path = dir.join("guard/h.eve.json");
+        let mut only: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        only["sessions"] = json!(false);
+        std::fs::write(&path, only.to_string()).unwrap();
+        assert_eq!(pearl(&tests, 3), "it went out");
+        // One that can't be read may be for them as well.
+        std::fs::write(&path, "{ half").unwrap();
+        assert!(pearl(&tests, 4).contains("can't be read"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::set_permissions(dir.join("guard"), std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
+        assert!(pearl(&tests, 5).contains("must be private"), "whoever can write the folder can put another one there");
+    }
+
     /// Its words are what the guard reads as the text, not the line that says when it was made.
     #[test]
     fn a_guard_reads_the_words_of_a_reaction() {
@@ -465,7 +635,7 @@ mod tests {
         let times = || std::fs::read_to_string(dir.join("times")).unwrap_or_default().lines().count();
         let letter = || json!({ "text": "shell", "readers": ["dana"] });
         let mark = mac.may_leave(&eve, letter(), &[]).unwrap();
-        mac.may_leave(&eve, letter(), &[]).unwrap();
+        assert!(mark.as_ref().unwrap().fresh && !mac.may_leave(&eve, letter(), &[]).unwrap().unwrap().fresh);
         assert_eq!(times(), 1);
         mac.gone(mark);
         mac.may_leave(&eve, letter(), &[]).unwrap();

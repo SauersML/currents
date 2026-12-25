@@ -3163,10 +3163,10 @@ def node_processes(config):
         try:
             # Bytes: what it says when there is none is in the system's language and code page.
             said = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "PID eq %d" % pid], capture_output=True, timeout=30
-                                  ).stdout.decode("ascii", "replace") if pid else ""
+                                  ).stdout.decode("ascii", "replace") if pid and pid > 0 else ""
         except (OSError, subprocess.SubprocessError):
             return []
-        return [pid] if re.match(r'"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()) else []
+        return [pid] if pid and pid > 0 and re.match(r'"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()) else []
     found = []
     for line in _quiet("ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args=").stdout.splitlines():
         pid, _, args = line.strip().partition(" ")
@@ -3174,6 +3174,17 @@ def node_processes(config):
         if of in (config, os.path.realpath(config)) and os.path.basename(exe) in ("currents", "islandmail"):
             found.append(int(pid))
     return found
+
+
+def signal_node(pid, began, sig):
+    # Only the process that was recognised as the node, and only as long as its number is still its own. 0 and less are never one
+    # process: they stand for a whole group, or everything this user runs.
+    if not isinstance(pid, int) or pid <= 1 or not began or proc_start(pid) != began:
+        return
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
 
 
 def cmd_restart(a):
@@ -3208,10 +3219,7 @@ def cmd_restart(a):
 
     def stop(which):
         for p in which:
-            try:
-                os.kill(p, signal.SIGTERM)
-            except OSError:
-                pass
+            signal_node(p, before[p], signal.SIGTERM)
 
     def gone(secs):
         until = time.monotonic() + secs
@@ -3226,10 +3234,7 @@ def cmd_restart(a):
         stop(pids)
         if not gone(15):  # one that hangs
             for p in pids:
-                try:
-                    os.kill(p, getattr(signal, "SIGKILL", signal.SIGTERM))
-                except OSError:
-                    pass
+                signal_node(p, before[p], getattr(signal, "SIGKILL", signal.SIGTERM))
         if not gone(15):
             raise Fail("the node did not stop; try this again in a minute")
         kept = login_file(config)[1] if os.name == "nt" else {}

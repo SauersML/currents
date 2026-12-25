@@ -28,6 +28,13 @@ s = importlib.util.spec_from_file_location("currents", os.environ["CLIENT"]); m 
 m.RELEASES = os.environ["GITHUB"]
 if os.environ.get("FREE"):
     m.shutil.disk_usage = lambda p: collections.namedtuple("u", "total used free")(1 << 40, 0, int(os.environ["FREE"]))
+def kill(pid, sig, real=os.kill):  # writes down each signal, and lets none through that would hit more than one process
+    if sig:
+        with open(os.environ["SIGNALS"], "a") as f:
+            f.write("%d\\n" % pid)
+    if pid > 1 or not sig:
+        real(pid, sig)
+m.os.kill = kill
 sys.argv[0] = os.environ["CLIENT"]
 m.main()
 '''
@@ -82,7 +89,7 @@ def main():
     shutil.copy2(a.bin, node)
     people = {"a": "moss", "b": "biscuit", "c": "pickle", "d": "fern"}
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in people}
-    printed = []
+    printed, signals = [], os.path.join(work, "signals")
 
     def path(host, *names):
         return os.path.join(work, "jane-oneil", host, *names)
@@ -91,7 +98,7 @@ def main():
         home = path(host, "home")
         os.makedirs(home, exist_ok=True)
         e = client_env(path(host, "mail"), ports[host][0], **dict(dict(
-            HOME=home, USERPROFILE=home, CLIENT=a.currents, GITHUB=github, PATH=bins + os.pathsep + os.environ["PATH"],
+            HOME=home, USERPROFILE=home, CLIENT=a.currents, GITHUB=github, SIGNALS=signals, PATH=bins + os.pathsep + os.environ["PATH"],
             CLAUDE_CONFIG_DIR=path(host, "home", ".claude")), **more))
         for n in ("CURRENTS_URL", "ISLANDMAIL_URL"):  # as on a newcomer's computer: the node's address is in its config
             del e[n]
@@ -225,6 +232,42 @@ def main():
         old = pid("a")
         rc, out = cl("a", "restart")
         check("restart replaces one that runs", rc == 0 and pid("a") not in (0, old) and not im.proc_start(old), out)
+        # A pid file that names no process, or another program's.
+        note, bystander = path("a", "mail", "node", "node.pid"), subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        for text in ("0", "-1", "", "x", "1", str(bystander.pid)):
+            for running in (True, False):
+                old = pid("a")
+                if not running:
+                    stop("a")
+                with open(note, "w") as f:
+                    f.write(text)
+                open(signals, "w").close()
+                rc, out = cl("a", "restart")
+                with open(signals) as f:
+                    hit = set(map(int, f.read().split()))
+                says = "a pid file with %s, the node %s: " % (repr(text) if len(text) < 3 else "another program's number", "runs" if running else "is off")
+                if running and os.name == "nt":  # there nothing but the file tells which process it is
+                    check(says + "nothing is changed", rc == 1 and not hit and im.proc_start(old) and "Nothing was changed" in out, "%s %s" % (hit, out))
+                    with open(note, "w") as f:
+                        f.write("%d\n" % old)
+                else:
+                    check(says + "it runs anew, and nothing else was signalled", rc == 0 and hit == ({old} if running else set())
+                          and pid("a") not in (0, old) and not im.proc_start(old), "%s %s" % (hit, out))
+        check("the other program still runs", bystander.poll() is None)
+        bystander.kill()
+        bystander.wait()
+        got = []
+        kept, im.os = im.os, type("os", (), {"kill": lambda p, s: got.append(p), "name": os.name})
+        starts, im.proc_start = im.proc_start, lambda p: "then"
+        for p in (0, -1, 1, None, "5", -5):
+            im.signal_node(p, "then", 15)
+        im.signal_node(77, "earlier", 15)
+        im.signal_node(77, "", 15)
+        none = list(got)
+        im.signal_node(77, "then", 15)
+        im.os, im.proc_start = kept, starts
+        check("a number of 1 or less, or one that is another process's by now, is never signalled", none == [] and got == [77], "%s %s" % (none, got))
+
         if hasattr(signal, "SIGSTOP") and pid("a") > 0:
             os.kill(pid("a"), signal.SIGSTOP)
             said("a node that hangs", "a", "node", "doesn't answer", "currents restart")

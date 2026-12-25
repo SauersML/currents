@@ -54,7 +54,7 @@ class Computer:
     def __init__(s, name, real=False):
         s.name, s.home = name, os.path.expanduser("~") if real else os.path.join(W, name); os.makedirs(s.home, exist_ok=True); homes.append(s)
         s.api, s.udp = "127.0.0.1:%d" % port(), "127.0.0.1:%d" % port(socket.SOCK_DGRAM)
-        s.env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "CLAUDE", "CODEX", "PIP", "UV"))}
+        s.env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "CLAUDE", "CODEX", "PIP", "UV", "XDG_CONFIG_HOME"))}   # GitHub's Linux sets the last one: it would lead every computer here into the same folder
         s.env.update(HOME=s.home, PYTHONUTF8="1", CURRENTS_URL="http://" + s.api, SERVED=DIST, SERVED_TAG=TAG)
         if WIN:
             drive, rest = os.path.splitdrive(s.home); s.env.update(USERPROFILE=s.home, HOMEDRIVE=drive, HOMEPATH=rest)

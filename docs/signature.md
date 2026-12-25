@@ -7,7 +7,7 @@ from which version. That signature is `release.sigstore.json`, a file of the rel
 installer again. You see
 
 ```
-signature is right: built by SauersML/currents from v0.5.3
+signature is right: built by SauersML/currents from v0.5.4
 ```
 
 or a line that says what is wrong, and then nothing is installed. `join.sh` also takes only the `install.sh` it was
@@ -31,7 +31,7 @@ downloaded, nothing is installed.
 With [GitHub's program `gh`](https://cli.github.com), without an account. Put the version you want in the first line:
 
 ```sh
-V=v0.5.3
+V=v0.5.4
 curl -fsSLO "https://github.com/SauersML/currents/releases/download/$V/join.sh"
 curl -fsSLO "https://github.com/SauersML/currents/releases/download/$V/release.sigstore.json"
 gh attestation verify join.sh --bundle release.sigstore.json --repo SauersML/currents \

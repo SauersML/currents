@@ -62,12 +62,22 @@ def stop():
     check("no node runs", until(lambda: not nodes()), nodes())
 
 
+def path_of_home():
+    own = "([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -match 'Neil' }) -join ';'"
+    return "$env:Path = (%s) + ';' + $env:Path; " % own
+
+
+def clients():
+    """Windows: the Python programs that run `currents join`, by number."""
+    ask = "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -match ' join ' } | ForEach-Object { $_.ProcessId }"
+    return re.findall(r"\d+", subprocess.run(["powershell", "-NoProfile", "-Command", ask], capture_output=True, text=True).stdout)
+
+
 def terminal(line, stays=False):
     """LINE typed into a new terminal: its exit code and what it says. One that STAYS, a node, is left running once it answers."""
-    print("$ " + line, flush=True)
+    print("$ " + re.sub(r"\bim1\w{16,}", "im1...", line), flush=True)
     if WINDOWS:  # PATH as the installer has set it for this home
-        own = "([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -match 'Neil' }) -join ';'"
-        argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "$env:Path = (%s) + ';' + $env:Path; %s" % (own, line)]
+        argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", path_of_home() + line]
     else:
         argv = [ENV.get("SHELL") or "/bin/bash", "-lic" if sys.platform == "darwin" else "-ic", line]
     with tempfile.TemporaryFile() as f:  # not a pipe: a node left behind would hold it open
@@ -111,6 +121,82 @@ def try_all(text):
         try_all(out)
 
 
+def as_user(home):
+    ENV.update(HOME=home, USERPROFILE=home, HOMEPATH=os.path.splitdrive(home)[1])
+
+
+def join_again():
+    """The line for joining, pasted again after a first try that failed or was cut off, joins; after one that worked it
+    says so and changes nothing; and another invite on a computer that has joined is a join of its own."""
+    jane, fern, ash = HOME, HOME.replace("Jane", "Fern"), HOME.replace("Jane", "Ash")
+    invites = {n: re.search(r"\bim1\w{16,}", terminal("currents invite --name " + n)[1]) for n in ("fern", "ash", "pine")}
+    if not check("jane invites three", all(invites.values())):
+        return
+    stop()
+
+    def line(name, port):
+        if WINDOWS:
+            return "currents join '%s' --no-autostart --api 127.0.0.1:%d" % (invites[name][0], port)
+        return "bash %s '%s' --api 127.0.0.1:%d --no-service --from %s" % (quote(os.path.join(REPO, "join.sh")), invites[name][0], port, quote(DIST))
+
+    def paste(home, name, port):
+        as_user(home)
+        code, said = terminal(line(name, port))
+        as_user(jane)
+        return said, code == 0 and ("joined as " + name in said if WINDOWS else said.splitlines()[-1:] == ["done: you are " + name])
+
+    def jane_on():
+        old = nodes()
+        terminal("currents-node run " + quote(os.path.join(jane, ".currents", "node", "config.json")), stays=True)
+        new = [n for n in nodes() if n not in old]
+        check("jane's computer is on", until(up) and len(new) == 1, new)
+        return new
+
+    def off(pids):
+        for n in pids:
+            os.kill(int(n), signal.SIGTERM)
+        check("jane's computer is off", until(lambda: not set(pids) & set(nodes())))
+
+    def trust():
+        with open(os.path.join(fern, ".currents", "node", "members.json"), "rb") as f:
+            return f.read()
+
+    os.mkdir(fern)
+    said, _ = paste(fern, "fern", 8797)
+    check("jane's computer is off: joining says so", "can't be reached now" in said and "imr1" in said and "joined as" not in said)
+    # Another one is cut off while it waits.
+    os.mkdir(ash)
+    as_user(ash)
+    with tempfile.TemporaryFile() as f:
+        argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", path_of_home() + line("ash", 8807)] if WINDOWS else ["bash", "-c", line("ash", 8807)]
+        p = subprocess.Popen(argv, env=ENV, cwd=ash, stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=not WINDOWS)
+        there = until(lambda: os.path.exists(os.path.join(ash, ".currents", "node", "node.log")), 120)
+        time.sleep(5)
+        check("a first try is cut off while it waits", there and p.poll() is None, p.poll())
+        if WINDOWS:
+            subprocess.run(["taskkill", "/F", "/PID", str(p.pid)] + sum((["/PID", c] for c in clients()), []), capture_output=True)
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+    as_user(jane)
+    pid = jane_on()
+    said, ok = paste(fern, "fern", 8797)
+    check("the same line joins after a try that failed", ok and "already joined" not in said)
+    said, ok = paste(ash, "ash", 8807)
+    check("the same line joins after a try that was cut off", ok and "already joined" not in said)
+    was = trust()
+    said, ok = paste(fern, "fern", 8797)
+    check("after a join that worked it says so and changes nothing", ok and "already joined as fern; nothing was changed" in said and trust() == was)
+    off(pid)
+    said, ok = paste(fern, "fern", 8797)
+    check("also while jane's computer is off", ok and "already joined as fern" in said and trust() == was)
+    said, ok = paste(fern, "pine", 8797)
+    check("another invite is not taken for the one that worked", "can't be reached now" in said and "joined as" not in said)
+    pid = jane_on()
+    said, ok = paste(fern, "pine", 8797)
+    check("and joins when jane's computer is on", ok and "already joined" not in said)
+
+
 def main():
     if nodes() or up():
         sys.exit("a node runs here already: nothing was done")
@@ -134,6 +220,7 @@ def main():
         code, said = terminal("bash %s --no-service --no-test" % quote(os.path.join(REPO, "join.sh")))
         check("join.sh runs", code == 0 and said.splitlines()[-1:] == ["done: you are jane"], code)
         try_all(said)
+    join_again()
     stop()
     if WINDOWS:  # the installer ends by trying what it has installed
         other = HOME.replace("Jane", "Jos\u00e9")

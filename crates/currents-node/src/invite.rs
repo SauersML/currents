@@ -248,6 +248,18 @@ fn encode_invite(inv: &Invite, node: &Node) -> String {
 }
 
 pub fn read_invite(s: &str, now: i64) -> Result<Invite, String> {
+    let inv = decode_invite(s)?;
+    if inv.exp > now + MAX_INVITE_LIFE_MS + SKEW_MS {
+        return Err("invite runs longer than 7 days".into());
+    }
+    if now >= inv.exp {
+        return Err(format!("invite expired at {}", currents_core::ts_from_millis(inv.exp)));
+    }
+    Ok(inv)
+}
+
+/// An invite that is whole and signed, of any age.
+fn decode_invite(s: &str) -> Result<Invite, String> {
     let raw = open(s, INVITE_PREFIX, INVITE_CTX, "an invite")?;
     let mut r = R(&raw);
     let bad = |e: String| format!("invite {e}");
@@ -274,12 +286,6 @@ pub fn read_invite(s: &str, now: i64) -> Result<Invite, String> {
     check_words(inv.from.as_deref(), inv.current.as_deref()).map_err(bad)?;
     if !inv.relay.iter().all(|r| r.bytes().all(|b| b.is_ascii_graphic())) {
         return Err("invite names a relay that is no address".into());
-    }
-    if inv.exp > now + MAX_INVITE_LIFE_MS + SKEW_MS {
-        return Err("invite runs longer than 7 days".into());
-    }
-    if now >= inv.exp {
-        return Err(format!("invite expired at {}", currents_core::ts_from_millis(inv.exp)));
     }
     Ok(inv)
 }
@@ -325,6 +331,8 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
     let _ = db.execute("ALTER TABLE join_invites ADD COLUMN revoked_ms INTEGER", []);
     // 1: the joining node is trusted in full (invite --full); 0, the default: for its invited names only (scoped).
     let _ = db.execute("ALTER TABLE join_invites ADD COLUMN full INTEGER NOT NULL DEFAULT 0", []);
+    // The invites this node itself has joined with, once the inviting node has said yes.
+    db.execute_batch("CREATE TABLE IF NOT EXISTS joined_with (nonce TEXT PRIMARY KEY);")?;
     Ok(())
 }
 
@@ -629,6 +637,43 @@ pub enum Outcome {
     /// It was reached, but our turn did not come within this many seconds.
     Busy(u64),
     Unreachable(String),
+    /// This node has no network itself, so nobody was asked.
+    NoNetwork(String),
+}
+
+/// Whether the node of `inv` has let this one in, as far as can be seen without asking it: the invited names are ours, and
+/// we hold a certificate of an agent of its, which it gives only to nodes it trusts. Its place on our trust file says
+/// nothing: a join that never reached it puts it there, too. Nor does a contact made through people.
+fn let_in(node: &Node, inv: &Invite) -> Result<bool, ApiError> {
+    let me = fmt_key(&node.seed.public());
+    let ours = {
+        let list = node.members.read().unwrap();
+        list.nodes.iter().any(|n| n.key == inv.node.key)
+            && split_names(&inv.name).is_ok_and(|names| list.nodes.iter().find(|n| n.key == me).is_some_and(|m| names.iter().all(|n| m.covers(n))))
+    };
+    let contact: bool = node.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM people_nodes WHERE node = ?)", [&inv.node.key], |r| r.get(0))
+        .map_err(anyhow::Error::from)?;
+    Ok(ours && !contact && node.agents().iter().any(|a| a.homes.iter().any(|h| fmt_key(h) == inv.node.key)))
+}
+
+/// The answer to POST /api/joins for an invite this node has joined with already: nothing is asked or changed. For one
+/// that has expired, that the inviting node has let us in is enough: it can't be used for anything else.
+pub fn joined_already(node: &Node, body: &Value) -> Result<Option<Value>, ApiError> {
+    let (raw, alike) = (arg_str(body, "invite").trim(), arg_str(body, "lookalike"));
+    operator(node, body, "join", &if alike.is_empty() { raw.to_string() } else { format!("{raw}|lookalike={alike}") })?;
+    let Ok(inv) = decode_invite(raw) else { return Ok(None) };  // join_prepare says what is wrong with it
+    let list = node.members.read().unwrap().clone();
+    if inv.network != list.network || !list.nodes.iter().any(|n| n.key == inv.node.key) { return Ok(None); }
+    let noted: bool = node.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM joined_with WHERE nonce = ?)", [b64u(&inv.nonce)], |r| r.get(0))
+        .map_err(anyhow::Error::from)?;
+    if !noted && !(now_millis() >= inv.exp && let_in(node, &inv)?) { return Ok(None); }
+    let names = split_names(&inv.name).map_err(|e| ApiError::new(400, e))?;
+    Ok(Some(json!({
+        "joined": true, "already": true, "unreachable": null, "reply": null, "network": list.network, "seq": list.seq,
+        "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
+        "name": inv.name, "names": names, "added_name": false, "related": [], "people_only": false, "current": null, "room": null,
+        "relay": { "invite": inv.relay, "node": crate::net::relay_entries(&list, &node.opts.relay), "suggested": [] },
+    })))
 }
 
 /// POST /api/joins {invite, lookalike?, ts, sig}, first half: check the invite and make the reply. Nothing changes yet.
@@ -674,8 +719,13 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             "the computer of whoever invited you is on, but busy: it did not get to you within {s} s, perhaps because many \
              people are joining at once. Your invite is still good: run the same command again in a minute"))),
         Outcome::Unreachable(why) => (false, Some(why)),
+        Outcome::NoNetwork(why) => return Err(ApiError::new(503, format!(
+            "the network of this computer did not open: {why}. Nobody was asked yet, and your invite is still good: run the \
+             same command again when that is solved"))),
     };
     let (inv, meant) = (plan.inv, plan.meant);
+    // Not reached now, but it let us in before: by an earlier try, or its owner accepted the reply line.
+    let already = !joined && let_in(node, &inv)?;
     let mut related = Vec::new();
     let mut added_name = false;
     let mut suggested: Vec<String> = Vec::new();
@@ -683,6 +733,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     let list = edit_trust(node, |list, me, db| {
         (added_name, suggested) = (false, Vec::new()); // of an earlier try
         db.execute("DELETE FROM people_nodes WHERE node = ?", [&inv.node.key]).map_err(anyhow::Error::from)?;
+        if joined { db.execute("INSERT OR IGNORE INTO joined_with VALUES (?)", [b64u(&inv.nonce)]).map_err(anyhow::Error::from)?; }
         // A fresh host (this node alone on its trust file) takes the inviter's relays: it has no others and may need
         // them to reach the inviter. An existing host keeps its own: an inviter must not route all of its traffic
         // through relays of the inviter's choosing. Those it lacks are suggested.
@@ -713,7 +764,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         node.set_accepted(name, inv.current.as_deref().unwrap_or(""))?;
     }
     Ok(json!({
-        "joined": joined, "unreachable": why, "reply": if joined { Value::Null } else { plan.reply.into() },
+        "joined": joined || already, "already": already, "unreachable": why, "reply": if joined || already { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
         "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
         "name": inv.name, "names": names, "added_name": added_name, "related": related, "people_only": people.is_some(),
@@ -1146,6 +1197,30 @@ pub(crate) mod tests {
         let e = join_finish(&b, plan, Outcome::Busy(60)).unwrap_err();
         assert!(e.status == 503 && e.message.contains("busy") && e.message.contains("run the same command again"), "{}", e.message);
         assert_eq!(b.members.read().unwrap().nodes.len(), 1);
+    }
+
+    /// Whether a join went through is what the inviting node has said, not what a failed try leaves here.
+    #[test]
+    fn only_a_join_that_went_through_counts_as_joined() {
+        let (a, b) = (node_on([5u8; 32], &["alice"]), node_on([5u8; 32], &[]));
+        let inv = week(&a, "moss");
+        let ask = |inv: &str| joined_already(&b, &signed(&b, "join", inv, json!({ "invite": inv }))).unwrap();
+        assert!(ask(&inv).is_none());
+        let tried = join(&b, &inv).unwrap();
+        assert_eq!((&tried["joined"], &tried["already"]), (&json!(false), &json!(false)), "nobody was reached");
+        assert!(tried["reply"].is_string() && b.members.read().unwrap().nodes.len() == 2);
+        assert!(ask(&inv).is_none(), "the inviting node is on the trust file, and that proves nothing");
+        let plan = join_prepare(&b, &signed(&b, "join", &inv, json!({ "invite": inv }))).unwrap();
+        assert_eq!(join_finish(&b, plan, Outcome::Answered(json!({ "ok": true }))).unwrap()["joined"], true);
+        let seq = b.members.read().unwrap().seq;
+        let said = ask(&inv).expect("joined");
+        assert_eq!((&said["joined"], &said["already"], &said["names"]), (&json!(true), &json!(true), &json!(["moss"])));
+        assert_eq!(b.members.read().unwrap().seq, seq, "nothing changed");
+        assert!(ask(&week(&a, "fern")).is_none(), "another invite of the same node is another join");
+        assert!(joined_already(&b, &json!({ "invite": inv })).is_err(), "only the owner may ask");
+        // Whoever has taken the inviting node off the trust file can join again.
+        edit_trust(&b, |list, me, _| { list.nodes.retain(|n| n.key == me); Ok(()) }).unwrap();
+        assert!(ask(&inv).is_none());
     }
 
     #[test]

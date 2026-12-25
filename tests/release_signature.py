@@ -316,6 +316,14 @@ def main():
     check("refused: half a file", code == 1 and "can't be checked" in said, said)
     code, said = ask(folder, None, roots=roots)
     check("refused: no signature", code == 1 and "it has no signature" in said, said)
+    os.rename(os.path.join(folder, "currents.py"), os.path.join(folder, "elsewhere"))
+    code, said = ask(folder, right, roots=roots)
+    check("refused: a missing file, by its name", code == 1 and said == "currents.py is missing", said)
+    os.mkdir(os.path.join(folder, "currents.py"))
+    code, said = ask(folder, right, roots=roots)
+    check("refused: a folder in place of a file", code == 1 and said == "currents.py can't be read", said)
+    os.rmdir(os.path.join(folder, "currents.py"))
+    os.rename(os.path.join(folder, "elsewhere"), os.path.join(folder, "currents.py"))
     code, said = ask(folder, right)
     check("refused: a made-up Sigstore, by the real roots", code == 1, said)
 
@@ -351,6 +359,8 @@ def main():
         cr.OLD["v0.5.2"] = hashlib.sha256(f.read()).hexdigest()
     code, said = ask(old, None, names, "v0.5.2")
     check("an old version as it was published", code == 0 and "from before releases came with a signature file" in said, said)
+    code, said = ask(old, None, names + ("requirements.txt",), "v0.5.2")
+    check("refused: an old version with a missing file", code == 1 and said == "requirements.txt is missing", said)
     check("refused: the same of another repository", ask(old, None, names, "v0.5.2", repo="somebody/currents")[0] == 1)
     with open(os.path.join(old, "currents.py"), "wb") as f:
         f.write(b"changed")

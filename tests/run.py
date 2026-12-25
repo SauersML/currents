@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Every test: the client on its own, then each scenario on real nodes (loopback, throwaway keys and folders).
 
-  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [--part K/N] [--keep DIR] [ONLY ...]
+  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [--part K/N] [--passed FILE] [--keep DIR] [ONLY ...]
+  python3 tests/run.py --complete DIR SYSTEM ...
 
 Each suite has its own folders and free ports, so --jobs N runs N suites at once (most of their time is waiting on
 timers); a suite's output is printed whole when it ends. --part 1/2 and --part 2/2 on two machines are all of them.
+--passed notes the suites that passed, and --complete reads such notes (SYSTEM.partK) of all machines: each suite has to have
+passed on each system exactly once.
 """
 import argparse
+import collections
 import concurrent.futures
 import os
 import shutil
@@ -23,11 +27,14 @@ SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", 
           "private_talk", "quiet", "page", "ten_guests"]
 
 
-# About how many seconds each takes: the longest start first, and the parts take equally long. One that isn't here counts 60.
-SECONDS = {"people": 300, "live:1": 110, "live:2": 110, "names": 118, "big_files": 100, "network": 95, "receipts": 95, "gossip_churn": 92, "client": 92,
-           "join_many": 90, "ten_guests": 120, "added": 90, "notify": 80, "two_nodes": 50, "current": 45, "waking": 45, "api_guard": 36,
-           "readers": 36, "go_between": 45, "invite": 30, "identity": 28, "hub_current": 22, "late_current": 17, "kel": 12, "mistakes": 10,
-           "start": 10, "privacy": 4, "mcpl_command": 2, "settings": 2}
+# About how many seconds each takes, on an Intel Mac with four at once (v0.5.4): the longest start first, and the parts take
+# equally long. One that isn't here counts 60.
+SECONDS = {"client": 377, "people": 360, "guest": 281, "names": 236, "live:1": 220, "quiet": 219, "ten_guests": 157,
+           "big_files": 140, "receipts": 128, "network": 124, "added": 120, "current": 116, "hub_current": 113,
+           "notify": 112, "page": 112, "gossip_churn": 102, "waking": 89, "two_nodes": 86, "invite": 84, "start": 75,
+           "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 56, "readers": 49, "settings": 39, "api_guard": 37,
+           "late_current": 33, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
+           "privacy": 6, "mcpl_command": 4}
 
 
 def longest_first(names):
@@ -42,11 +49,36 @@ def part_of(names, k, n):
     return parts[k - 1]
 
 
+def incomplete(folder, systems):
+    """What the notes in FOLDER lack or have too often, a line each."""
+    passed = {s: collections.Counter() for s in systems}
+    wrong = []
+    for file in sorted(os.listdir(folder)):
+        system, _, _ = file.rpartition(".part")
+        if system not in passed:
+            wrong.append("%s: of no system that was asked for" % file)
+            continue
+        with open(os.path.join(folder, file)) as f:
+            passed[system].update(f.read().split())
+    for system, times in passed.items():
+        wrong += ["%s: %s did not pass" % (system, n) for n in SUITES if not times[n]]
+        wrong += ["%s: %s ran %d times" % (system, n, c) for n, c in times.items() if c > 1]
+        wrong += ["%s: %s is no suite" % (system, n) for n in times if n not in SUITES]
+    return wrong
+
+
 def main():
+    if sys.argv[1:2] == ["--complete"]:
+        if len(sys.argv) < 4:
+            sys.exit("--complete DIR SYSTEM ...")
+        wrong = incomplete(sys.argv[2], sys.argv[3:])
+        print("\n".join(wrong) or "%d suites, each passed once on each of: %s" % (len(SUITES), ", ".join(sys.argv[3:])))
+        sys.exit(1 if wrong else 0)
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--jobs", type=int, default=1, help="suites to run at once")
     ap.add_argument("--part", default="1/1", metavar="K/N", help="only the K-th of N parts of the suites")
+    ap.add_argument("--passed", metavar="FILE", help="write the names of the suites that passed here")
     ap.add_argument("--keep", metavar="DIR", help="copy the folder of each suite that fails here: its nodes' logs and stores")
     ap.add_argument("only", nargs="*", help="run only these suites")
     a = ap.parse_args()
@@ -102,6 +134,9 @@ def main():
                 report(name, rc, start)
                 if rc:
                     failed.append(name)
+    if a.passed:
+        with open(a.passed, "w") as f:
+            f.write("".join(n + "\n" for n in names if n not in failed))
     print("\n%d suites, %d failed%s; logs in %s" % (len(names), len(failed),
                                                      ": " + ", ".join(failed) if failed else "", root))
     sys.exit(1 if failed else 0)

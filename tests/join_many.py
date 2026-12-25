@@ -76,7 +76,10 @@ def main():
             trusted = sorted(n["names"][0] for n in json.load(f)["nodes"])
         check("and the inviting node trusts each for its own name", trusted == sorted(names + ["fern"]), "%d nodes" % len(trusted))
         rc, out, err, _ = join(names[0], 60)
-        check("the same command once more does no harm", rc == 0 and out.startswith("joined as " + names[0]), (out + err)[-300:])
+        with open(os.path.join(work, "trust-hub.json")) as f:
+            after = sorted(n["names"][0] for n in json.load(f)["nodes"])
+        check("the same command once more says so and changes nothing",
+              rc == 0 and out.startswith("already joined as %s; nothing was changed" % names[0]) and after == trusted, (out + err)[-300:])
 
         def refused():
             with open(os.path.join(work, "hub.log"), encoding="utf-8", errors="replace") as f:

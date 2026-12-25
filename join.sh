@@ -152,7 +152,8 @@ except (OSError, ValueError, AttributeError): main=None
 print(main if main in have else have[0] if have else "")' "$IM"
 }
 
-# 2. Join (skipped when this host already has the invite's identity and a node).
+# 2. Join. With an invite, the node says whether that has gone through before: a key or a config here doesn't, as a try that
+# reached nobody leaves them, too.
 NAMES=()
 if [ -n "$INVITE" ]; then
     [ -n "$TEST_TO" ] || TEST_TO=$(inviter_of_invite "$INVITE" || true)
@@ -168,44 +169,6 @@ start_node_bg() {
     for _ in $(seq 1 150); do node_up && return 0; sleep 0.2; done
     return 1
 }
-lines=$(wc -l <"$LOG")
-if [ -n "$NAME" ]; then
-    say "already joined as $NAME"
-    [ -z "$LISTEN" ] || say "--listen is for the first start only; this computer's address stays as it was"
-    node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
-elif [ -n "$START" ]; then
-    say "making the first node of a new network, for $START"
-    run "$IMC" start "$START" ${API:+--api "$API"} ${LISTEN:+--listen "$LISTEN"} || die "$(why)"
-    NAME="$START"
-    say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
-else
-    [ -n "$INVITE" ] || die "usage: join.sh INVITE (the im1... line you were sent), or without one: join.sh --start NAME"
-    if [ ${#NAMES[@]} = 0 ]; then
-        why=$(tail -n 1 "$LOG" | sed 's/^Error: //')
-        case "$why" in *expired*) die "$why. Ask whoever invited you for a new one" ;; *) die "the invite was refused: $why. $AGAIN" ;; esac
-    fi
-    say "joining as ${NAMES[*]}"
-    jargs=(join "$INVITE")
-    [ -z "$API" ] || jargs+=(--api "$API")
-    [ -z "$LISTEN" ] || jargs+=(--listen "$LISTEN")
-    say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
-    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
-    printf '%s\n' "$jout" >>"$LOG"
-    if ! printf '%s\n' "$jout" | grep -q '^joined as '; then
-        printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. Send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
-        exit 1
-    fi
-    NAME=$(my_name "${NAMES[@]}")
-    [ -n "$NAME" ] || NAME=$(printf '%s\n' "$jout" | sed -n 's/^joined as \([^;,]*\).*/\1/p' | head -n 1)
-fi
-[ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
-shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
-[ -z "$shown" ] || printf '%s\n' "$shown"
-# Every client call below talks to this host's node, wherever its API listens.
-CURRENTS_URL="http://$(pyq 'import json,sys; print(json.load(open(sys.argv[1])).get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:"))' "$CONFIG")"
-export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the new name reads the second
-
-# 3. Keep the node running across reboots.
 bg_node_pid() {  # the pid of a node this script or join started by hand, if it still runs
     local pid comm
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
@@ -213,16 +176,80 @@ bg_node_pid() {  # the pid of a node this script or join started by hand, if it 
     comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
     case "$comm" in *currents-node*|*islandmail-node*) echo "$pid" ;; *) return 1 ;; esac
 }
-other_service() {  # the node is up but not one started by hand: something else (a service) already runs it
-    node_up && ! bg_node_pid >/dev/null
-}
 stop_bg_node() {  # the node join started by hand, so the service can take its port
     local pid comm
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 0
     comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
     case "$comm" in *currents-node*|*islandmail-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
-    for _ in $(seq 1 50); do node_up || return 0; sleep 0.2; done
+    # Until it has ended: it stops answering a few seconds before it lets go of its store, and a new one needs that.
+    for _ in $(seq 1 150); do case "$(ps -p "$pid" -o stat= 2>/dev/null || true)" in ""|*Z*) return 0 ;; esac; sleep 0.2; done
+}
+node_url() {  # wherever this host's node listens
+    printf 'http://%s' "$(pyq 'import json,sys; print(json.load(open(sys.argv[1])).get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:"))' "$CONFIG")"
+}
+knows() {  # NAME AGENT: whether NAME's node knows AGENT; an inviting agent's key comes only from a computer that has let this one in
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    CURRENTS_URL=$(node_url) ISLANDMAIL_URL=$(node_url) "$IMC" --as "$1" who 2>>"$LOG" | awk -v who="$2" '$1 == who { hit = 1 } END { exit !hit }'
+}
+lines=$(wc -l <"$LOG")
+if [ -n "$NAME" ] && [ -z "$INVITE" ]; then
+    say "there is a node here already, for $NAME"
+    [ -z "$LISTEN" ] || say "--listen is for the first start only; this computer's address stays as it was"
+    node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
+elif [ -n "$START" ]; then
+    say "making the first node of a new network, for $START"
+    run "$IMC" start "$START" ${API:+--api "$API"} ${LISTEN:+--listen "$LISTEN"} || die "$(why)"
+    NAME="$START"
+    say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
+elif [ -n "$INVITE" ] && [ ${#NAMES[@]} = 0 ] && [ -n "$NAME" ] && [ -f "$IM/selftest-$NAME.ok" ] && [[ "$(tail -n 1 "$LOG")" == *expired* ]]; then
+    say "this invite has expired; $NAME joined earlier, so it isn't needed"
+    node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
+else
+    [ -n "$INVITE" ] || die "usage: join.sh INVITE (the im1... line you were sent), or without one: join.sh --start NAME"
+    if [ ${#NAMES[@]} = 0 ]; then
+        why=$(tail -n 1 "$LOG" | sed 's/^Error: //')
+        case "$why" in *expired*) [ -f "$CONFIG" ] || die "$why. Ask whoever invited you for a new one" ;; *) die "the invite was refused: $why. $AGAIN" ;; esac
+    fi
+    if [ -f "$CONFIG" ]; then
+        [ -z "$LISTEN" ] || say "--listen is for the first start only; this computer's address stays as it was"
+        # A node of a first try that failed starts anew where there is a web proxy: it may have been set since.
+        if [ -n "${HTTPS_PROXY:-${https_proxy:-}}" ] && bg_node_pid >/dev/null && ! ls "$IM"/selftest-*.ok >/dev/null 2>&1; then stop_bg_node; fi
+        node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
+    fi
+    if [ -n "$NAME" ] || [ ${#NAMES[@]} = 0 ]; then say "asking the node here whether this invite has gone through; if not, it tries again"
+    else say "joining as ${NAMES[*]}"; fi
+    jargs=(join "$INVITE")
+    [ -z "$API" ] || jargs+=(--api "$API")
+    [ -z "$LISTEN" ] || jargs+=(--listen "$LISTEN")
+    [ -n "$NAME" ] || say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
+    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
+    printf '%s\n' "$jout" >>"$LOG"
+    # Programs from before v0.5.5 stay when they are installed, and don't say whether an earlier try went through.
+    if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$(inviter_of_invite "$INVITE" || true)"; then
+        jout="already joined as $NAME"
+    fi
+    if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as '; then
+        case "$(tail -n "+$((lines + 1))" "$LOG")" in *"reaches none of its relays"*)
+            die "not joined yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's, blocks them. Whoever invited you may well be on, and your invite is still good. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
+        printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. Your invite is still good: run your command again when that computer is on. If the two of you are never on together, send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
+        exit 1
+    fi
+    NAME=""
+    if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); fi
+    [ -n "$NAME" ] || NAME=$(printf '%s\n' "$jout" | sed -n -E 's/^(already )?joined as ([^;,]*).*/\2/p' | head -n 1)
+    case "$jout" in "already joined as "*) say "already joined as $NAME; nothing was changed" ;; esac
+fi
+[ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
+shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
+[ -z "$shown" ] || printf '%s\n' "$shown"
+# Every client call below talks to this host's node, wherever its API listens.
+CURRENTS_URL=$(node_url)
+export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the new name reads the second
+
+# 3. Keep the node running across reboots.
+other_service() {  # the node is up but not one started by hand: something else (a service) already runs it
+    node_up && ! bg_node_pid >/dev/null
 }
 unit_word() {  # one word of a systemd command; a plain path stays as it is, so that an existing unit is recognized
     case "$1" in *[!A-Za-z0-9_./-]*) printf '"%s"' "$(printf %s "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g')" ;; *) printf %s "$1" ;; esac

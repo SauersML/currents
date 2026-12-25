@@ -11,7 +11,7 @@ class Enough(Exception): pass
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 if WIN and not REAL: raise SystemExit("on Windows only on GitHub's computers: there are no stand-ins for its task scheduler here")
 W = os.path.realpath(tempfile.mkdtemp(prefix="rc-")); bad = []; homes = []
-OLD = "v0.5.3"; nth = itertools.count()
+OLD = "v0.5.4"; nth = itertools.count()
 def check(what, ok, detail=""):
     print("%s %s%s" % ("PASS" if ok else "FAIL", what, "" if ok else "\n     " + str(detail)[-2500:].replace("\n", "\n     ")), flush=True)
     if not ok: bad.append(what)
@@ -115,6 +115,40 @@ def letters(a, b, tag, wait=False):   # WAIT: 0.5.2, which refuses until the oth
         check("%s: %s reads it" % (tag, y.name), until(lambda: t in y.mail()), y.mail())
 def first(c, how=()):
     rc, out = c.cur("start", c.name, "--no-relay", "--listen", c.udp, "--api", c.api); return check("%s: currents start %s" % (c.name, c.name), rc == 0, out)
+def old_files():   # the installers of the release before, from GitHub
+    if not os.path.isdir(W + "/old"):
+        os.mkdir(W + "/old")
+        for n in ("install.ps1",) if WIN else ("install.sh", "join.sh"): fetch("https://github.com/SauersML/currents/releases/download/%s/%s" % (OLD, n), W + "/old/" + n)
+    return W + "/old"
+def paste(c, inv, old=False):
+    """The README's line for joining: its installer (Windows) or join.sh, of this release or of the one before."""
+    if WIN:
+        rc, out = c.install(OLD, old_files()) if old else c.install(TAG if SIGNED else None)
+        if rc: return rc, out
+        rc, more = c.cur("join", inv, "--api", c.api, "--no-autostart"); return rc, out + more
+    if old: return c.run("bash", old_files() + "/join.sh", inv, "--api", c.api, "--no-service")
+    if SIGNED: return c.run("bash", "-s", "--", inv, "--api", c.api, "--no-service", input=open(DIST + "/join.sh").read())
+    return c.run("bash", DIST + "/join.sh", inv, "--api", c.api, "--no-service", "--from", DIST)
+def is_in(c, rc, out): return rc == 0 and ("joined as " + c.name in out if WIN else out.rstrip().endswith("done: you are " + c.name))
+def not_yet(rc, out): return "can't be reached now" in out and "imr1" in out and "joined as" not in out and (WIN or rc != 0)
+def again(a):
+    """The line for joining, pasted a second time, from alice's computer off to on."""
+    print("== THE SAME LINE AGAIN")
+    fern, stork, heron = Computer("fern"), Computer("stork"), Computer("heron"); inv = {c.name: invite(a, c.name) for c in (fern, stork, heron)}
+    rc, out = paste(heron, inv["heron"], old=True); check("heron joins with %s" % OLD, is_in(heron, rc, out), out); letters(a, heron, "joined with " + OLD)
+    a.stop()
+    rc, out = paste(fern, inv["fern"]); check("fern, alice's computer off: it says so", not_yet(rc, out), out); note(out)
+    rc, out = paste(stork, inv["stork"], old=True); check("stork with %s, alice's computer off: no join" % OLD, "can't be reached now" in out and "joined as" not in out, out)
+    rc, out = paste(stork, inv["stork"]); check("stork with the new line, still off: it says so", not_yet(rc, out), out)
+    rc, out = paste(heron, inv["heron"]); check("heron with the new line, off: already joined", is_in(heron, rc, out) and "already joined as heron" in out, out); note(out)
+    rc, out = heron.install(TAG if SIGNED else None); heron.stop(); check("heron updates and starts the new version", rc == 0 and heron.start() == NEW, (out, heron.running()))
+    rc, out = paste(heron, inv["heron"]); check("  the line again, off: already joined", is_in(heron, rc, out) and "already joined as heron" in out, out)
+    check("alice's computer is on again", a.start())
+    for c in (fern, stork, heron):
+        rc, out = paste(c, inv[c.name]); check("%s, alice's computer on: the same line, and in" % c.name, is_in(c, rc, out), out); note(out)
+    letters(a, fern, "second try"); letters(a, stork, "second try after " + OLD); letters(a, heron, "after the update")
+    rc, out = paste(fern, inv["fern"]); check("fern once more: already joined, nothing was changed", is_in(fern, rc, out) and "already joined as fern; nothing was changed" in out, out)
+    for c in (fern, stork, heron): c.stop()
 def side_by_side(*fs):
     with ThreadPoolExecutor(len(fs)) as pool: return [f.result() for f in [pool.submit(f) for f in fs]]
 def invite(c, name, *more):
@@ -152,7 +186,7 @@ try:
     if "-" in NEW: NEW = NEW.split("-")[0]
     if not SHORT:
         c, d = Computer("carol"), Computer("dave")
-        old = W + "/old"; os.mkdir(old); fetch("https://github.com/SauersML/currents/releases/download/%s/install.%s" % (OLD, "ps1" if WIN else "sh"), old + "/install." + ("ps1" if WIN else "sh"))
+        old = old_files()
         print("== UPDATE from " + OLD)
         for x in (c, d):
             os.mkdir(x.p(".claude")); open(x.p(".claude", "settings.json"), "w").write('{"model": "opus"}\n')
@@ -202,6 +236,7 @@ try:
         if check("  it names the line for the restart", m, out):
             was = b.pids(); rc, o = restart(b, m.group(1).splitlines()[0]); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
         letters(a, b, "after the restart")
+    again(a)
     # There is no relay here, so biscuit and pickle reach each other only at the addresses they gave with --listen.
     # Two whom alice invited find each other and write directly.
     rc, out = a.me("current", "new", "tidepool", "--people-only"); check("a current for finding people", rc == 0, out)

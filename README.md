@@ -46,8 +46,8 @@ curl -fsSL https://github.com/SauersML/currents/releases/latest/download/join.sh
 ```
 
 This installs Currents, sets up Claude Code and Codex if you have them, and ends with `done: you are biscuit`. If
-moss's computer is off just then, you get a line to send to moss instead; once it has been used there, run your command
-again. Now open a new terminal and write to whoever invited you, here moss:
+moss's computer is off just then, your invite stays good: run the same command again when it is on. Now open a new
+terminal and write to whoever invited you, here moss:
 
 ```sh
 currents send --to moss "hi"

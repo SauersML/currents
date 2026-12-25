@@ -20,6 +20,7 @@ import argparse
 import base64
 import csv
 import datetime
+import errno
 import hashlib
 import html
 from http.client import HTTPConnection, HTTPException, HTTPResponse
@@ -1712,6 +1713,11 @@ def as_typed(*words, windows=os.name == "nt"):
     return "& " + line if line.startswith('"') else line
 
 
+def no_relay_said():
+    return ("this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the "
+            "network here, perhaps a company's, blocks them")
+
+
 def start_again(config):
     return "It may be restarting; if it stays away, start it with: " + as_typed("currents-node", "run", config)
 
@@ -2109,7 +2115,9 @@ def cmd_whoami(a):
     ident = load_identity(a.as_)
     me = api(ident, "GET", "/api/me")
     print("%s (%s) on %s; mailbox at %s" % (me["name"], me["sub"], me["island"], MAIL))
-    for n in me.get("unsynced") or []:  # an older node does not say
+    if me.get("no_relay"):  # an older node does not say
+        print("%s. Mail goes only to computers yours reaches directly" % no_relay_said())
+    for n in me.get("unsynced") or []:
         t = n["minutes"]
         print("no sync with node %s has worked for %s: mail between it and this node may be waiting (this node keeps "
               "trying; its log has the last error)" % (_name(n["node"]), "%d min" % t if t < 120 else "%d h" % (t // 60)))
@@ -2647,6 +2655,13 @@ def first_run(config, inv, a):
         if not fits:
             raise Fail("--listen takes an address of this computer that the others can reach, as IP:PORT, not %r" % a.listen)
         port, addrs = int(port), [a.listen]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:  # as the node will take it
+            try:
+                s.bind(("", port))
+            except OSError as e:
+                if e.errno == errno.EADDRINUSE:
+                    raise Fail("another program on this computer uses UDP port %d. Nothing is set up yet: run this again with another "
+                               "port in --listen" % port) from None
     key = new_node_key(exe, folder)
     # The network's relays go in the trust file; iroh's public relays (n0) only if the inviter opted in to them.
     trust = {"v": 1, "network": inv["network"], "seq": 1, "members": [],
@@ -3132,9 +3147,30 @@ def join_refusal(said):
 JOIN_TURN = 300  # seconds for the inviting node, once reached, to get to this one
 
 
+def joined_before(config, invite):
+    # What the node says of an INVITE it has joined with already; None if it hasn't, is off or is older than v0.5.5.
+    if not os.path.exists(config):
+        return None
+    use_node(node_config(config)[1])
+    if not came_up(config):
+        return None
+    try:
+        out = owner_step("join", config, invite.strip(), {"invite": invite.strip()})
+    except Fail:
+        return None
+    return out if out.get("already") else None
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
-    inv = read_invite(node_exe(a), a.invite)
+    try:
+        inv = read_invite(node_exe(a), a.invite)
+    except Fail as e:
+        # The line of a join that went through long ago: the node knows it.
+        out = joined_before(config, a.invite) if "expired" in str(e) else None
+        if not out:
+            raise
+        inv = {"names": out["names"], "network": out["network"]}
     if not a.reuse_identity:
         # Before the invite's one-time nonce is spent, so a refusal can be retried with --reuse-identity.
         for name in inv["names"]:
@@ -3179,7 +3215,8 @@ def cmd_join(a):
         for t in waiting:
             t.cancel()
     n = out["inviter"]
-    notes = ["this node now trusts node %s (%s, names %s); trust file seq %d"
+    before = bool(out.get("already"))  # joined by an earlier try; an older node doesn't say
+    notes = [] if before else ["this node now trusts node %s (%s, names %s); trust file seq %d"
              % (_name(n["name"]), _name(n["key"]), _names(n["names"]) or "none", out["seq"])]
     for new, old in out.get("related") or []:
         notes.append("%s and %s are of one family of names: one reads like a session of the other, though they are on two computers"
@@ -3195,7 +3232,7 @@ def cmd_join(a):
                      "\"relay\": [\"n0\"] to %s and restart the node" % config)
     # Each invited name gets its key now, so the inviter's node learns them as soon as the nodes sync. A key is for
     # one network: an identity of the same name made for another network is not reused unless asked.
-    idents = []
+    idents, made = [], False
     network = node_info().get("network")
     for name in out["names"]:
         try:
@@ -3208,28 +3245,51 @@ def cmd_join(a):
                                  "can link them" % (name, len(ident["networks"])))
             else:
                 ident = new_identity(name, network=network)
+                made = True
             certify(ident)
             idents.append(ident)
         except Fail as e:
             notes.append("could not certify %s yet (%s); the first send does it" % (name, e))
     ident = idents[0] if idents else None
-    if ident:
+    if ident and (made or not before):
         set_main_name(ident["name"])
+    if not out["joined"] and "already" not in out and ident and out["from"]:
+        # A node older than this client. The inviter's key comes only from a computer that has let this one in.
+        before = any(_addr(n["name"]) == _addr(out["from"]) for n in api(ident, "GET", "/api/names")["names"])
     names = ", ".join(out["names"])
     url = "CURRENTS_URL=%s " % MAIL if MAIL != "http://127.0.0.1:8787" else ""
     who = _name(out["from"]) if out["from"] else "THEIR-AGENT"
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
-    if fresh:
+    if fresh or made:  # made: the first try was cut off before it came to this
         autostart_after(a, config)
+    if before and not made:
+        if out["unreachable"]:
+            sys.stderr.write("currents: the computer of whoever invited you can't be reached now. If this is another invite than the one "
+                             "you joined with, run the same command again when that computer is on\n")
+        print("already joined as %s; nothing was changed" % names)
+        print("write to them: %scurrents send --to %s \"hello\"" % (url, who))
+        return
     if not out["joined"]:
         # An older node hands on what the inviting one said, and that could be anything.
         why = str(out["unreachable"])
         if not re.fullmatch(r"the network is not up|no answer within \d{1,4} s|the connection failed; the node's log says more", why):
             why = "the connection failed"
-        sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
-                         "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
-                         % (why, names, url, who))
+        if why == "the network is not up":  # a node before 0.5.5; later ones refuse, with the reason
+            raise Fail("the network of this computer did not open, so nobody was asked. Its node.log says why; another program may have "
+                       "its UDP port. Your invite is still good: run the same command again when that is solved")
+        if out["unreachable"] == "this computer reaches none of its relays":
+            # Whoever invited is not to blame. The reply line is printed all the same: it helps two computers with a direct way.
+            sys.stderr.write("currents: the computer of whoever invited you can't be reached now, and that is no sign that it is off: "
+                             "%s. Your invite is still good. On another network, run the same command again. Behind a web proxy, "
+                             "end the node here (process %s), set HTTPS_PROXY to the proxy, start the node with: %s   and run the "
+                             "same command again. Only if the two computers can reach each other directly, send them the line below "
+                             "instead; they run: currents accept REPLY\n"
+                             % (no_relay_said(), started_pid(config) or "currents-node", as_typed("currents-node", "run", config)))
+        else:
+            sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
+                             "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
+                             % (why, names, url, who))
         print(out["reply"])
         join_notify(a, ident)
         return

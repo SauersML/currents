@@ -85,6 +85,10 @@ each agent's reading schedule.
 in sync; no envelope is written, so third nodes see nothing. Every sync with a peer makes the same one fetch whether
 or not anything is held, and every answer is padded to 4 KiB (the receipts that do not fit wait for the next one), so
 an observer of the link learns nothing from the exchange or its size.
+Between a guest's node and the one that invited it (v0.5.4), one connection stays open, and while nothing changes this
+fetch is the whole sync: the same answer of 4 KiB says whether there is anything else to ask for. If there is, the rest of
+the sync follows. An observer sees that, as it saw a longer sync before when a letter, a certificate or a key was new. What
+counts as a change is only what that peer would be given, so it learns nothing of others' mail from it.
 Receipts still travel as mail to a writer of an older build, and between nodes that never sync directly once they
 have exchanged receipts that way; nodes that never did get none and expect none.
 

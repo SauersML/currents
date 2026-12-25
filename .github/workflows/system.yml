@@ -20,7 +20,7 @@ env:
 jobs:
   node:
     # Linux binaries link the runner's glibc: they build on 22.04 so they run on 22.04 and newer.
-    if: ${{ !startsWith(inputs.os, 'macos') }}
+    if: ${{ inputs.os != 'macos-15' }}   # there the job mac does everything
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     defaults:
@@ -78,7 +78,7 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}   # 0: as long as the repository keeps them
 
   rust:
-    if: ${{ inputs.os != 'macos-15' }}   # there the job mac runs them
+    if: ${{ inputs.os != 'macos-15' }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     defaults:
@@ -88,7 +88,6 @@ jobs:
       EXE: ${{ inputs.exe }}
       # The test harnesses read the client's UTF-8 output and print it; Windows defaults to cp1252.
       PYTHONUTF8: "1"
-      TESTS_HERE: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,12 +106,12 @@ jobs:
         run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
       - &rust_build
         name: Build the tests
-        if: ${{ !cancelled() && env.TESTS_HERE == 'true' }}
+        if: ${{ !cancelled() }}
         run: cargo test --locked --target ${{ inputs.target }} --no-run
       # What `cargo test` runs, its three kinds side by side: most of their time is waiting on timers.
       - &rust_test
         name: Test
-        if: ${{ !cancelled() && env.TESTS_HERE == 'true' }}
+        if: ${{ !cancelled() }}
         run: |
           mkdir "$RUNNER_TEMP/rust"
           part() {
@@ -133,14 +132,15 @@ jobs:
           done
           exit "$failed"
 
-  # The Python suites, many at once, because most of their time is waiting on timers. On Windows, where starting programs is
-  # slow, on two machines; elsewhere on one: GitHub gives this account 20 machines at once, 5 of them with macOS.
+  # The Python suites, many at once, because most of their time is waiting on timers. On two machines on Windows, where
+  # starting programs is slow, and on Intel Macs, which have four processors; elsewhere on one: GitHub gives this account 20
+  # machines at once, 5 of them with macOS.
   suites:
     needs: node
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(startsWith(inputs.os, 'windows') && '[1, 2]' || '[1]') }}
+        part: ${{ fromJSON((startsWith(inputs.os, 'windows') || inputs.os == 'macos-15-intel') && '[1, 2]' || '[1]') }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 45
     defaults:
@@ -174,7 +174,18 @@ jobs:
           "$py" tests/release_signature.py
           mkdir -p "$RUNNER_TEMP/mail-tests"
           TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || startsWith(inputs.os, 'macos') && 4 || 8 }} \
-            --part ${{ matrix.part || 1 }}/${{ strategy.job-total || 1 }} --bin "$NODE_DIR/currents-node$EXE"
+            --part ${{ matrix.part || 1 }}/${{ strategy.job-total || 1 }} --bin "$NODE_DIR/currents-node$EXE" \
+            --passed "$RUNNER_TEMP/${{ inputs.asset }}.part${{ matrix.part || 1 }}"
+      # Which suites passed here: build.yml packs a release only when that is every suite, once, on every system.
+      - &passed
+        name: Note of the suites that passed
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: suites-passed-${{ inputs.asset }}-${{ matrix.part || 1 }}
+          path: ${{ runner.temp }}/${{ inputs.asset }}.part${{ matrix.part || 1 }}
+          if-no-files-found: error
+          overwrite: true
       # A failed suite keeps its folder: its nodes' logs say why (a node that stopped, a dial that hung), which the
       # suite's own output does not.
       - &logs
@@ -306,11 +317,10 @@ jobs:
         name: Exercise the OpenCode plugin
         run: node tests/opencode_plugin.mjs clients/opencode-currents/index.js
 
-  # A Mac: the node, the suites and then the installers in one job. GitHub gives this account 5 macOS machines at once and
-  # sometimes has none for a quarter of an hour, so nothing here waits for a second one. Machines with Apple Silicon (macos-15) are
-  # the scarce ones: there this job runs the Rust tests too. On Intel they have a job of their own, or this one would take an hour.
+  # Apple Silicon: everything in one job. GitHub often has no such machine for a quarter of an hour and then drops the job, so
+  # nothing here waits for a second one.
   mac:
-    if: startsWith(inputs.os, 'macos')
+    if: inputs.os == 'macos-15'
     runs-on: ${{ inputs.os }}
     timeout-minutes: 90
     defaults:
@@ -319,7 +329,6 @@ jobs:
     env:
       EXE: ""
       PYTHONUTF8: "1"
-      TESTS_HERE: ${{ inputs.os == 'macos-15' }}
     steps:
       - *checkout
       - *rust
@@ -328,6 +337,7 @@ jobs:
       - *package
       - *upload
       - *suites
+      - *passed
       - *logs
       - *rust_build
       - *rust_test

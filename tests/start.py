@@ -86,6 +86,12 @@ def main():
               and "--api" in out, out)
         check("and leaves no node behind, so the same command works next", not os.path.exists(path("a", "node", "config.json")))
 
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
+            taken.bind(("0.0.0.0", ports["a"][1]))
+            rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
+        check("so does one whose UDP port is taken, with the port's number", rc == 1 and "UDP port %d" % ports["a"][1] in out
+              and "--listen" in out and not os.path.exists(path("a", "node", "config.json")), out)
+
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         said = out.splitlines()  # its stdout, then its stderr
         check("start makes the first node, says how to invite and ends as join.sh does", rc == 0 and len(said) > 1

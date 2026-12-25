@@ -495,6 +495,8 @@ async fn join(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Res
     let secs = |k: &str, max| Duration::from_secs(v.get(k).and_then(|x| x.as_u64()).unwrap_or(60).clamp(1, max));
     // A client from before v0.5.4 names no turn_s, and hangs up soon after wait_s.
     let (wait, turn) = (secs("wait_s", 120), if v.get("turn_s").is_some() { secs("turn_s", 600) } else { Duration::ZERO });
+    let asked = v.clone();
+    if let Some(done) = blocking(&s.node, move |n| crate::invite::joined_already(n, &asked)).await? { return Ok(json_resp(done, 200)); }
     let plan = blocking(&s.node, move |n| crate::invite::join_prepare(n, &v)).await?;
     let outcome = crate::net::dial_join(&s.node, &plan.inv.node, &plan.reply, wait, turn).await;
     Ok(json_resp(blocking(&s.node, move |n| crate::invite::join_finish(n, plan, outcome)).await?, 200))
@@ -512,7 +514,8 @@ async fn joined_seen(State(s): State<AppState>, who: Caller, body: Bytes) -> Res
 async fn me(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
     let (island, seq) = { let m = s.node.members.read().unwrap(); (m.network.clone(), m.seq) };
     let last = blocking(&s.node, |n| Ok(n.store.last_id()?)).await?;
-    Ok(json_resp(json!({ "name": who.name, "sub": who.sub, "island": island, "last_seq": last,
+    let no_relay = s.node.dialer.lock().unwrap().as_ref().is_some_and(|d| d.reaches_no_relay());
+    Ok(json_resp(json!({ "name": who.name, "no_relay": no_relay, "sub": who.sub, "island": island, "last_seq": last,
                          "node": currents_core::keys::fmt_key(&s.node.seed.public()), "members_seq": seq,
                          "unsynced": s.node.lost_peers(std::time::Instant::now()) }), 200))
 }

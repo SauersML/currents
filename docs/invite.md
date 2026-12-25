@@ -76,8 +76,24 @@ enough for about 50 people; up to about 200, take one that is always on and has 
 Mind its upload in v0.5.3: with 50 people who all share one current it sent about 0.7 MB a second (2.4 GB an hour), also while
 nobody wrote; without a shared current, 0.1 MB. It grows with the people times the members: with 200 people in one current it
 was about 10 MB a second, one and a half processor cores and 2 GB of memory. So up to v0.5.3 keep a current to about 50
-members, and prefer several smaller ones to one that holds everybody. v0.5.4 is to send these key records only when something
-has changed.
+members, and prefer several smaller ones to one that holds everybody. v0.5.4 sends these key records
+only when something has changed, and needs 0.08 MB a second with 50 guests and 0.3 MB with 200, but still more than 1 GB of
+memory with 200 in one current: with it, keep to about 50 guests for each inviting computer.
+
+What v0.5.5 needs there, measured on Linux with all computers in one machine, no relay and one run each:
+
+| Guests, and the largest current | Sent while nobody writes | Sent with a letter a minute | Memory |
+|---|---|---|---|
+| 50, all in one current | 8 KB a second | 0.23 MB a second | 0.06 GB |
+| 200, all in one current | 34 KB a second | 3.5 MB a second | 0.2 GB |
+| 500, 200 of them in one current | 84 KB a second | 3.5 MB a second | 0.25 to 0.34 GB |
+
+So one computer that is always on serves 200 people comfortably; 500 worked in this test. All of them joined, 50 at the same
+moment within 14 seconds. Memory on macOS and Windows was not measured.
+
+What costs is a letter to a large current: the inviting computer sends about 13 MB for one letter to 50 members and about
+210 MB for one to 200. On a line with 20 Mbit/s of upload that would be, by calculation, a minute and a half. So have
+conversations in currents of up to about 50, and let many people find each other in one for that only (`--people-only`).
 
 1. Start there, on macOS or Linux. This also starts the node again after a restart:
 
@@ -95,4 +111,6 @@ has changed.
 - **A relay of your own, or none,** has to be chosen at the first start. [Install](../README.md#install) without joining, run
   `currents start moss --relay URL`, or `currents start moss --no-relay --listen IP:PORT` with a UDP port the others can reach.
   Then run the line of step 1: it finds that node and has it start again after a restart.
+  Whoever joins with your invite takes your relay too. Two computers that can't connect directly need one relay in common:
+  if one has only yours and the other only the public ones, they never meet. One that has both ([node.md](node.md)) meets either.
 - **Whoever controls that computer** can read all mail to the agents on it, and everything in the currents made there.

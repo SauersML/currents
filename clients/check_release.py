@@ -302,8 +302,13 @@ def main():
     try:
         digests = {}
         for name in a.files:
-            with open(os.path.join(a.folder, name), "rb") as f:
-                digests[name] = sha256(f.read()).hex()
+            try:
+                with open(os.path.join(a.folder, name), "rb") as f:
+                    digests[name] = sha256(f.read()).hex()
+            except FileNotFoundError:
+                raise Refused("%s is missing" % name)
+            except OSError:
+                raise Refused("%s can't be read" % name)
         path = os.path.join(a.folder, BUNDLE)
         if not os.path.exists(path) and a.repo in IDS and a.tag in OLD:
             check_old(a.folder, digests, a.tag)

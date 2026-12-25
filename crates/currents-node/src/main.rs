@@ -14,8 +14,16 @@ const USAGE: &str = "usage:\n  currents-node run CONFIG.json\n  currents-node ke
      currents-node query CONFIG.json SQL\n  currents-node backup CONFIG.json DEST\n  currents-node check-derived CONFIG.json   (on a copy of the store)\n  currents-node kel < REQUEST.json   (key event logs: see kel::command)\n  \
      currents-node --version";
 
+fn main() -> Result<()> {
+    // The C library of Linux gives nearly every thread a pool of its own and keeps what is freed there (`net`, malloc_trim).
+    // SAFETY: sets a number, before there is another thread.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 8); }
+    start()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn start() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let out = match args.first().map(|s| s.as_str()) {
         Some("run") if args.len() == 2 => {

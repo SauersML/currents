@@ -131,7 +131,7 @@ impl Held {
                 }
             }
         });
-        (held, Program { sink: Box::pin(sink.sink_map_err(|_| ())), stream: Box::pin(stream) })
+        (held, Program { sink: Box::pin(sink.sink_map_err(|_| ())), stream: Box::pin(stream), raw: false })
     }
 
     /// Whether nothing is left to tell the agent: it ended, the agent knows and has read all, or a week passed.

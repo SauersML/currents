@@ -2074,6 +2074,12 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
     match what.as_str() {
         "me" | "hide" => {
             let open = body["open"].as_bool().unwrap_or(false);
+            if what == "me" {
+                // Whoever is in that current reads it, now or later.
+                let card = json!({ "kind": "people", "to": "", "current": current, "readers": [], "everybody": true, "text": words });
+                let me = who.clone();
+                blocking(node, move |n| Ok(n.gone(n.may_leave(&me, card, &[])?))).await?;
+            }
             let out = blocking(node, move |n| show_me(n, &who, (what == "me").then_some(words.as_str()), open, &current)).await?;
             node.people_wake.notify_one();
             Ok(out)
@@ -2091,6 +2097,9 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
                 if put_tell(node, t, Duration::from_secs(10)).await == "none" { return Err(bad(409, not_taken(&them))); }
                 return Ok(json!({ "state": "yes" }));
             }
+            let ask = json!({ "kind": "people", "to": name, "current": current, "readers": [norm(&name)], "everybody": false, "text": words });
+            let me = who.clone();
+            blocking(node, move |n| Ok(n.gone(n.may_leave(&me, ask, &[])?))).await?;
             let a = blocking(node, move |n| new_ask(n, &who, &name, &words, &current, meant)).await?;
             let Some(ask) = a else { return Ok(json!({ "state": "already" })) };
             let (state, why) = put_ask(node, ask, Duration::from_secs(15)).await?;

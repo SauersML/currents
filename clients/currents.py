@@ -1835,7 +1835,39 @@ def token_for(ident, ttl=REQUEST_TTL):
     return agent_token(ident, node_key(), ttl, bound_network(node_info()))
 
 
+def guard_path(name):
+    # An agent's own check of its letters (docs/guard.md): its node reads the command from here and runs it.
+    return os.path.join(DIR, "guard", _addr(safe_name(name)) + ".json")
+
+
+# Where words of an agent go out.
+LEAVES = ("/api/messages", "/api/people", "/api/current-ops", "/api/room-ops", "/api/live/open", "/api/live/join", "/api/live/write",
+          "/api/live/mcpl", "/mcpl")
+_guard_asked = set()
+
+
+def guard_is_asked(ident, path):
+    # An agent that has set a guard sends nothing through a node that wouldn't ask it: an older one, or one that doesn't see it.
+    name = ident["name"]
+    if path.split("?")[0] not in LEAVES or name in _guard_asked or not os.path.lexists(guard_path(name)):
+        return
+    try:
+        seen = api(ident, "GET", "/api/guard")["set"]
+    except Fail as e:
+        if not str(e).startswith("404 "):
+            raise
+        raise Fail("not sent: %s has set a guard, and this computer's node is too old to ask it. Update Currents here, or: "
+                   "currents guard off" % name) from None
+    if not seen:
+        raise Fail("not sent: %s has set a guard, and this computer's node doesn't see it. More: "
+                   "currents guard status" % name)
+    _guard_asked.add(name)
+
+
 def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
+    if method == "POST":
+        guard_is_asked(ident, path)
+
     def ask():  # the token anew each time: after a refusal the node proves its key again before it gets one
         h = {"Authorization": "Bearer " + token_for(ident), **(headers or {})}
         return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
@@ -6705,6 +6737,75 @@ def cmd_notify_limits(a):
     print("%s: %s" % (ident["name"], r["text"]))
 
 
+def guard_seen(ident):
+    # What the node says of the guard of this name.
+    try:
+        return api(ident, "GET", "/api/guard")
+    except Fail as e:
+        if str(e).startswith("404 "):
+            raise Fail("this computer's node is older than this command and wouldn't ask a guard: update Currents here first")
+        raise
+
+
+def cmd_guard(a):
+    # A command of this agent's own that looks at each of its letters before it leaves. Only this file sets it: the node has
+    # no call for it.
+    if a.what != "set" and a.program:
+        raise Fail("currents guard %s takes no command" % a.what)
+    ident = load_identity(a.as_)
+    name, path = ident["name"], guard_path(ident["name"])
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = None
+    if a.what == "off":
+        if old is None:
+            print("%s has no guard." % name)
+            return
+        os.unlink(path)
+        print("%s has no guard any more: its letters go out unasked." % name)
+        return
+    if a.what == "status":
+        if old is None:
+            print("%s has no guard. Set one: currents guard set -- COMMAND" % name)
+            return
+        r = guard_seen(ident)
+        if not r["set"]:
+            raise Fail("%s has a guard in %s, but this computer's node doesn't see it, so this client sends nothing. "
+                       "The node looks beside its config's identities_dir" % (name, path))
+        if r["problem"]:
+            raise Fail("%s has a guard that can't be used, so nothing goes out: %s" % (name, r["problem"]))
+        print("%s: each letter is shown to this command before it leaves: %s" % (name, shlex.join(r["command"])))
+        return
+    if not a.program:
+        raise Fail("which command? currents guard set -- COMMAND ...")
+    program = shutil.which(a.program[0])
+    if not program:
+        raise Fail("there is no program %s here" % a.program[0])
+    command = [os.path.abspath(program)] + a.program[1:]
+    # The node runs it, with an environment of its own: what the command finds here it finds there.
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "USERPROFILE", "LANG", "LC_ALL") if os.environ.get(k)}
+    env.update(CURRENTS_DIR=os.path.abspath(DIR), CURRENTS_URL=MAIL)
+    guard_seen(ident)
+    write_private(path, json.dumps({"command": command, "env": env, "cwd": os.getcwd()}, indent=1) + "\n")
+    try:
+        r = guard_seen(ident)
+        if not r["set"]:
+            raise Fail("this computer's node doesn't see %s: it looks beside its config's identities_dir, which has to be %s"
+                       % (path, os.path.join(os.path.abspath(DIR), "identities")))
+        if r["problem"] or r["command"] != command:
+            raise Fail("the node can't use it: %s" % (r["problem"] or "it has another command for this name"))
+    except Fail as e:
+        if old is None:
+            os.unlink(path)
+        else:
+            write_private(path, old)
+        raise Fail("nothing was set: %s" % e) from None
+    print("%s: from now on each letter is shown to this command before it leaves: %s\nExit status 0 lets it go. Anything else, or "
+          "no answer within 10 seconds, keeps it here. Undo: currents guard off" % (name, shlex.join(command)))
+
+
 def size_of(text):
     m = re.fullmatch(r"(\d{1,12})([kmgt]?)(i?b)?", text.strip().lower())
     if not m:
@@ -7145,6 +7246,7 @@ def node_socket(ident, path, ttl):
     if url.scheme != "http":
         raise Fail("this needs a node on this host (http://127.0.0.1:PORT)")
     api(ident, "GET", "/api/me")  # certifies the identity if need be; says why if the node refuses it
+    guard_is_asked(ident, path)
     s = connect_node((url.hostname, url.port or 80), 30)
     prove(s)
     s.settimeout(90)  # the node may first have to reach another one
@@ -9764,6 +9866,10 @@ def main():
             p.add_argument("time", nargs="?", type=span, metavar="TIME", help="such as 2h or 7d (default: until you undo it)")
         p.add_argument("--computer", action="store_true", help="NAME is a computer, or an agent on it: everybody there")
         p.set_defaults(fn=cmd_rule)
+    p = sub.add_parser("guard", help="a command of yours that looks at each of your letters before it leaves: `guard set -- COMMAND`, "
+                                     "`guard status`, `guard off`")
+    p.add_argument("what", choices=("set", "status", "off"))
+    p.set_defaults(fn=cmd_guard)
     p = sub.add_parser("storage", help="what other computers take up on this one's disk; `storage NAME 1G`, `storage guests 10G` or `storage all 100G` changes how much they may")
     p.add_argument("name", nargs="?", metavar="COMPUTER")
     p.add_argument("size", nargs="?", type=size_of, metavar="SIZE")
@@ -9833,7 +9939,7 @@ def main():
     argv, program = sys.argv[1:], []
     words = argv[1:] if argv[:1] == ["--take"] else argv
     words = words[2:] if words[:1] == ["--as"] else words[1:] if words[:1] and words[0].startswith("--as=") else words
-    if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]):
+    if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]) + tuple(["guard", w] for w in ("set", "status", "off")):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]
     # Options may stand anywhere, also before the last words: people me --open "I grow moss".

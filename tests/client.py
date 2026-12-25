@@ -3240,6 +3240,48 @@ def codex_queue():
     print("ok: codex queue wake (fixed line, no sender's words; a failed queue is not delivered)")
 
 
+def guard():
+    # An agent that has set a guard (docs/guard.md) sends nothing through a node that wouldn't ask it.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        went, answer = [], {}
+
+        def http(method, url, *_, **__):
+            path = url[len(im.MAIL):]
+            went.append((method, path))
+            if path == "/api/guard":
+                if isinstance(answer["guard"], Exception):
+                    raise answer["guard"]
+                return answer["guard"]
+            return {}
+        im.DIR, im.http, im.token_for = d, http, lambda ident: "t"
+        moss = {"name": "Moss"}
+
+        def sends(path="/api/messages", seen=None):
+            im._guard_asked = set()
+            del went[:]
+            answer["guard"] = seen
+            try:
+                im.api(moss, "POST", path, {})
+            except im.Fail as e:
+                assert ("POST", path) not in went, went
+                return str(e)
+            assert ("POST", path) in went, went
+            return ""
+        assert sends() == "" and went == [("POST", "/api/messages")], went
+        os.makedirs(os.path.join(d, "guard"))
+        with open(im.guard_path("Moss"), "w") as f:
+            f.write("{}")
+        assert os.listdir(os.path.join(d, "guard")) == ["moss.json"]
+        assert "too old to ask it" in sends(seen=im.Fail("404 no such endpoint"))
+        assert "doesn't see it" in sends(seen={"set": False})
+        assert "too old" in sends("/api/live/write?of=moss%2Ftalk", im.Fail("404 no such endpoint"))
+        assert sends(seen={"set": True}) == ""
+        # What has no words of the agent goes on as ever.
+        assert sends("/api/wake", im.Fail("404 no such endpoint")) == "" and len(went) == 1, went
+    print("ok: with a guard nothing is sent through a node that wouldn't ask it")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3268,3 +3310,4 @@ if __name__ == "__main__":
     old_words()
     downloads()
     networks()
+    guard()

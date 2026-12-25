@@ -88,7 +88,7 @@ fn join(node: &Arc<Node>, who: &Caller, id: &str, times: Times, wait: Duration) 
         }
         let (put, stream) = mpsc::unbounded();
         let (sink, get) = mpsc::channel(16);
-        tokio::spawn(carry(Program { sink: Box::pin(sink.sink_map_err(|_| ())), stream: Box::pin(stream) }, line, seat));
+        tokio::spawn(carry(Program { sink: Box::pin(sink.sink_map_err(|_| ())), stream: Box::pin(stream), raw: false }, line, seat));
         Ok(Wire { put, get, part: Vec::new() })
     })
 }
@@ -157,7 +157,9 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, id: String, replac
             break (4001, EXPIRED);
         }
         if let Some(w) = &wire {
-            for m in between.to_server.drain(..) {
+            for m in std::mem::take(&mut between.to_server) {
+                // The agent's own words are in its calls; the rest is this node's, but for what a host says of a push.
+                let Some(m) = between.checked(&node, &who, m).await else { continue };
                 let _ = w.put.unbounded_send(Message::Binary(Bytes::from(m.to_string() + "\n"))); // `get` says if it is gone
             }
         }
@@ -367,6 +369,23 @@ impl Between {
 
     fn known_tools(&mut self) -> Value {
         json!({ "tools": self.tools.get_or_insert_with(|| json!([])) })
+    }
+
+    /// M once the agent's guard has let it go. A call it doesn't is answered here.
+    async fn checked(&mut self, node: &Arc<Node>, who: &Caller, mut m: Value) -> Option<Value> {
+        if m["method"] != "tools/call" {
+            let said = |m: &Value| ["params", "result"].into_iter().find(|k| m[k]["reason"].is_string());
+            if let Some(k) = said(&m).filter(|_| node.guarded(&who.name)) { m[k].as_object_mut()?.remove("reason"); }
+            return Some(m);
+        }
+        let call = &m["params"];
+        let say = json!({ "kind": "call", "to": self.from, "live": self.id, "readers": [currents_core::addr::norm(&self.from)], "everybody": false,
+                          "tool": call["name"], "text": call["arguments"].to_string() });
+        let me = who.clone();
+        let Err(e) = crate::api::blocking(node, move |n| Ok(n.gone(n.may_leave(&me, say, &[])?))).await else { return Some(m) };
+        self.asked.remove(&m["id"].to_string());
+        self.to_host.push(result(&m["id"], json!({ "content": [{ "type": "text", "text": e.message }], "isError": true })));
+        None
     }
 
     fn not_there(&self, more: &str) -> Value {

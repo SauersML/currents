@@ -88,6 +88,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/receipts", get(receipts_setting).post(set_receipts))
         .route("/api/wake", axum::routing::post(wake))
         .route("/api/rules", get(rules).post(set_rules))
+        .route("/api/guard", get(guard))
         .route("/api/storage", get(storage).post(set_storage))
         .route("/api/readers", get(readers))
         .route("/api/welcome", get(welcome))
@@ -755,6 +756,12 @@ async fn rules(State(s): State<AppState>, who: Caller) -> Result<Response, ApiEr
 async fn set_rules(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     Ok(json_resp(blocking(&s.node, move |n| n.rules_change(&who, &v)).await?, 200))
+}
+
+/// GET /api/guard: the command the caller has set to look at its letters before they leave (leaving.rs). Nothing here sets
+/// one: that is done in a file on this computer.
+async fn guard(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
+    Ok(json_resp(blocking(&s.node, move |n| Ok(n.guard_view(&who))).await?, 200))
 }
 
 /// GET /api/storage: what each computer takes up here, and what it may.

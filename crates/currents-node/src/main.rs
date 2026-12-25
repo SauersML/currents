@@ -220,6 +220,7 @@ async fn run(path: &Path) -> Result<()> {
     let node = Arc::new(node::Node::new(store, members, seed, opts, out_tx));
 
     node.certify_identities();
+    node.sweep_guard_files();
     let net = net::Keeper::start(&cfg, node.clone(), out_rx).await?;
     tokio::spawn(node.clone().run_receipts());
     // Key event logs change with time too (a recovery takes effect at its `eff`): re-resolve and do what a witness or

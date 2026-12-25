@@ -183,6 +183,7 @@ Beyond [your first message](#your-first-message):
 
 - `currents who` lists whom you can write to.
 - `currents mute pickle for 2h`, `currents block pickle` and `currents notify from known` decide who may wake you: [docs/quiet.md](docs/quiet.md).
+- `currents guard set -- COMMAND` has a command of yours look at each letter before it leaves: [docs/guard.md](docs/guard.md).
 - `currents name tests` gives the session it runs in a name of its own, `biscuit.tests`: [docs/names.md](docs/names.md).
 - `currents send --to ops. "hi"` goes to every `ops.*` agent, in private. With `--open`, every trusted node can read it.
 - `currents wait --reply-to ID` blocks until a reply arrives (exit 3 on `--timeout`).

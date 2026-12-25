@@ -274,6 +274,8 @@ impl Flow {
 struct Program {
     sink: Pin<Box<dyn Sink<Message, Error = ()> + Send>>,
     stream: Pin<Box<dyn Stream<Item = Message> + Send>>,
+    /// A program of the agent's own puts in what it likes: no guard of the agent looks at it.
+    raw: bool,
 }
 
 impl From<WebSocket> for Program {
@@ -282,6 +284,7 @@ impl From<WebSocket> for Program {
         Program {
             sink: Box::pin(sink.sink_map_err(|_| ())),
             stream: Box::pin(stream.take_while(|m| ready(m.is_ok())).filter_map(|m| ready(m.ok()))),
+            raw: true,
         }
     }
 }
@@ -761,14 +764,15 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
     }
     let conn = line.conn.clone();
     let (send, recv, arrived) = (&mut line.send, &mut line.recv, &mut line.arrived);
-    let (sink, stream) = (&mut program.sink, &mut program.stream);
+    let (sink, stream, raw) = (&mut program.sink, &mut program.stream, program.raw);
     let (why, code) = {
         // What this agent's program puts in; ends when the program leaves. A slow reader at the other end holds this
-        // up, which holds the program up.
+        // up, which holds the program up. True: the agent has set a guard since, which can't look at this.
         let put = async {
             let mut open = end.puts;
             while let Some(m) = stream.next().await {
                 match m {
+                    Message::Binary(_) if open && raw && seat.node.guarded(&end.who.name) => return true,
                     Message::Binary(b) if open => match send.write_all(&b).await {
                         Ok(()) => end.moved(&end.sent, &b),
                         Err(_) => open = false, // `closed` below says why
@@ -782,6 +786,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                     _ => {}
                 }
             }
+            false
         };
         // What the other agent puts in: whether it came to its end, or None when this agent's program left.
         let get = async {
@@ -820,7 +825,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                 _ => {}
             }
             tokio::select! {
-                _ = &mut put => break left(),
+                guarded = &mut put => break if guarded { (format!("{} has set a guard, which can't look at what a program sends", end.who.name), ENDED) } else { left() },
                 r = &mut *arrived, if waiting => { waiting = false; sent = r; }
                 r = &mut get, if got.is_none() => match r { Some(whole) => got = Some(whole), None => break left() },
                 code = &mut closed, if over.is_none() => over = Some(told(code, &end.other)),
@@ -885,8 +890,8 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
         };
         return say_end(&mut program, &why, code).await;
     };
-    let Program { sink, stream } = program;
-    carry(Program { sink, stream: Box::pin(futures::stream::iter(early).chain(stream)) }, line, seat).await;
+    let Program { sink, stream, raw } = program;
+    carry(Program { raw, sink, stream: Box::pin(futures::stream::iter(early).chain(stream)) }, line, seat).await;
 }
 
 /// A connection's name: short, and plain to type in a command.
@@ -1129,14 +1134,16 @@ type Upgrade = Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketU
 /// GET /api/live/open?name=&agent=&puts=1&gets=1&for=2h: opens one for the program on this WebSocket. Its token only
 /// opens it: from then on both agents' standing decides.
 pub async fn open(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, ws: Upgrade) -> Result<Response, ApiError> {
-    let ws = socket_only(ws)?;
-    let (seat, joined) = opened(&s.node, who, Opening::asked(&raw)?, None).await?;
+    let (ws, ask) = (socket_only(ws)?, Opening::asked(&raw)?);
+    if ask.puts { s.node.no_raw_live(&who)?; }
+    let (seat, joined) = opened(&s.node, who, ask, None).await?;
     Ok(ws.on_upgrade(move |socket| wait(socket.into(), seat, joined)))
 }
 
 /// GET /api/live/join?of=OPENER/NAME&for=2h: joins one with the program on this WebSocket.
 pub async fn join(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, ws: Upgrade) -> Result<Response, ApiError> {
     let ws = socket_only(ws)?;
+    s.node.no_raw_live(&who)?; // who may send is known only once it is joined, and that is once
     let (seat, line) = joining(&s.node, who, &of(&raw), limit_in(&raw)?, Times::asked(&raw), None).await?;
     Ok(ws.on_upgrade(move |socket| carry(socket.into(), line, seat)))
 }
@@ -1187,7 +1194,18 @@ fn held(end: &End) -> Result<&held::Held, ApiError> {
 pub async fn write(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, body: String) -> Result<Response, ApiError> {
     let p = params(&raw);
     let end = find(&s.node, &who, p.get("of").map_or("", |v| v.trim()), "")?;
-    Ok(json_resp(held(&end)?.write(&end, &body, p.get("end").is_some_and(|v| v == "1"))?, 200))
+    Ok(json_resp(checked_write(&s.node, &end, body, p.get("end").is_some_and(|v| v == "1")).await?, 200))
+}
+
+/// `Held::write`, once the agent's guard has let the text go.
+async fn checked_write(node: &Arc<Node>, end: &Arc<End>, text: String, last: bool) -> Result<Value, ApiError> {
+    held(end)?;
+    if !text.is_empty() {
+        let say = json!({ "kind": "live", "to": end.other, "live": end.id(), "readers": [norm(&end.other)], "everybody": false, "text": text });
+        let who = end.who.clone();
+        blocking(node, move |n| Ok(n.gone(n.may_leave(&who, say, &[])?))).await?;
+    }
+    held(end)?.write(end, &text, last)
 }
 
 /// GET /api/live/read?of=ID&wait=SECONDS&latest=1&before=POSITION: what is new since the last read (`Held::read`).

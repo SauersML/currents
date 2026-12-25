@@ -348,7 +348,7 @@ def main():
         well("c is well", "c")
         stop("c")
 
-        # Let in by the reply line: no invite is noted on d, but it has the keys of a's agents. So it is, too, with a home made before 0.5.5.
+        # Let in by the reply line: no invite is noted on d, but it has the keys of a's agents. So it is, too, with a home made before 0.5.6.
         late = invite("fern")
         stop("a")
         rc, out = cl("d", "join", late, "--wait", "3", *fresh("d"))

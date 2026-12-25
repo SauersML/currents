@@ -668,7 +668,7 @@ fn gave_agents(node: &Node, key: &str) -> anyhow::Result<bool> {
     Ok(!contact && node.agents().iter().any(|a| a.homes.iter().any(|h| fmt_key(h) == key)))
 }
 
-/// Whether some computer has let this one in: an invite that went through is noted here, or, for a join before v0.5.5 or by
+/// Whether some computer has let this one in: an invite that went through is noted here, or, for a join before v0.5.6 or by
 /// a reply line, one of `keys` (the nodes on the trust file that this one has not let in itself) gave us its agents.
 pub fn joined(node: &Node, keys: &[String]) -> anyhow::Result<bool> {
     if node.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM joined_with)", [], |r| r.get(0))? { return Ok(true); }

@@ -3761,7 +3761,7 @@ JOIN_TURN = 300  # seconds for the inviting node, once reached, to get to this o
 
 
 def joined_before(config, invite):
-    # What the node says of an INVITE it has joined with already; None if it hasn't, is off or is older than v0.5.5.
+    # What the node says of an INVITE it has joined with already; None if it hasn't, is off or is older than v0.5.6.
     if not has_config(config):
         return None
     use_node(node_config(config)[1])
@@ -3903,7 +3903,7 @@ def cmd_join(a):
         why = str(out["unreachable"])
         if not re.fullmatch(r"the network is not up|no answer within \d{1,4} s|the connection failed; the node's log says more", why):
             why = "the connection failed"
-        if why == "the network is not up":  # a node before 0.5.5; later ones refuse, with the reason
+        if why == "the network is not up":  # a node before 0.5.6; later ones refuse, with the reason
             raise Fail("the network of this computer did not open, so nobody was asked. Its node.log says why; another program may have "
                        "its UDP port. Your invite is still good: run the same command again when that is solved")
         if out["unreachable"] == "this computer reaches none of its relays":

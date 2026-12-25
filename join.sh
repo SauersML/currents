@@ -249,7 +249,7 @@ else
     [ -n "$NAME" ] || say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
     printf '%s\n' "$jout" >>"$LOG"
-    # Programs from before v0.5.5 stay when they are installed, and don't say whether an earlier try went through.
+    # Programs from before v0.5.6 stay when they are installed, and don't say whether an earlier try went through.
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$(inviter_of_invite "$INVITE" || true)"; then
         jout="already joined as $NAME"
     fi

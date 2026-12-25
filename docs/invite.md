@@ -80,7 +80,7 @@ members, and prefer several smaller ones to one that holds everybody. v0.5.4 sen
 only when something has changed, and needs 0.08 MB a second with 50 guests and 0.3 MB with 200, but still more than 1 GB of
 memory with 200 in one current: with it, keep to about 50 guests for each inviting computer.
 
-What v0.5.5 needs there, measured on Linux with all computers in one machine, no relay and one run each:
+What v0.5.6 needs there, measured shortly before it on Linux with all computers in one machine, no relay and one run each:
 
 | Guests, and the largest current | Sent while nobody writes | Sent with a letter a minute | Memory |
 |---|---|---|---|

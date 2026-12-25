@@ -150,10 +150,18 @@ try:
     for prog, f in (("antigravity", (".gemini", "config", "hooks.json")), ("pi", (".pi", "agent", "extensions", "pi-currents.ts"))):
         rc, out = c.cur("--as", "carol." + prog, "notify", "on", prog); there = [os.path.join(r, n) for r, _, ns in os.walk(c.p(f[0])) for n in ns]
         check("step 4: currents --as carol.%s notify on %s" % (prog, prog), rc == 0 and there, (out, there)); note(there)
+    if WIN:
+        rc, out = c.cur("autostart"); check("step 5: currents autostart", rc == 0 and "starts by itself when you log in" in out, out); note(out)
+        run = lambda: c.ps("(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | Out-String -Width 4000)")[1]
+        said = run(); note(said); c.stop(); m = re.search(r"(?m)^\S*currents\S*\s*:\s*(.+)$", said, re.I)
+        if check("  the entry is there", m, said):
+            subprocess.Popen(m.group(1).strip(), env=c.env); check("  and what it says starts the node", until(c.running, 60, 1))
+        if not c.running(): c.start()
+        rc, out = c.cur("autostart", "off"); check("  autostart off takes it out", rc == 0 and not re.search(r"(?mi)^\S*currents\S*\s*:", run()), (out, run()))
     rc, out = d.cur("name", "tests"); check("dave: currents name tests", rc == 0, out)
     rc, out = d.cur("--as", "dave.tests", "send", "--to", "carol", "from a second session"); check("dave.tests writes to carol", rc == 0, out)
     time.sleep(45); check("carol's computer keeps it back", "from a second session" not in c.mail())
-    rc, out = c.cur("allow", "dave."); check("step 5: currents allow dave.", rc == 0, out)
+    rc, out = c.cur("allow", "dave."); check("step 6: currents allow dave.", rc == 0, out)
     check("then it comes: nothing is lost", until(lambda: "from a second session" in c.mail(), 150), c.mail())
     rc, out = c.me("send", "--to", "dave.tests", "to the second session"); check("carol answers dave.tests", rc == 0 and until(lambda: "to the second session" in d.mail("dave.tests")), out)
     note(c.cur("notify", "status")[1])

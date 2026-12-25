@@ -630,12 +630,15 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $BinDir, $Share | Out-Null
-    # A running exe cannot be overwritten but can be renamed: move the old one aside first.
+    # A running exe cannot be overwritten but can be renamed: move the old one aside first. One moved aside earlier may
+    # still run, and then can't be deleted: this one gets another name.
     $node = Join-Path $BinDir "currents-node.exe"
     $oldNode = Join-Path $BinDir "islandmail-node.exe"  # the old command stays, as another name of this one
     foreach ($exe in $node, $oldNode) {
-        if (Test-Path "$exe.old") { Remove-Item -Force "$exe.old" -ErrorAction SilentlyContinue }
-        if (Test-Path $exe) { Move-Item -Force $exe "$exe.old" }
+        Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
+        $aside = "$exe.old"
+        for ($n = 2; Test-Path -LiteralPath $aside; $n++) { $aside = "$exe.old$n" }
+        if (Test-Path -LiteralPath $exe) { Move-Item -LiteralPath $exe -Destination $aside }
     }
     Copy-Item (Join-Path $tmp $NodeAsset) $node
     Copy-Item $node $oldNode

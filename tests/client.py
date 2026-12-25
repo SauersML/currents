@@ -2068,6 +2068,21 @@ def old_words():
     print("ok: the words from before a current was called that")
 
 
+def every_command_in_help():
+    # `currents --help` has each command in a line of at most 100 characters; only other names of one and what programs
+    # call themselves are left out.
+    im = load()
+    run = lambda *argv: subprocess.run([sys.executable, im.__file__, *argv], capture_output=True, encoding="utf-8")  # noqa: E731
+    text = run("--help").stdout
+    named = re.findall(r"(?m)^  ([a-z-]+)", text)
+    have = set(re.findall(r"[a-z-]+", re.search(r"choose from ([^)]*)", run("no-such-command").stderr)[1]))
+    assert len(named) == len(set(named)) and max(map(len, text.splitlines())) <= 110, max(text.splitlines(), key=len)
+    assert have - set(named) == {"room", "rooms", "currents", "run-node", "service-proxy", "unmute", "unblock"}, have ^ set(named)
+    assert set(named) <= have, set(named) - have
+    assert run("send", "--help").stdout.startswith("usage: currents send "), run("send", "--help").stdout[:80]
+    print("ok: currents --help has every command")
+
+
 def old_name():
     # What was set up when Currents was called islandmail goes on: the folder, the environment, the hooks, the skill and
     # Pi's extension. Setting it up again replaces what is there; nothing is there twice.
@@ -3294,6 +3309,7 @@ if __name__ == "__main__":
     reprove()
     silent_ps()
     quiet_commands()
+    every_command_in_help()
     current_wake()
     antigravity()
     pushes()

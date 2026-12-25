@@ -204,7 +204,7 @@ def main():
     install = ("& %s -From %s" if WINDOWS else "bash %s --from %s") % (quote(os.path.join(REPO, "install.ps1" if WINDOWS else "install.sh")), quote(DIST))
     code, said = terminal(install)
     check("the installer runs", code == 0, code)
-    words.extend(re.search(r"\{([a-z,-]+)\}", terminal("currents --help")[1])[1].split(","))
+    words.extend(re.findall(r"(?m)^  ([a-z-]+) ", terminal("currents --help")[1]) + ["unmute", "unblock"])
     try_all(said)
     if WINDOWS:  # there it prints this one without the folder
         check("the installer says how to start", "  currents start NAME  " in said)

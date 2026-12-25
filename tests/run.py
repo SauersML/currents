@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
           "start", "check", "autostart", "invite", "people", "guest", "join_many", "hub_current", "added", "late_current", "privacy", "notify",
           "api_guard", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live:1", "live:2",
-          "private_talk", "quiet", "page", "ten_guests", "search", "waiting", "two_homes", "reactions", "leaving"]
+          "private_talk", "quiet", "page", "ten_guests", "search", "waiting", "two_homes", "reactions", "leaving", "together"]
 
 
 # About how many seconds each takes, on an Intel Mac with four at once (v0.5.4): the longest start first, and the parts take
@@ -33,7 +33,7 @@ SECONDS = {"client": 377, "people": 360, "guest": 281, "names": 236, "live:1": 2
            "big_files": 140, "receipts": 128, "network": 124, "added": 120, "current": 116, "hub_current": 113,
            "notify": 112, "check": 110, "page": 112, "gossip_churn": 102, "waking": 89, "two_nodes": 86, "invite": 84, "start": 75,
            "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 56, "readers": 49, "settings": 39, "api_guard": 37,
-           "late_current": 33, "search": 30, "waiting": 40, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
+           "late_current": 33, "search": 30, "waiting": 40, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
            "privacy": 6, "mcpl_command": 4, "reactions": 120, "leaving": 110}
 
 

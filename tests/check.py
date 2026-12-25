@@ -368,8 +368,10 @@ def main():
         stop("d")
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.bind(("0.0.0.0", ports["d"][1]))
-            cl("d", "restart")
-            said("no network, as another program has the UDP port", "d", "others", "UDP port", "currents restart")
+            said("the node could not start, as another program has its UDP port", "d", "node", "isn't running", "currents restart")
+            began = time.time()
+            rc, out = cl("d", "restart")
+            check("what it named says why, and at once", rc == 1 and "stopped at start" in out and str(ports["d"][1]) in out and time.time() - began < 30, out)
         check("what it named helps, once the port is free", cl("d", "restart")[0] == 0)
         got, t = wait_for(lambda: not look("d")[1], timeout=60, every=2)
         check("d is well", got, "%.1fs" % t)

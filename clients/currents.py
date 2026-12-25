@@ -3230,6 +3230,7 @@ def cmd_restart(a):
         return True
     # One that was started by hand would keep the port from the service.
     stop(p for p in pids if not (held and int(held.group(1)) == p))
+    log, started = os.path.join(os.path.dirname(config), "node.log"), None
     if not (by and by()):
         stop(pids)
         if not gone(15):  # one that hangs
@@ -3239,11 +3240,15 @@ def cmd_restart(a):
             raise Fail("the node did not stop; try this again in a minute")
         kept = login_file(config)[1] if os.name == "nt" else {}
         exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
-        spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
+        started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
     while not (gone(0) and node_up(5)):
+        if started and started.poll() is not None:
+            with open(log, encoding="utf-8", errors="replace") as f:
+                why = " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400]
+            raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))
         if time.monotonic() > until:
-            raise Fail("the node did not answer within a minute; see %s" % os.path.join(os.path.dirname(config), "node.log"))
+            raise Fail("the node did not answer within a minute; see %s" % log)
         time.sleep(0.2)
     print("the node runs again")
 

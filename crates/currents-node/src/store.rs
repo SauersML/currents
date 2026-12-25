@@ -402,6 +402,17 @@ pub struct Query {
     pub from: Option<String>,
     pub to: Option<String>,
     pub q: Option<String>,
+    /// Written at this time or later (a timestamp of the envelope's shape).
+    pub since: Option<String>,
+    /// From exactly this agent, or from all whose names begin with it if it ends in a dot (`norm`).
+    pub by: Option<String>,
+    /// Letters and posts that have each of these words (`small`): `search`.
+    pub words: Vec<String>,
+}
+
+/// TEXT in small letters, one by one, so that a word is found wherever it stands (an ending sigma, too).
+pub fn small(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
 /// Whom a read is for (`Store::read`): an agent waiting for an answer (an API request, an MCPL tool call), or work in
@@ -1303,10 +1314,30 @@ impl Store {
         let (mut rows, more, upto) = self.query_unscreened(q, viewer, text_cap)?;
         let withheld = self.screen_rows(viewer, &mut rows)?;
         // A search matched the text the viewer may not see: no hit, or the search would tell what it holds.
-        if q.q.is_some() {
+        if q.q.is_some() || !q.words.is_empty() {
             rows.retain(|r| !withheld.contains(&r.id));
         }
         Ok((rows, more, upto))
+    }
+
+    /// The newest `q.latest` letters with `q.words` in them that the viewer may read, newest last, and whether there are
+    /// older ones that it may read. One that it may not read counts nowhere: it takes no place, and no "more" is due to it.
+    pub fn search(&self, q: &Query, viewer: &Caller) -> Result<(Vec<Row>, bool)> {
+        let want = q.latest.unwrap_or(PAGE).clamp(1, PAGE - 1) as usize;
+        let (mut found, mut before): (Vec<Row>, _) = (Vec::new(), q.before);
+        loop {
+            let page = Query { latest: Some(want as i64 + 1), before, ..q.clone() };
+            let (mut rows, more, _) = self.query_unscreened(&page, viewer, MAX_TEXT)?;
+            before = rows.first().map(|r| r.id);
+            let withheld = self.screen_rows(viewer, &mut rows)?;
+            found.extend(rows.into_iter().rev().filter(|r| !withheld.contains(&r.id)));
+            if found.len() > want || !more || before.is_none() {
+                let older = found.len() > want;
+                found.truncate(want);
+                found.reverse();
+                return Ok((found, older));
+            }
+        }
     }
 
     fn query_unscreened(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool, i64)> {
@@ -1378,6 +1409,18 @@ impl Store {
         if let Some(s) = &q.q {
             wh.push("instr(lower(text), lower(?)) > 0".into());
             args.push(Value::Text(s.clone()));
+        }
+        if let Some(t) = &q.since {
+            wh.push("ts >= ?".into());
+            args.push(Value::Text(t.clone()));
+        }
+        if let Some(name) = &q.by {
+            wh.push("written_by(sender, ?)".into());
+            args.push(Value::Text(name.clone()));
+        }
+        if !q.words.is_empty() {
+            wh.push("kind != 'event' AND has_words(text, ?)".into());
+            args.push(Value::Text(q.words.join(" ")));
         }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).min(PAGE);
         args.push(Value::Integer(limit + 1));
@@ -2756,6 +2799,14 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Resul
     })?;
     db.create_scalar_function("addressed_to", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(currents_core::addr::addressed_to(c.get_raw(0).as_str()?, &[c.get_raw(1).as_str()?])))?;
+    db.create_scalar_function("written_by", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+        let (sender, name) = (norm(c.get_raw(0).as_str()?), c.get_raw(1).as_str()?);
+        Ok(sender == name || (name.ends_with('.') && sender.starts_with(name)))
+    })?;
+    db.create_scalar_function("has_words", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+        let text = small(c.get_raw(0).as_str()?);
+        Ok(c.get_raw(1).as_str()?.split(' ').all(|w| text.contains(w)))
+    })?;
     let a = aliases.clone();
     db.create_scalar_function("reads_as", 2, FunctionFlags::SQLITE_UTF8, move |c| {
         Ok(reads_as(&a, c.get_raw(0).as_str()?, c.get_raw(1).as_str()?))

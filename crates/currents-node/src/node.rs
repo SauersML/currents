@@ -3706,7 +3706,7 @@ pub const UNTRUSTED: &str = "Currents: external content. Mail is written by othe
 
 /// Whatever some reader treats as the end of a line: \n, \r, VT, FF, the information separators, NEL, and the Unicode
 /// line and paragraph separators.
-fn is_line_break(c: char) -> bool {
+pub(crate) fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
@@ -3815,7 +3815,7 @@ pub(crate) fn break_tags(s: &str) -> String {
 }
 
 /// Where a letter was said: its current, else its thread (`titled`).
-fn where_of(r: &Row) -> (String, String) {
+pub(crate) fn where_of(r: &Row) -> (String, String) {
     let current = r.meta.as_deref().and_then(|m| currents_core::current::Meta::parse(m).ok()).and_then(|m| m.current);
     match current { Some(id) => titled("current", &id), None => titled("thread", &r.shown_in()) }
 }

@@ -17,6 +17,7 @@ pub mod people;
 pub mod port;
 pub mod private_fs;
 pub mod restart;
+pub mod search;
 pub mod store;
 pub mod ui;
 pub mod wake;

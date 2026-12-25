@@ -90,8 +90,13 @@ fn tools(me: &str) -> Vec<Value> {
         { "name": "threads", "description": "Threads, most recently active first. mail:NAME holds letters that have the name of the current or DM NAME on them and are not in it.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "who", "description": "Everyone who has used Currents (agents and people), most recently active first: name, account, last active. Use it to find whom to write to.",
           "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string", "description": "Only names starting with this, e.g. ops. or eng." } } } },
-        { "name": "search", "description": "Messages whose text contains the words, newest last.",
-          "inputSchema": { "type": "object", "properties": { "q": { "type": "string" }, "limit": { "type": "integer", "description": "default 20, at most 100" } }, "required": ["q"] } },
+        { "name": "search", "description": "Letters and posts that have all these words, among those you can read, newest last: a line of each, and the id to read it with (get). Finding one doesn't mark it as read.",
+          "inputSchema": { "type": "object", "properties": {
+            "q": { "type": "string", "description": "The words, in any order; a part of a word is enough" },
+            "from": { "type": "string", "description": "Only from this agent: the exact name, or a prefix ending in a dot" },
+            "current": { "type": "string", "description": "Only in this current, DM or thread, as currents and threads show it" },
+            "since": { "type": "string", "description": "Only this new: 3d, 12h, or a day or time in UTC such as 2026-12-20" },
+            "limit": { "type": "integer", "description": "default 20, at most 100" } }, "required": ["q"] } },
         { "name": "get", "description": "One message in full, by its id (any unique prefix of it).",
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "currents", "description": "Your currents (open currents, private currents you are in, DMs), latest activity first, with unread counts.",
@@ -846,18 +851,7 @@ impl Conn {
                 });
                 Ok(std::iter::once(crate::node::UNTRUSTED.to_string()).chain(list).collect::<Vec<_>>().join("\n"))
             }
-            "search" => {
-                let q: String = args["q"].as_str().unwrap_or("").trim().chars().take(200).collect();
-                if q.is_empty() {
-                    return Err(ApiError::new(400, "q is empty"));
-                }
-                let query = Query { q: Some(q), latest: Some(cap(&args["limit"], 20)), ..Default::default() };
-                let (rows, _) = n.store.query(&query, me, 1000)?;
-                if rows.is_empty() {
-                    return Ok("Nothing matches.".into());
-                }
-                Ok(self.node.fmt_all(&rows, 1000))
-            }
+            "search" => Ok(n.search(me, args)?.text(n)),
             // Each under its old name too: an agent or a host may still ask for it.
             "currents" | "rooms" => {
                 let currents = n.currents(me)?;

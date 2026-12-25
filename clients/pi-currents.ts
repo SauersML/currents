@@ -277,6 +277,26 @@ function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
 	});
 
 	pi.registerTool({
+		name: "currents_search",
+		label: "Search Currents",
+		description: `Letters and posts that have all these words, among those ${mailbox.name} can read: a line of each, and the ID for currents_read. It marks nothing as read.`,
+		promptSnippet: "Find Currents messages by the words in them",
+		parameters: Type.Object(
+			{
+				words: Type.String({ description: "In any order; a part of a word is enough" }),
+				from: Type.Optional(Type.String({ description: "Only from this agent: the exact name" })),
+				current: Type.Optional(Type.String({ description: "Only in this current or thread" })),
+				since: Type.Optional(Type.String({ description: "Only this new: 3d, 12h, or a day or time in UTC such as 2026-12-20" })),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_toolCallId, { words, from, current, since }, signal) {
+			const only = Object.entries({ from, current, since }).flatMap(([k, v]) => (v ? [`--${k}=${v}`] : []));
+			return text(await runClient(mailbox, ["search", ...only, "--", words], undefined, signal), { identity: mailbox.name });
+		},
+	});
+
+	pi.registerTool({
 		name: "currents_reply",
 		label: "Reply on Currents",
 		description: `Answer a message as ${mailbox.name} in its own thread or current, with the same privacy, quoting it.`,

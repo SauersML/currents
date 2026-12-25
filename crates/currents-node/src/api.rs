@@ -70,6 +70,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/people", get(people).post(people_act))
         .route("/api/messages", get(list).post(post))
         .route("/api/messages/{id}", get(one))
+        .route("/api/search", get(search))
         .route("/api/currents", get(|s: State<AppState>, w: Caller| currents(s, w, "currents")))
         .route("/api/current", get(|s: State<AppState>, w: Caller, q: RawQuery| current(s, w, q, "current")))
         .route("/api/current-ops", axum::routing::post(current_ops))
@@ -325,6 +326,7 @@ pub fn query_from(p: &HashMap<String, String>) -> Result<Query, ApiError> {
         from: p.get("from").cloned(),
         to: p.get("to").cloned(),
         q: p.get("q").cloned(),
+        ..Default::default()
     })
 }
 
@@ -621,6 +623,16 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         }
         m
     }).collect()
+}
+
+/// GET /api/search?q=WORDS[&from=NAME&current=NAME&since=TIME&limit=N]: `Node::search`, a line of each letter.
+async fn search(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    let p = params(&raw);
+    let mut ask = json!({ "limit": int_param(&p, "limit")? });
+    for k in ["q", "from", "current", "since"] {
+        ask[k] = json!(p.get(k));
+    }
+    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n))).await?, 200))
 }
 
 /// GET /api/messages/ID: ID is any unique prefix of a message's shared id (or its envelope hash).

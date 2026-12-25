@@ -170,7 +170,7 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	const ctx = tui();
 	await pi.handlers.session_start({}, ctx);
 	const acks = await until(() => { const r = entries().filter((e) => e.reply); return r.length >= 2 && r; });
-	check("the selected mailbox registers read, reply and send", ["currents_read", "currents_reply", "currents_send"].every((n) => pi.tools.has(n)));
+	check("the selected mailbox registers read, search, reply and send", ["currents_read", "currents_search", "currents_reply", "currents_send"].every((n) => pi.tools.has(n)));
 	// Codemode shows the description, not the prompt snippet, so the sender's name must live there.
 	check("the send description names the sending mailbox", pi.tools.get("currents_send")?.description.includes("as bob"), pi.tools.get("currents_send")?.description);
 	check("the bridge runs as the selected mailbox, with previews by default", bridgeRuns()[0]?.args?.join(" ") === "--as bob notify bridge", JSON.stringify(bridgeRuns()));
@@ -333,6 +333,9 @@ for (const [stderr, shown] of [
 	await run("currents_send", { to: "alice", text });
 	const dm = entries().at(-1);
 	check("send without a thread passes no --thread", dm.args.join(" ") === "--as bob send --to=alice -- -", JSON.stringify(dm));
+	await run("currents_search", { words: "--ferry harbour", from: "alice", since: "3d" });
+	const looked = entries().at(-1);
+	check("search passes the words as words", looked.args.join(" ") === "--as bob search --from=alice --since=3d -- --ferry harbour", JSON.stringify(looked));
 	const noted = await run("currents_read", { id: "noted" });
 	check("a command's warning on stderr reaches the agent", noted === "ok get\ncurrents: note: sent unsealed", noted);
 	let error = "";
@@ -358,7 +361,7 @@ for (const [stderr, shown] of [
 	const before = bridgeRuns().length;
 	await pi.handlers.session_start({}, ctx);
 	await new Promise((r) => setTimeout(r, 200));
-	check("a non-TUI session starts no bridge", bridgeRuns().length === before && pi.tools.size === 3);
+	check("a non-TUI session starts no bridge", bridgeRuns().length === before && pi.tools.size === 4);
 }
 
 process.exit(failures ? 1 : 0);

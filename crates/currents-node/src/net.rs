@@ -3430,6 +3430,7 @@ mod tests {
     async fn running(nodes: Vec<Stopped>) -> Result<Vec<(Arc<Node>, Net)>> {
         let mut nets = Vec::new();
         for (node, addr, cfg, rx) in nodes {
+            until("the port is free", || is_free(addr)).await;
             let net = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, node.clone(), rx).await?;
             nets.push((node, net));
         }
@@ -3446,6 +3447,11 @@ mod tests {
             std::mem::forget(held);
             return format!("127.0.0.1:{port}");
         }
+    }
+
+    /// Whether a node can bind ADDR now: the one that had it may have ended without its socket being closed yet.
+    fn is_free(addr: SocketAddrV4) -> bool {
+        std::net::UdpSocket::bind(addr).is_ok()
     }
 
     fn day_anchor(seed: &Seed, network: &str, day: &str, hash: &str, ms: i64) -> currents_core::anchor::Anchor {
@@ -4011,6 +4017,7 @@ mod tests {
         // The guest's node starts again.
         net_c.shutdown().await?;
         net_a.sync.asked.lock().unwrap().clear();
+        until("the port is free again", || is_free(addr)).await;
         let net_c = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, nc.clone(), mpsc::channel(32).1).await?;
         until("quiet after a restart", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         assert!(net_a.sync.asked.lock().unwrap().iter().any(|(_, what)| what == "Days"));

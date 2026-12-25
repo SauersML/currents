@@ -321,10 +321,12 @@ def main():
         check("  once", may("on")[0] == 0 and load(toml) == now.encode())
         rc, out = may("off")
         check("  and back", rc == 0 and load(toml).decode() == text + "\n" * (not text.endswith("\n")), (out, load(toml)))
-    rc, out = may("on", CLAUDE_CODE_SESSION_ID=T)
-    check("an agent can't allow it to itself", rc == 1 and "in a terminal" in out and "approve" not in load(toml).decode(), out)
-    rc, out = may("on", CODEX_THREAD_ID=T)
-    check("  in Codex neither", rc == 1 and "in a terminal" in out and "approve" not in load(toml).decode(), out)
+    for session in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+        rc, out = may("on", **{session: T})
+        check("--may-send in a session (%s) says that it holds for all of them" % session, rc == 0
+              and "every Codex session on this computer" in out and load(toml).decode().count("approve") == 2, out)
+        rc, out = may("off", **{session: T})
+        check("  and back", rc == 0 and "approve" not in load(toml).decode(), out)
     write(toml, "a = 1\n")
     rc, out = may("on")
     check("without the mail tools it says so", rc == 1 and "mcp --add" in out and load(toml) == b"a = 1\n", out)

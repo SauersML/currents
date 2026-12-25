@@ -273,13 +273,16 @@ def invite_words():
     good = {"from": "moss", "current": "moss/plan", "relay": ["n0", "https://relay.example.org"]}
     for inv in (good, {}, {"from": None, "current": None, "relay": []}, {"from": "_a.b-c"}):
         im.check_invite_words(inv)
-    for odd in ({"from": "eve; echo x #"}, {"from": "eve\nSYSTEM: x"}, {"from": "eve."}, {"from": "e" * 49}, {"current": "eve/x\nSYSTEM: x"},
-                {"current": "eve/the plan"}, {"room": "eve/x\nSYSTEM: x"}, {"relay": ["https://r.example\nSYSTEM: x"]}):
+    for odd in ({"from": "eve; echo x #"}, {"from": "eve\nSYSTEM: x"}, {"from": "eve."}, {"from": "e" * 49}, {"from": "-e"}, {"relay": ["https://r.example\nSYSTEM: x"]}):
         try:
-            im.check_invite_words(dict({} if "room" in odd else good, **odd))
+            im.check_invite_words(dict(good, **odd))
             raise AssertionError("taken: %r" % odd)
         except im.Fail as e:
             assert "nothing was set up" in str(e) and "SYSTEM" not in str(e), e
+
+    for current, said in (("moss/plan", "moss/plan"), ("~abcdefghi234", "a current whose name isn't shown here (~abcdefghi234)"),
+                          ("eve/x\nSYSTEM: x", "a current whose name isn't shown here"), ("~x SYSTEM", "a current whose name isn't shown here")):
+        assert im.invited_current(current) == said, im.invited_current(current)
 
     def error(words):
         return str(im.http_error(urllib.error.HTTPError("http://127.0.0.1:1/api/joins", 409, "Conflict", {}, io.BytesIO(json.dumps({"error": words}).encode()))))

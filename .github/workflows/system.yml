@@ -20,6 +20,7 @@ env:
 jobs:
   node:
     # Linux binaries link the runner's glibc: they build on 22.04 so they run on 22.04 and newer.
+    if: ${{ !startsWith(inputs.os, 'macos') }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     defaults:
@@ -30,13 +31,16 @@ jobs:
       # The test harnesses read the client's UTF-8 output and print it; Windows defaults to cp1252.
       PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup default stable && rustup target add ${{ inputs.target }}
+      - &rust
+        run: rustup default stable && rustup target add ${{ inputs.target }}
       # Only main saves the cache; pull requests and branches restore main's. Many pull requests saving their own
       # copies evict each other (and main's) from the 10 GB cache, and the save itself costs 1-2 minutes on macOS.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: ${{ github.event_name == 'pull_request' && 'rust' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -47,7 +51,8 @@ jobs:
         run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
       # Pull requests exercise a debug node (its dependencies are in the cache of the Rust tests); main and tags build
       # the release binary that is packaged and published.
-      - name: Build
+      - &build
+        name: Build
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             cargo build --locked -p currents-node --target ${{ inputs.target }}
@@ -56,14 +61,16 @@ jobs:
             cargo build --locked --release -p currents-node --target ${{ inputs.target }}
             echo "NODE_DIR=target/${{ inputs.target }}/release" >> "$GITHUB_ENV"
           fi
-      - name: Package
+      - &package
+        name: Package
         run: |
           mkdir -p out
           cp "$NODE_DIR/currents-node$EXE" out/
           cd out
           host_python=$(command -v python3 || command -v python)
           "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "currents-node$EXE" > "currents-node$EXE.sha256"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - &upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: currents-node-${{ inputs.target }}
           path: out/
@@ -150,7 +157,8 @@ jobs:
         run: |
           chmod 755 "node/currents-node$EXE"
           node/currents-node$EXE --version
-      - name: Exercise direct-peer mail and agent clients
+      - &suites
+        name: Exercise direct-peer mail and agent clients
         run: |
           host_python=$(command -v python3 || command -v python)
           "$host_python" -m venv "$RUNNER_TEMP/mail-test"
@@ -159,15 +167,16 @@ jobs:
           "$py" -m pip install 'websockets>=12,<17'
           "$py" tests/release_signature.py
           mkdir -p "$RUNNER_TEMP/mail-tests"
-          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || 8 }} \
-            --part ${{ matrix.part }}/${{ strategy.job-total }} --bin "$NODE_DIR/currents-node$EXE"
+          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || startsWith(inputs.os, 'macos') && 4 || 8 }} \
+            --part ${{ matrix.part || 1 }}/${{ strategy.job-total || 1 }} --bin "$NODE_DIR/currents-node$EXE"
       # A failed suite keeps its folder: its nodes' logs say why (a node that stopped, a dial that hung), which the
       # suite's own output does not.
-      - name: Node logs of failed suites
+      - &logs
+        name: Node logs of failed suites
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-logs-${{ inputs.target }}-${{ matrix.part }}
+          name: test-logs-${{ inputs.target }}-${{ matrix.part || 1 }}
           path: ${{ runner.temp }}/mail-tests/**/*.log
           if-no-files-found: ignore
           retention-days: 14
@@ -199,7 +208,8 @@ jobs:
           node/currents-node$EXE --version
       # The installers as a newcomer runs them, which gives the last published release; then against this build's own files laid
       # out as a release, twice (both are upgrades), and in a home with a space, where every command they print is run.
-      - name: Install from this build (install.sh)
+      - &install_sh
+        name: Install from this build (install.sh)
         if: runner.os != 'Windows'
         run: |
           bash install.sh
@@ -215,7 +225,8 @@ jobs:
           ~/.local/bin/currents --help > /dev/null
           python3 tests/printed_commands.py dist
       # From the last release under the old name: its own installer, then this one over it, and its own with these files.
-      - name: Upgrade an install under the old name (install.sh)
+      - &upgrade_sh
+        name: Upgrade an install under the old name (install.sh)
         if: runner.os != 'Windows'
         run: bash tests/old_install.sh dist
       - name: Install from this build (install.ps1)
@@ -265,7 +276,8 @@ jobs:
           & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "islandmail does not run" }
       # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
-      - name: Install only what is rightly signed
+      - &signed
+        name: Install only what is rightly signed
         run: |
           host_python=$(command -v python3 || command -v python)
           if [ "$RUNNER_OS" != Windows ]; then exec "$host_python" tests/signed_install.py; fi
@@ -278,6 +290,33 @@ jobs:
           cat "$RUNNER_TEMP/pwsh.log"
           exit "$rc"
       # The runner images bring Node 22.
-      - name: Exercise the Pi extension
+      - &pi
+        name: Exercise the Pi extension
         if: runner.os != 'Windows'
         run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts
+
+  # A Mac: the node, the suites and then the installers in one job. GitHub gives this account 5 macOS machines at once and
+  # sometimes has none for a quarter of an hour, so nothing here waits for a second one.
+  mac:
+    if: startsWith(inputs.os, 'macos')
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ""
+      PYTHONUTF8: "1"
+    steps:
+      - *checkout
+      - *rust
+      - *cache
+      - *build
+      - *package
+      - *upload
+      - *suites
+      - *logs
+      - *install_sh
+      - *upgrade_sh
+      - *signed
+      - *pi

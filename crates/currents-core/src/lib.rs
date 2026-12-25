@@ -118,6 +118,12 @@ pub fn short_id(env_hex: &str) -> String {
     b32_id(env_hex).chars().take(SHORT_ID).collect()
 }
 
+/// A hash of some words in the same letters, the same on every node.
+pub fn text_id(words: &str) -> String {
+    use sha2::{Digest, Sha256};
+    b32_id(&format!("{:x}", Sha256::digest(words.as_bytes())))
+}
+
 /// The inclusive range of envelope hashes (hex) whose base32 id starts with `prefix`; None if no id can.
 pub fn id_prefix_range(prefix: &str) -> Option<(String, String)> {
     if prefix.is_empty() || prefix.len() > 52 {

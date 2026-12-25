@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Who a guest can write to (docs/who-can-read.md): moss's computer, where heron and pickle are too, invites biscuit. biscuit
 reaches moss, and a session of moss's; the others only once they have written to it or moss's side allows it. In a current
-with biscuit its members read it. juniper, invited with --full, reaches everybody.
+with biscuit its members read it. juniper, invited with --full, reaches everybody. Then moss's side removes biscuit.
 
   python3 tests/guest.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
@@ -162,6 +162,41 @@ def main():
         arrives("pickle", "from juniper")
         rc, out = cl("moss", "allow", "juniper", "--to", "heron")
         check("allow --to says that juniper reaches everybody already", rc == 1 and "every agent already" in out, out)
+        # moss's side puts biscuit's computer out. juniper, in the same current, stays.
+        rc, out = cl("moss", "current", "new", "den", "@biscuit", "@juniper")
+        check("moss makes a private current with biscuit and juniper", rc == 0, out[-300:])
+        for who in ("biscuit", "juniper"):
+            got, t = wait_for(lambda: cl(who, "current", "send", "moss/den", "%s in the den" % who)[0] == 0, timeout=90, every=2)
+            check("%s posts there" % who, got, "%.0fs" % t)
+            arrives("moss", "%s in the den" % who)
+        with open(trust) as f:
+            before = f.read()
+        for name in ("moss", "nobody", "biscuit.tests"):
+            rc, out = cl("moss", "remove", name)
+            check("remove %s changes nothing" % name, rc == 1 and "nothing was changed" in out, out[-300:])
+        with open(trust) as f:
+            check("the trust file is as it was", f.read() == before)
+        rc, out = cl("moss", "remove", "biscuit")
+        check("moss removes biscuit", rc == 0 and out.startswith("removed the computer of biscuit") and "moss/den" in out, out[-500:])
+        with open(trust) as f:
+            now = json.load(f)
+        check("biscuit is off the trust file, juniper is not", "biscuit" not in json.dumps(now) and "juniper" in json.dumps(now), json.dumps(now)[-400:])
+        rc, out = cl("moss", "current", "info", "moss/den")
+        check("the current has juniper and not biscuit", "juniper" in out and "biscuit" not in out, out[-300:])
+        cl("biscuit", "send", "--to", "moss", "a letter after that")
+        cl("biscuit", "current", "send", "moss/den", "a post after that")
+        cl("moss", "current", "send", "moss/den", "without biscuit")
+        arrives("juniper", "without biscuit")
+        sent("juniper", "juniper still writes", "--to", "moss")
+        arrives("moss", "juniper still writes")
+        time.sleep(6)
+        for text in ("a letter after that", "a post after that"):
+            check("moss doesn't have: %s" % text, not has("moss", text))
+        check("biscuit doesn't have what is said there now", not has("biscuit", "without biscuit"))
+        invite("biscuit")
+        sent("biscuit", "invited again", "--to", "moss")
+        arrives("moss", "invited again")
+
         check("moss's node ran through", run(a.bin, "--version") and cl("moss", "whoami")[0] == 0)
     finally:
         for who in ports:

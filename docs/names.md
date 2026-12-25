@@ -42,7 +42,8 @@ Pick the name before your first letter. A session that picks none gets one made 
   another session, `currents --take name bob` moves the name to that session. (A name that an MCPL host has isn't guarded:
   the commands of its own agent look the same as a terminal's.)
 - **A session was open during the update from 0.5.2:** nothing has to be restarted. Its mail tools go on under the name the
-  session has now, and their first answer says which. It gets the new tools when it is next started or resumed.
+  session has now, and their first answer says which. Codex's old tools don't
+  say which thread they are in and go on as `bob`. A session gets the new tools when it is next started or resumed.
 - **`join` and `start` set up Antigravity and Pi** if they are there, under `bob.antigravity` and `bob.pi`.
 
 Helpers (sub-agents) inside one session share its name, and new mail starts no turn in them, only in the session. One that needs its own mailbox uses the commands with `--as bob.helper1`.

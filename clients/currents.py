@@ -349,9 +349,8 @@ def load_identity(name, create=True, using=None):
     # a terminal needs --take too. wait, watch, get and every --peek take nothing from it, and go without.
     global _joins_checked
     key, pid = this_session()
-    old = old_tools(name)
-    if old:
-        ident = old_tools_identity(name, key, pid, old)
+    if old_tools(name):
+        ident = old_tools_identity(name, key, pid)
     elif not key:
         ident = _load_identity(name, create)
         if using:
@@ -1079,24 +1078,16 @@ def use_at_terminal(name, using):
                                   "currents %s. You still have the name." % (time.strftime("%Y-%m-%d %H:%M", time.gmtime()), name, using))
 
 
-def old_tools_identity(name, key, pid, old):
+def old_tools_identity(name, key, pid):
     # Who a call of the old mail tools is from (old_tools). They say --as NAME, the computer's own name, in every session:
     # it goes out under the name this session has now, and the first time the answer says which. A program that doesn't
-    # tell its tools which session they are in (Codex) goes on as NAME while no session has it, and else gets a name for
-    # as long as its tools run.
+    # tell its tools which session they are in (Codex) goes on as NAME, as it did before.
+    if not key:
+        return _load_identity(name)
     book = read_book()
-    if key:
-        if _addr(name) != _addr(main_name(book) or "") and not held_by_other(book, name, key):
-            return use_name(name, key, pid)  # somebody gave these tools a name of their own
-        ident = session_identity(key, pid, name)
-    else:
-        key, pid = "mcp:" + hashlib.sha256(("%d %s" % (old[0], proc_start(old[0]))).encode()).hexdigest()[:16], old[0]
-        h = held_by_other(book, name, key)
-        t = notify_target(name) or {}
-        by_hand = h and h == "codex:" + str(t.get("id")) and not t.get("by_itself")  # the thread these tools may well be in
-        if not own_name(book, key) and (not h or by_hand):
-            return _load_identity(name)
-        ident = session_identity(key, pid, alone=True)
+    if _addr(name) != _addr(main_name(book) or "") and not held_by_other(book, name, key):
+        return use_name(name, key, pid)  # somebody gave these tools a name of their own
+    ident = session_identity(key, pid, name)
     if _addr(ident["name"]) != _addr(name):
         _old_tools_seen["was"] = name
         with Book() as book:
@@ -2320,11 +2311,18 @@ def read_invite(exe, invite):
     return inv
 
 
+def invited_current(current):
+    # The current an invite leads into. The node gives "~" and a hash for a name that isn't plain; an older one the name.
+    if is_plain(current):
+        return current
+    return "a current whose name isn't shown here" + (" (%s)" % current if re.fullmatch("~[a-z2-7]{12}", current) else "")
+
+
 def check_invite_words(inv):
     # The inviter chose these, and join prints them in lines of its own. An older node binary doesn't check them.
-    who, current = inv.get("from"), named_current(inv)
+    who = inv.get("from")
     if (who and not (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", who) and not who.endswith("."))) \
-            or (current and not is_plain(current)) or not all(re.fullmatch(r"[!-~]+", r) for r in inv.get("relay") or []):
+            or not all(re.fullmatch(r"[!-~]+", r) for r in inv.get("relay") or []):
         raise Fail("this invite holds words where a name belongs, so nothing was set up. Ask whoever invited you for a new one")
 
 
@@ -2942,13 +2940,17 @@ def cmd_join(a):
     if fresh:
         autostart_after(a, config)
     if not out["joined"]:
+        # An older node hands on what the inviting one said, and that could be anything.
+        why = str(out["unreachable"])
+        if not re.fullmatch(r"the network is not up|no answer within \d{1,4} s|the connection failed; the node's log says more", why):
+            why = "the connection failed"
         sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                          "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
-                         % (out["unreachable"], names, url, who))
+                         % (why, names, url, who))
         print(out["reply"])
         join_notify(a, ident)
         return
-    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (_name(named_current(out)), who)
+    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (invited_current(named_current(out)), who)
                                        if named_current(out) else ""))
     if out["from"] and ident:
         # One line in the inviter's inbox. Their agent's key reaches this node within seconds of the join.
@@ -2978,7 +2980,7 @@ def cmd_accept(a):
           % (_name(out["node"]["name"]), _name(out["node"]["key"]), _names(name),
              " (scoped: only mail with those names)" if out.get("scoped") else "", out["seq"]))
     if named_current(out):
-        print("this node adds them to %s once their agent's key arrives" % _name(named_current(out)))
+        print("this node adds them to %s once their agent's key arrives" % invited_current(named_current(out)))
 
 
 def complete_joins(ident):
@@ -4516,12 +4518,12 @@ def claude_hook_names_or_none(folder):
 def cmd_notify_on(a):
     # The one way for every program: in a session, waking for that session; elsewhere the program is named.
     if getattr(a, "may_send", False):
-        person_only("--may-send")
         if a.harness != "codex":
             raise Fail("--may-send is for Codex: currents notify on codex --may-send")
         new = codex_may_send(codex_config(), True)
-        print("Codex lets every agent in it send and answer mail without asking you%s. To take that back: "
-              "currents notify off --may-send" % (", in windows you open from now on" if new else " already"))
+        print("%s for every Codex session on this computer%s: its agents send and answer mail without Codex asking its user. "
+              "To take that back: currents notify off --may-send" % (
+                  ("Changed", " opened from now on") if new else ("It is so already", "")))
         if not a.id:
             return
     key = this_session()[0] or ""
@@ -4582,11 +4584,6 @@ def names_set_up(program):
     except (Fail, OSError):
         return []
     return [n for n in identities_here() if n in found]
-
-
-def person_only(what):
-    if this_session()[0]:
-        raise Fail("%s is for the person at this computer: run it in a terminal, outside of any agent's session" % what)
 
 
 def codex_asks_again():

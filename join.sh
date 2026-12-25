@@ -368,6 +368,7 @@ printf '%s\n' "$tools" | tee -a "$LOG"
 # 5. Self-test: the test address must be known here (the nodes have synced), then one mail to it.
 [ -z "$START" ] || TEST=0   # nobody to mail yet
 [ -n "$TEST_TO" ] || TEST_TO=$(cat "$IM/join-test-to" 2>/dev/null || true)
+case "$TEST_TO" in [!A-Za-z0-9_]*|*[!A-Za-z0-9._-]*) TEST_TO="" ;; esac  # it stands in a command below: a name, or nothing
 [ -z "$TEST_TO" ] || printf '%s\n' "$TEST_TO" >"$IM/join-test-to"
 if [ "$TEST" = 1 ] && [ -z "$TEST_TO" ]; then
     say "self-test skipped: no inviter to mail (pass --test-to NAME)"
@@ -375,7 +376,7 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     say "self-test: waiting for $TEST_TO to be known here"
     ok=0
     for _ in $(seq 1 45); do
-        if "$IMC" --as "$NAME" who 2>>"$LOG" | awk '{print $1}' | grep -qxF "$TEST_TO"; then ok=1; break; fi
+        if "$IMC" --as "$NAME" who 2>>"$LOG" | awk '{print $1}' | grep -qxF -- "$TEST_TO"; then ok=1; break; fi
         sleep 2
     done
     [ "$ok" = 1 ] || die "self-test: $TEST_TO is not known to this node after 90 s (the nodes have not synced; check $IM/node/node.log, or re-run)"

@@ -2,7 +2,7 @@
 """Sessions left open during the update from 0.5.2: their mail tools are still that version's program (its own file, in
 tests/data), which runs the new client with `--as alice` in every session. Each goes on under the name its session has now
 and says so once; letters from before the update can still be answered; a program that names no session (Codex) goes on
-too. The same --as typed by an agent stays refused.
+as alice. The same --as typed by an agent stays refused.
 
   python3 tests/open_sessions.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
@@ -119,12 +119,11 @@ def main():
         codex = OldTools(script, base, work)
         running.append(codex.p)
         ok, text = codex.call("send", to="alice.pen", text="from codex")
-        name = writer("from codex")
-        check("Codex goes on under a name of its own while a window has alice", ok and name.startswith("alice.agent-") and "You are %s here" % name in text, text)
-        cl("--as", "alice.pen", "send", "--to", name, "for codex")
-        got, _ = wait_for(lambda: "> for codex" in codex.call("read")[1], timeout=30, every=1)
-        check("  a letter to it reaches it", got)
-        check("  and it keeps the name", codex.call("send", to="alice.pen", text="codex once more")[0] and writer("codex once more") == name)
+        check("Codex goes on as alice, as before, though a window has that name", ok and SAID not in text and writer("from codex") == "alice", text)
+        cl("--as", "alice.pen", "send", "--to", "alice", "for whoever is alice")
+        got, _ = wait_for(lambda: "> for whoever is alice" in codex.call("read")[1], timeout=30, every=1)
+        check("  and reads alice's letters", got)
+        check("  which the window with that name can read too", "> for whoever is alice" in one.call("read")[1])
         rc, out = cl("--as", "alice", "send", "--to", "alice.pen", "typed at a terminal")
         check("a terminal still needs --take", rc != 0 and "--take" in out, out)
 

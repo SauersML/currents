@@ -3398,6 +3398,13 @@ pub(crate) fn shown_name(s: &str) -> String {
     s.chars().map(|c| if plain_char(c) { c } else { '?' }).take(100).collect()
 }
 
+/// The name of a current for a place where nothing can be quoted (a channel's id, an invite's answer): a plain one as it
+/// is, any other as `~` and a hash of it, the same on every start and node. `~` is in no plain name.
+pub(crate) fn safe_current(s: &str) -> String {
+    if plain_name(s) { return s.into() }
+    format!("~{}", currents_core::text_id(s).chars().take(12).collect::<String>())
+}
+
 /// An address, or a list of names.
 pub(crate) fn shown_names(s: &str) -> String {
     let all: Vec<String> = s.split(|c: char| c == ',' || c.is_whitespace()).filter(|n| !n.is_empty()).map(shown_name).collect();

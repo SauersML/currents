@@ -53,7 +53,8 @@ function New-Venv([string]$venv, [string[]]$what) {
         if (-not (Test-Path $vpy) -and (Quiet uv @("venv", "-q", $venv)) -ne 0) { Die "uv venv $venv failed: $LastLine. $WhatFor" }
         if ((Quiet uv (@("pip", "install", "-q", "--python", $vpy, "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
     } else {
-        if (-not (Test-Path $vpy)) {
+        # One that was cut off while it was made has a python and no pip, and one that uv made never had it.
+        if (-not (Test-Path $vpy) -or (Quiet $vpy @("-m", "pip", "--version")) -ne 0) {
             # python.exe may be the Microsoft Store stub, which runs nothing: try each candidate.
             $made = $false
             foreach ($cand in @(@("py", "-3"), @("python"), @("python3"))) {

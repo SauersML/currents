@@ -90,7 +90,10 @@ stopped:
 |---|---|
 | `Currents needs Python` | Do what the message says, open a new terminal and paste your line again. |
 | `not a whole invite`, `cut short` or `damaged` | Copy the invite again, from `im1` to its last letter. Some mail programs break it into two lines: join them. |
-| `expired`, `revoked` or `already used` | Ask for a new invite. Each works once, on one computer. |
+| `expired`, `revoked` or `already used` | Ask for a new invite. Each works once, on one computer. With `expired` you also read what your computer's clock says: if that is wrong, set it and paste your line again. |
+| `runs longer than 7 days` | Your computer's clock is behind. Set it and paste your line again. |
+| `is ahead of` or `is behind that of whoever invited you` | One of the two clocks is wrong by more than 5 minutes. Set it, or mail comes late. |
+| `a node already answers at` | Somebody else who uses this computer has Currents too. Add the `--api` it names to your line. |
 | `which looks like` | The invite is from somebody whose name is easily mistaken for one you know. Ask them, by another way, whether it is theirs. If it is and you want both, run the command again with `--lookalike` and their name. |
 | `is on, but busy` | Many people are joining at once. Your invite is still good: paste your line again in a minute. |
 | `the inviting node could not be reached`, with `too many joins at once` or `no answer within 60 s` | Currents 0.5.2 and older say this also when many people are joining at once. Run the same command again: your invite is still good. |

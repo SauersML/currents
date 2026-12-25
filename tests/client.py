@@ -2500,7 +2500,7 @@ def slow_start():
 
 def still_starting():
     """The same join again, while the node from the first try is still starting: it waits for that node. Where the program
-    has ended, it says that the node is not running."""
+    has ended, it starts the node, or says that it is not running if a service should do that."""
     im = load()
     with tempfile.TemporaryDirectory() as d:
         with socket.socket() as s:
@@ -2518,22 +2518,24 @@ def still_starting():
                     "time.sleep(2)\n"
                     "s.serve_forever()\n")
         config = os.path.join(d, "config.json")
-        with open(config, "w") as f:
-            f.write("{}")
+        trust = os.path.join(d, "members.json")
+        for path, text in ((config, "{}"), (trust, '{"network": "n"}')):
+            with open(path, "w") as f:
+                f.write(text)
 
         def reached(*a, **k):
             raise im.Fail("asked the node to join")
         im.DIR, im.owner_step = d, reached
         im.node_exe = lambda a: "currents-node"
         im.read_invite = lambda exe, text: {"names": ["moss"], "network": "n", "relay": [], "for_key_prefix": ""}
-        im.node_config = lambda c: (None, {"api_listen": at}, None, None)
+        im.node_config = lambda c: (None, {"api_listen": at}, None, trust)
 
         def join():
             try:
                 im.cmd_join(im.argparse.Namespace(config=config, invite="im1x", reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
             except im.Fail as e:
                 return str(e)
-        p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2]])
+        p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2], "run", config])
         try:
             with open(os.path.join(d, "node.pid"), "w") as f:
                 f.write("%d\n" % p.pid)
@@ -2542,9 +2544,15 @@ def still_starting():
         finally:
             p.kill()
             p.wait()
+        started = []
+        im.start_node = lambda exe, c: started.append((exe, c)) or 7
         im.REFUSED_WAIT, t = 30, time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()):
+            said = join()
+        assert said == "asked the node to join" and started == [("currents-node", config)] and time.monotonic() - t < 15, (said, started)  # at once
+        im.REFUSED_WAIT, im.service_file = 1, lambda c: ("file", "name")
         said = join()
-        assert "is not running" in said and time.monotonic() - t < 15, said  # off: said at once
+        assert "is not running" in said and len(started) == 1, (said, started)
     print("ok: the same join again waits for a node that is still starting")
 
 

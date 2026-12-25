@@ -230,7 +230,7 @@ def main():
         im, asked = client_module(), []
         (api, udp), im.DIR = ports["c"], path("c")
         network = run(a.bin, "network-id")
-        im.first_run(path("c", "node", "config.json"), {"names": ["carol"], "network": network, "relay": []},
+        im.first_run(path("c", "node", "config.json"), {"names": ["carol", "carol."], "network": network, "relay": []},
                      argparse.Namespace(bin=a.bin, api="127.0.0.1:%d" % api, listen="127.0.0.1:%d" % udp))
         rc, out = cl("c", "start", "dora", "--no-relay", *fresh("c"))
         check("start for another name leaves that node alone", rc == 1 and "already has a node" in out, out)

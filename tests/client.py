@@ -2075,6 +2075,31 @@ def old_words():
     print("ok: the words from before a current was called that")
 
 
+def one_key_for_a_name():
+    # Several joins at one moment, each of which has seen no key yet: one makes it, and all go on with that one.
+    im, was = load(), None
+    with tempfile.TemporaryDirectory() as d:
+        was, im.DIR = im.DIR, os.path.join(d, "mail")
+        try:
+            os.makedirs(os.path.join(im.DIR, "identities"), mode=0o700)
+            if os.name == "nt":
+                im.restrict(im.DIR, folder=True)
+                im.restrict(os.path.join(im.DIR, "identities"), folder=True)
+            start, got = threading.Barrier(6), []
+
+            def join():
+                start.wait()
+                got.append(im.first_identity("hazel", "net"))
+            ts = [threading.Thread(target=join) for _ in range(6)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+            assert len(got) == 6 and sum(made for _, made in got) == 1 and len({i["id"] for i, _ in got}) == 1, got
+            assert os.listdir(os.path.join(im.DIR, "identities")) == ["hazel.json"]
+        finally:
+            im.DIR = was
+    print("ok: joins at one moment make one key")
+
+
 def one_process_only():
     # tests/one_process.py, in a process of its own: what an empty or broken pid file says ends neither it nor its group.
     said = subprocess.run([sys.executable, "-c", """import sys; sys.path.insert(0, sys.argv[1])
@@ -3347,6 +3372,7 @@ if __name__ == "__main__":
     reprove()
     silent_ps()
     quiet_commands()
+    one_key_for_a_name()
     one_process_only()
     every_command_in_help()
     current_wake()

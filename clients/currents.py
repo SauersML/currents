@@ -464,6 +464,15 @@ def new_identity(name, path=None, network=None):
     return ident
 
 
+def first_identity(name, network):
+    # (NAME's identity, whether this call made it). The same command at the same moment may be first: its key counts, and
+    # its file is whole as soon as it is there.
+    try:
+        return new_identity(name, network=network), True
+    except FileExistsError:
+        return _read_identity(name), False
+
+
 def default_name():
     # First use with no name given: the first of this host's names; for a prefix (eng.), plus the user name.
     names = node_info().get("names") or []
@@ -3912,8 +3921,8 @@ def cmd_join(a):
                     notes.append("%s now uses the same key on %d networks (--reuse-identity): anyone who sees both "
                                  "can link them" % (name, len(ident["networks"])))
             else:
-                ident = new_identity(name, network=network)
-                made = True
+                ident, mine = first_identity(name, network)
+                made = made or mine
             certify(ident)
             idents.append(ident)
         except Fail as e:

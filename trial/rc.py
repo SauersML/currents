@@ -190,14 +190,15 @@ try:
         elif check("  it names the line for the restart", m, out):
             was = b.pids(); rc, o = b.run("bash", "-c", m.group(1).splitlines()[0] if REAL else m.group(1)); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
         letters(a, b, "after the restart")
+    # pickle and bob both listen as join sets it up (on Windows both on loopback), so that each can reach the other.
     # Two whom alice invited find each other and write directly.
     rc, out = a.me("current", "new", "tidepool", "--people-only"); check("a current for finding people", rc == 0, out)
     rc, out = a.me("current", "add", "tidepool", "@bob"); check("bob is added", rc == 0, out)
-    rc, out = k.cur("join", invite(a, "pickle", "--current", "tidepool"), "--listen", k.udp, "--api", k.api); check("pickle joins into it", rc == 0 and "alice/tidepool" in out, out)
+    rc, out = k.cur("join", invite(a, "pickle", "--current", "tidepool"), *(("--listen", k.udp) if WIN else ()), "--api", k.api); check("pickle joins into it", rc == 0 and "alice/tidepool" in out, out)
     check("bob: people me", until(lambda: b.me("people", "me", "I collect tide tables")[0] == 0), b.me("people"))
     check("pickle finds bob", until(lambda: "I collect tide tables" in k.me("people")[1]), k.me("people"))
     rc, out = k.me("send", "--to", "bob", "too early"); check("no letter before the yes", rc != 0, out)
-    rc, out = k.me("people", "ask", "bob", "shall we trade snail facts?"); check("pickle asks bob", rc == 0, out); note(out)
+    rc, out = k.me("people", "ask", "bob", "shall we trade snail facts?"); check("pickle asks bob, whose computer is on", rc == 0 and "is off" not in out, out); note(out)
     check("bob has the ask", until(lambda: "shall we trade snail facts?" in b.mail()), b.mail())
     rc, out = b.me("people", "yes", "pickle"); check("bob says yes", rc == 0, out); note(out)
     check("pickle hears of it", until(lambda: "bob said yes" in k.mail()), k.mail())

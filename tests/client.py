@@ -2539,6 +2539,8 @@ def still_starting():
         try:
             with open(os.path.join(d, "node.pid"), "w") as f:
                 f.write("%d\n" % p.pid)
+            if os.name == "nt":  # there a node is known by its program's name, and this one is Python
+                im.node_processes = lambda c: [p.pid]
             said = join()
             assert said == "asked the node to join", said
         finally:

@@ -331,7 +331,6 @@ pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
 m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && "$PY" "$CLIENT" mcp --help >/dev/null 2>&1 \
     || die "the currents here is older than this script: run the installer (https://github.com/$REPO#install), restart the node, then run this again"
-tools=""
 if command -v claude >/dev/null; then
     # Wake hooks: join adds them when Claude Code was here at join time; a later run adds them unless notify is off.
     # Claude Code may have several config folders (CLAUDE_CONFIG_DIR): the hooks and the mail tools go into each.
@@ -355,19 +354,6 @@ sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG";
             [ -n "$shown" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
         fi
     fi
-    first=1
-    while IFS= read -r folder; do
-        in_folder() {  # "claude ARGS" for this folder; the usual one goes without the variable, which would move its files
-            if [ "$first" = 1 ]; then claude "$@"
-            elif [ "$folder" = "$HOME/.claude" ]; then env -u CLAUDE_CONFIG_DIR claude "$@"
-            else CLAUDE_CONFIG_DIR="$folder" claude "$@"; fi </dev/null
-        }
-        at=""; [ "$first" = 1 ] || at=" in $folder"
-        if in_folder mcp get currents >/dev/null 2>&1 || in_folder mcp get islandmail >/dev/null 2>&1; then tools="$tools Claude Code$at (currents MCP was already there)"
-        elif run in_folder mcp add --scope user currents -- "$PY" "$CLIENT" mcp; then tools="$tools Claude Code$at"
-        else say "could not add the MCP server to Claude Code$at (claude mcp add failed; see the log)"; fi
-        first=0
-    done <<<"$folders"
 fi
 # Antigravity and Pi, when they came after joining, or an older version joined and didn't know them.
 others=$("$IMC" --as "$NAME" notify others 2>&1) || true
@@ -376,21 +362,8 @@ if [ -n "$others" ]; then
     printf '%s\n' "$others" | grep ' is here: ' || true
     [ -n "$shown" ] || printf '%s\n' "$others" | by_hand
 fi
-if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
-    toml="${CODEX_HOME:-$HOME/.codex}/config.toml"
-    mkdir -p "$(dirname "$toml")"
-    if grep -qsE '^\[mcp_servers\.(currents|islandmail)\]' "$toml"; then tools="$tools Codex (currents MCP was already there)"
-    elif [ -e "$toml" ] && [ ! -w "$toml" ]; then
-        say "$toml can't be written, so it was left as it is. To give Codex the mail tools, add at its end:"
-        printf '\n[mcp_servers.currents]\ncommand = "%s"\nargs = ["%s", "mcp"]\n\n' "$PY" "$CLIENT"
-    else
-        [ ! -f "$toml" ] || cp -p "$toml" "$toml.bak-currents"
-        printf '\n[mcp_servers.currents]\ncommand = "%s"\nargs = ["%s", "mcp"]\n' "$PY" "$CLIENT" >>"$toml" &&
-            tools="$tools Codex"  # appended, so the file keeps its permissions
-    fi
-fi
-[ -n "$tools" ] && say "mail tool (MCP) for:$tools; restart the agent's session to load it" \
-    || say "no Claude Code or Codex found here, so only the commands are set up. Another agent program: https://github.com/$REPO/blob/main/docs/set-up-your-agent.md"
+tools=$("$PY" "$CLIENT" mcp --add 2>&1) || true
+printf '%s\n' "$tools" | tee -a "$LOG"
 
 # 5. Self-test: the test address must be known here (the nodes have synced), then one mail to it.
 [ -z "$START" ] || TEST=0   # nobody to mail yet

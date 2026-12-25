@@ -17,6 +17,7 @@ import sys
 import alone  # noqa: F401  a home of the tests' own
 from two_nodes import check, client_module, report, suite_args
 
+T = "01a25dcd-a1e5-75c1-a484-ed97acb445f4"
 STOP = '{"type": "command", "command": "say done"}'
 GROUP = '{ "hooks": [ %s ] }' % STOP
 FILES = {
@@ -290,15 +291,109 @@ def main():
     rc, out = remove()
     check("Codex: what it added behind ours stays, on a line of its own", rc == 0 and load(toml) == b'a = "x"\n[projects."/y"]\ntrust_level = "trusted"\n', (out, load(toml)))
     for what, more in (("a setting", "enabled = false\n"), ("a setting behind a remark", "\n# mine\nenabled = false\n"),
-                       ("a table of ours", '\n[mcp_servers.currents.tools.send]\napproval_mode = "approve"\n')):
+                       ("a table", '\n[mcp_servers.currents.env]\nA = "b"\n'),
+                       ("more about a tool", '\n[mcp_servers.currents.tools.send]\napproval_mode = "approve"\n\n# mine\nx = 1\n')):
         write(toml, 'a = 1\n' + added + more)
         rc, out = remove()
         check("Codex, %s added to our part: left alone, and said so" % what, rc == 1 and load(toml) == ('a = 1\n' + added + more).encode()
               and "left as it is" in out and "[mcp_servers.currents]" in out, out)
+    allowed = '\n[mcp_servers.currents.tools.%s]\napproval_mode = "approve"\n'
+    for what, before, after in (("behind our part", "", allowed % "send" + allowed % "reply"), ("in front of it", allowed % "send", ""),
+                                ("with no line between", "", (allowed % "send")[1:])):
+        write(toml, "a = 1\n" + before + added + after + '\n[b]\nc = 2\n')
+        rc, out = remove()
+        check("Codex: tools that were allowed for good, %s, go too" % what, rc == 0 and load(toml) == b"a = 1\n\n[b]\nc = 2\n", (out, load(toml)))
+
+    # `notify on codex --may-send`: two tables of ours, for send and reply only, and back.
+    outside = {k: v for k, v in env.items() if k not in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")}
+
+    def may(word, **more):
+        p = subprocess.run([sys.executable, a.currents, "notify", word] + ["codex"] * (word == "on") + ["--may-send"], capture_output=True,
+                           text=True, timeout=60, env=dict(outside, **more))
+        return p.returncode, p.stdout + p.stderr
+    for what, text in (("alone", added), ("between others", "a = 1\n" + added + "\n[b]\nc = 2"), ("Windows line ends", added.replace("\n", "\r\n"))):
+        write(toml, text)
+        rc, out = may("on")
+        now = load(toml).decode()
+        check("--may-send, %s: allows send and reply, nothing else" % what, rc == 0 and now.startswith(text)
+              and [w for w in ("send", "reply", "read") if "[mcp_servers.currents.tools.%s]" % w in now] == ["send", "reply"]
+              and now.count("approve") == 2, (out, now))
+        check("  once", may("on")[0] == 0 and load(toml) == now.encode())
+        rc, out = may("off")
+        check("  and back", rc == 0 and load(toml).decode() == text + "\n" * (not text.endswith("\n")), (out, load(toml)))
+    rc, out = may("on", CLAUDE_CODE_SESSION_ID=T)
+    check("an agent can't allow it to itself", rc == 1 and "in a terminal" in out and "approve" not in load(toml).decode(), out)
+    rc, out = may("on", CODEX_THREAD_ID=T)
+    check("  in Codex neither", rc == 1 and "in a terminal" in out and "approve" not in load(toml).decode(), out)
+    write(toml, "a = 1\n")
+    rc, out = may("on")
+    check("without the mail tools it says so", rc == 1 and "mcp --add" in out and load(toml) == b"a = 1\n", out)
+
+    # And in: `mcp --add` for join.sh, and from join and start on Windows.
+    programs = os.path.join(work, "programs")  # a `claude` that writes down how it was started
+    os.makedirs(programs)
+    calls = os.path.join(work, "claude.log")
+    with open(os.path.join(programs, "claude.py"), "w") as f:
+        f.write("import json, os, sys\nopen(%r, 'a').write(json.dumps([sys.argv[1:], os.environ.get('CLAUDE_CONFIG_DIR')]) + '\\n')\n"
+                "sys.exit(sys.argv[2] == 'get' or 'FAILS' in os.environ)\n" % calls)
+    with open(os.path.join(programs, "claude.cmd" if os.name == "nt" else "claude"), "w") as f:
+        f.write('@"%s" "%s" %%*\r\n' % (sys.executable, os.path.join(programs, "claude.py")) if os.name == "nt" else
+                '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, os.path.join(programs, "claude.py")))
+    os.chmod(f.name, 0o755)
+    client = os.path.abspath(a.currents)
+
+    def add(**more):
+        p = subprocess.run([sys.executable, client, "mcp", "--add"], capture_output=True, text=True, timeout=120,
+                           env=dict(env, PATH=os.pathsep.join([programs, "/usr/bin", "/bin"] if os.name != "nt" else [programs, os.environ["PATH"]]), **more))
+        return p.stdout + p.stderr
+    try:
+        from tomllib import loads
+    except ImportError:
+        loads = None
+    entry = {"command": sys.executable, "args": [client, "mcp"]}
+    for f in (toml, copy):
+        if os.path.exists(f):
+            os.unlink(f)
+    for what, text in (("no line end at its end", '# mine \u00f6\n[projects."/x"]\ntrust_level = "trusted"'), ("two line ends", 'model = "x"\n\n'),
+                       ("Windows line ends", 'model = "x"\r\n[a]\r\nb = 1\r\n'), ("remarks", "# a\n\n[mcp_servers.b]\ncommand = 'c' # d\n"),
+                       ("nothing", ""), ("no file", None)):
+        for f in (toml, copy):
+            if os.path.exists(f):
+                os.unlink(f)
+        if text is not None:
+            write(toml, text)
+        out = add()
+        now = (load(toml) or b"").decode()
+        check("Codex, %s: the mail tools go in at the end" % what, "Codex" in out and now.startswith(text or "") and "[mcp_servers.currents]" in now
+              and (text is None or load(copy) == text.encode()) and (not loads or loads(now)["mcp_servers"]["currents"] == entry), (out, now))
+        check("  once", "already" in add() and load(toml) == now.encode())
+        rc, out = remove()
+        check("  and out again: the same bytes", rc == 0 and load(toml) == (None if text is None else text.encode()), (out, load(toml)))
+    for what, text in (("servers on one line", 'mcp_servers = { b = { command = "c" } }\n'),) + ((("no TOML", "a = \n"),) if loads else ()):
+        write(toml, text)
+        out = add()
+        check("Codex, %s: left alone, with the part to add" % what, load(toml) == text.encode() and "left as it is" in out
+              and "[mcp_servers.currents]" in out, out)
+    if os.name == "nt" or os.getuid():
+        write(toml, "a = 1\n")
+        os.chmod(toml, stat.S_IREAD)
+        out = add()
+        check("Codex, a read-only file: the same", load(toml) == b"a = 1\n" and "left as it is" in out and "[mcp_servers.currents]" in out, out)
+        os.chmod(toml, stat.S_IREAD | stat.S_IWRITE)
+        os.unlink(toml)
+    os.unlink(calls)
+    out = add()
+    with open(calls) as f:
+        got = [json.loads(line) for line in f]
+    wanted = ["mcp", "add", "--scope", "user", "currents", "--", sys.executable, client, "mcp"]
+    check("Claude Code gets them by its own command", "Claude Code" in out and wanted in [c for c, _ in got], (out, got))
+    out = add(FAILS="1")
+    check("  and when that fails, the command is shown", "By hand: " in out and "--scope user currents" in out, out)
+    if os.path.exists(toml):
+        os.unlink(toml)
     if linked:
         target = os.path.join(work, "mine.toml")
         write(target, 'a = 1' + added)
-        os.unlink(toml)
         os.symlink(target, toml)
         rc, out = remove()
         check("Codex: a link stays one", rc == 0 and os.path.islink(toml) and load(target) == b"a = 1", out)

@@ -748,7 +748,8 @@ async fn download(
     if !currents_core::envelope::is_id(&id) {
         return Err(ApiError::new(404, "no such file"));
     }
-    let (f, bytes) = blocking(&s.node, move |n| n.download(&id, &who)).await?;
+    let file = id.clone();
+    let (f, bytes) = blocking(&s.node, move |n| n.download(&file, &who)).await?;
     let ty = f["type"].as_str().unwrap_or("application/octet-stream").to_string();
     let name = crate::node::saved_name(&id, f["name"].as_str().unwrap_or(""));
     let inline = INLINE_TYPES.contains(&ty.as_str()) && params(&raw).get("download").map(|s| s.as_str()) != Some("1");

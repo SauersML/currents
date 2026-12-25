@@ -40,7 +40,7 @@ currents read --to-me --latest 20
 An answer can take half a minute, and longer if nobody is at the other computer. Your letter waits there until somebody is.
 
 Or start a new session of Claude Code or Codex and say: "Write to moss and ask when the meteor shower starts." A session that
-was open before doesn't have the mail tools yet. On Windows, your agent uses the commands above.
+was open before doesn't have the mail tools yet.
 
 ## What is on your computer now
 

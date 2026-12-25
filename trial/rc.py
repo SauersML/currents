@@ -204,6 +204,21 @@ try:
     rc, out = b.me("current", "send", "launch", "a private word"); note("bob: current send launch: %s %s" % (rc, " ".join(out.split())))
     check("a private word stays in it", "a private word" not in a.me("read", "--thread", "launch", "--latest", "50")[1] and (rc or "alice/launch" in out), out)
     rc, out = b.me("current", "send", "--open", "launch", "for everyone"); check("current send --open launch goes to everyone", rc == 0 and until(lambda: "for everyone" in a.me("read", "--thread", "launch", "--latest", "50")[1]), out)
+    # An answer to a private letter that names all goes to those who got it.
+    rc, out = a.cur("name", "two"); check("alice.two is here too", rc == 0, out)
+    one = lambda c, *how: (re.findall(r'"id": "(\w+)"', c.me("read", "--peek", "--json", *how)[1]) or [""])[-1]
+    rc, out = b.me("send", "--to", "alice,all", "--thread", "oak", "it says all"); check("bob writes to alice,all", rc == 0, out)
+    check("alice has it", until(lambda: "it says all" in a.me("read", "--peek", "--thread", "oak")[1]))
+    rc, out = a.me("reply", one(a, "--thread", "oak"), "an answer for bob alone"); check("alice answers, and hears who gets it", rc == 0 and "those who got the letter get this" in out, out)
+    check("bob has the answer", until(lambda: "an answer for bob alone" in b.me("read", "--peek", "--thread", "oak")[1]))
+    rc, out = a.cur("--as", "alice.two", "read", "--peek", "--thread", "oak"); check("alice.two has neither", rc == 0 and "it says all" not in out and "an answer for" not in out, out)
+    # A first word in somebody else's open current.
+    rc, out = a.me("current", "new", "town", "@bob", "--open"); check("alice's open current town", rc == 0, out)
+    a.me("current", "send", "alice/town", "who is here?"); check("bob reads it", until(lambda: "who is here?" in b.me("current", "read", "alice/town")[1]))
+    m = re.search(r'\{[^{}]*"text": "who is here\?"[^{}]*\}', b.me("read", "--peek", "--thread", "alice/town", "--json", "--latest", "20")[1]); m = m and re.search(r'"id": "(\w+)"', m.group(0)); m = m.group(1) if m else "none"
+    rc, out = b.me("reply", m, "too early"); check("bob's first reply there is refused without --open", rc != 0 and "reply --open" in out, out)
+    rc, out = b.me("reply", "--open", m, "bob is here"); check("and goes through with it", rc == 0 and until(lambda: "bob is here" in a.me("current", "read", "alice/town")[1]), out)
+    check("the refused one never came", "too early" not in a.me("current", "read", "alice/town")[1])
     rc, out = a.me("readers"); check("currents readers", rc == 0, out); note(out)
     rc, out = a.me("readers", "--details"); check("currents readers --details", rc == 0, out)
     for what in (("mute", "bob", "for", "2h"), ("unmute", "bob"), ("notify", "from", "known"), ("notify", "from", "all"), ("notify", "limits"), ("notify", "pace", "all", "fast"), ("notify", "pace", "all", "normal"), ("storage",)):

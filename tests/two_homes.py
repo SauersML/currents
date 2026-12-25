@@ -48,6 +48,14 @@ class Host:
             if "id" in m:
                 self.say({"id": m["id"], "result": {"accepted": True}})
 
+    def tool(self, name, **args):
+        self.n = getattr(self, "n", 10) + 1
+        self.say({"id": self.n, "method": "tools/call", "params": {"name": name, "arguments": args}})
+        while True:
+            m = self.answers.get(timeout=30)
+            if m.get("id") == self.n:
+                return json.dumps(m.get("result") or m)
+
     def has(self, text):
         return sum(text in t for t in self.got)
 
@@ -99,6 +107,14 @@ def main():
         time.sleep(3)
         check("what moss had at a does not come again", not second.has("letter one") and not second.has("letter two"), str(second.got))
         check("nor do its own words", not second.has("answer of moss"), str(second.got))
+        said = second.tool("wake_from", names=["all"])
+        check("but they are counted as waiting unread", "2 from fern" in said, said[-600:])
+        writes("c", "fern", "moss", "letter after them")
+        check("and the next letter that wakes moss says so", wait_for(lambda: second.has("letter after them"), timeout=60)[0]
+              and second.has("2 more letters are waiting unread") == 1, str(second.got))
+        check("moss reads them", "letter one" in net.client("b", "--as", "moss", "read", "--to-me", "--latest", "20")[1])
+        said = second.tool("wake_from", names=["all"])
+        check("and then they wait no more", "from fern" not in said, said[-600:])
         second.stop()
 
         # Another mail tool in between.

@@ -344,6 +344,13 @@ impl Store {
         Ok(())
     }
 
+    /// ROW is not brought to AGENT by itself, because another of its computers may have shown it: it counts as waiting, unread.
+    pub(crate) fn waits_unread(&self, agent: &str, row: &Row) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO guard_wakes (agent, id, sender, node, at, wakes, why, until, stranger) VALUES (?, ?, ?, ?, ?, 0, ?, 0, 0)",
+                            params![norm(agent), row.id, norm(&row.sender), row.writer, now_millis(), "from before this computer was yours, perhaps read elsewhere"])?;
+        Ok(())
+    }
+
     /// Letters that arrived without waking `agent` and that it has neither read nor been told of: sender, node, why, how many.
     fn waiting(&self, agent: &str) -> Result<Vec<(String, String, String, i64)>> {
         let db = self.read();

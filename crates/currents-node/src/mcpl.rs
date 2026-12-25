@@ -481,6 +481,10 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
     }
 }
 
+/// Whether an agent has had a letter (`Conn::had`).
+#[derive(PartialEq)]
+enum Had { No, Shown, Elsewhere }
+
 impl Conn {
     fn new(node: Arc<Node>, who: Caller, later: mpsc::UnboundedSender<Value>) -> Conn {
         Conn {
@@ -517,13 +521,14 @@ impl Conn {
 
     /// Whether the agent has had R: it was shown it here by another mail tool; or R was written before its first
     /// connection here and only now reached this node, while the agent has another home, which had it.
-    fn had(&self, r: &Row) -> anyhow::Result<bool> {
-        if self.node.store.shown(&self.who, &r.env_id)? { return Ok(true); }
+    fn had(&self, r: &Row) -> anyhow::Result<Had> {
+        if self.node.store.shown(&self.who, &r.env_id)? { return Ok(Had::Shown); }
         let written = currents_core::parse_ts(&r.ts).unwrap_or(i64::MAX);
-        if self.node.store.cursor_from(&self.who.key)?.is_none_or(|t| written >= t) { return Ok(false); }
+        if self.node.store.cursor_from(&self.who.key)?.is_none_or(|t| written >= t) { return Ok(Had::No); }
         let me = self.node.me();
-        Ok(currents_core::members::named(&self.node.agents(), &self.who.name)
-            .any(|a| currents_core::keys::fmt_key(&a.key) == self.who.key && a.homes.iter().any(|h| *h != me)))
+        let elsewhere = currents_core::members::named(&self.node.agents(), &self.who.name)
+            .any(|a| currents_core::keys::fmt_key(&a.key) == self.who.key && a.homes.iter().any(|h| *h != me));
+        Ok(if elsewhere { Had::Elsewhere } else { Had::No })
     }
 
     /// What a new grant starts: the currents registered as channels, then the backlog it allows pushed.
@@ -1271,11 +1276,16 @@ impl Conn {
             let mut passed = None;
             for row in &rows {
                 // Not for this agent any more: its own words, and what it has had.
-                let own = self.own(row) || match self.had(row) {
+                let had = match self.had(row) {
                     Ok(had) => had,
                     Err(_) => return self.close(1011, "cannot tell what the agent has had"),
                 };
+                let own = self.own(row) || had != Had::No;
                 let (addressed, mention, dm, reply) = self.address(row);
+                // Nobody knows whether it was read there, so it is counted here.
+                if had == Had::Elsewhere && !self.own(row) && (addressed || mention || dm || reply) {
+                    if let Err(e) = self.node.store.waits_unread(&self.who.name, row) { tracing::warn!("mcpl {}: a letter that waits: {e:#}", self.who.name); }
+                }
                 let deliver = !own && incoming && row.current().is_some_and(|t| self.open.contains(t));
                 let to_me = addressed || mention || dm || reply;
                 let wakes = !own && to_me && (deliver || pushing) && match self.node.let_wake(&self.who, std::slice::from_ref(row)) {

@@ -9,6 +9,7 @@ DIST, TAG, SIGNED = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3] == "y
 SHORT = "SHORT=yes" in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "what")).read()   # only: installer, signature, version, one join
 class Enough(Exception): pass
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
+if WIN and not REAL: raise SystemExit("on Windows only on GitHub's computers: there are no stand-ins for its task scheduler here")
 W = os.path.realpath(tempfile.mkdtemp(prefix="rc-")); bad = []; homes = []
 OLD = "v0.5.3"; nth = itertools.count()
 def check(what, ok, detail=""):
@@ -50,11 +51,18 @@ case " $* " in *http_code*) printf 200 ;; esac
 FAKE = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
         "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; if (($Uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $OutFile } "
         "else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; ")
+if not REAL:
+    # Somebody's own computer: nothing here may see or touch the node, the services or the crontab they have. pgrep finds the
+    # nodes of the home it runs in, the others say no.
+    for n, t in (("launchctl", "exit 113"), ("systemctl", "exit 1"), ("loginctl", "exit 1"), ("crontab", "exit 1"),
+                 ("pgrep", "ps -A -ww -o pid=,args= | awk -v home=\"$HOME/\" -v prog=\"/${@: -1} run \" 'index($2, home) == 1 && index($0, prog) { print $1; hit = 1 } END { exit !hit }'")):
+        with open(W + "/bin/" + n, "w") as f: f.write("#!/bin/bash\n" + t + "\n")
+        os.chmod(W + "/bin/" + n, 0o755)
 class Computer:
     def __init__(s, name, real=False):
         s.name, s.home = name, os.path.expanduser("~") if real else os.path.join(W, name); os.makedirs(s.home, exist_ok=True); homes.append(s)
         s.api, s.udp = "127.0.0.1:%d" % port(), "127.0.0.1:%d" % port(socket.SOCK_DGRAM)
-        s.env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "CLAUDE", "CODEX", "PIP", "UV", "XDG_CONFIG_HOME"))}   # GitHub's Linux sets the last one: it would lead every computer here into the same folder
+        s.env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "CLAUDE", "CODEX", "PIP", "UV", "OPENCODE", "PI_", "XDG_")) or REAL and k == "XDG_RUNTIME_DIR"}   # GitHub's Linux sets XDG_CONFIG_HOME: one folder for every computer here
         s.env.update(HOME=s.home, PYTHONUTF8="1", CURRENTS_URL="http://" + s.api, SERVED=DIST, SERVED_TAG=TAG)
         if WIN:
             drive, rest = os.path.splitdrive(s.home); s.env.update(USERPROFILE=s.home, HOMEDRIVE=drive, HOMEPATH=rest)
@@ -115,6 +123,12 @@ def hooks(c):
     try: h = json.load(open(c.p(".claude", "settings.json"), encoding="utf-8")).get("hooks", {})
     except OSError: return {}
     return {k: sum("notify hook" in json.dumps(g) for g in v) for k, v in h.items()}
+def restart(c, line):
+    """Runs the installer's line for the restart. Outside of GitHub only if it ends a node of this home and starts one from it."""
+    if not REAL:
+        m = re.fullmatch(r"\s*kill (\d+); sleep 3; nohup (\S+) run (\S+) >>(\S+) 2>&1 &\s*", line)
+        if not m or int(m[1]) not in c.pids() or not all(x.startswith(c.home + "/") for x in m.groups()[1:]): raise SystemExit("REFUSED, not of this trial: " + line)
+    return c.ps(line) if WIN else c.run("bash", "-c", line)
 def update(c, other):
     """Steps 1 and 3 of the notes. The other node rests, so that the installer sees one node and says how to restart it."""
     other.stop(); before = c.keys()
@@ -122,10 +136,8 @@ def update(c, other):
     if SIGNED: check("  the signature is right, and it says so", "signature is right: built by SauersML/currents from " + TAG in " ".join(out.split()), out)
     check("  the node goes on with the old version until then", c.running() == OLD[1:], c.running())
     m = re.search(r"To restart it:\n((?:  .*\n)+)", out)
-    if not REAL and re.search(r"You have \d+ nodes running", out):   # other people's trials on the same computer: the installer can't name one line
-        note("restarted by the trial itself, NOT by the installer's line"); c.stop(); c.start()
-    elif check("  it says how to restart", m, out):
-        note(m.group(1)); rc, out = c.ps(m.group(1)) if WIN else c.run("bash", "-c", m.group(1)); check("  the line works", rc == 0, out)
+    if check("  it says how to restart", m, out):
+        note(m.group(1)); rc, out = restart(c, m.group(1)); check("  the line works", rc == 0, out)
     check("  the new version runs", until(lambda: c.running() == NEW, 60, 1), (c.running(), NEW)); note(c.version())
     rc, out = c.cur("notify", "on", "claude-code"); check("%s: currents notify on claude-code once more" % c.name, rc == 0, out)
     h = hooks(c); check("  one set of hooks", h and set(h.values()) == {1}, h)
@@ -186,10 +198,8 @@ try:
     if not WIN:
         rc, out = b.install(TAG if SIGNED else None); check("bob: the installer again", rc == 0, out)
         m = re.search(r"To restart it:\n((?:  .*\n)+)", out)
-        if not REAL and re.search(r"You have \d+ nodes running", out):
-            note("restarted by the trial itself, NOT by the installer's line"); b.stop(); b.start()
-        elif check("  it names the line for the restart", m, out):
-            was = b.pids(); rc, o = b.run("bash", "-c", m.group(1).splitlines()[0] if REAL else m.group(1)); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
+        if check("  it names the line for the restart", m, out):
+            was = b.pids(); rc, o = restart(b, m.group(1).splitlines()[0]); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
         letters(a, b, "after the restart")
     # There is no relay here, so biscuit and pickle reach each other only at the addresses they gave with --listen.
     # Two whom alice invited find each other and write directly.

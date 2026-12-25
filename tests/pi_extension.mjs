@@ -364,7 +364,7 @@ for (const [stderr, shown] of [
 	const before = bridgeRuns().length;
 	await pi.handlers.session_start({}, ctx);
 	await new Promise((r) => setTimeout(r, 200));
-	check("a non-TUI session starts no bridge", bridgeRuns().length === before && pi.tools.size === 4);
+	check("a non-TUI session starts no bridge", bridgeRuns().length === before && pi.tools.size === 5);
 }
 
 process.exit(failures ? 1 : 0);

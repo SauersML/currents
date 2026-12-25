@@ -190,9 +190,10 @@ try:
         rc, out = b.install(TAG if SIGNED else None); check("bob: the installer", rc == 0, out)
         rc, out = b.cur("join", inv, "--listen", b.udp, "--api", b.api); check("bob joins: joined as bob", rc == 0 and "joined as bob" in out, out)
     else:
-        if SIGNED: rc, out = b.run("bash", "-s", "--", inv, "--api", b.api, input=open(DIST + "/join.sh").read())
-        else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--api", b.api, "--from", DIST, *([] if REAL else ["--no-service"]))
+        if SIGNED: rc, out = b.run("bash", "-s", "--", inv, "--listen", b.udp, "--api", b.api, input=open(DIST + "/join.sh").read())
+        else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--listen", b.udp, "--api", b.api, "--from", DIST, *([] if REAL else ["--no-service"]))
         check("bob joins with one line%s: done: you are bob" % (", autostart on" if REAL else ""), rc == 0 and out.rstrip().endswith("done: you are bob"), out)
+        cfg = open(b.p(".currents", "node", "config.json")).read(); check("  at the address it was given", json.loads(cfg)["iroh_port"] == int(b.udp.split(":")[1]), cfg)
     note(out); letters(a, b, "first")
     if SHORT: raise Enough
     if not WIN:

@@ -131,7 +131,7 @@ def main():
         check("the same line four times at once: each says joined", all(joined(g, "hazel") for g in got), "\n".join(g[1] for g in got))
         check("and one node was made", sum("new node " in g[1] for g in got) == 1, "\n".join(g[1] for g in got))
 
-        # The port for the other computers is taken.
+        # The port for the other computers is taken, at one address only: Windows would let the node have it at all others.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
             taken.bind(("127.0.0.1", 0))
             there = "127.0.0.1:%d" % taken.getsockname()[1]

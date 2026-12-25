@@ -2666,7 +2666,7 @@ def runs_node(config):
     if not proc_start(pid):
         return False
     if os.name == "nt":
-        return True
+        return bool(node_processes(config))
     try:
         said = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
@@ -2839,6 +2839,15 @@ def bring_up(config, a):
     return True
 
 
+def udp_taken(host, port):
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((host, port))
+    except OSError as e:  # any other: HOST is no address of this computer itself, as behind a router
+        return e.errno == errno.EADDRINUSE or os.name == "nt" and e.errno == errno.EACCES
+    return False
+
+
 def listen_port(a):
     # (port, addresses) of --listen; Fail when no invite could carry it, or another program has the port: the node would run
     # without a network, and the one who invited would seem to be off.
@@ -2854,13 +2863,14 @@ def listen_port(a):
         if not fits:
             raise Fail("--listen takes an address of this computer that the others can reach, as IP:PORT, not %r" % a.listen)
         port, addrs = int(port), [a.listen]
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:  # as the node will take it
-            try:
-                s.bind(("", port))
-            except OSError as e:
-                if e.errno == errno.EADDRINUSE:
-                    raise Fail("another program on this computer uses UDP port %d. Nothing is set up yet: run this again with another "
-                               "port in --listen" % port) from None
+        # As the node will take it, and at the address itself: Windows lets another program have one address of a port alone, and
+        # what is sent there goes to that one. The same command run twice at once holds it for a moment, so it is asked again.
+        until = time.monotonic() + 3
+        while udp_taken("", port) or udp_taken(str(ip), port):
+            if time.monotonic() > until:
+                raise Fail("another program on this computer uses UDP port %d. Nothing is set up yet: run this again with another "
+                           "port in --listen" % port)
+            time.sleep(0.1)
     return port, addrs
 
 

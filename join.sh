@@ -70,7 +70,26 @@ run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the scree
 by_hand() {  # of a step's output: the settings files it couldn't change, what to add to each, and the command that follows
     awk '/was left as it is/ {on = 1} on {print} !on && done && /^Then run: / {print} {done = 0} on && /^}/ {on = 0; done = 1}'
 }
-why() { grep -v '^$' "$LOG" | tail -n 1 | sed -E 's/^currents( install)?: //'; }   # its last line, when it failed
+why() {  # its last line, when it failed; with the line before it, when the last one quotes what another computer said
+    grep -v '^$' "$LOG" | tail -n 2 | sed -E 's/^currents( install)?: //' | awk '{was = last; last = $0} END {print (last ~ /^> / ? was " " : "") last}'
+}
+
+# One at a time: two of these would stop each other's node while they set up its service. The lock is a link that names the
+# process; one that was cut off leaves its link behind.
+LOCK="$IM/join.lock" waited=0
+until ln -s "$$" "$LOCK" 2>/dev/null; do
+    [ -L "$LOCK" ] || [ "$waited" -lt 3 ] || break   # no links on this disk: go on without
+    pid=$(readlink "$LOCK" 2>/dev/null || true)
+    case "$(ps -p "${pid:-0}" -o comm= 2>/dev/null || true)" in
+        *sh)
+            [ "$waited" != 0 ] || echo "currents: the same is being done here already (process $pid): waiting for it"
+            [ "$waited" -lt 900 ] || die "process $pid has been at it for 15 minutes. If it hangs, end it (kill $pid) and run your command again" ;;
+        *) [ "$(readlink "$LOCK" 2>/dev/null || true)" != "$pid" ] || rm -f "$LOCK"; [ -w "$IM" ] || die "$IM can't be written to" ;;
+    esac
+    waited=$((waited + 1))
+    sleep 1
+done
+trap '[ "$(readlink "$LOCK" 2>/dev/null || true)" != "$$" ] || rm -f "$LOCK"' EXIT
 
 # 1. Install (skipped when installed; install.sh itself re-runs as an upgrade).
 CMD=""
@@ -160,7 +179,7 @@ if [ -n "$INVITE" ]; then
     out=$(names_of_invite "$INVITE") && while IFS= read -r n; do [ -n "$n" ] && NAMES+=("$n"); done <<<"$out" || true
 fi
 NAME=""
-if [ -f "$CONFIG" ]; then
+if [ -s "$CONFIG" ]; then
     if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); else NAME=$(main_name); fi
 fi
 start_node_bg() {
@@ -210,9 +229,13 @@ else
     [ -n "$INVITE" ] || die "usage: join.sh INVITE (the im1... line you were sent), or without one: join.sh --start NAME"
     if [ ${#NAMES[@]} = 0 ]; then
         why=$(tail -n 1 "$LOG" | sed 's/^Error: //')
-        case "$why" in *expired*) [ -f "$CONFIG" ] || die "$why. Ask whoever invited you for a new one" ;; *) die "the invite was refused: $why. $AGAIN" ;; esac
+        case "$why" in
+            *expired*) [ -s "$CONFIG" ] || die "$why. If that clock is right, ask whoever invited you for a new one" ;;
+            *"clock says"*) die "$why. If that clock is wrong, set it and run the same line again" ;;
+            *) die "the invite was refused: $why. $AGAIN" ;;
+        esac
     fi
-    if [ -f "$CONFIG" ]; then
+    if [ -s "$CONFIG" ]; then
         [ -z "$LISTEN" ] || say "--listen is for the first start only; this computer's address stays as it was"
         # A node of a first try that failed starts anew where there is a web proxy: it may have been set since.
         if [ -n "${HTTPS_PROXY:-${https_proxy:-}}" ] && bg_node_pid >/dev/null && ! ls "$IM"/selftest-*.ok >/dev/null 2>&1; then stop_bg_node; fi

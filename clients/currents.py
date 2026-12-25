@@ -3305,6 +3305,10 @@ def cmd_restart(a):
     until = time.monotonic() + 60
     while not (gone(0) and node_up(5)):
         if started and started.poll() is not None:
+            if os.name == "nt" and time.monotonic() < until - 45:  # Windows frees the ports a little after the old node has ended
+                time.sleep(2)
+                started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
+                continue
             with open(log, encoding="utf-8", errors="replace") as f:
                 why = " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400]
             raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))

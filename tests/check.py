@@ -367,7 +367,14 @@ def main():
         # Another program has d's UDP port.
         stop("d")
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.bind(("0.0.0.0", ports["d"][1]))
+            def bound():
+                try:
+                    s.bind(("0.0.0.0", ports["d"][1]))
+                except OSError:
+                    return False
+                return True
+            got, t = wait_for(bound, timeout=60, every=1)
+            check("the UDP port was free", got, "%.1fs" % t)
             said("the node could not start, as another program has its UDP port", "d", "node", "isn't running", "currents restart")
             began = time.time()
             rc, out = cl("d", "restart")

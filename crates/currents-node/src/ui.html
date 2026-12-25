@@ -140,7 +140,7 @@ const shown = s => String(s).replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u20
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, currents: [], currentsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
-  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0,
+  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0, fault: '',
   names: {}, alertsOpen: false };
 let V = null; // the open conversation's elements
 
@@ -164,7 +164,7 @@ function gate(title, intro) {
   c.append(el('h2', null, title), el('p', null, intro), el('code', null, 'currents ui --node CONFIG'), el('code', null, 'currents ui'));
   g.append(c); document.body.append(g);
 }
-const expired = () => { ssSet('amui.k', null); C = null; gate('Link expired', 'This link expired. Get a new one on the host with:'); };
+const expired = () => { ssSet('amui.k', null); C = null; idle(); gate('Link expired', 'This link expired. Get a new one on the host with:'); };
 
 /* The network sees only ciphertext (ui.rs), one padded call per TICK whether or not anyone is reading. */
 const TICK = 1500, MIN_REQUEST = 1024, Q = [];
@@ -385,8 +385,8 @@ function renderList() {
   const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
   const shown = (S.alertsOpen ? alerts : []).concat(convs);
   const live = new Set();
+  listEl.querySelectorAll('.empty').forEach(n => n.remove());
   let at = listEl.firstChild;
-  if (at && at.classList.contains('empty')) { at.remove(); at = listEl.firstChild; }
   alertsEl.hidden = !alerts.length;
   alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + (alerts.length === 1 ? ' alert' : ' alerts');
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
@@ -402,7 +402,7 @@ function renderList() {
     if (row.b !== at) listEl.insertBefore(row.b, at); else at = at.nextSibling;
   }
   for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.currents.some(r => r.id === id)) S.rows.delete(id); }
-  if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : 'No mail yet.'));
+  if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : nothing()));
 }
 const alertsEl = el('button', 'alerts');
 alertsEl.type = 'button';
@@ -429,21 +429,38 @@ async function pollCurrents() {
   currentsBusy = true;
   try {
     const { j, raw } = await call('/ui/api/currents');
-    S.okAt = Date.now();
+    S.okAt = Date.now(); S.fault = '';
     if (raw !== S.currentsRaw) {
       S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {};
       const nr = JSON.stringify(S.names); if (nr !== S.namesRaw) { S.namesRaw = nr; if (V) fillHead(); }
       fillWho();
     }
     renderList();
-  } catch (e) {} finally { currentsBusy = false; }
-  foot();
+  } catch (e) { if (!S.okAt) failed(e); } finally { currentsBusy = false; }
+  idle(); foot();
 }
 
 /* ---------- open conversation ---------- */
 const canPost = () => !!(S.me && S.me.post);
 const meta = () => Object.assign({}, S.currents.find(r => r.id === S.cur) || {}, S.info || {});
 function blank(text) { V = null; mainEl.replaceChildren(el('div', 'blank', text)); }
+// Why there is no mail to see. S.okAt is 0 until the node has answered with the list once.
+function nothing() {
+  if (!C) return 'This link has expired.';
+  if (!S.okAt) return S.fault ? 'Could not load the mail: ' + S.fault + '. Trying again…' : 'Loading…';
+  return isNode() ? 'No mail yet on this node.' : 'No mail yet for ' + S.me.name + '.';
+}
+// fetch throws a TypeError, with other words in every browser, when nobody answers.
+const failed = e => { S.fault = e instanceof TypeError ? 'the node does not answer' : e.message; };
+// Keeps that text true, in the list (all that a narrow screen shows) and beside it while no thread is open. A new
+// conversation has more in it than the text, and stays.
+function idle() {
+  if (!S.currents.length) renderList();
+  const only = mainEl.children.length === 1 && mainEl.firstChild;
+  if (V || S.cur || !only || !only.classList.contains('blank')) return;
+  const text = S.currents.length ? '' : nothing();
+  if (only.textContent !== text) only.textContent = text;
+}
 function header(title, sub) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
   back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeCurrent;
@@ -693,7 +710,7 @@ async function openCurrent(id) {
   }
 }
 function leaveCurrent(open) { S.token++; S.cur = null; S.loaded = false; appEl.classList.toggle('open', open); renderList(); }
-function closeCurrent() { leaveCurrent(false); showCurrent(null); blank(''); }
+function closeCurrent() { leaveCurrent(false); showCurrent(null); blank(''); idle(); }
 async function loadEarlier() {
   if (!S.loaded || !S.msgs.length) return;
   const token = S.token;
@@ -758,18 +775,23 @@ async function boot() {
     gate('Needs https', 'This page encrypts its calls, which browsers allow only over https (a tunnel) or on this machine. Open the link that way, or get a new one with:');
     return;
   }
-  blank('');
   try { C = await derive(); } catch (e) { expired(); return; }
-  const me = call('/ui/api/me');
+  blank(''); idle();
+  let me = call('/ui/api/me');
   startTicks();
-  try { S.me = (await me).j; } catch (e) { return; }
+  while (!S.me) {
+    try { S.me = (await me).j; } catch (e) {
+      if (!C) return;
+      failed(e); idle(); me = call('/ui/api/me');
+    }
+  }
   $('new').hidden = !canPost();
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
-  await pollCurrents();
+  while (!S.okAt) { await pollCurrents(); if (!C) return; if (!S.okAt) await new Promise(r => setTimeout(r, 200)); }
   const want = (p => p.get('current') || p.get('room'))(hashParams());
   if (want) openCurrent(want);
   else if (S.currents.length && wide()) openCurrent(newest().id);
-  else blank(S.currents.length ? '' : 'No mail yet.');
+  else { blank(''); idle(); }
   setInterval(foot, 1000);
 }
 boot();

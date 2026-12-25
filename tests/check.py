@@ -14,7 +14,6 @@ import re
 import shutil
 import signal
 import socket
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -81,7 +80,7 @@ def main():
     os.makedirs(bins)
     node = os.path.join(bins, "currents-node" + (".exe" if os.name == "nt" else ""))
     shutil.copy2(a.bin, node)
-    people = {"a": "moss", "b": "biscuit", "c": "pickle"}
+    people = {"a": "moss", "b": "biscuit", "c": "pickle", "d": "fern"}
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in people}
     printed = []
 
@@ -138,10 +137,6 @@ def main():
         check(what, not wrong, out)
         return rows
 
-    def store(host):
-        folder = path(host, "mail", "node", "data")
-        return next(os.path.join(d, n) for d, _, ns in os.walk(folder) for n in ns if n.endswith((".db", ".sqlite")))
-
     def pid(host):
         try:
             with open(path(host, "mail", "node", "node.pid")) as f:
@@ -151,6 +146,8 @@ def main():
 
     def stop(host):
         p = pid(host)
+        if p <= 0:
+            return  # 0 would be every process of this group
         try:
             os.kill(p, signal.SIGTERM)
         except OSError:
@@ -228,7 +225,7 @@ def main():
         old = pid("a")
         rc, out = cl("a", "restart")
         check("restart replaces one that runs", rc == 0 and pid("a") not in (0, old) and not im.proc_start(old), out)
-        if hasattr(signal, "SIGSTOP"):
+        if hasattr(signal, "SIGSTOP") and pid("a") > 0:
             os.kill(pid("a"), signal.SIGSTOP)
             said("a node that hangs", "a", "node", "doesn't answer", "currents restart")
             rc, out = cl("a", "restart")
@@ -269,7 +266,13 @@ def main():
 
         # Another program has the port.
         stop("b")
-        other = http.server.ThreadingHTTPServer(("127.0.0.1", ports["b"][0]), GitHub)
+        def take(port):  # Windows gives the port free a little after the node has ended
+            try:
+                return http.server.ThreadingHTTPServer(("127.0.0.1", port), GitHub)
+            except OSError:
+                return None
+        got, t = wait_for(lambda: take(ports["b"][0]), timeout=60, every=1)
+        other = got
         threading.Thread(target=other.serve_forever, daemon=True).start()
         said("another program in the node's place", "b", "node", "another program", "currents restart")
         rc, out = cl("b", "restart")
@@ -288,19 +291,6 @@ def main():
         check("what it named helps", rc == 0 and "joined as biscuit" in out, out)
         well("in again", "b")
 
-        # Joined with a version before 0.5.5: nothing was noted.
-        def forget():
-            stop("b")
-            with sqlite3.connect(store("b")) as db:
-                n = db.execute("DELETE FROM joined_with").rowcount
-            db.close()
-            return n
-        check("the invites that went through were noted", forget() > 0)
-        check("b runs again", cl("b", "restart")[0] == 0)
-        stop("a")
-        check("a home from before that has joined, too", look("b")[0]["joined"]["state"] == "good")
-        check("a runs again", cl("a", "restart")[0] == 0)
-
         # A join that found nobody: everything looks finished on c, and it is not joined.
         late = invite("pickle")
         stop("a")
@@ -314,6 +304,39 @@ def main():
         check("the same invite helps", rc == 0 and "joined as pickle" in out, out)
         well("c is well", "c")
         stop("c")
+
+        # Let in by the reply line: no invite is noted on d, but it has the keys of a's agents. So it is, too, with a home made before 0.5.5.
+        late = invite("fern")
+        stop("a")
+        rc, out = cl("d", "join", late, "--wait", "3", *fresh("d"))
+        reply = re.search("imr1[A-Za-z0-9]{20,}", out)
+        check("d gets a reply line", reply is not None, out)
+        said("d is not joined", "d", "joined", "has never let this one in", im.JOIN_AGAIN)
+        check("a runs again", cl("a", "restart")[0] == 0)
+        rc, out = cl("a", "accept", reply[0])
+        check("moss takes the reply line", rc == 0, out)
+        got, t = wait_for(lambda: "moss" in cl("d", "who")[1], timeout=90, every=2)
+        check("d has the key of moss", got, "%.1fs" % t)
+        stop("a")
+        check("d has joined, also while a is off", look("d")[0]["joined"]["state"] == "good")
+        check("a runs again", cl("a", "restart")[0] == 0)
+
+        # Another program has d's UDP port.
+        stop("d")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("0.0.0.0", ports["d"][1]))
+            cl("d", "restart")
+            said("no network, as another program has the UDP port", "d", "others", "UDP port", "currents restart")
+        check("what it named helps, once the port is free", cl("d", "restart")[0] == 0)
+        got, t = wait_for(lambda: not look("d")[1], timeout=60, every=2)
+        check("d is well", got, "%.1fs" % t)
+        stop("d")
+        config = path("d", "mail", "node", "config.json")
+        os.replace(config, config + ".whole")
+        with open(config, "w"):
+            pass
+        said("a setup that was cut off", "d", "node", "was cut off", im.JOIN_AGAIN)
+        os.replace(config + ".whole", config)
 
         # What waits.
         rc, out = cl("a", "current", "new", "party", "@biscuit")
@@ -366,7 +389,7 @@ def main():
         text = "\n".join(printed)
         with open(path("b", "mail", "identities", "biscuit.json")) as f:
             key = json.load(f)
-        no = [work, "jane-oneil", "moss", "biscuit", "pickle", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
+        no = [work, "jane-oneil", "moss", "biscuit", "pickle", "fern", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
               "444455556666", socket.gethostname()] + [str(p) for ps in ports.values() for p in ps]
         login = getpass.getuser()
         found = [w for w in no if w and w in text] + re.findall(r"i?mr?1[A-Za-z0-9]{6,}|[0-9a-f]{16,}|\d+\.\d+\.\d+\.\d+", text)

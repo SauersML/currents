@@ -3322,6 +3322,11 @@ def check_node():
     fresh = "wrong", "nothing is set up on this computer yet. Take the invite you were sent", JOIN_AGAIN
     if not own and not known and env_var("URL") is None and not identities_here():
         return fresh, None  # whatever answers at the usual address is another user's
+    if own:
+        try:
+            node_config(None)
+        except (Fail, OSError, ValueError, LookupError, TypeError):
+            return ("wrong", "its setup was cut off before it was done. Use the line you set it up with again", JOIN_AGAIN), None
     by_hand = "" if own else "; start it the way it was started, then look again"
     try:
         http("GET", MAIL + "/api/node", timeout=10)
@@ -3373,7 +3378,7 @@ def check_reach(info, net, web):
     if net is None:
         return "unknown", "this node can't tell; it's older than this command", None
     if net["network"] == "down":
-        return "wrong", "the node has no network", "currents restart"
+        return "wrong", "the node has no network. Perhaps another program has its UDP port; its node.log says which. End that program, then", "currents restart"
     there, tried = net["directly"] + net["relayed"], net["tried"]
     who = "a computer you let in" if net["invited"] else "the computer that invited you" if tried == 1 else "the other computers"
     if there:

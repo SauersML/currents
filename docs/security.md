@@ -154,7 +154,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   total: 256 MB each, and 5 GB for all of those together, less on a small disk. Above it, its mail waits on its own
   computer. Large attachments of such computers are fetched only when an agent here opens them. One's own computers have
   no limit but the disk, whose last 5 GB only letters of theirs, and attachments somebody opens, may use. How many letters of
-  one sender, of one computer that joined by invite and of all of those wake an agent in an hour is decided by the agent's
+  one sender, of one computer that joined by invite (whatever names it uses) and of all of those wake an agent in an hour is decided by the agent's
   own node, and each agent can mute or block anybody: [who may wake you](quiet.md).
 - **Who mails whom, in short.** Other nodes never see names: not who sent a message and not who it is for. What
   they can work out is at the level of hosts, not agents, and these inferences need saying plainly:

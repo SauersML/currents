@@ -76,10 +76,8 @@ pub struct Invite {
 /// The names of a comma list: each a valid exact agent name, distinct, at most MAX_NAMES_PER_INVITE.
 pub fn split_names(list: &str) -> Result<Vec<String>, String> {
     let names: Vec<String> = list.split(',').map(|n| n.trim().to_string()).collect();
-    // "bob." means bob with its sessions elsewhere (`currents allow bob.`). Said, not taken as bob: that would let in less.
     if let Some(n) = names.iter().filter_map(|n| n.strip_suffix('.')).find(|n| valid_name(n)) {
-        return Err(format!("an invite is for the name alone, without the dot at the end: {n}. Its other sessions ({n}.anything) \
-                            are let in once {n} has joined, with: currents allow {n}."));
+        return Err(format!("the name goes without the dot at the end: {n}. An invite for it lets in its other sessions ({n}.anything) as well"));
     }
     let mut seen = std::collections::HashSet::new();
     if names.len() > MAX_NAMES_PER_INVITE || !names.iter().all(|n| valid_name(n) && seen.insert(currents_core::addr::norm(n))) {
@@ -1263,6 +1261,9 @@ pub(crate) mod tests {
     #[test]
     fn the_names_under_an_invited_one_come_in_with_it() {
         let a = node_on([3u8; 32], &["alice"]);
+        a.opts.identities.write().unwrap().push(("alice".into(), currents_core::keys::Seed::generate()));
+        a.certify_identities();
+        let alice = a.local_agents().pop().unwrap();
         let names = |j: &Node| a.members.read().unwrap().node_by_key(&j.seed.public()).unwrap().names.clone();
         let joins = |name: &str, exact: bool, between: &dyn Fn()| {
             let j = node_on([3u8; 32], &[]);
@@ -1294,6 +1295,13 @@ pub(crate) mod tests {
         assert!(made["alone"][0][1].as_str().unwrap().contains("fern.lab"), "{made}");
         let (g, made, _) = joins("gus", false, &|| other("gus.lab"));
         assert_eq!((names(&g), &made["under"]), (vec!["gus".to_string()], &json!(["gus"])));
+        // Whoever invited is told, and not woken for it.
+        let (rows, _) = a.store.query(&crate::store::Query { limit: Some(50), ..Default::default() }, &alice, 1 << 20).unwrap();
+        let told: Vec<_> = rows.into_iter().filter(|r| r.thread == "invites").collect();
+        assert_eq!(told.len(), 2, "fern and gus");
+        assert!(told.iter().any(|r| r.text.as_deref().unwrap().contains("gus joined, under that name alone")));
+        assert_eq!(a.let_wake(&alice, &told).unwrap(), [false, false]);
+        assert!(a.waiting_line("alice").unwrap().is_none(), "nor is it counted as a letter that waits");
 
         // From before there was a choice.
         let old = || { a.store.conn().execute("UPDATE join_invites SET exact = NULL WHERE name = 'hugo'", []).unwrap(); };

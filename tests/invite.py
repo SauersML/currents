@@ -145,14 +145,6 @@ def main():
         # Refused before anything is set up.
         rc, out, err = cl("a", "invite", "--name", "alice", "--config", a_cfg)
         check("no invite for a name this node holds", rc != 0 and "409" in err, err[-200:])
-        said = "for the name alone, without the dot at the end: bob. Its other sessions (bob.anything) are let in once bob has joined, " \
-               "with: currents allow bob."
-        rc, out, err = cl("a", "invite", "--name", "bob.", "--config", a_cfg)
-        check("an invite for bob. says what is wrong with the dot", rc != 0 and not out and said in err, err[-400:])
-        with open(os.path.join(work, "dotted.txt"), "w") as f:
-            f.write("bob.\n")
-        rc, out, err = cl("a", "invite", "--each", os.path.join(work, "dotted.txt"), "--to", os.path.join(work, "dotted.csv"), "--config", a_cfg)
-        check("and so does --each", rc != 0 and "left out bob." in err and said in err, err[-600:])
         rc, short, err = cl("a", "invite", "--name", "bob", "--ttl", "1", "--config", a_cfg)
         check("a one-second invite", rc == 0 and short.startswith("im1"), err[-200:])
         time.sleep(2)

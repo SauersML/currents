@@ -3,6 +3,7 @@
 pub mod api;
 pub mod config;
 pub mod encryption_keys;
+pub mod guest;
 pub mod invite;
 pub mod kel;
 pub mod live;
@@ -15,3 +16,4 @@ pub mod private_fs;
 pub mod restart;
 pub mod store;
 pub mod ui;
+pub mod wake;

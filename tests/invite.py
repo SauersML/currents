@@ -233,6 +233,7 @@ def main():
         # The current the invite named.
         got, t = wait_for(lambda: [r for r in js("b", "list") or [] if r.get("id") == "alice/plan"], timeout=30)
         check("bob is in alice/plan", bool(got), "%.1fs" % t)
+        check("the invite he used is his yes to it", got and "accepted" not in got[0], json.dumps(got)[:300])
         posted = []
         got, t = wait_for(lambda: posted.append(cl("b", "current", "send", "alice/plan", "thanks for the invite")) or posted[-1][0] == 0,
                           timeout=30, every=1)

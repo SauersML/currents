@@ -3,8 +3,12 @@
 its real signature, as the installers find them, then with something wrong. On Windows install.ps1, elsewhere install.sh and
 join.sh. GitHub's downloads come from a folder here (what isn't in it, from GitHub), each run has a home of its own.
 
-  python3 tests/signed_install.py [--no-node]      --no-node: without the last case, in which join.sh starts a node
+  python3 tests/signed_install.py [--no-node] [--pwsh]
+
+--no-node  without the last case, in which join.sh starts a node
+--pwsh     on Windows: with PowerShell 7 and not with Windows PowerShell
 """
+import base64
 import hashlib
 import os
 import platform
@@ -24,10 +28,12 @@ TAG = "v0.5.2"
 W = os.path.realpath(tempfile.mkdtemp(prefix="currents-signed-"))
 if WINDOWS:
     NODE = "currents-node-x86_64-windows.exe"
+    SHELL = "pwsh" if "--pwsh" in sys.argv else "powershell"
 else:
     ARCH = "aarch64" if platform.machine() in ("arm64", "aarch64") else "x86_64"
     NODE = "currents-node-%s-%s" % (ARCH, "macos" if sys.platform == "darwin" else "linux")
 FILES = ["SHA256SUMS", NODE, "currents.py", "pi-currents.ts", "requirements.txt"]
+INSTALLER = "install.ps1" if WINDOWS else "install.sh"
 failed = []
 
 
@@ -79,46 +85,48 @@ def home(name):
     for d in os.listdir(W):
         if d.startswith("home-"):
             shutil.rmtree(os.path.join(W, d), ignore_errors=True)
-    d = os.path.join(W, "home-" + name)
+    d = os.path.join(W, "home-J\u00fcrgen O " + name)
     os.makedirs(d, exist_ok=True)
     return d
 
 
 def everything(d):
     return {os.path.relpath(os.path.join(p, f), d): None if os.path.islink(os.path.join(p, f)) else hashlib.sha256(read(os.path.join(p, f))).hexdigest()
-            for p, _, files in os.walk(d) for f in files}
+            for p, _, files in os.walk(d) for f in files if not f.startswith("StartupProfileData")}   # PowerShell's own
 
 
 def env_of(h, served):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "CLAUDE", "CODEX", "XDG", "PIP", "UV"))}
-    tmp = os.path.join(W, "tmp")
+    tmp = os.path.join(W, "tmp of J\u00fcrgen")
     os.makedirs(tmp, exist_ok=True)
     env.update(HOME=h, SERVED=served, PYTHONUTF8="1", TMPDIR=tmp, TEMP=tmp, TMP=tmp)
     if WINDOWS:
+        env.pop("PSMODULEPATH", None)   # PowerShell 7's, if that started this: Windows PowerShell takes its modules for its own
         env.update(USERPROFILE=h, HOMEDRIVE=os.path.splitdrive(h)[0], HOMEPATH=os.path.splitdrive(h)[1])
     else:   # without uv, Claude Code or Codex: only what a new computer has
         env["PATH"] = os.path.join(W, "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin"
     return env
 
 
-def install(h, served, *options):
+def install(h, served, *options, script=None, **env):
+    script = script or os.path.join(REPO, INSTALLER)
     if WINDOWS:
         fake = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
                 "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; "
                 "if (Test-Path $f) { Copy-Item $f $OutFile } else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; ")
         said = " ".join({"--tag": "-Tag", "--from": "-From"}.get(o, "'%s'" % o) for o in options)
-        argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-                "$ErrorActionPreference = 'Stop'; " + fake + "& '%s' %s" % (os.path.join(REPO, "install.ps1"), said)]
+        argv = [SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                "$ErrorActionPreference = 'Stop'; " + fake + "& '%s' %s" % (script, said)]
     else:
-        argv = ["bash", os.path.join(REPO, "install.sh")] + list(options)
-    p = subprocess.run(argv, env=env_of(h, served), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+        argv = ["bash", script] + list(options)
+    p = subprocess.run(argv, env=dict(env_of(h, served), **env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     return p.returncode, " ".join(p.stdout.decode("utf-8", "replace").split())
 
 
-def refused(what, words, served, *options):
+def refused(what, words, served, *options, **env):
     h = home("refused")
-    code, said = install(h, served, *options)
-    check("refused: " + what, code != 0 and words in said and "Nothing was changed" in said, said)
+    code, said = install(h, served, *options, **env)
+    check("refused: " + what, code != 0 and words in said and "othing was changed" in said, said)
     check("  and nothing is left behind", not everything(h), sorted(everything(h))[:20])
 
 
@@ -144,7 +152,7 @@ case " $* " in *http_code*) printf 200 ;; esac
         os.chmod(path, 0o755)
 
     right = folder("right")
-    for f in FILES + ["install.sh"]:
+    for f in FILES + [INSTALLER]:
         for wait in (5, 20, 60, None):   # GitHub answers 503 now and then
             try:
                 with urllib.request.urlopen("https://github.com/%s/releases/download/%s/%s" % (NAME, TAG, f), timeout=300) as r:
@@ -169,6 +177,22 @@ case " $* " in *http_code*) printf 200 ;; esac
     check("refused: an update with a swapped file", code != 0 and "is not the file that was signed. Nothing was changed" in said, said)
     after = everything(h)
     check("  and what was installed is as before", before == after, sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))[:20])
+    h = home("update")
+    code, said = install(h, "", "--from", unsigned, script=os.path.join(right, INSTALLER))
+    check("(%s's own installer)" % TAG, code == 0, said)
+    # Its mail tools were a file that join.sh wrote; a client that has them itself takes their place, and going back brings it back.
+    share = os.path.join(h, ".local", "share", "currents")
+    tools = os.path.join(share, "currents_mcp.py")
+    write(tools, b"# the mail tools of then\n")
+    now = folder("now", unsigned, client=read(os.path.join(REPO, "clients", "currents.py")))
+    code, said = install(h, "", "--from", now)
+    check("a folder without a signature installs over it, and it says that it isn't checked", code == 0 and "not checked who built them" in said, said)
+    if not WINDOWS:
+        check("  the mail tools are the client's", b"runpy" in read(tools), read(tools))
+        install(h, "", "--from", now)
+    code, said = install(h, right, "--tag", TAG)
+    check("going back by name works", code == 0 and "signature is right" in said, said)
+    check("  with the mail tools of then", read(tools) == b"# the mail tools of then\n", read(tools))
     code, said = install(home("from"), "", "--from", right)
     check("a folder with a right signature installs, and it says what it is", code == 0 and "from " + TAG in said, said)
     code, said = install(home("old"), unsigned, "--tag", TAG)
@@ -184,12 +208,19 @@ case " $* " in *http_code*) printf 200 ;; esac
 
     refused("a trial version that was never signed", "v0.3.3 is not installed", "", "--tag", "v0.3.3")
 
+    refused("no way to the Python package index", "from pypi.org: ", right, "--tag", TAG, HTTPS_PROXY="http://127.0.0.1:9", PIP_RETRIES="0")
+    if WINDOWS:
+        system = os.environ["SystemRoot"] + "\\System32"
+        shells = os.path.dirname(shutil.which(SHELL))
+        refused("no Python", "winget install", right, "--tag", TAG, PATH=";".join((system, shells)))
+
     h = home("newer")
     there = os.path.join(h, ".local", "bin", "currents-node" + (".exe" if WINDOWS else ""))
     os.makedirs(os.path.dirname(there))
     if WINDOWS:
-        subprocess.run(["powershell", "-NoProfile", "-Command", "Add-Type -OutputType ConsoleApplication -OutputAssembly '%s' -TypeDefinition "
-                        "'public class P { public static void Main() { System.Console.WriteLine(\"\"\"currents-node 9.10.0\"\"\"); } }'" % there], check=True)
+        make = ("Add-Type -OutputType ConsoleApplication -OutputAssembly '%s' -TypeDefinition "
+                "'public class P { public static void Main() { System.Console.WriteLine(\"currents-node 9.10.0\"); } }'" % there)
+        subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", base64.b64encode(make.encode("utf-16-le")).decode()], check=True, env=env_of(h, ""))
     else:
         write(there, b"#!/bin/sh\necho currents-node 9.10.0\n")
         os.chmod(there, 0o755)
@@ -226,21 +257,25 @@ def joins(right, swapped):
     start = ["--start", "alice", "--no-service", "--no-test", "--api", "127.0.0.1:%d" % port]
     other = folder("other", right)
     replace(os.path.join(other, "install.sh"), ours + b"\n")
-    for what, served, text, words in (
-            ("another install.sh", other, stamp, "is not the one this join.sh came with"),
-            ("a swapped file", swapped, stamp, "is not the file that was signed. Nothing was changed"),
-            ("a join.sh that isn't a release's", right, script, "releases/latest/download/join.sh")):
+    for what, served, text, words, more in (
+            ("another install.sh", other, stamp, "is not the one this join.sh came with", []),
+            ("another install.sh in a folder", "", stamp, "is not the one this join.sh came with", ["--from", other]),
+            ("a swapped file", swapped, stamp, "is not the file that was signed. Nothing was changed", []),
+            ("a folder that is another version", "", stamp.replace("RELEASE=" + TAG, "RELEASE=v9.9.9"), "not for v9.9.9", ["--from", right]),
+            ("an older version than it can set up", right, stamp, "not v0.5.2. Nothing was installed", ["--ref", TAG]),
+            ("a branch", right, stamp, "not main. Nothing was installed", ["--ref", "main"]),
+            ("a join.sh that isn't a release's", right, script, "releases/latest/download/join.sh", [])):
         h = home("join-" + what.replace(" ", "-"))
-        code, said = join(h, served, text, *start)
+        code, said = join(h, served, text, *start, *more)
         check("join.sh refuses " + what, code != 0 and words in said, said)
         check("  and only its log is left behind", set(everything(h)) == {os.path.join(".currents", "join.log")}, sorted(everything(h))[:20])
     if "--no-node" in sys.argv:
         return
     h = home("join")
     try:
-        code, said = join(h, right, stamp, *start)
+        code, said = join(h, "", stamp, *start, "--from", right)   # as somebody tries a draft
         # What comes after is for a program as new as join.sh, which stops at this older one and says so.
-        check("join.sh installs with a right signature, and says so", "currents: signature is right: built by %s from %s" % (NAME, TAG) in said
+        check("join.sh installs a folder with a right signature, and says so", "currents: signature is right: built by %s from %s" % (NAME, TAG) in said
               and os.path.exists(os.path.join(h, ".local", "bin", "currents-node")) and (code == 0 or "is older than this script" in said), said)
     finally:
         pid = os.path.join(h, ".currents", "node", "node.pid")

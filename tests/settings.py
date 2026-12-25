@@ -240,6 +240,32 @@ def main():
     off(everything=True)
     check("a name that isn't this computer's stays", load(agy_file) == b'{"currents-somebody": {"enabled": true}}')
 
+    # join.sh on a computer that has joined already: Antigravity is set up when it isn't yet, or it is said what to add.
+    im.this_session = lambda: (None, None)
+    im.own_prefix = lambda book=None: "bob."
+    im._load_identity = lambda name, create=True: {"name": name}
+    which = im.shutil.which
+    im.shutil.which = lambda program, *more: "/x/agy" if program == "agy" else None
+    others = lambda: quiet(im.cmd_notify_others, argparse.Namespace(as_="bob"))
+    os.unlink(agy_file)
+    told = others()
+    check("notify others keeps an earlier `notify off`", not os.path.exists(agy_file) and not told, told)
+    im.change_notify_state(lambda s: s.pop("agents"))
+    told = others()
+    check("else it sets up Antigravity, and says so", ours(agy_file) == 3 and "Antigravity is here: its sessions are bob.antigravity" in told, told)
+    now = load(agy_file)
+    check("a second time does nothing", not others() and load(agy_file) == now)
+    write(agy_file, REFUSED["comments"])
+    told = others()
+    check("a file it can't change is named, with what to add", load(agy_file) == REFUSED["comments"].encode() and agy_file in told and "notify hook" in told, told)
+    im.shutil.which = which
+    if os.name != "nt":
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "join.sh"), encoding="utf-8") as f:
+            by_hand = f.read().partition("\nby_hand() {")[2].partition("\n}\n")[0]
+        shown = subprocess.run(["bash", "-c", "by_hand() {" + by_hand + "\n}\nby_hand"], input="before\n" + told + "after\n" + told + "Then run: no\n",
+                               capture_output=True, text=True, timeout=60).stdout
+        check("join.sh shows just that of a step's output", shown == told + told and "Then run: currents --as bob notify on antigravity" in told, shown)
+
     # Codex: what join.sh appends goes out again, and nothing else.
     codex = os.path.join(work, "codex")
     os.makedirs(codex)

@@ -925,6 +925,7 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
+        crate::wake::init(&db)?;
         let mut free = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
@@ -2111,6 +2112,16 @@ impl Store {
         Ok(rows)
     }
 
+    /// `current_events` with the writing node and when each came here: (envelope, time, sender, meta, node, received ms).
+    pub fn event_steps(&self, thread: &str) -> Result<Vec<(String, String, String, String, String, i64)>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id, ts, sender, meta, node, received FROM messages WHERE kind = 'event' AND thread = ? \
+                                 AND text IS NOT NULL AND meta IS NOT NULL")?;
+        let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// `currents-node check-derived`: the lists of currents (`room_vis`) of every agent with a certificate here and the
     /// day hashes (`day_hash_cache`, `row_keys`) against the scans they replace. An error names only which part
     /// differs; the report holds counts and timings, never mail.
@@ -2258,13 +2269,34 @@ impl Store {
         Ok(rows)
     }
 
-    /// Whether `name` wrote a post in a current or membership event in `thread` (it took part in the current, not only
-    /// was added).
-    pub fn wrote_in(&self, thread: &str, name: &str) -> Result<bool> {
+    /// Whether `name` posted in the current `thread` after `ts` ("": ever).
+    pub fn posted_since(&self, thread: &str, name: &str, ts: &str) -> Result<bool> {
         let db = self.read();
-        let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND kind IN ('post', 'event') AND text IS NOT NULL")?;
-        let senders = st.query_map([thread], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND kind = 'post' AND text IS NOT NULL AND ts > ?")?;
+        let senders = st.query_map([thread, ts], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(senders.iter().any(|s| currents_core::addr::same(s, name)))
+    }
+
+    /// Whether the agent `sub`, in a row after `after`, wrote a private letter to one of `names` or added one to a
+    /// current; and the last row here. Reads the index, and of the rows only the agent's own.
+    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64) -> Result<(i64, bool)> {
+        let db = self.read();
+        let last: i64 = db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
+        let mut st = db.prepare("SELECT recipient, kind, meta FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? \
+                                 AND sender_sub = ? AND (kind = 'event' OR (mode = 'private' AND kind IN ('mail', 'post')))")?;
+        let mut rows = st.query(params![after, last, sub])?;
+        while let Some(r) = rows.next()? {
+            let (to, kind, meta): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let reaches = |item: &str| crate::guest::names_reach(names, item);
+            let wrote = if kind == "event" {
+                let event = meta.and_then(|m| currents_core::current::Meta::parse(&m).ok()).and_then(|m| m.event);
+                event.is_some_and(|e| e.added().iter().any(|n| reaches(n)))
+            } else {
+                to.split(|c: char| c == ',' || c.is_whitespace()).any(|n| !n.is_empty() && reaches(n))
+            };
+            if wrote { return Ok((last, true)); }
+        }
+        Ok((last, false))
     }
 
     /// Whether the agent `sub` has a message in `thread` that everyone may read.
@@ -3078,6 +3110,22 @@ impl Store {
         let row = Self::notice_in(&tx, node_key, agent, to_key, "readers", &text)?;
         tx.commit()?;
         Ok(row)
+    }
+
+    /// The notice that `told` (current, adder) added `agent`, and the record of it, in one step. QUIET: it wakes nobody.
+    pub fn added_notice(&self, agent: &str, to_key: &str, node_key: &str, text: &str, quiet: bool, told: &[(&str, &str)]) -> Result<i64> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        for (thread, adder) in told {
+            tx.execute("INSERT OR REPLACE INTO added_told (agent, thread, adder, at) VALUES (?, ?, ?, ?)",
+                       params![norm(agent), thread, adder, currents_core::now_ts()])?;
+        }
+        let row = Self::notice_in(&tx, node_key, agent, to_key, crate::wake::ADDED_THREAD, text)?.context("the notice was not stored")?;
+        if quiet {
+            tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
+        }
+        tx.commit()?;
+        Ok(row.id)
     }
 
     /// The local id of the latest membership event stored (0: none).

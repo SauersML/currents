@@ -131,7 +131,8 @@ def main():
         m3 = send("three")
         rc, out, _ = cl("alice", "read", "--to-me", "--latest", "20")
         check("read shows the new mail", rc == 0 and "> two" in out and "> three" in out, out[-200:])
-        check("read moved the default cursor to the newest mail it showed", open(cursor("main")).read().strip() == str(seq(m3)))
+        # alice is a session, whose watch has a file of its own; it began where main is.
+        check("read moved the default cursor to the newest mail it showed", open(cursor("main-session")).read().strip() == str(seq(m3)))
         send("four")
         rc, out, _ = watch()
         check("re-armed watch wakes for new mail only, not what was read", rc == 0 and "> four" in out and "> two" not in out, out[-200:])
@@ -211,7 +212,7 @@ def main():
         check("re-armed without --from-now, the working hook gets the mail it missed", rc == 0 and len(events) == 2
               and str(events[1]["event"]["message"]["id"]) == str(m_down), err[-300:])
         check("and now the cursor moves past it", open(cursor("hooks")).read().strip() == str(seq(m_down)))
-        with open(cursor("main"), "w") as f:
+        with open(cursor("main-session"), "w") as f:
             f.write(str(seq(m_down)))  # the default watcher below starts after these
 
 

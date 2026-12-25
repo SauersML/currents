@@ -142,6 +142,7 @@ jobs:
         run: |
           host_python=$(command -v python3 || command -v python)
           "$host_python" tests/signed_install.py
+          if [ "$RUNNER_OS" = Windows ]; then "$host_python" tests/signed_install.py --pwsh; fi
       # The runner images bring Node 22.
       - name: Exercise the Pi extension
         if: runner.os != 'Windows'

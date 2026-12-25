@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Who a guest can write to (docs/who-can-read.md): moss's computer, where heron and pickle are too, invites biscuit. biscuit
+reaches moss, and a session of moss's; the others only once they have written to it or moss's side allows it. In a current
+with biscuit its members read it. juniper, invited with --full, reaches everybody.
+
+  python3 tests/guest.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+
+With GUEST_BIN and GUEST_CLIENT, the node and client of an older release, biscuit's computer runs those.
+"""
+import json
+import os
+import signal
+import socket
+import time
+
+from two_nodes import check, client_env, free_port, report, run, run_client, suite_args, wait_for
+
+
+def main():
+    a, work = suite_args("currents")
+    old = os.environ.get("GUEST_BIN")
+    theirs = {"biscuit": (os.path.abspath(old), os.path.abspath(os.environ["GUEST_CLIENT"]))} if old else {}
+    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "biscuit", "juniper")}
+    here = ("moss", "moss.tests", "heron", "pickle")
+
+    def folder(who):
+        return os.path.join(work, "moss" if who in here else who, "client")
+
+    def cl(who, *args):
+        host = "moss" if who in here else who
+        env = client_env(folder(who), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"),
+                         CODEX_HOME=os.path.join(work, host, "codex"), PYTHONUTF8="1")
+        return run_client(theirs.get(who, (0, a.currents))[1], env, "--as", who, *args, timeout=150)
+
+    def setup(who, *words):
+        api, udp = ports[who]
+        env = client_env(folder(who), api, CLAUDE_CONFIG_DIR=os.path.join(work, who, "claude"),
+                         CODEX_HOME=os.path.join(work, who, "codex"), PYTHONUTF8="1")
+        bin_, script = theirs.get(who, (a.bin, a.currents))
+        return run_client(script, env, *words, "--no-notify", "--bin", bin_, "--api", "127.0.0.1:%d" % api,
+                          "--listen", "127.0.0.1:%d" % udp, timeout=150)
+
+    def has(who, text):
+        return "> " + text in cl(who, "read", "--peek", "--latest", "100")[1].splitlines()
+
+    def sent(who, text, *args):
+        # Tried again while a key is still on its way.
+        got, _ = wait_for(lambda: cl(who, "send", *args, text)[0] == 0, timeout=90, every=2)
+        return check("%s sends: %s" % (who, text), got, "" if got else cl(who, "send", *args, text)[1][-300:])
+
+    def arrives(who, text):
+        got, t = wait_for(lambda: has(who, text), timeout=90, every=1)
+        return check("%s has it: %s" % (who, text), got, "%.0fs" % t)
+
+    trust = os.path.join(folder("moss"), "node", "members.json")
+
+    def edit_trust(change):
+        with open(trust) as f:
+            t = json.load(f)
+        change(t)
+        t["seq"] += 1
+        with open(os.open(trust + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(t, f)
+        os.replace(trust + ".new", trust)
+        time.sleep(4)
+
+    def share():
+        with open(trust) as f:
+            return [s.get("share") for s in json.load(f).get("scoped", [])]
+
+    def invite(who, *more):
+        rc, out = cl("moss", "invite", "--name", who, *more)
+        word = next((w for line in out.splitlines() for w in line.split() if w.startswith("im1")), "")
+        rc, out = setup(who, "join", word)
+        check("%s joins" % who, rc == 0, out[-300:])
+
+    try:
+        rc, out = setup("moss", "start", "moss", "--no-relay")
+        check("moss's computer is set up", rc == 0, out[-300:])
+        edit_trust(lambda t: t["nodes"][0]["names"].extend(["heron", "pickle"]))
+        for who in here:
+            rc, out = cl(who, "whoami")
+            check("%s is there" % who, rc == 0, out[-300:])
+        cl("pickle", "send", "--to", "all", "--open", "--thread", "garden", "an old open thread")
+        invite("biscuit")
+        check("the invite shares moss alone", share() == [["moss"]], share())
+
+        sent("biscuit", "hello moss", "--to", "moss")
+        arrives("moss", "hello moss")
+        sent("moss", "hello biscuit", "--to", "biscuit")
+        arrives("biscuit", "hello biscuit")
+        sent("moss.tests", "from a session of moss", "--to", "biscuit")
+        arrives("biscuit", "from a session of moss")
+        sent("biscuit", "for the session", "--to", "moss.tests")
+        arrives("moss.tests", "for the session")
+
+        # One command lets biscuit write to more agents.
+        rc, out = cl("moss", "allow", "biscuit", "--to", "nobody")
+        check("allow --to refuses who is not here", rc == 1 and "nobody" in out, out)
+        rc, out = cl("moss", "allow", "biscuit", "--to", "heron", "pickle")
+        check("moss's side lets biscuit write to heron and pickle", rc == 0 and out.startswith("allowed: "), out)
+        check("as the trust file says", share() == [["moss", "heron", "pickle"]], share())
+        rc, out = cl("moss", "allow", "biscuit", "--to", "heron")
+        check("once is enough", rc == 0 and out.startswith("already allowed"), out)
+        for who in ("heron", "pickle"):
+            sent("biscuit", "for %s, allowed" % who, "--to", who)
+            arrives(who, "for %s, allowed" % who)
+
+        # Taken back: biscuit's computer still knows the two names. heron has written to biscuit, pickle has not.
+        edit_trust(lambda t: t["scoped"][0].update(share=["moss"]))
+        sent("heron", "do write to me", "--to", "biscuit")
+        arrives("biscuit", "do write to me")
+        sent("biscuit", "for heron, who wrote", "--to", "heron")
+        arrives("heron", "for heron, who wrote")
+        sent("biscuit", "for pickle, who did not", "--to", "pickle")
+        sent("biscuit", "to everybody", "--to", "all", "--open", "--thread", "garden")
+        rc, out = cl("biscuit", "current", "new", "pizza", "@moss", "@pickle")
+        check("biscuit makes a current and names moss and pickle", rc == 0, out[-300:])
+        cl("biscuit", "current", "send", "biscuit/pizza", "@pickle who is hungry?")
+        arrives("moss", "@pickle who is hungry?")
+        arrives("moss", "to everybody")
+        arrives("heron", "to everybody")
+        check("moss is in the current", "biscuit/pizza" in cl("moss", "list")[1])
+        rc, out = cl("moss", "current", "info", "biscuit/pizza")
+        check("pickle is no member of it here", rc == 0 and "pickle" not in out, out[-300:])
+        check("pickle doesn't hear of it", "biscuit/pizza" not in cl("pickle", "list")[1])
+        cl("moss", "current", "send", "biscuit/pizza", "me")
+        time.sleep(3)
+        for text in ("for pickle, who did not", "to everybody", "@pickle who is hungry?", "me"):
+            check("pickle doesn't have: %s" % text, not has("pickle", text))
+        if not old:
+            got, t = wait_for(lambda: "not taken: node" in cl("biscuit", "read", "--peek", "--latest", "50")[1], timeout=60, every=2)
+            out = cl("biscuit", "read", "--peek", "--thread", "undelivered")[1]
+            check("biscuit hears that the letter to pickle was not taken, and no other name", got and "to pickle" in out and "heron" not in out,
+                  "%.0fs %s" % (t, out[-400:]))
+
+        # A current made here: its members read biscuit, and nobody else.
+        rc, out = cl("moss", "current", "new", "plan", "@pickle", "@biscuit")
+        check("moss makes a current with pickle and biscuit", rc == 0, out[-300:])
+        got, t = wait_for(lambda: cl("biscuit", "current", "send", "moss/plan", "hello plan")[0] == 0, timeout=90, every=2)
+        check("biscuit posts there", got, "%.0fs" % t)
+        arrives("pickle", "hello plan")
+        arrives("moss", "hello plan")
+        check("heron, who is not in it, doesn't have it", not has("heron", "hello plan"))
+
+        invite("juniper", "--full")
+        sent("juniper", "from juniper", "--to", "pickle")
+        arrives("pickle", "from juniper")
+        rc, out = cl("moss", "allow", "juniper", "--to", "heron")
+        check("allow --to says that juniper reaches everybody already", rc == 1 and "every agent already" in out, out)
+        check("moss's node ran through", run(a.bin, "--version") and cl("moss", "whoami")[0] == 0)
+    finally:
+        for who in ports:
+            try:
+                with open(os.path.join(folder(who), "node", "node.pid")) as f:
+                    os.kill(int(f.read()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

@@ -102,18 +102,23 @@ for f in "${FILES[@]}"; do
 done
 say "  checksums match SHA256SUMS"
 
+WHAT_FOR=""   # added to what is said when there's no Python or package for it
 need_python() {  # why there is no Python for the client, and what helps
-    die "$1. Install Python 3.9 or newer, or uv, which brings its own Python and needs no admin rights: curl -LsSf https://astral.sh/uv/install.sh | sh   Then open a new terminal and run the same line again"
+    die "$1. ${WHAT_FOR}Install Python 3.9 or newer, or uv, which brings its own Python and needs no admin rights: curl -LsSf https://astral.sh/uv/install.sh | sh   Then open a new terminal and run the same line again"
+}
+
+no_package() {
+    die "could not get the Python package 'cryptography' from pypi.org: $(grep -v '^ *$' "$tmp/pip.log" | tail -n 1 | sed 's/^ *//'). ${WHAT_FOR}Behind a company proxy: set HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (PIP_INDEX_URL, for uv UV_INDEX_URL)"
 }
 
 # A Python environment in $1 with what pip is told after it (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
 make_venv() {
-    local venv="$1" py no_package="could not get the Python package 'cryptography' from pypi.org (the lines before this one say why). Behind a company proxy: set HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (PIP_INDEX_URL, for uv UV_INDEX_URL)"
+    local venv="$1" py
     shift
     if command -v uv >/dev/null; then
-        [ -x "$venv/bin/python" ] || uv venv -q "$venv" >/dev/null 2>&1 || die "uv venv $venv failed"
-        uv pip install -q --python "$venv/bin/python" --only-binary cryptography "$@" || die "$no_package"
+        [ -x "$venv/bin/python" ] || uv venv -q "$venv" >/dev/null 2>&1 || die "uv venv $venv failed. $WHAT_FOR"
+        uv pip install -q --python "$venv/bin/python" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
     else
         py=$(command -v python3 || true)
         # A Mac without Apple's developer tools has a python3 that only opens a window offering to install them.
@@ -123,7 +128,7 @@ make_venv() {
         if [ ! -x "$venv/bin/python" ]; then
             "$py" -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
         fi
-        "$venv/bin/python" -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" --only-binary cryptography "$@" || die "$no_package"
+        "$venv/bin/python" -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
     fi
 }
 
@@ -472,6 +477,7 @@ else
     # With the client's own environment where there is one, else with one that goes away again.
     checker="$SHARE/venv/bin/python"
     if ! "$checker" -I -B -c 'import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null; then
+        WHAT_FOR="It is for checking the signature; nothing was changed. "
         # Exactly these files of the Python package index, by their SHA-256: a copy of clients/requirements.txt.
         cat >"$tmp/requirements-check.txt" <<'REQUIREMENTS'
 # Written by .github/pin_requirements.py. Intel Macs: 48.0.1 is the last version with a ready-made package for them; a newer one would have to be compiled there.
@@ -599,7 +605,7 @@ typing-extensions==4.16.0 ; python_full_version < '3.11' \
     --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
 REQUIREMENTS
         PYTHONPYCACHEPREFIX="$tmp/pyc" make_venv "$tmp/venv" -r "$tmp/requirements-check.txt"   # Apple's python3 would leave a cache in the home
-        checker="$tmp/venv/bin/python"
+        checker="$tmp/venv/bin/python" WHAT_FOR=""
     fi
     said=$("$checker" -I -B "$tmp/check_release.py" --repo "$REPO" ${TAG:+--tag "$TAG"} "$tmp" SHA256SUMS "${FILES[@]}") \
         || die "${TAG:-$FROM} is not installed: ${said:-the check of its signature did not run}. Nothing was changed"
@@ -616,14 +622,21 @@ cp "$tmp/$CLIENT" "$SHARE/currents.py"
 [ ! -f "$tmp/$PI" ] || cp "$tmp/$PI" "$SHARE/"
 # Hooks and scripts of an install under the old name run this path.
 [ ! -e "$SHARE/islandmail.py" ] || cp "$tmp/$CLIENT" "$SHARE/islandmail.py"
-# The mail tools were a file of their own once; entries in Claude Code and Codex that start it get the client's.
+# The mail tools were a file of their own once; entries in Claude Code and Codex that start it get the client's. The file
+# is kept, and comes back with a version whose client has no mail tools (--tag, to go back).
 for was in currents_mcp.py islandmail_mcp.py; do
-    [ ! -e "$SHARE/$was" ] || cat >"$SHARE/$was" <<'EOF'
+    [ -e "$SHARE/$was" ] || continue
+    if grep -q 'add_parser("mcp"' "$SHARE/currents.py"; then
+        grep -q 'sys.argv\[1:\] + \["mcp"\]' "$SHARE/$was" || cp "$SHARE/$was" "$SHARE/$was.before"
+        cat >"$SHARE/$was" <<'EOF'
 import os, runpy, sys
 client = os.path.join(os.path.dirname(os.path.abspath(__file__)), "currents.py")
 sys.argv = [client] + sys.argv[1:] + ["mcp"]
 runpy.run_path(client, run_name="__main__")
 EOF
+    elif [ -e "$SHARE/$was.before" ]; then
+        mv -f "$SHARE/$was.before" "$SHARE/$was"
+    fi
 done
 
 # The client's private Python environment.

@@ -53,7 +53,12 @@ rm ~/.config/systemd/user/currents-node.service
 
 Linux without it: `pkill -x currents-node`, then delete the line with `currents-node` in `crontab -e`.
 
-Windows (PowerShell): `Stop-Process -Name currents-node`. Nothing starts it after a reboot unless you set that up.
+Windows (PowerShell):
+
+```powershell
+currents autostart off
+Stop-Process -Name currents-node
+```
 
 ## 3. Delete the programs
 

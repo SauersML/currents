@@ -255,6 +255,11 @@ def main():
 
         # Codex: one server, several threads.
         codex = Tools(a.currents, env("a"), work, client="codex-mcp-client")
+        hints = {t["name"]: t.get("annotations", {}) for t in codex.ask("tools/list")["tools"]}
+        # Codex asks its user before a tool, unless that only reads, or neither loses anything nor reaches others.
+        asks = {n for n, h in hints.items() if not h.get("readOnlyHint")
+                and (h.get("destructiveHint", True) or h.get("openWorldHint", True))}
+        check("Codex asks its user before send and reply, and before no other tool", asks == {"send", "reply"}, hints)
         t1, t2 = ("01a2aa85-3e64-7c00-8a92-6f0adb89%04x" % n for n in (0x793, 0x794))
         n1, n2 = me(codex, t1), me(codex, t2)
         check("each Codex thread has a name of its own", {n1, n2} == {"alice", "alice.codex-0794"}, (n1, n2))

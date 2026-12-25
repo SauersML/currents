@@ -7,9 +7,13 @@ unnoticed; and a settings file that belongs to somebody else stays theirs.
 """
 import json
 import os
+import re
 import socket
 import stat
+import subprocess
+import sys
 import threading
+import time
 
 import alone  # noqa: F401  a home of the tests' own
 from names import Tools
@@ -90,7 +94,7 @@ def main():
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in "ab"}
     folder = {h: os.path.join(work, h, "client") for h in "ab"}
     envs = {h: client_env(folder[h], ports[h][0], CLAUDE_CONFIG_DIR=os.path.join(work, h, "claude"), HOME=os.environ["HOME"]) for h in "ab"}
-    tools = []
+    tools, running = [], []
 
     def cl(host, *args, **more):
         return run_client(a.currents, dict(envs[host], **more), *args, timeout=150)
@@ -199,6 +203,41 @@ def main():
         check("nothing went out", "as if alice" not in sent("b", "dm:alice+bob", "bob"))
         rc, out = cl("a", "who")
         check("who, which takes nothing from anybody, works", rc == 0 and "bob" in out, out)
+        # Nor do these, which scripts from before sessions had names run: they go on, and the session hears nothing of it.
+        def script(*args, **more):
+            p = subprocess.Popen([sys.executable, a.currents, "--as", "alice", *args], env=dict(envs["a"], **more), text=True, encoding="utf-8",
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            running.append(p)
+            return p
+
+        def says(p):
+            try:
+                return p.communicate(timeout=60)[0]
+            except subprocess.TimeoutExpired:
+                return ""
+        first = script("watch", "--mine", "--until", "--from-now"), script("wait", "--timeout", "60")
+        inside = script("watch", "--mine", "--until", "--from-now", CURRENTS_SESSION="other:1")
+        time.sleep(4)
+        rc, out = cl("b", "send", "--to", "alice", "letter for the script")
+        mid = out.split()[1]
+        got = [says(p) for p in first]
+        check("a script's watch and wait go on under the name", all("> letter for the script" in t for t in got), got)
+        check("and the session's own watch gets the letter too", "> letter for the script" in says(inside))
+        check("get and read --peek as well", "> letter for the script" in cl("a", "get", mid)[1] and "> letter for the script" in cl("a", "read", "--to-me", "--peek")[1])
+        rc, out = cl("b", "send", "--to", "alice", "while nobody watched")
+        wait_for(lambda: "while nobody watched" in cl("a", "read", "--to-me", "--peek")[1], timeout=60, every=1)
+        got = says(script("watch", "--mine", "--until"))
+        check("the script's next watch goes on where it was", "> while nobody watched" in got and "letter for the script" not in got, got)
+        got = says(script("watch", "--mine", "--until", CURRENTS_SESSION="other:1"))
+        check("and so does the session's: the script took nothing from it", "> while nobody watched" in got, got)
+        text = one.call("who")[1]
+        check("the session isn't told of any of these", "used your name" not in text and "--take" not in text, text)
+        rc, out = cl("a", "wait", "--timeout", "0")
+        check("a script may wait for mail under it: that marks nothing as read", rc == 3 and "in use" not in out, out)
+        rc, out = cl("a", "read", "--peek", "--latest", "1", "--json")
+        check("and look with --peek", rc == 0 and "in use" not in out, out)
+        rc, out = cl("a", "get", re.search(r'"id": "(\w+)"', out).group(1))
+        check("and get one letter", rc == 0 and "in use" not in out, out)
         rc, out = cl("a", "--take", "send", "--to", "bob", "meant so")
         check("with --take it is sent", rc == 0 and "posted" in out, out)
         ok, text = one.call("who")
@@ -227,6 +266,9 @@ def main():
     finally:
         for t in tools:
             t.end()
+        for p in running:
+            if p.poll() is None:
+                p.kill()
         for h in "ab":
             try:
                 with open(os.path.join(folder[h], "node", "node.pid")) as f:

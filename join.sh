@@ -11,8 +11,9 @@
 #   --test-to NAME   who gets the self-test mail (default: the inviter, else the inviting host's first agent)
 #   --no-test        skip the test mail
 #   --api HOST:PORT  the node's loopback API on a fresh host          --no-service   no autostart (tests)
-#   --ref TAG        install that release (default: the one this join.sh came with)
-#   --from DIR       install.sh --from DIR (CI builds)
+#   --keep-proxy-password   the node's service gets HTTPS_PROXY also when it holds a password (in a file only you can read)
+#   --ref TAG        install that release, v0.5.3 or newer (default: the one this join.sh came with)
+#   --from DIR       install the release files in DIR, with the install.sh there (a draft, CI builds)
 # A log of every step goes to ~/.currents/join.log.
 set -euo pipefail
 
@@ -34,7 +35,7 @@ LABEL=org.currents.node UNIT=currents-node
 LABEL="${CURRENTS_SERVICE_LABEL:-${ISLANDMAIL_SERVICE_LABEL:-$LABEL}}"
 LOG="$IM/join.log"
 
-INVITE="" START="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM=""
+INVITE="" START="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM="" KEEP=""
 die() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; exit 1; }
 no() { printf 'currents: error: %s. Nothing was changed.\n' "$*" >&2; exit 1; }   # before anything is done, so without a log
 say() { printf 'currents: %s\n' "$*"; printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
         --no-test) TEST=0; shift ;;
         --api) API="${2:?--api needs HOST:PORT}"; shift 2 ;;
         --no-service) SERVICE=0; shift ;;
+        --keep-proxy-password) KEEP=$1; shift ;;
         --ref) REF="${2:?--ref needs a tag, such as v0.5.2}"; shift 2 ;;
         --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | grep '^#' 2>/dev/null || echo "usage: join.sh INVITE [options]"; exit 0 ;;
@@ -63,7 +65,9 @@ case "${INVITE#im1}" in *[!A-Za-z0-9]*) no "this is not a whole invite. $AGAIN" 
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
-by_hand() { sed -n '/was left as it is/,$p'; }   # of a step's output: the settings file it couldn't change, and what to add
+by_hand() {  # of a step's output: the settings files it couldn't change, what to add to each, and the command that follows
+    awk '/was left as it is/ {on = 1} on {print} !on && done && /^Then run: / {print} {done = 0} on && /^}/ {on = 0; done = 1}'
+}
 why() { grep -v '^$' "$LOG" | tail -n 1 | sed -E 's/^currents( install)?: //'; }   # its last line, when it failed
 
 # 1. Install (skipped when installed; install.sh itself re-runs as an upgrade).
@@ -75,20 +79,33 @@ if [ -n "$CMD" ]; then
     say "already installed: $("$BIN_DIR/$CMD-node" --version)"
 else
     CMD=currents
+    if [ -n "$REF" ]; then   # said before anything is installed: section 4 needs a client with the mail tools
+        case "$REF" in v[0-9]*.[0-9]*.[0-9]*) ;; *) die "--ref needs a release's tag, such as v0.5.3, not $REF. Nothing was installed" ;; esac
+        if awk -v v="${REF#v}" 'BEGIN { split(v, x, "."); exit !(x[1] * 1000000 + x[2] * 1000 + x[3] < 5003) }'; then
+            die "this script sets up v0.5.3 and newer, not $REF. Nothing was installed. For $REF, run install.sh with --tag $REF (https://github.com/$REPO#install), then: currents join INVITE"
+        fi
+    fi
     say "installing currents into $BIN_DIR"
     inst=$(mktemp)
-    if [ -n "$RELEASE" ]; then
+    if [ -n "$RELEASE" ] && [ -n "$FROM" ] && [ -f "$FROM/install.sh" ]; then
+        cp "$FROM/install.sh" "$inst"
+    elif [ -n "$RELEASE" ]; then
         curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://github.com/$REPO/releases/download/$RELEASE/install.sh" \
             || die "could not download install.sh"
-        got=$( (sha256sum "$inst" 2>/dev/null || shasum -a 256 "$inst") | cut -d' ' -f1)
-        [ "$got" = "$INSTALL_SHA256" ] || die "the install.sh of $RELEASE is not the one this join.sh came with: nothing was installed"
     elif [ -f "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/install.sh" ]; then   # a clone: the one beside it
         cp "$(dirname "${BASH_SOURCE[0]}")/install.sh" "$inst"
     else
         die "this join.sh is not a release's. Take that one: https://github.com/$REPO/releases/latest/download/join.sh"
     fi
+    if [ -n "$RELEASE" ]; then   # wherever it was
+        got=$( (sha256sum "$inst" 2>/dev/null || shasum -a 256 "$inst") | cut -d' ' -f1)
+        [ "$got" = "$INSTALL_SHA256" ] || die "the install.sh of $RELEASE is not the one this join.sh came with: nothing was installed"
+    fi
     args=()
-    if [ -n "$FROM" ]; then args=(--from "$FROM"); elif [ -n "${REF:-$RELEASE}" ]; then args=(--tag "${REF:-$RELEASE}"); fi
+    [ -z "$FROM" ] || args=(--from "$FROM")
+    if [ -n "${REF:-$RELEASE}" ] && { [ -z "$FROM" ] || [ -n "$REF" ] || [ -f "$FROM/release.sigstore.json" ]; }; then
+        args+=(--tag "${REF:-$RELEASE}")   # a folder with a signature has to be this release; one without is somebody's own build
+    fi
     run bash "$inst" ${args[@]+"${args[@]}"} || die "install.sh failed: $(why)"
     grep -E '^  (signature is right|not checked|v[0-9].* is from before)' "$LOG" | tail -n 1 | sed 's/^ */currents: /' || true
 fi
@@ -149,6 +166,7 @@ start_node_bg() {
     for _ in $(seq 1 150); do node_up && return 0; sleep 0.2; done
     return 1
 }
+lines=$(wc -l <"$LOG")
 if [ -n "$NAME" ]; then
     say "already joined as $NAME"
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
@@ -166,10 +184,8 @@ else
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
-    lines=$(wc -l <"$LOG")
+    say "waiting for the computer that invited you; when many people join at once this can take a minute"
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
-    shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
-    [ -z "$shown" ] || printf '%s\n' "$shown"
     printf '%s\n' "$jout" >>"$LOG"
     if ! printf '%s\n' "$jout" | grep -q '^joined as '; then
         printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. Send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
@@ -179,6 +195,8 @@ else
     [ -n "$NAME" ] || NAME=$(printf '%s\n' "$jout" | sed -n 's/^joined as \([^;,]*\).*/\1/p' | head -n 1)
 fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
+shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
+[ -z "$shown" ] || printf '%s\n' "$shown"
 # Every client call below talks to this host's node, wherever its API listens.
 CURRENTS_URL="http://$(pyq 'import json,sys; print(json.load(open(sys.argv[1])).get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:"))' "$CONFIG")"
 export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the new name reads the second
@@ -205,6 +223,21 @@ stop_bg_node() {  # the node join started by hand, so the service can take its p
 unit_word() {  # one word of a systemd command; a plain path stays as it is, so that an existing unit is recognized
     case "$1" in *[!A-Za-z0-9_./-]*) printf '"%s"' "$(printf %s "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g')" ;; *) printf %s "$1" ;; esac
 }
+CLIENT="$SHARE/currents.py"
+[ -f "$CLIENT" ] || CLIENT="$SHARE/$CMD.py"
+proxy() {  # KIND FILE [--old FILE]: this session's web proxy goes into the service's file, too. $PROXY: what was done
+    PROXY=$(CURRENTS_DIR="$IM" "$PY" "$CLIENT" service-proxy "$@" $KEEP 2>>"$LOG") || PROXY=same
+}
+proxy_said() {
+    case "$PROXY" in
+        changed*) say "the node gets ${PROXY#changed } at every start, too (without it again: the same line with HTTPS_PROXY= before bash)" ;;
+        removed*) say "the node no longer gets ${PROXY#removed }" ;;
+    esac
+}
+no_password() {  # a proxy's password is written nowhere without a word: true if there is one, and it says $1
+    case "$PROXY" in password*) ;; *) return 1 ;; esac
+    say "autostart: $1, because ${PROXY#password } holds a password, and it would have to be written into a file. If that is fine (only you can read the file), run the same line again with --keep-proxy-password at its end"
+}
 if [ "$SERVICE" = 1 ]; then
     start=$(printf '%q run %q' "$NODE_BIN" "$CONFIG")   # for a shell
     case "$(uname -s)" in
@@ -212,7 +245,15 @@ if [ "$SERVICE" = 1 ]; then
             plist="$HOME/Library/LaunchAgents/$LABEL.plist"
             mkdir -p "$HOME/Library/LaunchAgents"
             if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
-                say "autostart: launchd job $LABEL already loaded"
+                PROXY=same; [ ! -f "$plist" ] || proxy plist "$plist"
+                case "$PROXY" in
+                    changed*|removed*)
+                        run launchctl bootout "gui/$(id -u)/$LABEL" || true
+                        for _ in $(seq 1 50); do launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break; sleep 0.2; done
+                        run launchctl bootstrap "gui/$(id -u)" "$plist" || die "launchd did not start the node again; try: launchctl bootstrap gui/$(id -u) $(printf %q "$plist")"
+                        say "autostart: launchd job $LABEL, started again"; proxy_said ;;
+                    *) no_password "launchd job $LABEL already loaded, but without the proxy" || say "autostart: launchd job $LABEL already loaded" ;;
+                esac
             elif other_service; then
                 say "autostart: the node already runs under another service; no new launchd job"
             else
@@ -229,10 +270,10 @@ if [ "$SERVICE" = 1 ]; then
  <key>StandardErrorPath</key><string>$IM/node/node.log</string>
 </dict></plist>
 EOF
-                mv -f "$plist.new" "$plist"
-                stop_bg_node
-                if run launchctl bootstrap "gui/$(id -u)" "$plist"; then
-                    say "autostart: launchd job $LABEL"
+                proxy plist "$plist.new" --old "$plist"
+                if no_password "not set up"; then rm -f "$plist.new"
+                elif mv -f "$plist.new" "$plist"; stop_bg_node; run launchctl bootstrap "gui/$(id -u)" "$plist"; then
+                    say "autostart: launchd job $LABEL"; proxy_said
                 else
                     say "autostart: launchd refused the job here (no GUI session?); it loads at next login"
                     node_up || start_node_bg || die "the node did not start; see $IM/node/node.log"
@@ -244,21 +285,38 @@ EOF
                 mkdir -p "$(dirname "$unit")"
                 printf '[Unit]\nDescription=currents node\nAfter=network-online.target\n\n[Service]\nExecStart=%s run %s\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n' \
                     "$(unit_word "$NODE_BIN")" "$(unit_word "$CONFIG")" >"$unit.new"
-                if cmp -s "$unit.new" "$unit" && systemctl --user is-active -q "$UNIT"; then
-                    rm -f "$unit.new"; say "autostart: systemd --user unit already running"
+                proxy systemd "$unit.new" --old "$unit"
+                if [ -f "$unit" ] && systemctl --user is-active -q "$UNIT"; then
+                    rm -f "$unit.new"
+                    proxy systemd "$unit"
+                    case "$PROXY" in
+                        changed*|removed*)
+                            run systemctl --user daemon-reload && run systemctl --user restart "$UNIT" || die "systemctl --user restart $UNIT failed"
+                            say "autostart: systemd --user unit $UNIT, started again"; proxy_said ;;
+                        *) no_password "systemd --user unit already running, but without the proxy" || say "autostart: systemd --user unit already running" ;;
+                    esac
                 elif other_service; then
                     rm -f "$unit.new"; say "autostart: the node already runs under another service; no new unit"
+                elif no_password "not set up"; then rm -f "$unit.new"
                 else
                     mv -f "$unit.new" "$unit"
                     stop_bg_node
                     run systemctl --user daemon-reload && run systemctl --user enable --now "$UNIT" \
                         || die "systemctl --user enable $UNIT failed"
                     say "autostart: systemd --user unit $UNIT (headless host: loginctl enable-linger keeps it up after logout)"
+                    proxy_said
                 fi
             elif command -v crontab >/dev/null; then
                 line="@reboot $start >>$(printf %q "$IM/node/node.log") 2>&1"
-                if crontab -l 2>/dev/null | grep '^@reboot ' | grep -qF " run $(printf %q "$CONFIG") "; then say "autostart: cron @reboot already set"
-                else { crontab -l 2>/dev/null || true; echo "$line"; } | crontab - && say "autostart: cron @reboot"; fi
+                table=$(mktemp) was=" already set"
+                crontab -l >"$table" 2>/dev/null || true
+                grep '^@reboot ' "$table" | grep -qF " run $(printf %q "$CONFIG") " || { was=""; echo "$line" >>"$table"; }
+                proxy cron "$table"
+                if ! no_password "cron @reboot$( [ -n "$was" ] && echo "$was, but without the proxy" || echo " not set up")"; then
+                    if [ -z "$was" ] || [ "$PROXY" != same ]; then crontab "$table" || die "crontab refused the line; after a reboot run: $start"; fi
+                    say "autostart: cron @reboot$was"; proxy_said
+                fi
+                rm -f "$table"
             else
                 say "autostart: no systemd --user or cron here; after a reboot run: $start"
             fi ;;
@@ -269,8 +327,6 @@ node_up || { start_node_bg || die "the node is not running; see $IM/node/node.lo
 
 # 4. The mail tools: the client is an MCP server too (currents mcp), for Claude Code and Codex. The entries name no agent:
 # each session has a name of its own (docs/names.md), and the first one gets this computer's.
-CLIENT="$SHARE/currents.py"
-[ -f "$CLIENT" ] || CLIENT="$SHARE/$CMD.py"
 pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
 m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && "$PY" "$CLIENT" mcp --help >/dev/null 2>&1 \
@@ -296,7 +352,7 @@ sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG";
         else
             printf '%s\n' "$hooks" >>"$LOG"
             say "could not add Claude Code wake hooks (see the log)"
-            [ -n "${shown:-}" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
+            [ -n "$shown" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
         fi
     fi
     first=1
@@ -312,6 +368,13 @@ sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG";
         else say "could not add the MCP server to Claude Code$at (claude mcp add failed; see the log)"; fi
         first=0
     done <<<"$folders"
+fi
+# Antigravity and Pi, when they came after joining, or an older version joined and didn't know them.
+others=$("$IMC" --as "$NAME" notify others 2>&1) || true
+if [ -n "$others" ]; then
+    printf '%s\n' "$others" >>"$LOG"
+    printf '%s\n' "$others" | grep ' is here: ' || true
+    [ -n "$shown" ] || printf '%s\n' "$others" | by_hand
 fi
 if command -v codex >/dev/null || [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then
     toml="${CODEX_HOME:-$HOME/.codex}/config.toml"

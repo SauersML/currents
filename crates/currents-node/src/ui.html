@@ -134,7 +134,9 @@ input, textarea, select { font: inherit; color: var(--text); background: var(--i
 // Everything from the network (message text, names, file names, topics) goes into the page as text nodes only.
 const PAGE = 200;
 const $ = id => document.getElementById(id);
-const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
+// Without the marks that turn the direction of the text after them.
+const shown = s => String(s).replace(/[\u202a-\u202e\u2066-\u2069]/g, '');
+const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, currents: [], currentsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
   nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0,
@@ -260,7 +262,8 @@ const nameList = (a, max) => a.length > max ? a.slice(0, max).join(', ') + ' and
 
 /* ---------- message text: a small Markdown subset, built as DOM nodes ---------- */
 const INLINE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g;
-function link(text, url) { const a = el('a', null, text); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a; }
+// A link says where it goes, where its text says something else.
+function link(text, url) { const a = el('a', null, text === url ? text : text + ' (' + url + ')'); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a; }
 function inline(box, text) {
   const re = new RegExp(INLINE.source, 'g');
   let i = 0, m;

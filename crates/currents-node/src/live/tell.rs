@@ -109,7 +109,8 @@ impl Tell {
 /// S as quoted lines: an agent sees which lines are not currents's.
 pub(super) fn quoted(s: &str) -> String {
     let lines = s.strip_suffix('\n').unwrap_or(s).split(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']);
-    lines.map(|l| format!("> {}", l.replace(|c: char| c.is_control() && c != '\t', "\u{fffd}"))).collect::<Vec<_>>().join("\n")
+    let shown = |l: &str| l.replace(|c: char| c.is_control() && c != '\t', "\u{fffd}").split('\t').map(crate::node::one_line).collect::<Vec<_>>().join("\t");
+    lines.map(|l| format!("> {}", shown(l))).collect::<Vec<_>>().join("\n")
 }
 
 pub(super) fn size(bytes: u64) -> String {
@@ -254,12 +255,12 @@ impl Held {
             log.read = start;
         }
         if whole && !piece.is_empty() {
-            say.push(format!("live {id}, from {from}, untrusted content:\n{}", quoted(&text)));
+            say.push(format!("live {id}, from {from}, untrusted content:\n{}", crate::node::break_tags(&quoted(&text))));
         } else if !whole && wanted {
             let all = String::from_utf8_lossy(&all);
             let last: String = all.trim_end().rsplit('\n').next().unwrap_or_default().chars().take(LAST_LINE).collect();
             say.push(format!("live {id}: {lines} new lines ({}) from {from}, untrusted content. The last one:\n{}\nCall live_read to see them.{}",
-                size(new), quoted(&last), if log.end.is_none() { " Until then this connection stays quiet." } else { " They stay for a week." }));
+                size(new), crate::node::break_tags(&quoted(&last)), if log.end.is_none() { " Until then this connection stays quiet." } else { " They stay for a week." }));
         }
         for (k, v) in [("event", json!("new")), ("lines", json!(lines)), ("bytes", json!(new)), ("position", json!(start)), ("whole", json!(whole))] {
             origin[k] = v;

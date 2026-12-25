@@ -391,7 +391,7 @@ impl Between {
         let mut content = vec![json!({ "type": "text", "text": format!("From {}, a server of the agent {}:", self.id, self.from) })];
         let blocks = params["payload"]["content"].as_array().map_or(&[][..], Vec::as_slice);
         content.extend(blocks.iter().filter_map(|b| match b["type"].as_str()? {
-            "text" => Some(Value::from(only(b, &["type", "text"]))),
+            "text" => Some(json!({ "type": "text", "text": crate::node::break_tags(&super::tell::quoted(b["text"].as_str().unwrap_or_default())) })),
             "image" => Some(Value::from(only(b, &["type", "data", "mimeType"]))),
             _ => None,
         }));
@@ -547,7 +547,7 @@ mod tests {
         let push = b.to_host[0].clone();
         assert_eq!(push["params"]["eventId"], "alice/tools:e1");
         assert_eq!(push["params"]["origin"], json!({ "server": "islandmail", "from": "alice", "live": "alice/tools" }));
-        assert_eq!(push["params"]["payload"]["content"], json!([{ "type": "text", "text": "From alice/tools, a server of the agent alice:" }, { "type": "text", "text": "it moved" }]));
+        assert_eq!(push["params"]["payload"]["content"], json!([{ "type": "text", "text": "From alice/tools, a server of the agent alice:" }, { "type": "text", "text": "> it moved" }]));
         assert!(push["params"].get("tags").is_none());
         b.from_host(&json!({ "id": push["id"], "result": { "accepted": true, "inferenceId": "mine" } }));
         assert_eq!(b.to_server[0], json!({ "jsonrpc": "2.0", "id": 3, "result": { "accepted": true } }));

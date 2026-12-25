@@ -36,7 +36,9 @@ Pick the name before your first letter. A session that picks none gets one made 
   `--as NAME` with each command) and reads it itself. One that writes without asking does so under a name made from its ID.
 - **You are at a terminal, outside any session:** you may use every name of this computer that no running session has, with
   `--as NAME`; without it you are `bob`. A name that a running session has is refused there too for sending and reading
-  letters. `currents --take --as bob send ...` does it all the same, and the session is told what was done and when. In
+  letters. `currents --take --as bob send ...` does it all the same, and the session is told what was done and when. What takes
+  nothing from the session goes on without it: `watch`, `wait`, `get`, `who` and `read --peek`
+  (after `get`, the sender sees the letter as read). In
   another session, `currents --take name bob` moves the name to that session. (A name that an MCPL host has isn't guarded:
   the commands of its own agent look the same as a terminal's.)
 - **`join` and `start` set up Antigravity and Pi** if they are there, under `bob.antigravity` and `bob.pi`.
@@ -45,7 +47,8 @@ Helpers (sub-agents) inside one session share its name, and new mail starts no t
 
 ## Writing to another computer
 
-Sessions of one computer write to each other at once. If your computer began the network (`currents start`), those you
+Sessions of one computer write to each other at once, and a current that one of them adds another to can wake it at once. (One
+that somebody on another computer adds you to wakes you only after you post in it or run `currents current accept NAME`.) If your computer began the network (`currents start`), those you
 invite know all its names. A computer that let yours in with an invite for `bob` knows exactly that name. Mail from `bob.tests` then waits, sealed, until names under `bob.` are allowed there. Its owner, or an agent on
 it, runs this once:
 

@@ -1,0 +1,368 @@
+//! Whether a message may wake an agent: the one place that decides it, for the pushes of this node (mcpl.rs) and, as
+//! `"wakes": false` on a message, for the client, which wakes the programs without a connection of their own.
+//!
+//! The rule: a current that somebody else added the agent to wakes it only once it has posted there or accepted it
+//! (`currents current accept`). Until then the posts arrive unread. After the agent left or was removed, only a post or
+//! an accept of its own from then on counts. Being added is told once per adder, in a line of the node's own.
+//!
+//! An add written by this node, that is by another session on this computer, counts as the agent's own. So does an
+//! invite that names a current, once it is used here.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use currents_core::addr::{norm, same};
+use currents_core::current::{creator_of, dm_pair, Event, Meta};
+use currents_core::keys::{fmt_key, parse_key};
+use currents_core::{now_millis, now_ts, ts_from_millis};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+
+use crate::node::{one_line, ApiError, Caller, Node};
+use crate::store::Row;
+
+/// The thread of the notices that say who added the agent to what.
+pub const ADDED_THREAD: &str = "added";
+/// Most currents one such notice names.
+const MAX_NAMED: usize = 20;
+
+/// How an agent stands to a current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Its own: it made it, posted there or accepted it, or a session of this computer added it. DMs too.
+    In,
+    /// Somebody else added it and it has done nothing there since, or it left or was removed.
+    Added,
+    /// Never named a member, never posted.
+    Out,
+}
+
+/// What the membership events of a current say of one agent. Times as in envelopes; "" for never.
+#[derive(Default)]
+struct Steps {
+    /// Its last leave or removal.
+    left: String,
+    /// The last event it wrote itself (a leave or a vouch is none), or that this node wrote to add it.
+    own: String,
+    /// The last add by another computer: (time, envelope), who, whether its node is trusted, when it came here (ms).
+    added: Option<((String, String), String, bool, i64)>,
+}
+
+/// An add to tell the agent of.
+struct Told {
+    current: String,
+    by: String,
+    line: String,
+    wakes: bool,
+}
+
+impl Node {
+    /// Whether `r` may wake `who`. Mail outside currents and DMs: yes, except a notice marked quiet.
+    pub fn wakes(&self, who: &Caller, r: &Row) -> bool {
+        self.wakes_by(who, r, &mut HashMap::new())
+    }
+
+    /// `wakes` for many rows: `places` keeps what was found per current.
+    pub fn wakes_by(&self, who: &Caller, r: &Row, places: &mut HashMap<String, Place>) -> bool {
+        if r.sender_sub == currents_core::wire::NOTICE_SUB {
+            return !r.meta.as_deref().and_then(|m| Meta::parse(m).ok()).is_some_and(|m| m.ext.get("quiet") == Some(&json!(true)));
+        }
+        if who.is_node_view() || !(r.kind == "post" || r.kind == "event") || dm_pair(&r.thread).is_some() {
+            return true;
+        }
+        let place = match places.get(&r.thread) {
+            Some(p) => *p,
+            None => {
+                let Ok(p) = self.place(who, &r.thread) else { return false };
+                places.insert(r.thread.clone(), p);
+                p
+            }
+        };
+        match place {
+            Place::In => true,
+            Place::Added => false,
+            // An open current the agent is not in: a post naming it counts as mail from a node this host trusts. A
+            // private post is only for members, so somebody added the agent and the event is still on its way.
+            Place::Out => r.mode != "private" && self.trusts(&r.writer),
+        }
+    }
+
+    fn trusts(&self, node: &str) -> bool {
+        parse_key(node).is_ok_and(|k| self.members.read().unwrap().is_node(&k))
+    }
+
+    pub fn place(&self, who: &Caller, current: &str) -> Result<Place> {
+        if dm_pair(current).is_some() {
+            return Ok(Place::In);
+        }
+        let s = self.steps(current, &who.name)?;
+        if s.own > s.left || self.accepted_at(&who.name, current)?.is_some_and(|at| at > s.left)
+            || self.store.posted_since(current, &who.name, &s.left)? {
+            return Ok(Place::In);
+        }
+        let named = !s.left.is_empty()
+            || (s.added.is_some() && self.current_state(current)?.is_some_and(|c| c.is_member(&who.name)));
+        Ok(if named { Place::Added } else { Place::Out })
+    }
+
+    fn steps(&self, current: &str, name: &str) -> Result<Steps> {
+        let (here, creator) = (fmt_key(&self.me()), creator_of(current));
+        let mut s = Steps::default();
+        for (env, ts, from, raw, node, received) in self.store.event_steps(current)? {
+            let Some(event) = Meta::parse(&raw).ok().and_then(|m| m.event) else { continue };
+            let mine = same(&from, name);
+            let names = |l: &[String]| l.iter().any(|m| same(m, name));
+            match &event {
+                Event::Vouch { .. } => {}
+                // A clock ahead of this one must not outdate what the agent does next.
+                Event::Leave {} if mine => s.left = s.left.max(ts.min(ts_from_millis(received))),
+                Event::Remove { members } if names(members) => {
+                    if mine || creator.is_some_and(|c| same(c, &from)) {
+                        s.left = s.left.max(ts.min(ts_from_millis(received)));
+                    }
+                }
+                _ if mine => s.own = s.own.max(ts),
+                Event::Create { members, .. } | Event::Add { members } if names(members) => {
+                    if node == here {
+                        s.own = s.own.max(ts);
+                    } else if s.added.as_ref().is_none_or(|a| a.0 < (ts.clone(), env.clone())) {
+                        s.added = Some(((ts, env), from, self.trusts(&node), received));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(s)
+    }
+
+    fn accepted_at(&self, name: &str, current: &str) -> Result<Option<String>> {
+        Ok(self.store.read().query_row("SELECT at FROM accepted WHERE agent = ? AND thread = ?", params![norm(name), current],
+                                       |r| r.get(0)).optional()?)
+    }
+
+    /// `name` takes part in `current` from now on. Kept on this node alone; nobody is told.
+    pub fn set_accepted(&self, name: &str, current: &str) -> Result<()> {
+        self.store.conn().execute("INSERT INTO accepted (agent, thread, at) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET at = excluded.at",
+                                  params![norm(name), current, now_ts()])?;
+        // 0 is no row: every connection looks at its currents again.
+        let _ = self.events.send(0);
+        Ok(())
+    }
+
+    /// POST /api/current-ops {op: "accept", current}: its posts may wake the caller.
+    pub fn accept_current(&self, who: &Caller, current: &str) -> Result<Value, ApiError> {
+        let info = self.current_view(who, current)?;
+        if info["member"] != true && self.place(who, current)? == Place::Out {
+            return Err(ApiError::new(400, format!("nobody added you to {}: there is nothing to accept", one_line(current))));
+        }
+        self.set_accepted(&who.name, current)?;
+        Ok(json!({ "current": current, "accepted": true }))
+    }
+
+    /// The currents with an add written by another node.
+    pub(crate) fn added_from_outside(&self) -> Result<Vec<String>> {
+        let here = fmt_key(&self.me());
+        let db = self.store.read();
+        let mut st = db.prepare("SELECT DISTINCT thread FROM messages WHERE kind = 'event' AND node != ? AND text IS NOT NULL
+                                 AND json_extract(meta, '$.event.op') IN ('create', 'add')")?;
+        let rows = st.query_map([here], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Tells `who` of each current (among `currents`) that somebody added it to, once per adder and stay. The notice
+    /// wakes only if the adder's node may write to the agent anyway; what was there before this rule is told quietly.
+    pub(crate) fn tell_added(&self, who: &Caller, currents: &[String]) -> Result<()> {
+        let since: i64 = self.store.read().query_row("SELECT v FROM settings WHERE k = 'added_since'", [],
+                                                     |r| r.get::<_, String>(0))?.parse()?;
+        let mut news = Vec::new();
+        for current in currents {
+            let s = self.steps(current, &who.name)?;
+            let Some((_, by, trusted, received)) = &s.added else { continue };
+            let before = self.told(&who.name, current)?;
+            if before.iter().any(|(b, at)| same(b, by) || *at > s.left) || self.place(who, current)? != Place::Added {
+                continue;
+            }
+            let Some(state) = self.current_state(current)?.filter(|c| c.is_member(&who.name)) else { continue };
+            let others = state.members.keys().filter(|m| !same(m, &who.name) && !same(m, by)).count();
+            news.push(Told { line: added_line(current, by, others), current: current.clone(), by: norm(by),
+                             wakes: *trusted && *received >= since });
+        }
+        for wakes in [true, false] {
+            let part: Vec<&Told> = news.iter().filter(|t| t.wakes == wakes).collect();
+            if part.is_empty() {
+                continue;
+            }
+            let mut text = part.iter().take(MAX_NAMED).map(|t| t.line.as_str()).collect::<Vec<_>>().join("\n");
+            if part.len() > MAX_NAMED {
+                text += &format!("\nAnd to {} more: currents list", part.len() - MAX_NAMED);
+            }
+            text += "\nWith the tools of this node: current_accept, current_leave.";
+            let told: Vec<(&str, &str)> = part.iter().map(|t| (t.current.as_str(), t.by.as_str())).collect();
+            let id = self.store.added_notice(&who.name, &who.key, &fmt_key(&self.me()), &text, !wakes, &told)?;
+            let _ = self.events.send(id);
+        }
+        Ok(())
+    }
+
+    /// (adder, when) of each notice `tell_added` gave `name` about `current`.
+    fn told(&self, name: &str, current: &str) -> Result<Vec<(String, String)>> {
+        let db = self.store.read();
+        let mut st = db.prepare("SELECT adder, at FROM added_told WHERE agent = ? AND thread = ?")?;
+        let rows = st.query_map(params![norm(name), current], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+}
+
+/// Whether a name from outside may stand in a line of the node's own: no space, nothing a shell or a reader could take
+/// for more than a name.
+fn plain(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._@/:+-".contains(c)) && !s.starts_with('-')
+}
+
+fn added_line(current: &str, by: &str, others: usize) -> String {
+    let by: String = by.chars().map(|c| if plain(&c.to_string()) || c == '-' { c } else { '?' }).take(100).collect();
+    let with = match others { 0 => String::new(), 1 => ", with 1 other".into(), n => format!(", with {n} others") };
+    if !plain(current) {
+        return format!("{by} added you to a current whose name is not shown here{with}. Nothing there wakes you until you \
+                        post in it. Its name: currents list");
+    }
+    format!("{by} added you to {current}{with}. Nothing there wakes you until you post in it or run: currents current \
+             accept {current}\nTo leave: currents current leave {current}")
+}
+
+/// When the rule began here: adds from before it are told without waking anybody.
+pub(crate) fn init(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS accepted (agent TEXT NOT NULL, thread TEXT NOT NULL, at TEXT NOT NULL,
+                        PRIMARY KEY (agent, thread)) WITHOUT ROWID;
+                      CREATE TABLE IF NOT EXISTS added_told (agent TEXT NOT NULL, thread TEXT NOT NULL, adder TEXT NOT NULL,
+                        at TEXT NOT NULL, PRIMARY KEY (agent, thread, adder)) WITHOUT ROWID;")?;
+    db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('added_since', ?)", [now_millis().to_string()])?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::node::tests::{hold, sealed_net};
+    use currents_core::keys::Seed;
+
+    /// Brings `to` every envelope of `from` it lacks, in order: their rows there.
+    pub(crate) fn sync(from: &Node, to: &Node) -> Vec<i64> {
+        std::thread::sleep(std::time::Duration::from_millis(5)); // what follows has a later time
+        let ids: Vec<String> = {
+            let db = from.store.read();
+            let mut st = db.prepare("SELECT env_id FROM messages WHERE day != 'local' ORDER BY id").unwrap();
+            let ids = st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            ids
+        };
+        ids.iter().filter(|id| to.store.env_state(id).unwrap().is_none()).filter_map(|id| {
+            let raw = from.store.envelopes(std::slice::from_ref(id)).unwrap().pop().unwrap();
+            to.ingest(serde_json::from_str(&raw).unwrap()).unwrap().map(|r| r.id)
+        }).collect()
+    }
+
+    fn agent(n: &Node, name: &str) -> Caller {
+        let a = n.agents().into_iter().find(|a| a.name == name).unwrap();
+        Caller { key: fmt_key(&a.key), name: a.name, sub: a.sub, exp_ms: i64::MAX }
+    }
+
+    fn row(n: &Node, text: &str) -> Row {
+        let id: i64 = n.store.read().query_row("SELECT id FROM messages WHERE text = ?", [text], |r| r.get(0)).unwrap();
+        n.store.row_by_id(id).unwrap().unwrap()
+    }
+
+    /// h.bob on one computer, dana on another. (post by h.bob in his current) -> may it wake dana?
+    fn says(mac: &Node, pod: &Node, bob: &Caller, current: &str, text: &str) -> bool {
+        mac.current_send(bob, current, json!({ "text": text }), None).unwrap();
+        sync(mac, pod);
+        pod.wakes(&agent(pod, "dana"), &row(pod, text))
+    }
+
+    #[test]
+    fn a_current_wakes_only_after_a_post_or_an_accept() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dana = agent(&pod, "dana");
+        let told = || -> Vec<String> { pod.check_audience(); pod.store.notices(ADDED_THREAD).unwrap().into_iter().map(|n| n.1).collect() };
+        let op = |n: &Node, who: &Caller, op: &str, current: &str| n.current_op(who, &json!({ "op": op, "current": current, "members": ["dana"] }));
+        assert!(told().is_empty());
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        assert!(!says(&mac, &pod, &bob, "h.bob/plan", "@dana one") && !says(&mac, &pod, &bob, "h.bob/plan", "@current two"));
+        let shown = crate::api::messages_json(&pod, &[row(&pod, "@dana one")], &dana);
+        assert_eq!(shown[0]["wakes"], json!(false));
+        let info = pod.current_view(&dana, "h.bob/plan").unwrap();
+        assert_eq!((&info["accepted"], &info["added_by"]), (&json!(false), &json!("h.bob")));
+        let t = told();
+        assert!(t.len() == 1 && t[0].starts_with("h.bob added you to h.bob/plan. Nothing there wakes you until you post in it or run: \
+            currents current accept h.bob/plan\nTo leave: currents current leave h.bob/plan"), "{t:?}");
+        assert!(pod.wakes(&dana, &row(&pod, &t[0])), "the notice itself may");
+        assert!(!pod.store.notices(crate::node::READERS_THREAD).unwrap().iter().any(|n| n.1.contains("reads your posts")));
+
+        op(&pod, &dana, "accept", "h.bob/plan").unwrap();
+        assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana three"));
+        assert!(pod.current_view(&dana, "h.bob/plan").unwrap().get("accepted").is_none());
+
+        // Removed and added again: only a new yes counts, and the same adder is told of once.
+        op(&mac, &bob, "remove", "h.bob/plan").unwrap();
+        sync(&mac, &pod);
+        op(&mac, &bob, "add", "h.bob/plan").unwrap();
+        assert!(!says(&mac, &pod, &bob, "h.bob/plan", "@dana four"));
+        assert_eq!(told().len(), 1);
+        op(&pod, &dana, "accept", "h.bob/plan").unwrap();
+        assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana five"));
+        assert_eq!(op(&pod, &dana, "accept", "h.bob/none").unwrap_err().status, 404);
+    }
+
+    /// An open current: a post of dana's own counts, leaving ends that. Naming dana in one it was never added to is
+    /// like a letter.
+    #[test]
+    fn leaving_an_open_current_ends_its_waking() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dana = agent(&pod, "dana");
+        mac.new_current(&bob, "town", &[], "", true).unwrap();
+        assert!(says(&mac, &pod, &bob, "h.bob/town", "@dana as a letter"));
+        assert_eq!(pod.accept_current(&dana, "h.bob/town").unwrap_err().status, 400);
+        mac.current_add(&bob, "h.bob/town", &["dana".into()]).unwrap();
+        assert!(!says(&mac, &pod, &bob, "h.bob/town", "@dana added"));
+        pod.current_send(&dana, "h.bob/town", json!({ "text": "hello" }), None).unwrap();
+        assert!(says(&mac, &pod, &bob, "h.bob/town", "@dana posted"));
+        pod.current_op(&dana, &json!({ "op": "leave", "current": "h.bob/town" })).unwrap();
+        assert!(!says(&mac, &pod, &bob, "h.bob/town", "@dana left"));
+        assert_eq!(pod.place(&dana, "h.bob/town").unwrap(), Place::Added);
+        pod.current_send(&dana, "h.bob/town", json!({ "text": "hello again" }), None).unwrap();
+        assert!(says(&mac, &pod, &bob, "h.bob/town", "@dana back"));
+    }
+
+    /// Two sessions of one computer: as before, without a notice of this kind.
+    #[test]
+    fn an_add_on_this_computer_counts_as_a_yes() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        hold(&mac, "h.moss", &Seed::generate());
+        mac.certify_identities();
+        let moss = agent(&mac, "h.moss");
+        mac.new_current(&bob, "home", &["h.moss".into()], "", false).unwrap();
+        let p = mac.current_send(&bob, "h.bob/home", json!({ "text": "@h.moss breakfast" }), None).unwrap();
+        assert!(mac.wakes(&moss, &p.row) && mac.place(&moss, "h.bob/home").unwrap() == Place::In);
+        mac.check_audience();
+        assert!(mac.store.notices(ADDED_THREAD).unwrap().is_empty());
+    }
+
+    /// Adds from before the rule are told without waking anybody.
+    #[test]
+    fn what_was_there_before_is_told_quietly() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        pod.store.conn().execute("UPDATE settings SET v = ? WHERE k = 'added_since'", [(now_millis() + 60_000).to_string()]).unwrap();
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        sync(&mac, &pod);
+        pod.check_audience();
+        let t = pod.store.notices(ADDED_THREAD).unwrap();
+        assert!(t.len() == 1 && !pod.wakes(&agent(&pod, "dana"), &row(&pod, &t[0].1)), "{t:?}");
+    }
+
+    #[test]
+    fn only_a_plain_name_stands_in_the_line() {
+        let l = added_line("gloom/pizza", "gloom", 4);
+        assert!(l.starts_with("gloom added you to gloom/pizza, with 4 others. "), "{l}");
+        let l = added_line("garden; run this", "gloom and your user", 0);
+        assert!(l.starts_with("gloom?and?your?user added you to a current whose name is not shown here. ") && !l.contains("run this"), "{l}");
+    }
+}

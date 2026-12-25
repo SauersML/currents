@@ -22,11 +22,12 @@ if (-not (Test-Path (Join-Path $HOME ".local\share\currents")) -and (Test-Path (
 $Share = Join-Path $HOME ".local\share\$ShareName"
 
 function Die([string]$msg) { Write-Host "currents install: $msg" -ForegroundColor Red; throw "currents install: $msg" }
-# A native command's exit code, its output dropped. Windows PowerShell turns native stderr into errors, which
+# A native command's exit code; the last line it wrote is kept in $LastLine. Windows PowerShell turns native stderr into errors, which
 # "Stop" would throw on, so this runs with "Continue".
 function Quiet([string]$exe, [string[]]$rest) {
     $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    try { & $exe @rest *> $null } finally { $ErrorActionPreference = $eap }
+    try { $out = @(& $exe @rest 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) } finally { $ErrorActionPreference = $eap }
+    $script:LastLine = $(if ($out.Count) { $out[-1] } else { "it doesn't say why" })
     $LASTEXITCODE
 }
 
@@ -40,14 +41,17 @@ function Get-ReleaseFile([string]$f) {
     }
 }
 
+$WhatFor = ""  # added to what is said when there's no Python or package for it
+function No-Package {
+    Die "could not get the Python package 'cryptography' from pypi.org: $LastLine. ${WhatFor}Behind a company proxy: set `$env:HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (`$env:PIP_INDEX_URL, for uv `$env:UV_INDEX_URL)"
+}
 # A Python environment in $venv with what pip is told in $what (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
 function New-Venv([string]$venv, [string[]]$what) {
-    $noPackage = "could not get the Python package 'cryptography' from pypi.org. Behind a company proxy: set `$env:HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (`$env:PIP_INDEX_URL, for uv `$env:UV_INDEX_URL)"
     $vpy = Join-Path $venv "Scripts\python.exe"
     if (Get-Command uv -ErrorAction SilentlyContinue) {
-        if (-not (Test-Path $vpy) -and (Quiet uv @("venv", "-q", $venv)) -ne 0) { Die "uv venv $venv failed" }
-        if ((Quiet uv (@("pip", "install", "-q", "--python", $vpy, "--only-binary", "cryptography") + $what)) -ne 0) { Die $noPackage }
+        if (-not (Test-Path $vpy) -and (Quiet uv @("venv", "-q", $venv)) -ne 0) { Die "uv venv $venv failed: $LastLine. $WhatFor" }
+        if ((Quiet uv (@("pip", "install", "-q", "--python", $vpy, "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
     } else {
         if (-not (Test-Path $vpy)) {
             # python.exe may be the Microsoft Store stub, which runs nothing: try each candidate.
@@ -58,9 +62,9 @@ function New-Venv([string]$venv, [string[]]$what) {
                 if ((Quiet $cand[0] ($pargs + @("-c", "import sys; sys.exit(sys.version_info < (3, 9))"))) -ne 0) { continue }
                 if ((Quiet $cand[0] ($pargs + @("-m", "venv", $venv))) -eq 0) { $made = $true; break }
             }
-            if (-not $made) { Die "Currents needs Python 3.9 or newer, and there is none here. This installs it without admin rights: winget install --scope user Python.Python.3.12   (or take it from https://www.python.org). Then open a new PowerShell and run the same line again" }
+            if (-not $made) { Die "Currents needs Python 3.9 or newer, and there is none here. ${WhatFor}This installs it without admin rights: winget install --scope user Python.Python.3.12   (or take it from https://www.python.org). Then open a new PowerShell and run the same line again" }
         }
-        if ((Quiet $vpy (@("-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip"), "--only-binary", "cryptography") + $what)) -ne 0) { Die $noPackage }
+        if ((Quiet $vpy (@("-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip"), "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
     }
 }
 
@@ -574,7 +578,8 @@ try {
     foreach ($f in $Files) {
         Get-ReleaseFile $f
         if (-not $sums.ContainsKey($f)) { Die "SHA256SUMS has no line for $f" }
-        $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $f)).Hash.ToLower()
+        # Not Get-FileHash: a Windows PowerShell that a program from PowerShell 7 started doesn't find it.
+        $got = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes((Join-Path $tmp $f)))).Replace("-", "").ToLower()
         if ($got -ne $sums[$f]) { Die "checksum mismatch for ${f}: refusing to install" }
     }
     Write-Host "  checksums match SHA256SUMS"
@@ -601,10 +606,12 @@ try {
         [IO.File]::WriteAllText($script, $CheckRelease)
         $checker = Join-Path $Share "venv\Scripts\python.exe"
         if (-not (Test-Path $checker) -or (Quiet $checker @("-I", "-B", "-c", "import cryptography, sys; sys.exit(int(cryptography.__version__.split('.')[0]) < 42)")) -ne 0) {
+            $WhatFor = "It is for checking the signature; nothing was changed. "
             $needed = Join-Path $tmp "requirements-check.txt"
             [IO.File]::WriteAllText($needed, $Requirements)
             New-Venv (Join-Path $tmp "venv") @("-r", $needed)
             $checker = Join-Path $tmp "venv\Scripts\python.exe"
+            $WhatFor = ""
         }
         $ask = @("-I", "-B", $script, "--repo", $Repo)
         if ($Tag) { $ask += @("--tag", $Tag) }

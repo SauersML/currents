@@ -384,13 +384,13 @@ def second_opinion(s, folder):
 
 def published_roots():
     url = "https://raw.githubusercontent.com/sigstore/root-signing/main/targets/trusted_root.json"
-    for wait in (5, 20, 60, None):   # GitHub answers 503 now and then
+    for wait in (5, 20, 60, None):   # the server is busy now and then
         try:
             with urllib.request.urlopen(url, timeout=30) as r:
                 now = json.load(r)
             break
-        except OSError:
-            if wait is None:
+        except OSError as e:
+            if wait is None or getattr(e, "code", 500) < 500 and e.code != 429:
                 raise
             time.sleep(wait)
     current = lambda things: [t for t in things if "end" not in (t.get("validFor") or t["publicKey"]["validFor"])]  # noqa: E731

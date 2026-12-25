@@ -95,7 +95,7 @@ pub fn post_digest_meta(salt: &[u8], text: &str, files: &[serde_json::Value], me
     h.update(crate::paseto::pae(&[crate::wire::BODY_DIGEST, salt, text.as_bytes()]));
     for file in files {
         let field = |k: &str| file[k].as_str().ok_or_else(|| anyhow!("invalid attachment {k}"));
-        let size = file["size"].as_u64().ok_or_else(|| anyhow!("invalid attachment size"))?;
+        let size = file["size"].as_u64().filter(|s| *s <= i64::MAX as u64).ok_or_else(|| anyhow!("invalid attachment size"))?;
         h.update(crate::paseto::pae(&[field("id")?.as_bytes(), field("name")?.as_bytes(),
             field("type")?.as_bytes(), &size.to_le_bytes()]));
     }

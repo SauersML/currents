@@ -5239,18 +5239,22 @@ def cmd_rule(a):
     # mute, unmute, block, unblock: for the agent that says it, and nobody else.
     if not a.name:
         return cmd_notify_limits(a)
-    if getattr(a, "word", None) and a.time is None:
+    word = getattr(a, "word", None)
+    if word and word != "for" and a.time is None and re.fullmatch(r"\d+[smhd]?", word.lower()):  # `mute moss 2h`
+        word, a.time = "for", span(word)
+    if word and (word != "for" or a.time is None):
         raise Fail("for how long? currents %s %s for 2h" % (a.cmd, a.name))
     body = {"do": a.cmd, "name": a.name, "computer": a.computer}
     if getattr(a, "time", None) is not None:
         body["for_s"] = a.time
     ident, r = change_rules(a, body)
     who, me = ("everybody on the computer " if a.computer else "") + _one_line(a.name.lstrip("@")), ident["name"]
+    undo = "currents un%s %s%s" % (a.cmd, "--computer " if a.computer else "", shlex.quote(a.name))
     until = "" if body.get("for_s") is None else " until %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + a.time))
     if a.cmd == "mute":
-        print("%s: letters from %s still arrive, but don't wake you%s. Undo: currents unmute %s" % (me, who, until, shlex.quote(a.name)))
+        print("%s: letters from %s still arrive, but don't wake you%s. Undo: %s" % (me, who, until, undo))
     elif a.cmd == "block":
-        print("%s: letters from %s are no longer taken%s. They are not told. Undo: currents unblock %s" % (me, who, until, shlex.quote(a.name)))
+        print("%s: letters from %s are no longer taken%s. They are not told. Undo: %s" % (me, who, until, undo))
         if not a.computer and not a.name.endswith("."):
             print("Another name on the same computer can still write to you; for all of them: currents block --computer %s" % shlex.quote(a.name))
     else:
@@ -7895,7 +7899,7 @@ def main():
         p = sub.add_parser(word, help=what)
         p.add_argument("name", nargs="?" if word == "mute" else None, metavar="NAME")
         if word in ("mute", "block"):
-            p.add_argument("word", nargs="?", choices=["for"], metavar="for")
+            p.add_argument("word", nargs="?", metavar="for")
             p.add_argument("time", nargs="?", type=span, metavar="TIME", help="such as 2h or 7d (default: until you undo it)")
         p.add_argument("--computer", action="store_true", help="NAME is a computer, or an agent on it: everybody there")
         p.set_defaults(fn=cmd_rule)
@@ -7950,6 +7954,10 @@ def main():
     p.set_defaults(fn=cmd_notify_from)
     p = nsub.add_parser("limits", help="who may wake you and how often, whom you muted or blocked, and what waits unread")
     p.set_defaults(fn=cmd_notify_limits)
+    p = nsub.add_parser("pace", help="when letters wake you very often: whether they come at once or gathered")
+    p.add_argument("who", nargs="?", metavar="NAME|all")
+    p.add_argument("pace", nargs="?", choices=("fast", "gather", "normal"))
+    p.set_defaults(fn=cmd_notify_pace)
     p = nsub.add_parser("bridge", help=argparse.SUPPRESS)
     p.add_argument("--no-preview", action="store_true", help="notices without the messages' text")
     p.set_defaults(fn=cmd_notify_bridge)

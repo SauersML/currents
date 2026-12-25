@@ -469,6 +469,21 @@ def quiet_commands():
     assert path == "/api/rules" and body == {"do": "mute", "name": "pickle", "computer": False, "for_s": 7200} and "until" in out, (body, out)
     assert run("block", "ops.")[1][1] == {"do": "block", "name": "ops.", "computer": False}
     assert "They are not told" in run("block", "pickle")[0]
+    assert run("mute", "pickle", "2h")[1][1]["for_s"] == 7200
+    for wrong in (("in", "2h"), ("for",), ("soon",)):
+        said = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(said):
+                run("mute", "pickle", *wrong)
+        except SystemExit as e:
+            assert e.code and "currents mute pickle for 2h" in said.getvalue(), (wrong, said.getvalue())
+        else:
+            assert False, wrong
+    for word in ("mute", "block"):  # what it says to undo it does undo it
+        for args in ((word, "pickle"), (word, "--computer", "pickle"), (word, "ops.")):
+            out, (_, body) = run(*args)
+            undo = re.search(r"Undo: currents (.*)", out)[1].split()
+            assert run(*undo)[1][1] == dict(body, do="un" + word), (out, undo)
     assert run("unblock", "--computer", "pickle")[1][1] == {"do": "unblock", "name": "pickle", "computer": True}
     assert run("notify", "from", "known,", "gloom")[1][1] == {"do": "from", "names": ["known", "gloom"]}
     assert run("notify", "limits")[1] == run("mute")[1] == ("/api/rules", None)
@@ -2188,9 +2203,15 @@ def pace():
         assert [i for i, x in enumerate(said) if x] == [18], "and counted anew"
 
         def choose(who, pace):
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                im.cmd_notify_pace(im.argparse.Namespace(as_=None, who=who, pace=pace))
+            # As it is typed: a merge once lost the command and kept its function.
+            was, sys.argv = sys.argv, ["currents", "notify", "pace", who, pace]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    im.main()
+            finally:
+                sys.argv = was
             return out.getvalue()
+        im.own_node = lambda: None
         im.load_identity = lambda name, **k: ident
         assert "everybody: fast" in choose("all", "fast")
         assert rounds(300, ten) == [""] * 300, "fast: never a word, never held"

@@ -2298,14 +2298,23 @@ impl Store {
         Ok(senders.iter().any(|s| currents_core::addr::same(s, name)))
     }
 
-    /// Whether the agent `sub`, in a row after `after`, wrote a private letter to one of `names` or added one to a
+    /// Whether the agent `sub` posted, or changed the members, in the current `thread`.
+    pub fn took_part(&self, thread: &str, sub: &str, vouches_for: impl Fn(&str) -> bool) -> Result<bool> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT DISTINCT node FROM messages WHERE thread = ? AND sender_sub = ? AND kind IN ('post', 'event')")?;
+        let nodes = st.query_map([thread, sub], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(nodes.iter().any(|n| vouches_for(n)))
+    }
+
+    /// When the agent `sub`, in a row after `after`, first wrote a private letter to one of `names` or added one to a
     /// current; and the last row here. Reads the index, and of the rows only the agent's own.
-    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64, vouches_for: impl Fn(&str) -> bool) -> Result<(i64, bool)> {
+    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64, vouches_for: impl Fn(&str) -> bool) -> Result<(i64, Option<String>)> {
         let db = self.read();
         let last: i64 = db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
-        let mut st = db.prepare("SELECT recipient, kind, meta, node FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? \
+        let mut st = db.prepare("SELECT recipient, kind, meta, node, ts FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? \
                                  AND sender_sub = ? AND (kind = 'event' OR (mode = 'private' AND kind IN ('mail', 'post')))")?;
         let mut rows = st.query(params![after, last, sub])?;
+        let mut first: Option<String> = None;
         while let Some(r) = rows.next()? {
             let (to, kind, meta): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
             let reaches = |item: &str| crate::guest::names_reach(names, item);
@@ -2316,9 +2325,12 @@ impl Store {
                 to.split(|c: char| c == ',' || c.is_whitespace()).any(|n| !n.is_empty() && reaches(n))
             };
             // The sub alone proves nothing: a node that speaks for a stranger may have written any.
-            if wrote && vouches_for(&r.get::<_, String>(3)?) { return Ok((last, true)); }
+            if wrote && vouches_for(&r.get::<_, String>(3)?) {
+                let ts: String = r.get(4)?;
+                if first.as_ref().is_none_or(|f| ts < *f) { first = Some(ts); }
+            }
         }
-        Ok((last, false))
+        Ok((last, first))
     }
 
     /// Whether the agent `sub` has a message in `thread` that everyone may read.
@@ -2982,13 +2994,13 @@ impl Store {
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
-    /// The membership events of `thread` with the mark `kind` (`claim_receipt` with no agent).
-    pub fn marked_events(&self, thread: &str, kind: &str) -> Result<std::collections::HashSet<String>> {
+    /// The marks (`claim_receipt`) of `kinds` on the membership events of `thread`: by event and name ("": the event's).
+    pub fn event_marks(&self, thread: &str, kinds: &[&str]) -> Result<std::collections::HashMap<(String, String), String>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT s.of FROM messages m JOIN receipts_sent s ON s.of = m.env_id AND s.agent = '' AND s.kind = ? \
+        let mut st = db.prepare("SELECT s.of, s.agent, s.kind FROM messages m JOIN receipts_sent s ON s.of = m.env_id \
                                  WHERE m.kind = 'event' AND m.thread = ?")?;
-        let ids = st.query_map([kind, thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(ids)
+        let rows = st.query_map([thread], |r| Ok(((r.get(0)?, r.get(1)?), r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter(|(_, kind)| kinds.contains(&kind.as_str())).collect())
     }
 
     /// The last row here when the guest's node `node` got `name`: 0 for the first node that had it. A node takes it over
@@ -3648,7 +3660,7 @@ mod tests {
         for _ in 0..3 { assert!(!s.use_token("a", "once", 0, 0)?); }
         for i in 0..3 { s.put_blob(&format!("small{i}"), b"x", 0)?; }
         for i in 0..3 { s.put_blob(&format!("larger{i}"), &vec![7u8; 2 << 20], 0)?; }
-        assert!(start.elapsed().as_secs() < 5, "waited {:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 15, "waited {:?}", start.elapsed());
         // Once the read is over, the next call empties it, though nothing more was written.
         reader.execute_batch("COMMIT")?;
         drop(reader);

@@ -204,6 +204,8 @@ impl Node {
         for current in currents {
             let s = self.steps(current, &who.name)?;
             let Some((_, by, trusted, id)) = &s.added else { continue };
+            let node: String = self.store.read().query_row("SELECT node FROM messages WHERE id = ?", [id], |r| r.get(0))?;
+            if self.store.blocked_by(by, &node)?.contains(&norm(&who.name)) { continue }
             let before = self.told(&who.name, current)?;
             if before.iter().any(|(b, at)| same(b, by) || *at > s.left) || self.place(who, current)? != Place::Added {
                 continue;

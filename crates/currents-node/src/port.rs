@@ -1,9 +1,31 @@
 //! Who has a port this node cannot have, as far as this computer tells.
 
+use anyhow::Context;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use tokio::net::{TcpListener, TcpSocket};
+
+/// Holds `addr` for this program without opening it: nobody gets a connection, and no other program gets the port (on Linux
+/// one may hold it too, and the first to open it has it). Whoever connects meanwhile is refused on Linux at once and on
+/// Windows after 2 s. macOS says nothing, and the connection is made soon after the port opens: a client needs a limit.
+pub fn reserve(addr: SocketAddr) -> std::io::Result<TcpSocket> {
+    let s = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+    // As TcpListener::bind does: connections of the program before this one may still be closing.
+    #[cfg(unix)]
+    s.set_reuseaddr(true)?;
+    s.bind(addr)?;
+    Ok(s)
+}
+
+/// Opens a port held with `reserve`. Linux lets two programs hold the same one until the first of them opens it.
+pub fn open(held: TcpSocket, addr: SocketAddr) -> anyhow::Result<TcpListener> {
+    match held.listen(1024) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => anyhow::bail!("binding {addr}: {}", taken(addr)),
+        l => l.with_context(|| format!("opening {addr}")),
+    }
+}
 
 /// What to say when `addr` is taken: by whom, if that can be known, and what to do.
 pub fn taken(addr: SocketAddr) -> String {
@@ -75,6 +97,39 @@ fn output(c: &mut Command) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_held_port_takes_nobody_until_it_is_opened() {
+        let addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let held = reserve(addr).unwrap();
+        let limit = Duration::from_secs(if cfg!(target_os = "macos") { 1 } else { 20 });
+        match tokio::time::timeout(limit, tokio::net::TcpStream::connect(addr)).await {
+            Ok(r) => assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused),
+            Err(_) => assert!(cfg!(target_os = "macos"), "no answer within {limit:?}"),
+        }
+        let listener = open(held, addr).unwrap();
+        let (a, b) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        a.unwrap();
+        b.unwrap();
+        // One that is open is noticed before anything else is done.
+        assert_eq!(reserve(addr).unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn of_two_that_hold_a_port_one_opens_it() {
+        let first = reserve("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = first.local_addr().unwrap();
+        // Only Linux lets the second one have it at all.
+        let second = reserve(addr);
+        let _open = open(first, addr).unwrap();
+        if let Ok(s) = second {
+            let said = format!("{:#}", open(s, addr).unwrap_err());
+            assert!(said.contains(&format!("binding {addr}: port {} is taken by ", addr.port())), "{said}");
+        }
+    }
 
     #[test]
     fn a_taken_port_names_who_has_it() {

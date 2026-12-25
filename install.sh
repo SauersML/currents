@@ -87,9 +87,10 @@ listed() { awk -v n="$1" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA25
 # A release from before the new name (--tag v0.4.4, to go back) has its files under the old one.
 old_or_new=currents
 [ -n "$(listed "currents-node-$plat")" ] || [ -z "$(listed "islandmail-node-$plat")" ] || old_or_new=islandmail
-NODE_ASSET="$old_or_new-node-$plat" CLIENT="$old_or_new.py" PI="pi-$old_or_new.ts"
+NODE_ASSET="$old_or_new-node-$plat" CLIENT="$old_or_new.py" PI="pi-$old_or_new.ts" OPENCODE="opencode-$old_or_new.js"
 FILES=("$NODE_ASSET" "$CLIENT" requirements.txt)
-[ -z "$(listed "$PI")" ] || FILES+=("$PI")   # Pi's extension, in the releases that ship it
+# Pi's extension and OpenCode's plugin, in the releases that ship them.
+for f in "$PI" "$OPENCODE"; do [ -z "$(listed "$f")" ] || FILES+=("$f"); done
 get "${FILES[@]}"
 
 # Every file against SHA256SUMS: finds a broken download.
@@ -620,6 +621,10 @@ mv -f "$BIN_DIR/.currents-node.new" "$BIN_DIR/currents-node"
 cp "$tmp/requirements.txt" "$SHARE/"
 cp "$tmp/$CLIENT" "$SHARE/currents.py"
 [ ! -f "$tmp/$PI" ] || cp "$tmp/$PI" "$SHARE/"
+if [ -f "$tmp/$OPENCODE" ]; then  # OpenCode takes a plugin as a folder
+    mkdir -p "$SHARE/opencode-currents"
+    cp "$tmp/$OPENCODE" "$SHARE/opencode-currents/index.js"
+fi
 # Hooks and scripts of an install under the old name run this path.
 [ ! -e "$SHARE/islandmail.py" ] || cp "$tmp/$CLIENT" "$SHARE/islandmail.py"
 # The mail tools were a file of their own once; entries in Claude Code and Codex that start it get the client's. The file

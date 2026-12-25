@@ -243,17 +243,17 @@ jobs:
           cargo check --manifest-path fuzz/Cargo.toml --target-dir target
 
   # New mail wakes a real Codex window (tests/codex_wakes.py), with a stand-in for the model. In a job of its own because it
-  # publishes nothing: Codex and its npm package never run where a release is packed. It takes the files built above, which
-  # a pull request does not keep.
+  # publishes nothing: Codex and its npm package never run where a release is packed. It builds the node for itself, so that it
+  # waits for no other system and no other test, and nothing waits for it.
   codex-wakes:
-    needs: [changes, build]
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.codex) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -263,14 +263,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - run: rustup default stable && rustup target add ${{ matrix.target }}
+      # The cache that system.yml saves on main. Never saved here, where an npm package runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          name: currents-node-${{ matrix.target }}
-          path: built
+          shared-key: ${{ matrix.os == 'macos-15' && 'all' || 'node' }}-${{ matrix.os }}-${{ matrix.target }}
+          save-if: false
+      - name: Perl for OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --locked --release -p currents-node --target ${{ matrix.target }}
       - name: Lay the files out as a release
         run: |
           mkdir dist
-          cp "built/currents-node${{ matrix.exe }}" "dist/currents-node-${{ matrix.asset }}"
+          cp "target/${{ matrix.target }}/release/currents-node${{ matrix.exe }}" "dist/currents-node-${{ matrix.asset }}"
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt install.sh join.sh dist/
           bash .github/old-names.sh dist
           (cd dist && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
@@ -313,6 +320,7 @@ jobs:
           cp artifacts/currents-node-x86_64-apple-darwin/currents-node dist/currents-node-x86_64-macos
           cp artifacts/currents-node-x86_64-pc-windows-msvc/currents-node.exe dist/currents-node-x86_64-windows.exe
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
+          cp clients/opencode-currents/index.js dist/opencode-currents.js
           bash .github/old-names.sh dist
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

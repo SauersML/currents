@@ -164,6 +164,9 @@ def main():
         cl("moss", "current", "new", "beds")
         rc, out = cl("moss", "current", "send", "moss/beds", "the plan of the beds")
         check("moss writes in a private current", rc == 0, out[-200:])
+        # What a letter from an older node is listed as that has a current's name on it and is not in it.
+        rc, out = cl("fern", "send", "--to", "moss", "--thread", "mail:moss/beds", "about the beds")
+        check("fern writes a letter beside a current", rc == 0, out[-200:])
         url = cl("moss", "ui", "--post")[1].split()[0]
         key, api = url.split("#k=")[1], ports["moss"][0]
 
@@ -180,6 +183,11 @@ def main():
         check("an answer from the view is private, to fern", st == 201 and (m.get("mode"), m.get("to")) == ("private", "fern"), j)
         got, t = wait_for(lambda: fern_has("basil first"), timeout=90, every=1)
         check("and the guest gets it", got, "%.0fs" % t)
+
+        j = ui_req("GET", api, "/ui/api/messages?current=mixed&limit=1", key)[1]
+        check("the node names a thread's private letter also where the page asks for less than that", [m["mode"] for m in j["messages"]] == ["members"]
+              and j["letter"]["from"] == "fern" and j["letter"]["id"] == letters("mixed")[0]["id"] and "text" not in j["letter"], j)
+        check("and none where there is none", "letter" not in ui_req("GET", api, "/ui/api/messages?current=town&limit=1", key)[1])
 
         exe = find_chrome()
         if not exe:
@@ -239,8 +247,15 @@ def main():
         check("a private current is as before", got == ["", "Send"], got)
         sends("roses at the back", "moss/beds", "private", "room:moss/beds")
 
+        thread("mail:moss/beds", "about the beds")
+        says("beside a current the letter is answered, too", alone, "Send")
+        sends("more straw", "mail:moss/beds", "private", "fern")
+
         thread("mixed", "news for all in mixed")
         says("in a thread with both, the private letter wins", alone, "Send")
+        chrome.js("S.msgs = S.msgs.filter(m => m.mode !== 'private'); aim(true)")
+        says("also where it is older than what the page has loaded", alone, "Send")
+        chrome.js("S.msgs = [...S.byEnv.values()]; aim(true)")
         reply("news for all in mixed")
         says("unless the open post's own Reply was chosen", everyone + ". Replying to", "Send to everyone")
         chrome.shot("mixed-open-reply")
@@ -259,7 +274,7 @@ def main():
         for who in ("fern", "heron"):
             got, t = wait_for(lambda: has(who, "one more thing"), timeout=90, every=1)
             check("%s has what was for both" % who, got, "%.0fs" % t)
-        for text in ("then the beans", "and the peas", "a long answer"):
+        for text in ("then the beans", "and the peas", "a long answer", "more straw"):
             got, t = wait_for(lambda: fern_has(text), timeout=90, every=1)
             check("the guest has it: %s" % text, got, "%.0fs" % t)
         time.sleep(3)

@@ -276,7 +276,7 @@ impl Node {
 
 /// Whether a name from outside may stand in a line of the node's own: no space, nothing a shell or a reader could take
 /// for more than a name.
-fn plain(s: &str) -> bool {
+pub(crate) fn plain(s: &str) -> bool {
     !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._@/:+-".contains(c)) && !s.starts_with('-')
 }
 

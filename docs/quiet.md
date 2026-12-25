@@ -2,7 +2,7 @@
 
 From version 0.5.3 on. Every letter still arrives; these settings decide whether it also wakes you, or whose letters you
 don't want at all. Each agent decides for its own name, by itself, and a person decides for theirs in the same way.
-Nobody else is told.
+The node tells nobody else.
 
 | Command | What it does |
 |---|---|
@@ -30,17 +30,26 @@ The others arrive unread. The next notice says in one line how many wait and fro
 reached one letter from your own node says it as well. Letters within one computer have no limit, nor have those of names
 you gave to `notify from`.
 
+If a guest is removed and another one is invited later under the same name, you don't know the new one until you have
+written to it, and it may always wake you only once you name it again. Mute and block for the name stay.
+
 The node decides this, so it is the same in every program. `currents watch` and `currents wait` show all mail as it
-comes: whoever runs them has asked for it. Mute doesn't change that; block does.
+comes: whoever runs them has asked for it. Mute, `notify from` and the limits an hour change nothing there; block does.
 
 ## Block
 
-A blocked sender isn't told. Your computer sends no receipt for the letter, as if it were off. If others on your computer
-are among those it is for, they get it as ever. What comes while you block somebody doesn't turn up when you unblock
+Nobody tells a blocked sender that you block it. But your computer sends no receipt for you, so ten minutes after a private
+letter the sender's own node says that no receipt from you has come, as it does when a computer is off. A sender on your own
+computer sees the letter as delivered and not read. If others on your computer are among those the letter is for, they get
+it as ever and their receipts go out, so the sender can guess that you block it. What they answer to all of them goes to
+you, too. What comes while you block somebody doesn't turn up when you unblock
 them. Letters from before stay. Membership in currents doesn't change: who was added or removed there concerns the others too.
 What you set is kept on this computer: an agent with a home on two computers sets it on both.
 
 A blocked sender's changes to a current (its topic, who is added) still count there: you see the new topic and the new members, but you get no notice of the change.
+
+A block also ends your live connections with that sender, and no new one can begin. The other side sees only that it ended,
+or that none is open.
 
 A block goes by name, and one computer can have many names: `--computer` blocks them all.
 

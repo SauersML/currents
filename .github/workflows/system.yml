@@ -42,7 +42,7 @@ jobs:
       - &cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ${{ github.event_name == 'pull_request' && 'rust' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
+          shared-key: ${{ github.event_name == 'pull_request' && 'rust' || inputs.os == 'macos-15' && 'all' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The store's SQLCipher builds OpenSSL from source; its configure script needs a full Perl, which Git's on
       # Windows is not.
@@ -78,6 +78,7 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}   # 0: as long as the repository keeps them
 
   rust:
+    if: ${{ inputs.os != 'macos-15' }}   # there the job mac runs them
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     defaults:
@@ -87,6 +88,7 @@ jobs:
       EXE: ${{ inputs.exe }}
       # The test harnesses read the client's UTF-8 output and print it; Windows defaults to cp1252.
       PYTHONUTF8: "1"
+      TESTS_HERE: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,10 +105,14 @@ jobs:
       - name: Perl for OpenSSL (Windows)
         if: runner.os == 'Windows'
         run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
-      - name: Build the tests
+      - &rust_build
+        name: Build the tests
+        if: ${{ !cancelled() && env.TESTS_HERE == 'true' }}
         run: cargo test --locked --target ${{ inputs.target }} --no-run
       # What `cargo test` runs, its three kinds side by side: most of their time is waiting on timers.
-      - name: Test
+      - &rust_test
+        name: Test
+        if: ${{ !cancelled() && env.TESTS_HERE == 'true' }}
         run: |
           mkdir "$RUNNER_TEMP/rust"
           part() {
@@ -217,6 +223,7 @@ jobs:
           mkdir dist
           cp "$NODE_DIR/currents-node" "dist/currents-node-${{ inputs.asset }}"
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
+          cp clients/opencode-currents/index.js dist/opencode-currents.js
           bash .github/old-names.sh dist
           (cd dist && shasum -a 256 -- * > SHA256SUMS)
           bash install.sh --from dist
@@ -242,6 +249,7 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item "$env:NODE_DIR\currents-node.exe" "dist\currents-node-${{ inputs.asset }}"
           Copy-Item clients\currents.py, clients\pi-currents.ts, clients\requirements.txt dist\
+          Copy-Item clients\opencode-currents\index.js dist\opencode-currents.js
           & "C:\Program Files\Git\bin\bash.exe" .github/old-names.sh dist
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $sums = foreach ($f in Get-ChildItem dist -File) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower() + "  " + $f.Name }
@@ -294,9 +302,13 @@ jobs:
         name: Exercise the Pi extension
         if: runner.os != 'Windows'
         run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts
+      - &opencode
+        name: Exercise the OpenCode plugin
+        run: node tests/opencode_plugin.mjs clients/opencode-currents/index.js
 
   # A Mac: the node, the suites and then the installers in one job. GitHub gives this account 5 macOS machines at once and
-  # sometimes has none for a quarter of an hour, so nothing here waits for a second one.
+  # sometimes has none for a quarter of an hour, so nothing here waits for a second one. Machines with Apple Silicon (macos-15) are
+  # the scarce ones: there this job runs the Rust tests too. On Intel they have a job of their own, or this one would take an hour.
   mac:
     if: startsWith(inputs.os, 'macos')
     runs-on: ${{ inputs.os }}
@@ -307,6 +319,7 @@ jobs:
     env:
       EXE: ""
       PYTHONUTF8: "1"
+      TESTS_HERE: ${{ inputs.os == 'macos-15' }}
     steps:
       - *checkout
       - *rust
@@ -316,7 +329,10 @@ jobs:
       - *upload
       - *suites
       - *logs
+      - *rust_build
+      - *rust_test
       - *install_sh
       - *upgrade_sh
       - *signed
       - *pi
+      - *opencode

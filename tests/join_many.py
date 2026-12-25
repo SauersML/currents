@@ -20,7 +20,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from two_nodes import Network, check, free_port, report, suite_args
+from two_nodes import Network, check, free_port, report, suite_args, wait_for
 
 
 def main():
@@ -77,6 +77,17 @@ def main():
         check("and the inviting node trusts each for its own name", trusted == sorted(names + ["fern"]), "%d nodes" % len(trusted))
         rc, out, err, _ = join(names[0], 60)
         check("the same command once more does no harm", rc == 0 and out.startswith("joined as " + names[0]), (out + err)[-300:])
+
+        def refused():
+            with open(os.path.join(work, "hub.log"), encoding="utf-8", errors="replace") as f:
+                return f.read().count("local trust file refused")
+
+        check("the inviting node calls none of its own changes to the trust file refused", refused() == 0, "%d times" % refused())
+        with open(os.path.join(work, "trust-hub.json")) as f:
+            older = dict(json.load(f), seq=1)
+        with open(os.path.join(work, "trust-hub.json"), "w") as f:
+            json.dump(older, f)
+        check("an older trust file put in its place is refused, and the log says so", wait_for(refused)[0])
     finally:
         net.stop()
         for n in names:

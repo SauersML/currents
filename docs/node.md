@@ -13,6 +13,11 @@ refused. One exception, so that adding a field needs no new envelope version: a 
 map, signed by the sender with the rest of the message, whose keys a node does not know it keeps and ignores.
 Unknown config keys are ignored with a warning.
 
+A client sends its token and mail only to a node that proves its key for the address the client asks at, so a program at
+another port can't hand the proof on as its own. If you forward another address of this computer to `api_listen`
+yourself, such as with `ssh -L 9000:127.0.0.1:8787`, name it in the config of the node and restart it: `"api_also": ["127.0.0.1:9000"]`.
+Whatever listens at that address then gets what clients send there. A forward from the same address and port needs no entry.
+
 If no sync with a peer has worked for ten minutes, the node logs a warning, `no sync with NAME (...) has worked for 12 min`,
 with the last error, again every six hours, and one line when it works again. `whoami` shows the same while it lasts. The
 node dials such a peer again at every sync (`"sync_secs"`; a dial without an answer takes 30 seconds). The peer may just

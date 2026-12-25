@@ -240,11 +240,13 @@ inside the seal is likewise provable to anyone the recipient shows the mail to (
 - the ML-KEM records of the identities each node holds;
 - each node's receipts setting.
 
-A scoped node gets the certificates of its own and the shared names only, but the encryption-key records of every
-identity the inviting node knows: keys without names. They show how many agents and nodes there are, when one is added,
-and which nodes ran in the current six-hour interval. The posts of an open current it is in list the same kind of keys,
-those of their readers. What a node asks it in a sync also shows the hashes of attachments that node lacks (not whose
-mail they belong to).
+A scoped node gets the certificates of its own and the shared names only. The encryption-key records it gets, keys
+without names, are those it has use for: of the inviting node and the agents there that it may write to or that wrote to
+it, and of every member of a current that one of its agents is in, each with its home node. They show it how many members
+such a current has on how many nodes, when one is added, and which of those nodes ran in the current six-hour interval.
+Of other agents and nodes it gets none (0.5.2 and earlier sent it all the inviting node had). The posts of an open
+current it is in list the keys of their readers. What a node asks it in a sync also shows the hashes of attachments that
+node lacks (not whose mail they belong to).
 
 **Status:** accepted. This is the trust model: a node must know whom it accepts and to which keys it wraps. It is
 why agents on one node are linkable as co-resident (see "If a host holds one agent").

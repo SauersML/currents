@@ -326,7 +326,8 @@ fn names(path: Option<&std::path::Path>) -> serde_json::Value {
 
 /// GET /ui/api/messages?current=ID&limit=N[&before=SEQ][&after=SEQ]: one current in display order (`before`/`after` are
 /// the seq of a message in that order). `since=SEQ` instead returns what arrived after that seq, in arrival order, for
-/// the page to merge into its own copy of the display order.
+/// the page to merge into its own copy of the display order. The newest page also has `letter`, without its text: the
+/// thread's newest private letter, however old, because the page says who gets an answer.
 async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
     let current = p.get("current").or_else(|| p.get("room")).ok_or_else(|| ApiError::new(400, "missing current"))?.clone();
@@ -343,7 +344,15 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
         let (rows, more) = if since.is_some() { n.store.query(&q, &who, MAX_TEXT)? }
                            else { n.store.thread_causal(&current, &who, &q, MAX_TEXT)? };
         let info = n.current_view(&who, &current)?;
-        Ok(json!({ "current": info, "room": info, "messages": messages_json(n, &rows, &who), "more": more }))
+        let mut out = json!({ "current": info, "room": info, "messages": messages_json(n, &rows, &who), "more": more });
+        if q.latest.is_some() && q.before.is_none() && !who.is_node_view() {
+            if let Some(mut m) = n.store.last_letter(&current, &who)?.map(|r| r.to_message()) {
+                // What the page says of it: who wrote it, and to whom.
+                if let Some(o) = m.as_object_mut() { o.retain(|k, _| ["id", "seq", "from", "to", "sub", "mode", "kind"].contains(&k.as_str())); }
+                out["letter"] = m;
+            }
+        }
+        Ok(out)
     }).await?;
     if node_view {
         mask_json(&mut out);

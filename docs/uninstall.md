@@ -21,9 +21,10 @@ currents mcp --remove codex
 ```
 
 Type them in a terminal, outside of any session. The first line removes the hooks and the skill from Claude Code, and what
-was added for Antigravity or Pi, for every name on this computer, also those that joining made (`bob.antigravity`,
+was added for OpenCode, Antigravity or Pi, for every name on this computer, also those that joining made (`bob.antigravity`,
 `bob.pi`). The other two take the mail tools out of Claude Code and Codex. Your own settings in those files stay as
 they are. If a line says that a file was left as it is, take out by hand what it names.
+The same goes for what you added yourself after `notify install --print`.
 
 Then delete `config.toml.bak-currents` beside `~/.codex/config.toml`: it is a copy of your Codex settings from before. In a
 host you connected yourself, take out the entry you made.

@@ -30,6 +30,20 @@ Currents protects mail from the host it runs on](../README.md#security).
   Your node decides this (`wake.rs`) and marks such a post `"wakes": false` in its API. An older client doesn't know the
   mark, so update both. In an open current you were never added to, a post that names you counts like a letter from its
   writer.
+- **Finding people in a current** ([people.md](people.md)). The nodes of a private current's members also answer one protocol, `currents/people/1`, for keys
+  that are not on the trust file: a request for the current's list and an ask to write, each only with a pass that the
+  node of the current's creator signed for the key the connection proved. A node enters such a list by itself only if it
+  trusts that node in full, as it does the one whose invite it used; from a guest or a contact it is an offer that an
+  agent here accepts or not. The signed list says which passes count, by a random mark for each name. A yes from both agents puts the other node on each trust file,
+  scoped, for one name. An agent makes this change for itself with its own token; it needs no node key. Mail from such a
+  node counts only between the agents who agreed. A name this host knows, or a look-alike of one, is not let in: the
+  agent here is told, the asker hears only that its ask waits. An agent
+  that is not in the list gives the same answer as one that does not exist. An ask or answer for a node that is off is left
+  with other members, sealed to that node's key and signed by the sender's; one older than the last word between the two
+  counts no more, so handing it in again does nothing. A letter to such a contact, its small attachments and its receipts
+  are left the same way when the other node can't be reached. The reader's node takes the letter by the same rules as from
+  a sync with the writer's node, and only while the two are contacts. Holders see the two node keys, the time and the
+  size ([people.md](people.md) lists it).
 - **Who a guest writes to.** A node that joined with a normal invite is trusted for its own names only (`"scoped"` in the
   trust file). The receiving node opens its letters only for the agents in that entry's `share` (the one that invited it)
   and their sessions, for agents here that have written to it or added it to a current, and in a private current, or an open

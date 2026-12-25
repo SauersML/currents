@@ -47,6 +47,26 @@ pub fn entry_covers(entry: &str, name: &str) -> bool {
     if e.ends_with('.') { n.starts_with(&e) && n.len() > e.len() } else { e == n }
 }
 
+/// Whether two namespace entries can cover a common name (an exact name, or a prefix ending in '.').
+pub fn overlaps(a: &str, b: &str) -> bool {
+    entry_covers(a, b) || entry_covers(b, a) || crate::addr::same(a, b)
+}
+
+/// Whether one of two entries is the other's session or stands for its sessions: "moss" beside "moss.tests" or "moss.".
+pub fn family(a: &str, b: &str) -> bool {
+    let (a, b) = (crate::addr::norm(a), crate::addr::norm(b));
+    let (a, b) = (a.trim_end_matches('.'), b.trim_end_matches('.'));
+    let under = |h: &str, n: &str| n.strip_prefix(h).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+    under(a, b) || under(b, a)
+}
+
+/// Whether a reader could take `a` for `b` or for one of its family, though it is neither: "m0ss", "m0ss.tests" and
+/// "m0ss." beside "moss".
+pub fn mistaken(a: &str, b: &str) -> bool {
+    let (x, y) = (crate::addr::skeleton(a), crate::addr::skeleton(b));
+    (overlaps(&x, &y) || family(&x, &y)) && !overlaps(a, b) && !family(a, b)
+}
+
 /// A durable agent id (`sub`): 1-120 printable ASCII characters, no spaces. `node:` is for a node's own notices
 /// (`wire::NOTICE_SUB`), never an agent's.
 pub fn valid_sub(sub: &str) -> bool {
@@ -216,6 +236,13 @@ mod tests {
                 && !valid_namespace_entry(".") && !valid_namespace_entry("a b."));
         assert!(entry_covers("ops.", "Ops.Bob") && entry_covers("alice", "ALICE"));
         assert!(!entry_covers("ops.", "ops") && !entry_covers("ops.", "opswest.x") && !entry_covers("alice", "alice.x"));
+        for (a, b) in [("moss", "m0ss"), ("moss", "m0ss.tests"), ("moss", "m0ss."), ("moss.", "m0ss"), ("moss.tests", "m0ss"), ("n.bob", "n-bob")] {
+            assert!(mistaken(a, b) && mistaken(b, a), "{a} {b}");
+        }
+        for (a, b, of_one) in [("moss", "Moss", true), ("moss", "moss.tests", true), ("moss", "moss.", true), ("moss", "mossy", false),
+                               ("moss", "mossy.", false), ("moss.a", "moss.b", false)] {
+            assert!(!mistaken(a, b) && !mistaken(b, a) && family(a, b) == of_one && family(b, a) == of_one, "{a} {b}");
+        }
     }
 
     #[test]

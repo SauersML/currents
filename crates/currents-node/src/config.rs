@@ -13,6 +13,10 @@ pub struct Config {
     /// Loopback HTTP API, e.g. "127.0.0.1:8787"
     #[serde(default = "default_api")]
     pub api_listen: String,
+    /// Other loopback addresses that this host's owner forwards to `api_listen`, e.g. "127.0.0.1:9000" for
+    /// `ssh -L 9000:127.0.0.1:8787`. Whatever listens there gets what clients send to it.
+    #[serde(default)]
+    pub api_also: Vec<String>,
     /// UDP port for iroh (0 = any)
     #[serde(default)]
     pub iroh_port: u16,
@@ -83,7 +87,7 @@ pub struct Config {
     pub cache_mb: u64,
 }
 
-const KEYS: [&str; 21] = ["data_dir", "api_listen", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
+const KEYS: [&str; 22] = ["data_dir", "api_listen", "api_also", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "live_pace_s", "receipts", "relay_days",
                           "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb"];
 

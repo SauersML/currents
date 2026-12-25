@@ -350,22 +350,29 @@ fn holder(list: &MemberList, name: &str, except: Option<&str>) -> Option<String>
     list.nodes.iter().find(|n| Some(n.key.as_str()) != except && n.covers(name)).map(|n| format!("node {:?}", n.name))
 }
 
-/// Why `name` could be taken for an agent that this trust file gives a computer or pins: written like it ("m0ss" beside
-/// moss), or, unless the invite is for a computer of one's own (FULL), like one of its sessions ("moss.tests").
-fn looks_like(list: &MemberList, name: &str, full: bool) -> Option<String> {
-    let skeleton = currents_core::addr::skeleton;
-    let held = || list.members.iter().map(|m| &m.name).chain(list.nodes.iter().flat_map(|n| &n.names));
-    if let Some(h) = held().find(|h| overlaps(&skeleton(h), &skeleton(name))) {
-        return Some(format!("{name} looks like {h}, which is here already"));
-    }
-    let under = |h: &str, n: &str| !h.ends_with('.') && cert::entry_covers(&format!("{h}."), n);
-    held().find(|h| under(&skeleton(h), &skeleton(name)) && !(full && under(h, name)))
-        .map(|h| format!("{name} looks like a session of {h}'s"))
+/// The names that this trust file gives a computer or pins.
+fn held(list: &MemberList) -> Vec<String> {
+    list.members.iter().map(|m| &m.name).chain(list.nodes.iter().flat_map(|n| &n.names)).cloned().collect()
 }
 
-/// Whether two namespace entries can cover a common name (an exact name, or a prefix ending in '.').
-fn overlaps(a: &str, b: &str) -> bool {
-    cert::entry_covers(a, b) || cert::entry_covers(b, a) || currents_core::addr::norm(a) == currents_core::addr::norm(b)
+/// The names in the invites that somebody could still join with.
+fn invited(db: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    let mut st = db.prepare("SELECT name FROM join_invites WHERE spent_by IS NULL AND exp > ?")?;
+    let rows = st.query_map([now_millis()], |x| x.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.iter().flat_map(|n| n.split(',')).map(String::from).collect())
+}
+
+/// The one of `others` that `name` could be taken for, and why: written like it ("m0ss" beside moss), or, unless the
+/// invite is for a computer of one's own (FULL), like one of its sessions ("moss.tests").
+fn looks_like<'a>(others: &'a [String], name: &str, full: bool) -> Option<(&'a str, String)> {
+    let skeleton = currents_core::addr::skeleton;
+    if let Some(h) = others.iter().find(|h| cert::overlaps(&skeleton(h), &skeleton(name))) {
+        return Some((h, format!("{name} looks like {h}")));
+    }
+    let under = |h: &str, n: &str| !h.ends_with('.') && cert::entry_covers(&format!("{h}."), n);
+    others.iter().find(|h| under(&skeleton(h), &skeleton(name)) && !(full && under(h, name)))
+        .map(|h| (h.as_str(), format!("{name} looks like a session of {h}'s")))
+        .or_else(|| others.iter().find(|h| cert::mistaken(h, name)).map(|h| (h.as_str(), format!("{name} looks like {h}"))))
 }
 
 /// An inviting node signs its own `names` into the invite. Trusting them as given would let it certify (impersonate,
@@ -376,16 +383,28 @@ fn claims_held(list: &MemberList, inviter: &NodeEntry) -> Option<String> {
         if let Some(m) = list.members.iter().find(|m| cert::entry_covers(e, &m.name)) {
             return Some(format!("{e} (it covers {}, pinned in this trust file)", m.name));
         }
-        if let Some(n) = list.nodes.iter().find(|n| n.key != inviter.key && n.names.iter().any(|x| overlaps(e, x))) {
+        if let Some(n) = list.nodes.iter().find(|n| n.key != inviter.key && n.names.iter().any(|x| cert::overlaps(e, x))) {
             return Some(format!("{e} (node {:?} holds it here)", n.name));
         }
     }
     None
 }
 
+/// The names that the invite brings here for the first time, each beside one that is here, or that this node gets with it,
+/// and that `is` true for.
+fn beside(list: &MemberList, inv: &Invite, is: impl Fn(&str, &str) -> bool) -> Vec<(String, String)> {
+    let had = list.nodes.iter().find(|n| n.key == inv.node.key).map(|n| n.names.clone()).unwrap_or_default();
+    let mut here = list.clone();
+    here.nodes.retain(|n| n.key != inv.node.key);
+    let here: Vec<String> = held(&here).into_iter().chain(inv.name.split(',').map(String::from)).collect();
+    let from = inv.from.iter().filter(|f| !inv.node.names.contains(f));
+    inv.node.names.iter().chain(from).filter(|e| !had.iter().any(|h| currents_core::addr::same(h, e)))
+        .filter_map(|e| here.iter().find(|h| is(e, h)).map(|h| (e.clone(), h.clone()))).collect()
+}
+
 /// The invited names, unless the inviting node claims one of them itself, or one is held here by another node, or
-/// the inviting node claims a name held here.
-fn check_join(list: &MemberList, inv: &Invite, me: &str) -> Result<Vec<String>, ApiError> {
+/// the inviting node claims a name held here, or one that is easily mistaken for such a name and is not in `meant`.
+fn check_join(list: &MemberList, inv: &Invite, me: &str, meant: &[String]) -> Result<Vec<String>, ApiError> {
     let names = split_names(&inv.name).map_err(|e| ApiError::new(400, e))?;
     for n in &names {
         if inv.node.covers(n) {
@@ -396,9 +415,15 @@ fn check_join(list: &MemberList, inv: &Invite, me: &str) -> Result<Vec<String>, 
         }
     }
     match claims_held(list, &inv.node) {
-        Some(c) => Err(ApiError::new(409, format!("the inviting node claims a name held here: {c}"))),
-        None => Ok(names),
+        Some(c) => return Err(ApiError::new(409, format!("the inviting node claims a name held here: {c}"))),
+        None => {}
     }
+    if let Some((new, old)) = beside(list, inv, cert::mistaken).into_iter().find(|(new, _)| !meant.iter().any(|m| currents_core::addr::same(m, new))) {
+        let whose = if names.iter().any(|n| *n == old) { "the name you would get" } else { "which is here already" };
+        return Err(ApiError::new(409, format!("this invite is from {new}, which looks like {old}, {whose}: letters from the two would be hard to \
+            tell apart. Nothing was changed. If you know who {new} is and want both: currents join INVITE --lookalike {new}")));
+    }
+    Ok(names)
 }
 
 static EDIT: Mutex<()> = Mutex::new(());
@@ -410,7 +435,7 @@ static EDIT: Mutex<()> = Mutex::new(());
 /// no other node can use the invite).
 /// The client and people with an editor write this file too: if it is no longer what was read when the new one is
 /// about to take its place, `f` runs again on what is there now, so it must give the same from any start.
-fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
+pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
     -> Result<MemberList, ApiError> {
     let _g = EDIT.lock().unwrap();
     for _ in 0..20 {
@@ -500,6 +525,9 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let ttl = body.get("ttl_s").and_then(|v| v.as_i64()).unwrap_or(0);
     let full = body.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
     operator(node, body, "invite", &format!("{name}|{current}|{from}|{ttl}|{for_key}{}", if full { "|full" } else { "" }))?;
+    if crate::people::only_list(node, current)?.is_some_and(|l| currents_core::people::home_of(&l) != fmt_key(&node.seed.public())) {
+        return Err(ApiError::new(409, "no invite was made: only whoever made this current brings others into it"));
+    }
     let names = split_names(name).map_err(|e| ApiError::new(400, format!("--name: {e}")))?;
     let name = &names.join(",");
     let bound = match for_key {
@@ -520,8 +548,8 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         if let Some(h) = holder(&node.members.read().unwrap(), n, None) {
             return Err(ApiError::new(409, format!("{n} is already held here by {h}; invite with a name nobody holds")));
         }
-        if let Some(why) = looks_like(&node.members.read().unwrap(), n, full) {
-            return Err(ApiError::new(409, format!("{why}: letters from the two would be hard to tell apart. Nobody was invited; take another name")));
+        if let Some((_, why)) = looks_like(&held(&node.members.read().unwrap()), n, full) {
+            return Err(ApiError::new(409, format!("{why}, which is here already: letters from the two would be hard to tell apart. Nobody was invited; take another name")));
         }
     }
     if name.len() + current.len() + from.len() > 200 {
@@ -541,8 +569,22 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         from: (!from.is_empty()).then(|| from.into()), current: (!current.is_empty()).then(|| current.into()), exp: exp_s as i64 * 1000,
     };
     let s = encode_invite(&inv, node);
-    node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    // Looked at and written under one lock, so that of two invites made at once the second sees the first.
+    let db = node.store.conn();
+    let open = invited(&db)?;
+    for n in &names {
+        // The same name again is a second invite for the same agent, not another one.
+        let others: Vec<String> = open.iter().filter(|o| !currents_core::addr::same(o, n)).cloned().collect();
+        let alike = looks_like(&others, n, full).or_else(|| others.iter()
+            .find_map(|o| looks_like(std::slice::from_ref(n), o, full).map(|(_, why)| (o.as_str(), why))));
+        if let Some((other, why)) = alike {
+            return Err(ApiError::new(409, format!("{why}, and {other} has an open invite: letters from the two would be hard to tell \
+                apart. Nobody was invited; take another name, or cancel the open one first: currents invite revoke {other}")));
+        }
+    }
+    db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
                               rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64])?;
+    drop(db);
     // Whoever uses it dials this node, which may have had no network until now.
     node.net_wake.notify_one();
     Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full }))
@@ -577,6 +619,8 @@ pub fn any_open(node: &Node) -> anyhow::Result<bool> {
 pub struct JoinPlan {
     pub inv: Invite,
     pub reply: String,
+    /// Names of the inviting node that the owner wants though they look like others here.
+    meant: Vec<String>,
 }
 
 /// What the inviting node said to the presented reply, or why it could not be asked.
@@ -587,10 +631,14 @@ pub enum Outcome {
     Unreachable(String),
 }
 
-/// POST /api/joins {invite, ts, sig}, first half: check the invite and make the reply. Nothing changes yet.
+/// POST /api/joins {invite, lookalike?, ts, sig}, first half: check the invite and make the reply. Nothing changes yet.
+/// `lookalike`: names of the inviting node, by commas, to take though they look like others here (signed as a trailing
+/// "|lookalike=NAMES").
 pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
     let raw = arg_str(body, "invite").trim();
-    operator(node, body, "join", raw)?;
+    let alike = arg_str(body, "lookalike");
+    operator(node, body, "join", &if alike.is_empty() { raw.to_string() } else { format!("{raw}|lookalike={alike}") })?;
+    let meant: Vec<String> = currents_core::addr::items(alike).collect();
     let inv = read_invite(raw, now_millis()).map_err(|e| ApiError::new(400, e))?;
     let network = node.members.read().unwrap().network.clone();
     if inv.network != network {
@@ -606,17 +654,18 @@ pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
         return Err(ApiError::new(409, format!("this invite is for another node key (starting {}), not this node's {me_key}",
                                                b64u(&inv.for_key.unwrap()))));
     }
-    check_join(&node.members.read().unwrap(), &inv, &me_key)?;
+    check_join(&node.members.read().unwrap(), &inv, &me_key, &meant)?;
     let mut mine = own_entry(node)?;
     mine.name = inv.name.clone();
     let reply = encode_reply(&Reply { network, node: mine, name: inv.name.clone(), nonce: inv.nonce }, node);
-    Ok(JoinPlan { inv, reply })
+    Ok(JoinPlan { inv, reply, meant })
 }
 
 /// Second half: unless the inviting node refused, trust it and make sure this node may certify the invited name.
 pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Value, ApiError> {
     let full = matches!(&outcome, Outcome::Answered(v) if v["current_full"] == true);
     let current = plan.inv.current.as_deref().filter(|_| !full).map(safe_current);
+    let people = match &outcome { Outcome::Answered(v) if v["people"].is_object() => Some(v["people"].clone()), _ => None };
     let (joined, why) = match outcome {
         Outcome::Answered(v) if v["ok"] == true => (true, None),
         Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused:\n> {}",
@@ -626,17 +675,20 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
              people are joining at once. Your invite is still good: run the same command again in a minute"))),
         Outcome::Unreachable(why) => (false, Some(why)),
     };
-    let inv = plan.inv;
+    let (inv, meant) = (plan.inv, plan.meant);
+    let mut related = Vec::new();
     let mut added_name = false;
     let mut suggested: Vec<String> = Vec::new();
     let mut names = Vec::new();
-    let list = edit_trust(node, |list, me, _| {
+    let list = edit_trust(node, |list, me, db| {
         (added_name, suggested) = (false, Vec::new()); // of an earlier try
+        db.execute("DELETE FROM people_nodes WHERE node = ?", [&inv.node.key]).map_err(anyhow::Error::from)?;
         // A fresh host (this node alone on its trust file) takes the inviter's relays: it has no others and may need
         // them to reach the inviter. An existing host keeps its own: an inviter must not route all of its traffic
         // through relays of the inviter's choosing. Those it lacks are suggested.
         let fresh = list.nodes.iter().all(|n| n.key == me);
-        names = check_join(list, &inv, me)?;
+        names = check_join(list, &inv, me, &meant)?;
+        related = beside(list, &inv, cert::family);
         let mine = list.nodes.iter_mut().find(|n| n.key == me).expect("own entry");
         for n in &names {
             if !mine.covers(n) {
@@ -655,6 +707,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         }
         Ok(())
     })?;
+    if let (Some(people), Some(c)) = (&people, inv.current.as_deref()) { crate::people::from_inviter(node, &inv.node.key, c, people); }
     // Whoever uses an invite into a current wants to be in it.
     for name in inv.current.iter().flat_map(|_| &names) {
         node.set_accepted(name, inv.current.as_deref().unwrap_or(""))?;
@@ -663,7 +716,8 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         "joined": joined, "unreachable": why, "reply": if joined { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
         "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
-        "name": inv.name, "names": names, "added_name": added_name, "current": current, "room": current,
+        "name": inv.name, "names": names, "added_name": added_name, "related": related, "people_only": people.is_some(),
+        "current": current, "room": current,
         "relay": { "invite": inv.relay, "node": crate::net::relay_entries(&list, &node.opts.relay), "suggested": suggested },
     }))
 }
@@ -711,6 +765,16 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
             if let Some(h) = holder(list, n, Some(&r.node.key)) {
                 return Err(ApiError::new(409, format!("{n} is already held here by {h}; refusing to hand it to another node")));
             }
+            // As when the invite was made: somebody else can have come since.
+            let mut others = list.clone();
+            others.nodes.retain(|x| x.key != r.node.key);
+            if let Some((_, why)) = looks_like(&held(&others), n, full) {
+                tracing::info!("a join was refused: {why}, which came here after the invite was made");
+                // Who is here is not told to a computer that isn't yet.
+                return Err(ApiError::new(409, if peer.is_none() { format!("{why}, which came here after the invite was made: letters from the two would \
+                    be hard to tell apart. Nobody was let in; make an invite for another name") } else {
+                    format!("{n} looks like a name that came there after the invite was made; ask for an invite for another name") }));
+            }
         }
         let known = list.nodes.iter().any(|n| n.key == r.node.key);
         if !known && !full {
@@ -740,6 +804,9 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         let n = db.execute("UPDATE join_invites SET spent_by = ?, spent_ms = ? WHERE nonce = ? AND spent_by IS NULL",
                            rusqlite::params![r.node.key, now_millis(), nonce]).map_err(anyhow::Error::from)?;
         if n != 1 { return Err(ApiError::new(409, "this invite was already used")); }
+        // An invite is wider than a contact: whatever people.rs had agreed with this node no longer limits it.
+        db.execute("DELETE FROM people_nodes WHERE node = ?", [&r.node.key]).map_err(anyhow::Error::from)?;
+        crate::people::joined(node, db, &current, &names, &r.node.key)?;
         row = Some((current, from));
         Ok(())
     })?;
@@ -754,7 +821,7 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     Ok(json!({ "ok": true, "name": name, "current": (!current.is_empty()).then_some(&current),
                "room": (!current.is_empty()).then_some(&current), "from": (!from.is_empty()).then_some(from),
                "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped,
-               "current_full": full }))
+               "current_full": full, "people": crate::people::for_newcomer(node, &current, &r.node.key) }))
 }
 
 
@@ -792,7 +859,7 @@ pub fn accept(node: &Node, body: &Value) -> Result<Value, ApiError> {
 }
 
 /// At most `max` events per key in the last minute.
-fn allow(key: &str, max: usize) -> bool {
+pub(crate) fn allow(key: &str, max: usize) -> bool {
     static SEEN: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Vec<i64>>>> = std::sync::OnceLock::new();
     let now = now_millis();
     let mut m = SEEN.get_or_init(Default::default).lock().unwrap();
@@ -863,6 +930,11 @@ pub fn complete_held(node: &Node) {
     static FAILED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
     for (nonce, names, current, from) in rows {
         if FAILED.lock().unwrap().as_ref().is_some_and(|f| f.contains(&nonce)) { continue; }
+        if crate::people::only_list(node, &current).is_ok_and(|l| l.is_some()) {
+            // In it since the join (`people::joined`).
+            let _ = joined_seen(node, &from, &nonce);
+            continue;
+        }
         let agents = node.agents();
         let names: Vec<String> = names.split(',').map(String::from).collect();
         if !names.iter().all(|n| currents_core::members::named(&agents, n).next().is_some()) { continue; }
@@ -1274,6 +1346,103 @@ pub(crate) mod tests {
         n.members.write().unwrap().network_bound_only = true;
         assert_eq!(invite(&n, &req(None, "bob")).unwrap_err().status, 401);
         assert!(invite(&n, &req(Some(&net), "bob")).is_ok());
+    }
+
+    /// The inviting side refuses such a pair, and so does the one who joins, unless its owner names the other.
+    #[test]
+    fn an_inviter_with_a_name_like_one_here_is_taken_only_by_name() {
+        let ask = |j: &Node, inv: &str, alike: &str| {
+            let arg = if alike.is_empty() { inv.to_string() } else { format!("{inv}|lookalike={alike}") };
+            let plan = join_prepare(j, &signed(j, "join", &arg, json!({ "invite": inv, "lookalike": alike })))?;
+            join_finish(j, plan, Outcome::Unreachable("test".into()))
+        };
+        let on = |names: &[&str]| node_on([7u8; 32], names);
+        let seq = |j: &Node| j.members.read().unwrap().seq;
+        for (mine, theirs) in [("moss", "m0ss"), ("moss.", "m0ss.x"), ("moss", "m0ss.tests"), ("moss", "m0ss."), ("n.bob", "n-bob")] {
+            let (a, j) = (on(&[theirs]), on(&[mine]));
+            let inv = week(&a, "guest");
+            for alike in ["", "fern", mine] {
+                let e = ask(&j, &inv, alike).unwrap_err();
+                assert!(e.status == 409 && e.message.contains(&format!("from {theirs}, which looks like {mine}, which is here already"))
+                        && e.message.ends_with(&format!("--lookalike {theirs}")), "{}", e.message);
+            }
+            assert_eq!(seq(&j), 1, "nothing was changed");
+            ask(&j, &inv, theirs).unwrap();
+            // Both are here now: that goes on working, and the same computer can join again without the word.
+            ask(&j, &week(&a, "guest"), "").unwrap();
+            ask(&j, &week(&on(&["fern"]), "other"), "").unwrap();
+        }
+        // On a new computer the name it gets counts. No node of ours makes such an invite.
+        let a = on(&["fern"]);
+        let mut made = read_invite(&week(&a, "moss"), now_millis()).unwrap();
+        made.node.names = vec!["m0ss".into()];
+        let e = ask(&on(&[]), &encode_invite(&made, &a), "").unwrap_err();
+        assert!(e.message.contains("from m0ss, which looks like moss, the name you would get"), "{}", e.message);
+        // The word is part of what the owner signs.
+        let (a, j) = (on(&["m0ss"]), on(&["moss"]));
+        let inv = week(&a, "guest");
+        assert_eq!(join_prepare(&j, &signed(&j, "join", &inv, json!({ "invite": inv, "lookalike": "m0ss" }))).err().unwrap().status, 401);
+        // One family of names passes, and is said.
+        let v = ask(&on(&["moss"]), &week(&on(&["moss.tests"]), "guest"), "").unwrap();
+        assert_eq!(v["related"], json!([["moss.tests", "moss"]]));
+        let v = ask(&on(&["moss"]), &week(&on(&["moss."]), "guest"), "").unwrap();
+        assert_eq!(v["related"], json!([["moss.", "moss"]]), "it can bring moss.tests later");
+        // Where only the sessions have a name, the inviting side refuses as well.
+        assert!(issue(&on(&["moss."]), "m0ss", "", "", 0, "").unwrap_err().message.contains("m0ss looks like moss."));
+        assert_eq!(ask(&on(&["moss"]), &week(&on(&["mossy"]), "guest"), "").unwrap()["related"], json!([]));
+    }
+
+    /// Between an invite and its use somebody else can get a name like the invited one.
+    #[test]
+    fn an_invite_is_looked_at_again_when_it_is_used() {
+        let gets = |a: &Node, name: &str| edit_trust(a, |list, me, _| {
+            list.nodes.iter_mut().find(|n| n.key == me).unwrap().names.push(name.into());
+            Ok(())
+        }).unwrap();
+        let (a, j) = (node_on([7u8; 32], &["alice"]), node_on([7u8; 32], &[]));
+        let (inv, again) = (make(&a, "m0ss", ""), make(&a, "fern", ""));
+        assert_eq!(answer(&a, &j, &reply_of(&j, &again, "fern"))["ok"], true);
+        gets(&a, "moss");
+        let reply = reply_of(&j, &inv, "m0ss");
+        let v = answer(&a, &j, &reply);
+        let said = v["error"].as_str().unwrap();
+        assert!(said.contains("ask for an invite for another name") && !said.contains("moss"), "{v}");
+        let e = accept(&a, &signed(&a, "accept", &reply, json!({ "reply": reply }))).unwrap_err();
+        assert!(e.message.contains("m0ss looks like moss"), "{}", e.message);
+        assert!(!a.members.read().unwrap().node_by_key(&j.seed.public()).unwrap().covers("m0ss"));
+        // Who joined before is not looked at again.
+        gets(&a, "fem");
+        assert_eq!(answer(&a, &j, &reply_of(&j, &again, "fern"))["ok"], true);
+    }
+
+    /// Neither name was on the trust file yet, so both invites were made, and both could join.
+    #[test]
+    fn two_open_invites_are_never_for_names_that_look_alike() {
+        let n = node_on([7u8; 32], &["alice"]);
+        let ask = |name: &str| issue(&n, name, "", "alice", 0, "").map(|_| ()).map_err(|e| (e.status, e.message));
+        ask("moss").unwrap();
+        for (name, why) in [("m0ss", "m0ss looks like moss,"), ("MO5S", "looks like moss,"), ("moss.tests", "a session of moss"),
+                            ("m0ss.tests", "a session of moss"), ("fern,m0ss", "m0ss looks like moss,")] {
+            let (status, said) = ask(name).unwrap_err();
+            assert!(status == 409 && said.contains(why) && said.ends_with("currents invite revoke moss"), "{name}: {said}");
+        }
+        // Nothing of a refused one stays: fern is free. The order makes no difference either.
+        ask("fern.tests").unwrap();
+        let (_, said) = ask("fern").unwrap_err();
+        assert!(said.contains("fern.tests looks like a session of fern") && said.ends_with("revoke fern.tests"), "{said}");
+        // Again for the same agent, and for one that only begins alike.
+        for name in ["moss", "Moss", "mossy"] { ask(name).unwrap(); }
+        // A cancelled or expired one is in nobody's way.
+        revoke(&n, &signed(&n, "revoke", "moss", json!({ "name": "moss" }))).unwrap();
+        ask("m0ss").unwrap();
+        n.store.conn().execute("UPDATE join_invites SET exp = 1 WHERE name = 'm0ss'", []).unwrap();
+        ask("moss").unwrap();
+        // Two asked for at once: one of them is made.
+        let made = std::thread::scope(|s| {
+            let both = ["heron", "her0n"].map(|name| { let n = &n; s.spawn(move || issue(n, name, "", "alice", 0, "").is_ok()) });
+            both.into_iter().map(|t| t.join().unwrap()).filter(|ok| *ok).count()
+        });
+        assert_eq!(made, 1);
     }
 
     #[test]

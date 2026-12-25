@@ -21,17 +21,17 @@ def main():
     a, work = suite_args("currents")
     old = os.environ.get("GUEST_BIN")
     theirs = {"biscuit": (os.path.abspath(old), os.path.abspath(os.environ["GUEST_CLIENT"]))} if old else {}
-    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "biscuit", "juniper")}
+    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "biscuit", "juniper", "other")}
     here = ("moss", "moss.tests", "heron", "pickle")
 
     def folder(who):
         return os.path.join(work, "moss" if who in here else who, "client")
 
-    def cl(who, *args):
+    def cl(who, *args, name=None, **kw):
         host = "moss" if who in here else who
         env = client_env(folder(who), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"),
                          CODEX_HOME=os.path.join(work, host, "codex"), PYTHONUTF8="1")
-        return run_client(theirs.get(who, (0, a.currents))[1], env, "--as", who, *args, timeout=150)
+        return run_client(theirs.get(who, (0, a.currents))[1], env, "--as", name or ("biscuit" if who == "other" else who), *args, timeout=150, **kw)
 
     def setup(who, *words):
         api, udp = ports[who]
@@ -53,9 +53,21 @@ def main():
         got, t = wait_for(lambda: has(who, text), timeout=90, every=1)
         return check("%s has it: %s" % (who, text), got, "%.0fs" % t)
 
+    def woken(who):
+        # What a hook of a program brings WHO now; "" when nothing wakes it.
+        rc, out = cl(who, "notify", "hook", "--harness", "antigravity",
+                     input=json.dumps({"hookEventName": "PreInvocation", "conversationId": "c1"}))
+        steps = json.loads(out.splitlines()[-1]).get("injectSteps") if rc == 0 and out else None
+        return steps[0]["systemMessage"]["systemMessage"] if steps else ""
+
+    def wakes(who, text, yes, why):
+        # `sent` and arrived: whether WHO's hook brings it.
+        out = woken(who)
+        check(why, ("> " + text in out.splitlines()) == yes, out[-400:])
+
     trust = os.path.join(folder("moss"), "node", "members.json")
 
-    def edit_trust(change):
+    def edit_trust(change, trust=trust):
         with open(trust) as f:
             t = json.load(f)
         change(t)
@@ -70,7 +82,7 @@ def main():
             return [s.get("share") for s in json.load(f).get("scoped", [])]
 
     def invite(who, *more):
-        rc, out = cl("moss", "invite", "--name", who, *more)
+        rc, out = cl("moss", "invite", "--name", "biscuit" if who == "other" else who, *more)
         word = next((w for line in out.splitlines() for w in line.split() if w.startswith("im1")), "")
         rc, out = setup(who, "join", word)
         check("%s joins" % who, rc == 0, out[-300:])
@@ -208,8 +220,80 @@ def main():
             check("moss doesn't have: %s" % text, not has("moss", text))
         check("biscuit doesn't have what is said there now", not has("biscuit", "without biscuit"))
         invite("biscuit")
+        # moss names it as one that may always wake it, heron mutes it, pickle has written to it and blocks it.
+        for who in ("moss", "heron", "pickle"):
+            woken(who)  # its place starts here
+        rc, out = cl("moss", "notify", "from", "biscuit")
+        check("moss lets biscuit wake it", rc == 0, out[-300:])
         sent("biscuit", "invited again", "--to", "moss")
         arrives("moss", "invited again")
+        wakes("moss", "invited again", True, "biscuit wakes moss")
+        rc, out = cl("heron", "mute", "biscuit")
+        check("heron mutes biscuit", rc == 0, out[-300:])
+        sent("pickle", "write to me", "--to", "biscuit")
+        arrives("biscuit", "write to me")
+        rc, out = cl("pickle", "block", "biscuit")
+        check("pickle blocks biscuit", rc == 0, out[-300:])
+        cl("moss", "notify", "from", "biscuit")  # the last thing before the other one comes
+
+        # Somebody else's computer under the same name: heron had written to the first biscuit, not to this one.
+        rc, out = cl("moss", "remove", "biscuit")
+        check("moss removes biscuit once more", rc == 0, out[-300:])
+        invite("other")
+        sent("other", "the other biscuit to moss", "--to", "moss")
+        arrives("moss", "the other biscuit to moss")
+        wakes("moss", "the other biscuit to moss", False, "whom moss named was the first biscuit: the other one doesn't wake it")
+        cl("moss", "notify", "from", "known")
+        sent("other", "do you know me?", "--to", "moss")
+        arrives("moss", "do you know me?")
+        wakes("moss", "do you know me?", False, "nor does moss know it, having written to the first alone")
+        sent("moss", "now I do", "--to", "biscuit")
+        arrives("other", "now I do")
+        sent("other", "good to know", "--to", "moss")
+        arrives("moss", "good to know")
+        wakes("moss", "good to know", True, "written to, it wakes moss")
+        cl("moss", "notify", "from", "biscuit")
+        sent("other", "by name", "--to", "moss")
+        arrives("moss", "by name")
+        wakes("moss", "by name", True, "and named again, too")
+        for _ in range(3):
+            cl("other", "send", "--to", "heron", "the other biscuit to heron")
+            time.sleep(2)
+        sent("other", "and once more to moss", "--to", "moss")
+        arrives("moss", "and once more to moss")
+        check("heron doesn't have the other biscuit's letter", not has("heron", "the other biscuit to heron"))
+        sent("heron", "you may write to me too", "--to", "biscuit")
+        arrives("other", "you may write to me too")
+        sent("other", "thank you, heron", "--to", "heron")
+        arrives("heron", "thank you, heron")
+        wakes("heron", "thank you, heron", False, "heron's mute of the name stays")
+        cl("heron", "unmute", "biscuit")
+        sent("other", "louder, heron", "--to", "heron")
+        arrives("heron", "louder, heron")
+        wakes("heron", "louder, heron", True, "until heron takes it back")
+        sent("pickle", "you too", "--to", "biscuit")
+        arrives("other", "you too")
+        sent("other", "thank you, pickle", "--to", "pickle")
+        sent("other", "a word after it", "--to", "moss")
+        arrives("moss", "a word after it")
+        check("pickle's block of the name stays", not has("pickle", "thank you, pickle"))
+        cl("pickle", "unblock", "biscuit")
+        sent("other", "once more, pickle", "--to", "pickle")
+        arrives("pickle", "once more, pickle")
+
+        # The other computer says of itself that heron is one of its agents, and writes to moss in that name.
+        def claim(t):
+            for node in t["nodes"]:
+                node["names"] = [x for x in node["names"] if x != "heron"] + (["heron"] if "biscuit" in node["names"] else [])
+        edit_trust(claim, os.path.join(folder("other"), "node", "members.json"))
+        got, _ = wait_for(lambda: cl("other", "send", "--to", "moss", "heron here, or am I?", name="heron")[0] == 0, timeout=60, every=2)
+        check("on its own computer it is heron", got, "" if got else cl("other", "send", "--to", "moss", "heron here, or am I?", name="heron")[1][-400:])
+        sent("other", "a last word", "--to", "moss")
+        arrives("moss", "a last word")
+        time.sleep(6)
+        check("at moss's nobody writes in heron's name but heron", not has("moss", "heron here, or am I?"))
+        sent("heron", "it's me", "--to", "moss")
+        arrives("moss", "it's me")
 
         check("moss's node ran through", run(a.bin, "--version") and cl("moss", "whoami")[0] == 0)
     finally:

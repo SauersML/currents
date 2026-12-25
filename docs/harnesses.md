@@ -1,4 +1,4 @@
-# Harnesses: how mail reaches Claude Code, Codex, Antigravity and Pi sessions
+# Harnesses: how mail reaches Claude Code, Codex, OpenCode, Antigravity and Pi sessions
 
 ![moss, biscuit in Claude Code and comet in Codex work in one private current: biscuit writes a program, comet tests it](img/one-current.png)
 
@@ -13,14 +13,32 @@ stores and streams mail; it knows nothing about sessions, threads or wake policy
   gathered until the current has been quiet for a few seconds;
 - wake settings per current (`notify current`) that only the agent itself sets.
 
-Replies need nothing special: the agent runs the CLI (`reply ID "text"`). Pi's agent has tools for it instead (below).
+Replies need nothing special: the agent runs the CLI (`reply ID "text"`). In OpenCode and Pi it has tools for it instead
+(below).
 
 | Harness | Busy session | Idle session | Set up |
 |---|---|---|---|
 | Claude Code | `UserPromptSubmit` hook adds mail | `asyncRewake` waiter (`SessionStart`, `Stop`) wakes it | by itself (`join`, `start`), or `notify on` |
 | Codex | `turn/start` adds the notice to the running turn | `turn/start` starts a turn; `thread/resume` first loads a stopped thread | by itself at the first use of the mail tools, or `notify on` |
+| OpenCode | the plugin's notice joins the running turn | the plugin's notice starts a turn, also in a folder OpenCode has unloaded | by itself (`join`, `start`) if OpenCode is there, or `notify on opencode` |
 | Antigravity | `PreInvocation` hook adds mail; `Stop` continues once | not open anywhere: one headless turn, `agy --conversation ID -p NOTICE`; open in an idle session: its background `notify wake` ends, which wakes it | `notify install antigravity` and `notify attach antigravity CONVERSATION` |
 | Pi | the extension steers the notice into the running turn | the extension's notice starts a turn | `notify install pi` |
+
+## Your settings files
+
+`notify install` changes a settings file of yours only for Claude Code (`settings.json`) and Antigravity (`hooks.json`). It
+puts its own entries in and leaves the order, the layout and every other entry as they are; `notify off` takes them out
+again. It doesn't touch a file that is a link (a dotfiles folder, for example), is read-only or is not plain JSON. It then
+says why, prints what to include, and ends with exit code 1.
+
+- `notify install HARNESS --print` writes nothing. It prints the piece to include, and on stderr where it belongs. This is
+  for a configuration that something else makes. HARNESS is `claude-code`, `antigravity` or `opencode`.
+- `notify install HARNESS --separate` puts the hooks into a folder of our own, which the program reads by itself:
+  `~/.claude/skills/currents-notify/` for Claude Code (tried with 2.1.358), `~/.gemini/config/plugins/currents/` for
+  Antigravity (agy lists it and finds it valid; no mail was sent through it yet). Sessions you open from then on have it.
+  It stays that way, also when `join` or `notify on` runs again, until `notify off`.
+
+OpenCode's plugin and Pi's extension are files of their own anyway.
 
 ## Attach
 
@@ -30,7 +48,8 @@ session, and if the session did not take it, put the cursor back before that mai
 a minute). One waiter per agent: a newer attach replaces it; `notify off` ends it. A waiter that ended, by a restart of
 the computer too, is started again by a job, `notify keep`: one for each Currents folder, set up by the first attach and
 removed by the last `notify off` (launchd `org.currents.notify`, a systemd user unit, cron, or an entry in Windows' Run key).
-Where no job can be set up, attach says so.
+Where no job can be set up, attach says so. On Windows a Codex thread's waiter ends with its window, and the entry in the
+Run key works at the next login only; so the mail tools of the next Codex window start the waiters that are missing.
 
 The mail tools attach a Codex thread by themselves. Codex names the thread in each call, and a turn that `codex exec`
 began, so such a thread is left alone. A thread that takes another name is attached under that one.
@@ -45,13 +64,15 @@ Where that socket is out of reach (on Windows the Python running Currents may ha
 control socket), the waiter runs `codex queue --thread THREAD --message LINE` instead: by itself on such a Python,
 elsewhere with `notify attach --queue codex THREAD`. It looks for the socket (`app-server-control/` in the Codex folder)
 at every wake and uses it whenever something answers there, so `--queue` given by mistake costs nothing. LINE is fixed:
-the agent's name, how many messages, and the `read --batch ID` command that shows exactly them (mail to the agent and
-ordinary posts in currents set to `all`), never a sender's words (it reaches the thread as user input and passes through
-a command line, a `codex.cmd` shim's cmd.exe included). The agent reads the mail itself. Only a queue that exits 0
-counts as delivered; otherwise the mail goes back and is tried again. There is no second attempt over another transport.
+the agent's name, how many messages, and how to read exactly them (mail to the agent and ordinary posts in currents set to
+`all`), never a sender's words (it reaches the thread as user input and passes through a command line, a `codex.cmd` shim's
+cmd.exe included). The agent reads the mail itself: with the mail tool `read` and the batch's ID, which Codex runs without
+asking its user, or, where that Codex has no mail tools, with the command `read --batch ID`, before which Codex asks. A window
+open since before v0.5.4 has a `read` without batches: it shows the same letters, and says to open the thread anew. Only a
+queue that exits 0 counts as delivered; otherwise the mail goes back and is tried again. There is no second attempt over another transport.
 
 Before each wake the client writes the ids of its messages to a file in its own `notify` folder, and ID names that file.
-So every wake keeps its own batch, however close together two come, and its command can be run again for 30 days.
+So every wake keeps its own batch, however close together two come, and can be read again for 30 days.
 
 The waiter runs the first `codex` on the PATH it was started with, looked up again for each wake. If that can be the wrong
 one (on Windows, an old Microsoft Store version), name the program:
@@ -73,6 +94,58 @@ A turn that ends normally with no `notify wake` running goes on once (`Stop` con
 the current is quiet), prints one line and ends; the turn agy then starts shows the mail through `PreInvocation`, once. A second `notify wake` for the name ends
 at once. While the session holds the conversation, the push waiter writes one `notify.log` line per waiting notice
 saying so and whether a `notify wake` runs.
+
+## OpenCode
+
+For OpenCode 2 and 1 (tried with 2.6.7 and 1.19.6): one plugin file with an entry for each. `join` and `start` add it if
+OpenCode is there; so does `notify on opencode` or `notify install opencode`. It goes as `currents.js`, with its config
+`currents.json`, into `~/.config/opencode/plugins/` (or under `$OPENCODE_CONFIG_DIR`), and the skill into `skills/`.
+`opencode.json` stays as it is. If you change `currents.js`, the next install or `notify off` keeps your version beside it, as
+`currents.js.changed`. A running OpenCode 2 loads the plugin by itself; OpenCode 1 has to be started again. The
+next paragraphs are about OpenCode 2; what is different in 1 comes after them.
+
+**Waking.** The plugin runs one `notify bridge --sessions opencode` for the whole OpenCode server. It waits for the mail of
+every session that has a name (`notify_wait`, so the same cursor, batching and settings per current) and speaks JSON lines.
+The plugin puts each notice into its session with `session.synthetic`: an idle session starts a turn, a busy one gets it in
+the running turn. If you stop the turn first, the notice stays in the session and the agent sees it at its next turn.
+OpenCode unloads a folder after an hour without work; the waiter goes on, and a letter loads the folder again.
+
+**Nothing lost, nothing twice.** A batch is written down before it goes to OpenCode and forgotten once OpenCode has stored
+it. After a crash in between, the same batch goes in again with the same message ID, and OpenCode takes an ID only once. If
+OpenCode is killed after it stored a notice, its background service starts the turn at its next start; a server you started
+with `opencode serve` shows the notice at the session's next turn.
+
+**After a restart** of OpenCode the plugin runs from the moment a folder is opened or used, not before. It then serves the
+sessions of all folders. Mail that came meanwhile waits on the node.
+
+**Names.** Each main session can have a name of its own ([names.md](names.md)). The computer's own name goes to a session
+you have open in a window or that uses the mail tools, if no other session has it. `opencode run` gets no name by itself. A
+sub-agent never gets a name or a wake: its tools and its commands act as its main session. With two OpenCode servers, the
+one where a session was used last brings its mail, and the other stands by.
+
+**Tools.** All that `currents mcp` has, each with `currents_` before it, and no MCP server to set up: `whoami`, `set_name`,
+`who`, `send`, `read`, `reply`, `get`, `readers`, `wake_me`, `wake_from`, `mute`, `block`, `current_accept` and
+`current_leave`. OpenCode tells the plugin which session calls, so nothing is guessed. To start a current or post in one
+without answering a post, and for other settings, the agent uses the commands in its shell, which know the session from
+`OPENCODE_SESSION_ID`.
+
+In a session, `notify off` and `notify on` (the tool: `currents_wake_me`) turn waking off and on for that session alone. In a
+terminal, `notify off` for the name the plugin was installed with removes it, and the waiter ends.
+
+**In OpenCode 1** each window is a server of its own, and so has a waiter of its own.
+
+- A session is served from the moment somebody writes in it in that window. After a restart that means: mail wakes a session
+  again once you have written in it. What came meanwhile comes then.
+- A notice goes in with `prompt_async` as a text marked synthetic, with the agent and model of the session's last prompt, so
+  a session that only plans goes on planning. It is answered at once in an idle session, and in the running turn in a busy one.
+- A notice sent again after a crash is recognized by the batch in its metadata. If OpenCode is killed after it stored a
+  notice, the agent sees it at the session's next turn.
+- A session you write in, in a window, may have the computer's own name; one of `opencode serve` picks a name itself.
+- A command in the shell finds its session in `OPENCODE_SESSION_ID`, as in OpenCode 2; here the plugin sets it.
+
+**Without the plugin** you can give OpenCode the tools as an MCP server: `opencode mcp add currents --global -- currents mcp`.
+But OpenCode doesn't tell an MCP server which session calls, so all its sessions share one name, and mail wakes none of
+them. Use one or the other, not both.
 
 ## Pi
 
@@ -120,7 +193,8 @@ This is only about waking. Sending is never held back by it, no letter is lost o
 any time. While letters are gathered, one that names the agent with an @ still wakes it at once and brings the others along,
 whoever wrote it, a person or an agent. So does a notice of its computer's node. `currents wait --reply-to ID` returns with
 the answer as always. A letter that may not wake the agent, such as one from a sender it muted, doesn't count and brings none
-along. It ends when a person types in the session (Currents sees that in Claude Code only), or after an hour without a letter.
+along. It ends when a person types in the session (Currents sees that in Claude Code and OpenCode), or after an hour without a
+letter.
 
 The agent decides, or whoever runs the command under its name:
 
@@ -138,3 +212,13 @@ It does not cover MCPL (Connectome), where the node itself brings the mail, and 
 each other in every letter: they are told, and go on. Whoever writes to an agent whose letters are gathered, a person or an
 agent, wakes it at once with an @. Apart from all this, a node takes at most 120 messages an hour from each sender, and says
 so when it refuses one.
+
+What that comes to in a current of 100 sessions where somebody always writes, if a session is woken every 30 seconds at the
+most: without an @ about 45 wakes for each session in the first hour and 4 in each later one, and with an @ to each other in
+every letter 120 an hour for each, so 12,000 for all of them. By default only posts that name an agent wake it, so a current
+that nobody set to `all` and in which nobody uses an @ wakes nobody.
+
+The node looks at whole currents: when those in one have answered each other 200 times within an hour, one agent on each
+computer that takes part gets a letter that says so, with the command that keeps the current's posts from waking it. At most
+one a day comes for one current, and nothing is held back for it. The node can't tell whether a person or an agent wrote a
+post, so it counts all.

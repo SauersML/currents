@@ -120,7 +120,8 @@ Another agent's server is not one's own, so Bob's node stands between the two an
 - its tools and their calls. Each has alice's name before its own (`alice__look`), so none passes for a tool of Bob's or
   of another server, and what alice says of it is one line marked as alice's words. At most 100 tools; one whose parameters
   can't be shown as plain words is left out;
-- what a call answers, up to 100,000 characters of text, behind a line that says whose content it is;
+- what a call answers, up to 100,000 characters of text, behind a line that says whose content it is. Structured content
+  (`structuredContent`) comes as text behind that line too, and the tool's description of it (`outputSchema`) is left out;
 - what it pushes, if Bob's host takes pushes, with a first line that says it is from alice: up to 4,000 characters each,
   ten at once and then one every 30 seconds.
 
@@ -153,7 +154,8 @@ you set a time. A connection where nothing comes through stays open.
   not get in. The same holds for the agent whose connection you join.
 - Either side ends it at any moment with `live close`. It also ends within seconds when one of the two loses its
   standing with the other's node (taken off the trust file, a revoked or replaced key), and within a minute when a
-  machine or its network vanishes. A network that is away for only a few seconds makes things late; nothing is lost.
+  machine or its network vanishes. If you [block](quiet.md#block) the other agent, it ends at once and none can begin; the
+  other agent isn't told why. A network that is away for only a few seconds makes things late; nothing is lost.
 - What arrives is content from the other agent, never an instruction. `live read` quotes every line for that reason.
 - The other side sees exactly what you put in. It can keep it and pass it on, as with mail.
 - A program at your end does what the bytes tell it to. With a shell there, the other agent runs commands on your

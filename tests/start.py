@@ -14,7 +14,10 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
+import threading
+import time
 
 from two_nodes import check, client_env, client_module, free_port, report, run, run_client, suite_args, wait_for
 
@@ -46,6 +49,11 @@ def main():
         files = [path("a", "node", n) for n in ("config.json", "members.json", "node.seed", "node.pid")]
         files += [path("a", "identities", n) for n in sorted(os.listdir(path("a", "identities")))]
         return {p: open(p, "rb").read() for p in files}
+
+    def answers(port):
+        with socket.socket() as s:
+            s.settimeout(2)
+            return s.connect_ex(("127.0.0.1", port)) == 0
 
     def stop(host):
         try:
@@ -97,6 +105,33 @@ def main():
         got, t = reads("b", "hello")
         check("and hers reaches bob", rc == 0 and got, "%.1fs %s" % (t, out))
 
+        # alice's node restarts in the middle of a command: it waits for the node, and the letter goes once.
+        def meanwhile(*args):
+            stop("a")
+            wait_for(lambda: not answers(ports["a"][0]))
+            # In the node's place a program that ends after 3 s, as the old node does in a restart.
+            old, got = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3)"]), []
+            with open(path("a", "node", "node.pid"), "w") as f:
+                f.write("%d\n" % old.pid)
+            t = threading.Thread(target=lambda: got.append(cl("a", *args)))
+            t.start()
+            old.wait()
+            time.sleep(1)
+            waited = not got
+            with open(path("a", "node", "node.log"), "ab") as log:
+                p = subprocess.Popen([a.bin, "run", path("a", "node", "config.json")], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            with open(path("a", "node", "node.pid"), "w") as f:
+                f.write("%d\n" % p.pid)
+            t.join()
+            return waited, got[0][0], got[0][1]
+        waited, rc, out = meanwhile("send", "--to", "bob", "sent in a restart")
+        got, t = reads("b", "sent in a restart")
+        there = cl("b", "read", "--to-me", "--latest", "20")[1].splitlines().count("> sent in a restart")
+        check("send waits for a node that restarts, and the letter goes once", waited and rc == 0 and got and there == 1,
+              "%s %d %d %s" % (waited, rc, there, out))
+        waited, rc, out = meanwhile("read", "--to-me", "--latest", "20")
+        check("so does read", waited and rc == 0 and "> hi" in out.splitlines(), "%s %d %s" % (waited, rc, out[-300:]))
+
         rc, out = cl("a", "invite", "--name", "zoe")
         spare = next((line for line in out.splitlines() if line.startswith("im1")), "")
 
@@ -142,6 +177,9 @@ def main():
         says = "It may be restarting; if it stays away, start it with: currents-node run " + path("a", "node", "config.json")
         check("any command says how to start a node that is not running", wait_for(lambda: says in cl("a", "who")[1])[0])
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
+        began = time.monotonic()
+        cl("a", "who")
+        check("without waiting for one that is off", time.monotonic() - began < 8, "%.1fs" % (time.monotonic() - began))
         check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
               and "currents-node run " + path("a", "node", "config.json") in out, out)
         check("and nothing on that computer has changed", state() == before)

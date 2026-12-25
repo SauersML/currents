@@ -6,7 +6,7 @@
 //! nodes speak LIVE_ALPN, one QUIC connection for each live connection, so a stream shares no flow control, no lock and
 //! no store write with mail: a short handshake (`Ask`, `Offer`, `Join`, welcome), then the bytes. Both agents' own keys
 //! sign the handshake (`Terms`): being a node that certifies an agent is not enough to speak as it here. Both agents'
-//! standing is checked again whenever trust changes. Nothing that passes is stored, and a node that restarts ends its
+//! standing is checked again whenever trust changes, and a block ends the connections with whom it is for. Nothing that passes is stored, and a node that restarts ends its
 //! connections; of one that is to last over breaks it keeps whom it is with (`Times`).
 
 pub mod friend;
@@ -576,6 +576,7 @@ impl LiveProto {
         let ask: Ask = read_head(&mut recv).await?;
         ensure!(ask.network == self.node.members.read().unwrap().network, "different network");
         let Some(end) = self.open_to(&ask, &peer) else { return write_head(&mut send, &Offer::No).await.map(|_| false) };
+        if blocks(&self.node, &end.who.name, &end.other, Some(peer)).await { return write_head(&mut send, &Offer::No).await.map(|_| false) }
         let nonce = nonce();
         let mut terms = Terms { ask: &ask, nodes: [fmt_key(&self.node.me()), fmt_key(&peer)], reads: end.puts, writes: end.gets, until: end.until(), nonce: &nonce };
         let sig = sign(&self.node, &end.who, &terms.bytes("opener"))?;
@@ -668,14 +669,17 @@ fn join_here(node: &Node, who: &Caller, opener: &str, name: &str, keys: &[Public
 
 /// Joins WHO to OPENER's connection NAME at whichever home of the opener, as the agent with one of KEYS, has it open:
 /// the line, and what WHO may do.
-async fn dial(node: &Node, who: &Caller, opener: &str, name: &str, keys: &[PublicKey], until: i64) -> Result<(Line, bool, bool), ApiError> {
-    if let Some(joined) = join_here(node, who, opener, name, keys, until) { return Ok(joined) }
+async fn dial(node: &Arc<Node>, who: &Caller, opener: &str, name: &str, keys: &[PublicKey], until: i64) -> Result<(Line, bool, bool), ApiError> {
+    if !blocks(node, opener, &who.name, Some(node.me())).await {
+        if let Some(joined) = join_here(node, who, opener, name, keys, until) { return Ok(joined) }
+    }
     let homes: Vec<PublicKey> = node.agents().into_iter().filter(|a| same(&a.name, opener) && keys.contains(&a.key))
         .flat_map(|a| a.homes).filter(|h| *h != node.me()).collect();
     let Some(dialer) = node.dialer.lock().unwrap().clone() else { return Err(ApiError::new(503, "the network is not up yet")) };
     let ask = Ask { network: node.members.read().unwrap().network.clone(), who: who.name.clone(), opener: opener.into(), name: name.into(), nonce: nonce() };
     let mut why = None;
     for home in homes {
+        if blocks(node, &who.name, opener, Some(home)).await { continue }
         match timeout(DIAL_WAIT, ask_at(node, &dialer, &home, who, &ask, keys, until)).await {
             Ok(Ok(Some(joined))) => return Ok(joined),
             Ok(Ok(None)) => {}
@@ -704,6 +708,17 @@ async fn say_end(program: &mut Program, why: &str, code: u32) {
     }).await;
 }
 
+/// Whether the agent ONE here blocks OTHER as it is on the node AT, or (None) wherever it is.
+async fn blocks(node: &Arc<Node>, one: &str, other: &str, at: Option<PublicKey>) -> bool {
+    let (one, other) = (one.to_string(), other.to_string());
+    blocking(node, move |n| Ok(at.map_or_else(|| n.blocks_all(&one, &other), |at| n.blocks_at(&one, &other, &at)))).await.unwrap_or(false)
+}
+
+/// What an agent hears that blocks the other one. The other hears only that the connection ended or is not open.
+fn blocked(other: &str) -> String {
+    format!("you have blocked {other}; `currents notify limits` shows what you have set")
+}
+
 const TIME_UP: &str = "the time set for it is over";
 const REFUSED: &str = "one of the two agents is no longer accepted here";
 
@@ -722,13 +737,16 @@ fn told(code: u32, other: &str) -> (String, u32) {
 /// the time that one of them set is over.
 async fn carry(mut program: Program, mut line: Line, seat: Seat) {
     let (end, far) = (&seat.end, line.far);
-    let mut trust = seat.node.trust.subscribe();
+    let (mut trust, mut new_block) = (seat.node.trust.subscribe(), seat.node.blocks.subscribe());
     end.joined.store(true, Relaxed);
     end.until.store(line.until, Relaxed);
     let _ = end.conn.set(match &line.conn { Conn::Quic(c) => Some(c.weak_handle()), Conn::Near(..) => None });
     let hello = note(json!({ "joined": end.other, "puts": end.puts, "gets": end.gets, "until": end.until() }));
     if !seat.stands(Some(&far)) {
         return say_end(&mut program, &seat.refused(), NOT_TRUSTED).await;
+    }
+    if blocks(&seat.node, &end.who.name, &end.other, Some(far.node)).await {
+        return say_end(&mut program, &blocked(&end.other), ENDED).await; // dropping the line closes it with the same code
     }
     if program.sink.send(hello).await.is_err() {
         return;
@@ -817,6 +835,9 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                 _ = trust.changed() => if !seat.stands(Some(&far)) {
                     break (seat.refused(), NOT_TRUSTED);
                 },
+                _ = new_block.changed() => if blocks(&seat.node, &end.who.name, &end.other, Some(far.node)).await {
+                    break (blocked(&end.other), ENDED);
+                },
             }
         }
     };
@@ -826,7 +847,7 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
 
 /// The opener's side until the other agent joins. What its agent puts in meanwhile is kept for then.
 async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Line>) {
-    let mut trust = seat.node.trust.subscribe();
+    let (mut trust, mut new_block) = (seat.node.trust.subscribe(), seat.node.blocks.subscribe());
     if program.sink.send(note(json!({ "open": seat.end.id(), "to": seat.end.other, "until": seat.end.until() }))).await.is_err() {
         return;
     }
@@ -846,6 +867,10 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
             _ = seat.end.stop.notified() => (format!("{} closed it before {} joined", seat.end.who.name, seat.end.other), ENDED),
             _ = &mut expired => (TIME_UP.to_string(), OVERDUE),
             _ = &mut alone => (format!("{} did not join within a day", seat.end.other), UNJOINED),
+            _ = new_block.changed() => {
+                if !blocks(&seat.node, &seat.end.who.name, &seat.end.other, None).await { continue }
+                (blocked(&seat.end.other), ENDED)
+            }
             _ = trust.changed() => match seat.doubt() {
                 _ if !seat.stands(None) => (REFUSED.to_string(), NOT_TRUSTED),
                 Err(why) => (why, NOT_TRUSTED), // who may join has no key any more
@@ -990,6 +1015,11 @@ impl Opening {
     }
 }
 
+/// No connection with an agent that WHO blocks.
+async fn refuse_blocked(node: &Arc<Node>, who: &Caller, other: &str) -> Result<(), ApiError> {
+    if blocks(node, &who.name, other, None).await { Err(ApiError::new(409, blocked(other))) } else { Ok(()) }
+}
+
 /// The caller's new end of a connection it opens to one agent.
 async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<held::Held>>) -> Result<(Seat, oneshot::Receiver<Line>), ApiError> {
     let Opening { name, agent, puts, gets, quiet, offer, until, times } = ask;
@@ -1001,6 +1031,7 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
     if same(&other, &who.name) {
         return Err(ApiError::new(400, "a live connection needs another agent"));
     }
+    refuse_blocked(node, &who, &other).await?;
     let (keys, owed) = counting(node, &who, &format!("{}/{name}", norm(&who.name)), &other, times).await?;
     let (slot, joined) = oneshot::channel();
     let (me, holds) = (who.name.clone(), held.is_some());
@@ -1041,6 +1072,7 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
 async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, times: Times, held: Option<Arc<held::Held>>) -> Result<(Seat, Line), ApiError> {
     let (opener, name) = id.trim().split_once('/').ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
     let (opener, name) = (norm(opener), valid_name(name)?);
+    refuse_blocked(node, &who, &opener).await?;
     let (keys, _) = counting(node, &who, &format!("{opener}/{name}"), &opener, times).await?;
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {

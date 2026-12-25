@@ -15,6 +15,7 @@ pub mod members;
 pub mod node_key;
 pub mod order;
 pub mod paseto;
+pub mod people;
 pub mod current;
 pub mod sigs;
 pub mod versions;

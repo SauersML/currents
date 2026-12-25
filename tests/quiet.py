@@ -9,71 +9,91 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 from two_nodes import Network, check, report, suite_args, wait_for
 
 SYNC = 2
 
 
-def main():
-    a, work = suite_args("currents")
-    names = {"m": ["moss", "bun"], "o": ["fern"], "g": ["pickle", "gloom"]}
-    host = {n: h for h, ns in names.items() for n in ns}
-    net = Network(a.bin, work, names, SYNC, a.currents, trusts={"o": ["o", "m"], "g": ["g", "m"]})
+class Quiet:
+    """The nodes of a suite about waking and room, and what its agents do there with the client. M is the computer looked
+    at; it trusts OWN in full and every other one of NAMES as an invite does."""
 
-    def trust(trusted, seq):
-        # m's trust file; g is trusted for its own names only and may know m's agents, as an invite writes it.
-        path = net.trust("m", trusted, seq, scoped=[h for h in trusted if h == "g"])
+    def __init__(self, a, work, names, own):
+        self.client, self.work, self.names, self.own = a.currents, work, names, own
+        self.host = {n: h for h, ns in names.items() for n in ns}
+        self.net = Network(a.bin, work, names, SYNC, a.currents, trusts={h: [h, "m"] for h in names if h != "m"})
+        self.trust(list(names), 1)
+
+    def trust(self, trusted, seq):
+        # m's trust file; a guest is trusted for its own names only and may know m's agents, as an invite writes it.
+        path = self.net.trust("m", trusted, seq, scoped=[h for h in trusted if h not in ("m", self.own)])
         with open(path) as f:
             body = json.load(f)
         for s in body.get("scoped", []):
-            s["share"] = names["m"]
+            s["share"] = self.names["m"]
         with open(path + ".tmp", "w") as f:
             json.dump(body, f)
         os.replace(path + ".tmp", path)
 
-    trust(["m", "o", "g"], 1)
-
-    def cl(agent, *args, timeout=90, stdin=None):
-        p = subprocess.run([sys.executable, a.currents, "--as", agent, *args], env=net.env(host[agent]), input=stdin,
-                           capture_output=True, text=True, timeout=timeout, cwd=work)
+    def cl(self, agent, *args, timeout=90, stdin=None):
+        p = subprocess.run([sys.executable, self.client, "--as", agent, *args], env=self.net.env(self.host[agent]), input=stdin,
+                           capture_output=True, text=True, timeout=timeout, cwd=self.work)
         return p.returncode, (p.stdout + p.stderr).strip()
 
-    def mail(agent, sender):
+    def mail(self, agent, sender):
         # Looks without reading: no receipt goes out, and nothing counts as read.
-        rc, out = cl(agent, "read", "--to-me", "--from", sender, "--latest", "100", "--peek", "--json")
+        rc, out = self.cl(agent, "read", "--to-me", "--from", sender, "--latest", "100", "--peek", "--json")
         return json.loads(out) if rc == 0 else []
 
-    def send(sender, to, *texts, args=()):
+    def send(self, sender, to, *texts, args=()):
         ids = []
         for t in texts:
-            rc, out = cl(sender, "send", "--to", to, *args, t)
+            rc, out = self.cl(sender, "send", "--to", to, *args, t)
             m = re.search(r"(?:sent|posted) ([a-z2-7]{8}) ", out)
             ids.append(m[1] if rc == 0 and m else None)
         if None in ids:
             print("send: " + out[-300:], flush=True)
         return ids
 
-    def arrives(agent, sender, text, timeout=60):
-        return bool(wait_for(lambda: any(m["text"] == text for m in mail(agent, sender)), timeout=timeout, every=1)[0])
+    def arrives(self, agent, sender, text, timeout=60):
+        return bool(wait_for(lambda: any(m["text"] == text for m in self.mail(agent, sender)), timeout=timeout, every=1)[0])
 
-    def woken(agent="moss"):
+    def woken(self, agent="moss"):
         # What a hook of a program brings its agent now; "" when nothing wakes it.
-        rc, out = cl(agent, "notify", "hook", "--harness", "antigravity",
-                     stdin=json.dumps({"hookEventName": "PreInvocation", "conversationId": "c1"}))
+        rc, out = self.cl(agent, "notify", "hook", "--harness", "antigravity",
+                          stdin=json.dumps({"hookEventName": "PreInvocation", "conversationId": "c1"}))
         steps = json.loads(out.splitlines()[-1]).get("injectSteps") if rc == 0 and out else None
         return steps[0]["systemMessage"]["systemMessage"] if steps else ""
 
-    def storage(agent="moss"):
-        return {c["name"]: c for c in json.loads(cl(agent, "storage", "--json")[1])["computers"]}
+    def room(self, agent="moss"):
+        # What `storage` says; {} from a node or client that has no such command, so that the checks fail and the suite goes on.
+        rc, out = self.cl(agent, "storage", "--json")
+        return json.loads(out) if rc == 0 else {}
 
-    def files(agent, sender, text):
-        return next((m["files"] for m in mail(agent, sender) if m["text"] == text), [])
+    def storage(self):
+        # What each computer takes up, by host.
+        by_key = {c["key"]: c for c in self.room().get("computers", [])}
+        return {h: by_key.get(k, {"bytes": 0, "most": 0, "guest": None}) for h, k in self.net.pub.items()}
 
-    def data(name, size):
-        with open(os.path.join(work, name), "wb") as f:
+    def files(self, agent, sender, text):
+        return next((m["files"] for m in self.mail(agent, sender) if m["text"] == text), [])
+
+    def data(self, name, size):
+        with open(os.path.join(self.work, name), "wb") as f:
             f.write(os.urandom(size))
-        return os.path.join(work, name)
+        return os.path.join(self.work, name)
+
+
+HUMS = ["hum%d" % i for i in range(1, 5)]  # a sender may write 120 letters an hour
+
+
+def main():
+    a, work = suite_args("currents")
+    q = Quiet(a, work, {"m": ["moss", "bun"], "o": ["fern"], "g": ["pickle", "gloom", *HUMS]}, own="o")
+    net, host, trust, cl, mail, send = q.net, q.host, q.trust, q.cl, q.mail, q.send
+    arrives, woken, storage, files, data = q.arrives, q.woken, q.storage, q.files, q.data
 
     try:
         net.start()
@@ -126,6 +146,24 @@ def main():
         cl("moss", "notify", "from", "all")
         rc, out = cl("bun", "notify", "limits")
         check("each agent has rules of its own", rc == 0 and "Everybody may wake you." in out, out)
+
+        # However many letters don't wake, a hook finds the one behind them, and in the seconds it has.
+        cl("moss", "mute", "--computer", "pickle")
+        code = ("import subprocess, sys\nfor i in range(100): subprocess.run([sys.executable, *sys.argv[1:], 'hum %d' % i],"
+                " check=True, stdout=subprocess.DEVNULL)")
+        senders = [subprocess.Popen([sys.executable, "-c", code, a.currents, "--as", n, "send", "--to", "moss"],
+                                    env=net.env("g"), cwd=work) for n in HUMS]
+        check("400 letters go out", [p.wait(timeout=600) for p in senders] == [0] * len(HUMS))
+        check("they arrive", all(arrives("moss", n, "hum 99", timeout=120) and len(mail("moss", n)) == 100 for n in HUMS))
+        send("fern", "moss", "is it you who hums?")
+        check("and one that wakes, behind them", arrives("moss", "fern", "is it you who hums?"))
+        began = time.time()
+        text = woken()
+        took = time.time() - began
+        print("a hook with 400 letters that don't wake in front: %.2f s" % took, flush=True)
+        check("the hook brings it, and none of the others", "> is it you who hums?" in text and "> hum" not in text, text[-300:])
+        check("within the seconds a hook has", took < 5, took)
+        cl("moss", "unmute", "--computer", "pickle")
 
         # Block.
         rc, out = cl("moss", "block", "pickle")
@@ -188,8 +226,7 @@ def main():
         letters = len(mail("moss", "pickle"))
         before = storage()["g"]["bytes"]
         trust(["m", "o"], 2)
-        after = wait_for(lambda: next((c["bytes"] for c in json.loads(cl("moss", "storage", "--json")[1])["computers"]
-                                       if c["key"] == net.pub["g"]), 0) < before, timeout=40, every=1)[0]
+        after = wait_for(lambda: storage()["g"]["bytes"] < before, timeout=40, every=1)[0]
         check("a computer that is put out gives its room back", after)
         check("what moss had opened and its letters stay", len(mail("moss", "pickle")) == letters
               and film and cl("moss", "download", film[0]["id"], "-o", os.path.join(work, "again.bin"))[0] == 0)

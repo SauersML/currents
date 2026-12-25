@@ -53,6 +53,12 @@ pub const LIVE_TERMS: &str = "islandmail/live/v1";
 pub const SYNC_ALPN: &[u8] = b"islandmail/sync/2";
 pub const JOIN_ALPN: &[u8] = b"islandmail/join/1";
 pub const LIVE_ALPN: &[u8] = b"islandmail/live/1";
+/// Made after the new name, so they carry it.
+pub const PEOPLE_ALPN: &[u8] = b"currents/people/1";
+pub const PEOPLE_PASS: &str = "currents/people-pass/v1";
+pub const PEOPLE_CARD: &str = "currents/people-card/v1";
+pub const PEOPLE_LIST: &str = "currents/people-list/v1";
+pub const PEOPLE_LEFT: &str = "currents/people-left/v1";
 pub const GOSSIP_TOPIC: &str = "islandmail/local-trust/v2";
 pub const STORE_DB_KEY: &str = "islandmail store database key v1";
 pub const STORE_CONTENT_KEYS: &str = "islandmail store content keys v1";

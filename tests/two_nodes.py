@@ -520,7 +520,7 @@ def main():
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             tl = json.loads(ws.recv(timeout=5))
             check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "get", "currents", "current_send", "ui_consent", "receipts", "readers", "current_new", "current_accept", "current_leave",
-                                                                              "mute", "block", "wake_from",
+                                                                              "people", "mute", "block", "wake_from",
                                                                               "live", "live_open", "live_join", "live_write", "live_read", "live_wake", "live_close"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "thread", "arguments": {"thread": "t1"}}}))
             tc = json.loads(ws.recv(timeout=5))

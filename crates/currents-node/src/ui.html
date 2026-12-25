@@ -500,7 +500,8 @@ function aim(chosen) {
   if (!V || !V.c || !S.loaded || (!chosen && V.c.ta.value.trim())) return;
   const c = V.c, open = meta().kind === 'open', name = currentName(meta());
   const picked = S.replyTo && S.msgs.find(m => m.id === S.replyTo);
-  const letters = open && !S.cur.includes('/') ? S.msgs.filter(letter) : [];
+  // Of kind letters: those that only have the name of a DM or a current, and stand beside it. Nothing is posted there.
+  const letters = meta().kind === 'letters' || (open && !S.cur.includes('/')) ? S.msgs.concat(S.letter || []).filter(letter) : [];
   const m = picked || letters.filter(x => !fromNode(x)).reduce((a, b) => (a && a.seq > b.seq ? a : b), null);
   const alone = m && letter(m), all = open && !alone, dead = m ? alone && fromNode(m) : letters.length > 0;
   V.aim = { reply_to: m ? m.id : undefined, open: all };
@@ -677,14 +678,14 @@ async function openCurrent(id) {
   if (!id) return;
   const token = ++S.token;
   Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false,
-                     loaded: false, replyTo: null });
+                     loaded: false, replyTo: null, letter: null });
   showCurrent(id);
   appEl.classList.add('open'); renderList(); buildView();
   V.msgs.append(el('div', 'blank', 'Loading…'));
   try {
     const { j } = await call('/ui/api/messages?' + qs({ current: id, limit: PAGE }));
     if (token !== S.token) return;
-    V.msgs.replaceChildren(); setInfo(j.current); ingest(j.messages); S.more = !!j.more; S.loaded = true;
+    V.msgs.replaceChildren(); setInfo(j.current); ingest(j.messages); S.more = !!j.more; S.letter = j.letter || null; S.loaded = true;
     V.pinned = true; sync(); markRead();
     if (V.c && wide()) V.c.ta.focus();
   } catch (e) {

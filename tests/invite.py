@@ -408,6 +408,21 @@ def main():
             check("A's node logs the add once", f.read().count("added dora, dmitri to alice/plan for alice") == 1)
         rc, out, err = cl("a", "list")
         check("alice's client does not add them again", "dora" not in err, err[-200:])
+        # On D, somebody else has a name now that alice's is easily mistaken for.
+        d_trust = os.path.join(work, "d", "node", "members.json")
+        t = trust_of("d")
+        t["nodes"] = [n for n in t["nodes"] if "alice" not in n["names"]] + [
+            {"name": "other", "key": run(a.bin, "keygen", os.path.join(work, "other.seed")), "addrs": [], "names": ["a1ice"]}]
+        t["seq"] += 1
+        with open(d_trust, "w") as f:
+            json.dump(t, f)
+        rc, dot, err = cl("a", "invite", "--name", "dot", "--key", d_key, "--config", a_cfg)
+        rc, out, err = join("d", dot, 60, "--no-notify")
+        check("an invite from a name like one here is refused, and says how to take it",
+              rc != 0 and "from alice, which looks like a1ice" in err and "--lookalike alice" in err, (out + err)[-400:])
+        check("and alice's computer is not trusted by it", not any("alice" in n["names"] for n in trust_of("d")["nodes"]))
+        rc, out, err = join("d", dot, 60, "--no-notify", "--lookalike", "alice")
+        check("with that word the same invite works", rc == 0 and out.startswith("joined as dot"), (out + err)[-400:])
         print("sample invite (%d chars): %s" % (len(inv), inv))
         print("sample key-bound invite (%d chars): %s" % (len(kbob), kbob))
     finally:

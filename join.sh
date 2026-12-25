@@ -184,7 +184,7 @@ else
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
-    say "waiting for the computer that invited you; when many people join at once this can take a minute"
+    say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
     printf '%s\n' "$jout" >>"$LOG"
     if ! printf '%s\n' "$jout" | grep -q '^joined as '; then

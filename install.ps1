@@ -572,9 +572,10 @@ try {
     $was = "currents"
     if (-not $sums.ContainsKey("currents-node-x86_64-windows.exe") -and $sums.ContainsKey("islandmail-node-x86_64-windows.exe")) { $was = "islandmail" }
     $NodeAsset = "$was-node-x86_64-windows.exe"  # Windows on Arm runs it under x64 emulation
-    $pi = "pi-$was.ts"  # Pi's extension, in the releases that ship it
+    $pi = "pi-$was.ts"  # Pi's extension and OpenCode's plugin, in the releases that ship them
+    $opencode = "opencode-$was.js"
     $Files = @($NodeAsset, "$was.py", "requirements.txt")
-    if ($sums.ContainsKey($pi)) { $Files += $pi }
+    foreach ($f in $pi, $opencode) { if ($sums.ContainsKey($f)) { $Files += $f } }
     foreach ($f in $Files) {
         Get-ReleaseFile $f
         if (-not $sums.ContainsKey($f)) { Die "SHA256SUMS has no line for $f" }
@@ -635,6 +636,11 @@ try {
     Copy-Item (Join-Path $tmp "requirements.txt") $Share -Force
     Copy-Item (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py") -Force
     if ($sums.ContainsKey($pi)) { Copy-Item (Join-Path $tmp $pi) $Share -Force }
+    if ($sums.ContainsKey($opencode)) {  # OpenCode takes a plugin as a folder
+        $folder = Join-Path $Share "opencode-currents"
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
+        Copy-Item (Join-Path $tmp $opencode) (Join-Path $folder "index.js") -Force
+    }
     # Hooks and scripts of an install under the old name run this path.
     $oldClient = Join-Path $Share "islandmail.py"
     if (Test-Path $oldClient) { Copy-Item (Join-Path $tmp "$was.py") $oldClient -Force }

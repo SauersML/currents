@@ -121,6 +121,11 @@ def main():
             check("moss answers it by its id", rc == 0, out[-300:])
             arrives(who, "reply to " + text)
             shown("moss", thread, "reply to " + text, False)
+            key = cl("moss", "ui", "--post")[1].split("#k=")[1].split()[0]
+            st, j = ui_req("POST", net.api["a"], "/ui/api/messages", key, {"current": "mail:" + thread, "text": "page to " + text, "reply_to": m.get("id")})
+            check("and from the browser view", st == 201 and j["message"]["mode"] == "private", json.dumps(j)[:300])
+            arrives(who, "page to " + text)
+            shown("moss", thread, "page to " + text, False)
         if not old:
             check("nothing is beside the DM or the current", not [i for i in listed("moss") if i.startswith("mail:")])
     finally:

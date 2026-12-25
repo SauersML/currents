@@ -80,10 +80,16 @@ fn a_port_that_is_taken_is_told_with_its_holder() {
     c["api_listen"] = json!(a.api.to_string());
     b.write("config.json", &c);
     b.api = a.api;
-    let o = std::process::Command::new(common::NODE).args(["run", &b.at("config.json")]).env_remove("CURRENTS_RESTARTED").output().unwrap();
-    let said = String::from_utf8_lossy(&o.stderr).to_string();
-    assert!(!o.status.success());
-    let want = format!("port {} is taken by currents-node", a.api.port());
-    assert!(said.contains(&want) && said.contains(&format!("(process {}), a Currents node ({})", a.pid(), env!("CARGO_PKG_VERSION")))
-            && said.contains("--api 127.0.0.1:PORT"), "{said}");
+    let want = [format!("port {} is taken by currents-node", a.api.port()),
+                format!("(process {}), a Currents node ({})", a.pid(), env!("CARGO_PKG_VERSION")), "--api 127.0.0.1:PORT".into()];
+    // On a busy computer the program that has the port, or `lsof`, may answer later than the message waits for it.
+    let mut said = String::new();
+    for _ in 0..10 {
+        let o = std::process::Command::new(common::NODE).args(["run", &b.at("config.json")]).env_remove("CURRENTS_RESTARTED").output().unwrap();
+        assert!(!o.status.success());
+        said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(said.contains("--api 127.0.0.1:PORT"), "{said}");
+        if want.iter().all(|w| said.contains(w)) { return; }
+    }
+    panic!("{said}");
 }

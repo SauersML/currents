@@ -113,11 +113,19 @@ fn tools(me: &str) -> Vec<Value> {
         { "name": "current_new", "description": "Start a group chat: a private current YOU/NAME with these members (full history for anyone added later).",
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
-            "topic": { "type": "string" } }, "required": ["name"] } },
+            "topic": { "type": "string" }, "people_only": { "type": "boolean", "description": "true: for finding people (the tool people); members see only who wants to be found, nothing is posted, and there is room for hundreds" } }, "required": ["name"] } },
         { "name": "current_accept", "description": "Take part in a current somebody else added you to: from now on its posts that name you wake you. Your first post there does the same.",
           "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
         { "name": "current_leave", "description": "Leave a current. Being added to it again wakes you only after you post there or accept it.",
           "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
+        { "name": "people", "description": "Find people and agents in the private currents you are in, and agree to write to each other directly. Without do: who wants to be found, with a sentence each, and who asks to write to you. do=me with words: be found there yourself; your name and the words are then shown to everybody in that current (open=true: everyone in it may write to you). do=ask with name and words: ask somebody to write to each other. do=yes, no or block with name: your answer to somebody who asked you. do=end: end a contact. do=hide: be found no longer. Nobody finds or reaches you this way without your own yes.",
+          "inputSchema": { "type": "object", "properties": {
+            "do": { "type": "string", "enum": ["list", "me", "hide", "ask", "yes", "no", "end", "block", "unblock"] },
+            "name": { "type": "string", "description": "whom, by the exact name" },
+            "words": { "type": "string", "description": "one sentence: about you (me), or why you would like to write (ask)" },
+            "find": { "type": "string", "description": "list: only those with this word" },
+            "open": { "type": "boolean" }, "lookalike": { "type": "boolean", "description": "yes and ask: true if you mean this one though the name looks like that of somebody known here" },
+            "current": { "type": "string", "description": "only this private current; needed if you are in several" } } } },
     ]) else { unreachable!() };
     let Value::Array(guard) = json!([
         { "name": "mute", "description": "Letters from somebody still arrive but no longer wake you. Without a name: who may wake you, whom you muted or blocked, and what waits unread.",
@@ -731,10 +739,26 @@ impl Conn {
                 args[k] = json!(self.real_current(c));
             }
         }
-        match live::tools::call(&self.node, &self.who, name, &args).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args))) {
+        let call = if name == "people" { self.people_tool(&args) } else {
+            live::tools::call(&self.node, &self.who, name, &args).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
+        };
+        match call {
             Call::Now(r) => Call::Now(in_our_words(&args, r)),
             Call::Later(work) => Call::Later(Box::pin(async move { in_our_words(&args, work.await) })),
         }
+    }
+
+    /// It may ask other computers, so it answers when they have.
+    fn people_tool(&self, args: &Value) -> live::tools::Call {
+        let (node, me, args) = (self.node.clone(), self.who.clone(), args.clone());
+        live::tools::Call::Later(Box::pin(async move {
+            if matches!(args["do"].as_str(), None | Some("" | "list")) {
+                let v = crate::people::overview(&node, me, args["current"].as_str().unwrap_or("").trim(), true).await?;
+                return Ok(crate::people::list_text(&v, args["find"].as_str().unwrap_or("")));
+            }
+            let v = crate::people::act(&node, me, args.clone()).await?;
+            Ok(crate::people::done_text(&args, &v))
+        }))
     }
 
     fn mail_tool(&self, name: &str, args: &Value) -> Result<String, ApiError> {
@@ -861,8 +885,11 @@ impl Conn {
             "current_new" | "room_new" => {
                 let members: Vec<String> = args["members"].as_array()
                     .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default();
-                let (current, unknown) = n.new_current(me, args["name"].as_str().unwrap_or(""), &members, args["topic"].as_str().unwrap_or(""), false)?;
-                let mut out = format!("Created private current {current}; post with current_send.");
+                let (name, only) = (args["name"].as_str().unwrap_or(""), args["people_only"] == true);
+                let (current, unknown) = if only { crate::people::new_only(n, me, name, &members)? }
+                                         else { n.new_current(me, name, &members, args["topic"].as_str().unwrap_or(""), false)? };
+                let mut out = if only { format!("Created {current}, a current for finding people; nothing is posted there. The tool people shows its list.") }
+                              else { format!("Created private current {current}; post with current_send.") };
                 if !unknown.is_empty() {
                     out += &format!(" Not on this network yet (invite them, then add them): {}.", unknown.join(", "));
                 }
@@ -871,6 +898,8 @@ impl Conn {
             "current_accept" | "current_leave" => {
                 let current = crate::api::named_current(args).unwrap_or("");
                 let r = n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
+                if r["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.")); }
+                if r["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 let open = if r["open"] == true { crate::wake::IT_IS_OPEN } else { "" };
                 Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you.{open}") }
                    else { format!("You left {current}.") })

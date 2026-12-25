@@ -498,6 +498,8 @@ pub struct Store {
     wal_stuck: Mutex<(u64, Option<i64>)>,
     /// How often a key grant undid a drop (`put_grant`).
     undropped: std::sync::atomic::AtomicU64,
+    /// How often a key record of another node or identity was stored or replaced.
+    key_records: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -540,6 +542,14 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
                      UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id)), \
                     kind, meta, mentions, reply_to, received, node, \
                     EXISTS (SELECT 1 FROM late WHERE late.env_id = messages.env_id)";
+
+/// A row, and since a time was written down with it also that ("12 1790000000000").
+fn kept_since(v: &str) -> Option<(i64, i64)> {
+    match v.split_once(' ') {
+        Some((row, at)) => Some((row.parse().ok()?, at.parse().ok()?)),
+        None => Some((v.parse().ok()?, 0)),
+    }
+}
 
 /// Kinds no reader is shown: key grants, receipts (shown with the message they are for) and view consents.
 pub const HIDDEN_KINDS: [&str; 3] = ["grant", "receipt", "consent"];
@@ -937,6 +947,7 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
+        crate::people::init(&db)?;
         crate::wake::init(&db)?;
         crate::guard::init(&db)?;
         let mut free = (0..=READERS).map(|_| {
@@ -951,7 +962,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -1749,6 +1760,7 @@ impl Store {
             ON CONFLICT(node) DO UPDATE SET epoch=excluded.epoch, record=excluded.record
             WHERE excluded.epoch > node_hybrid_keys.epoch",
             params![key.node, key.epoch, record])?;
+        self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
         if changed == 0 {
             let matches = db.prepare("SELECT 1 FROM node_hybrid_keys WHERE node=? AND epoch=? AND record->>'x25519'=?
                 AND record->>'mlkem'=?")?.exists(params![key.node, key.epoch, key.x25519, key.mlkem])?;
@@ -1777,16 +1789,24 @@ impl Store {
             Some(k) => {
                 anyhow::ensure!(k == r.mlkem, "another ML-KEM key is already known for {}", r.key);
                 if bound {
-                    db.execute("UPDATE identity_kems SET record = ? WHERE key = ?", params![serde_json::to_string(r)?, r.key])?;
+                    let changed = db.execute("UPDATE identity_kems SET record = ?1 WHERE key = ?2 AND record <> ?1", params![serde_json::to_string(r)?, r.key])?;
+                    self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
                 }
                 Ok(false)
             }
             None => {
                 anyhow::ensure!(held < MAX_IDENTITY_KEMS, "this node already holds {MAX_IDENTITY_KEMS} ML-KEM key records");
-                Ok(db.execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?, ?)",
-                              params![r.key, serde_json::to_string(r)?])? > 0)
+                let changed = db.execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?, ?)",
+                                         params![r.key, serde_json::to_string(r)?])?;
+                self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
+                Ok(changed > 0)
             }
         }
+    }
+
+    /// Differs once a key record of another node or identity has changed here.
+    pub fn key_records_version(&self) -> u64 {
+        self.key_records.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The stored identity ML-KEM records of `keys` (to pass on in sync).
@@ -1871,6 +1891,21 @@ impl Store {
         certs.truncate(limit);
         revocations.truncate(limit);
         Ok((certs, revocations, more))
+    }
+
+    /// The certificates of names that `may_know` takes, at most MAX_SYNC_CERTS, and their revocations. Only those are
+    /// parsed: with hundreds of guests, each asks twice a minute.
+    pub fn trust_of(&self, may_know: impl Fn(&str) -> bool) -> Result<(Vec<currents_core::Cert>, Vec<currents_core::Revocation>)> {
+        fn rows<T: serde::de::DeserializeOwned>(db: &Connection, table: &str, may_know: &dyn Fn(&str) -> bool) -> Result<Vec<T>> {
+            let mut st = db.prepare(&format!("SELECT json->>'name', json FROM {table} ORDER BY node, key"))?;
+            let (mut rows, mut out) = (st.query([])?, Vec::new());
+            while let Some(r) = rows.next()?.filter(|_| out.len() < MAX_SYNC_CERTS) {
+                if may_know(&r.get::<_, String>(0)?) { out.push(serde_json::from_str(&r.get::<_, String>(1)?)?); }
+            }
+            Ok(out)
+        }
+        let db = self.read_trust();
+        Ok((rows(&db, "certs", &may_know)?, rows(&db, "revocations", &may_know)?))
     }
 
     /// Ok(true) when new or earlier than the one held (the earliest revocation of a (node, key) counts).
@@ -2282,6 +2317,18 @@ impl Store {
             .query_map(params![k, viewer.sub, viewer.sub, name, name, k, k, limit], current_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// The newest private letter of a thread that the viewer can see; a notice of the node only where there is nothing else.
+    pub fn last_letter(&self, thread: &str, viewer: &Caller) -> Result<Option<Row>> {
+        let (shown, mut ps) = in_thread(thread);
+        ps.extend(viewer_params(viewer));
+        ps.push(Value::Text(currents_core::wire::NOTICE_SUB.into()));
+        let env: Option<String> = self.read().prepare(&format!(
+            "SELECT env_id FROM messages WHERE {shown} AND {} AND kind = 'mail' AND mode = 'private'
+             ORDER BY sender_sub = ?, id DESC LIMIT 1", visible_sql(viewer)))?
+            .query_row(params_from_iter(ps), |r| r.get(0)).optional()?;
+        env.map(|e| self.by_env(&e, viewer)).transpose().map(Option::flatten)
     }
 
     /// Distinct senders of a thread's rows the viewer can see (an open current's participants): a sender of mail the
@@ -3010,19 +3057,113 @@ impl Store {
         Ok(rows.into_iter().filter(|(_, kind)| kinds.contains(&kind.as_str())).collect())
     }
 
-    /// The last row here when the guest's node `node` got `name`: 0 for the first node that had it. A node takes it over
-    /// from one that is `gone`; until then both have it.
-    pub fn name_since(&self, name: &str, node: &str, gone: impl Fn(&str) -> bool) -> Result<i64> {
-        let k = format!("guest_name:{name}");
-        let had: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [&k], |r| r.get(0)).optional()?;
-        let since = match had.as_deref().and_then(|v| v.split_once(' ')) {
-            Some((n, since)) if n == node || !gone(n) => return Ok(since.parse()?),
-            Some(_) => self.last_id()?,
-            None => 0,
+    /// The last row here when the computer `node` got `name` (an exact name, or a prefix ending in a dot), and when that was in
+    /// milliseconds, kept from then on: 0 for the first one that had it. One for which `along` is true has the name along with
+    /// it: then its row counts. The time is 0 where it is not known: for the first one, and from before it was written down.
+    pub fn name_since(&self, name: &str, node: &str, along: impl Fn(&str) -> bool) -> Result<(i64, i64)> {
+        use currents_core::cert::entry_covers;
+        // Whether all that `b` covers is covered by `a`.
+        let holds = |a: &str, b: &str| a == b || (a.ends_with('.') && (entry_covers(a, b) || b.starts_with(a)));
+        let k = format!("guest_name:{name} {node}");
+        // Those that had this entry or one that shares a name with it: the entry, whether it goes along, since when.
+        let mut others: Vec<(String, bool, (i64, i64))> = Vec::new();
+        let mut last = None;
+        {
+            let db = self.read();
+            // The key without a node is v0.5.3's, which kept the latest holder alone. No name has a space.
+            let mut st = db.prepare("SELECT substr(k, 12), v FROM settings WHERE k >= 'guest_name:' AND k < 'guest_name;'")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (key, v) in &rows {
+                let (entry, holder, since) = match key.split_once(' ') {
+                    Some((entry, holder)) => (entry, holder, v.as_str()),
+                    None => { let (holder, since) = v.split_once(' ').unwrap_or_default(); (key.as_str(), holder, since) }
+                };
+                let Some(since) = kept_since(since) else { continue };
+                if entry == name && holder == node { return Ok(since); }
+                if holds(entry, name) || holds(name, entry) { others.push((entry.into(), holder == node || along(holder), since)); }
+            }
+            if others.is_empty() {
+                // One that had it before this was written down.
+                let mut st = db.prepare("SELECT sender, node, MAX(id) FROM messages WHERE node != ? AND sender_sub NOT LIKE 'node:%' GROUP BY sender, node")?;
+                let rows = st.query_map([node], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+                for r in rows {
+                    let (sender, holder, id) = r?;
+                    if currents_core::keys::parse_key(&holder).is_ok() && !along(&holder) && entry_covers(name, &sender) {
+                        last = last.max(Some(id));
+                    }
+                }
+            }
+        }
+        // Whoever goes along and has all of it had it all the time since. Of a part, the latest counts.
+        let whole = others.iter().filter(|(e, along, _)| *along && holds(e, name)).map(|o| o.2).min();
+        let since = if let Some(since) = whole { since } else if others.iter().any(|o| !o.1) { (self.last_id()?, currents_core::now_millis()) } else {
+            others.iter().map(|o| o.2).max().unwrap_or((last.unwrap_or(0), 0))
         };
-        self.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
-                            params![k, format!("{node} {since}")])?;
+        self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)", params![k, format!("{} {}", since.0, since.1)])?;
         Ok(since)
+    }
+
+    /// Whom this node took by a vouch in `current` so far, each as "NAME KEY".
+    pub fn vouched_before(&self, current: &str) -> Result<HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT substr(k, length(?1) + 1) FROM settings WHERE k > ?1 AND k < ?2")?;
+        let rows = st.query_map([format!("vouched:{current} "), format!("vouched:{current}!")], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Writes down that `who` ("NAME KEY" each) were taken by a vouch in `current`.
+    pub fn keep_vouched(&self, current: &str, who: &[String]) -> Result<()> {
+        let db = self.conn();
+        for w in who {
+            db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [format!("vouched:{current} {w}")])?;
+        }
+        Ok(())
+    }
+
+    /// The posts of the agent `who` in `thread` that this node `node` wrote, from `since` on.
+    pub fn posted_by(&self, thread: &str, who: &str, node: &str, since: &str) -> Result<HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id FROM messages WHERE thread = ? AND kind = 'post' AND node = ? AND ts >= ? AND lower(sender) = ?")?;
+        let rows = st.query_map(params![thread, node, since, norm(who)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_mark(&self, key: &str) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [key])?;
+        Ok(())
+    }
+
+    pub fn has_setting(&self, key: &str) -> Result<bool> {
+        Ok(self.read().prepare_cached("SELECT 1 FROM settings WHERE k = ?")?.exists([key])?)
+    }
+
+    /// A notice that wakes nobody, and in the same step the settings `keys`, by which it is known to be told.
+    pub fn notice_once(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str, keys: &[String]) -> Result<Option<Row>> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let row = Self::notice_in(&tx, node_key, to, to_key, thread, text)?;
+        if let Some(row) = &row {
+            tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
+        }
+        for k in keys {
+            tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [k])?;
+        }
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Whether `vouched_before` covers what an older version took; `done` says that it does from now on.
+    pub fn vouched_noted(&self, done: bool) -> Result<bool> {
+        if done {
+            self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('vouched_noted', '1')", [])?;
+        }
+        Ok(self.read().prepare("SELECT 1 FROM settings WHERE k = 'vouched_noted'")?.exists([])?)
+    }
+
+    /// `name_since` as it was written down: 0 if it was not.
+    pub fn name_kept_since(&self, name: &str, node: &str) -> Result<i64> {
+        let v: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [format!("guest_name:{name} {node}")], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| kept_since(&v)).map_or(0, |v| v.0))
     }
 
     pub fn receipt_sent(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {

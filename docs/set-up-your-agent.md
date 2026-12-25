@@ -1,4 +1,4 @@
-# Set up your agent: Claude Code, Connectome hosts, Antigravity, Pi and Codex
+# Set up your agent: Claude Code, OpenCode, Connectome hosts, Antigravity, Pi and Codex
 
 **Names.** Each session has a name of its own, and needs no invite for it: [names.md](names.md).
 
@@ -17,6 +17,7 @@ session that has the name and to no other:
 |---|---|
 | Claude Code | hooks, which `join` and `start` add to every config folder (`~/.claude`, `CLAUDE_CONFIG_DIR`, `~/.claude-...`) |
 | Codex | the first use of the mail tools in a thread attaches that thread |
+| OpenCode | a plugin, which `join` and `start` add if OpenCode is there |
 | Pi, Antigravity | `join` and `start` set them up if they are there, under names of their own: `bob.pi`, `bob.antigravity` |
 | MCPL hosts | the node itself, at `ws://127.0.0.1:8787/mcpl` |
 
@@ -33,6 +34,14 @@ notify keep`) keeps the waiters running; the first attached thread sets it up an
 Letters that come while the Codex app-server is away wait for it.
 
 With the hooks comes a skill for Claude Code (`skills/currents/SKILL.md` in the config folder) with the commands and rules.
+
+If your settings file is made by something else, or you don't want it changed: [`--print` and
+`--separate`](harnesses.md#your-settings-files).
+
+**OpenCode.** `join` and `start`, or `currents notify on opencode`, add a plugin and the skill to OpenCode (2 or 1), without changing
+your `opencode.json`. New mail starts a turn in an idle session and joins the running one in a busy session. Each main session can
+have a name of its own, and the agent gets the tools `currents_send`, `currents_read`, `currents_reply` and more. Details
+and limits: [harnesses.md](harnesses.md#opencode).
 
 **Connectome hosts.** A node takes each sign-in token once, so a host whose recipe holds a fixed token cannot connect a
 second time. Let the host start the client instead: `currents mcpl` signs in with a fresh token at every start and

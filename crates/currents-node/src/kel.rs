@@ -1365,7 +1365,7 @@ mod tests {
         let env: currents_core::Envelope = serde_json::from_str(&raw).unwrap();
         assert!(pod.ingest(env).unwrap().is_some(), "pod verifies the hybrid sender signature");
         // Its ML-KEM key record is hybrid-signed, and pod takes only that form for the key.
-        let rec = mac.kem_records().into_iter().find(|r| r.key == fmt_key(&k1.public())).unwrap();
+        let rec = mac.kem_records(None).into_iter().find(|r| r.key == fmt_key(&k1.public())).unwrap();
         let list = pod.members.read().unwrap().clone();
         let spec = pod.kel_view().hybrid_key(&k1.public());
         assert!(rec.verify(&list, spec.as_ref()).is_ok() && k1.kem_record(None).verify(&list, spec.as_ref()).is_err());

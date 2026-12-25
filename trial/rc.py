@@ -93,7 +93,14 @@ class Computer:
 def letters(a, b, tag):
     for x, y in ((a, b), (b, a)):
         t = "%s from %s, gr\u00fc\u00dfe" % (tag, x.name)
-        rc, out = x.me("send", "--to", y.name, t); check("%s: %s writes to %s" % (tag, x.name, y.name), rc == 0, out)
+        # Just after a join the other's key is seconds away: the refusal must say so, and trying again must be enough.
+        began, tries = time.time(), 0
+        while True:
+            rc, out = x.me("send", "--to", y.name, t); tries += 1
+            if not rc or "ry again" not in out or time.time() - began > 90: break
+            time.sleep(2)
+        if tries > 1: note("%s could write to %s after %.0f s, %d tries" % (x.name, y.name, time.time() - began, tries))
+        check("%s: %s writes to %s" % (tag, x.name, y.name), rc == 0, out)
         check("%s: %s reads it" % (tag, y.name), until(lambda: t in y.mail()), y.mail())
 def first(c, how=()):
     rc, out = c.cur("start", c.name, "--no-relay", "--listen", c.udp, "--api", c.api); return check("%s: currents start %s" % (c.name, c.name), rc == 0, out)

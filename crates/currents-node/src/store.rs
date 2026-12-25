@@ -388,6 +388,14 @@ impl Row {
         m
     }
 
+    /// Whether it names `name` only by a call to all in the current (@current), not in its text.
+    pub fn only_calls(&self, name: &str) -> bool {
+        let text = self.text.as_deref().unwrap_or("");
+        if self.len > text.chars().count() as i64 { return false } // cut: the name may stand further down
+        let meta = self.meta.as_deref().and_then(|r| currents_core::current::Meta::parse(r).ok()).unwrap_or_default();
+        currents_core::current::current_mentions(&meta, text).iter().any(|n| currents_core::addr::same(n, name))
+    }
+
     pub fn mentions_name(&self, name: &str) -> bool {
         self.mentions.as_deref().is_some_and(|m| m.contains(&format!(",{},", norm(name))))
     }
@@ -2376,6 +2384,16 @@ impl Store {
         Ok(rows)
     }
 
+    /// The posts of others in a current that the viewer has not read, without membership events.
+    pub fn unread_posts(&self, viewer: &Caller, current: &str) -> Result<i64> {
+        let keys = self.keys_of(viewer)?;
+        Ok(self.read().prepare_cached(
+            "SELECT COUNT(DISTINCT rv.id) FROM json_each(?1) k JOIN room_vis rv ON rv.key = k.value
+             WHERE rv.thread = ?2 AND rv.kind = 'post' AND rv.sender_sub != ?3 AND (rv.readers IS NULL OR instr(rv.readers, ?4) > 0)
+                   AND rv.id > COALESCE((SELECT MAX(last_id) FROM room_reads WHERE thread = ?2 AND reads_as(viewer, ?5)), 0)")?
+            .query_row(params![keys, current, viewer.sub, format!(",{},", norm(&viewer.name)), viewer.key], |r| r.get(0))?)
+    }
+
     /// `current_rows` by a scan of every row (each checked against the viewer): the node view, which no key list
     /// describes, and the reference the `room_vis` reading is tested against.
     pub(crate) fn current_rows_scan(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
@@ -3385,16 +3403,18 @@ impl Store {
     /// Records `agent`'s audience items (id, line) and, in the same transaction, the notice that tells it what grew:
     /// `summary` on its first look (its baseline), else the lines of the items new since the last call. Items gone
     /// since are forgotten, so one that comes back is new again.
-    pub fn audience_notice(&self, agent: &str, to_key: &str, node_key: &str, items: &[(String, String)], summary: &str)
+    /// The third part of an item is the current it is about, or "".
+    pub fn audience_notice(&self, agent: &str, to_key: &str, node_key: &str, items: &[(String, String, String)], summary: &str)
                            -> Result<Option<Row>> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         let name = norm(agent);
         let first = tx.execute("INSERT OR IGNORE INTO audience_since (agent, since) VALUES (?, ?)",
                                params![name, currents_core::now_millis()])? > 0;
-        let mut new = Vec::new();
-        for (id, line) in items {
+        let (mut new, mut about) = (Vec::new(), Vec::new());
+        for (id, line, current) in items {
             if tx.execute("INSERT OR IGNORE INTO audience (agent, item) VALUES (?, ?)", params![name, id])? > 0 {
+                about.push(current.as_str());
                 new.push(format!("- {line}"));
             }
         }
@@ -3405,6 +3425,8 @@ impl Store {
             format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", new.join("\n"))
         };
         let row = Self::notice_in(&tx, node_key, agent, to_key, "readers", &text)?;
+        // One with news of the agent itself (a key, a computer) is not about currents alone.
+        if let Some(row) = row.as_ref().filter(|_| !first && !about.contains(&"")) { crate::wake::note_about(&tx, row.id, &about)?; }
         tx.commit()?;
         Ok(row)
     }
@@ -3419,6 +3441,7 @@ impl Store {
                        params![norm(agent), thread, adder, now])?;
         }
         let row = Self::notice_in(&tx, node_key, agent, to_key, crate::wake::ADDED_THREAD, text)?.context("the notice was not stored")?;
+        crate::wake::note_about(&tx, row.id, &told.iter().map(|t| t.0).collect::<Vec<_>>())?;
         if quiet {
             tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
         }
@@ -3433,9 +3456,15 @@ impl Store {
     }
 
     pub fn insert_notice(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
+        self.insert_notice_about(node_key, to, to_key, thread, text, None)
+    }
+
+    /// One that is about a current: it wakes nobody who set that current to never (`Node::wakes_by`).
+    pub fn insert_notice_about(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str, current: Option<&str>) -> Result<Option<Row>> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         let row = Self::notice_in(&tx, node_key, to, to_key, thread, text)?;
+        if let (Some(row), Some(current)) = (&row, current) { crate::wake::note_about(&tx, row.id, &[current])?; }
         tx.commit()?;
         Ok(row)
     }

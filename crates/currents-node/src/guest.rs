@@ -426,7 +426,7 @@ impl Node {
                 "not taken: node {host} did not take your message {} to {}. By its invite you can write to the \
                  agent there that invited you, and to those there that have written to you. It is not sent again; whoever \
                  invited you can let you write to more agents.", short_id(id), shown_names(&row.recipient));
-            if let Some(n) = self.store.insert_notice(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text)? {
+            if let Some(n) = self.store.insert_notice_about(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text, row.current())? {
                 let _ = self.events.send(n.id);
             }
         }

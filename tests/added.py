@@ -150,6 +150,15 @@ def main():
         told_now()
         must("gloom", "current", "send", "gloom/tea", "for all")
         check("a saved all is a yes", "wakes" not in arrives("for all"))
+        check("the node keeps it now, for every program", cl("moss", "notify", "current")[1].split()[:2] != [] and "gloom/tea" in cl("moss", "notify", "limits")[1]
+              and "gloom/tea" not in open(path).read())
+        check("a post for nobody in particular wakes in a current set to all", "for all" in told_now())
+        must("moss", "--take", "notify", "current", "gloom/tea", "off")
+        must("gloom", "current", "send", "gloom/tea", "@current off now")
+        must("gloom", "current", "send", "gloom/tea", "@moss even so")
+        arrives("@moss even so")
+        said = told_now()
+        check("set to off: a call to all brings nothing, its own name does", "even so" in said and "off now" not in said, said[-400:])
         must("moss", "--take", "current", "leave", "gloom/tea")
         check("leaving clears it", "gloom/tea" not in cl("moss", "notify", "current")[1])
 

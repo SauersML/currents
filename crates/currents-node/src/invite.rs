@@ -1012,7 +1012,7 @@ pub fn complete_held(node: &Node) {
                 .is_some_and(|s| currents_core::current::fits(&s, &names).is_err()) => {
                 let text = format!("{} joined with your invite, but isn't in {current}: {}. When there is room: currents current add {current} {}",
                                    names.join(", "), e.message, names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
-                match node.store.insert_notice(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text) {
+                match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(&current)) {
                     Ok(row) => {
                         let _ = joined_seen(node, &from, &nonce);
                         if let Some(row) = row { let _ = node.events.send(row.id); }

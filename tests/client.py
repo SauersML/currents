@@ -582,6 +582,8 @@ def quiet_commands():
     assert im.tool_command("search", {"words": "--json ferry", "from": "--as", "since": "3d"})[0] == [
         "search", "--latest", "20", "--from=--as", "--since=3d", "--", "--json ferry"]
     assert im.tool_command("waiting", {})[0] == ["sent", "--waiting"]
+    assert im.tool_command("wake_in", {"current": "--x/y", "wakes": "off"})[0] == ["notify", "current", "--", "--x/y", "off"]
+    assert im.tool_command("wake_in", {})[0] == ["notify", "current", "--"]
     assert im.size_of("20G") == 20 << 30 and im.size_text(im.size_of("256M")) == "256M"
     print("ok: mute, block and notify from, as commands and as tools")
 
@@ -704,8 +706,18 @@ def current_wake():
             return {}
         if url.path == "/api/wake":
             return {"now": [i for i in body["ids"] if i not in held], "waiting": waiting}
+        if url.path == "/api/rules" and chosen is None:  # a node from before 0.5.5, which keeps no setting per current
+            if method == "POST":
+                raise im.Fail("400 /api/rules: do must be mute, unmute, block, unblock or from")
+            return {"text": ""}
+        if url.path == "/api/rules":
+            if method == "POST":
+                assert body["do"] == "current", body
+                chosen.pop(body["current"], None) if body["wakes"] == "default" else chosen.update({body["current"]: body["wakes"]})
+            return {"text": "", "currents": dict(chosen)}
         raise AssertionError("unexpected node call " + path)
 
+    chosen = None  # what the node keeps per current
     held, waiting = set(), []  # what the node says of mail that doesn't wake
     im.api = fake_api
     im.current_id = lambda ident, name: name
@@ -740,6 +752,54 @@ def current_wake():
             raise AssertionError("a DM took a current setting")
         except im.Fail:
             pass
+        # The node of 0.5.5 keeps it: what notify.json has goes there at the first look, what was left since does not, and
+        # what the node has already counts more.
+        old_info = im.current_info
+        im.current_info = lambda ident, current: {"id": current, "member": False, "former": ["alice"]} if current == "eve/gone" else old_info(ident, current)
+        im.change_notify_state(lambda s: s["rooms"]["alice"].update({"eve/gone": "all", "dana/misc": "off"}))
+        before, chosen = im.notify_state(), {"dana/misc": "mentions"}
+        assert im.notify_current_modes(ident) == chosen == {"dana/lab": "all", "dana/chat": "off", "dana/misc": "mentions"}, chosen
+        assert im.saved_current_modes("alice") == {}, "handed over once"
+        # Two sessions of the name at once, and the user's new choice in between: it counts, whoever hands over last.
+        import threading
+        im.change_notify_state(lambda s: s["rooms"]["alice"].update({"dana/lab": "all"}))
+        chosen.pop("dana/lab")
+        asked, go, real_api = threading.Barrier(2), threading.Event(), im.api
+
+        def slow_api(ident, method, path, body=None, *a, **k):
+            r = real_api(ident, method, path, body, *a, **k)
+            if path == "/api/rules" and method == "GET" and not go.is_set():
+                asked.wait(20)  # both have seen the old state
+                go.set()
+            return r
+        im.api, got = slow_api, []
+        two = [threading.Thread(target=lambda: got.append(im.notify_current_modes(ident))) for _ in range(2)]
+        for t in two:
+            t.start()
+        for t in two:
+            t.join(30)
+        im.api = real_api
+        assert len(got) == 2 and all(g["dana/lab"] == "all" for g in got) and im.saved_current_modes("alice") == {}, got
+        a.current, a.mode = "dana/lab", "never"
+        im.cmd_notify_current(a)
+        im.change_notify_state(lambda s: s["rooms"]["alice"].update({"dana/lab": "all"}))  # an older client sets it in its file
+        assert im.notify_current_modes(ident)["dana/lab"] == "never", "what the node has counts"
+        chosen["dana/misc"] = "fullmoon"
+        assert im.notify_current_modes(ident)["dana/misc"] == "off", "a word of a later version wakes less than the default, not more"
+        chosen["dana/misc"], chosen["dana/lab"] = "mentions", "all"
+        a.current, a.mode = "dana/chat", "default"
+        im.cmd_notify_current(a)
+        a.mode = "all"
+        im.cmd_notify_current(a)
+        assert chosen["dana/chat"] == "all" and im.saved_current_modes("alice") == {}, "set at the node alone"
+        im.current_info, chosen = old_info, None
+        im.change_notify_state(lambda s: (s.update(before), s["rooms"]["alice"].pop("eve/gone"), s["rooms"]["alice"].pop("dana/misc")))
+        a.current, a.mode = "dana/chat", "never"
+        try:
+            im.cmd_notify_current(a)
+            raise AssertionError("an older node took never")
+        except im.Fail as e:
+            assert "older than 0.5.5" in str(e) and im.saved_current_modes("alice")["dana/chat"] == "off", e
         a.current, a.mode = None, None
         out.seek(0)
         out.truncate(0)
@@ -753,6 +813,8 @@ def current_wake():
     state = {"old": True, "member": True, "sent": []}
 
     def rule_api(ident, method, path, body=None, *a, **k):
+        if path == "/api/rules":
+            return {"text": ""}
         assert path == "/api/current-ops" and body["op"] == "accept", (path, body)
         if state["old"]:
             raise im.Fail("400 /api/current-ops: op must be new, add, remove, leave or vouch")
@@ -761,6 +823,8 @@ def current_wake():
     info_was, im.api = im.current_info, rule_api
     im.current_info = lambda ident, current: {"id": current, "member": state["member"]}
     saved = {"eve/x": "all", "eve/y": "mentions", "eve/z": "off"}
+    was = im.notify_state()["rooms"]["alice"]
+    im.change_notify_state(lambda s: s["rooms"].update(alice=dict(was, **saved, **{"eve/left": "all"})))
     im.accept_saved(ident, saved, {})
     state["old"] = False
     tried = {}
@@ -772,6 +836,7 @@ def current_wake():
     state["member"] = True
     im.accept_saved(ident, {"eve/left": "all"}, {})
     assert len(state["sent"]) == 2, "left before the update, added again later: that needs a new yes"
+    im.change_notify_state(lambda s: s["rooms"].update(alice=was))
     kept = im.notify_current_modes(ident)
     im.change_notify_state(lambda s: s["rooms"]["alice"].update({"eve/x": "all"}))
     im.forget_current_mode("alice", "eve/x")
@@ -794,6 +859,10 @@ def current_wake():
     assert keeps(msg(2, mentions=["alice"], current_mentions=[])), "a direct @alice"
     assert keeps(msg(3, quote={"from": "alice"})), "a reply to alice"
     assert keeps(msg(4, current="dm:alice+bob", to="alice")), "a DM"
+    never = lambda m: im.notify_keeps(m, "alice", {"dana/chat": "never"})
+    assert not never(msg(2, mentions=["alice"], current_mentions=[])) and not never(msg(3, quote={"from": "alice"})), "never is never"
+    assert never(msg(4, current="dm:alice+bob", to="alice")), "a DM still"
+    assert not im.for_me(msg(2, mentions=["alice"], wakes=False), "alice"), "what the node says of the post, clients from 0.5.3 on go by"
     assert keeps(msg(5, current="dana/misc", to="room:dana/misc")), "a current with no setting keeps what reaches alice"
 
     # one notice: mail through the core claim, kept by setting, plus others' posts in currents set to all, in seq order

@@ -2589,7 +2589,7 @@ impl Node {
                  out when the node is back"
             };
             let text = undelivered(&row, minutes, &missing.join(", "), how);
-            match self.store.insert_notice(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text) {
+            match self.store.insert_notice_about(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text, row.current()) {
                 Ok(Some(n)) => {
                     tracing::info!("undelivered: {} to {} ({})", currents_core::short_id(&env_id), row.recipient, missing.join(", "));
                     let _ = self.events.send(n.id);
@@ -2687,10 +2687,11 @@ impl Node {
         Ok(r)
     }
 
-    /// The parts of `who`'s audience a notice is sent for when they appear, as (item id, notice line): a certificate
+    /// The parts of `who`'s audience a notice is sent for when they appear, as (item id, notice line, the current it is
+    /// about or ""): a certificate
     /// under its name (except this node's own for the agent's own key), a pin of its name with another key, a node
     /// this host trusts, a private current (not a DM) it is a member of.
-    fn audience_items(&self, who: &Caller, private: &[PrivateCurrent]) -> Result<Vec<(String, String)>, ApiError> {
+    fn audience_items(&self, who: &Caller, private: &[PrivateCurrent]) -> Result<Vec<(String, String, String)>, ApiError> {
         let me = fmt_key(&self.me());
         let mut out = Vec::new();
         let agents = self.agents();
@@ -2734,6 +2735,7 @@ impl Node {
         }
         // Each other member of a private current the agent is in, unless the agent added it: a later add (who reads the
         // current's history too) is news to every member, being added is news to the one added.
+        let mut out: Vec<(String, String, String)> = out.into_iter().map(|(id, line)| (id, line, String::new())).collect();
         for (current, s, added_by) in private {
             if !s.is_member(&who.name) || !self.store.sees_current(current, who)? {
                 continue;
@@ -2752,7 +2754,7 @@ impl Node {
                 }
                 let by = by.filter(|b| !currents_core::addr::same(b, m)).map(|b| format!(", added by {}", shown_name(&b))).unwrap_or_default();
                 out.push((format!("room:{id}:{}", norm(m)), format!(
-                    "{} reads your posts in {place}{history}{by}.{}", shown_name(m), if title.is_empty() { String::new() } else { format!("\n{}", title.trim_end()) })));
+                    "{} reads your posts in {place}{history}{by}.{}", shown_name(m), if title.is_empty() { String::new() } else { format!("\n{}", title.trim_end()) }), current.clone()));
             }
         }
         Ok(out)

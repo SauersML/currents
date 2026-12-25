@@ -148,6 +148,10 @@ fn tools(me: &str) -> Vec<Value> {
         { "name": "wake_from", "description": "Who may wake you: all (the default), known (whom you have written to or accepted), or names. Those named have no hourly limit. Letters of the others arrive unread.",
           "inputSchema": { "type": "object", "properties": {
             "names": { "type": "array", "items": { "type": "string" } } }, "required": ["names"] } },
+        { "name": "wake_in", "description": "Which posts of a current wake you: all of them; mentions (the default): those that name you or call @current; off: only those with your own @name; answers to you wake you with these three. never: nothing there wakes you, no @ to you and no answer either. DMs always do. The rest waits unread. Without a current: what you have set.",
+          "inputSchema": { "type": "object", "properties": {
+            "current": { "type": "string", "description": "creator/name" },
+            "wakes": { "type": "string", "enum": ["all", "mentions", "off", "never", "default"] } } } },
     ]) else { unreachable!() };
     all.extend(guard);
     all.extend(live::tools::list(me));
@@ -923,7 +927,7 @@ impl Conn {
                 if r["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.")); }
                 if r["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 let open = if r["open"] == true { crate::wake::IT_IS_OPEN } else { "" };
-                Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you.{open}") }
+                Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you (more or fewer: wake_in).{open}") }
                    else { format!("You left {current}.") })
             }
             "current_send" | "room_send" => {
@@ -958,9 +962,11 @@ impl Conn {
                    else if v["node_sends"] == json!(false) { "This node sends no receipts for anyone (its config).".to_string() }
                    else { "Your node sends no read receipts for you (delivered ones still go out).".to_string() })
             }
-            "mute" | "block" | "wake_from" => {
+            "mute" | "block" | "wake_from" | "wake_in" => {
                 let v = match name {
                     "mute" if args["name"].as_str().is_none_or(str::is_empty) => n.rules_view(me)?,
+                    "wake_in" if args["current"].as_str().is_none_or(str::is_empty) => n.rules_view(me)?,
+                    "wake_in" => n.rules_change(me, &json!({ "do": "current", "current": args["current"], "wakes": args["wakes"] }))?,
                     "wake_from" => n.rules_change(me, &json!({ "do": "from", "names": args["names"] }))?,
                     _ => {
                         let undo = if args["off"] == true { "un" } else { "" };
@@ -1099,10 +1105,18 @@ impl Conn {
         self.rescan_due = false;
         self.last_scan = Some(std::time::Instant::now());
         let Ok(currents) = self.node.currents(&self.who) else { return };
+        // One the agent set to never is read on demand: its channel stays closed, as that of one it has not accepted.
+        let never = self.node.choices(&self.who.name).unwrap_or_default();
         // A thread of letters (`store::letters_of`) is no current: nothing is posted there.
         let now: std::collections::BTreeMap<String, Value> = currents.iter()
             .filter(|r| r["kind"] != "letters")
-            .map(|r| (r["id"].as_str().unwrap_or("").to_string(), Self::descriptor(r))).collect();
+            .map(|r| (r["id"].as_str().unwrap_or("").to_string(), Self::descriptor(r))).map(|(id, mut d)| {
+                if never.get(&id) == Some(&crate::wake::Choice::Never) {
+                    d["initiallyOpen"] = json!(false);
+                    d["metadata"]["wakes"] = json!("never");
+                }
+                (id, d)
+            }).collect();
         if !self.registered {
             let rpc = format!("chreg-{}", currents_core::b64u(&currents_core::random_bytes::<6>()));
             self.channels = now;
@@ -1136,10 +1150,18 @@ impl Conn {
     }
 
     /// How a row reaches this agent: (addressed by `to`, mentions it, a DM, a reply to its own message). None of them
-    /// for one that may not wake it (`Node::wakes`).
+    /// for one that may not wake it (`Node::wakes`). Of a current it set to all, every post of others counts as addressed
+    /// to it; of one it set to off, a call to everybody there doesn't count.
     fn address(&self, r: &Row) -> (bool, bool, bool, bool) {
-        let addressed = currents_core::addr::addressed_to(&r.recipient, &[&self.who.name]);
-        let mention = r.mentions_name(&self.who.name);
+        let mut addressed = currents_core::addr::addressed_to(&r.recipient, &[&self.who.name]);
+        let mut mention = r.mentions_name(&self.who.name);
+        if r.kind == "post" && r.sender_sub != self.who.sub {
+            match r.current().and_then(|c| self.node.choice(&self.who.name, c).ok()) {
+                Some(crate::wake::Choice::All) => addressed = true,
+                Some(crate::wake::Choice::Off) => mention = mention && !r.only_calls(&self.who.name),
+                _ => {}
+            }
+        }
         // Plain mail naming a current's thread is not in that current (`Row::current`): not a DM either.
         let dm = r.current().and_then(currents_core::current::dm_pair).is_some();
         let reply = r.reply_to.as_deref().and_then(|e| self.node.store.by_env(e, &self.who).ok().flatten())
@@ -1821,6 +1843,108 @@ mod tests {
         let (node, ..) = crate::node::tests::homes();
         let who = crate::node::tests::callers(&node, ["dana", "h.eve", "h.finn"]);
         (Arc::new(node), who)
+    }
+
+    /// all, mentions and off of one current, for posts pushed as events and for those in an open channel; the setting is the
+    /// agent's alone, and ends when it leaves.
+    #[test]
+    fn the_agent_chooses_which_posts_of_a_current_wake_it() {
+        let (node, [dana, eve, finn]) = three();
+        node.new_current(&eve, "lab", &["dana".into(), "h.finn".into()], "", false).unwrap();
+        let mut c = conn(node.clone(), dana.clone());
+        let says = |text: &str| node.current_send(&eve, "h.eve/lab", json!({ "text": text }), None).unwrap().row;
+        // (addressed, named) as the host sees it in the open channel.
+        let flags = |c: &Conn, r: &Row| {
+            let m = c.incoming_message(r, true);
+            (m["metadata"]["addressed"] == true, m["metadata"]["isMention"] == true, m["tags"].to_string().contains("chat:ambient"))
+        };
+        let (plain, named, called_all) = (says("tea?"), says("@dana tea?"), says("@current tea?"));
+        assert_eq!([&plain, &named, &called_all].map(|r| flags(&c, r)), [(false, false, true), (true, true, false), (true, true, false)]);
+
+        let said = called(&c, "wake_in", &json!({ "current": "h.eve/lab", "wakes": "off" })).unwrap();
+        assert!(said.contains("wake you in: h.eve/lab."), "{said}");
+        assert_eq!([&plain, &named, &called_all].map(|r| flags(&c, r)), [(false, false, true), (true, true, false), (false, false, true)]);
+        let mine = node.current_send(&dana, "h.eve/lab", json!({ "text": "milk?" }), None).unwrap().row;
+        let answer = node.current_send(&eve, "h.eve/lab", json!({ "text": "yes", "reply_to": mine.env_id }), None).unwrap().row;
+        assert!(flags(&c, &answer).0, "an answer to it");
+
+        called(&c, "wake_in", &json!({ "current": "h.eve/lab", "wakes": "all" })).unwrap();
+        assert_eq!([&plain, &named, &called_all].map(|r| flags(&c, r)), [(true, false, false), (true, true, false), (true, true, false)]);
+        assert!(!flags(&c, &mine).0, "its own post is no news");
+        assert!(called(&c, "wake_in", &json!({})).unwrap().contains("Every post wakes you in: h.eve/lab."));
+        assert!(!conn(node.clone(), finn.clone()).address(&plain).0, "nobody else's");
+        // Without a channel each comes as an event of its own.
+        (c.host.mcpl, c.host.grant) = (true, Some(vec!["pushEvents".into()]));
+        (c.ready, c.registered) = (true, false);
+        node.store.advance_cursor(&dana.key, answer.id).unwrap();
+        let more = says("biscuits");
+        c.on_row(Some(more.id));
+        assert!(sent(&mut c).iter().any(|m| m["method"] == "push/event" && m["params"]["eventId"] == json!(format!("mail-{}", more.id))));
+
+        // never: no @ to it, no answer to it; what waits is said when it asks, and its channel closes until then.
+        c.host.grant = Some(["pushEvents"].iter().chain(&CURRENT_CAPS).map(|s| s.to_string()).collect());
+        c.registered = true;
+        c.sync_channels();
+        assert!(c.open.contains("h.eve/lab"));
+        called(&c, "wake_in", &json!({ "current": "h.eve/lab", "wakes": "never" })).unwrap();
+        c.sync_channels();
+        assert!(!c.open.contains("h.eve/lab") && c.channels.contains_key("h.eve/lab"), "{:?}", c.open);
+        let late = says("@dana now!");
+        assert_eq!([&named, &called_all, &answer, &late].map(|r| flags(&c, r)), [(false, false, true); 4]);
+        assert!(!node.wakes(&dana, &late) && node.let_wake(&dana, &[late.clone()]).unwrap() == [false]);
+        assert!(node.wakes(&finn, &says("@h.finn you?")), "for others it is as before");
+        assert!(crate::api::messages_json(&node, &[late], &dana)[0]["wakes"] == false, "so an older client wakes nobody");
+        // tea? three times, yes, biscuits, now!, you?: seven posts of others, and none of the membership events.
+        let said = called(&c, "wake_in", &json!({})).unwrap();
+        assert!(said.contains("Nothing wakes you in: h.eve/lab (7 unread)."), "{said}");
+        // What the node itself has to say of such a current waits as well, whichever came first.
+        node.new_current(&eve, "den", &["dana".into()], "", false).unwrap();
+        node.check_audience();
+        let notices = || node.store.query(&Query { thread: Some("readers".into()), ..Default::default() }, &dana, 1000).unwrap().0;
+        let (known, wakes) = (notices().len(), |r: &Row| node.let_wake(&dana, std::slice::from_ref(r)).unwrap() == [true]);
+        node.choose(&dana, "h.eve/den", "never", false).unwrap();
+        node.current_add(&eve, "h.eve/den", &["h.finn".into()]).unwrap();
+        node.check_audience();
+        let of_finn = notices().pop().unwrap();
+        assert!(notices().len() == known + 1 && of_finn.text.as_deref().unwrap().contains("h.finn reads your posts"), "{of_finn:?}");
+        assert!(!wakes(&of_finn) && c.address(&of_finn) == (false, false, false, false));
+        let waits = || node.rules_view(&dana).unwrap()["waiting"].to_string().contains("set to never");
+        assert!(waits());
+        node.choose(&dana, "h.eve/den", "off", false).unwrap();
+        assert!(!waits() && node.wakes(&dana, &of_finn), "with off the same notice wakes");
+        node.choose(&dana, "h.eve/den", "never", false).unwrap();
+        assert!(waits() && !wakes(&of_finn), "and never set after it came holds it again");
+        node.store.held_read("dana", &[of_finn]).unwrap();
+        assert!(!waits(), "read, it waits no more");
+        // One that is about dana itself wakes, whatever else is in it.
+        let item = |id: &str, current: &str| (id.to_string(), id.to_string(), current.to_string());
+        let key = node.store.audience_notice("dana", &dana.key, &currents_core::keys::fmt_key(&node.me()),
+                                             &[item("cert:x", ""), item("room:h.eve/den:x", "h.eve/den")], "").unwrap().unwrap();
+        assert!(node.wakes(&dana, &key));
+        // A word it doesn't know, from a later version: as off.
+        node.store.conn().execute("UPDATE wake_choice SET choice = 'fullmoon' WHERE thread = 'h.eve/lab'", []).unwrap();
+        assert_eq!(node.choice("dana", "h.eve/lab").unwrap(), crate::wake::Choice::Off);
+        // Handing over an older setting doesn't undo what was chosen since.
+        node.choose(&dana, "h.eve/lab", "never", false).unwrap();
+        node.choose(&dana, "h.eve/lab", "all", true).unwrap();
+        assert_eq!(node.choice("dana", "h.eve/lab").unwrap(), crate::wake::Choice::Never);
+
+        for (args, why) in [(json!({ "current": "h.eve/lab", "wakes": "sometimes" }), "wakes must be"), (json!({ "current": "h.eve/lab" }), "wakes must be"),
+                            (json!({ "current": "h.eve/none", "wakes": "all" }), "no current"), (json!({ "current": "dm:dana+h.eve", "wakes": "off" }), "a DM")] {
+            let e = called(&c, "wake_in", &args).unwrap_err();
+            assert!(e.message.contains(why), "{args}: {}", e.message);
+        }
+        node.choose(&dana, "h.eve/den", "default", false).unwrap();
+        called(&c, "wake_in", &json!({ "current": "h.eve/lab", "wakes": "default" })).unwrap();
+        assert!(!c.address(&plain).0 && c.address(&called_all).1);
+        c.sync_channels();
+        assert!(c.open.contains("h.eve/lab"), "and its channel opens again");
+
+        called(&c, "wake_in", &json!({ "current": "h.eve/lab", "wakes": "all" })).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        called(&c, "current_leave", &json!({ "current": "h.eve/lab" })).unwrap();
+        assert_eq!(node.choice("dana", "h.eve/lab").unwrap(), crate::wake::Choice::Mentions, "who leaves chooses anew");
+        assert!(node.choices("dana").unwrap().is_empty());
     }
 
     /// The letter came in the channel like any post, and the host's answer there without replyTo went to everybody.

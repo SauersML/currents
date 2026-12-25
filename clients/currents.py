@@ -4241,24 +4241,74 @@ OLD_PI_EXTENSION_MARK = "// islandmail: written by islandmail.py notify install 
 OLD_PI_EXTENSION_FILE = "pi-islandmail.ts"
 OLD_PI_CONFIG_FILE = "pi-islandmail.config.json"
 
-# Per-current wake settings are the notify adapters' policy (Claude Code's and Antigravity's), set only by the agent
-# itself (notify.json "rooms"): a current's topic is untrusted, so its "[notify: ...]" hint is shown, never followed. A
+# Which posts of a current wake the agent, set only by the agent itself. The node keeps it (since 0.5.5; its wake.rs), so
+# that all programs of an agent, MCPL hosts too, go by the same. With an older node it stands in notify.json ("rooms"),
+# and goes to the node at the first look after the update. A current's topic is untrusted, so its "[notify: ...]" hint is shown, never followed. A
 # DM never takes a setting. all: every post wakes, gathered until the current is quiet. off: only mail that names the
-# agent in its text (not an @current call), replies to it, or is addressed to it.
-NOTIFY_CURRENT_MODES = ("all", "mentions", "off")
+# agent in its text (not an @current call), replies to it, or is addressed to it. never: nothing there (since 0.5.5).
+NOTIFY_CURRENT_MODES = ("all", "mentions", "off", "never")
 NOTIFY_QUIET = 4
 NOTIFY_QUIET_MAX = 30
 NOTIFY_CONTINUED = 3600  # how long a continued Antigravity turn keeps the next Stop from continuing
 NOTIFY_WAKE_REMIND = 3600  # how often a turn without a running `notify wake` is reminded to start it
 
 
-def notify_current_modes(ident):
+def saved_current_modes(name):
+    # What notify.json says: all there is with a node from before 0.5.5.
     try:
-        currents = notify_state().get("rooms", {}).get(ident["name"])
+        currents = notify_state().get("rooms", {}).get(name)
     except Fail:
         return {}
-    return {r: m for r, m in currents.items() if m in NOTIFY_CURRENT_MODES and not r.startswith("dm:")} \
+    return {r: m if m in NOTIFY_CURRENT_MODES else "off" for r, m in currents.items() if not r.startswith("dm:")} \
         if isinstance(currents, dict) else {}
+
+
+def notify_current_modes(ident):
+    saved = saved_current_modes(ident["name"])
+    try:
+        modes = api(ident, "GET", "/api/rules", timeout=10).get("currents")
+        if not isinstance(modes, dict):
+            return saved
+        if saved:
+            with modes_lock():  # another session of this name may be handing over the same, or its user choosing anew
+                modes = api(ident, "GET", "/api/rules", timeout=10)["currents"]
+                for current, mode in sorted(saved_current_modes(ident["name"]).items()):
+                    if current not in modes:
+                        modes = hand_over_mode(ident, current, mode, modes)
+                    forget_current_mode(ident["name"], current)
+    except (Fail, OSError, HTTPException, ValueError) as e:
+        if not str(e).startswith("404 "):
+            notify_log("%s: which currents wake: %s" % (ident["name"], e))
+        return saved
+    # A word of a later version: as off, which wakes less than the default.
+    return {r: m if m in NOTIFY_CURRENT_MODES else "off" for r, m in modes.items()}
+
+
+def modes_lock():
+    return _CursorLock(os.path.join(DIR, "notify-currents"))
+
+
+def hand_over_mode(ident, current, mode, modes):
+    # A setting from before the update goes to the node, unless the agent has left the current since: that ended it.
+    try:
+        info = current_info(ident, current)
+        if not info.get("member") and any(_addr(n) == _addr(ident["name"]) for n in info.get("former") or []):
+            return modes
+        return choose_mode(ident, current, mode, unless_set=True)
+    except Fail as e:
+        if re.match("40[034] ", str(e)):  # no such current any more
+            return modes
+        raise
+
+
+def choose_mode(ident, current, mode, unless_set=False):
+    # All settings per current as the node has them now; None from a node that keeps none.
+    try:
+        return api(ident, "POST", "/api/rules", dict({"do": "current", "current": current, "wakes": mode}, **({"unless_set": True} if unless_set else {})), timeout=10).get("currents")
+    except Fail as e:
+        if "do must be" in str(e) or str(e).startswith("404 ") and "no such endpoint" in str(e):
+            return None
+        raise
 
 
 def accept_saved(ident, modes, tried={}):
@@ -4268,7 +4318,7 @@ def accept_saved(ident, modes, tried={}):
     name = ident["name"]
     try:
         done = notify_state().get("accepted", {}).get(name, [])
-        for current in sorted(modes):
+        for current in sorted(set(modes) & set(saved_current_modes(name))):  # the node accepts what is set there
             if time.monotonic() - tried.get((name, current), -60) < 60:
                 continue
             tried[name, current] = time.monotonic()
@@ -4278,7 +4328,7 @@ def accept_saved(ident, modes, tried={}):
                     forget_current_mode(name, current)
                     del modes[current]
                     continue
-                if current in done or modes[current] == "off":
+                if current in done or modes[current] in ("off", "never"):
                     continue
                 if info.get("member"):  # after leaving, an old setting is no yes
                     current_op(ident, "accept", current=current)
@@ -4298,14 +4348,15 @@ def forget_current_mode(name, current):
     # Who comes back to a current they left chooses anew.
     def change(state):
         state.get("rooms", {}).get(name, {}).pop(current, None)
-    if current in notify_current_modes({"name": name}):
+    if current in saved_current_modes(name):
         change_notify_state(change)
 
 
 def notify_keeps(m, name, modes):
     if m.get("wakes") is False:
         return False
-    return modes.get(named_current(m)) != "off" or for_me(m, name, direct=True)
+    mode = modes.get(named_current(m))
+    return mode not in ("off", "never") or mode == "off" and for_me(m, name, direct=True)
 
 
 def that_wake(ident, msgs, until=None):
@@ -6227,15 +6278,20 @@ def cmd_notify_current(a):
             path, _ = current_cursor(ident, current)
             with _CursorLock(path):
                 write_private(path, str(api(ident, "GET", "/api/me", timeout=10)["last_seq"]))
-        state = notify_state()
-        mine = state.setdefault("rooms", {}).setdefault(name, {})
-        mine.pop(current, None) if a.mode == "default" else mine.update({current: a.mode})
-        write_private(notify_state_path(), json.dumps(state, indent=1))
+        with modes_lock():
+            kept = choose_mode(ident, current, a.mode) is not None
+            if not kept and a.mode == "never":
+                raise Fail("this computer's node is older than 0.5.5 and can't do that yet: update Currents here first. "
+                           "Until then: currents notify current %s off" % _name(current))
+            if kept or a.mode == "default":
+                forget_current_mode(name, current)
+            else:
+                change_notify_state(lambda s: s.setdefault("rooms", {}).setdefault(name, {}).update({current: a.mode}))
     modes = notify_current_modes(ident)
     for r in [current] if current else sorted(modes):
         print("%-32s %s" % (r, modes.get(r, "mentions")))
     if not current:
-        print("other currents: mentions; DMs always wake you. Change one: notify current NAME all|mentions|off|default")
+        print("other currents: mentions; DMs always wake you. Change one: notify current NAME all|mentions|off|never|default")
 
 
 def antigravity_hook(a, event):
@@ -6709,16 +6765,21 @@ MCP_TOOLS = {
     "wake_from": ("Who may wake you: all (the default), known (whom you have written to or accepted), or names. Those named have "
                   "no hourly limit. Letters of the others arrive unread.",
                   {"names": {"type": "array", "items": _S}}, ["names"]),
+    "wake_in": ("Which posts of a current wake you: all of them; mentions (the default): those that name you or call @current; off: only "
+                "those with your own @name; answers to you wake you with these three. never: nothing there wakes you, no @ to you "
+                "and no answer either. DMs always do. The rest waits unread. Without a current: what you have set.",
+                {"current": dict(_S, description="creator/name"),
+                 "wakes": dict(_S, enum=["all", "mentions", "off", "never", "default"])}, []),
     "readers": ("Who can read your mail, in a few sentences; with details true every key, computer and current.",
                 {"details": {"type": "boolean"}}, []),
 }
 # What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. who,
 # search, waiting and readers only look. read and get mark letters as read, which their senders see; whoami, set_name, wake_me, mute
-# and wake_from set this session's own name and waking: a change, but none that loses anything. send, reply and
+# wake_from and wake_in set this session's own name and waking: a change, but none that loses anything. send, reply and
 # people reach others, and what comes during a block is lost: they say nothing.
 MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "waiting", "readers")},
                  **{n: {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
-                    for n in ("read", "get", "whoami", "set_name", "wake_me", "mute", "wake_from", "current_accept",
+                    for n in ("read", "get", "whoami", "set_name", "wake_me", "mute", "wake_from", "wake_in", "current_accept",
                               "current_leave")})
 
 
@@ -6756,6 +6817,11 @@ def tool_command(tool, a):
         return [undo + tool] + (["--computer"] if a.get("computer") is True else []) + ["--"] + ([a["name"]] + time_ if a.get("name") else []), ""
     if tool == "wake_from":
         return ["notify", "from", "--"] + [str(n) for n in a["names"]], ""
+    if tool == "wake_in":
+        given = [str(a[k]) for k in ("current", "wakes") if a.get(k)]
+        if given and not a.get("current"):
+            raise Fail("in which current?")
+        return ["notify", "current", "--"] + given, ""
     if tool == "readers":
         return ["readers"] + (["--details"] if a.get("details") is True else []), ""
     return ["who"], ""
@@ -9227,7 +9293,7 @@ def main():
     p.add_argument("--all", action="store_true", help="for every name on this computer, whatever sessions run (to uninstall)")
     p.add_argument("--may-send", action="store_true", help="only this: Codex asks you again before an agent sends or answers mail")
     p.set_defaults(fn=cmd_notify_off)
-    p = nsub.add_parser("current", aliases=["room"], help="your wake setting per current: all, mentions, off, or default (the current's hint)")
+    p = nsub.add_parser("current", aliases=["room"], help="your wake setting per current: all, mentions (the default), off (only an @ to you, and answers) or never")
     p.add_argument("current", nargs="?", metavar="NAME")
     p.add_argument("mode", nargs="?", choices=NOTIFY_CURRENT_MODES + ("default",))
     p.set_defaults(fn=cmd_notify_current)

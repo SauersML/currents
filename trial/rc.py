@@ -137,8 +137,13 @@ def again(a):
     fern, stork, heron = Computer("fern"), Computer("stork"), Computer("heron"); inv = {c.name: invite(a, c.name) for c in (fern, stork, heron)}
     rc, out = paste(heron, inv["heron"], old=True); check("heron joins with %s" % OLD, is_in(heron, rc, out), out); letters(a, heron, "joined with " + OLD)
     a.stop()
-    rc, out = paste(fern, inv["fern"]); check("fern, alice's computer off: it says so", not_yet(rc, out), out); note(out)
+    for n in ("first", "second"):   # on Windows the node of the first goes on, and its program can't be deleted
+        rc, out = paste(fern, inv["fern"]); check("fern, alice's computer off, the %s time: it says so" % n, not_yet(rc, out), out); note(out)
     rc, out = paste(stork, inv["stork"], old=True); check("stork with %s, alice's computer off: no join" % OLD, "can't be reached now" in out and "joined as" not in out, out)
+    if WIN:   # the state 0.5.4 leaves people in: its installer moves the running program aside, and then can't any more
+        rc, out = stork.install(OLD, old_files()); check("stork: the installer of %s again" % OLD, rc == 0, out)
+        rc, out = stork.install(OLD, old_files()); note("and a third time: exit code %s, %s" % (rc, " ".join(out.split())[-300:]))
+        check("  the program that runs is aside, and in use", os.path.exists(os.path.join(stork.bin, "currents-node.exe.old")) and stork.running() == OLD[1:], os.listdir(stork.bin))
     rc, out = paste(stork, inv["stork"]); check("stork with the new line, still off: it says so", not_yet(rc, out), out)
     rc, out = paste(heron, inv["heron"]); check("heron with the new line, off: already joined", is_in(heron, rc, out) and "already joined as heron" in out, out); note(out)
     rc, out = heron.install(TAG if SIGNED else None); heron.stop(); check("heron updates and starts the new version", rc == 0 and heron.start() == NEW, (out, heron.running()))
@@ -148,7 +153,9 @@ def again(a):
         rc, out = paste(c, inv[c.name]); check("%s, alice's computer on: the same line, and in" % c.name, is_in(c, rc, out), out); note(out)
     letters(a, fern, "second try"); letters(a, stork, "second try after " + OLD); letters(a, heron, "after the update")
     rc, out = paste(fern, inv["fern"]); check("fern once more: already joined, nothing was changed", is_in(fern, rc, out) and "already joined as fern; nothing was changed" in out, out)
-    for c in (fern, stork, heron): c.stop()
+    for c in (fern, stork, heron):
+        c.stop(); rc, out = c.install(TAG if SIGNED else None); left = [n for n in os.listdir(c.bin) if ".exe.old" in n]
+        check("%s, no node running: an install leaves no old program behind" % c.name, rc == 0 and not left, (left, out))
 def side_by_side(*fs):
     with ThreadPoolExecutor(len(fs)) as pool: return [f.result() for f in [pool.submit(f) for f in fs]]
 def invite(c, name, *more):

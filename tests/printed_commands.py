@@ -212,6 +212,11 @@ def main():
     check("a node runs", up())
     code, said = terminal(install)
     check("with a node running, the installer warns those who come from v0.1", code == 0 and "Coming from v0.1?" in said, code)
+    for _ in range(3):  # Windows can't delete the program of the node, which still runs
+        code, again = terminal(install)
+        check("the installer runs once more beside the same node", code == 0 and up() and terminal("currents-node --version")[0] == 0, again[-600:])
+    aside = [n for n in os.listdir(os.path.join(HOME, ".local", "bin")) if n.startswith("currents-node.exe.old")]
+    check("and leaves no pile of old programs", len(aside) <= 2, aside)
     try_all(said)
     try_all(terminal("currents start zoe" + OPTIONS)[1])  # refused: there is a node
     stop()

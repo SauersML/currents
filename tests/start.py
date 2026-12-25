@@ -119,8 +119,9 @@ def main():
         def meanwhile(*args):
             stop("a")
             wait_for(lambda: not answers(ports["a"][0]))
-            # In the node's place a program that ends after 3 s, as the old node does in a restart.
-            old, got = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3)"]), []
+            # In the node's place a program that ends after a while, as the old node does in a restart. It is still there when the
+            # command first finds that nobody answers: on a busy Windows machine that takes 3 s, two of them for the refusal.
+            old, got = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%d)" % (9 if os.name == "nt" else 3)]), []
             with open(path("a", "node", "node.pid"), "w") as f:
                 f.write("%d\n" % old.pid)
             t = threading.Thread(target=lambda: got.append(cl("a", *args)))

@@ -171,15 +171,18 @@ def main():
         im.DIR, im.MAIL = folder["a"], "http://127.0.0.1:%d" % ports["a"][0]
         im.change_trust(trust, lambda t, me: me.__setitem__("names", me["names"] + ["waffle"]))
         im.DIR, im.MAIL = was[:2]
+        p = subprocess.Popen([sys.executable, a.currents, "send", "--to", "waffle", "welcome"], env=envs["a"], text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         first = []
-        t = threading.Thread(target=lambda: first.extend(cl("a", "send", "--to", "waffle", "welcome")))
-        t.start()
-        time.sleep(4)
+        for line in p.stderr:  # until it says that it waits, however long that takes here
+            first.append(line)
+            if "waiting for it" in line:
+                break
         client_module().new_identity("waffle", os.path.join(folder["a"], "identities", "waffle.json"))
         rc, out = cl("a", "--as", "waffle", "whoami")
         check("waffle is here now", rc == 0, out)
-        t.join()
-        check("the letter waited, and went out by itself", first[0] == 0 and "waiting for it" in first[1], first)
+        first += p.communicate(timeout=150)
+        check("the letter waited, and went out by itself", p.returncode == 0 and any("waiting for it" in s for s in first), first)
         check("waffle has it, once", cl("a", "--as", "waffle", "read", "--to-me", "--peek")[1].count("welcome") == 1)
         rc, out = cl("a", "send", "--to", "biscuti", "typing mistake")
         check("a name nobody has is still told so", rc != 0 and "nobody named biscuti" in out, out)

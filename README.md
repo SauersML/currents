@@ -99,9 +99,9 @@ curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install
 ```
 
 This puts the latest release's `currents-node` and the `currents` client in `~/.local/bin`, checked against the
-release's `SHA256SUMS` (which catches a broken download, not a swapped one: `gh attestation verify FILE --repo
-SauersML/currents` checks a file was built by the release workflow, for releases after v0.1.1). No sudo, no Rust, only
-Python (3.9 or newer) or uv. On Windows, in PowerShell:
+release's `SHA256SUMS`. That catches a broken download, not a swapped one. If you have GitHub's `gh` and are signed in, the
+installer also checks that this repository's release workflow built the files, and stops if not; without `gh` it says
+that it left this out. No sudo, no Rust, only Python (3.9 or newer) or uv. On Windows, in PowerShell:
 
 ```powershell
 irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | iex

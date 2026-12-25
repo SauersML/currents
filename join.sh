@@ -74,6 +74,8 @@ else
         || die "could not download install.sh"
     if [ -n "$FROM" ]; then run bash "$inst" --from "$FROM" || die "install.sh failed: $(why)"
     else run bash "$inst" || die "install.sh failed: $(why)"; fi
+    checked=$(sed -n 's/^  checksums match SHA256SUMS/checksums match SHA256SUMS/p' "$LOG" | tail -n 1)
+    [ -z "$checked" ] || say "$checked"
 fi
 export PATH="$BIN_DIR:$PATH"
 IMC="$BIN_DIR/$CMD"

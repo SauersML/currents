@@ -154,6 +154,9 @@ jobs:
           "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "currents-node$EXE" > "currents-node$EXE.sha256"
       # The installers as a newcomer runs them, which gives the last published release; then against this build's own files laid
       # out as a release, twice (both are upgrades), and in a home with a space, where every command they print is run.
+      - name: install.sh and GitHub's attestation
+        if: runner.os != 'Windows'
+        run: bash tests/attestation.sh
       - name: Install from this build (install.sh)
         if: runner.os != 'Windows'
         run: |

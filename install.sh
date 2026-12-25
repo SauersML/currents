@@ -5,6 +5,8 @@
 #
 # Options (curl ... | bash -s -- OPTIONS):
 #   --tag TAG   install that release (default: the latest one; a prerelease only this way)
+#   --no-attestation  don't ask GitHub (with gh, if it is there and signed in) whether this repository's build made the
+#               files; also CURRENTS_NO_ATTESTATION=1, which join.sh passes on
 #   --from DIR  install from a directory holding the release files (CI's own build); no GitHub lookups
 # Re-running upgrades in place, also what was installed when Currents was called islandmail: that name's commands go on
 # working, and its folder is used where it is. Windows: install.ps1.
@@ -20,11 +22,14 @@ die() { printf 'currents install: %s\n' "$*" >&2; exit 1; }
 
 TAG=""
 FROM=""
+ATTEST=1
+[ -z "${CURRENTS_NO_ATTESTATION:-}" ] || ATTEST=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --tag) [ $# -ge 2 ] || die "--tag needs a value"; TAG="$2"; shift 2 ;;
+        --no-attestation) ATTEST=0; shift ;;
         --from) [ $# -ge 2 ] || die "--from needs a directory"; FROM="$2"; shift 2 ;;
-        -h|--help) sed -n '2,10p' "$0" 2>/dev/null || true; exit 0 ;;
+        -h|--help) sed -n '2,12p' "$0" 2>/dev/null || true; exit 0 ;;
         *) die "unknown option $1 (see --help)" ;;
     esac
 done
@@ -89,7 +94,26 @@ for f in "${FILES[@]}"; do
     [ -n "$want" ] || die "SHA256SUMS has no line for $f"
     [ "$(sum "$tmp/$f")" = "$want" ] || die "checksum mismatch for $f: refusing to install"
 done
-say "  checksums match SHA256SUMS"
+# SHA256SUMS comes from the same place as the files, so it only shows that they arrived whole. That this repository's own
+# build made it, for this very release, is what GitHub's attestation says; gh can check that when it is signed in.
+if [ -n "$FROM" ]; then
+    say "  checksums match SHA256SUMS"
+elif [ "$ATTEST" = 0 ]; then
+    say "  checksums match SHA256SUMS (attestation not checked, as you said)"
+elif ! command -v gh >/dev/null || ! gh attestation --help >/dev/null 2>&1; then
+    say "  checksums match SHA256SUMS (no gh here to check the attestation too)"
+elif ! gh auth token --hostname github.com >/dev/null 2>&1; then
+    say "  checksums match SHA256SUMS (gh is not signed in, so the attestation was not checked)"
+else
+    signer=$REPO   # releases from before the new name were signed under the old one
+    [ "$old_or_new" = currents ] || signer="${REPO%/*}/islandmail"
+    if ! why=$(gh attestation verify "$tmp/SHA256SUMS" --repo "$signer" --source-ref "refs/tags/$TAG" \
+        --signer-workflow "$signer/.github/workflows/build.yml" 2>&1); then
+        printf '%s\n' "$why" | grep -v '^$' | tail -n 3 >&2
+        die "GitHub does not confirm that $signer built these files for $TAG: nothing was installed. If only the check itself failed (no network, gh's sign-in ran out), run this again later, or without it: --no-attestation"
+    fi
+    say "  checksums match SHA256SUMS, and GitHub attests that $signer built them for $TAG"
+fi
 
 mkdir -p "$BIN_DIR" "$SHARE"
 # Rename over the old binary: a running node keeps its open copy.

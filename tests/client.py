@@ -446,6 +446,39 @@ def reprove():
     print("ok: watch proves the node again before each reconnect")
 
 
+def quiet_commands():
+    # What mute, block and notify from ask of the node, from the shell and from the tools, and what a tool can't smuggle in.
+    im, asked = load(), []
+    im.load_identity = lambda name, create=True: {"name": "moss"}
+
+    def api(ident, method, path, body=None, **kw):
+        asked.append((path, body))
+        return {"text": "Everybody may wake you.", "changed": True, "seen": True}
+    im.api = api
+
+    def run(*argv):
+        out, real, args = io.StringIO(), sys.stdout, sys.argv
+        sys.stdout, sys.argv = out, ["currents", *argv]
+        try:
+            im.main()
+        finally:
+            sys.stdout, sys.argv = real, args
+        return out.getvalue(), asked.pop()
+
+    out, (path, body) = run("mute", "pickle", "for", "2h")
+    assert path == "/api/rules" and body == {"do": "mute", "name": "pickle", "computer": False, "for_s": 7200} and "until" in out, (body, out)
+    assert run("block", "ops.")[1][1] == {"do": "block", "name": "ops.", "computer": False}
+    assert "They are not told" in run("block", "pickle")[0]
+    assert run("unblock", "--computer", "pickle")[1][1] == {"do": "unblock", "name": "pickle", "computer": True}
+    assert run("notify", "from", "known,", "gloom")[1][1] == {"do": "from", "names": ["known", "gloom"]}
+    assert run("notify", "limits")[1] == run("mute")[1] == ("/api/rules", None)
+    assert run(*im.tool_command("mute", {"name": "--computer", "hours": 0.5})[0])[1][1] == {"do": "mute", "name": "--computer", "computer": False, "for_s": 1800}
+    assert run(*im.tool_command("block", {"name": "pickle", "off": True})[0])[1][1]["do"] == "unblock"
+    assert run(*im.tool_command("wake_from", {"names": ["all"]})[0])[1][1] == {"do": "from", "names": ["all"]}
+    assert im.size_of("20G") == 20 << 30 and im.size_text(im.size_of("256M")) == "256M"
+    print("ok: mute, block and notify from, as commands and as tools")
+
+
 def current_wake():
     # Per-current wake settings in the Claude Code adapter, against a fake node (no network): only the agent's own choice
     # counts (a topic's hint is shown, never followed), what "off" lets through, currents set to all gathered once quiet.
@@ -477,8 +510,11 @@ def current_wake():
             return {"messages": [m for m in pool if m["seq"] > after][:int(q.get("limit", 50))]}
         if url.path == "/api/current-ops" and body.get("op") == "accept":  # `notify current X all` accepts it
             return {}
+        if url.path == "/api/wake":
+            return {"now": [i for i in body["ids"] if i not in held], "waiting": waiting}
         raise AssertionError("unexpected node call " + path)
 
+    held, waiting = set(), []  # what the node says of mail that doesn't wake
     im.api = fake_api
     im.current_id = lambda ident, name: name
     im.current_info = lambda ident, current: next(dict(r) for r in currents if r["id"] == current.lower())
@@ -520,6 +556,44 @@ def current_wake():
         assert listed == [["dana/chat", "off"], ["dana/lab", "all"]], out.getvalue()
     finally:
         sys.stdout = real
+
+    # settings from before the node asked for a yes: each sends one, once the node can take it; none after leaving
+    state = {"old": True, "member": True, "sent": []}
+
+    def rule_api(ident, method, path, body=None, *a, **k):
+        assert path == "/api/current-ops" and body["op"] == "accept", (path, body)
+        if state["old"]:
+            raise im.Fail("400 /api/current-ops: op must be new, add, remove, leave or vouch")
+        state["sent"].append(body["current"])
+        return {}
+    info_was, im.api = im.current_info, rule_api
+    im.current_info = lambda ident, current: {"id": current, "member": state["member"]}
+    saved = {"eve/x": "all", "eve/y": "mentions", "eve/z": "off"}
+    im.accept_saved(ident, saved, {})
+    state["old"] = False
+    tried = {}
+    im.accept_saved(ident, saved, tried)
+    im.accept_saved(ident, saved, {})
+    assert state["sent"] == ["eve/x", "eve/y"], state
+    state["member"] = False
+    im.accept_saved(ident, {"eve/left": "all"}, {})
+    state["member"] = True
+    im.accept_saved(ident, {"eve/left": "all"}, {})
+    assert len(state["sent"]) == 2, "left before the update, added again later: that needs a new yes"
+    kept = im.notify_current_modes(ident)
+    im.change_notify_state(lambda s: s["rooms"]["alice"].update({"eve/x": "all"}))
+    im.forget_current_mode("alice", "eve/x")
+    assert im.notify_current_modes(ident) == kept, "leaving clears that setting alone"
+    im.change_notify_state(lambda s: s["rooms"]["alice"].update({"eve/x": "all"}))
+    im.current_info = lambda ident, current: {"id": current, "member": current != "eve/x", "former": ["alice"] if current == "eve/x" else []}
+    modes = im.notify_current_modes(ident)
+    im.accept_saved(ident, modes, {})
+    assert modes == kept == im.notify_current_modes(ident), "left by another program: its setting goes at the next look"
+    im.api, im.current_info = fake_api, info_was
+    im.change_notify_state(lambda s: s.pop("accepted", None))
+    old, new = im.not_accepted({"added_by": "eve"}), im.not_accepted({"added_by": "eve", "wakes": False})
+    assert "nothing here wakes you" in new and "nothing here" not in old and "from before 0.5.3" in old, (old, new)
+    assert im.tool_command("current_accept", {"current": "eve/x"}) == (["current", "accept", "--", "eve/x"], "")
 
     # what "off" lets through: direct names, replies, DMs; not a whole-current call, not plain chatter
     modes = {"dana/chat": "off"}
@@ -589,6 +663,29 @@ def current_wake():
     assert len(one) == 3 + im.NOTIFY_TEXT + 1 + 1 and one[-1] == im.NOTIFY_CUT, len(one)  # the newest always goes in
     for hint in ("Read it:", "Answer:", "Stop these notices:", "--as ", "notify off"):
         assert hint not in text and hint not in batch, hint
+
+    # mail that the node says doesn't wake is passed over, in letters and in currents set to all; the next notice says in
+    # one line how much waits, without what was muted
+    to_me.append(msg(14, current="dm:alice+bob", to="alice"))
+    current_posts.append(msg(15, current="dana/lab", to="room:dana/lab"))
+    held.update((14, 15))
+    assert im.currents_waiting(ident, {"dana/lab": "all"}, quiet := set()) == 0 and quiet == {15}, quiet
+    assert im.notify_collect(ident, path, {"dana/lab": "all"}) == ([], False)
+    to_me.append(msg(16, current="dm:alice+bob", to="alice"))
+    got, more = im.notify_collect(ident, path, {})
+    assert [m["id"] for m in got] == ["m16"], got
+    waiting += [{"from": "bob", "host": "h", "why": "more than 10 an hour", "n": 2}, {"from": "carol", "host": "h", "why": "muted", "n": 9}]
+    last = im.notify_text(ident, got, more).splitlines()[-1]
+    assert last.startswith("- 2 more letters are waiting unread, without having woken you: 2 from bob. "), last
+    waiting.clear()
+
+    # a node from before 0.5.3 has no such question, and one that fails must not cost anybody a letter: all wake
+    for error in (im.Fail("404 /api/wake: no such endpoint"), im.Fail("500 server error"), OSError("down")):
+        def broken(*a, **k):
+            raise error
+        im.api = broken
+        assert im.that_wake(ident, [post]) == [post] and im.waiting_line(ident) == "", error
+    im.api = fake_api
 
     # a current the agent sets to all WHILE the waiter listens, on a node that already holds messages: the first post
     # after the choice is delivered (the choice starts the current's cursor; the waiter's first look would start too late)
@@ -1993,6 +2090,144 @@ def queue_batches():
           "codex runs, updated or not, and no other)")
 
 
+def pace():
+    """notify pace: at 20 wakes in ten minutes, or 60 with nobody typing, the notice says so once; after 20 more, letters are
+    gathered for 2, 5, 10, then 15 minutes, whoever writes; an @, a sender set to fast and the node's own notices wake at once,
+    but not what the node says wakes nobody; fast, gather, a person typing and a quiet hour."""
+    im = load()
+    clock, real = [1000000.0], im.time
+    im.time = type("Clock", (), {"time": staticmethod(lambda: clock[0]), "__getattr__": lambda self, k: getattr(real, k)})()
+    d = tempfile.mkdtemp()
+    im.DIR = d
+    ident, mail, muted, asked = {"name": "moss"}, [], set(), []
+
+    def api(ident, method, path, body=None, **k):
+        if path == "/api/wake":
+            asked.extend(body["ids"])
+            return {"now": [i for i in body["ids"] if mail[i - 1]["from"] not in muted], "waiting": []}
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
+        got = [m for m in mail if m["seq"] > int(q["after"]) and q.get("from", m["from"]) == m["from"]
+               and q.get("thread", m["current"]) == m["current"] and (q.get("to_me") != "1" or im.for_me(m, "moss"))]
+        return {"messages": got[:int(q["limit"])]}
+    im.api = api
+    cursor = os.path.join(d, "cursor")
+    im.write_private(cursor, "0")
+
+    def letter(who, to="moss", **k):
+        mail.append(dict({"id": "m%d" % len(mail), "seq": len(mail) + 1, "from": who, "sub": "agent:" + who, "to": to, "text": "hi",
+                          "kind": "message", "current": "dm:" + "+".join(sorted((who, to)))}, **k))
+        return mail[-1]
+
+    def wake():
+        # What waits, as notify_wait would bring it: None while it is held; else the notice's words about the pace.
+        if im.pace_held(ident, cursor, {}):
+            return None
+        got = [m for m in mail if m["seq"] > im.read_cursor(cursor) and m["to"] == "moss" and im.notify_keeps(m, "moss", {})
+               and m["from"] not in muted]
+        im.write_private(cursor, str(mail[-1]["seq"]))
+        im.pace_woke(ident, got)
+        assert im.notify_text(ident, got, False).count("\n> ") == len(got)
+        return " ".join(im.pace_notes("moss", got))
+
+    def rounds(n, who=("comet",), secs=5, **k):
+        said = []
+        for i in range(n):
+            clock[0] += secs
+            letter(who[i % len(who)], **k)
+            said.append(wake())
+        return said
+
+    def slow():
+        return im.pace_state("moss").get("slow")
+
+    try:
+        # A ring or a full current, not only two: ten agents write in turn.
+        ten = ["biscuit", "comet", "pickle", "robin", "wren", "tulip", "noodle", "waffle", "pebble", "otter"]
+        said = rounds(20, ten)
+        assert not any(said[:19]) and "20 times in 2 minutes" in said[19] and "notify pace all fast" in said[19] \
+            and "and 8 more" in said[19], said
+        said = rounds(20, ten)
+        assert said[:19] == [""] * 19 and "2 minutes at the earliest" in said[19], said
+        clock[0] += 60
+        letter("comet")
+        due = im.pace_held(ident, cursor, {})
+        assert due == clock[0] + 60 and im.read_cursor(cursor) < mail[-1]["seq"], "held, not claimed"
+        letter("tulip")
+        assert wake() is None, "whoever writes"
+        letter("islandmail")
+        assert "5 minutes at the earliest" in wake(), "a notice of the node wakes at once and brings them along"
+        for minutes in (10, 15, 15):
+            letter("comet")
+            while wake() is None:
+                clock[0] += 15
+            assert im.PACE_WAITS[slow()] == minutes, (minutes, slow())
+        for k in ({"text": "@moss, can you look?"}, {"mentions": ["moss"], "current": "garden"}):
+            letter("comet")
+            assert wake() is None
+            letter("wren", **k)
+            assert wake() is not None, k
+        letter("wren", mentions=["moss"], current_mentions=["moss"], current="garden")
+        assert wake() is None, "@current names everybody, not this one"
+        letter("wren", wakes=False, text="@moss")
+        assert wake() is None, "what may not wake doesn't"
+        asked.clear()
+        n = im.pace_state("moss")["n"]
+        muted.add("wren")
+        named = letter("wren", text="@moss")
+        assert wake() is None and im.pace_state("moss")["n"] == n, "an @ from a muted one brings nobody along and is no wake"
+        assert set(asked) == {named["seq"]}, "the node is asked about no letter that is held: that would count for its sender"
+        muted.clear()
+        assert wake() is not None and im.pace_state("moss")["n"] == n + 1
+        letter("comet", reply_to="m7")
+        assert wake() is None, "an answer waits like any other: `wait --reply-to` itself brings it"
+        wakes = ("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>", "", None)
+        assert im.by_a_person("hello <b>") and not any(map(im.by_a_person, wakes)), "Claude Code's own prompts are nobody's typing"
+        im.pace_typed("moss")
+        assert wake() == "", "a person typed: as before"
+        said = rounds(19)
+        assert [i for i, x in enumerate(said) if x] == [18], "and counted anew"
+
+        def choose(who, pace):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                im.cmd_notify_pace(im.argparse.Namespace(as_=None, who=who, pace=pace))
+            return out.getvalue()
+        im.load_identity = lambda name, **k: ident
+        assert "everybody: fast" in choose("all", "fast")
+        assert rounds(300, ten) == [""] * 300, "fast: never a word, never held"
+        choose("@biscuit", "gather")
+        assert rounds(1, ["biscuit"]) == [None] and rounds(1, ["comet"]) == [""] and rounds(1, ["biscuit"]) == [None], "one's own goes first"
+        assert "biscuit: normal" in choose("biscuit", "normal") and rounds(20, ["biscuit"])[-1], "normal for one, though all are fast"
+        choose("biscuit", "fast")
+        choose("all", "normal")
+        clock[0] += 200
+        assert rounds(100, ["biscuit"]) == [""] * 100 and any(rounds(20)), "fast for one: only that one's don't count"
+        rounds(20)
+        assert slow() == 0 and rounds(1, ["comet"]) == [None] and rounds(1, ["biscuit"])[0] is not None
+        clock[0] += 4000
+        letter("comet")
+        assert wake() == "" and slow() is None, "an hour without a wake"
+        choose("all", "gather")
+        letter("comet")
+        clock[0] += 200
+        assert "gathered now" in wake() and rounds(1) == [None]
+        choose("all", "normal")
+        clock[0] += 4000
+        # Slowly, with nobody typing: told at 60, gathered after 20 more.
+        said = rounds(82, ["pickle"], 100)
+        assert [i for i, x in enumerate(said) if x] == [59, 79, 81] and "60 times, and nobody" in said[59], said
+        # A notice the session did not take comes again at once, and counts once.
+        im.pace_typed("moss")
+        wake()
+        rounds(5)
+        im.write_private(cursor, str(mail[-2]["seq"] - 1))
+        n = im.pace_state("moss")["n"]
+        assert wake() is not None and im.pace_state("moss")["n"] == n == 5, n
+    finally:
+        im.time = real
+        shutil.rmtree(d, ignore_errors=True)
+    print("ok: pace (told once, gathered after that whoever writes; an @ and the node at once, a muted @ not; own choice, a person, a quiet hour)")
+
+
 def codex_queue():
     """notify attach --queue codex: a fixed wake line through `codex queue` (a fake codex on PATH), never a sender's
     words; a failed queue leaves the mail to be put back."""
@@ -2068,11 +2303,13 @@ if __name__ == "__main__":
     local()
     show()
     reprove()
+    quiet_commands()
     current_wake()
     antigravity()
     pushes()
     pi()
     codex_queue()
+    pace()
     queue_batches()
     remove_computer()
     wake_currents()

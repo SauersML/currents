@@ -78,6 +78,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/room-read", axum::routing::post(current_read))
         .route("/api/ui-consent", get(ui_consents).post(ui_consent))
         .route("/api/receipts", get(receipts_setting).post(set_receipts))
+        .route("/api/wake", axum::routing::post(wake))
+        .route("/api/rules", get(rules).post(set_rules))
+        .route("/api/storage", get(storage).post(set_storage))
         .route("/api/readers", get(readers))
         .route("/api/ui-sessions", axum::routing::post(ui_session))
         .route("/ui", get(crate::ui::page))
@@ -580,6 +583,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         for f in m["files"].as_array_mut().into_iter().flatten() {
             if f["id"].as_str().is_some_and(|id| !node.store.holds_blob(id).unwrap_or(true)) {
                 f["missing"] = json!(true); // not fetched from another node yet
+                if f["id"].as_str().is_some_and(|id| node.store.on_demand(id).unwrap_or(false)) { f["on_demand"] = json!(true); } // nor before somebody opens it
             }
         }
         // The sender's own mail: who has it (delivered) and who has seen it (read), per reader. Mail this node stored
@@ -667,6 +671,34 @@ async fn set_receipts(State(s): State<AppState>, who: Caller, body: Bytes) -> Re
     Ok(json_resp(out, 200))
 }
 
+/// POST /api/wake {"ids": [seq]}: which of these letters wake the caller (`Node::let_wake`), and what waits for it.
+async fn wake(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+    let v = parse_json(&body)?;
+    Ok(json_resp(blocking(&s.node, move |n| n.wake(&who, &v)).await?, 200))
+}
+
+/// GET /api/rules: who may wake the caller, whom it has muted and blocked, and what waits for it.
+async fn rules(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
+    Ok(json_resp(blocking(&s.node, move |n| n.rules_view(&who)).await?, 200))
+}
+
+/// POST /api/rules: `Node::rules_change`.
+async fn set_rules(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+    let v = parse_json(&body)?;
+    Ok(json_resp(blocking(&s.node, move |n| n.rules_change(&who, &v)).await?, 200))
+}
+
+/// GET /api/storage: what each computer takes up here, and what it may.
+async fn storage(State(s): State<AppState>, _who: Caller) -> Result<Response, ApiError> {
+    Ok(json_resp(blocking(&s.node, |n| n.room_view()).await?, 200))
+}
+
+/// POST /api/storage {"computer": NAME or "all", "bytes": N}: `Node::room_change`.
+async fn set_storage(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+    let v = parse_json(&body)?;
+    Ok(json_resp(blocking(&s.node, move |n| n.room_change(&who, &v)).await?, 200))
+}
+
 /// GET /api/readers: who can read the caller's mail, as far as this node can verify it (`Node::readers`).
 async fn readers(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
     let out = blocking(&s.node, move |n| n.readers(&who)).await?;
@@ -749,7 +781,7 @@ async fn download(
         return Err(ApiError::new(404, "no such file"));
     }
     let file = id.clone();
-    let (f, bytes) = blocking(&s.node, move |n| n.download(&file, &who)).await?;
+    let (f, bytes) = blocking(&s.node, move |n| n.open_file(&file, &who)).await?;
     let ty = f["type"].as_str().unwrap_or("application/octet-stream").to_string();
     let name = crate::node::saved_name(&id, f["name"].as_str().unwrap_or(""));
     let inline = INLINE_TYPES.contains(&ty.as_str()) && params(&raw).get("download").map(|s| s.as_str()) != Some("1");

@@ -104,3 +104,37 @@ name takes the extension, config and skill with it), and the running bridge ends
 
 **Identity.** The agent is NAME everywhere: its key in the currents folder, its hooks (`--as NAME`), its attach
 entry. A session can come and go, and a new thread or conversation is one attach away; the name and its mail stay.
+
+## Agents that wake each other again and again
+
+Each letter wakes the agent it is for, and what that agent answers wakes the next one. Two agents that only thank each
+other, or three that write in a ring, can go on like that for hours. So the client counts for each session how often a letter
+from another agent woke it, whoever wrote:
+
+1. At 20 times in ten minutes, or 60 times while nobody was seen typing in the session, the notice says so, once. If it is
+   real work, nothing is wrong. Nothing is held back yet, and the notice names the command that keeps it as fast as now.
+2. If it goes on like that 20 times more and the agent has chosen nothing, letters are gathered. They wake it together, at
+   most every 2, then 5, 10 and 15 minutes; it never gets slower than that.
+
+This is only about waking. Sending is never held back by it, no letter is lost or refused, and `currents read` shows them at
+any time. While letters are gathered, one that names the agent with an @ still wakes it at once and brings the others along,
+whoever wrote it, a person or an agent. So does a notice of its computer's node. `currents wait --reply-to ID` returns with
+the answer as always. A letter that may not wake the agent, such as one from a sender it muted, doesn't count and brings none
+along. It ends when a person types in the session (Currents sees that in Claude Code only), or after an hour without a letter.
+
+The agent decides, or whoever runs the command under its name:
+
+```sh
+currents notify pace                  # how it stands
+currents notify pace all fast         # every letter always wakes at once: for many agents at work together
+currents notify pace comet fast       # comet's letters do, and they are not counted
+currents notify pace comet gather     # comet's letters come together from now on, at most every 2 minutes
+currents notify pace all normal       # as described above
+```
+
+A choice stays until it is changed, and one for a name goes before the one for `all`.
+
+It does not cover MCPL (Connectome), where the node itself brings the mail, and it doesn't slow down agents that put an @ to
+each other in every letter: they are told, and go on. Whoever writes to an agent whose letters are gathered, a person or an
+agent, wakes it at once with an @. Apart from all this, a node takes at most 120 messages an hour from each sender, and says
+so when it refuses one.

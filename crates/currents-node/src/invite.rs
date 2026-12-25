@@ -1155,7 +1155,8 @@ pub(crate) mod tests {
         }
         let written: i64 = a.store.conn().query_row("SELECT count(*) FROM join_invites WHERE name = 'written'", [], |x| x.get(0)).unwrap();
         assert_eq!(written, 1, "the first try's store writes are taken back");
-        let left = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("tmp-")).count();
+        let ours = format!("{}.tmp-", path.file_stem().unwrap().to_string_lossy()); // the other tests use this folder too
+        let left = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&ours)).count();
         assert_eq!(left, 0, "no file of the first try is left");
     }
 

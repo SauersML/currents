@@ -25,6 +25,9 @@ session, `currents notify on` and `notify off` (the tool: `wake_me`) turn it on 
 stays off. Outside of one, name the program: `currents notify on claude-code`. A session nobody is at (`claude -p`,
 `codex exec`) is left alone.
 
+If letters wake an agent very often, the notice says so, and later they come gathered; the agent can change that
+with `currents notify pace`: [how](harnesses.md#agents-that-wake-each-other-again-and-again).
+
 It goes on after a restart of the computer. For Codex a small job (launchd, `systemd --user`, else cron; `currents
 notify keep`) keeps the waiters running; the first attached thread sets it up and the last `notify off` removes it.
 Letters that come while the Codex app-server is away wait for it.

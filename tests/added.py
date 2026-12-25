@@ -121,7 +121,7 @@ def main():
         said = hook({"hookEventName": "PreInvocation"}, "--harness", "antigravity")
         check("nothing for Antigravity", said.strip() == "{}", said[-300:])
         check("nothing before the next prompt", told_now().strip() == "")
-        rc, out = cl("moss", "wait", "--mention", "--timeout", "3")
+        rc, out = cl("moss", "--take", "wait", "--mention", "--timeout", "3")
         check("nothing for wait", rc == 3, out[-200:])
 
         # Set to all by moss itself: that is a yes. So is accept.
@@ -135,6 +135,23 @@ def main():
             check("%s wakes now" % current, "wakes" not in arrives("@moss " + n))
         said = told_now()
         check("the program shows both", "@moss five" in said and "@moss six" in said, said[-500:])
+
+        # A setting saved before the update, without a yes: the next look of the program sends it, once.
+        must("gloom", "current", "new", "tea", "@moss")
+        wait_for(lambda: len(added_notices()) == 3, timeout=60)
+        must("gloom", "current", "send", "gloom/tea", "@moss early")
+        check("not yet", arrives("@moss early").get("wakes") is False)
+        path = os.path.join(work, "client-here", "notify.json")
+        with open(path) as f:
+            state = json.load(f)
+        state.setdefault("rooms", {}).setdefault("moss", {})["gloom/tea"] = "all"
+        with open(path, "w") as f:
+            json.dump(state, f)
+        told_now()
+        must("gloom", "current", "send", "gloom/tea", "for all")
+        check("a saved all is a yes", "wakes" not in arrives("for all"))
+        must("moss", "--take", "current", "leave", "gloom/tea")
+        check("leaving clears it", "gloom/tea" not in cl("moss", "notify", "current")[1])
 
         # Left: being added again changes nothing, and is not told twice by the same one.
         must("moss", "current", "leave", "gloom/pizza")

@@ -217,7 +217,7 @@ CREATE VIEW replicated AS SELECT messages.*, e.env FROM messages LEFT JOIN envel
 const STORE_VERSION: i64 = currents_core::versions::STORE;
 
 /// Each message `m` and attachment id `b.value` it names, without reading the many rows that name none.
-const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b WHERE m.blobs != '[]'";
+pub(crate) const NAMING: &str = "messages m INDEXED BY messages_blobs, json_each(m.blobs) b WHERE m.blobs != '[]'";
 
 /// Read-only connections (`Store::read`).
 pub(crate) const READERS: usize = 8;
@@ -284,6 +284,8 @@ pub struct Extra {
     pub reply_to: Option<String>,
     /// Written here just now: not stored once its sender's certificate is revoked.
     pub fresh: bool,
+    /// Keys it is sealed to whose agents here do not see it (`guard`, block).
+    pub hide: Vec<String>,
 }
 
 impl Extra {
@@ -296,7 +298,7 @@ impl Extra {
                    else if meta.current.is_some() { "post" } else { "mail" };
         let mentions = (!meta.mentions.is_empty())
             .then(|| format!(",{},", meta.mentions.iter().map(|m| norm(m)).collect::<Vec<_>>().join(",")));
-        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), fresh: false }
+        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), fresh: false, hide: vec![] }
     }
 }
 
@@ -698,6 +700,11 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
+/// The keys a row is sealed to, without those whose agents do not see it.
+fn audience(h: &Header, extra: &Extra) -> Result<String> {
+    Ok(serde_json::to_string(&h.audience.iter().filter(|k| !extra.hide.contains(k)).collect::<Vec<_>>())?)
+}
+
 /// Keeps the envelope JSON of the row just inserted (`envelopes`).
 fn put_envelope(db: &Connection, json: &str) -> Result<()> {
     db.execute("INSERT INTO envelopes (id, env) VALUES (?, ?)", params![db.last_insert_rowid(), json])?;
@@ -926,6 +933,7 @@ impl Store {
         }
         crate::invite::init(&db)?;
         crate::wake::init(&db)?;
+        crate::guard::init(&db)?;
         let mut free = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
@@ -1132,7 +1140,7 @@ impl Store {
                 if replay { None } else { extra.meta.as_deref() },
                 if replay { None } else { extra.mentions.as_deref() },
                 if replay { None } else { extra.reply_to.as_deref() },
-                if replay { "[]".to_string() } else { serde_json::to_string(&h.audience)? },
+                if replay { "[]".to_string() } else { audience(h, extra)? },
                 key.trim_end_matches('='),
                 (!replay).then(|| seal_ck(&self.ck_key, &env.id, ck)).transpose()?,
             ],
@@ -1179,7 +1187,6 @@ impl Store {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn get(&self, id: i64, viewer: &Caller) -> Result<Option<Row>> {
         let mut row = row_by(&self.read(), "id = ?", params![MAX_TEXT, id])?.filter(|r| self.visible(r, viewer));
         self.screen_rows(viewer, row.as_mut_slice())?;
@@ -1664,6 +1671,12 @@ impl Store {
                                   AND day != 'local' AND {})", Served::sql()), served.params([id.to_string().into()]), |r| r.get(0)).optional()?)
     }
 
+    /// Whether a peer that is served an envelope naming attachment `id` may have it (`served_blob`), held here or not.
+    pub fn serves_blob(&self, id: &str, served: &Served) -> Result<bool> {
+        Ok(self.read().prepare(&format!("SELECT 1 FROM {NAMING} AND b.value = ?6 AND day != 'local' AND {}", Served::sql()))?
+            .exists(served.params([id.to_string().into()]))?)
+    }
+
     pub fn envelopes(&self, ids: &[String]) -> Result<Vec<String>> {
         let db = self.read();
         let mut st = db.prepare("SELECT env FROM replicated WHERE env_id = ?")?;
@@ -1987,11 +2000,17 @@ impl Store {
     /* Attachments */
 
     pub fn put_blob(&self, id: &str, data: &[u8], now_ms: i64) -> Result<()> {
-        let db = self.conn();
-        db.execute(
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let asked = crate::guard::asked_for(&tx, id)?;
+        let new = tx.execute(
             "INSERT OR IGNORE INTO blobs (id, data, size, created) VALUES (?, ?, ?, ?)",
             params![id, data, data.len() as i64, now_ms],
         )?;
+        if new > 0 {
+            crate::guard::stored_blob(&tx, id, data.len(), asked)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2014,10 +2033,12 @@ impl Store {
         Ok(self.read().prepare("SELECT 1 FROM blobs WHERE id = ?")?.exists([id])?)
     }
 
-    /// Blob ids some stored envelope references that this node does not hold yet.
+    /// Blob ids some stored envelope references that this node does not hold yet, without those that wait to be opened
+    /// (`guard`).
     pub fn missing_blobs(&self, after: &str, limit: usize) -> Result<Vec<String>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT id FROM pending_blobs WHERE id > ? ORDER BY id LIMIT ?")?;
+        let mut st = db.prepare("SELECT id FROM pending_blobs p WHERE id > ?
+            AND NOT EXISTS (SELECT 1 FROM guard_ask a WHERE a.id = p.id AND a.wanted = 0) ORDER BY id LIMIT ?")?;
         let rows = st.query_map(params![after, i64::try_from(limit)?], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -2112,12 +2133,12 @@ impl Store {
         Ok(rows)
     }
 
-    /// `current_events` with the writing node and when each came here: (envelope, time, sender, meta, node, received ms).
-    pub fn event_steps(&self, thread: &str) -> Result<Vec<(String, String, String, String, String, i64)>> {
+    /// `current_events` with the writing node and when each came here: (envelope, time, sender, meta, node, received ms, row).
+    pub fn event_steps(&self, thread: &str) -> Result<Vec<(String, String, String, String, String, i64, i64)>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT env_id, ts, sender, meta, node, received FROM messages WHERE kind = 'event' AND thread = ? \
+        let mut st = db.prepare("SELECT env_id, ts, sender, meta, node, received, id FROM messages WHERE kind = 'event' AND thread = ? \
                                  AND text IS NOT NULL AND meta IS NOT NULL")?;
-        let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -2515,7 +2536,7 @@ impl Store {
                     parents = ?, audience = ?, agent_key = ?, agent_sig = ?, readers = ?, text = ?, files = ?, kind = ?, \
                     meta = ?, mentions = ?, reply_to = ?, ck = ? WHERE env_id = ? AND mode = 'sealed'",
                    params![h.from, v.sender_sub, h.to, h.thread, h.mode.as_str(), serde_json::to_string(&h.parents)?,
-                           serde_json::to_string(&h.audience)?, h.attest.key.trim_end_matches('='), h.attest.sig, readers,
+                           audience(h, extra)?, h.attest.key.trim_end_matches('='), h.attest.sig, readers,
                            text, files, extra.kind, extra.meta, extra.mentions, extra.reply_to,
                            seal_ck(&self.ck_key, env_id, ck)?, env_id])?;
         Ok(())
@@ -2961,6 +2982,30 @@ impl Store {
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
+    /// The membership events of `thread` with the mark `kind` (`claim_receipt` with no agent).
+    pub fn marked_events(&self, thread: &str, kind: &str) -> Result<std::collections::HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT s.of FROM messages m JOIN receipts_sent s ON s.of = m.env_id AND s.agent = '' AND s.kind = ? \
+                                 WHERE m.kind = 'event' AND m.thread = ?")?;
+        let ids = st.query_map([kind, thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// The last row here when the guest's node `node` got `name`: 0 for the first node that had it. A node takes it over
+    /// from one that is `gone`; until then both have it.
+    pub fn name_since(&self, name: &str, node: &str, gone: impl Fn(&str) -> bool) -> Result<i64> {
+        let k = format!("guest_name:{name}");
+        let had: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = ?", [&k], |r| r.get(0)).optional()?;
+        let since = match had.as_deref().and_then(|v| v.split_once(' ')) {
+            Some((n, since)) if n == node || !gone(n) => return Ok(since.parse()?),
+            Some(_) => self.last_id()?,
+            None => 0,
+        };
+        self.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
+                            params![k, format!("{node} {since}")])?;
+        Ok(since)
+    }
+
     pub fn receipt_sent(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
         let db = self.read();
         let sent = db.prepare("SELECT 1 FROM receipts_sent WHERE of = ? AND agent = ? AND kind = ?")?.exists(params![of, norm(agent), kind])?;
@@ -3117,9 +3162,10 @@ impl Store {
     pub fn added_notice(&self, agent: &str, to_key: &str, node_key: &str, text: &str, quiet: bool, told: &[(&str, &str)]) -> Result<i64> {
         let mut db = self.conn();
         let tx = db.transaction()?;
+        let now = currents_core::now_ts(); // one time for one notice: they are counted by it
         for (thread, adder) in told {
             tx.execute("INSERT OR REPLACE INTO added_told (agent, thread, adder, at) VALUES (?, ?, ?, ?)",
-                       params![norm(agent), thread, adder, currents_core::now_ts()])?;
+                       params![norm(agent), thread, adder, now])?;
         }
         let row = Self::notice_in(&tx, node_key, agent, to_key, crate::wake::ADDED_THREAD, text)?.context("the notice was not stored")?;
         if quiet {

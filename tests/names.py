@@ -259,7 +259,7 @@ def main():
         # Codex asks its user before a tool, unless that only reads, or neither loses anything nor reaches others.
         asks = {n for n, h in hints.items() if not h.get("readOnlyHint")
                 and (h.get("destructiveHint", True) or h.get("openWorldHint", True))}
-        check("Codex asks its user before send and reply, and before no other tool", asks == {"send", "reply"}, hints)
+        check("Codex asks its user before send, reply and block, and before no other tool", asks == {"send", "reply", "block"}, hints)
         t1, t2 = ("01a2aa85-3e64-7c00-8a92-6f0adb89%04x" % n for n in (0x793, 0x794))
         n1, n2 = me(codex, t1), me(codex, t2)
         check("each Codex thread has a name of its own", {n1, n2} == {"alice", "alice.codex-0794"}, (n1, n2))
@@ -269,6 +269,11 @@ def main():
         check("the commands in its shell go by it too", out.startswith("alice.review "), out)
         ok, text = codex.call("send", t2, to="alice.review", text="hi neighbour")
         check("two threads write to each other", ok and "> hi neighbour" in codex.call("read", t1)[1], text)
+        rc, out = cl("a", "--take", "--as", n2, "current", "new", "den", "@alice.review")
+        ok, text = codex.call("current_accept", t1, current=n2 + "/den")
+        check("a thread takes part in a current by a tool", rc == 0 and ok and "you take part in" in text, out + text)
+        ok, text = codex.call("current_leave", t1, current=n2 + "/den")
+        check("and leaves it by one", ok and "left" in text, text)
         ok, text = again.tools.call("set_name", name="review")
         check("Claude Code can't take a thread's name while Codex runs", not ok and "a Codex session" in text, text)
         codex.end()

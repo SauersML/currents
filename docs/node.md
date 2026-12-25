@@ -59,7 +59,8 @@ both would write, which destroys the store.
 ## Attachments that are missing
 
 A node fetches the attachments of new mail from the nodes it syncs with. One that none of them has yet is shown as "not here
-yet", and the node asks again: after 30 seconds, then each time twice as long, up to once a day. This counts the missing ones
+yet", and the node asks again: after 30 seconds, then each time twice as long, up to once a day. A large one
+from a computer that joined by invite is "fetched when you open it" ([room on the disk](quiet.md#room-on-the-disk)). This counts the missing ones
 by day, without names or contents (`bytes` only for mail this node can read):
 
 ```sh

@@ -634,7 +634,13 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             r.envelopes = envelopes;
             r.taken = Some(taken);
         }
-        Req::Blob { id } => r.blob = node.store.served_blob(&id, &served)?.map(|b| currents_core::b64u(&b)),
+        Req::Blob { id } => {
+            r.blob = node.store.served_blob(&id, &served)?.map(|b| currents_core::b64u(&b));
+            // One that waits here until somebody opens it: a reader on the peer's side has.
+            if r.blob.is_none() && node.store.on_demand(&id)? && node.store.serves_blob(&id, &served)? && node.store.want_blob(&id, false)? {
+                node.resync.notify_one();
+            }
+        }
         Req::Certs => {
             // A node with receipts off counts as one that sends, reads and fetches none.
             r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied(), currents_core::now_millis());
@@ -768,13 +774,18 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(3600);
 
 async fn call(conn: &Connection, network: &str, req: &Req) -> Result<Resp> {
+    call_within(conn, network, req, MAX_RESP).await
+}
+
+/// `call`, for an answer of at most `most` bytes: the rest of a longer one is not read.
+async fn call_within(conn: &Connection, network: &str, req: &Req, most: usize) -> Result<Resp> {
     let (mut send, mut recv) = tokio::time::timeout(IDLE_TIMEOUT, conn.open_bi()).await??;
     let request = serde_json::to_vec(&(network, req))?;
     tokio::time::timeout(IDLE_TIMEOUT, send.write_all(&request)).await??;
     send.finish()?;
     let mut bytes = Vec::new();
     while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, recv.read_chunk(1 << 20)).await?? {
-        anyhow::ensure!(bytes.len() + chunk.len() <= MAX_RESP, "sync response over {MAX_RESP} bytes");
+        anyhow::ensure!(bytes.len() + chunk.len() <= most, "sync response over {most} bytes");
         bytes.extend_from_slice(&chunk);
     }
     Ok(serde_json::from_slice(&bytes)?)
@@ -1567,18 +1578,21 @@ impl Ctx {
                 // Remember the attempt even if this connection times out. Retry misses after wrapping around.
                 blob_after.clone_from(&id);
                 if !kept.lacking.due(&id, std::time::Instant::now()) || node.refused_from(&source, &id) { continue; }
-                let (full, trust) = (crate::node::MAX_BLOB as f64, *node.trust.borrow());
+                let (cap, trust) = (block_in_place(|| node.store.blob_cap(&id))?, *node.trust.borrow());
+                if !block_in_place(|| node.fetch_now(&id, cap))? { continue; }
+                let full = cap as f64;
                 if let Err(e) = block_in_place(|| node.charge_blob(&id, full)) {
                     node.note_refused(&id, &source, trust, &e);
                     continue;
                 }
-                let Some(b64) = call(&conn, &network, &Req::Blob { id: id.clone() }).await?.blob else {
+                let most = 4 * cap.div_ceil(3) + (1 << 20);
+                let Some(b64) = call_within(&conn, &network, &Req::Blob { id: id.clone() }, most).await?.blob else {
                     let _ = block_in_place(|| node.charge_blob(&id, -full));
                     kept.lacking.missed(id, std::time::Instant::now());
                     continue;
                 };
                 let data = currents_core::b64u_decode(&b64)
-                    .filter(|d| (40..=crate::node::MAX_BLOB).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
+                    .filter(|d| (40..=cap).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
                 let _ = block_in_place(|| node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full));
                 match data {
                     Some(data) => {
@@ -1796,7 +1810,7 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
                 Ok(Ok(_)) => {}
             }
             let n = pruning.clone();
-            match tokio::task::spawn_blocking(move || n.prune_relayed()).await {
+            match tokio::task::spawn_blocking(move || n.prune_relayed().and_then(|_| n.guard_upkeep())).await {
                 Ok(Err(e)) => tracing::error!("dropping old sealed envelopes: {e:#}"),
                 Err(e) => tracing::error!("dropping old sealed envelopes: {e}"),
                 Ok(Ok(_)) => {}
@@ -2297,7 +2311,12 @@ mod tests {
         let router = Router::builder(ep.clone()).accept(JOIN_ALPN, proto.clone()).spawn();
         let to = entry(&a.seed, &ep);
         let mut new = Vec::new();
-        for i in 0..N { new.push(newcomer(&a, &format!("agent{i}")).await?); }
+        for i in 0..N {
+            // Only what asks: 50 open stores would need more files than many systems let a process open.
+            let (j, reply) = newcomer(&a, &format!("agent{i}")).await?;
+            let d = j.dialer.lock().unwrap().clone().unwrap();
+            new.push((d, reply));
+        }
 
         let addr = EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]);
         let outsider = local_endpoint(None).await?;
@@ -2317,10 +2336,9 @@ mod tests {
 
         let began = std::time::Instant::now();
         let gate = Arc::new(tokio::sync::Barrier::new(N));
-        let joins: Vec<_> = new.iter().cloned().map(|(j, reply)| {
+        let joins: Vec<_> = new.iter().cloned().map(|(d, reply)| {
             let (to, gate) = (to.clone(), gate.clone());
             tokio::spawn(async move {
-                let d = j.dialer.lock().unwrap().clone().unwrap();
                 gate.wait().await;
                 match try_join(&d, &to, &reply, &Default::default()).await {
                     Try::Answered(v) if v["ok"] == true => Ok(began.elapsed()),
@@ -2719,9 +2737,16 @@ mod tests {
         Ok(nets)
     }
 
+    /// An address for a node to bind later, as in tests/two_nodes.py: below the system's own range, from which any socket
+    /// may get a number before the node binds it. This process holds the number in TCP for good, so no test gets it twice.
     fn free_udp() -> String {
-        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.local_addr().unwrap().to_string()
+        loop {
+            let port = 20000 + u16::from_le_bytes(currents_core::random_bytes::<2>()) % 12768;
+            let (Ok(held), Ok(_)) = (std::net::TcpListener::bind(("127.0.0.1", port)), std::net::UdpSocket::bind(("0.0.0.0", port)))
+                else { continue };
+            std::mem::forget(held);
+            return format!("127.0.0.1:{port}");
+        }
     }
 
     fn day_anchor(seed: &Seed, network: &str, day: &str, hash: &str, ms: i64) -> currents_core::anchor::Anchor {

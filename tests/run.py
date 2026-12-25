@@ -16,7 +16,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
-          "start", "autostart", "invite", "guest", "join_many", "hub_current", "added", "late_current", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live:1", "live:2", "private_talk"]
+          "start", "autostart", "invite", "guest", "join_many", "hub_current", "added", "late_current", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live:1", "live:2", "private_talk", "quiet"]
 
 
 # About how many seconds each takes: the longest start first, and the parts take equally long. One that isn't here counts 60.

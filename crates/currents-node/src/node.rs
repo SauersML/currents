@@ -222,7 +222,7 @@ pub struct Deferred(pub i64);
 
 impl std::fmt::Display for Deferred {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "over its writer's share or dated ahead; skipped until {}", currents_core::ts_from_millis(self.0))
+        write!(f, "over its writer's share or room, or dated ahead; skipped until {}", currents_core::ts_from_millis(self.0))
     }
 }
 
@@ -292,7 +292,7 @@ pub struct Node {
     pub live_news: watch::Sender<u64>,
     /// The mail an agent's host last left unanswered, by the agent's key, and how many times (`mcpl::patience`).
     pub unanswered: Mutex<HashMap<String, (i64, u32)>>,
-    rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
+    pub(crate) rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
     touched: Mutex<HashMap<String, i64>>,
     auth_seen: Mutex<HashSet<String>>,
     /// Agent keys a post-capable /ui session lent this node (in memory only, until the session expires): agent key ->
@@ -315,6 +315,8 @@ pub struct Node {
     audience_at: Mutex<Option<(u64, i64)>>,
     /// An agent here said yes to a current: `check_audience` looks again though no membership event came.
     pub(crate) audience_again: std::sync::atomic::AtomicBool,
+    /// When (ms) an agent may hear of the adds that were held back; 0: none are.
+    pub(crate) added_due: std::sync::atomic::AtomicI64,
     /// This node's hybrid (Ed25519 + ML-DSA-65) key for day anchors, from its seed.
     anchor_key: currents_core::sigs::KeyPair,
     /// Fixed days whose id set this node knows (day -> (fixed hash, ids)): its own, once it holds exactly that set, or
@@ -427,6 +429,7 @@ impl Node {
             receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
             audience_again: false.into(),
+            added_due: 0.into(),
             anchor_key: currents_core::sigs::KeyPair::new(seed.clone(), currents_core::sigs::SUITE_HYBRID)
                 .expect("hybrid suite"),
             known: Mutex::new(HashMap::new()),
@@ -478,6 +481,11 @@ impl Node {
     pub fn refused_now(&self, id: &str) -> bool {
         let keys: Vec<String> = self.refused.lock().unwrap().keys().filter(|k| k.ends_with(id)).cloned().collect();
         keys.iter().any(|k| self.still_refused(k))
+    }
+
+    /// What was deferred is offered again at the next sync.
+    pub(crate) fn forget_deferrals(&self) {
+        self.refused.lock().unwrap().retain(|_, r| r.1 == i64::MAX);
     }
 
     fn still_refused(&self, key: &str) -> bool {
@@ -747,7 +755,7 @@ impl Node {
         self.charge(&writer, [0.0, bytes], &self.members.read().unwrap().clone())
     }
 
-    fn vouched_agents(&self, members: &MemberList) -> Vec<Agent> {
+    pub(crate) fn vouched_agents(&self, members: &MemberList) -> Vec<Agent> {
         self.store.vouch_currents().unwrap_or_default().iter()
             .flat_map(|current| self.current_vouched(current, members).unwrap_or_default()).collect()
     }
@@ -829,6 +837,11 @@ impl Node {
             let _ = self.store.seen(&m.name, &m.sub, 0);
         }
         tracing::info!("adopted member list seq {} ({} members, {} nodes)", list.seq, list.members.len(), list.nodes.len());
+        if cur.nodes.iter().any(|n| !list.nodes.iter().any(|m| m.key == n.key)) {
+            if let Err(e) = self.guard_upkeep() {
+                tracing::warn!("giving back the room of a computer that was put out: {e:#}");
+            }
+        }
         Ok(true)
     }
 
@@ -1452,7 +1465,9 @@ impl Node {
         let (v, o) = env
             .verify_by(&members, &agents, now_millis(), &self.opening_keys(env.ts_ms()))
             .map_err(|e| ApiError::new(503, format!("this node cannot write mail: {e}")))?;
-        let readers = (mode == Mode::Private).then(|| readers_of(&self.reader_agents(&agents), &o.header));
+        let mut readers = (mode == Mode::Private).then(|| readers_of(&self.reader_agents(&agents), &o.header));
+        let extra = crate::store::Extra {
+            hide: self.screen(&o.header.from, &env.node, extra.kind, mode, &mut readers, &o.header.audience, &agents)?.hide, ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now_millis(), &extra)? {
@@ -1821,6 +1836,7 @@ impl Node {
         let writer = parse_key(&env.node)?;
         let bytes = env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>();
         self.charge(&writer, [env.keys.len() as f64, bytes as f64], &members)?;
+        self.room_for(&writer, bytes, &members)?;
         let read = if members.is_node(&writer) {
             self.open_trusted(&env, &members, revocation_cut(env.ts_ms(), now_millis(), standing))?
         } else {
@@ -1832,6 +1848,7 @@ impl Node {
         }
         let Some((o, v)) = read else {
             let extra = crate::store::Extra { kind: "mail", ..Default::default() };
+            self.plan_blobs(&env, None, &members, false)?;
             let row = self.store.insert_with(&env, None, None, "[]", None, now_millis(), &extra)?.map(Arc::new);
             if row.is_some() {
                 self.note_sealed(&env);
@@ -1993,7 +2010,8 @@ impl Node {
                 .and_then(|mut o| self.verify_read(&env, &mut o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
             match opened {
                 Some((o, v)) => {
-                    let (files, _, extra, readers) = opened_fields(&id, &o, &self.reader_agents(&agents))?;
+                    let (files, _, mut extra, mut readers) = opened_fields(&id, &o, &self.reader_agents(&agents))?;
+                    extra.hide = self.screen(&o.header.from, &env.node, extra.kind, o.header.mode, &mut readers, &o.header.audience, &agents)?.hide;
                     self.store.fill_opened(&id, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(),
                                            &o.body.text, &files, &extra)?;
                 }
@@ -2099,17 +2117,24 @@ impl Node {
         }
         let v = env.verify_opened(&o, members, &vouched)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
-        self.keep_to_current(env, &mut o, members, &meta)?;
+        self.keep_to_current(env, &mut o, &meta)?;
         Ok((o, v))
     }
 
     fn store_opened(&self, env: &Envelope, o: Opened, v: currents_core::Verified) -> Result<Option<Arc<Row>>> {
         let h = &o.header;
         let agents = self.agents();
-        let (files_json, meta, extra, readers) = opened_fields(&env.id, &o, &self.reader_agents(&agents))?;
+        let (mut files_json, meta, mut extra, mut readers) = opened_fields(&env.id, &o, &self.reader_agents(&agents))?;
+        let screened = self.screen(&h.from, &env.node, extra.kind, h.mode, &mut readers, &h.audience, &agents)?;
+        extra.hide = screened.hide;
+        if screened.gone {
+            files_json = "[]".into();
+        }
+        let members = self.members.read().unwrap().clone();
+        self.plan_blobs(env, Some(&o), &members, screened.gone)?;
         let read = Read { header: h, v: &v, ck: &o.ck };
-        let Some(row) =
-            self.store.insert_with(env, Some(read), Some(&o.body.text), &files_json, readers.as_deref(), now_millis(), &extra)?
+        let text = (!screened.gone).then_some(o.body.text.as_str());
+        let Some(row) = self.store.insert_with(env, Some(read), text, &files_json, readers.as_deref(), now_millis(), &extra)?
         else {
             return Ok(None);
         };
@@ -2119,7 +2144,9 @@ impl Node {
         if h.mode == Mode::Private {
             let granted: Vec<String> = self.store.grants_for(&env.id)?.into_iter().flat_map(|g| g.2).collect();
             if !granted.is_empty() {
-                self.store.add_readers(&env.id, &names_with_keys(&self.reader_agents(&agents), &granted))?;
+                let mut names = names_with_keys(&self.reader_agents(&agents), &granted);
+                self.unblocked(&mut names, &h.from, &env.node, extra.kind)?;
+                self.store.add_readers(&env.id, &names)?;
             }
         }
         if !meta.grant.is_empty() {
@@ -2154,6 +2181,11 @@ impl Node {
     /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
     /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
     pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
+        if let Some(w) = reader.filter(|_| kind == "read") {
+            if let Err(e) = self.store.held_read(&w.name, rows) {
+                tracing::warn!("mail that waited: {e:#}");
+            }
+        }
         if self.opts.no_receipts {
             return;
         }
@@ -2390,7 +2422,7 @@ impl Node {
                 }
                 _ = tick.tick() => {
                     let n = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || n.check_alarms()).await;
+                    let _ = tokio::task::spawn_blocking(move || { n.check_alarms(); n.tell_waiting(); }).await;
                 }
             }
         }
@@ -2400,7 +2432,7 @@ impl Node {
        set grows */
 
     /// The agents this node holds (an identity file here) and signs in, as callers.
-    fn local_agents(&self) -> Vec<Caller> {
+    pub(crate) fn local_agents(&self) -> Vec<Caller> {
         let held: HashSet<(String, String)> = self.held().into_iter().map(|(n, s)| (norm(&n), fmt_key(&s.public()))).collect();
         let me = self.me();
         let mut out: Vec<Caller> = self.agents().into_iter()
@@ -2542,7 +2574,9 @@ impl Node {
     /// `readers` gives, a later check the lines of every item new since, in one notice.
     pub fn check_audience(&self) {
         let now_at = (*self.trust.borrow(), self.store.last_event_id().unwrap_or(0));
-        if !self.audience_again.swap(false, std::sync::atomic::Ordering::Relaxed) && *self.audience_at.lock().unwrap() == Some(now_at) {
+        let due = self.added_due.load(std::sync::atomic::Ordering::Relaxed);
+        let due = due != 0 && currents_core::now_millis() >= due;
+        if !self.audience_again.swap(false, std::sync::atomic::Ordering::Relaxed) && !due && *self.audience_at.lock().unwrap() == Some(now_at) {
             return;
         }
         let me = fmt_key(&self.me());
@@ -2553,6 +2587,7 @@ impl Node {
         };
         let mut ok = true;
         let outside = self.added_from_outside().unwrap_or_default();
+        self.added_due.store(0, std::sync::atomic::Ordering::Relaxed);
         for who in self.local_agents() {
             if let Err(e) = self.tell_added(&who, &outside) {
                 tracing::warn!("who added {}: {e:#}", who.name);
@@ -2878,27 +2913,6 @@ impl Node {
         true
     }
 
-    /// The current as this node folds the membership events it can read. None: a current with no events here (a plain
-    /// thread, or a current this node has not heard of).
-    pub fn current_state(&self, id: &str) -> Result<Option<currents_core::current::State>> {
-        use currents_core::current;
-        if current::dm_pair(id).is_some() {
-            return Ok(Some(current::fold(id, &mut [])));
-        }
-        let rows = self.store.current_events(id)?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut metas: Vec<(String, String, String, current::Meta)> = rows.into_iter()
-            .filter_map(|(e, ts, from, raw)| current::Meta::parse(&raw).ok().map(|m| (e, ts, from, m))).collect();
-        for (_, _, from, m) in &mut metas {
-            if let Some(event) = &mut m.event { self.drop_uninvited(from, event)?; }
-        }
-        let mut events: Vec<current::Folded> = metas.iter()
-            .filter_map(|(id, ts, from, m)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event })).collect();
-        Ok(Some(current::fold(id, &mut events)))
-    }
-
     /// The agents in the latest vouch of `current`'s creator, as this host may use them in that current only. The vouch
     /// must be in an envelope written by a node in the trust file. Left out: names this host already knows, names under
     /// a trusted node's names or pinned, names a reader could take for one of those (by `addr::skeleton`: "n-bob"
@@ -3118,13 +3132,17 @@ impl Node {
             self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
             if !has_text {
                 let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env)) else { continue };
-                let (files, meta, extra, readers) = opened_fields(&item.env, &o, &self.reader_agents(agents))?;
+                let (files, meta, mut extra, mut readers) = opened_fields(&item.env, &o, &self.reader_agents(agents))?;
+                extra.hide = self.screen(&o.header.from, &env.node, extra.kind, o.header.mode, &mut readers, &o.header.audience, agents)?.hide;
                 self.store.fill_opened(&item.env, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(), &o.body.text,
                                        &files, &extra)?;
                 // Membership and vouches decide which refused envelopes may now be taken.
                 learned |= meta.event.is_some();
             }
             if private {
+                let mut names = names.clone();
+                let kind = crate::store::Extra::of(&o.body.meta, &currents_core::current::Meta::parse(&o.body.meta).unwrap_or_default()).kind;
+                self.unblocked(&mut names, &o.header.from, &env.node, kind)?;
                 self.store.add_readers(&item.env, &names)?;
             }
         }
@@ -3219,6 +3237,7 @@ impl Node {
                 // own host does not list.
                 if s.is_member(&who.name) && self.place(who, current)? == crate::wake::Place::Added {
                     info["accepted"] = json!(false);
+                    info["wakes"] = json!(false); // a node from before this rule says only the line above
                     info["added_by"] = json!(self.added_by(current, &me));
                 }
                 info

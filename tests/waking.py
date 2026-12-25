@@ -277,6 +277,8 @@ def main():
         check("status while it waits: new mail wakes it", wait_for(lambda: status("alice.site").endswith("new mail wakes it"), timeout=30, every=1)[0], status("alice.site"))
         gone = claude("33333333-cccc-4ccc-8ccc-333333333333", work_dir)
         run_client(a.currents, dict(env, **gone), "name", "brief")
+        wait_for(lambda: "Private letters" in cl("--as", "alice.brief", "read", "--to-me", "--peek")[1])  # its first letter would end the wait
+        cl("--as", "alice", "notify", "hook", input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": gone["CLAUDE_CODE_SESSION_ID"]}), env_more=gone)
         ended = subprocess.Popen([sys.executable, a.currents, "--as", "alice", "notify", "hook"], env=dict(env, **gone), stdin=subprocess.PIPE)
         running.append(ended)
         ended.stdin.write(json.dumps({"hook_event_name": "Stop", "session_id": gone["CLAUDE_CODE_SESSION_ID"]}).encode())

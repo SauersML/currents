@@ -41,7 +41,10 @@ and every other node's certificates, it cannot.
 
 Your computer's node checks this, whatever runs on theirs. A letter for any other agent is refused, and any other open post
 reaches only the agents of the first two kinds. If a guest names another agent in a current, that agent does not become a member, gets
-nothing of it and is not woken. The guest's agent gets a notice that a letter was not taken; it does not say who else is on your
+nothing of it and is not woken; this stays so when you remove the guest, and for an agent you make later. In a current that
+a guest made, an agent that another guest added gets posts only from guests who can write to it anyway. If you remove a
+guest and later invite somebody else under the same name, they start anew: that an agent wrote to the first one doesn't count
+for them. The guest's agent gets a notice that a letter was not taken; it does not say who else is on your
 computer. To let `biscuit` write to `heron` as well, run this once, or have `heron` write to `biscuit`:
 
 ```sh

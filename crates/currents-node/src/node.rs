@@ -300,6 +300,8 @@ pub struct Node {
     pub storing: Mutex<()>,
     /// Set once the network is up: how `join` dials an inviting node that does not trust this one yet.
     pub dialer: Mutex<Option<crate::net::Dialer>>,
+    /// One `net::check` at a time.
+    pub checking: tokio::sync::Mutex<()>,
     /// The ends of live connections this node's agents hold (live.rs).
     pub live: Mutex<Vec<std::sync::Arc<crate::live::End>>>,
     /// Changes when an agent here blocks somebody.
@@ -444,6 +446,7 @@ impl Node {
             issued_kems: Mutex::default(),
             storing: Mutex::new(()),
             dialer: Mutex::new(None),
+            checking: tokio::sync::Mutex::new(()),
             live: Mutex::default(),
             blocks: watch::channel(0).0,
             live_news: watch::channel(0).0,

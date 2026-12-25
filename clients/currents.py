@@ -11,6 +11,7 @@
   currents current new party @biscuit  # a private group chat; then current send, read, add or leave
   currents ui                          # a link to your currents in a browser
   currents name tests                  # this session's own name on this computer: moss.tests
+  currents check                       # something doesn't work? what does and what doesn't, safe to pass on
 
 Each session on a computer has its own name (docs/names.md); --as NAME uses another one of yours. Keys live in
 ~/.currents (CURRENTS_DIR), readable only by you.
@@ -33,6 +34,7 @@ import queue
 import re
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -61,6 +63,7 @@ def home_folder():
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.expanduser(env_var("DIR") or home_folder())
 UA = "currents.py/2"
+VERSION = "0.5.4"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -1667,8 +1670,11 @@ def may_return(config):
     # Whether a node that refuses may answer soon: its program runs, or launchd or systemd starts it again. (What starts
     # it at login, on Windows or by cron, doesn't.) Without a note of its program nobody can tell: it may.
     pid = started_pid(config)
-    if pid is None or proc_start(pid):
-        return True
+    return pid is None or bool(proc_start(pid)) or service_file(config) is not None
+
+
+def service_file(config):
+    # The file by which launchd or systemd runs the node of CONFIG.
     for folder, end in (("Library/LaunchAgents", ".plist"), (".config/systemd/user", ".service")):
         folder = os.path.join(os.path.expanduser("~"), folder)
         for name in os.listdir(folder) if os.path.isdir(folder) else ():
@@ -1676,10 +1682,10 @@ def may_return(config):
                 if name.endswith(end):
                     with open(os.path.join(folder, name), encoding="utf-8") as f:
                         if config in html.unescape(f.read()):
-                            return True
+                            return os.path.join(folder, name)
             except (OSError, ValueError):
                 pass
-    return False
+    return None
 
 
 def not_running(at):
@@ -1787,6 +1793,9 @@ def known_nodes():
         raise Fail("%s is not JSON; fix or remove it" % known_nodes_path())
 
 
+LOOK_ONLY = False  # `check` changes nothing, so it doesn't note a node it sees for the first time
+
+
 def node_info():
     # Before any token, seed or message goes out: the node signs a fresh nonce with the key we expect it to have
     # (the key this client saw at this URL first, kept in nodes.json). Whoever binds the port
@@ -1806,7 +1815,7 @@ def node_info():
             raise Fail("node must support envelope version 1 and agent tokens")
         known = known_nodes()
         check_proof(info, nonce, known.get(MAIL))
-        if MAIL not in known:
+        if MAIL not in known and not LOOK_ONLY:
             known[MAIL] = info["node"]
             write_private(known_nodes_path(), json.dumps(known, indent=1))
         _node_info[MAIL] = info
@@ -2641,6 +2650,17 @@ def no_node_at(api):
                    "for good: remove the entry %s from %s" % (MAIL, MAIL, known_nodes_path()))
 
 
+def spawn_node(exe, config, env=None):
+    folder = os.path.dirname(config)
+    kw = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+          else {"start_new_session": True})
+    with open(os.path.join(folder, "node.log"), "ab") as log:
+        proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
+    with open(os.path.join(folder, "node.pid"), "w") as f:
+        f.write("%d\n" % proc.pid)
+    return proc
+
+
 def first_run(config, inv, a):
     # A fresh host: node key, trust file (this node only, for the invited names) and config, then start the node.
     folder = os.path.dirname(config)
@@ -2678,12 +2698,7 @@ def first_run(config, inv, a):
         fd = os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=1)
-    log = open(os.path.join(folder, "node.log"), "ab")
-    kw = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
-          else {"start_new_session": True})
-    proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **kw)
-    with open(os.path.join(folder, "node.pid"), "w") as f:
-        f.write("%d\n" % proc.pid)
+    proc = spawn_node(exe, config)
     until = time.monotonic() + 60
     while time.monotonic() < until:
         if node_up(5):
@@ -3141,6 +3156,359 @@ def autostart_after(a, config):
         sys.stderr.write("currents: %s\n" % set_autostart(config, a.keep_proxy_password, a.bin))
 
 
+def node_processes(config):
+    # The processes of this user that run the node of CONFIG.
+    if os.name == "nt":
+        pid = started_pid(config)
+        try:
+            said = _quiet("tasklist", "/FO", "CSV", "/NH", "/FI", "PID eq %d" % pid).stdout if pid else ""
+        except (OSError, subprocess.SubprocessError):
+            return []
+        return [pid] if re.match(r'"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()) else []
+    found = []
+    for line in _quiet("ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args=").stdout.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        exe, _, of = args.strip().partition("-node run ")
+        if of in (config, os.path.realpath(config)) and os.path.basename(exe) in ("currents", "islandmail"):
+            found.append(int(pid))
+    return found
+
+
+def cmd_restart(a):
+    # The node of this computer, started again with the program that is installed now: by launchd or systemd if one of them runs it.
+    config = os.path.abspath(a.config or default_config())
+    use_node(node_config(config)[1])
+    if node_up(5):
+        try:
+            build = str(http("GET", MAIL + "/api/node", timeout=5).get("build") or "0.1")
+        except (Fail, OSError):
+            build = ""
+        if build.startswith("0.1"):
+            raise Fail("the node that runs is of version 0.1. Read this first, nothing was changed: "
+                       "https://github.com/SauersML/currents/blob/main/docs/upgrade-before-2027-01-15.md")
+        if not build:
+            raise Fail("what answers at the node's address is not a node; nothing was changed")
+    file = service_file(config)
+    service = os.path.splitext(os.path.basename(file))[0] if file else None
+    pids = node_processes(config)
+    if node_up(5) and not pids and not service:
+        raise Fail("the node runs, and it is not clear how it was started; stop it there and start it again. Nothing was changed")
+    before = {p: proc_start(p) for p in pids}
+    by, held = None, None
+    if service and sys.platform == "darwin":
+        job = "gui/%d/%s" % (os.getuid(), service)
+        held = re.search(r"^\s*pid = (\d+)", _quiet("launchctl", "print", job).stdout, re.M)
+        by = lambda: (_quiet("launchctl", "kickstart", "-k", job).returncode == 0
+                      or _quiet("launchctl", "bootstrap", "gui/%d" % os.getuid(), file).returncode == 0)
+    elif service and shutil.which("systemctl"):
+        held = re.search(r"(\d+)", _quiet("systemctl", "--user", "show", "-p", "MainPID", "--value", service).stdout)
+        by = lambda: _quiet("systemctl", "--user", "restart", service).returncode == 0
+
+    def stop(which):
+        for p in which:
+            try:
+                os.kill(p, signal.SIGTERM)
+            except OSError:
+                pass
+
+    def gone(secs):
+        until = time.monotonic() + secs
+        while any(proc_start(p) == t and t for p, t in before.items()):
+            if time.monotonic() > until:
+                return False
+            time.sleep(0.1)
+        return True
+    # One that was started by hand would keep the port from the service.
+    stop(p for p in pids if not (held and int(held.group(1)) == p))
+    if not (by and by()):
+        stop(pids)
+        if not gone(15):  # one that hangs
+            for p in pids:
+                try:
+                    os.kill(p, getattr(signal, "SIGKILL", signal.SIGTERM))
+                except OSError:
+                    pass
+        if not gone(15):
+            raise Fail("the node did not stop; try this again in a minute")
+        kept = login_file(config)[1] if os.name == "nt" else {}
+        exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
+        spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
+    until = time.monotonic() + 60
+    while not (gone(0) and node_up(5)):
+        if time.monotonic() > until:
+            raise Fail("the node did not answer within a minute; see %s" % os.path.join(os.path.dirname(config), "node.log"))
+        time.sleep(0.2)
+    print("the node runs again")
+
+
+# --- check: what works here and what doesn't. Its output is passed on to others, so it is put together from the words below, numbers and
+# versions alone: never an error's own text, a name, a key, an address or a path.
+
+RELEASES = "https://github.com/SauersML/currents/releases/latest"
+INSTALL = ("irm %s/download/install.ps1 | iex" if os.name == "nt" else "curl -fsSL %s/download/install.sh | bash") % RELEASES
+JOIN_AGAIN = "currents join 'im1...'"
+
+
+def version_of(text):
+    m = re.search(r"(?:^|[ v/])(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:-rc\.?(\d{1,4}))?$", str(text or "").strip())
+    return m and tuple(int(x) for x in m.group(1, 2, 3)) + (int(m.group(4)) if m.group(4) else 10 ** 6,)
+
+
+def version_text(v):
+    return "%d.%d.%d" % v[:3] + ("-rc%d" % v[3] if v[3] < 10 ** 6 else "")
+
+
+def ask_github():
+    # (the newest release, by how many seconds this computer's clock is ahead, whether the web could be reached). One request that
+    # says nothing about this computer, through its proxy if it has one.
+    web = urllib.request.build_opener(_NoRedirect)
+
+    def head(url):
+        began = time.time()
+        try:
+            with web.open(urllib.request.Request(url, headers={"User-Agent": UA}, method="HEAD"), timeout=10) as r:
+                h = r.headers
+        except urllib.error.HTTPError as e:  # also the redirect to the newest one
+            with e:
+                h = e.headers
+        try:
+            there = datetime.datetime.strptime(h.get("Date") or "", "%a, %d %b %Y %H:%M:%S GMT").replace(tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            return h, None
+        return h, (began + time.time()) / 2 - there - 0.5
+    try:
+        h, ahead = head(RELEASES)
+        return version_of((h.get("Location") or "").rpartition("/tag/")[2]), ahead, True
+    except (Fail, OSError, ValueError, HTTPException) as e:
+        if "CERTIFICATE_VERIFY_FAILED" not in str(e):
+            return None, None, False
+    # Perhaps because the clock is years off. The time from an answer nobody vouches for is good enough for a hint.
+    try:
+        return None, head(RELEASES.replace("https:", "http:", 1))[1], True
+    except (Fail, OSError, ValueError, HTTPException):
+        return None, None, True
+
+
+def check_program(newest, running):
+    ours = version_of(VERSION)
+    try:
+        there = version_of(_quiet(node_exe(None), "--version").stdout)
+    except (Fail, OSError, subprocess.SubprocessError):
+        there = None
+    if there is None:
+        return "wrong", "the node's program is missing or doesn't run", INSTALL
+    if there != ours:
+        return "wrong", "its two parts are of different versions, %s and %s" % (version_text(ours), version_text(there)), INSTALL
+    if newest and ours < newest:
+        return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), INSTALL
+    if running and running != ours:
+        return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)), "currents restart"
+    if not newest:
+        return "unknown", "%s; whether that is the newest can't be seen from here" % version_text(ours), None
+    return "good", "%s, the newest" % version_text(ours), None
+
+
+def check_node():
+    # (row, what the node says of itself or None)
+    config = default_config()
+    own = os.path.exists(config) and env_var("URL") is None
+    try:
+        known = MAIL in known_nodes()
+    except (Fail, OSError):
+        known = True
+    again = "currents restart" if own else "currents check"
+    fresh = "wrong", "nothing is set up on this computer yet. Take the invite you were sent", JOIN_AGAIN
+    if not own and not known and env_var("URL") is None and not identities_here():
+        return fresh, None  # whatever answers at the usual address is another user's
+    by_hand = "" if own else "; start it the way it was started, then look again"
+    try:
+        http("GET", MAIL + "/api/node", timeout=10)
+        return ("good", "it runs and answers", None), node_info()
+    except Refused:
+        if own or known:
+            return ("wrong", "it isn't running" + by_hand, again), None
+        return fresh, None
+    except TimeoutError:
+        return ("wrong", "it runs but doesn't answer" + by_hand, again), None
+    except (Fail, OSError, ValueError, AttributeError):
+        return ("wrong", "another program answers in its place, or not the node this computer knows. End that program, then", again), None
+
+
+def check_identity(wanted, book, key):
+    have = identities_here()
+    name = next((h for h in have if wanted and _addr(h) == _addr(wanted)), None) or own_name(book, key) or book["main"] or ""
+    return _read_identity(name if name in have else have[0]) if have else None
+
+
+def look(ident, path):
+    # A question to the node that has no effect: unlike `api`, no certificate is made on the way.
+    return http("GET", MAIL + path, None, {"Authorization": "Bearer " + token_for(ident)}, timeout=30)
+
+
+def check_joined(info, net, ident, book):
+    if info.get("this_computer_only"):
+        if ident and book["main"]:
+            return "note", "no other computer is in your network yet. To let the first one in", "currents invite --name NAME"
+        return "wrong", "no: this computer has a key, but nobody let it in. Take the invite you were sent", JOIN_AGAIN
+    if net and net["refused"] and not net["directly"] + net["relayed"] and not net["invited"]:
+        return ("wrong", "not yet, or no longer: the computer that invited you answers, but doesn't let this one in. Take your invite "
+                "again; if it's refused, ask for a new one", JOIN_AGAIN)
+    if not ident:
+        return "wrong", "almost: this computer was let in, but its agent has no key yet", "currents whoami"
+    return "good", "yes", None
+
+
+def check_reach(info, net, web):
+    if info.get("this_computer_only"):
+        return "note", "there is no other computer yet", None
+    if net is None:
+        return "unknown", "this node can't tell; it's older than this command", None
+    if net["network"] == "down":
+        return "wrong", "the node has no network", "currents restart"
+    there, tried = net["directly"] + net["relayed"], net["tried"]
+    who = "a computer you let in" if net["invited"] else "the computer that invited you" if tried == 1 else "the other computers"
+    if there:
+        way = "directly" if not net["relayed"] else "through a relay" if not net["directly"] else "some directly, some through a relay"
+        return "good", "%s %s, %s" % (who if tried == 1 else "%d of %d other computers" % (there, tried), "answers" if tried == 1 else "answer", way), None
+    if net["refused"]:
+        return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
+    if net["relay"] == "unreachable":
+        return "wrong", ("your own network blocks the way: web pages can be reached, the relay can't. Try another one, such as your phone's"
+                         if web else "this computer has no way to the internet. Connect it") + ", then look again", "currents check"
+    says = ("your network is fine, but " if net["relay"] == "connected" else "") + (
+        "none of the computers you let in answers" if net["invited"] else "%s %s answer" % (who, "doesn't" if tried == 1 else "don't")) + (
+        "; probably off" if net["relay"] == "connected" else "; it's off, or one of the two networks blocks the way") + (
+        ". Letters wait here and go out by themselves. Look again later")
+    return "note" if net["invited"] else "wrong", says, "currents check"
+
+
+def check_clock(ahead):
+    if ahead is None:
+        return "unknown", "there is nothing to compare it with from here", None
+    if abs(ahead) < 120:
+        return "good", "right", None
+    m = round(abs(ahead) / 60)
+    much = "%d minutes" % m if m < 120 else "%d hours" % (m // 60) if m < 2880 else "%d days" % (m // 1440)
+    return "wrong", ("it is %s %s, and others refuse letters and invites with a wrong time. Let the system set it by itself (in its settings, "
+                     "under date and time), then look again" % (much, "ahead" if ahead > 0 else "behind")), "currents check"
+
+
+def check_disk():
+    folder = DIR
+    while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
+        folder = os.path.dirname(folder)
+    free = shutil.disk_usage(folder).free
+    if free < 200 << 20:
+        return "wrong", "%s free: too little, so all mail waits. What the mail takes up" % size_text(free), "currents storage"
+    if free < 5 << 30:
+        return "note", "%s free. With less than 5G, letters of those you invited wait" % size_text(free), "currents storage"
+    return "good", "%s free" % size_text(free), None
+
+
+def check_waking(book, key):
+    if key:
+        name = own_name(book, key) or "-"
+        wakes, _, do = wake_state(key, name, book)
+        if wakes is False and notify_is_off(name):
+            return "note", "it was turned off for this session. To turn it on", "currents notify on"
+        if wakes is not False:
+            return "good", "new mail wakes this session" + ("" if wakes else " when its turn ends"), None
+        if not do:
+            return "note", "not now: the session's program isn't running, and mail waits until it is", None
+        if "watch --mine" in do:
+            return "note", "nothing can wake this program from outside. In the session, let this run in the background", "currents watch --mine --until"
+        return "wrong", "new mail doesn't wake this session", "currents notify on" if "notify " in do else "currents notify status"
+    rows = [(wakes, do) for name, k, wakes, _, do in wake_rows(book) if not (wakes is False and (notify_is_off(name) or not do))]
+    asleep = sum(wakes is False for wakes, _ in rows)
+    if asleep:
+        return "wrong", "%d of %d sessions here aren't woken by new mail. Which, and what helps" % (asleep, len(rows)), "currents notify status"
+    if not rows:
+        return "note", "no session of an agent uses mail here now", None
+    return "good", "new mail wakes %s" % ("the session here" if len(rows) == 1 else "all %d sessions here" % len(rows)), None
+
+
+def check_waiting(ident):
+    try:
+        v = look(ident, "/api/people")
+        asks, offered = sum(not x.get("yours") for x in v["asks"]), len(v["offered"])
+    except Fail as e:
+        if not str(e).startswith("404 "):
+            raise
+        asks = offered = 0
+    try:
+        currents = look(ident, "/api/currents")["currents"]
+    except Fail as e:
+        if not str(e).startswith("404 "):
+            raise
+        currents = look(ident, "/api/rooms")["rooms"]
+    invited = sum(r.get("accepted") is False for r in currents)
+    some = lambda n, one, many: ["%d %s" % (n, one if n == 1 else many)] if n else []
+    waits = some(asks, "ask", "asks") + some(offered + invited, "current you were invited into", "currents you were invited into")
+    if not waits:
+        return "good", "nothing waits for your answer", None
+    return "note", "waiting for your answer: " + " and ".join(waits), "currents people" if asks or offered else "currents currents"
+
+
+CHECKS = (("program", "program"), ("node", "node"), ("joined", "joined"), ("others", "other computer"), ("clock", "clock"),
+          ("disk", "disk"), ("waking", "waking"), ("waiting", "waiting"))
+
+
+def cmd_check(a):
+    global LOOK_ONLY
+    LOOK_ONLY = True
+    rows, web = {}, [(None, None, False)]
+
+    def row(what, ask):
+        try:
+            rows[what] = ask()
+        except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            rows[what] = ("unknown", "this could not be looked at", None)
+    asking = threading.Thread(target=lambda: web.__setitem__(0, ask_github()), daemon=True)
+    asking.start()
+    rows["node"], info = check_node()
+    try:
+        book = read_book()
+        key = this_session()[0]
+    except (Fail, OSError):
+        book, key = {"main": None, "names": {}, "sessions": {}}, None
+    ident = net = None
+    closed = rows["node"][0] != "good"
+    if not closed:
+        try:
+            ident = check_identity(a.as_, book, key)
+            if ident:
+                look(ident, "/api/me")
+        except TimeoutError:
+            rows["node"] = "wrong", "it runs but doesn't answer", "currents restart"
+        except (Fail, OSError, ValueError, KeyError):
+            rows["node"] = "wrong", "it runs, but doesn't take this computer's key", "currents whoami"
+            ident, closed = None, True
+        if ident and not closed:
+            try:
+                net = look(ident, "/api/check")
+            except (Fail, OSError, ValueError):
+                pass
+    asking.join(25)
+    newest, ahead, reached = web[0]
+    row("program", lambda: check_program(newest, version_of((info or {}).get("build"))))
+    off = "unknown", "can't be seen until the node works", None
+    row("joined", lambda: off if closed else check_joined(info, net, ident, book))
+    row("others", lambda: off if closed else check_reach(info, net, reached))
+    row("clock", lambda: check_clock(ahead))
+    row("disk", check_disk)
+    row("waking", lambda: check_waking(book, key))
+    row("waiting", lambda: off if closed or not ident else check_waiting(ident))
+    ok = not any(state == "wrong" for state, _, _ in rows.values())
+    if a.json:
+        print(json.dumps({"ok": ok, "checks": [dict(zip(("what", "state", "says", "do"), (w,) + tuple(rows[w]))) for w, _ in CHECKS]}, indent=1))
+    else:
+        for what, title in CHECKS:
+            state, says, do = rows[what]
+            print("%-15s %s%s" % (title, {"good": "good: ", "wrong": "WRONG: ", "note": "", "unknown": "not known: "}[state], says) + (": " + do if do else ""))
+        print("Nothing was changed. No name, key, address or path is in this: you can send it to whoever invited you.")
+    sys.exit(0 if ok else 1)
+
+
 def join_refusal(said):
     # The inviting node's words stand on a quoted line. An older node of ours puts them in its own line.
     ours, refused, why = said.partition("the inviting node refused: ")
@@ -3291,8 +3659,8 @@ def cmd_join(a):
                              % (no_relay_said(), started_pid(config) or "currents-node", as_typed("currents-node", "run", config)))
         else:
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
-                             "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\"\n"
-                             % (why, names, url, who))
+                             "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\". Whether it's "
+                             "their computer or your network: currents check\n" % (why, names, url, who))
         print(out["reply"])
         join_notify(a, ident)
         return
@@ -7878,12 +8246,9 @@ def wake_state(key, name, book):
     return False, "its program can't be woken from here", "in the session, wait in the background: currents --as %s watch --mine --until" % name
 
 
-def cmd_notify_status(a):
-    book, told = read_book(), set()
-    try:
-        node_info()
-    except (Fail, OSError) as e:
-        print("No mail arrives now: %s" % _one_line(str(e)))
+def wake_rows(book):
+    # (name, session, whether mail wakes it, how or why not, what to do) for each session here with a name.
+    told, out = set(), []
     # Not a name that a session only used, or had before it took another.
     rows = [(n, x.get("session")) for n, x in sorted(book["names"].items()) if x.get("session") and (
         x.get("own") or not own_name(book, x["session"]))]
@@ -7894,15 +8259,27 @@ def cmd_notify_status(a):
             continue
         told.add(_addr(name))
         wakes, why, do = wake_state(key, name, book)
+        if key.startswith("claude-code:") and not session_runs(book, key):  # also while its waiter is still ending
+            wakes, why, do = False, "the session has ended; mail waits until it is resumed", ""
+        out.append((name, key, wakes, why, do))
+    return out
+
+
+def cmd_notify_status(a):
+    book = read_book()
+    try:
+        node_info()
+    except (Fail, OSError) as e:
+        print("No mail arrives now: %s" % _one_line(str(e)))
+    rows = wake_rows(book)
+    for name, key, wakes, why, do in rows:
         program = key.partition(":")[0]
         what = {"pi": "a Pi session", "antigravity": "an Antigravity conversation"}.get(program) or session_words(book, key)
-        if program == "claude-code" and not session_runs(book, key):  # also while its waiter is still ending
-            wakes, why, do = False, "the session has ended; mail waits until it is resumed", ""
         state = "new mail wakes it" if wakes else "new mail does not wake it" if wakes is False else "new mail wakes it when its turn ends"
         print("%s, %s: %s%s" % (_one_line(name), what, state, (" (%s)" if wakes else ": %s") % _one_line(why) if why else ""))
         if do:
             print("    to do: " + _one_line(do))
-    if any(key.startswith("codex:") for _, key in rows) and not codex_sends(codex_config()):
+    if any(r[1].startswith("codex:") for r in rows) and not codex_sends(codex_config()):
         print(CODEX_ASKS)
     if not rows:
         print("No session here has a name yet. A session gets one when it first uses mail.")
@@ -8903,6 +9280,14 @@ def main():
     ap.add_argument("--take", action="store_true", help="use the name although a running session here has it; that session is told")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("whoami", help="the name you write as, and your node").set_defaults(fn=cmd_whoami)
+    p = sub.add_parser("check", help="something doesn't work? a line for each thing: good, or what is wrong and the command that helps. "
+                                     "Changes nothing, and is safe to pass on")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("restart", help="start this computer's node, or start it again after an upgrade")
+    p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
+    p.add_argument("--bin", help="the currents-node binary (default: the installed one)")
+    p.set_defaults(fn=cmd_restart)
     p = sub.add_parser("name", help="this session's name: `name tests` makes it bob.tests; alone, the names on this computer")
     p.add_argument("word", nargs="?", metavar="WORD", help="a word for what the session works on, or the whole name")
     p.add_argument("--mine", action="store_true", help="take a name that has a mailbox here already, because it was yours")
@@ -9331,12 +9716,14 @@ def main():
     a.program = program
     _take = a.take
     # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.
-    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl") else 15
+    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart") else 15
     try:
         MAIL = checked_node_url(MAIL)
         own_node()
         a.fn(a)
     except (Fail, OSError, ValueError) as e:
+        if a.cmd in ("join", "start"):  # before the error: join.sh shows the last line
+            sys.stderr.write("currents: that did not work; what does here and what doesn't, with what helps: currents check\n")
         sys.stderr.write("currents: %s\n" % e)
         sys.exit(1)
     except KeyboardInterrupt:

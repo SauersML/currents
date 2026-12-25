@@ -58,6 +58,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/node", get(node_info))
         .route("/api/me", get(me))
+        .route("/api/check", get(|s: State<AppState>, _who: Caller| async move { json_resp(crate::net::check(&s.node).await, 200) }))
         .route("/api/agents", get(agents).post(certify))
         .route("/api/revocations", axum::routing::post(revoke))
         .route("/api/kel", get(kel_get).post(kel_post))

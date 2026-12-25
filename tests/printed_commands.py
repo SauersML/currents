@@ -121,6 +121,10 @@ def try_all(text):
         try_all(out)
 
 
+def moved_aside(home):
+    return [n for n in os.listdir(os.path.join(home, ".local", "bin")) if ".exe.old" in n]
+
+
 def as_user(home):
     ENV.update(HOME=home, USERPROFILE=home, HOMEPATH=os.path.splitdrive(home)[1])
 
@@ -136,7 +140,8 @@ def join_again():
 
     def line(name, port):
         if WINDOWS:
-            return "currents join '%s' --no-autostart --api 127.0.0.1:%d" % (invites[name][0], port)
+            return "& %s -From %s; currents join '%s' --no-autostart --api 127.0.0.1:%d" % (
+                quote(os.path.join(REPO, "install.ps1")), quote(DIST), invites[name][0], port)
         return "bash %s '%s' --api 127.0.0.1:%d --no-service --from %s" % (quote(os.path.join(REPO, "join.sh")), invites[name][0], port, quote(DIST))
 
     def paste(home, name, port):
@@ -162,8 +167,9 @@ def join_again():
             return f.read()
 
     os.mkdir(fern)
-    said, _ = paste(fern, "fern", 8797)
-    check("jane's computer is off: joining says so", "can't be reached now" in said and "imr1" in said and "joined as" not in said)
+    for time_ in ("", ", the second time too"):  # the node of the first try goes on meanwhile
+        said, _ = paste(fern, "fern", 8797)
+        check("jane's computer is off: joining says so" + time_, "can't be reached now" in said and "imr1" in said and "joined as" not in said)
     # Another one is cut off while it waits.
     os.mkdir(ash)
     as_user(ash)
@@ -195,6 +201,11 @@ def join_again():
     pid = jane_on()
     said, ok = paste(fern, "pine", 8797)
     check("and joins when jane's computer is on", ok and "already joined" not in said)
+    stop()
+    as_user(fern)
+    code, _ = terminal(("& %s -From %s" if WINDOWS else "bash %s --from %s") % (quote(os.path.join(REPO, "install.ps1" if WINDOWS else "install.sh")), quote(DIST)))
+    as_user(jane)
+    check("with no node running, an install leaves no old program behind", code == 0 and not moved_aside(fern), moved_aside(fern))
 
 
 def main():
@@ -215,8 +226,7 @@ def main():
     for _ in range(3):  # Windows can't delete the program of the node, which still runs
         code, again = terminal(install)
         check("the installer runs once more beside the same node", code == 0 and up() and terminal("currents-node --version")[0] == 0, again[-600:])
-    aside = [n for n in os.listdir(os.path.join(HOME, ".local", "bin")) if n.startswith("currents-node.exe.old")]
-    check("and leaves no pile of old programs", len(aside) <= 2, aside)
+    check("of the old programs only the one that runs stays", len(moved_aside(HOME)) == (1 if WINDOWS else 0), moved_aside(HOME))
     try_all(said)
     try_all(terminal("currents start zoe" + OPTIONS)[1])  # refused: there is a node
     stop()

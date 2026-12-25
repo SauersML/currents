@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
           "start", "autostart", "invite", "people", "guest", "join_many", "hub_current", "added", "late_current", "privacy", "notify",
           "api_guard", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live:1", "live:2",
-          "private_talk", "quiet", "page", "ten_guests", "search", "waiting"]
+          "private_talk", "quiet", "page", "ten_guests", "search", "waiting", "two_homes"]
 
 
 # About how many seconds each takes, on an Intel Mac with four at once (v0.5.4): the longest start first, and the parts take

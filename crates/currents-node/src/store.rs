@@ -551,6 +551,9 @@ fn reads_as(aliases: &Aliases, key: &str, viewer: &str) -> bool {
     key == viewer || aliases.read().unwrap().get(viewer).is_some_and(|k| k.contains(key))
 }
 
+/// The mark in `receipts_sent` of a letter its reader was shown (`Store::note_shown`).
+const SHOWN: &str = "shown";
+
 const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode, substr(text, 1, ?) AS text, \
                     length(text) AS len, files, readers, \
                     (SELECT group_concat(k) FROM (SELECT value AS k FROM json_each(messages.audience) \
@@ -2043,8 +2046,31 @@ impl Store {
             return Ok(last);
         }
         let db = self.conn();
-        db.execute("INSERT OR IGNORE INTO cursors (sub, last_id) SELECT ?, COALESCE(MAX(id), 0) FROM messages", [sub])?;
+        if db.execute("INSERT OR IGNORE INTO cursors (sub, last_id) SELECT ?, COALESCE(MAX(id), 0) FROM messages", [sub])? > 0 {
+            db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('cursor_from:' || ?, ?)", params![sub, currents_core::now_millis().to_string()])?;
+        }
         Ok(db.query_row("SELECT last_id FROM cursors WHERE sub = ?", [sub], |r| r.get(0))?)
+    }
+
+    /// When the cursor of `sub` began here, in milliseconds. None: before that was written down, or there is none.
+    pub fn cursor_from(&self, sub: &str) -> Result<Option<i64>> {
+        let v: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = 'cursor_from:' || ?", [sub], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| v.parse().ok()))
+    }
+
+    /// `who` was shown `rows` by some other way than MCPL. Kept for those its cursor has not passed: MCPL does not bring
+    /// them again (`shown`). Nothing for an agent that never had an MCPL connection here.
+    pub fn note_shown(&self, who: &Caller, rows: &[Row]) -> Result<()> {
+        let last: Option<i64> = self.read().query_row("SELECT last_id FROM cursors WHERE sub = ?", [&who.key], |r| r.get(0)).optional()?;
+        let Some(last) = last else { return Ok(()) };
+        for r in rows.iter().filter(|r| r.id > last && r.text.is_some()) {
+            if !self.receipt_sent(&r.env_id, &who.name, SHOWN)? { self.claim_receipt(&r.env_id, &who.name, SHOWN)?; }
+        }
+        Ok(())
+    }
+
+    pub fn shown(&self, who: &Caller, env_id: &str) -> Result<bool> {
+        self.receipt_sent(env_id, &who.name, SHOWN)
     }
 
     pub fn advance_cursor(&self, sub: &str, id: i64) -> Result<()> {

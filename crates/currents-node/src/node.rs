@@ -2372,6 +2372,9 @@ impl Node {
     /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
     pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
         if let Some(w) = reader.filter(|_| kind == "read") {
+            if let Err(e) = self.store.note_shown(w, rows) {
+                tracing::warn!("mail that was shown: {e:#}");
+            }
             if let Err(e) = self.store.held_read(&w.name, rows) {
                 tracing::warn!("mail that waited: {e:#}");
             }

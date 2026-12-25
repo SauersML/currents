@@ -345,6 +345,9 @@ struct Conn {
     /// When the list of currents was last read, and whether a row since asked for it again (`rescan_soon`).
     last_scan: Option<std::time::Instant>,
     rescan_due: bool,
+    /// Its own words count as somebody else's.
+    #[cfg(test)]
+    another: bool,
 }
 
 /// At most one read of the list of currents per connection in this long from new rows; the ones in between are folded
@@ -488,7 +491,28 @@ impl Conn {
             refresh: false,
             last_scan: None,
             rescan_due: false,
+            #[cfg(test)]
+            another: false,
         }
+    }
+
+    /// Whether the agent wrote R itself, at this node or another of its homes. A name has one key in a network; the id
+    /// beside it can differ from the one it signs in with now (a pin in the trust file that came or went).
+    fn own(&self, r: &Row) -> bool {
+        #[cfg(test)]
+        if self.another { return false; }
+        r.sender_sub == self.who.sub || r.sender_sub != currents_core::wire::NOTICE_SUB && currents_core::addr::same(&r.sender, &self.who.name)
+    }
+
+    /// Whether the agent has had R: it was shown it here by another mail tool; or R was written before its first
+    /// connection here and only now reached this node, while the agent has another home, which had it.
+    fn had(&self, r: &Row) -> anyhow::Result<bool> {
+        if self.node.store.shown(&self.who, &r.env_id)? { return Ok(true); }
+        let written = currents_core::parse_ts(&r.ts).unwrap_or(i64::MAX);
+        if self.node.store.cursor_from(&self.who.key)?.is_none_or(|t| written >= t) { return Ok(false); }
+        let me = self.node.me();
+        Ok(currents_core::members::named(&self.node.agents(), &self.who.name)
+            .any(|a| currents_core::keys::fmt_key(&a.key) == self.who.key && a.homes.iter().any(|h| *h != me)))
     }
 
     /// What a new grant starts: the currents registered as channels, then the backlog it allows pushed.
@@ -1119,7 +1143,7 @@ impl Conn {
         // Plain mail naming a current's thread is not in that current (`Row::current`): not a DM either.
         let dm = r.current().and_then(currents_core::current::dm_pair).is_some();
         let reply = r.reply_to.as_deref().and_then(|e| self.node.store.by_env(e, &self.who).ok().flatten())
-            .is_some_and(|q| q.sender_sub == self.who.sub);
+            .is_some_and(|q| self.own(&q));
         if (addressed || mention || reply) && !self.node.wakes(&self.who, r) {
             return (false, false, false, false);
         }
@@ -1129,7 +1153,8 @@ impl Conn {
     /// MCPL RFC-001 tags and discord-parity wake flags.
     fn tags(&self, r: &Row, wakes: bool) -> (Vec<&'static str>, Value) {
         // One that must not wake (`Node::let_wake`) comes as what others say in the channel, which wakes nobody.
-        let (addressed, mention, dm, reply) = if wakes { self.address(r) } else { (false, false, false, false) };
+        // Nor does what it wrote itself, which the history of a channel has too.
+        let (addressed, mention, dm, reply) = if wakes && !self.own(r) { self.address(r) } else { (false, false, false, false) };
         let to_me = addressed || mention || dm || reply;
         let mut t = vec!["mail"];
         if mention { t.push("chat:mention"); }
@@ -1150,7 +1175,7 @@ impl Conn {
     fn incoming_message(&self, r: &Row, wakes: bool) -> Value {
         let (tags, mut meta) = self.tags(r, wakes);
         // The history of a channel has the agent's own words, quoted like all others: the host can't tell them by the text.
-        if r.sender_sub == self.who.sub {
+        if self.own(r) {
             meta["own"] = json!(true);
         }
         let id = currents_core::short_id(&r.env_id);
@@ -1158,7 +1183,7 @@ impl Conn {
         // Others read this channel: a host that answers without replyTo would write to all of them.
         if private_letter(r) {
             meta["private"] = json!(true);
-            if r.sender_sub != self.who.sub && r.sender_sub != currents_core::wire::NOTICE_SUB {
+            if !self.own(r) && r.sender_sub != currents_core::wire::NOTICE_SUB {
                 text = format!("A private letter, not a post for all who read this channel. Answer it with replyTo {id}.\n{text}");
             }
         }
@@ -1202,7 +1227,11 @@ impl Conn {
             // The cursor passes the rows that are not pushed in one write, before a push or the next page.
             let mut passed = None;
             for row in &rows {
-                let own = row.sender_sub == self.who.sub;
+                // Not for this agent any more: its own words, and what it has had.
+                let own = self.own(row) || match self.had(row) {
+                    Ok(had) => had,
+                    Err(_) => return self.close(1011, "cannot tell what the agent has had"),
+                };
                 let (addressed, mention, dm, reply) = self.address(row);
                 let deliver = !own && incoming && row.current().is_some_and(|t| self.open.contains(t));
                 let to_me = addressed || mention || dm || reply;
@@ -1517,14 +1546,14 @@ mod tests {
     }
 
     /// A connection for alice with channels granted and registered (the host answered channels/register), and the
-    /// node it reads. Its sub differs from the one alice posts with, so her posts read as someone else's here (a
-    /// connection is never pushed its own mail).
+    /// node it reads. Her posts count as somebody else's here (`another`): a connection is never pushed its own mail.
     fn registered_conn() -> (Arc<Node>, Caller, Conn) {
         let (node, alice, ..) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
         node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
-        let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        let mut c = conn(node.clone(), who.clone());
+        c.another = true;
         c.host.mcpl = true;
         c.ready = true;
         c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
@@ -1630,6 +1659,28 @@ mod tests {
         assert_eq!(answers[2]["error"]["code"], -32700);
     }
 
+    /// What alice wrote, also under another id for her name and key, is not brought to her; nor is what another mail tool
+    /// has shown her.
+    #[test]
+    fn own_words_and_what_was_shown_are_not_brought() {
+        let (node, who, mut c) = registered_conn();
+        let post = |text: &str| node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": text })).unwrap().row;
+        let first = post("read with another tool");
+        node.owe_receipts(&[first], "read", Some(&who));
+        let second = post("not read yet");
+        c.on_row(Some(second.id));
+        assert_eq!(accept_all(&mut c), ["not read yet"]);
+        c.another = false;
+        for sub in ["agent:alice@t", "agent:alice@before"] {
+            let row = post(sub);
+            node.store.conn().execute("UPDATE messages SET sender_sub = ? WHERE id = ?", rusqlite::params![sub, row.id]).unwrap();
+            c.on_row(Some(row.id));
+            assert!(c.pending.is_none() && node.store.cursor(&who.key).unwrap() == row.id, "{sub}");
+            let m = c.incoming_message(&node.store.row_by_id(row.id).unwrap().unwrap(), true);
+            assert!(m["metadata"]["own"] == true && m["metadata"]["addressed"] == false, "{m}");
+        }
+    }
+
     /// The history of a channel holds the agent's own messages, and says which they are.
     #[test]
     fn the_agents_own_messages_are_marked() {
@@ -1660,7 +1711,8 @@ mod tests {
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
         node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
-        let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        let mut c = conn(node.clone(), who.clone());
+        c.another = true;
         c.host.mcpl = true;
         c.ready = true;
         c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
@@ -1680,7 +1732,8 @@ mod tests {
 
     /// A new connection of a host that grants pushes and channels, up to its unanswered channels/register.
     fn connect(node: &Arc<Node>, who: &Caller) -> Conn {
-        let mut c = conn(node.clone(), Caller { sub: "agent:alice@elsewhere".into(), ..who.clone() });
+        let mut c = conn(node.clone(), who.clone());
+        c.another = true;
         for m in [json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
                           "params": { "capabilities": { "experimental": { "mcpl": { "version": "0.5" } } } } }),
                   json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),

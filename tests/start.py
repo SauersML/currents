@@ -94,8 +94,10 @@ def main():
 
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         said = out.splitlines()  # its stdout, then its stderr
-        check("start makes the first node, says how to invite and ends as join.sh does", rc == 0 and len(said) > 1
-              and "currents invite --name biscuit " in said[0] and said[1] == "done: you are alice", out)
+        check("start makes the first node, says how to invite and ends as join.sh does", rc == 0 and "done: you are alice" in said
+              and "currents invite --name biscuit " in said[said.index("done: you are alice") - 1], out)
+        check("with the first screen before that", said[0].startswith("You are alice in Currents") and "invited you" not in out
+              and said.index("Something doesn't work? currents check") < said.index("done: you are alice") < 35, out)
         check("--no-relay: no relay in the config or the trust file", load("a", "node", "config.json")["relay"] == []
               and load("a", "node", "members.json")["relays"] == [])
 
@@ -104,6 +106,8 @@ def main():
         check("alice invites bob with that command", rc == 0 and invite, out)
         rc, out = cl("b", "join", invite, *fresh("b"))
         check("bob joins", rc == 0 and "joined as bob" in out, out)
+        check("and sees the first screen once, with alice to say hello to", out.count("You are bob in Currents") == 1
+              and 'currents send --to alice "hello"' in out and "Something doesn't work? currents check" in out and "next: " not in out, out)
         rc, out = cl("b", "send", "--to", "alice", "hi")
         got, t = reads("a", "hi")
         check("bob's letter reaches alice", rc == 0 and got, "%.1fs %s" % (t, out))

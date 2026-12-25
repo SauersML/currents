@@ -2370,6 +2370,31 @@ fn show(node: &Node, who: &Caller, current: &str, late: &HashSet<String>) -> Res
                "contacts": contacts.iter().map(|(t, c, s)| json!({ "name": t, "current": current_of(c), "since": ts_from_millis(*s) })).collect::<Vec<_>>() }))
 }
 
+/// Whom a new name could say hello to (welcome.rs): ALL who want to be found in its currents and don't know it yet, up to a
+/// few of them with their sentence; whether it is in such a current, and in a list itself.
+pub struct Found {
+    pub people: Vec<(String, String)>,
+    pub all: usize,
+    pub currents: bool,
+    pub listed: bool,
+}
+
+/// From what this node has now: it asks no other computer.
+pub fn to_greet(node: &Node, who: &Caller, most: usize) -> Result<Found, ApiError> {
+    let v = show(node, who, "", &HashSet::new())?;
+    let currents = v["currents"].as_array().cloned().unwrap_or_default();
+    let blocked: HashSet<&str> = v["blocked"].as_array().into_iter().flatten().filter_map(|b| b.as_str()).collect();
+    let mut people: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for p in currents.iter().flat_map(|c| c["people"].as_array().into_iter().flatten()).filter(|p| p["state"] == "") {
+        let (name, words) = (p["name"].as_str().unwrap_or(""), p["words"].as_str().unwrap_or(""));
+        if blocked.contains(norm(name).as_str()) { continue }
+        // In an order of its own for each reader: not everybody who joins greets the same three.
+        people.entry(currents_core::text_id(&format!("{} {}", norm(&who.name), norm(name)))).or_insert((name.into(), words.into()));
+    }
+    Ok(Found { all: people.len(), people: people.into_values().take(most).collect(), currents: !currents.is_empty(),
+               listed: currents.iter().any(|c| c["me"]["in_list"] == true) })
+}
+
 /* In words, for the MCPL tool; the client has its own */
 
 /// Most people one answer lists.

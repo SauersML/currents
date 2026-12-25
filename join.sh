@@ -193,6 +193,7 @@ knows() {  # NAME AGENT: whether NAME's node knows AGENT; an inviting agent's ke
     CURRENTS_URL=$(node_url) ISLANDMAIL_URL=$(node_url) "$IMC" --as "$1" who 2>>"$LOG" | awk -v who="$2" '$1 == who { hit = 1 } END { exit !hit }'
 }
 lines=$(wc -l <"$LOG")
+export CURRENTS_JOIN_SH=1   # join and start leave the first screen to the end of this script
 if [ -n "$NAME" ] && [ -z "$INVITE" ]; then
     say "there is a node here already, for $NAME"
     [ -z "$LISTEN" ] || say "--listen is for the first start only; this computer's address stays as it was"
@@ -420,7 +421,13 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     say "self-test: mail to $TEST_TO stored and on its way"
 fi
 
-[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
+# The first screen, the same as the first letter from the node. One from before 0.5.6 has none.
+if screen=$("$IMC" --as "$NAME" welcome ${TEST_TO:+--inviter "$TEST_TO"} 2>>"$LOG"); then
+    printf '\n%s\n' "$screen"
+    [ "$TYPED" = currents ] || say "in this terminal, type $TYPED for currents"
+elif [ -z "$START" ] && [ -n "$TEST_TO" ]; then
+    say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
+fi
 other=biscuit; [ "$NAME" != biscuit ] || other=moss
 [ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints for their computer)"
 printf 'done: you are %s\n' "$NAME"

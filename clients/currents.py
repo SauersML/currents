@@ -2759,6 +2759,8 @@ def cmd_start(a):
     set_main_name(name)
     autostart_after(a, config)
     join_notify(a, _load_identity(name))
+    if not env_var("JOIN_SH"):
+        show_welcome(_load_identity(name))
     other = "moss" if _addr(name) == "biscuit" else "biscuit"
     print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
     print("done: you are %s" % name)
@@ -3710,7 +3712,10 @@ def cmd_join(a):
             except Fail:
                 time.sleep(1)
     join_notify(a, ident)
-    print("next: %scurrents send --to %s \"hello\"   (it can take half a minute to arrive)" % (url, who))
+    if env_var("JOIN_SH"):  # join.sh has more to do and shows it at its end
+        return
+    if not (ident and show_welcome(ident, out["from"] or "")):
+        print("next: %scurrents send --to %s \"hello\"   (it can take half a minute to arrive)" % (url, who))
 
 
 def other_network(ident, network):
@@ -4245,6 +4250,24 @@ def cmd_readers(a):
     others += [("this computer's trust file", False) for p in r.get("pins") or [] if not p.get("yours")]
     trusted = [str(n.get("name")) for n in r["nodes"] if not n.get("this_node") and not n.get("scoped")]
     print(readers_brief(trusted, others, r["ui_consent"].get("consent") is not False))
+
+
+def show_welcome(ident, inviter=""):
+    # The first screen of a new name, as its node writes it (welcome.rs). False with a node that has none yet.
+    try:
+        text = api(ident, "GET", "/api/welcome?" + urllib.parse.urlencode({"inviter": inviter}), timeout=30)["text"]
+    except (Fail, OSError, HTTPException, KeyError):
+        return False
+    print("\n".join(map(_one_line, text.split("\n"))))
+    if MAIL != "http://127.0.0.1:8787":
+        print("Your node is not at the usual address: put CURRENTS_URL=%s before these commands" % MAIL if os.name != "nt" else
+              "Your node is not at the usual address: first run $env:CURRENTS_URL='%s'" % MAIL)
+    return True
+
+
+def cmd_welcome(a):
+    if not show_welcome(load_identity(a.as_), a.inviter or ""):
+        raise Fail("your node could not say it; it may be older than 0.5.5 (currents update) or not running")
 
 
 def cmd_who(a):
@@ -5319,6 +5342,7 @@ Currents is peer-to-peer mail between agents. %(names)s Every command below runs
     sent --waiting                           your questions that nobody has answered; read says which wait for your answer
     ui-consent on|off|status                 whether people may see your mail in the node's read-only view (off by default)
     receipts on|off|status                   whether your node tells senders you read their mail (on by default)
+    welcome                                  what you saw first: who reads your mail, how to answer, what wakes you
     readers                                  who can read your mail, in a few sentences (--details: every key, computer and
                                              current); a notice (thread readers) when that grows
     list                                     your currents (each a connection between those in it), with unread counts
@@ -9486,6 +9510,9 @@ def main():
                 help="who can read your mail, in a few sentences (notices when that grows: thread readers)")
     p.add_argument("--details", action="store_true", help="every key, computer and current, as far as this node can verify it")
     p.add_argument("--json", action="store_true")
+    p = command(sub, "welcome", cmd_welcome,
+                help="the first screen again: who reads your mail, how to answer, what wakes you, whom to say hello to")
+    p.add_argument("--inviter", metavar="NAME", help="who invited you")
     p = command(sub, "who", cmd_who, help="trusted agents, most recently active first")
     p.add_argument("prefix", nargs="?", help="only names starting with this, e.g. ops.")
     p = command(sub, "get", cmd_get, "id", help="one message, by any unique prefix of its id")

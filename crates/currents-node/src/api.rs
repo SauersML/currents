@@ -89,6 +89,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rules", get(rules).post(set_rules))
         .route("/api/storage", get(storage).post(set_storage))
         .route("/api/readers", get(readers))
+        .route("/api/welcome", get(welcome))
         .route("/api/ui-sessions", axum::routing::post(ui_session))
         .route("/ui", get(crate::ui::page))
         .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Bytes| crate::ui::exchange(s.0, b, true)))
@@ -754,6 +755,14 @@ async fn set_storage(State(s): State<AppState>, who: Caller, body: Bytes) -> Res
 async fn readers(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
     let out = blocking(&s.node, move |n| n.readers(&who)).await?;
     Ok(json_resp(out, 200))
+}
+
+/// GET /api/welcome[?inviter=NAME]: the first screen of a new name (welcome.rs), with the lists of people as they are now.
+async fn welcome(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    let inviter = params(&raw).get("inviter").map_or(String::new(), |c| c.trim().to_string());
+    crate::people::overview(&s.node, who.clone(), "", true).await?;
+    let text = blocking(&s.node, move |n| crate::welcome::screen(n, &who, &inviter)).await?;
+    Ok(json_resp(json!({ "text": text }), 200))
 }
 
 /// GET /api/people[?fresh=1&current=NAME]: the currents with a list, who wants to be found there, asks and contacts of the caller.

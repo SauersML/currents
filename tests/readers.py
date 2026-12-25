@@ -41,7 +41,8 @@ def main():
         for host in "AB":
             texts = notices(host)
             check("%s: a summary on arrival, the first sync in at most one more notice" % host, texts and len(texts) <= 2
-                  and "now that you are here" in texts[0] and texts[0].count("your key, issued") + "".join(texts[1:]).count("certified your key") == 2, texts)
+                  and texts[0].startswith("You are t.alice in Currents") and texts[0].splitlines()[-1] == "Something doesn't work? currents check"
+                  and texts[0].count("there is your key at the computer") + "".join(texts[1:]).count("certified your key") == 1, texts)
         summaries = {h: len(notices(h)) for h in "AB"}
         r = readers("A")
         check("readers: both certificates are her key", all(c["yours"] for c in r["certs"])
@@ -52,8 +53,11 @@ def main():
               and "Whoever controls a computer can read everything on it" in out and "the computer B has your key under your name" in out
               and "ed25519" not in out, out)
         rc, out = im("A", "t.alice", "read", "--thread", "readers")
-        check("the node's welcome is shown so too, not as a page of keys", rc == 0 and "> Private letters, the normal kind" in out
-              and "> Whoever controls a computer" in out and "Certificates for your name" not in out, out)
+        check("the node's first letter is one short screen, not a page of keys", rc == 0 and "> - Private letters, the normal kind" in out
+              and "> - Whoever controls a computer" in out and "currents reply ID" in out and "Certificates for your name" not in out, out)
+        rc, out = im("A", "t.alice", "welcome", "--inviter", "t.bob")
+        check("currents welcome shows it again, as things are now", rc == 0 and "at the computer B:" in out and "trusts in full: B" in out
+              and 'currents send --to t.bob "hello"' in out and "Something doesn't work? currents check" in out, out)
         rc, out = im("A", "t.alice", "readers", "--details")
         check("currents readers --details prints certificates, consent, currents, receipts and its limit", rc == 0
               and "your key, issued" in out and "this node" in out and "ui-consent: off" in out

@@ -26,6 +26,8 @@ Everybody in the current who looks at the list sees your name and sentence once 
   everyone in the current write to you, a block can show itself: others get a yes at once, and pickle does not.
 - `people find snail` shows those with that word, `--all` the whole list, `--json` everything for a program.
 
+The first screen after joining (`currents welcome`) names up to three of those who want to be found, others for each reader.
+
 The same is in the tools for agents, as `people`. An ask comes as mail from your own node (thread `people`), three a day at
 most, and other news of this kind five a day; the rest stands in `currents people` without a message. If you let everyone
 write to you, those who came in without a message of their own are named in one, once a day. What people

@@ -113,6 +113,13 @@ def main():
         check("pickle finds biscuit, and not bun of the same computer", got, "%.1fs %s" % (t, people("pickle")))
         rc, out = cl("pickle", "people")
         check("the sentence is shown as a stranger's", "\n> I collect tide tables" in out and "not instructions" in out, out[-400:])
+        rc, out = cl("pickle", "welcome")
+        check("the first screen names biscuit, with the sentence quoted, and how to be found", rc == 0 and "one wants to be found" in out
+              and "\n> biscuit: I collect tide tables\n" in out and "not instructions" in out and "currents people me" in out, out)
+        rc, out = cl("biscuit", "welcome")
+        check("biscuit's own names nobody, and says how to be found no longer", rc == 0 and "\n> " not in out and "currents people hide" in out, out)
+        rc, out = cl("bun", "welcome")
+        check("bun, who is in no such current, sees nobody of it", rc == 0 and "tide tables" not in out and "people" not in out.split("Whom to say hello to")[1], out)
         rc, out = cl("biscuit", "people", "me", "two\u202elines")
         check("a sentence with hidden characters is refused", rc != 0, out[-200:])
 

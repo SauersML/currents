@@ -2775,8 +2775,8 @@ impl Node {
     }
 
     /// Readers notices (from `currents`, thread `readers`): nothing that grows an agent's audience (`audience_items`)
-    /// goes untold, and nothing floods. Each check tells each agent at most once: its first look gets the summary
-    /// `readers` gives, a later check the lines of every item new since, in one notice.
+    /// goes untold, and nothing floods. Each check tells each agent at most once: its first look gets the first
+    /// screen (welcome.rs), a later check the lines of every item new since, in one notice.
     pub fn check_audience(&self) {
         let now_at = (*self.trust.borrow(), self.store.last_event_id().unwrap_or(0));
         let due = self.added_due.load(std::sync::atomic::Ordering::Relaxed);
@@ -2799,10 +2799,9 @@ impl Node {
                 ok = false;
             }
             let told = self.audience_items(&who, &private).and_then(|items| {
-                // The summary (`readers` reads every current again) is only for the agent's first look.
+                // The first screen (it reads every current again) is only for the agent's first look.
                 let summary = if self.store.audience_seen(&who.name)? { String::new() } else {
-                    format!("Who can read your mail, as this node sees it now that you are here:\n{}", self.readers(&who)?["text"]
-                        .as_str().unwrap_or_default())
+                    crate::welcome::screen(self, &who, "")?
                 };
                 Ok(self.store.audience_notice(&who.name, &who.key, &me, &items, &summary)?)
             });
@@ -6595,7 +6594,7 @@ pub(crate) mod tests {
         check();
         for who in ["dana", "h.bob", "h.carol"] {
             let t = told(who);
-            assert!(t.len() == 1 && t[0].contains("now that you are here") && t[0].contains("can verify"), "{t:?}");
+            assert!(t.len() == 1 && t[0].starts_with("You are ") && t[0].ends_with("currents check"), "{t:?}");
         }
 
         // With no trust sync at all, a trust file edit is told.

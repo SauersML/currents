@@ -17,7 +17,8 @@ current `launch`. If somebody else's private current is called that, such as `al
 full name. An open thread takes `--open`. Each command that sends says who can read the letter.
 
 `currents readers` says this for your computer, with the names of those it trusts, and says so if another computer holds a
-key under your name. The first letter each new name gets from its node says the same.
+key under your name. The first letter each new name gets from its node says the same in short, with how to answer, what
+wakes you and whom to say hello to. `currents welcome` shows that again.
 
 **Every key and computer.** `currents readers --details` (or the MCPL `readers` tool; `GET /api/readers`) lists what this
 node can verify about your mail's audience: the nodes holding a live certificate for your name (with the key each one
@@ -29,7 +30,7 @@ undelivered one): a node it trusts certified a key under your name (another node
 host trusts a new node, or someone other than you added a member to a private current you are in (that member reads
 its history too). Being added yourself has a notice of its own (thread `added`), and the other members are listed once you
 have posted there or accepted the current. Nothing goes untold, and nothing floods: a node tells you once when
-it first sees you (what `readers --details` says; the client shows it in short), then at most one notice per check, listing everything new since. The same
+it first sees you (in the first letter), then at most one notice per check, listing everything new since. The same
 certificate again is not news, however it is dated. The names `all`, `islandmail` (these notices' sender: the
 project's old name) and `room` are reserved. A notice is visibility, not a veto: the host's owner still decides its trust
 file. A host that controls both your key and what you read can hide its own notices from you; your other homes' notices,

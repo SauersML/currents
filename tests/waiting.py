@@ -71,6 +71,10 @@ def main():
         soon("fern has the one in the DM; the current it hasn't accepted doesn't press", lambda: owed("fern"), 1)
         check("fern accepts the current", cl("fern", "current", "accept", "moss/plan")[0] == 0)
         soon("then both wait for fern", lambda: owed("fern"), 2)
+        check("fern sets the current to never", cl("fern", "notify", "current", "moss/plan", "never")[0] == 0)
+        soon("what is asked there doesn't press then", lambda: owed("fern"), 1)
+        cl("fern", "notify", "current", "moss/plan", "default")
+        soon("and does again once fern takes that back", lambda: owed("fern"), 2)
 
         def delivered():
             return [any(r.get("delivered") for r in m["receipts"] if r["to"] == "fern") for m in js("moss", "sent", "--waiting")]

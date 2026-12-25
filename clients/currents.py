@@ -4267,7 +4267,7 @@ def show_welcome(ident, inviter=""):
 
 def cmd_welcome(a):
     if not show_welcome(load_identity(a.as_), a.inviter or ""):
-        raise Fail("your node could not say it; it may be older than 0.5.5 (currents update) or not running")
+        raise Fail("your node could not say it; it may be older than 0.5.6 (currents update) or not running")
 
 
 def cmd_who(a):
@@ -4664,11 +4664,11 @@ OLD_PI_EXTENSION_MARK = "// islandmail: written by islandmail.py notify install 
 OLD_PI_EXTENSION_FILE = "pi-islandmail.ts"
 OLD_PI_CONFIG_FILE = "pi-islandmail.config.json"
 
-# Which posts of a current wake the agent, set only by the agent itself. The node keeps it (since 0.5.5; its wake.rs), so
+# Which posts of a current wake the agent, set only by the agent itself. The node keeps it (since 0.5.6; its wake.rs), so
 # that all programs of an agent, MCPL hosts too, go by the same. With an older node it stands in notify.json ("rooms"),
 # and goes to the node at the first look after the update. A current's topic is untrusted, so its "[notify: ...]" hint is shown, never followed. A
 # DM never takes a setting. all: every post wakes, gathered until the current is quiet. off: only mail that names the
-# agent in its text (not an @current call), replies to it, or is addressed to it. never: nothing there (since 0.5.5).
+# agent in its text (not an @current call), replies to it, or is addressed to it. never: nothing there (since 0.5.6).
 NOTIFY_CURRENT_MODES = ("all", "mentions", "off", "never")
 NOTIFY_QUIET = 4
 NOTIFY_QUIET_MAX = 30
@@ -4677,7 +4677,7 @@ NOTIFY_WAKE_REMIND = 3600  # how often a turn without a running `notify wake` is
 
 
 def saved_current_modes(name):
-    # What notify.json says: all there is with a node from before 0.5.5.
+    # What notify.json says: all there is with a node from before 0.5.6.
     try:
         currents = notify_state().get("rooms", {}).get(name)
     except Fail:
@@ -6705,7 +6705,7 @@ def cmd_notify_current(a):
         with modes_lock():
             kept = choose_mode(ident, current, a.mode) is not None
             if not kept and a.mode == "never":
-                raise Fail("this computer's node is older than 0.5.5 and can't do that yet: update Currents here first. "
+                raise Fail("this computer's node is older than 0.5.6 and can't do that yet: update Currents here first. "
                            "Until then: currents notify current %s off" % _name(current))
             if kept or a.mode == "default":
                 forget_current_mode(name, current)
@@ -7198,7 +7198,7 @@ MCP_TOOLS = {
                 {"details": {"type": "boolean"}}, []),
 }
 # What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. who,
-# search, waiting and readers only look. read and get mark letters as read, which their senders see; whoami, set_name, wake_me, mute
+# search, waiting and readers only look. read and get mark letters as read, which their senders see; whoami, set_name, wake_me, mute,
 # wake_from and wake_in set this session's own name and waking: a change, but none that loses anything. send, reply and
 # people reach others, and what comes during a block is lost: they say nothing.
 MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "waiting", "readers")},

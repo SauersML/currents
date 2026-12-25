@@ -706,7 +706,7 @@ def current_wake():
             return {}
         if url.path == "/api/wake":
             return {"now": [i for i in body["ids"] if i not in held], "waiting": waiting}
-        if url.path == "/api/rules" and chosen is None:  # a node from before 0.5.5, which keeps no setting per current
+        if url.path == "/api/rules" and chosen is None:  # a node from before 0.5.6, which keeps no setting per current
             if method == "POST":
                 raise im.Fail("400 /api/rules: do must be mute, unmute, block, unblock or from")
             return {"text": ""}
@@ -752,7 +752,7 @@ def current_wake():
             raise AssertionError("a DM took a current setting")
         except im.Fail:
             pass
-        # The node of 0.5.5 keeps it: what notify.json has goes there at the first look, what was left since does not, and
+        # The node of 0.5.6 keeps it: what notify.json has goes there at the first look, what was left since does not, and
         # what the node has already counts more.
         old_info = im.current_info
         im.current_info = lambda ident, current: {"id": current, "member": False, "former": ["alice"]} if current == "eve/gone" else old_info(ident, current)
@@ -799,7 +799,7 @@ def current_wake():
             im.cmd_notify_current(a)
             raise AssertionError("an older node took never")
         except im.Fail as e:
-            assert "older than 0.5.5" in str(e) and im.saved_current_modes("alice")["dana/chat"] == "off", e
+            assert "older than 0.5.6" in str(e) and im.saved_current_modes("alice")["dana/chat"] == "off", e
         a.current, a.mode = None, None
         out.seek(0)
         out.truncate(0)

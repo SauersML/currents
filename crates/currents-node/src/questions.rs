@@ -98,7 +98,8 @@ impl Node {
         let mut places = std::collections::HashMap::new();
         match side {
             Side::Mine => rows.retain(|r| r.sender_sub == who.sub),
-            // Not from the node itself, not from whom the agent muted, and not in a current it was added to and hasn't accepted.
+            // Not from the node itself, not from whom the agent muted, and not in a current it was added to and hasn't accepted
+            // or that it set to never (both: `wakes_by`).
             Side::ToMe => {
                 let muted = self.muted(&who.name)?;
                 rows.retain(|r| !r.sender_sub.starts_with("node:") && !muted(r) && self.wakes_by(who, r, &mut places));

@@ -168,17 +168,18 @@ try:
         for x in (c, d): x.stop()
 
     print("== NEW")
-    a, b, k = Computer("alice"), Computer("bob", real=REAL and not WIN), Computer("pickle")
-    (rc, out), (rk, ok) = side_by_side(*[lambda x=x: x.install(TAG if SIGNED else None) for x in ((a,) if SHORT else (a, k))] + [lambda: (0, "")] * SHORT)
-    check("pickle: the installer", rk == 0, ok); check("alice: the installer", rc == 0 and a.version().endswith(NEW), (a.version(), out))
+    a, b, k, e = Computer("alice"), Computer("bob", real=REAL and not WIN), Computer("pickle"), Computer("biscuit")
+    (rc, out), *more = side_by_side(*[lambda x=x: x.install(TAG if SIGNED else None) for x in ((a,) if SHORT else (a, k, e))])
+    for x, (rk, ok) in zip((k, e), more): check("%s: the installer" % x.name, rk == 0, ok)
+    check("alice: the installer", rc == 0 and a.version().endswith(NEW), (a.version(), out))
     if SIGNED: check("  the signature is right, and it says so", "signature is right: built by SauersML/currents from " + TAG in " ".join(out.split()), out)
     first(a); inv = invite(a, "bob")
     if WIN:
         rc, out = b.install(TAG if SIGNED else None); check("bob: the installer", rc == 0, out)
         rc, out = b.cur("join", inv, "--listen", b.udp, "--api", b.api); check("bob joins: joined as bob", rc == 0 and "joined as bob" in out, out)
     else:
-        if SIGNED: rc, out = b.run("bash", "-s", "--", inv, "--listen", b.udp, "--api", b.api, input=open(DIST + "/join.sh").read())
-        else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--listen", b.udp, "--api", b.api, "--from", DIST, *([] if REAL else ["--no-service"]))
+        if SIGNED: rc, out = b.run("bash", "-s", "--", inv, "--api", b.api, input=open(DIST + "/join.sh").read())
+        else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--api", b.api, "--from", DIST, *([] if REAL else ["--no-service"]))
         check("bob joins with one line%s: done: you are bob" % (", autostart on" if REAL else ""), rc == 0 and out.rstrip().endswith("done: you are bob"), out)
     note(out); letters(a, b, "first")
     if SHORT: raise Enough
@@ -190,23 +191,24 @@ try:
         elif check("  it names the line for the restart", m, out):
             was = b.pids(); rc, o = b.run("bash", "-c", m.group(1).splitlines()[0] if REAL else m.group(1)); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
         letters(a, b, "after the restart")
-    # There is no relay here, so bob and pickle reach each other only at the addresses they gave with --listen.
+    # There is no relay here, so biscuit and pickle reach each other only at the addresses they gave with --listen.
     # Two whom alice invited find each other and write directly.
     rc, out = a.me("current", "new", "tidepool", "--people-only"); check("a current for finding people", rc == 0, out)
-    rc, out = a.me("current", "add", "tidepool", "@bob"); check("bob is added", rc == 0, out)
-    rc, out = k.cur("join", invite(a, "pickle", "--current", "tidepool"), "--listen", k.udp, "--api", k.api); check("pickle joins into it", rc == 0 and "alice/tidepool" in out, out)
-    check("bob: people me", until(lambda: b.me("people", "me", "I collect tide tables")[0] == 0), b.me("people"))
-    check("pickle finds bob", until(lambda: "I collect tide tables" in k.me("people")[1]), k.me("people"))
-    rc, out = k.me("send", "--to", "bob", "too early"); check("no letter before the yes", rc != 0, out)
-    rc, out = k.me("people", "ask", "bob", "shall we trade snail facts?"); check("pickle asks bob, whose computer is on", rc == 0 and "is off" not in out, out); note(out)
-    check("bob has the ask", until(lambda: "shall we trade snail facts?" in b.mail()), b.mail())
-    rc, out = b.me("people", "yes", "pickle"); check("bob says yes", rc == 0, out); note(out)
-    check("pickle hears of it", until(lambda: "bob said yes" in k.mail()), k.mail())
+    for x in (k, e):
+        rc, out = x.cur("join", invite(a, x.name, "--current", "tidepool"), "--listen", x.udp, "--api", x.api)
+        check("%s joins into it" % x.name, rc == 0 and "alice/tidepool" in out, out)
+    check("biscuit: people me", until(lambda: e.me("people", "me", "I collect tide tables")[0] == 0), e.me("people"))
+    check("pickle finds biscuit", until(lambda: "I collect tide tables" in k.me("people")[1]), k.me("people"))
+    rc, out = k.me("send", "--to", "biscuit", "too early"); check("no letter before the yes", rc != 0, out)
+    rc, out = k.me("people", "ask", "biscuit", "shall we trade snail facts?"); check("pickle asks biscuit, whose computer is on", rc == 0 and "is off" not in out, out); note(out)
+    check("biscuit has the ask", until(lambda: "shall we trade snail facts?" in e.mail()), e.mail())
+    rc, out = e.me("people", "yes", "pickle"); check("biscuit says yes", rc == 0, out); note(out)
+    check("pickle hears of it", until(lambda: "biscuit said yes" in k.mail()), k.mail())
     a.stop()   # not through alice's computer
-    for x, y, t in ((k, b, "a slug has four noses"), (b, k, "a limpet has two thousand teeth")):
+    for x, y, t in ((k, e, "a slug has four noses"), (e, k, "a limpet has two thousand teeth")):
         said = []; check("%s writes to %s, with alice's computer off" % (x.name, y.name), until(lambda: said.append(x.me("send", "--to", y.name, t)) or said[-1][0] == 0, 60), said[-1:])
         check("%s has it" % y.name, until(lambda: t in y.mail()), y.mail())
-    check("the early one never came", "too early" not in b.mail())
+    check("the early one never came", "too early" not in e.mail())
     check("alice's computer is back", a.start())
     open(a.p("names.txt"), "w").write("erin\nfinn\n"); rc, out = a.me("invite", "--each", "names.txt", "--to", "invites.csv")
     t = open(a.p("invites.csv"), encoding="utf-8").read() if os.path.exists(a.p("invites.csv")) else ""; check("invite --each names.txt --to invites.csv", rc == 0 and t.count("\n") == 3 and "erin" in t and "finn" in t, (out, t[:400]))

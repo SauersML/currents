@@ -1,0 +1,74 @@
+name: trial-rc
+# trial/what: MODE=build (this branch's own program, before there is a release) or MODE=release (the signed files of the
+# tag's build run RUN, the same bytes as in the draft).
+on:
+  push:
+    branches: [trial-rc]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: trial-rc
+  cancel-in-progress: true
+jobs:
+  what:
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.w.outputs.MODE }}
+      tag: ${{ steps.w.outputs.TAG }}
+      run: ${{ steps.w.outputs.RUN }}
+      os: ${{ steps.w.outputs.OS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: w
+        run: |
+          cat trial/what >> "$GITHUB_OUTPUT"
+          . trial/what
+          if [ "$MODE" = release ]; then echo 'OS=["ubuntu-22.04","ubuntu-22.04-arm","macos-15","macos-15-intel","windows-latest"]'
+          else echo 'OS=["ubuntu-22.04","windows-latest"]'; fi >> "$GITHUB_OUTPUT"
+  try:
+    needs: what
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.what.outputs.os) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.what.outputs.tag }}
+      RUN: ${{ needs.what.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: needs.what.outputs.mode == 'release'
+        run: |
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n release-files -D dist
+          (cd dist && (sha256sum -- * 2>/dev/null || shasum -a 256 -- *))
+      - if: needs.what.outputs.mode == 'build'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.os }}-${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-msvc' || 'x86_64-unknown-linux-gnu' }}
+          save-if: false
+      - if: needs.what.outputs.mode == 'build'
+        run: |
+          rustup default stable
+          if [ "$RUNNER_OS" = Windows ]; then export OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe; t=x86_64-pc-windows-msvc x=.exe a=x86_64-windows.exe
+          else t=x86_64-unknown-linux-gnu x= a=x86_64-linux; fi
+          rustup target add $t
+          cargo build --locked -p currents-node --target $t
+          mkdir dist
+          cp "target/$t/debug/currents-node$x" "dist/currents-node-$a"
+          cp install.sh install.ps1 join.sh clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
+          bash .github/old-names.sh dist
+          (cd dist && sha256sum -- * > SHA256SUMS)
+      - run: |
+          py=$(command -v python3 || command -v python)
+          "$py" trial/rc.py dist "$TAG" "${{ needs.what.outputs.mode == 'release' && 'yes' || 'no' }}"

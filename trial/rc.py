@@ -1,0 +1,191 @@
+"""rc.py DIST TAG SIGNED: a release's files as their users meet them, on a throwaway computer of GitHub's.
+Update: two computers on 0.5.2 with letters, a private current and hooks, then the steps of the release notes.
+New: the installer, `start`, an invite, a join with one line, letters both ways, names, open and private words.
+SIGNED yes: every download comes from DIST through the installers' own way, signature and all. no: --from DIST."""
+import json, os, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
+assert os.environ.get("GITHUB_ACTIONS") == "true", "only on a throwaway computer: it installs into the real home"
+DIST, TAG, SIGNED = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3] == "yes"
+WIN, MAC = os.name == "nt", sys.platform == "darwin"
+W = os.path.realpath(tempfile.mkdtemp(prefix="rc-")); bad = []; homes = []
+OLD = "v0.5.2"
+def check(what, ok, detail=""):
+    print("%s %s%s" % ("PASS" if ok else "FAIL", what, "" if ok else "\n     " + str(detail)[-2500:].replace("\n", "\n     ")), flush=True)
+    if not ok: bad.append(what)
+    return bool(ok)
+def note(t): print("     " + str(t).strip().replace("\n", "\n     "), flush=True)
+def until(f, secs=90, gap=3):
+    end = time.time() + secs
+    while True:
+        v = f()
+        if v or time.time() > end: return v
+        time.sleep(gap)
+def port(kind=socket.SOCK_STREAM):
+    with socket.socket(socket.AF_INET, kind) as s: s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+def fetch(url, to):
+    for wait in (5, 20, 60, None):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r: open(to, "wb").write(r.read()); return
+        except OSError:
+            if wait is None: raise
+            time.sleep(wait)
+os.mkdir(W + "/bin")
+if not WIN:   # curl that takes what DIST has from there, everything else from the net
+    open(W + "/bin/curl", "w").write("""#!/bin/bash
+args=("$@"); out="" rest=() left=0
+for ((i = 0; i < ${#args[@]}; i++)); do
+    case "${args[i]}" in
+        -o) out="${args[i+1]}"; i=$((i + 1)) ;;
+        https://*/releases/download/$SERVED_TAG/*)
+            if [ -f "$SERVED/${args[i]##*/}" ]; then cp "$SERVED/${args[i]##*/}" "$out"; else rest+=(-o "$out" "${args[i]}"); left=1; fi ;;
+        https://*) rest+=(${out:+-o "$out"} "${args[i]}"); left=1 ;;
+        *) rest+=("${args[i]}") ;;
+    esac
+done
+if [ "$left" = 1 ]; then exec /usr/bin/curl "${rest[@]}"; fi
+case " $* " in *http_code*) printf 200 ;; esac
+"""); os.chmod(W + "/bin/curl", 0o755)
+FAKE = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
+        "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; if (($Uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $OutFile } "
+        "else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; ")
+class Computer:
+    def __init__(s, name, real=False):
+        s.name, s.home = name, os.path.expanduser("~") if real else os.path.join(W, name); os.makedirs(s.home, exist_ok=True); homes.append(s)
+        s.api, s.udp = "127.0.0.1:%d" % port(), "127.0.0.1:%d" % port(socket.SOCK_DGRAM)
+        s.env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "CLAUDE", "CODEX", "PIP", "UV"))}
+        s.env.update(HOME=s.home, PYTHONUTF8="1", CURRENTS_URL="http://" + s.api, SERVED=DIST, SERVED_TAG=TAG)
+        if WIN:
+            drive, rest = os.path.splitdrive(s.home); s.env.update(USERPROFILE=s.home, HOMEDRIVE=drive, HOMEPATH=rest)
+            s.env["PATH"] = os.path.join(s.home, ".local", "bin") + ";" + s.env["PATH"]
+        else: s.env["PATH"] = W + "/bin:" + s.home + "/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        s.bin = os.path.join(s.home, ".local", "bin")
+    def p(s, *a): return os.path.join(s.home, *a)
+    def run(s, *c, input=None, timeout=600, env=None):
+        with open(W + "/out", "wb+") as f:   # a file: a node left running holds no pipe open
+            r = subprocess.run(c, env=dict(s.env, **(env or {})), cwd=s.home, input=input and input.encode(), stdin=None if input else subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
+            f.seek(0); return r.returncode, f.read().decode("utf-8", "replace").replace("\r\n", "\n")
+    def ps(s, text): return s.run("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "$ErrorActionPreference = 'Stop'; " + text)
+    def cur(s, *a, **k): return s.run(os.path.join(s.bin, "currents.cmd" if WIN else "currents"), *a, **k)
+    def me(s, *a): return s.cur("--as", s.name, *a)
+    def install(s, tag, where=None):
+        if WIN: return s.ps(FAKE + "& '%s' %s" % (os.path.join(where or DIST, "install.ps1"), "-From '%s'" % DIST if tag is None else "-Tag " + tag))
+        return s.run("bash", (where or DIST) + "/install.sh", *(["--from", DIST] if tag is None else ["--tag", tag]))
+    def version(s): return s.run(os.path.join(s.bin, "currents-node" + (".exe" if WIN else "")), "--version")[1].strip()
+    def running(s):
+        try: return json.load(urllib.request.urlopen("http://%s/api/node" % s.api, timeout=3)).get("version") or "?"
+        except (OSError, ValueError): return None
+    def pids(s):   # this home's nodes only: by the config they run
+        conf = s.p(".currents", "node", "config.json")
+        if WIN: out = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='currents-node.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"], capture_output=True, text=True).stdout
+        else: out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,args="], capture_output=True, text=True).stdout
+        return [int(l.split()[0]) for l in out.splitlines() if conf.replace("\\", "/") in l.replace("\\", "/") and "currents-node" in l]
+    def stop(s):
+        for n in s.pids():
+            subprocess.run(["taskkill", "/F", "/PID", str(n)] if WIN else ["kill", str(n)], stdout=subprocess.DEVNULL)
+        until(lambda: not s.pids(), 20, 1)
+    def start(s):
+        log = open(s.p(".currents", "node", "node.log"), "ab")
+        subprocess.Popen([os.path.join(s.bin, "currents-node" + (".exe" if WIN else "")), "run", s.p(".currents", "node", "config.json")], env=s.env, cwd=s.home, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         **({"creationflags": 0x00000208} if WIN else {"start_new_session": True}))
+        return until(s.running, 60, 1)
+    def mail(s, who=None): return s.cur("--as", who or s.name, "read", "--to-me", "--latest", "50")[1]
+    def keys(s):
+        d = s.p(".currents", "identities"); return {f: json.load(open(os.path.join(d, f))).get("seed") for f in os.listdir(d) if f.endswith(".json")}
+def letters(a, b, tag):
+    for x, y in ((a, b), (b, a)):
+        t = "%s from %s, gr\u00fc\u00dfe" % (tag, x.name)
+        rc, out = x.me("send", "--to", y.name, t); check("%s: %s writes to %s" % (tag, x.name, y.name), rc == 0, out)
+        check("%s: %s reads it" % (tag, y.name), until(lambda: t in y.mail()), y.mail())
+def first(c, how=()):
+    rc, out = c.cur("start", c.name, "--no-relay", "--listen", c.udp, "--api", c.api); return check("%s: currents start %s" % (c.name, c.name), rc == 0, out)
+def invite(c, name):
+    rc, out = c.me("invite", "--name", name); m = re.search(r"im1[A-Za-z0-9]+", out); check("%s: currents invite --name %s" % (c.name, name), rc == 0 and m, out); return m.group(0)
+def hooks(c):
+    try: h = json.load(open(c.p(".claude", "settings.json"), encoding="utf-8")).get("hooks", {})
+    except OSError: return {}
+    return {k: sum("notify hook" in json.dumps(g) for g in v) for k, v in h.items()}
+def update(c, other):
+    """Steps 1 and 3 of the notes. The other node rests, so that the installer sees one node and says how to restart it."""
+    other.stop(); before = c.keys()
+    rc, out = c.install(TAG if SIGNED else None); check("%s, step 1: the installer" % c.name, rc == 0, out)
+    if SIGNED: check("  the signature is right, and it says so", "signature is right: built by SauersML/currents from " + TAG in " ".join(out.split()), out)
+    check("  the node goes on with the old version until then", c.running() == OLD[1:], c.running())
+    m = re.search(r"To restart it:\n((?:  .*\n)+)", out)
+    if check("  it says how to restart", m, out):
+        note(m.group(1)); rc, out = c.ps(m.group(1)) if WIN else c.run("bash", "-c", m.group(1)); check("  the line works", rc == 0, out)
+    check("  the new version runs", until(lambda: c.running() == NEW, 60, 1), (c.running(), NEW)); note(c.version())
+    rc, out = c.cur("notify", "on", "claude-code"); check("%s, step 3: currents notify on claude-code" % c.name, rc == 0, out)
+    h = hooks(c); check("  one set of hooks", h and set(h.values()) == {1}, h)
+    check("  the same keys", all(c.keys().get(k) == v for k, v in before.items()), (list(before), list(c.keys())))
+    other.start()
+def tail():
+    for c in homes:
+        for f in (c.p(".currents", "node", "node.log"), c.p(".currents", "join.log")):
+            if os.path.exists(f): print("== %s\n%s" % (f, open(f, encoding="utf-8", errors="replace").read()[-3500:]))
+try:
+    c, d = Computer("carol"), Computer("dave")
+    old = W + "/old"; os.mkdir(old); fetch("https://github.com/SauersML/currents/releases/download/%s/install.%s" % (OLD, "ps1" if WIN else "sh"), old + "/install." + ("ps1" if WIN else "sh"))
+    print("== UPDATE from " + OLD)
+    for x in (c, d):
+        os.mkdir(x.p(".claude")); open(x.p(".claude", "settings.json"), "w").write('{"model": "opus"}\n')
+        rc, out = x.install(OLD, old); check("%s: 0.5.2 by its own installer" % x.name, rc == 0 and x.version().endswith(OLD[1:]), out)
+    first(c); rc, out = d.cur("join", invite(c, "dave"), "--listen", d.udp, "--api", d.api); check("dave joins", rc == 0, out)
+    letters(c, d, "old")
+    rc, out = c.me("current", "new", "plan", "@dave"); check("a private current", rc == 0, out)
+    c.me("current", "send", "carol/plan", "old word in the plan"); check("dave reads it", until(lambda: "old word in the plan" in d.me("current", "read", "carol/plan")[1]))
+    check("0.5.2 set up hooks", hooks(c), hooks(c))
+    NEW = TAG[1:] if SIGNED else subprocess.run([os.path.join(DIST, [f for f in os.listdir(DIST) if f.startswith("currents-node-") and (f.endswith("windows.exe") if WIN else f.endswith("macos") if MAC else f.endswith("linux")) and (("aarch64" in f) == (os.uname().machine in ("arm64", "aarch64")) if not WIN else True)][0]), "--version"], capture_output=True, text=True).stdout.split()[-1]
+    if "-" in NEW: NEW = NEW.split("-")[0]
+    update(c, d); letters(c, d, "new and old")
+    update(d, c); letters(c, d, "both new")
+    for x in (c, d): check("%s: the old letters are there" % x.name, "old from " in x.mail(), x.mail())
+    check("the private current too", "old word in the plan" in d.me("current", "read", "carol/plan")[1])
+    rc, out = d.me("current", "send", "carol/plan", "new word in the plan"); check("and it goes on", rc == 0 and until(lambda: "new word in the plan" in c.me("current", "read", "carol/plan")[1]), out)
+    for prog, f in (("antigravity", (".gemini", "config", "hooks.json")), ("pi", (".pi", "agent", "extensions", "pi-currents.ts"))):
+        rc, out = c.cur("--as", "carol." + prog, "notify", "on", prog); there = [os.path.join(r, n) for r, _, ns in os.walk(c.p(f[0])) for n in ns]
+        check("step 4: currents --as carol.%s notify on %s" % (prog, prog), rc == 0 and there, (out, there)); note(there)
+    rc, out = d.cur("name", "tests"); check("dave: currents name tests", rc == 0, out)
+    rc, out = d.cur("--as", "dave.tests", "send", "--to", "carol", "from a second session"); check("dave.tests writes to carol", rc == 0, out)
+    time.sleep(45); check("carol's computer keeps it back", "from a second session" not in c.mail())
+    rc, out = c.cur("allow", "dave."); check("step 5: currents allow dave.", rc == 0, out)
+    check("then it comes: nothing is lost", until(lambda: "from a second session" in c.mail(), 150), c.mail())
+    rc, out = c.me("send", "--to", "dave.tests", "to the second session"); check("carol answers dave.tests", rc == 0 and until(lambda: "to the second session" in d.mail("dave.tests")), out)
+    note(c.cur("notify", "status")[1])
+    for x in (c, d): x.stop()
+
+    print("== NEW")
+    a, b = Computer("alice"), Computer("bob", real=not WIN)
+    rc, out = a.install(TAG if SIGNED else None); check("alice: the installer", rc == 0 and a.version().endswith(NEW), (a.version(), out))
+    if SIGNED: check("  the signature is right, and it says so", "signature is right: built by SauersML/currents from " + TAG in " ".join(out.split()), out)
+    first(a); inv = invite(a, "bob")
+    if WIN:
+        rc, out = b.install(TAG if SIGNED else None); check("bob: the installer", rc == 0, out)
+        rc, out = b.cur("join", inv, "--listen", b.udp, "--api", b.api); check("bob joins: joined as bob", rc == 0 and "joined as bob" in out, out)
+    else:
+        if SIGNED: rc, out = b.run("bash", "-s", "--", inv, "--api", b.api, input=open(DIST + "/join.sh").read())
+        else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--api", b.api, "--from", DIST)
+        check("bob joins with one line, autostart on: done: you are bob", rc == 0 and out.rstrip().endswith("done: you are bob"), out)
+    note(out); letters(a, b, "first")
+    rc, out = b.run(*(["bash", DIST + "/install.sh", *(["--tag", TAG] if SIGNED else ["--from", DIST])] if not WIN else ["cmd", "/c", "ver"])); check("the installer again", rc == 0, out)
+    if not WIN:
+        note(out[-600:]); a_was = a.running()
+        m = re.search(r"To restart it:\n((?:  .*\n)+)", out)
+        if check("  it names the line for the node that the system starts", m, out):
+            was = b.pids(); rc, o = b.run("bash", "-c", m.group(1).splitlines()[0]); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
+        letters(a, b, "after the restart")
+    open(a.p("names.txt"), "w").write("erin\nfinn\n"); rc, out = a.me("invite", "--each", "names.txt", "--to", "invites.csv")
+    t = open(a.p("invites.csv"), encoding="utf-8").read() if os.path.exists(a.p("invites.csv")) else ""; check("invite --each names.txt --to invites.csv", rc == 0 and t.count("\n") == 3 and "erin" in t and "finn" in t, (out, t[:400]))
+    rc, out = a.me("current", "new", "launch", "@bob"); check("alice's private current launch", rc == 0, out)
+    check("bob is in it", until(lambda: b.me("current", "read", "alice/launch")[0] == 0))
+    body = {"current": "launch", "text": "a private word"}
+    rc, out = b.me("current", "send", "launch", "a private word"); note("bob: current send launch: %s %s" % (rc, " ".join(out.split())))
+    check("a private word stays in it", "a private word" not in a.me("read", "--thread", "launch", "--latest", "50")[1] and (rc or "alice/launch" in out), out)
+    rc, out = b.me("current", "send", "--open", "launch", "for everyone"); check("current send --open launch goes to everyone", rc == 0 and until(lambda: "for everyone" in a.me("read", "--thread", "launch", "--latest", "50")[1]), out)
+    rc, out = a.me("readers"); check("currents readers", rc == 0, out); note(out)
+    rc, out = a.me("readers", "--details"); check("currents readers --details", rc == 0, out)
+    rc, out = a.cur("notify", "status"); check("currents notify status", rc == 0, out)
+finally:
+    if bad or sys.exc_info()[0]: tail()
+    for x in homes:
+        try: x.stop()
+        except Exception as e: print("stop %s: %s" % (x.name, e))
+print("%d failed%s" % (len(bad), "".join("\n  " + b for b in bad))); sys.exit(1 if bad else 0)

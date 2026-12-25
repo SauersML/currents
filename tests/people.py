@@ -130,7 +130,7 @@ def main():
         check("bun cannot say yes for biscuit", rc != 0 and "has not asked" in out, out[-300:])
         net.nodes["m"].stop()
         rc, out = cl("biscuit", "people", "yes", "pickle")
-        check("biscuit says yes, with moss's computer off", rc == 0 and "write to each other now" in out and "is off" not in out, out[-300:])
+        check("biscuit says yes, with moss's computer off", rc == 0 and "write to each other now" in out and "reached" not in out, out[-300:])
         got, _ = gets("pickle", "biscuit said yes")
         check("pickle hears of it", got)
         (p_nodes, p_scoped), (b_nodes, b_scoped) = trusted("p"), trusted("b")
@@ -188,7 +188,8 @@ def main():
         check("so does gloom", got)
         net.nodes["p"].stop()
         rc, out = cl("gloom", "people", "ask", "pickle", "is it soft?")
-        check("an ask to a computer that is off waits with others", rc == 0 and "with others in the current" in out, out[-300:])
+        check("an ask to a computer that is off waits with others, and it says only what it knows", rc == 0 and "with others in the current" in out
+              and "can't be reached right now" in out and "is off" not in out, out[-300:])
         net.nodes["g"].stop()
         net.nodes["p"].start()
         got, t = gets("pickle", "\n> is it soft?", timeout=120)

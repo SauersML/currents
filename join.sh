@@ -11,6 +11,7 @@
 #   --test-to NAME   who gets the self-test mail (default: the inviter, else the inviting host's first agent)
 #   --no-test        skip the test mail
 #   --api HOST:PORT  the node's loopback API on a fresh host          --no-service   no autostart (tests)
+#   --listen IP:PORT on a fresh host: an address of this computer (UDP) where the others can reach it directly
 #   --keep-proxy-password   the node's service gets HTTPS_PROXY also when it holds a password (in a file only you can read)
 #   --ref TAG        install that release, v0.5.3 or newer (default: the one this join.sh came with)
 #   --from DIR       install the release files in DIR, with the install.sh there (a draft, CI builds)
@@ -35,7 +36,7 @@ LABEL=org.currents.node UNIT=currents-node
 LABEL="${CURRENTS_SERVICE_LABEL:-${ISLANDMAIL_SERVICE_LABEL:-$LABEL}}"
 LOG="$IM/join.log"
 
-INVITE="" START="" TEST_TO="" TEST=1 API="" SERVICE=1 REF="" FROM="" KEEP=""
+INVITE="" START="" TEST_TO="" TEST=1 API="" LISTEN="" SERVICE=1 REF="" FROM="" KEEP=""
 die() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; exit 1; }
 no() { printf 'currents: error: %s. Nothing was changed.\n' "$*" >&2; exit 1; }   # before anything is done, so without a log
 say() { printf 'currents: %s\n' "$*"; printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
         --test-to) TEST_TO="${2:?--test-to needs a name}"; shift 2 ;;
         --no-test) TEST=0; shift ;;
         --api) API="${2:?--api needs HOST:PORT}"; shift 2 ;;
+        --listen) LISTEN="${2:?--listen needs IP:PORT}"; shift 2 ;;
         --no-service) SERVICE=0; shift ;;
         --keep-proxy-password) KEEP=$1; shift ;;
         --ref) REF="${2:?--ref needs a tag, such as v0.5.2}"; shift 2 ;;
@@ -169,10 +171,11 @@ start_node_bg() {
 lines=$(wc -l <"$LOG")
 if [ -n "$NAME" ]; then
     say "already joined as $NAME"
+    [ -z "$LISTEN" ] || say "--listen is for the first start only; this computer's address stays as it was"
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
 elif [ -n "$START" ]; then
     say "making the first node of a new network, for $START"
-    run "$IMC" start "$START" ${API:+--api "$API"} || die "$(why)"
+    run "$IMC" start "$START" ${API:+--api "$API"} ${LISTEN:+--listen "$LISTEN"} || die "$(why)"
     NAME="$START"
     say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
 else
@@ -184,6 +187,7 @@ else
     say "joining as ${NAMES[*]}"
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
+    [ -z "$LISTEN" ] || jargs+=(--listen "$LISTEN")
     say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
     printf '%s\n' "$jout" >>"$LOG"

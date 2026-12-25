@@ -210,7 +210,7 @@ def main():
         took = time.time() - began
         print("a hook with 400 letters that don't wake in front: %.2f s" % took, flush=True)
         check("the hook brings it, and none of the others", "> is it you who hums?" in text and "> hum" not in text, text[-300:])
-        check("within the seconds a hook has", took < 5, took)
+        check("within the 10 seconds a hook has, with room to spare", took < 8, took)  # a slow Windows machine took 5.9
         cl("moss", "unmute", "--computer", "pickle")
 
         # Block.

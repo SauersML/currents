@@ -145,6 +145,9 @@ struct Resp {
     /// for (`guest`). Older nodes skip the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     turned_away: Vec<String>,
+    /// For `certs`: the names this node takes from the asker's (`Node::known_as`). Older nodes don't say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    known_as: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     receipts: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1056,6 +1059,7 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
     r.hybrid_key = node.hybrid_key_in_use();
     // The versions of the lists of people it shares are part of what `seen_by` digests, so a new list ends the quiet.
     r.people = crate::people::versions_for(node, peer)?;
+    r.known_as = node.members.read().unwrap().node_by_key(peer).map(|n| n.names.clone()).unwrap_or_default();
     let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
     if let Some(scope) = scope {
         r.caps.push("scoped".into());
@@ -1967,6 +1971,7 @@ impl Ctx {
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         block_in_place(|| crate::people::heard(node, peer.as_bytes(), &trust.people));
+        node.note_known_as(peer.as_bytes(), std::mem::take(&mut trust.known_as));
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
         block_in_place(|| {
             kept.keys = take_keys(node, peer, &network, &trust, now, had);

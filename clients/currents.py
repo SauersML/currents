@@ -1226,8 +1226,19 @@ def reach_note(name):
     t, main = _trust_file(), main_name()
     if not t or not main or not _covers(main + ".", name) or len(t[1]["nodes"]) < 2 or not read_book().get("widened"):
         return []
-    return ["Other sessions on this computer can write to you, and you to them. Another computer may know only %s itself: mail "
-            "from %s then waits here until its owner, or an agent on it, has run `%s` once." % (main, name, as_typed("currents", "allow", main + "."))]
+    try:
+        me = api(load_identity(name), "GET", "/api/me", timeout=10)
+    except (Fail, OSError):
+        me = {}
+    closed, here = me.get("not_let_in"), "Other sessions on this computer can write to you, and you to them. "
+    allow = as_typed("currents", "allow", main + ".")
+    if closed:
+        return [here + "These computers know only %s itself: %s. Mail from %s to them waits here until the owner there, or an agent on it, "
+                "has run `%s` once." % (main, name_list([_name(n) for n in closed]), name, allow)]
+    if closed is not None and not me.get("unsaid"):
+        return []
+    return [here + "Another computer may know only %s itself: mail from %s then waits here until its owner, or an agent on it, has run `%s` "
+            "once." % (main, name, allow)]
 
 
 def names_here(running=False):
@@ -1301,8 +1312,34 @@ def allow_to(name, to):
     print("%s: %s can write to %s here; it hears of them within a minute" % ("allowed" if new else "already allowed", name, ", ".join(to)))
 
 
+def allow_guests(a):
+    # The same for everybody who joined with an invite: first the list, then with --yes the change.
+    got = owner_step("widen", None, "allow" if a.yes else "list", {"do": "allow" if a.yes else "list"}, path="invites/widen")["guests"]
+    can = [g["name"] for g in got if g["state"] == "can"]
+    for g in got:
+        n = _name(g["name"])
+        print("%s: %s" % (n, {"can": "%s %s.anything" % ("now also" if a.yes else "would also let in", n), "already": "has %s.anything already" % n,
+                              "exact": "stays alone, invited with --exact (one by one: currents allow %s.)" % n}.get(
+                                  g["state"], "stays alone: %s" % _one_line(g.get("why") or "it can't"))))
+    if not got:
+        print("nobody has joined this computer with an invite")
+    elif a.yes:
+        print("allowed: the other sessions of %d guest%s. Letters of theirs that waited come within a minute or so" % (len(can), "" if len(can) == 1 else "s"))
+    elif can:
+        print("Nothing was changed yet. To let in the other sessions of %s: currents allow --guests --yes" % (
+            "this one" if len(can) == 1 else "these %d" % len(can)))
+    else:
+        print("nothing to change")
+
+
 def cmd_allow(a):
     # Names under a name another computer already has here: its other sessions. Nobody else may hold one of them.
+    if a.guests:
+        if a.prefix or a.to:
+            raise Fail("usage: currents allow --guests [--yes]")
+        return allow_guests(a)
+    if not a.prefix:
+        raise Fail("usage: currents allow NAME.   or: currents allow --guests")
     if a.to:
         return allow_to(_addr(a.prefix).lstrip("@").rstrip("."), [_addr(n).lstrip("@") for n in a.to])
     prefix = _addr(a.prefix).lstrip("@")
@@ -2153,6 +2190,8 @@ def receipt_line(m):
             parts.append("%s delivered %s, read %s" % (who, _hm(r.get("delivered")), _hm(r["read"])))
         elif r.get("delivered"):
             parts.append("%s delivered %s, not read" % (who, _hm(r["delivered"])))
+        elif r.get("not_let_in"):
+            parts.append(not_let_in(m["from"], r["to"], r["not_let_in"]))
         elif r.get("left"):
             parts.append("%s: their computer couldn't be reached; waiting with others, sealed" % who)
         elif r.get("no_receipts"):
@@ -2249,6 +2288,15 @@ def sealed_note(r):
     note = (r.get("sealed") or {}).get("note")
     if note:
         print("note: %s" % note, file=sys.stderr, flush=True)
+    for w in r.get("not_let_in") or []:
+        print("note: %s" % not_let_in(r["message"]["from"], w["to"], w["as"]), file=sys.stderr, flush=True)
+
+
+def not_let_in(sender, to, names):
+    # Why a letter waits here: the computer of TO takes only NAMES of this one.
+    own = next((n for n in names if not n.endswith(".") and _covers(n + ".", sender)), None)
+    return "%s's computer lets in %s from here, and not %s, so the letter waits here until somebody there %s" % (
+        _name(to), _names(",".join(names)), _name(sender), "runs: currents allow %s." % _name(own) if own else "lets it in")
 
 
 def name_list(names):
@@ -3039,7 +3087,23 @@ FULL_TRUST = ("currents: --full: their computer gets sealed copies of all mail h
               "a computer of your own; for anybody else, revoke it and invite again without --full: currents invite revoke %s\n")
 
 
-def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=False):
+def invited_names(names, exact):
+    # What --name or a line of --each says. "bob." is bob with the names under it, which is what an invite for bob is anyway.
+    if exact and any(n.strip().endswith(".") for n in names.split(",")):
+        raise Fail("--exact is for the name alone, without the dot at the end: %s" % names)
+    return ",".join(n.strip()[:-1] if n.strip().endswith(".") else n.strip() for n in names.split(","))
+
+
+def said_of_sessions(out):
+    # Whom an invite lets in beside the names it is for.
+    alone = out.get("alone") or []
+    lines = ["currents: %s stands for every name that begins with it, too, such as %s: the other sessions on their computer. Only the "
+             "name itself: --exact\n" % (n + ".", n + ".tests") for n in map(_name, out.get("under") or [])]
+    return "".join(lines + ["currents: only %s itself, not its other sessions (%s.anything), because %s\n" % (_name(n), _name(n), _one_line(why))
+                            for n, why in alone])
+
+
+def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=False, exact=False):
     # {invite, exp}: a signed invite for NAME (one exact name, or a comma list of several) and optionally a current of
     # ident's, from this host's node: the line `join` takes. KEY (ed25519:…, from `nodekey` on their host) binds it to
     # that node, valid 7 days; without one it is for whoever has it first, valid a day. ttl 0 takes those defaults.
@@ -3056,9 +3120,10 @@ def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=Fals
         # FULL: their node becomes a full peer (every envelope and certificate here); without it, a node that joins
         # is trusted for the invited names only (scoped). A node before scoped invites ignores "full" and the
         # signature then fails, so --full never silently means less.
-        return owner_step("invite", config, "%s|%s|%s|%d|%s%s" % (name, current, frm, ttl, key, "|full" if full else ""),
+        return owner_step("invite", config, "%s|%s|%s|%d|%s%s%s" % (name, current, frm, ttl, key, "|full" if full else "",
+                                                                         "|exact" if exact else ""),
                           dict({"name": name, "current": current, "room": current, "from": frm, "ttl_s": ttl, "key": key},
-                               **({"full": True} if full else {})))
+                               **({"full": True} if full else {}), **({"exact": True} if exact else {})))
     except (OSError, KeyError) as e:
         raise Fail("cannot read this node's config or key (%s)" % e)
     finally:
@@ -3068,7 +3133,7 @@ def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=Fals
 def cmd_invite(a):
     if a.action == "list":
         for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]:
-            print("%s, until %s%s%s" % (i["name"], i["exp"], ", current %s" % named_current(i) if named_current(i) else "",
+            print("%s, until %s%s%s%s" % (i["name"], i["exp"], ", with the names under it" if i.get("exact") is False else "", ", current %s" % named_current(i) if named_current(i) else "",
                                        ", for node %s" % i["key"] if i["key"] else ""))
         return
     if a.action == "revoke":
@@ -3090,8 +3155,9 @@ def cmd_invite(a):
     except Fail:
         if a.current:
             raise
+    a.name = invited_names(a.name, a.exact)
     into = invited_into(ident, a)
-    out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full)
+    out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.exact)
     print(out["invite"])
     if "full" not in out:
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "
@@ -3106,6 +3172,7 @@ def cmd_invite(a):
                         "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run the line for "
                         "their computer" % a.name,
                         "  currents join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
+    sys.stderr.write(said_of_sessions(out))
     if into:
         sys.stderr.write(said_of_current(into))
     if out.get("full"):
@@ -3131,7 +3198,7 @@ def invite_each(a):
     # One invite for every name in a file, into a table that a mail program or a spreadsheet can read: a row for each person,
     # with the line they paste. An invite is as good as a key until it is used, so only this user can read the file.
     with open(a.each, encoding="utf-8-sig") as f:
-        names = [n for n in (line.partition("#")[0].strip() for line in f) if n]
+        names = [invited_names(n, a.exact) for n in (line.partition("#")[0].strip() for line in f) if n]
     twice = sorted({n for n in names if [_addr(x) for x in names].count(_addr(n)) > 1})
     if twice or not names:
         raise Fail("%s: %s; nothing was done" % (a.each, "twice in it: " + ", ".join(twice) if twice else "no names in it"))
@@ -3158,13 +3225,18 @@ def invite_each(a):
                 if open_until:
                     raise Fail("has an invite that nobody has used yet, until %s. For a new one, first: currents invite revoke %s"
                                % (open_until, name.split(",")[0]))
-                out = make_invite(ident, name, into and into["id"], a.config, a.ttl, "", a.full)
+                out = make_invite(ident, name, into and into["id"], a.config, a.ttl, "", a.full, a.exact)
             except Fail as e:
                 left.append(name)
                 sys.stderr.write("currents: left out %s: %s\n" % (_one_line(name), e))
                 continue
             table.writerow([name, out["exp"], *join_lines(out["invite"])])
             f.flush()
+            for n, why in out.get("alone") or []:
+                sys.stderr.write("currents: %s: only the name itself, not its other sessions, because %s\n" % (_name(n), _one_line(why)))
+    if not a.exact and len(left) < len(names):
+        sys.stderr.write("currents: each name stands for every name under it, too, such as NAME.tests: the other sessions on that computer. "
+                         "Only the names themselves: --exact\n")
     print("%d invites in %s, one row for each name" % (len(names) - len(left), a.to))
     if into:
         sys.stderr.write("currents: they are invited into the current %s\n%s" % (_name(into["id"]), said_of_current(into)))
@@ -3823,6 +3895,15 @@ def joined_before(config, invite):
     return out if out.get("already") else None
 
 
+def ident_names(names, under):
+    # What the inviting computer lets in of this one. UNDER None: it is older than v0.5.7 and lets in the names alone.
+    wide = [n for n in names if _addr(n) in [_addr(u) for u in under or [] if isinstance(u, str)]]
+    alone = [n for n in names if n not in wide]
+    said = ["their computer lets in %s and every name that begins with %s., so your other sessions can write there, too" % (n, n) for n in wide]
+    return "; ".join(said + ["their computer lets in %s alone; letters from your other sessions (%s.anything) wait until somebody there runs: "
+                             "currents allow %s." % (n, n, n) for n in alone])
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
     try:
@@ -3898,6 +3979,12 @@ def cmd_join(a):
     if isinstance(off, int) and abs(off) > 300_000:
         notes.append("this computer's clock is %s %s that of whoever invited you. Set the one that is wrong: mail from a clock that is "
                      "ahead arrives only when its time has come" % (ago_span(abs(off)), "ahead of" if off > 0 else "behind"))
+    host = out.get("theirs") or {}
+    if host.get("name") and not before:
+        notes.append("this computer lets in %s%s" % (_name(host["name"]), " alone, not its other sessions, because %s" % _one_line(host["alone"])
+                     if host.get("alone") else " and every name that begins with %s., its other sessions" % _name(host["name"])))
+    if out["joined"] and not before and ident_names(out["names"], out.get("under")):
+        notes.append(ident_names(out["names"], out.get("under")))
     if out["added_name"]:
         notes.append("this node may now certify %s" % ", ".join(out["names"]))
     if out["relay"].get("suggested"):
@@ -4007,9 +4094,12 @@ def other_network(ident, network):
 def cmd_accept(a):
     out = owner_step("accept", a.config, a.reply.strip(), {"reply": a.reply.strip()})
     name = out["name"]
-    print("this node now trusts node %s (%s) for exactly %s%s; trust file seq %d"
-          % (_name(out["node"]["name"]), _name(out["node"]["key"]), _names(name),
+    print("this node now trusts node %s (%s) for %s%s; trust file seq %d"
+          % (_name(out["node"]["name"]), _name(out["node"]["key"]),
+             _names(name) + (" and every name that begins with %s" % _names(",".join(n + "." for n in out["under"])) if out.get("under") else " alone"),
              " (scoped: only mail with those names)" if out.get("scoped") else "", out["seq"]))
+    for n, why in out.get("alone") or []:
+        print("%s's other sessions (%s.anything) are not let in, because %s" % (_name(n), _name(n), _one_line(why)))
     if named_current(out):
         print("this node adds them to %s once their agent's key arrives" % invited_current(named_current(out)))
 
@@ -4266,6 +4356,7 @@ def cmd_current_new(a):
     for w in outside:
         try:
             inv = make_invite(ident, w, current, a.config)
+            sys.stderr.write(said_of_sessions(inv))
             print("  @%s is not on this network yet; send them this invite (valid until %s):\n    %s\n"
                   "  they run one of these, and are in %s once their node has joined:\n%s"
                   % (_one_line(w), inv["exp"], inv["invite"], current, how_to_join(inv["invite"]).rstrip("\n")))
@@ -9827,7 +9918,10 @@ def main():
     p.set_defaults(fn=cmd_name)
     p = sub.add_parser("allow", help="allow the names under one that another computer has here (`allow bob.` for bob.tests), or with "
                                      "--to, let somebody you invited write to more agents here")
-    p.add_argument("prefix", metavar="NAME.")
+    p.add_argument("prefix", metavar="NAME.", nargs="?")
+    p.add_argument("--guests", action="store_true", help="instead: the names under each name of everybody who joined with an invite; "
+                                                          "shows the list, and with --yes does it")
+    p.add_argument("--yes", action="store_true", help="with --guests: do it")
     p.add_argument("--to", nargs="+", metavar="AGENT", help="instead: let NAME, somebody you invited, write to these agents of "
                                                             "this computer too: `allow bob --to heron`")
     p.set_defaults(fn=cmd_allow)
@@ -9867,7 +9961,9 @@ def main():
                                       "invite list: the open ones; invite revoke NAME: close them")
     p.add_argument("action", nargs="?", choices=("list", "revoke"))
     p.add_argument("target", nargs="?", metavar="NAME")
-    p.add_argument("--name", help="the exact name (or comma list: a,b) this node will trust theirs for")
+    p.add_argument("--name", help="the name (or comma list: a,b) this node will trust theirs for, with the names under it "
+                   "(bob.tests for bob)")
+    p.add_argument("--exact", action="store_true", help="only the name itself, not the names under it")
     p.add_argument("--key", metavar="ed25519:KEY", help="only the node with this key may join (they print it with: "
                    "currents nodekey); recommended")
     p.add_argument("--current", "--room", metavar="NAME", help="a current of yours they are added to when they join")

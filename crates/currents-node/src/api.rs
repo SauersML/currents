@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/joins", axum::routing::post(join))
         .route("/api/invites/joined", get(joined).post(joined_seen))
         .route("/api/invites/open", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::open_invites)))
+        .route("/api/invites/widen", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::widen)))
         .route("/api/invites/revoke", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::revoke)))
         .route("/api/accepts", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::accept)))
         .route("/api/people", get(people).post(people_act))
@@ -523,7 +524,8 @@ async fn me(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError
     let (island, seq) = { let m = s.node.members.read().unwrap(); (m.network.clone(), m.seq) };
     let last = blocking(&s.node, |n| Ok(n.store.last_id()?)).await?;
     let no_relay = s.node.dialer.lock().unwrap().as_ref().is_some_and(|d| d.reaches_no_relay());
-    Ok(json_resp(json!({ "name": who.name, "no_relay": no_relay, "sub": who.sub, "island": island, "last_seq": last,
+    let (closed, unsaid) = s.node.computers_without(&who.name);
+    Ok(json_resp(json!({ "name": who.name, "no_relay": no_relay, "not_let_in": closed, "unsaid": unsaid, "sub": who.sub, "island": island, "last_seq": last,
                          "node": currents_core::keys::fmt_key(&s.node.seed.public()), "members_seq": seq,
                          "unsynced": s.node.lost_peers(std::time::Instant::now()) }), 200))
 }
@@ -590,6 +592,9 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);
+    }
+    if !p.waits.is_empty() {
+        out["not_let_in"] = p.waits.iter().map(|(to, names)| json!({ "to": to, "as": names })).collect();
     }
     // How it was sealed, so the sender learns of a downgrade (v1, or no forward secrecy for some reader).
     if let Some(sealed) = &p.sealed {

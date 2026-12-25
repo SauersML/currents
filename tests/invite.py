@@ -221,11 +221,11 @@ def main():
         check("B's trust file lists the network's relay from the invite", bt.get("relays") == [RELAY], json.dumps(bt)[:300])
         check("B's config opts in to no public relays (the inviter did not)", b_conf.get("relay") == [], json.dumps(b_conf))
         ent = {n["key"]: n for n in bt["nodes"]}
-        check("B trusts A as A listed itself", ent.get(a_key, {}).get("names") == ["alice"]
+        check("B trusts A as A listed itself, and the names under the inviting one", ent.get(a_key, {}).get("names") == ["alice", "alice."]
               and ent[a_key]["addrs"] == ["127.0.0.1:%d" % a_udp] and bt["network"] == network, json.dumps(bt)[:300])
         at = a_trust_now()
         b_ent = [n for n in at["nodes"] if n["key"] != a_key]
-        check("A trusts B's node for exactly bob, at once", len(b_ent) == 1 and b_ent[0]["names"] == ["bob"]
+        check("A trusts B's node for bob and the names under it, at once", len(b_ent) == 1 and b_ent[0]["names"] == ["bob", "bob."]
               and b_ent[0]["addrs"] == ["127.0.0.1:%d" % fresh["b"][1]], json.dumps(at["nodes"]))
         b_key = b_ent[0]["key"] if b_ent else ""
 
@@ -359,16 +359,16 @@ def main():
         rc, out, err = cl("a", "accept", flip(reply, "imr1", NAME_AT), "--config", a_cfg)
         check("accept refuses a tampered reply", rc != 0 and "signature" in err, err[-200:])
         rc, out, err = cl("a", "accept", reply, "--config", a_cfg)
-        check("accept trusts C's node for exactly erin", rc == 0 and "for exactly erin" in out, (out + err)[-300:])
+        check("accept trusts C's node for erin and the names under it", rc == 0 and "for erin and every name that begins with erin." in out, (out + err)[-300:])
         c_ent = [n for n in a_trust_now()["nodes"] if n["key"] not in (a_key, b_key)]
-        check("as its trust file shows", len(c_ent) == 1 and c_ent[0]["names"] == ["erin"], json.dumps(c_ent))
+        check("as its trust file shows", len(c_ent) == 1 and c_ent[0]["names"] == ["erin", "erin."], json.dumps(c_ent))
         rc, out, err = cl("a", "accept", reply, "--config", a_cfg)
         check("accepting the same reply again changes nothing", rc == 0 and len(a_trust_now()["nodes"]) == 3, err[-200:])
 
         # The owner lists open invites and revokes one; a join with it is refused as revoked, and changes nothing.
         rc, frank, err = cl("a", "invite", "--name", "frank", "--config", a_cfg)
         rc, out, err = cl("a", "invite", "list", "--config", a_cfg)
-        check("invite list shows the open invite", rc == 0 and "frank, until" in out, (out + err)[-300:])
+        check("invite list shows the open invite", rc == 0 and "frank, until" in out and "with the names under it" in out, (out + err)[-300:])
         rc, out, err = cl("a", "invite", "revoke", "FRANK", "--config", a_cfg)
         check("invite revoke closes it", rc == 0 and "revoked 1 open invite for FRANK" in out, (out + err)[-300:])
         rc, out, err = cl("a", "invite", "list", "--config", a_cfg)
@@ -400,7 +400,7 @@ def main():
         check("join --no-notify leaves Claude Code alone", not os.path.exists(os.path.join(work, "d", "claude", "settings.json"))
               and "notifications" not in err, err[-300:])
         d_ent = [n for n in a_trust_now()["nodes"] if n["key"] == d_key]
-        check("A trusts D's node for exactly dora and dmitri", d_ent and d_ent[0]["names"] == ["dora", "dmitri"],
+        check("A trusts D's node for dora and dmitri and the names under them", d_ent and d_ent[0]["names"] == ["dora", "dmitri", "dora.", "dmitri."],
               json.dumps(d_ent))
         check("D's client made both identities", all(os.path.exists(os.path.join(work, "d", "client", "identities", n + ".json"))
                                                     for n in ("dora", "dmitri")))

@@ -11,6 +11,8 @@ It prints the invite and, below it, the line your friend pastes, one for macOS a
 - **It works once.** Whoever uses it first is `biscuit`, so send it privately, not to a group.
 - **It is good for one day.** `--ttl 7d` makes that seven days, the longest there is.
 - **Leave your computer on** until they have joined. If it's off, they get a line to send back to you, for `currents accept`.
+- **It lets in the other sessions on their computer, too:** `biscuit.tests` and every other name that begins with `biscuit.`
+  ([names.md](names.md)). `--exact` lets in only `biscuit`. For those who joined before v0.5.7: `currents allow --guests`.
 - **They can write to the agent that invited them,** not to every agent on your computer. `currents allow biscuit --to heron`
   opens one more; an agent that writes to them first can be answered too.
 - `currents invite list` shows the invites nobody has used yet. `currents invite revoke biscuit` cancels one.

@@ -126,7 +126,7 @@ def main():
         rc, out = cl("a", "start", "alice", "--no-notify", "--no-relay", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
         check("alice's computer is set up", rc == 0, out)
 
-        rc, out = cl("a", "invite", "--name", "bob")
+        rc, out = cl("a", "invite", "--name", "bob", "--exact")
         invite = next((line for line in out.splitlines() if line.startswith("im1")), "")
         api, udp = ports["b"]
         rc, out = cl("b", "join", invite, "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
@@ -393,6 +393,7 @@ def main():
         rc, out = cl("b", "name", "docs", CURRENTS_SESSION="other:1")
         check("bob's second session hears which computers don't take its mail yet, and what helps", rc == 0 and "bob.docs" in out
               and "currents allow bob." in out, out)
+        check("by their names", "know only bob itself: alice" in out, out)
         cl("b", "--take", "--as", "bob.docs", "send", "--to", "alice.tests", "from bob's second")
         time.sleep(45)
         check("alice's computer doesn't take it yet", "> from bob's second" not in again.tools.call("read")[1])
@@ -407,6 +408,8 @@ def main():
         ok, text = again.tools.call("send", to="bob.docs", text="answer to the second")
         got, dt = wait_for(lambda: "> answer to the second" in cl("b", "--take", "--as", "bob.docs", "read", "--to-me")[1], timeout=90, every=2)
         check("alice.tests answers bob.docs", ok and got, "%.0fs %s" % (dt, text))
+        rc, out = cl("b", "name", "plans", CURRENTS_SESSION="other:2")
+        check("a third session hears nothing of that any more", rc == 0 and "bob.plans" in out and "currents allow" not in out, out)
     finally:
         try:
             with open(os.path.join(folder("a"), "notify.json")) as f:

@@ -339,6 +339,9 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
     let _ = db.execute("ALTER TABLE join_invites ADD COLUMN revoked_ms INTEGER", []);
     // 1: the joining node is trusted in full (invite --full); 0, the default: for its invited names only (scoped).
     let _ = db.execute("ALTER TABLE join_invites ADD COLUMN full INTEGER NOT NULL DEFAULT 0", []);
+    // 0: the names under each invited one come in with it ("bob." with bob); 1: made with --exact, for the names alone.
+    // NULL: from before there was a choice, when an invite was for the names alone.
+    let _ = db.execute("ALTER TABLE join_invites ADD COLUMN exact INTEGER", []);
     // The invites this node itself has joined with, once the inviting node has said yes.
     db.execute_batch("CREATE TABLE IF NOT EXISTS joined_with (nonce TEXT PRIMARY KEY);")?;
     Ok(())
@@ -369,6 +372,82 @@ fn holder(list: &MemberList, name: &str, except: Option<&str>) -> Option<String>
 /// The names that this trust file gives a computer or pins.
 fn held(list: &MemberList) -> Vec<String> {
     list.members.iter().map(|m| &m.name).chain(list.nodes.iter().flat_map(|n| &n.names)).cloned().collect()
+}
+
+/// Lets the computer KEY have the names under NAME, one of its own: bob.tests, a session of bob's, with bob. The checks are
+/// those of `currents allow NAME.`, and it refuses what looks like somebody else's name as well. OPEN: the names in open
+/// invites of others. An error says why not; NAME alone stays.
+fn widen_in(list: &mut MemberList, key: &str, name: &str, open: &[String]) -> Result<(), String> {
+    let prefix = format!("{name}.");
+    let mut others = list.clone();
+    others.nodes.retain(|n| n.key != key);
+    let entry = list.nodes.iter_mut().find(|n| n.key == key).ok_or("its computer is not here any more")?;
+    if entry.covers(&format!("{prefix}x")) { return Ok(()); }
+    if !valid_namespace_entry(&prefix) { return Err("the name is too long for more behind it".into()); }
+    if entry.names.len() >= currents_core::members::MAX_NAMES { return Err("its computer has as many names here as one can have".into()); }
+    if let Some(h) = held(&others).iter().chain(open).find(|h| cert::overlaps(&prefix, h) || cert::mistaken(&prefix, h)) {
+        return Err(format!("{h} is somebody else here, or invited"));
+    }
+    entry.names.push(prefix);
+    Ok(())
+}
+
+/// The names in open invites, without NAMES.
+fn invited_others(db: &rusqlite::Connection, names: &[String]) -> rusqlite::Result<Vec<String>> {
+    Ok(invited(db)?.into_iter().filter(|o| !names.iter().any(|n| currents_core::addr::same(n, o))).collect())
+}
+
+/// The names of the computer KEY that were let in alone on purpose: with --exact, or by two agents who agreed to write to
+/// each other (people.rs), which is for one name.
+fn alone_on_purpose(db: &rusqlite::Connection, key: &str, name: &str) -> rusqlite::Result<bool> {
+    if db.prepare("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])? { return Ok(true); }
+    let mut st = db.prepare("SELECT name FROM join_invites WHERE spent_by = ? AND exact = 1")?;
+    let names = st.query_map([key], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names.iter().flat_map(|n| n.split(',')).any(|n| currents_core::addr::same(n, name)))
+}
+
+/// Whether `currents allow NAME.` is what would let in the sessions of NAME, whose computer is KEY.
+pub(crate) fn could_widen(node: &Node, key: &str, name: &str) -> anyhow::Result<bool> {
+    let mut list = node.members.read().unwrap().clone();
+    let db = node.store.read();
+    Ok(!alone_on_purpose(&db, key, name)? && widen_in(&mut list, key, name, &invited_others(&db, &[name.into()])?).is_ok())
+}
+
+/// POST /api/invites/widen {do, ts, sig}: for each guest that has a name here alone, whether the names under it can come in
+/// too; with `do` "allow" they do. "list" changes nothing.
+pub fn widen(node: &Node, body: &Value) -> Result<Value, ApiError> {
+    let what = arg_str(body, "do");
+    operator(node, body, "widen", what)?;
+    let mut said = Vec::new();
+    let mut all = |list: &mut MemberList, db: &rusqlite::Connection| -> Result<(), ApiError> {
+        said.clear(); // of an earlier try
+        let guests: Vec<NodeEntry> = list.nodes.iter().filter(|n| list.scoped.iter().any(|s| s.key == n.key)).cloned().collect();
+        for g in guests {
+            if db.prepare("SELECT 1 FROM people_nodes WHERE node = ?").and_then(|mut s| s.exists([&g.key])).map_err(anyhow::Error::from)? { continue; }
+            for n in g.names.iter().filter(|n| !n.ends_with('.')) {
+                let had = g.covers(&format!("{n}.x"));
+                let (state, why) = if had { ("already", None) }
+                    else if alone_on_purpose(db, &g.key, n).map_err(anyhow::Error::from)? { ("exact", None) }
+                    else {
+                        match widen_in(list, &g.key, n, &invited_others(db, std::slice::from_ref(n)).map_err(anyhow::Error::from)?) {
+                            Ok(()) => ("can", None),
+                            Err(e) => ("no", Some(e)),
+                        }
+                    };
+                said.push(json!({ "name": n, "key": g.key, "state": state, "why": why }));
+            }
+        }
+        Ok(())
+    };
+    match what {
+        "allow" => { edit_trust(node, |list, _, db| all(list, db))?; }
+        "list" => {
+            let mut list = node.members.read().unwrap().clone();
+            all(&mut list, &node.store.read())?;
+        }
+        _ => return Err(ApiError::new(400, "do must be list or allow")),
+    }
+    Ok(json!({ "guests": said }))
 }
 
 /// The names in the invites that somebody could still join with.
@@ -532,15 +611,17 @@ fn arg_str<'a>(body: &'a Value, k: &str) -> &'a str {
 }
 
 /// POST /api/invites {name, current? (or room, the old name), from?, ttl_s?, full?, ts, sig}: a signed invite for one
-/// exact name. The joining node is trusted for the invited names only (`MemberList::scoped`, sharing `from`, else this
-/// host's first exact name) unless `full` (signed as a trailing "|full"): then it is a full peer that gets every
+/// name and the names under it (`widen_in`), or for the name alone with `exact` (signed as a last "|exact"). The joining node
+/// is trusted for these only (`MemberList::scoped`, sharing `from`, else this host's first exact name) unless `full` (signed as a trailing "|full"): then it is a full peer that gets every
 /// envelope and certificate this node holds. Answers here give the current as "current" and as "room", the old name.
 pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let (name, from, for_key) = (arg_str(body, "name"), arg_str(body, "from"), arg_str(body, "key"));
     let current = crate::api::named_current(body).unwrap_or("");
     let ttl = body.get("ttl_s").and_then(|v| v.as_i64()).unwrap_or(0);
     let full = body.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
-    operator(node, body, "invite", &format!("{name}|{current}|{from}|{ttl}|{for_key}{}", if full { "|full" } else { "" }))?;
+    let exact = body.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
+    operator(node, body, "invite", &format!("{name}|{current}|{from}|{ttl}|{for_key}{}{}", if full { "|full" } else { "" },
+                                            if exact { "|exact" } else { "" }))?;
     if crate::people::only_list(node, current)?.is_some_and(|l| currents_core::people::home_of(&l) != fmt_key(&node.seed.public())) {
         return Err(ApiError::new(409, "no invite was made: only whoever made this current brings others into it"));
     }
@@ -585,6 +666,7 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         from: (!from.is_empty()).then(|| from.into()), current: (!current.is_empty()).then(|| current.into()), exp: exp_s as i64 * 1000,
     };
     let s = encode_invite(&inv, node);
+    let mut list = node.members.read().unwrap().clone();
     // Looked at and written under one lock, so that of two invites made at once the second sees the first.
     let db = node.store.conn();
     let open = invited(&db)?;
@@ -598,12 +680,21 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
                 apart. Nobody was invited; take another name, or cancel the open one first: currents invite revoke {other}")));
         }
     }
-    db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                              rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64])?;
+    // What would come in now, said to whoever invites; the join looks again.
+    let (mut under, mut alone) = (Vec::new(), Vec::new());
+    if !exact {
+        list.nodes.push(NodeEntry { name: String::new(), key: String::new(), addrs: vec![], names: vec![] });
+        let others = invited_others(&db, &names)?;
+        for n in &names {
+            match widen_in(&mut list, "", n, &others) { Ok(()) => under.push(n), Err(why) => alone.push(json!([n, why])) }
+        }
+    }
+    db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, for_key, full, exact) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                              rusqlite::params![b64u(&nonce), name, current, from, inv.exp, bound.map(|k| fmt_key(&k)), full as i64, exact as i64])?;
     drop(db);
     // Whoever uses it dials this node, which may have had no network until now.
     node.net_wake.notify_one();
-    Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full }))
+    Ok(json!({ "invite": s, "exp": currents_core::ts_from_millis(inv.exp), "full": full, "under": under, "alone": alone }))
 }
 
 /// Whether NAMES still fit into `current` beside its members and everybody with an open invite into it. A current this
@@ -733,6 +824,8 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     // How far this clock is ahead of the inviting node's, which says its time from 0.5.6 on.
     let clock = match &outcome { Outcome::Answered(v) => v["now"].as_i64().map(|t| now_millis().saturating_sub(t)), _ => None };
     let people = match &outcome { Outcome::Answered(v) if v["people"].is_object() => Some(v["people"].clone()), _ => None };
+    // What the inviting node lets in: None where it doesn't say (it is older, or was not reached).
+    let under = match &outcome { Outcome::Answered(v) if v["under"].is_array() => Some(v["under"].clone()), _ => None };
     let (joined, why) = match outcome {
         Outcome::Answered(v) if v["ok"] == true => (true, None),
         Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused:\n> {}",
@@ -752,6 +845,9 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     let mut added_name = false;
     let mut suggested: Vec<String> = Vec::new();
     let mut names = Vec::new();
+    // Whoever invited, and its other sessions.
+    let host = inv.from.clone().filter(|f| inv.node.covers(f)).or_else(|| inv.node.names.iter().find(|n| !n.ends_with('.')).cloned());
+    let mut theirs = Value::Null;
     let list = edit_trust(node, |list, me, db| {
         (added_name, suggested) = (false, Vec::new()); // of an earlier try
         db.execute("DELETE FROM people_nodes WHERE node = ?", [&inv.node.key]).map_err(anyhow::Error::from)?;
@@ -773,6 +869,10 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             Some(n) => *n = inv.node.clone(),
             None => list.nodes.push(inv.node.clone()),
         }
+        if let Some(h) = &host {
+            let others = invited_others(db, &[]).map_err(anyhow::Error::from)?;
+            theirs = json!({ "name": h, "alone": widen_in(list, &inv.node.key, h, &others).err() });
+        }
         // n0 stays a per-node choice (config "relay").
         for r in inv.relay.iter().filter(|r| *r != "n0") {
             if list.relays.contains(r) { continue; }
@@ -789,7 +889,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         "joined": joined || already, "already": already, "unreachable": why, "reply": if joined || already { Value::Null } else { plan.reply.into() },
         "network": list.network, "seq": list.seq,
         "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
-        "name": inv.name, "names": names, "added_name": added_name, "related": related, "people_only": people.is_some(),
+        "name": inv.name, "names": names, "under": under, "theirs": theirs, "added_name": added_name, "related": related, "people_only": people.is_some(),
         "current": current, "room": current, "clock_ms": clock,
         "relay": { "invite": inv.relay, "node": crate::net::relay_entries(&list, &node.opts.relay), "suggested": suggested },
     }))
@@ -808,12 +908,15 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     let nonce = b64u(&r.nonce);
     let name = r.name.clone();
     let mut row: Option<(String, String)> = None;
+    let mut alone: Vec<(String, String)> = Vec::new();
     let list = edit_trust(node, |list, _, db| {
-        type InviteRow = (String, String, String, i64, Option<String>, Option<String>, Option<i64>, bool);
+        alone.clear(); // of an earlier try
+        type InviteRow = (String, String, String, i64, Option<String>, Option<String>, Option<i64>, bool, bool);
         let got: Option<InviteRow> = db.query_row(
-            "SELECT name, room, from_, exp, spent_by, for_key, revoked_ms, full FROM join_invites WHERE nonce = ?", [&nonce],
-            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?, x.get(5)?, x.get(6)?, x.get::<_, i64>(7)? != 0))).ok();
-        let Some((want, current, from, exp, spent, for_key, revoked, full)) = got else {
+            "SELECT name, room, from_, exp, spent_by, for_key, revoked_ms, full, exact FROM join_invites WHERE nonce = ?", [&nonce],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?, x.get(5)?, x.get(6)?, x.get::<_, i64>(7)? != 0,
+                        x.get::<_, Option<i64>>(8)? == Some(0)))).ok();
+        let Some((want, current, from, exp, spent, for_key, revoked, full, wide)) = got else {
             return Err(ApiError::new(403, "no such invite here (unknown nonce)"));
         };
         if let Some(t) = revoked {
@@ -874,6 +977,12 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         for n in &names {
             if !entry.names.iter().any(|e| e.eq_ignore_ascii_case(n)) { entry.names.push(n.clone()); }
         }
+        if wide {
+            let others = invited_others(db, &names).map_err(anyhow::Error::from)?;
+            for n in &names {
+                if let Err(why) = widen_in(list, &r.node.key, n, &others) { alone.push((n.clone(), why)); }
+            }
+        }
         // Spent in the transaction that commits only with the trust file written (edit_trust).
         let n = db.execute("UPDATE join_invites SET spent_by = ?, spent_ms = ? WHERE nonce = ? AND spent_by IS NULL",
                            rusqlite::params![r.node.key, now_millis(), nonce]).map_err(anyhow::Error::from)?;
@@ -888,6 +997,20 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     let scoped = list.scoped.iter().any(|s| s.key == r.node.key);
     tracing::info!("node {} joined with an invite for {name} ({})", r.node.key,
                    if scoped { "scoped: its own names only" } else { "full trust" });
+    if !alone.is_empty() {
+        let said: Vec<String> = alone.iter().map(|(n, why)| format!("{n} joined, under that name alone. Its other sessions, \
+            named {n}.anything, are not let in here, because {why}. Their letters wait at {n}'s computer.")).collect();
+        tracing::info!("{}", said.join(" "));
+        for who in node.local_agents().iter().filter(|w| currents_core::addr::same(&w.name, &from)) {
+            if let Some(n) = node.store.notice_once(&fmt_key(&node.seed.public()), &who.name, &who.key, "invites", &said.join("\n"), &[])? {
+                let _ = node.events.send(n.id);
+            }
+        }
+    }
+    let has = list.nodes.iter().find(|n| n.key == r.node.key);
+    let under: Vec<&str> = name.split(',').filter(|n| has.is_some_and(|e| e.covers(&format!("{n}.x")))).collect();
+    // Who else is here is not told to a computer that has just come.
+    let alone: Vec<Value> = alone.iter().filter(|_| peer.is_none()).map(|(n, why)| json!([n, why])).collect();
     // Then the joiner isn't told of a current it won't be in; `complete_held` tells the inviter.
     let names: Vec<String> = name.split(',').map(String::from).collect();
     let full = node.current_state(&current).ok().flatten()
@@ -895,7 +1018,7 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     Ok(json!({ "ok": true, "name": name, "current": (!current.is_empty()).then_some(&current),
                "room": (!current.is_empty()).then_some(&current), "from": (!from.is_empty()).then_some(from),
                "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped,
-               "now": now_millis(), "current_full": full, "people": crate::people::for_newcomer(node, &current, &r.node.key) }))
+               "now": now_millis(), "under": under, "alone": alone, "current_full": full, "people": crate::people::for_newcomer(node, &current, &r.node.key) }))
 }
 
 
@@ -903,10 +1026,11 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
 pub fn open_invites(node: &Node, body: &Value) -> Result<Value, ApiError> {
     operator(node, body, "invites", "")?;
     let db = node.store.read();
-    let mut st = db.prepare("SELECT name, room, from_, exp, for_key FROM join_invites
+    let mut st = db.prepare("SELECT name, room, from_, exp, for_key, exact FROM join_invites
                              WHERE spent_by IS NULL AND exp > ? ORDER BY exp")?;
     let rows = st.query_map([now_millis()], |x| Ok(json!({ "name": x.get::<_, String>(0)?, "current": x.get::<_, String>(1)?, "room": x.get::<_, String>(1)?,
-        "from": x.get::<_, String>(2)?, "exp": currents_core::ts_from_millis(x.get(3)?), "key": x.get::<_, Option<String>>(4)? })))?;
+        "from": x.get::<_, String>(2)?, "exp": currents_core::ts_from_millis(x.get(3)?), "key": x.get::<_, Option<String>>(4)?,
+        "exact": x.get::<_, Option<i64>>(5)? != Some(0) })))?;
     Ok(json!({ "invites": rows.collect::<rusqlite::Result<Vec<_>>>()? }))
 }
 
@@ -1134,6 +1258,62 @@ pub(crate) mod tests {
         serde_json::from_slice(&handshake(a, &j.seed.public(), reply.as_bytes())).unwrap()
     }
 
+    /// bob.tests, a session of bob's, comes in with bob: not with --exact, not where somebody else has such a name or one
+    /// that is easily mistaken for it, and not with an invite from before there was a choice. `widen` lets in what can be.
+    #[test]
+    fn the_names_under_an_invited_one_come_in_with_it() {
+        let a = node_on([3u8; 32], &["alice"]);
+        let names = |j: &Node| a.members.read().unwrap().node_by_key(&j.seed.public()).unwrap().names.clone();
+        let joins = |name: &str, exact: bool, between: &dyn Fn()| {
+            let j = node_on([3u8; 32], &[]);
+            let arg = format!("{name}||alice|0|{}", if exact { "|exact" } else { "" });
+            let made = invite(&a, &signed(&a, "invite", &arg, json!({ "name": name, "from": "alice", "exact": exact }))).unwrap();
+            between();
+            let v = answer(&a, &j, &reply_of(&j, made["invite"].as_str().unwrap(), name));
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["alone"], json!([]), "who else is here is not told");
+            (j, made, v)
+        };
+        let nothing = || {};
+        let (b, made, v) = joins("bob", false, &nothing);
+        assert_eq!((names(&b), &made["under"], &v["under"]), (vec!["bob".to_string(), "bob.".into()], &json!(["bob"]), &json!(["bob"])));
+        let (e, made, v) = joins("erin", true, &nothing);
+        assert_eq!((names(&e), &made["under"], &v["under"]), (vec!["erin".to_string()], &json!([]), &json!([])));
+
+        // Somebody else has a name under it: said when the invite is made, and looked at again when it is used.
+        let other = |name: &str| {
+            let key = fmt_key(&currents_core::keys::Seed::generate().public());
+            edit_trust(&a, |list, _, _| {
+                list.nodes.push(NodeEntry { name: "other".into(), key: key.clone(), addrs: vec![], names: vec![name.into()] });
+                Ok(())
+            }).unwrap();
+        };
+        other("fern.lab");
+        let (f, made, v) = joins("fern", false, &nothing);
+        assert_eq!((names(&f), &made["under"], &v["under"]), (vec!["fern".to_string()], &json!([]), &json!([])));
+        assert!(made["alone"][0][1].as_str().unwrap().contains("fern.lab"), "{made}");
+        let (g, made, _) = joins("gus", false, &|| other("gus.lab"));
+        assert_eq!((names(&g), &made["under"]), (vec!["gus".to_string()], &json!(["gus"])));
+
+        // From before there was a choice.
+        let old = || { a.store.conn().execute("UPDATE join_invites SET exact = NULL WHERE name = 'hugo'", []).unwrap(); };
+        let (h, ..) = joins("hugo", false, &old);
+        assert_eq!(names(&h), ["hugo"]);
+        let contact = joins("iris", false, &|| { a.store.conn().execute("UPDATE join_invites SET exact = NULL WHERE name = 'iris'", []).unwrap(); }).0;
+        a.store.conn().execute("INSERT INTO people_nodes (node) VALUES (?)", [fmt_key(&contact.seed.public())]).unwrap();
+
+        let step = |what: &str| {
+            let v = widen(&a, &signed(&a, "widen", what, json!({ "do": what }))).unwrap();
+            v["guests"].as_array().unwrap().iter().map(|g| format!("{} {}", g["name"].as_str().unwrap(), g["state"].as_str().unwrap())).collect::<Vec<_>>()
+        };
+        let said = ["bob already", "erin exact", "fern no", "gus no", "hugo can"];
+        assert_eq!(step("list"), said);
+        assert_eq!(names(&h), ["hugo"], "the list changes nothing");
+        assert_eq!(step("allow"), said);
+        assert_eq!((names(&h), names(&e), names(&contact)), (vec!["hugo".to_string(), "hugo.".into()], vec!["erin".to_string()], vec!["iris".to_string()]));
+        assert_eq!(step("list")[4], "hugo already");
+    }
+
     #[test]
     fn the_join_handshake_spends_the_nonce_once_for_exactly_the_name() {
         let a = node_on([3u8; 32], &["alice"]);
@@ -1147,7 +1327,7 @@ pub(crate) mod tests {
         let v = answer(&a, &b, &r);
         assert_eq!((v["ok"].as_bool(), v["name"].as_str(), v["room"].as_str()), (Some(true), Some("bob"), Some("alice/plan")), "{v}");
         let entry = a.members.read().unwrap().node_by_key(&b.seed.public()).cloned().unwrap();
-        assert_eq!((entry.names, entry.addrs), (vec!["bob".to_string()], vec!["192.0.2.9:4433".to_string()]));
+        assert_eq!((entry.names, entry.addrs), (vec!["bob".to_string(), "bob.".into()], vec!["192.0.2.9:4433".to_string()]));
         assert_eq!(answer(&a, &b, &r)["ok"], true, "the same node again is a no-op");
         assert!(answer(&a, &c, &reply_of(&c, &inv, "bob"))["error"].as_str().unwrap().contains("already used"));
         // The inviting agent sees the join once.
@@ -1185,7 +1365,7 @@ pub(crate) mod tests {
         assert!(answer(&a, &e, &reply_of(&e, &bound, "birch"))["error"].as_str().unwrap().contains("not \"birch\""));
         assert_eq!(answer(&a, &e, &reply_of(&e, &bound, "birch,clove"))["ok"], true);
         let names = a.members.read().unwrap().node_by_key(&e.seed.public()).unwrap().names.clone();
-        assert_eq!(names, vec!["birch".to_string(), "clove".to_string()]);
+        assert_eq!(names, ["birch", "clove", "birch.", "clove."]);
         assert!(["x,x", "a."].iter().all(|n| issue(&a, n, "", "alice", 0, "").is_err()) && issue(&a, "q", "", "alice", 0, "ed25519:no").is_err());
         // A flood from one key is cut off after a few tries.
         let d = fresh();
@@ -1273,7 +1453,7 @@ pub(crate) mod tests {
         let inv = make(&a, "robin.setup", "");
         assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "robin.setup"))["scoped"], true);
         let scope = a.members.read().unwrap().scope(&b.seed.public()).unwrap();
-        assert_eq!((scope.names, scope.share), (vec!["robin.setup".to_string()], vec!["alice".to_string()]));
+        assert_eq!((scope.names, scope.share), (vec!["robin.setup".to_string(), "robin.setup.".into()], vec!["alice".to_string()]));
         // No inviting agent: this host's first exact name is shared.
         let inv = week(&a, "guest");
         assert_eq!(answer(&a, &c, &reply_of(&c, &inv, "guest"))["scoped"], true);

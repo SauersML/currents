@@ -442,6 +442,78 @@ impl Node {
         Ok(())
     }
 
+    /// A letter from bob.tests comes from bob's computer, which is let in here for the name bob alone. The agents here that
+    /// it is for, and that bob may write to, are told once for each such name, with the command that lets the others in; that
+    /// wakes nobody. Nothing of the letter is shown.
+    pub(crate) fn tell_not_let_in(&self, env: &Envelope, o: &Opened, members: &MemberList) -> Result<()> {
+        let (writer, from) = (parse_key(&env.node)?, &o.header.from);
+        let Some(entry) = members.node_by_key(&writer).filter(|n| !n.covers(from)) else { return Ok(()) };
+        let Some(name) = entry.names.iter().find(|n| !n.ends_with('.') && entry_covers(&format!("{n}."), from)) else { return Ok(()) };
+        let told = format!("not_let_in:{} {}", norm(name), entry.key);
+        let meta = Meta::parse(&o.body.meta).unwrap_or_default();
+        if !currents_core::cert::valid_name(from) || meta.receipt.is_some() || meta.ui_consent.is_some() || self.store.has_setting(&told)? {
+            return Ok(());
+        }
+        let guest = members.scope(&writer);
+        let audience: HashSet<&str> = o.header.audience.iter().map(|k| k.trim_end_matches('=')).collect();
+        let to: Vec<_> = self.local_agents().into_iter()
+            .filter(|w| audience.contains(w.key.trim_end_matches('=')) && guest.as_ref().is_none_or(|g| invited(g, &w.name))).collect();
+        if to.is_empty() || !crate::invite::could_widen(self, &entry.key, name)? {
+            return Ok(());
+        }
+        let text = format!("A letter from {from} waits at {name}'s computer. That computer is let in here for the name {name} alone, not for \
+            its other sessions, which are named {name}.anything. To let them in: currents allow {name}.\nThe same for everybody you invited: \
+            currents allow --guests\nThe letter comes by itself within a minute or so after that. This is said once.");
+        for w in &to {
+            if let Some(n) = self.store.notice_once(&fmt_key(&self.me()), &w.name, &w.key, "invites", &text, std::slice::from_ref(&told))? {
+                let _ = self.events.send(n.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// PEER said which names it takes from this node.
+    pub(crate) fn note_known_as(&self, peer: &PublicKey, mut names: Vec<String>) {
+        names.retain(|n| currents_core::cert::valid_namespace_entry(n));
+        names.truncate(currents_core::members::MAX_NAMES);
+        let mut known = self.known_as.lock().unwrap();
+        if names.is_empty() { known.remove(peer); } else { known.insert(*peer, names); }
+    }
+
+    /// The computers on the trust file that don't let in NAME, an agent here, by their names; and how many haven't said.
+    pub(crate) fn computers_without(&self, name: &str) -> (Vec<String>, usize) {
+        let (me, list) = (self.me(), self.members.read().unwrap().clone());
+        let known = self.known_as.lock().unwrap().clone();
+        let (mut closed, mut unsaid) = (vec![], 0);
+        for n in &list.nodes {
+            match parse_key(&n.key).ok().filter(|k| *k != me).map(|k| known.get(&k)) {
+                Some(Some(takes)) if !takes.iter().any(|e| entry_covers(e, name)) => closed.push(shown_name(&n.name)),
+                Some(None) => unsaid += 1,
+                _ => {}
+            }
+        }
+        (closed, unsaid)
+    }
+
+    /// The names that TO's computers take from this one, if SENDER, an agent here, is none of them. None: it is, or some
+    /// home of TO has not said.
+    pub(crate) fn not_let_in(&self, sender: &str, to: &str, agents: &[Agent]) -> Option<Vec<String>> {
+        let (me, known) = (self.me(), self.known_as.lock().unwrap());
+        let mut names = None;
+        for home in members::named(agents, to).flat_map(|a| &a.homes) {
+            let takes = known.get(home).filter(|_| *home != me)?;
+            if takes.iter().any(|e| entry_covers(e, sender)) { return None; }
+            names = Some(takes.clone());
+        }
+        names
+    }
+
+    /// The readers of ROW, written here, that it does not reach for its sender's name.
+    pub(crate) fn waits_for(&self, row: &crate::store::Row, agents: &[Agent]) -> Vec<(String, Vec<String>)> {
+        if self.known_as.lock().unwrap().is_empty() { return vec![]; }
+        self.receipt_readers(row).into_iter().filter_map(|n| self.not_let_in(&row.sender, &n, agents).map(|names| (n, names))).collect()
+    }
+
     /// Whether the writer of `id` was told that it was refused: then no notice says that it may still arrive.
     pub(crate) fn told_turned_away(&self, id: &str) -> bool {
         self.store.receipt_sent(id, "", TURNED_AWAY).unwrap_or(false)

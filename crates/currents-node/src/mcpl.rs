@@ -811,7 +811,8 @@ impl Conn {
     fn mail_tool(&self, name: &str, args: &Value) -> Result<String, ApiError> {
         // A downgrade (v1, or no forward secrecy for a reader) is said to the sender, not only logged.
         fn sealed_note(p: &crate::node::Posted) -> String {
-            p.sealed.as_ref().and_then(|s| s.note()).map(|n| format!(" Note: {n}.")).unwrap_or_default()
+            p.waits.iter().map(|(to, names)| format!(" {}.", crate::node::not_let_in_text(&p.row.sender, to, names)))
+                .chain(p.sealed.as_ref().and_then(|s| s.note()).map(|n| format!(" Note: {n}."))).collect()
         }
         let cap = |v: &Value, d: i64| v.as_i64().unwrap_or(d).clamp(1, 100);
         let int = |v: &Value| v.as_i64().filter(|&x| x >= 0);

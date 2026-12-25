@@ -156,11 +156,13 @@ impl Node {
     /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
     /// members. It is a guest of the creator, so it may bring in the creator's sessions and who wrote to it.
     pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
-        let of_creator = Scope { names: vec![], share: creator_of(&o.header.thread).map(norm).into_iter().collect() };
+        // A reaction comes with the vouch of the current that its letter was posted in.
+        let current = self.current_of(o, meta)?.unwrap_or_else(|| o.header.thread.clone());
+        let of_creator = Scope { names: vec![], share: creator_of(&current).map(norm).into_iter().collect() };
         self.mark_event(&env.id, meta.event.as_ref(), &of_creator, UNINVITED, |_| Ok(false))?;
         let stranger = Scope { names: vec![o.header.from.clone()], share: vec![] };
         let list = self.members.read().unwrap().clone();
-        let homes: Vec<PublicKey> = self.current_vouched(&o.header.thread, &list)?.into_iter()
+        let homes: Vec<PublicKey> = self.current_vouched(&current, &list)?.into_iter()
             .filter(|a| same(&a.name, &o.header.from)).flat_map(|a| a.homes).collect();
         self.guest_since(&stranger.names, &parse_key(&env.node)?, &list, &homes)?;
         self.keep_to(&stranger, true, env, o, meta)
@@ -169,10 +171,13 @@ impl Node {
     fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
         let writer = parse_key(&env.node)?;
         // Shown to nobody (`HIDDEN_KINDS`), and a receipt counts only from a reader of the letter it is for.
-        if meta.receipt.is_some() || meta.ui_consent.is_some() {
+        // A reaction is shown beside its letter, so it reaches those whom a post there, or a letter, would.
+        let reaction = crate::reactions::is_one(meta);
+        if (meta.receipt.is_some() && !reaction) || meta.ui_consent.is_some() {
             return Ok(());
         }
-        let current = meta.current.as_deref().filter(|c| *c == o.header.thread);
+        let current = self.current_of(o, meta)?;
+        let current = current.as_deref();
         let (state, by_guest) = match current.map(|c| self.state_for_guests(c)).transpose()?.flatten() {
             Some((s, by_guest)) => (Some(s), by_guest),
             None => (None, false),
@@ -196,6 +201,10 @@ impl Node {
         }
         if out.is_empty() {
             return Ok(());
+        }
+        if reaction {
+            o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
+            return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
         }
         // Its members are not known here yet: refused as a whole, and offered again once a membership event has come.
         ensure!(state.as_ref().is_some_and(|s| s.created) || matches!(meta.event, Some(Event::Create { .. }))
@@ -890,6 +899,29 @@ mod vouched_tests {
             let id = e.id.clone();
             n.mac.ingest(e).unwrap();
             assert!(n.sees(&n.bob, &id) && !n.sees(&n.heron, &id), "private {private}");
+        }
+    }
+
+    /// A reaction by one who is only vouched for comes in with the vouch of its letter's current, and reaches who a post there would.
+    #[test]
+    fn a_reaction_of_one_vouched_for_stands_beside_the_currents_posts_alone() {
+        for private in [false, true] {
+            let n = net();
+            assert!(!n.letter());
+            let (node, zed) = n.zed(private, "agent:zed");
+            let react = |of: &str, words: &str| craft(&n, &node, &zed, "zed", "agent:zed", "h.bob", "receipts",
+                &json!({ "receipt": { "of": "0".repeat(64), "kind": "delivered", "at": currents_core::now_ts() },
+                         "ext": { "reaction": { "of": of, "text": words } } }).to_string(), words, &[&n.heron.key, &n.bob.key]);
+            let post = craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "dana/x", r#"{"room":"dana/x"}"#, "hello", &[&n.bob.key]);
+            let id = post.id.clone();
+            n.mac.ingest(post).unwrap();
+            let post = n.mac.store.row_of(&id).unwrap().unwrap();
+            let beside = |who: &Caller, r: &crate::store::Row| n.mac.reactions_json(r, who).iter().map(|x| x["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+            n.mac.ingest(react(&post.env_id, "thanks")).unwrap();
+            assert_eq!((beside(&n.bob, &post), beside(&n.heron, &post)), (vec!["thanks".to_string()], vec![]), "private {private}");
+            let other = n.mac.post(&n.bob, &json!({ "to": "h.heron", "text": "not for zed" })).unwrap().row;
+            assert!(n.mac.ingest(react(&other.env_id, "me too")).is_err(), "no current, no vouch");
+            assert!(beside(&n.bob, &other).is_empty());
         }
     }
 

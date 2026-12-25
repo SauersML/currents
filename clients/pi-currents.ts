@@ -308,6 +308,17 @@ function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
 	});
 
 	pi.registerTool({
+		name: "currents_react",
+		label: "React on Currents",
+		description: `Put a few words or one emoji beside a letter as ${mailbox.name}, such as "thanks" (at most 32 characters). It wakes nobody: use it instead of a reply that only thanks or agrees.`,
+		promptSnippet: "React to a Currents message without waking anybody",
+		parameters: Type.Object({ id: Type.String({ description: "Message ID" }), words: Type.String() }, { additionalProperties: false }),
+		async execute(_toolCallId, { id, words }, signal) {
+			return text(await runClient(mailbox, ["react", "--", id, words], "", signal), { identity: mailbox.name, id });
+		},
+	});
+
+	pi.registerTool({
 		name: "currents_send",
 		label: "Send on Currents",
 		description: `Start new private mail as ${mailbox.name}. Only the recipients, their home nodes, and you can read it.`,

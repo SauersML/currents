@@ -84,6 +84,8 @@ input, textarea, select { font: inherit; color: var(--text); background: var(--i
 .text .mine { background: var(--mark); border-radius: 3px; }
 .msg.event { color: var(--soft); font-size: 17px; padding-top: 2px; padding-bottom: 2px; }
 .msg.reply { padding-left: 44px; }
+.reacts { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 4px; }
+.reacts span { border: 1px solid var(--line); border-radius: 12px; padding: 1px 9px; color: var(--soft); font-size: 15px; overflow-wrap: anywhere; }
 .quote { border-left: 3px solid var(--line); padding-left: 10px; margin: 2px 0; color: var(--soft); font-size: 17px; cursor: pointer; }
 .rep { visibility: hidden; color: var(--accent); font-size: 17px; margin-left: 8px; }
 .msg > .rep { float: right; }
@@ -590,6 +592,11 @@ function msgNode(m, newDay, first) {
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
+  if ((m.reactions || []).length) {
+    const r = el('div', 'reacts');
+    for (const x of m.reactions) r.append(el('span', null, dn(x.from) + ': ' + oneLine(x.text)));
+    row.append(r);
+  }
   (m.files || []).forEach((f, i) => row.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1))));
   return row;
 }
@@ -650,7 +657,7 @@ function sync() {
     const newDay = !prev || dayKey(d) !== dayKey(pd);
     const first = m.kind !== 'event' && (newDay || !prev || prev.kind === 'event' || prev.from !== m.from || !!m.reply_to
       || !!prev.reply_to || (d && pd && d - pd > 5 * 60000));
-    const sig = (newDay ? 'd' : '') + (first ? 'f' : '');
+    const sig = (newDay ? 'd' : '') + (first ? 'f' : '') + (m.reactions ? JSON.stringify(m.reactions) : '');
     let n = S.nodes.get(m.env);
     if (!n || n.sig !== sig) {
       const node = msgNode(m, newDay, first);
@@ -674,6 +681,15 @@ function ingest(arr) {
     if (!S.byEnv.has(m.env) && !(m.event && m.event.op === 'vouch')) { S.byEnv.set(m.env, m); n++; }
   }
   if (n) S.msgs = displayOrder([...S.byEnv.values()]);
+  return n;
+}
+// Reactions to letters that are here already: what the node says now takes the place of what was there.
+function react(arr) {
+  let n = 0;
+  for (const r of arr || []) {
+    const m = S.byEnv.get(r.env);
+    if (m && JSON.stringify(m.reactions || []) !== JSON.stringify(r.reactions)) { m.reactions = r.reactions; n++; }
+  }
   return n;
 }
 function setInfo(current) {
@@ -730,7 +746,8 @@ async function pollCurrent() {
       const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }));
       if (token !== S.token) return;
       setInfo(j.current);
-      if (ingest(j.messages)) { sync(); markRead(); }
+      const reacted = react(j.reactions);
+      if (ingest(j.messages)) { sync(); markRead(); } else if (reacted) sync();
       if (!j.more) break;
     }
   } catch (e) {} finally { currentBusy = false; }

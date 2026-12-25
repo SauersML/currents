@@ -74,6 +74,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages/{id}", get(one))
         .route("/api/search", get(search))
         .route("/api/questions", get(questions))
+        .route("/api/reactions", axum::routing::post(react))
         .route("/api/currents", get(|s: State<AppState>, w: Caller| currents(s, w, "currents")))
         .route("/api/current", get(|s: State<AppState>, w: Caller, q: RawQuery| current(s, w, q, "current")))
         .route("/api/current-ops", axum::routing::post(current_ops))
@@ -621,6 +622,8 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
             && r.received >= since && !node.receipt_readers(r).is_empty() {
             m["receipts"] = node.receipts_json(r);
         }
+        let reactions = node.reactions_json(r, who);
+        if !reactions.is_empty() { m["reactions"] = json!(reactions); }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
             let text: String = q.text.unwrap_or_default().chars().take(280).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
@@ -650,6 +653,20 @@ async fn questions(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
     };
     let since = p.get("since").cloned();
     Ok(json_resp(blocking(&s.node, move |n| n.questions_json(&who, side, since.as_deref())).await?, 200))
+}
+
+/// POST /api/reactions {id, text}: the caller's reaction to a letter it can read (`Node::react`). Without `text`, or with
+/// null, its reaction is taken back.
+async fn react(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    let v = json_object(&headers, &body, 16 * 1024)?;
+    let id = v["id"].as_str().unwrap_or("").to_string();
+    if id.is_empty() { return Err(ApiError::new(400, "id is required: that of the letter")); }
+    let text = match &v["text"] {
+        Value::Null => None,
+        Value::String(t) => Some(t.clone()),
+        _ => return Err(ApiError::new(400, "text must be a few words or one emoji")),
+    };
+    Ok(json_resp(blocking(&s.node, move |n| n.awaiting_kem(|n| n.react(&who, &id, text.as_deref()))).await?, 200))
 }
 
 /// GET /api/messages/ID: ID is any unique prefix of a message's shared id (or its envelope hash).

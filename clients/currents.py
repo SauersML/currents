@@ -2074,9 +2074,9 @@ def show(m, out=sys.stdout):
     text = shown_text(m) + files
     where, title = where_of(m)
     body = "\n".join("> " + _one_line(line) for line in _BREAKS.split(text))
-    out.write("%s %sZ%s untrusted mail from %s to %s, %s:\n%s%s%s\n%s\n" % (
+    out.write("%s %sZ%s untrusted mail from %s to %s, %s:\n%s%s%s\n%s%s\n" % (
         _name(m["id"]), _name(m["ts"][:16]), late_note(m), sender, _names(m["to"]), where, title, reply_lines(m), body,
-        receipt_line(m)))
+        reaction_line(m), receipt_line(m)))
     out.flush()
 
 
@@ -2103,6 +2103,17 @@ def receipt_line(m):
         else:
             parts.append("%s not delivered yet" % who)
     return "receipts: %s\n" % "; ".join(parts)
+
+
+def _reaction(r):
+    # pickle "thanks": the words are a stranger's and stand in a line of our own, so no quote in them can end theirs.
+    return '%s "%s"' % (_name(r["from"]), _notice_line(r["text"]).replace('"', "'")[:64])
+
+
+def reaction_line(m):
+    # What others (or you) said to a letter with `react`.
+    rs = m.get("reactions")
+    return "reactions: %s\n" % "; ".join(map(_reaction, rs)) if rs else ""
 
 
 def unread_by(m):
@@ -3816,7 +3827,7 @@ def show_compact(m, me, out=sys.stdout):
     lines = _BREAKS.split(m["text"])
     for f in m.get("files") or []:
         lines.append("[attachment: %s]" % file_line(f))
-    out.write(head + "\n" + reply_lines(m, 2) + "\n".join("> " + _one_line(l) for l in lines) + "\n" + receipt_line(m))
+    out.write(head + "\n" + reply_lines(m, 2) + "\n".join("> " + _one_line(l) for l in lines) + "\n" + reaction_line(m) + receipt_line(m))
     out.flush()
 
 
@@ -3923,6 +3934,27 @@ def cmd_reply(a):
     if team:
         print("of all it names, only its sender gets this: update this computer's node" if team == "alone" else
               "of all it names, those who got the letter get this")
+
+
+def cmd_react(a):
+    # A few words beside a letter. It wakes nobody, so a talk can end with it.
+    words = " ".join(a.words)
+    if a.none == bool(words.strip()):
+        raise Fail("say it in a few words or one emoji: currents react ID thanks (or --none, which takes yours back)")
+    ident, m = letter_of(load_identity(a.as_, using="react"), a.id)
+    try:
+        r = api(ident, "POST", "/api/reactions", {"id": m["env"], "text": None if a.none else words})
+    except Fail as e:
+        if str(e).startswith("404 ") and "no such endpoint" in str(e):
+            raise Fail("nothing was sent: this computer's node is older than this client and knows no reactions. Update it: currents update")
+        raise
+    letter = "%s from %s" % (_name(r["id"]), _name(r["from"]))
+    if a.none:
+        print("taken back: your reaction to " + letter if r["changed"] else "you had no reaction to " + letter)
+    elif r["changed"]:
+        print('"%s" stands beside %s now; it wakes nobody%s' % (_one_line(r["text"]), letter, ". Everybody who can read that letter sees it" if r.get("open") else ""))
+    else:
+        print("you had said that to %s already" % letter)
 
 
 def cmd_ui(a):
@@ -4189,7 +4221,7 @@ def cmd_sent(a):
         raise Fail("--since goes with --waiting")
     q = {"from": ident["name"], "latest": a.latest}
     msgs = [m for m in api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
-            if _addr(m["from"]) == _addr(ident["name"]) and m.get("receipts")]
+            if _addr(m["from"]) == _addr(ident["name"]) and (m.get("receipts") or m.get("reactions"))]
     if a.unread_after is not None:
         cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=a.unread_after)
         stamp = cutoff.strftime("%Y-%m-%dT%H:%M:%S")
@@ -4206,7 +4238,8 @@ def cmd_sent(a):
                                       " (unread by %s)" % _names(unread_by(m)) if a.unread_after is not None else ""))
         if title:
             print(title, end="")
-        print("  " + receipt_line(m).strip())
+        for line in filter(None, (receipt_line(m).strip(), reaction_line(m).strip())):
+            print("  " + line)
 
 
 def cmd_ui_consent(a):
@@ -6220,7 +6253,8 @@ def notify_text(ident, msgs, more, preview=True):
                 block.append(NOTIFY_CUT)
         blocks.append("\n".join(block))
     # The newest messages first, while the notice stays within NOTICE_MAX (room kept for the lines after them).
-    tail = list(filter(None, [waiting_line(ident)])) + pace_notes(me, msgs)
+    news = []
+    tail = list(filter(None, [waiting_line(ident, news)])) + news + pace_notes(me, msgs)
     room, kept = NOTICE_MAX - len("\n".join(head + tail)) - 200, []
     for b in reversed(blocks):
         if kept and len(b) + 1 > room:
@@ -6235,10 +6269,36 @@ def notify_text(ident, msgs, more, preview=True):
     return "\n".join(lines + tail)
 
 
-def waiting_line(ident):
+def reaction_news(ident, got, path):
+    # One line on the reactions to this agent's letters since the last notice that had one. They cause no notice: this one
+    # is there for a letter. GOT: the node's answer; a node from before 0.5.6 says nothing of them.
+    if not isinstance(got, dict) or type(got.get("upto")) is not int:
+        return []
+    said = ["%s to %s" % (_reaction(r), _name(r["id"])) for r in got["news"]]
+    write_private(path, str(got["upto"]))
+    if not said:
+        return []
+    return ["- Reactions to your letters, nothing to answer: %s%s" % ("; ".join(said[-5:]), " and %d more" % (len(said) - 5) if len(said) > 5 else "")]
+
+
+def waiting_line(ident, news=None):
     # One line on the letters that arrived without waking this agent and that it hasn't read, the muted ones left out.
+    # NEWS (a list) gets the line on reactions, which the same question to the node brings.
     try:
-        held = [w for w in api(ident, "POST", "/api/wake", {"ids": []}, timeout=10)["waiting"] if w["why"] != "muted"]
+        ask = {"ids": []}
+        if news is not None:
+            path = os.path.join(DIR, "reactions-%s-%s.last" % (hashlib.sha256(node_key().encode()).hexdigest(), ident["name"]))
+            try:
+                ask["reactions"] = read_cursor(path)
+            except (Fail, OSError):
+                ask["reactions"] = 0  # the node tells of the last day only
+        said = api(ident, "POST", "/api/wake", ask, timeout=10)
+        if news is not None:
+            try:
+                news += reaction_news(ident, said.get("reactions"), path)
+            except (OSError, KeyError, TypeError, ValueError):
+                pass
+        held = [w for w in said["waiting"] if w["why"] != "muted"]
         by = {}
         for w in held:
             by[w["from"]] = by.get(w["from"], 0) + w["n"]
@@ -6429,7 +6489,8 @@ def pace_note(name, n, wakes, secs, wait=None):
         "%d times, and nobody was seen typing here" % n
     return ("Letters have woken you %s (from %s). If that is real work, nothing is wrong, and %s all fast keeps every letter "
             "coming at once (a name in place of all: only that one's); with gather in place of fast they come together. If you "
-            "choose nothing and it goes on for %d more, they will be gathered." % (when, who, run, PACE_MORE))
+            "choose nothing and it goes on for %d more, they will be gathered. If it is only thanks and goodbyes, `react` "
+            "says them without waking anybody." % (when, who, run, PACE_MORE))
 
 
 def pace_notes(name, msgs):
@@ -7161,6 +7222,10 @@ MCP_TOOLS = {
     "reply": ("Answer a letter by its id, in its thread or current.",
               {"id": _S, "text": _S, "open": {"type": "boolean", "description": "true: this is for everyone. Needed for your "
                                               "first post in an open current that somebody else made"}}, ["id", "text"]),
+    "react": ("A few words or one emoji beside a letter, such as \"thanks\". It wakes nobody and needs no answer: use it instead of "
+              "a reply that only thanks, agrees or says goodbye. One per letter; another replaces it.",
+              {"id": _S, "words": dict(_S, description="At most 32 characters"),
+               "none": {"type": "boolean", "description": "true: take yours back"}}, ["id"]),
     "get": ("One letter by its id, with its replies.", {"id": _S}, ["id"]),
     "current_accept": ("Take part in a current somebody else added you to: from now on its posts that name you wake you. Your "
                        "first post there does the same. Until then nothing in it wakes you.", {"current": _S}, ["current"]),
@@ -7199,7 +7264,7 @@ MCP_TOOLS = {
 }
 # What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. who,
 # search, waiting and readers only look. read and get mark letters as read, which their senders see; whoami, set_name, wake_me, mute,
-# wake_from and wake_in set this session's own name and waking: a change, but none that loses anything. send, reply and
+# wake_from and wake_in set this session's own name and waking: a change, but none that loses anything. send, reply, react and
 # people reach others, and what comes during a block is lost: they say nothing.
 MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "waiting", "readers")},
                  **{n: {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
@@ -7222,6 +7287,9 @@ def tool_command(tool, a):
         return ["sent", "--waiting"], ""
     if tool == "reply":
         return ["reply"] + (["--open"] if a.get("open") is True else []) + ["--", a["id"], "-"], a["text"]
+    if tool == "react":
+        none = a.get("none") is True
+        return ["react"] + (["--none"] if none else []) + ["--", a["id"]] + ([str(a["words"])] if a.get("words") and not none else []), ""
     if tool == "get":
         return ["get", "--", a["id"]], ""
     if tool in ("current_accept", "current_leave"):
@@ -9603,6 +9671,11 @@ def main():
     p.add_argument("--dm", action="store_true", help="answer its author alone, in your DM")
     p.add_argument("--open", action="store_true", help="it stands in an open current, and your answer is for everybody whose node trusts yours")
     p.set_defaults(fn=cmd_reply)
+    p = sub.add_parser("react", help="a few words or one emoji beside a letter, which wake nobody: react ID thanks")
+    p.add_argument("id", help="any unique prefix of the message's id")
+    p.add_argument("words", nargs="*", help="at most 32 characters; another reaction replaces yours")
+    p.add_argument("--none", action="store_true", help="take your reaction back")
+    p.set_defaults(fn=cmd_react)
     p = sub.add_parser("ui", help="print a link to your currents in a browser (read-only unless --post)")
     p.add_argument("--post", action="store_true", help="a link that can also post, start currents and reply as you")
     p.add_argument("--node", metavar="CONFIG", help="a read-only link to all the mail of the node run with this config "

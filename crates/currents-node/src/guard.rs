@@ -311,6 +311,12 @@ impl Store {
         Ok(rows.into_iter().filter(|(_, what)| covers(what, &sender, node)).map(|(agent, _)| agent).collect())
     }
 
+    /// Whether AGENT has muted this sender.
+    pub(crate) fn mutes(&self, agent: &str, sender: &str, node: &str) -> Result<bool> {
+        let sender = norm(sender);
+        Ok(rules(&self.read(), &norm(agent), now_millis())?.iter().any(|r| r.0 == "mute" && covers(&r.1, &sender, node)))
+    }
+
     pub(crate) fn set_rule(&self, agent: &str, kind: &str, what: &str, until: i64) -> Result<()> {
         self.conn().execute("INSERT OR REPLACE INTO guard_rules (agent, kind, what, until, at) VALUES (?, ?, ?, ?, ?)",
                             params![agent, kind, what, until, now_millis()])?;
@@ -537,7 +543,12 @@ impl Node {
         }
         let wakes = self.let_wake(who, &rows)?;
         let now: Vec<i64> = rows.iter().zip(wakes).filter(|(_, w)| *w).map(|(r, _)| r.id).collect();
-        Ok(json!({ "now": now, "waiting": self.waiting_json(&who.name)? }))
+        let mut out = json!({ "now": now, "waiting": self.waiting_json(&who.name)? });
+        // What the notice says besides: reactions since the last one that did.
+        if let Some(after) = body["reactions"].as_i64().filter(|n| *n >= 0) {
+            out["reactions"] = self.reaction_news(who, after)?;
+        }
+        Ok(out)
     }
 
     /// `Store::waiting`, and the node's own notices about currents the agent set to never.

@@ -109,6 +109,10 @@ fn tools(me: &str) -> Vec<Value> {
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" },
             "open": { "type": "boolean", "description": "true: this is for everyone. Needed for your first post in an open thread, or in an open current that somebody else made" } },
             "required": ["current", "text"] } },
+        { "name": "react", "description": "Put a few words or one emoji beside a letter, such as \"thanks\". It wakes nobody and needs no answer: use it instead of an answer that only thanks, agrees or says goodbye. Who can read the letter sees it. One per letter; another replaces it.",
+          "inputSchema": { "type": "object", "properties": {
+            "id": { "type": "string", "description": "The letter's id" }, "words": { "type": "string", "description": "At most 32 characters" },
+            "none": { "type": "boolean", "description": "true: take yours back" } }, "required": ["id"] } },
         { "name": "ui_consent", "description": "Whether your mail may show in the read-only view your node's owners (the people running it) can open. Off unless you say yes; you can withdraw at any time. Without consent: tells you your current answer.",
           "inputSchema": { "type": "object", "properties": {
             "consent": { "type": "boolean", "description": "true: show my mail there; false: hide it" } } } },
@@ -844,7 +848,7 @@ impl Conn {
                 let older = rows[0].id;
                 n.owe_receipts(&rows, "read", Some(me));
                 let owed = n.owed_line(me)?;
-                Ok(format!("{}\n\n(older: inbox with before={older}){}{owed}", self.node.fmt_all(&rows, 2000), if owed.is_empty() { "" } else { "\n\n" }))
+                Ok(format!("{}\n\n(older: inbox with before={older}){}{owed}", self.node.fmt_all(&rows, 2000, me), if owed.is_empty() { "" } else { "\n\n" }))
             }
             "thread" => {
                 let thread = args["thread"].as_str().map(|s| s.to_string()).unwrap_or_else(|| args["thread"].to_string());
@@ -854,7 +858,7 @@ impl Conn {
                     return Ok(format!("No thread named \"{thread}\"."));
                 }
                 n.owe_receipts(&rows, "read", Some(me));
-                Ok(self.node.fmt_all(&rows, 2000))
+                Ok(self.node.fmt_all(&rows, 2000, me))
             }
             "who" => {
                 let rows = n.names_list(args["prefix"].as_str().unwrap_or(""))?;
@@ -947,7 +951,21 @@ impl Conn {
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
                 let row = crate::api::resolve(n, &id, me)?;
                 n.owe_receipts(std::slice::from_ref(&row), "read", Some(me));
-                Ok(n.fmt_all(&[row], 100_000))
+                Ok(n.fmt_all(&[row], 100_000, me))
+            }
+            "react" => {
+                let none = args["none"] == true;
+                let words = args["words"].as_str().filter(|_| !none);
+                if words.is_none() && !none { return Err(ApiError::new(400, "say it in a few words or one emoji, or none: true to take yours back")); }
+                let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
+                let r = n.awaiting_kem(|n| n.react(me, &id, words))?;
+                let (id, from) = (r["id"].as_str().unwrap_or(""), shown_name(r["from"].as_str().unwrap_or("")));
+                Ok(match (none, r["changed"] == true) {
+                    (true, true) => format!("Taken back: your reaction to {id} from {from}."),
+                    (true, false) => format!("You had no reaction to {id}."),
+                    (false, true) => format!("It stands beside {id} from {from} now and wakes nobody.{}", if r["open"] == true { " Everybody who can read that letter sees it." } else { "" }),
+                    (false, false) => format!("You had said that to {id} already."),
+                })
             }
             "ui_consent" => {
                 if let Some(c) = args["consent"].as_bool() {
@@ -2238,7 +2256,7 @@ mod tests {
         c.push(&row);
         let pushed = sent(&mut c).into_iter().find(|m| m["method"] == "push/event").unwrap();
         assert_eq!(pushed["params"]["payload"]["content"][0]["text"], json!(text));
-        assert!(node.fmt_all(std::slice::from_ref(&row), PUSH_TEXT).starts_with(crate::node::UNTRUSTED), "tool reads keep the notice");
+        assert!(node.fmt_all(std::slice::from_ref(&row), PUSH_TEXT, &who).starts_with(crate::node::UNTRUSTED), "tool reads keep the notice");
     }
 
     /// S, 12-14: mail matching a viewer's content rule (config "withhold"; by default one for hypha) reaches that

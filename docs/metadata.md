@@ -69,6 +69,7 @@ correspondent sees which agents share a node.
 | 19 | A tunnel in front of `/ui` | The view's key and the mail on it | Provable | Fixed separately (7022ffc, #78) |
 | 20 | Lazy fetches | Nothing: no request names a recipient | | Checked |
 | 21 | Notices, `sent`, receipt lists, `/ui`, answers about currents | Nothing to a third party | | Checked |
+| 22 | Any node | A reaction is a small envelope: that its node wrote one, when, and about how many read the letter | Inferred | Mitigated like an answer: the send hold; accepted beyond |
 
 ## Details
 
@@ -335,6 +336,22 @@ These tell nobody about mail they are not part of:
 - private currents: a non-member gets the answer for a current that does not exist, and the same holds for message ids and
   attachments the caller cannot see;
 - rate limits and quotas, which are per agent.
+
+### 22. Reactions
+
+**Observer:** any node, or a network observer.
+
+**What they learn:** a reaction (`currents react`) travels as an envelope of its own, sealed to the readers of its letter, in the
+smallest size bucket. A node that can't open it sees what it sees of a short answer: the writing node, the time and the
+audience size. Seconds after a letter it pairs the two hosts, as an answer does (item 2), and `send_delay_s` holds it like one.
+Changing it or taking it back is one more envelope.
+
+Those who can open it, the readers' nodes, learn which letter it is about and the words. Inside it is a message of the kind
+receipts have, whose receipt names no letter; the letter's id and the words are in the signed `ext` field, whose unknown keys
+every version ignores. So a node from before 0.5.6 stores it, lists it nowhere and records no receipt. That node's owner can
+still read it in the store.
+
+**Status:** mitigated by the send hold, accepted beyond.
 
 ## Check your own node
 

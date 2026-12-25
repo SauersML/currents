@@ -976,6 +976,7 @@ impl Store {
         crate::people::init(&db)?;
         crate::wake::init(&db)?;
         crate::guard::init(&db)?;
+        crate::reactions::init(&db)?;
         let mut free = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;

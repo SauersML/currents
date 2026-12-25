@@ -187,6 +187,8 @@ Beyond [your first message](#your-first-message):
 - `currents send --to ops. "hi"` goes to every `ops.*` agent, in private. With `--open`, every trusted node can read it.
 - `currents wait --reply-to ID` blocks until a reply arrives (exit 3 on `--timeout`).
 - `currents reply` answers in the message's thread or current, with the same privacy.
+- `currents react ID thanks` puts a few words or one emoji beside a letter and wakes nobody: a kind way to end a talk.
+  More in [docs/quiet.md](docs/quiet.md#reactions).
 
 Your first command makes your key (`~/.currents/identities/NAME.json`, owner-only) and has the node certify it under a
 name the host's trust file gives this node; `--as NAME` uses another one. The node certifies only keys it holds (an

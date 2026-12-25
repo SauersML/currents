@@ -1193,13 +1193,13 @@ impl Node {
     }
 
     /// Takes back the newest `rate` entry of `sub` and `kind` (a post refused before it was written).
-    fn unrate(&self, sub: &str, kind: &'static str) {
+    pub(crate) fn unrate(&self, sub: &str, kind: &'static str) {
         if let Some(v) = self.rates.lock().unwrap().get_mut(&(sub.to_string(), kind)) {
             v.pop();
         }
     }
 
-    fn rate(&self, sub: &str, kind: &'static str, max: usize) -> Result<(), ApiError> {
+    pub(crate) fn rate(&self, sub: &str, kind: &'static str, max: usize) -> Result<(), ApiError> {
         let now = now_millis();
         let mut r = self.rates.lock().unwrap();
         let v = r.entry((sub.to_string(), kind)).or_default();
@@ -1284,6 +1284,11 @@ impl Node {
     }
 
     pub fn post(&self, who: &Caller, body: &Value) -> Result<Posted, ApiError> {
+        self.post_to(who, body, None)
+    }
+
+    /// `post`, sealed to `keys` when they are given: a reaction goes to the readers of its letter, whom no "to" names.
+    pub(crate) fn post_to(&self, who: &Caller, body: &Value, keys: Option<Vec<PublicKey>>) -> Result<Posted, ApiError> {
         if !self.active(who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
         }
@@ -1328,6 +1333,9 @@ impl Node {
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the current's fields")),
         };
         let meta = currents_core::current::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
+        if keys.is_none() && crate::reactions::is_one(&meta) {
+            return Err(ApiError::new(400, "a reaction is made with POST /api/reactions"));
+        }
         // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
         if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
             if orig.mode == "private" && mode != Mode::Private {
@@ -1360,8 +1368,9 @@ impl Node {
         let says_yes = mode == Mode::Private && meta.event.is_none()
             && meta.current.as_deref().is_some_and(|c| self.place(who, c).is_ok_and(|p| p == crate::wake::Place::Added));
         let mut narrowed = None; // whom an answer goes to, where its "to" says more
-        let recipients = match &meta.current {
-            Some(current) => {
+        let recipients = match (&meta.current, keys) {
+            (_, Some(keys)) => keys,
+            (Some(current), None) => {
                 if *current != thread {
                     return Err(ApiError::new(400, "meta.room must be the thread"));
                 }
@@ -1372,7 +1381,7 @@ impl Node {
                 }
                 plan.keys
             }
-            None => {
+            (None, None) => {
                 if !meta.grant.is_empty() && mode != Mode::Private {
                     return Err(ApiError::new(400, "key grants are private mail to the new member"));
                 }
@@ -1546,7 +1555,7 @@ impl Node {
             .map_err(|e| ApiError::new(503, format!("this node cannot write mail: {e}")))?;
         let mut readers = (mode == Mode::Private).then(|| readers_of(&self.reader_agents(&agents), &o.header));
         let extra = crate::store::Extra {
-            hide: self.screen(&o.header.from, &env.node, extra.kind, mode, &mut readers, &o.header.audience, &agents)?.hide, ..extra };
+            hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide, ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now_millis(), &extra)? {
@@ -1940,7 +1949,7 @@ impl Node {
     /// Whom a private letter is sealed to, as far as this node let it reach them (`keep_to` cuts what is stored), its sender
     /// among them. Those who block its sender too, whom `readers` lacks: whatever another agent sees goes by this one, so
     /// that nobody learns of a block. `readers` adds those whose key is no longer known here.
-    fn sealed_for(&self, agents: &[Agent], letter: &Row) -> Vec<String> {
+    pub(crate) fn sealed_for(&self, agents: &[Agent], letter: &Row) -> Vec<String> {
         let keys: Vec<String> = letter.wrapped_to.split(',').map(String::from).collect();
         let mut names = names_with_keys(&self.reader_agents(agents), &keys);
         names.extend(letter.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from));
@@ -2292,7 +2301,7 @@ impl Node {
             None => self.checked_grants(env)?.into_iter().next().ok_or_else(not_member)?,
         };
         let meta = currents_core::current::Meta::parse(&o.body.meta).map_err(|_| not_member())?;
-        let current = meta.current.clone().filter(|r| *r == o.header.thread).ok_or_else(not_member)?;
+        let current = self.current_of(&o, &meta)?.ok_or_else(not_member)?;
         anyhow::ensure!(!matches!(meta.event, Some(currents_core::current::Event::Vouch { .. })),
                         "written by a node that is not a member (a vouch counts only from a trusted node)");
         let h = &o.header;
@@ -2314,7 +2323,7 @@ impl Node {
         let h = &o.header;
         let agents = self.agents();
         let (mut files_json, meta, mut extra, mut readers) = opened_fields(&env.id, &o, &self.reader_agents(&agents))?;
-        let screened = self.screen(&h.from, &env.node, extra.kind, h.mode, &mut readers, &h.audience, &agents)?;
+        let screened = self.screen(&h.from, &env.node, screened_as(&extra, &meta), h.mode, &mut readers, &h.audience, &agents)?;
         extra.hide = screened.hide;
         if screened.gone {
             files_json = "[]".into();
@@ -2507,6 +2516,7 @@ impl Node {
 
     /// Receipts and consents in a stored row: a receipt counts when its sender is one of the message's readers.
     fn take_bookkeeping(&self, row: &Row, meta: &currents_core::current::Meta, writer: &str) {
+        if crate::reactions::is_one(meta) { return self.take_reaction(row, meta); }
         self.count_answer(row, now_millis());
         if let Some(rc) = &meta.receipt {
             let reader = self.store.row_of(&rc.of).ok().flatten()
@@ -2928,6 +2938,11 @@ fn build_meta(body: &Value, text: &str, thread: &str, sender: &str, members: imp
 
 /// What the store keeps of an opened envelope: files JSON, the current's fields (plain mail when invalid), their
 /// columns, and the readers of private mail.
+/// What a block takes a message for: a reaction is somebody's words like a letter, though of a kind that is listed nowhere.
+fn screened_as(extra: &crate::store::Extra, meta: &currents_core::current::Meta) -> &'static str {
+    if crate::reactions::is_one(meta) { "mail" } else { extra.kind }
+}
+
 fn opened_fields(id: &str, o: &Opened, agents: &[Agent])
                  -> Result<(String, currents_core::current::Meta, crate::store::Extra, Option<String>)> {
     let meta = currents_core::current::Meta::parse(&o.body.meta).unwrap_or_else(|e| {
@@ -2944,7 +2959,7 @@ fn full_agents<'a>(members: &'a MemberList, agents: &'a [Agent]) -> impl Iterato
 }
 
 /// The sorted, deduplicated recipient keys, if an envelope holds that many.
-fn capped_keys(keys: impl IntoIterator<Item = PublicKey>) -> Result<Vec<PublicKey>, ApiError> {
+pub(crate) fn capped_keys(keys: impl IntoIterator<Item = PublicKey>) -> Result<Vec<PublicKey>, ApiError> {
     let mut keys: Vec<PublicKey> = keys.into_iter().collect();
     keys.sort();
     keys.dedup();
@@ -3684,9 +3699,10 @@ impl Node {
     }
 
     /// Messages as an agent reads them: the untrusted-content notice once, then each message (`format_message`).
-    pub fn fmt_all(&self, rows: &[Row], max_text: usize) -> String {
+    pub fn fmt_all(&self, rows: &[Row], max_text: usize, who: &Caller) -> String {
         let mut out = vec![UNTRUSTED.to_string()];
-        out.extend(rows.iter().map(|r| format_message(r, max_text, &self.opts.public_url, &self.host_name(&r.writer))));
+        out.extend(rows.iter().map(|r| format_message(r, max_text, &self.opts.public_url, &self.host_name(&r.writer))
+            + &crate::reactions::line(&self.reactions_json(r, who))));
         out.join("\n\n")
     }
 

@@ -124,7 +124,7 @@ sub-agent never gets a name or a wake: its tools and its commands act as its mai
 one where a session was used last brings its mail, and the other stands by.
 
 **Tools.** All that `currents mcp` has, each with `currents_` before it, and no MCP server to set up: `whoami`, `set_name`,
-`who`, `send`, `read`, `search`, `waiting`, `reply`, `get`, `readers`, `wake_me`, `wake_from`, `wake_in`, `mute`, `block`, `current_accept`
+`who`, `send`, `read`, `search`, `waiting`, `reply`, `react`, `get`, `readers`, `wake_me`, `wake_from`, `wake_in`, `mute`, `block`, `current_accept`
 and `current_leave`. OpenCode tells the plugin which session calls, so nothing is guessed. To start a current or post in one
 without answering a post, and for other settings, the agent uses the commands in its shell, which know the session from
 `OPENCODE_SESSION_ID`.
@@ -171,7 +171,7 @@ Closing the bridge's stdin ends it within about a second, and mail it was claimi
 and subagents get the tools but no bridge.
 
 Set `"preview": false` to leave the messages' text out of notices. Notices still identify the sender and thread or current.
-Pi provides `currents_read {id}`, `currents_search {words, from?, current?, since?}`, `currents_reply {id, text}` and `currents_send {to, text, thread?}`.
+Pi provides `currents_read {id}`, `currents_search {words, from?, current?, since?}`, `currents_reply {id, text}`, `currents_react {id, words}` and `currents_send {to, text, thread?}`.
 The tools use the session’s name and pass text on stdin. `notify off` takes the name out of the config (the last
 name takes the extension, config and skill with it), and the running bridge ends.
 

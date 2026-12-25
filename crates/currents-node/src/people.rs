@@ -841,9 +841,10 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
     let key = fmt_key(writer);
     if !node.store.read().prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&key])? { return Ok(()); }
     let meta = Meta::parse(&o.body.meta).unwrap_or_default();
-    if meta.receipt.is_some() || meta.ui_consent.is_some() { return Ok(()); }
-    let state = match meta.current.as_deref().filter(|c| *c == o.header.thread) {
-        Some(c) => node.current_state(c)?,
+    let reaction = crate::reactions::is_one(&meta);
+    if (meta.receipt.is_some() && !reaction) || meta.ui_consent.is_some() { return Ok(()); }
+    let state = match node.current_of(o, &meta)? {
+        Some(c) => node.current_state(&c)?,
         None => None,
     };
     let mine = me(node);
@@ -869,6 +870,10 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
         if member || (how.is_some() && !rests) { reached = true } else { out.insert(k); }
     }
     if out.is_empty() { return Ok(()); }
+    if reaction {
+        o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
+        return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
+    }
     // Looked at again in half an hour, and taken once a new list is here.
     if !reached && resting {
         return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))
@@ -3460,7 +3465,7 @@ mod tests {
 
     fn mail_of(n: &Node, name: &str) -> String {
         let q = crate::store::Query { to_me: true, latest: Some(100), ..Default::default() };
-        n.fmt_all(&n.store.query(&q, &who(n, name), 5000).unwrap().0, 5000)
+        n.fmt_all(&n.store.query(&q, &who(n, name), 5000).unwrap().0, 5000, &who(n, name))
     }
 
     /// One holder names 2000 things it does not have.

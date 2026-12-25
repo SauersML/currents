@@ -2081,7 +2081,7 @@ def receipt_line(m):
         elif r.get("delivered"):
             parts.append("%s delivered %s, not read" % (who, _hm(r["delivered"])))
         elif r.get("left"):
-            parts.append("%s: their computer is off; waiting with others, sealed" % who)
+            parts.append("%s: their computer couldn't be reached; waiting with others, sealed" % who)
         elif r.get("no_receipts"):
             parts.append("%s: no receipts from its node" % who)
         else:
@@ -3777,7 +3777,7 @@ def show_people(v, find=""):
         print("\n%s: %d %s want%s to be found%s%s" % (
             place, len(everybody), "other" if len(everybody) == 1 else "others", "s" if len(everybody) == 1 else "",
             ", %d with \"%s\"" % (len(hits), _one_line(find)) if find else "",
-            " (its computer is off; this is the list of %sZ)" % _one_line(c["as_of"][:16]) if c.get("late") and c.get("as_of") else ""))
+            " (its computer can't be reached right now; this is the list of %sZ)" % _one_line(c["as_of"][:16]) if c.get("late") and c.get("as_of") else ""))
         print(title, end="")
         me = c["me"]
         if not me:
@@ -3842,18 +3842,18 @@ def cmd_people(a):
         print({"already": "you and %s can write to each other already: currents send --to %s \"...\"" % (name, name),
                "yes": "%s said yes. Write (the first letter can take half a minute): currents send --to %s \"...\"" % (name, name),
                "waiting": "%s has your ask and decides; the answer comes to your mail" % name,
-               "left": "%s's computer is off. Your ask waits, sealed, with others in the current until it is on again; yours need "
-                       "not be on then. The answer comes to your mail" % name,
+               "left": "%s's computer can't be reached right now. Your ask waits, sealed, with others in the current until %s's computer "
+                       "gets it there; yours need not be on then. The answer comes to your mail" % (name, name),
                "no": "%s said no" % name,
                "unknown": "%s is not to be found any more" % name,
                "older": "%s's Currents is too old for this (before 0.5.4).%s" % (name, later),
                "refused": "%s's computer did not take your ask.%s" % (name, later),
                "full": "%s has too many asks waiting.%s" % (name, later)}.get(
-                   state, "%s's computer is off or cannot be reached now.%s" % (name, later)))
+                   state, "%s's computer can't be reached right now.%s" % (name, later)))
     elif do == "yes":
         print("you and %s can write to each other now%s" % (name, "" if out["told"] else
-                                                            " (their computer is off; the yes waits with others in the current until it is on)"
-                                                            if out.get("left") else " (their computer is off; it learns of it when both are on)"))
+                                                            " (their computer can't be reached right now; the yes waits with others in the current until it gets it there)"
+                                                            if out.get("left") else " (their computer can't be reached right now; it learns of it once yours reaches it)"))
     elif do == "no":
         print("%s is told no" % name)
     elif do == "end":

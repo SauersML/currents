@@ -2576,8 +2576,8 @@ impl Node {
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
             let how = if crate::people::carry::is_left(self, &row, &off) {
-                "That computer is off. The message waits, sealed, with others in a current you share and arrives when that \
-                 computer is on; yours need not be on then. It waits there for 14 days"
+                "That computer can't be reached right now. The message waits, sealed, with others in a current you share until that \
+                 computer gets it there; yours need not be on then. It waits there for 14 days"
             } else {
                 "That node has not taken it: it may be down or unreachable. The message stays queued and goes \
                  out when the node is back"

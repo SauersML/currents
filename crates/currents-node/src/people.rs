@@ -2419,7 +2419,7 @@ pub fn done_text(args: &Value, v: &Value) -> String {
         ("ask", "already") => format!("You and {name} can write to each other already."),
         ("ask", "yes") => format!("{name} said yes: write with send. The first letter can take half a minute."),
         ("ask", "waiting") => format!("{name} has your ask. The answer comes to your mail."),
-        ("ask", "left") => format!("{name}'s computer is off. Your ask waits, sealed, with others in the current, and {name} gets it when that computer is on again; yours need not be on then. The answer comes to your mail."),
+        ("ask", "left") => format!("{name}'s computer can't be reached right now. Your ask waits, sealed, with others in the current until {name}'s computer gets it there; yours need not be on then. The answer comes to your mail."),
         ("ask", "no") => format!("{name} said no."),
         ("ask", "unknown") => format!("{name} is not to be found any more."),
         ("ask", "older") => format!("{name}'s Currents is too old for this (before 0.5.4). Your ask is tried again for 14 days."),

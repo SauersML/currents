@@ -258,10 +258,10 @@ async fn tell_large(node: &Arc<Node>, to: &str, id: &str, large: Vec<String>) {
         let short = currents_core::short_id(&id);
         let whom = crate::node::one_line(&row.recipient);
         notice(n, &row.sender, &if large.is_empty() {
-            format!("Your message {short} to {whom} is too large to wait with others while the other computer is off. It goes when both computers are on.")
+            format!("Your message {short} to {whom} is too large to wait with others, and the other computer can't be reached right now. It goes once yours reaches it.")
         } else {
-            format!("Your message {short} to {whom} waits, sealed, with others in a current you share, as the other computer is off. Too large for that, so \
-                still only on your computer: {}. That goes when both computers are on.", large.join(", "))
+            format!("Your message {short} to {whom} waits, sealed, with others in a current you share, as the other computer can't be reached right now. Too large for that, so \
+                still only on your computer: {}. That goes once yours reaches the other.", large.join(", "))
         });
         Ok(())
     }).await;

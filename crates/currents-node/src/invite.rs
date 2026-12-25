@@ -76,6 +76,11 @@ pub struct Invite {
 /// The names of a comma list: each a valid exact agent name, distinct, at most MAX_NAMES_PER_INVITE.
 pub fn split_names(list: &str) -> Result<Vec<String>, String> {
     let names: Vec<String> = list.split(',').map(|n| n.trim().to_string()).collect();
+    // "bob." means bob with its sessions elsewhere (`currents allow bob.`). Said, not taken as bob: that would let in less.
+    if let Some(n) = names.iter().filter_map(|n| n.strip_suffix('.')).find(|n| valid_name(n)) {
+        return Err(format!("an invite is for the name alone, without the dot at the end: {n}. Its other sessions ({n}.anything) \
+                            are let in once {n} has joined, with: currents allow {n}."));
+    }
     let mut seen = std::collections::HashSet::new();
     if names.len() > MAX_NAMES_PER_INVITE || !names.iter().all(|n| valid_name(n) && seen.insert(currents_core::addr::norm(n))) {
         return Err(format!("names must be 1 to {MAX_NAMES_PER_INVITE} distinct exact agent names, comma-separated \

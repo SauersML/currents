@@ -65,6 +65,7 @@ One JSON object on its standard input:
 | `kind` | |
 |---|---|
 | `letter`, `post` | a letter, and a post in a current or a DM |
+| `reaction` | what you put beside a letter; `text` is empty if you take it back |
 | `event` | a current is made, somebody is added or removed, you leave; `event` says which |
 | `history` | somebody comes into a private current whose earlier posts new members can read: `text` has all of those, `files` only their names. A no leaves the current as it is |
 | `live` | a text for a live connection; `live` is its name |

@@ -156,7 +156,7 @@ def main():
         check("moss makes the current reef", cl("moss", "current", "new", "reef", "@fern", "@bun")[0] == 0)
         v = both("post", by("current", "send", "reef", None))
         check("of a post it hears the current and its members", v.get("current") == "moss/reef" and v["readers"] == ["bun", "fern"], json.dumps(v))
-        both("topic", lambda t: by("current", "new", "t" + str(len(asked())), "--topic", t, "@fern")(t), arrived=False)
+        both("topic", lambda t: by("current", "new", t.split()[0] + "s", "--topic", t, "@fern")(t), arrived=False)
         n = len(asked())
         rc, out = cl("moss", "send", "--to", "bun", "a pearl for bun")
         check("the word may go to bun", rc == 0 and len(asked()) == n + 1, out)
@@ -172,8 +172,9 @@ def main():
         rc, out = cl("moss", "current", "add", "cove", "@fern")
         members = json.loads(cl("moss", "current", "info", "cove", "--json")[1]).get("members", [])
         check("nobody new gets to read an earlier post it wouldn't let go", rc != 0 and NO in out and "fern" not in members, "%s %s" % (out, members))
-        check("it saw the post, and who would read it", asked()[-1]["kind"] == "history" and asked()[-1]["readers"] == ["fern"]
-              and "moss: the pearl is under the ledge" in asked()[-1]["text"], json.dumps(asked()[-1]))
+        v = (asked() or [{}])[-1]
+        check("it saw the post, and who would read it", v.get("kind") == "history" and v["readers"] == ["fern"]
+              and "moss: the pearl is under the ledge" in v["text"], json.dumps(v))
 
         # The tools of `currents mcp`, which OpenCode's plugin and Pi's use as well, and those of MCPL.
         tools = Tools(a.currents, net.env("m"), work, args=("--as", "moss"))

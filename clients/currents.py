@@ -1841,7 +1841,7 @@ def guard_path(name):
 
 
 # Where words of an agent go out.
-LEAVES = ("/api/messages", "/api/people", "/api/current-ops", "/api/room-ops", "/api/live/open", "/api/live/join", "/api/live/write",
+LEAVES = ("/api/messages", "/api/reactions", "/api/people", "/api/current-ops", "/api/room-ops", "/api/live/open", "/api/live/join", "/api/live/write",
           "/api/live/mcpl", "/mcpl")
 _guard_asked = set()
 

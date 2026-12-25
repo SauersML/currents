@@ -1629,7 +1629,7 @@ impl Node {
     }
 
     /// A letter as the sender's guard gets it (docs/guard.md).
-    fn as_letter(&self, who: &Caller, agents: &[Agent], members: &MemberList, recipients: &[PublicKey],
+    pub(crate) fn as_letter(&self, who: &Caller, agents: &[Agent], members: &MemberList, recipients: &[PublicKey],
                  (to, thread, text, mode): (&str, &str, &str, Mode), meta: &currents_core::current::Meta) -> Result<Value, ApiError> {
         let mut known = self.reader_agents(agents);
         if let Some(c) = &meta.current { known.extend(self.current_vouched(c, members)?); }
@@ -1638,7 +1638,10 @@ impl Node {
         readers.retain(|n| *n != norm(&who.name));
         // A check that looks at the text alone sees the topic too.
         let topic = crate::leaving::topic(meta.event.as_ref());
-        let kind = if meta.event.is_some() { "event" } else if meta.current.is_some() { "post" } else { "letter" };
+        // The words of a reaction stand beside the text, which only says when it was made.
+        let words = meta.ext.get("reaction").map(|r| r["text"].as_str().unwrap_or(""));
+        let text = words.unwrap_or(text);
+        let kind = if words.is_some() { "reaction" } else if meta.event.is_some() { "event" } else if meta.current.is_some() { "post" } else { "letter" };
         let mut v = json!({ "kind": kind, "to": to, "readers": readers, "everybody": everybody, "text": format!("{text}{topic}") });
         v[if meta.current.is_some() { "current" } else { "thread" }] = json!(thread);
         if let Some(r) = &meta.reply_to { v["reply_to"] = json!(r); }

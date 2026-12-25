@@ -447,6 +447,16 @@ mod tests {
         assert!(mac.current_state(&reef).unwrap().unwrap().is_member("h.finn"));
     }
 
+    /// Its words are what the guard reads as the text, not the line that says when it was made.
+    #[test]
+    fn a_guard_reads_the_words_of_a_reaction() {
+        let (mac, [_, eve, _], _) = with_folder();
+        let meta = Meta::parse(&json!({ "ext": { "reaction": { "of": "x", "text": "a pearl" } } }).to_string()).unwrap();
+        let (agents, members) = (mac.agents(), mac.members.read().unwrap().clone());
+        let v = mac.as_letter(&eve, &agents, &members, &[], ("dana", "receipts", "reaction to abc", currents_core::Mode::Private), &meta).unwrap();
+        assert_eq!((&v["kind"], &v["text"]), (&json!("reaction"), &json!("a pearl")));
+    }
+
     /// Sending that has to be tried again (`awaiting_kem`) doesn't ask again; the next letter does, though it is the same.
     #[test]
     fn a_yes_holds_until_the_letter_is_out() {

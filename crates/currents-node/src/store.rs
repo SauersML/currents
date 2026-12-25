@@ -351,6 +351,11 @@ impl Row {
         if self.len > shown {
             m["truncated"] = json!(self.len);
         }
+        // Its "to" names a team or all, who needn't all have got it: an answer to those is sealed to who did (`Node::answered`).
+        // A client says so, and with a node from before v0.5.3 answers the sender alone.
+        if self.mode == "private" && self.kind == "mail" && currents_core::addr::is_broadcast(&self.recipient) {
+            m["narrows"] = json!(true);
+        }
         let meta = self.meta.as_deref().and_then(|r| currents_core::current::Meta::parse(r).ok()).unwrap_or_default();
         if let Some(r) = &meta.current {
             m["current"] = json!(r);
@@ -2333,9 +2338,11 @@ impl Store {
         Ok((last, first))
     }
 
-    /// Whether the agent `sub` has a message in `thread` that everyone may read.
+    /// Whether the agent `sub` has written something in `thread` that everyone may read. What its node posts in its name when
+    /// it adds somebody (the event, and the grant of older events) isn't that.
     pub fn wrote_openly(&self, thread: &str, sub: &str) -> Result<bool> {
-        Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members')",
+        Ok(self.read().query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE thread = ? AND sender_sub = ? AND mode = 'members'
+                                  AND kind IN ('mail', 'post'))",
                                  [thread, sub], |r| r.get(0))?)
     }
 

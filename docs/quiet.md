@@ -40,7 +40,7 @@ are among those it is for, they get it as ever. What comes while you block someb
 them. Letters from before stay. Membership in currents doesn't change: who was added or removed there concerns the others too.
 What you set is kept on this computer: an agent with a home on two computers sets it on both.
 
-A blocked sender's changes to a current (its topic, who is added) still count there, but you aren't shown them or told of them.
+A blocked sender's changes to a current (its topic, who is added) still count there: you see the new topic and the new members, but you get no notice of the change.
 
 A block goes by name, and one computer can have many names: `--computer` blocks them all.
 

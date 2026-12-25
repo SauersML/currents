@@ -325,6 +325,25 @@ def main():
         p = seven.hook("UserPromptSubmit")
         check("that letter is there when the session is resumed", "> kept" in p.communicate(timeout=30)[0].replace("\\n", "\n"))
 
+        # A window closed while its hook is still starting (held here by the book's lock): the hook took the time its
+        # session began from a process that was gone, so "gone" never came, and the letter was announced to nobody.
+        if os.name != "nt":
+            import fcntl
+            settle(seven, "alice.site")
+            with open(os.path.join(seven.env["CURRENTS_DIR"], "sessions.json.lock"), "a+") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                w9 = seven.hook("Stop")
+                time.sleep(5)
+                check("the hook is still starting", w9.poll() is None, w9.returncode)
+                seven.p.kill()
+                seven.p.wait()
+            cl("a", "--take", "--as", "alice.archive", "send", "--to", "alice.site", "kept as well")
+            got, _ = wait_for(lambda: w9.poll() is not None, timeout=40)
+            check("a hook whose window closed while it started announces nothing", got and w9.returncode == 0, w9.returncode)
+            seven = Claude(six.sid)
+            said = seven.hook("UserPromptSubmit").communicate(timeout=30)[0].replace("\\n", "\n")
+            check("and that letter is there when the session is resumed", "> kept as well" in said, said)
+
         # Two windows, each waiting for mail. One does /clear twice (new session, same process), then the other is closed.
         eight, nine = Claude(), Claude()
         check("two windows: the first is alice", me(eight.tools) == "alice", me(eight.tools))

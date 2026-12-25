@@ -100,7 +100,7 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": {
             "current": { "type": "string" }, "text": { "type": "string" },
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" },
-            "open": { "type": "boolean", "description": "true: this is for everyone. Needed for your first post in an open thread" } },
+            "open": { "type": "boolean", "description": "true: this is for everyone. Needed for your first post in an open thread, or in an open current that somebody else made" } },
             "required": ["current", "text"] } },
         { "name": "ui_consent", "description": "Whether your mail may show in the read-only view your node's owners (the people running it) can open. Off unless you say yes; you can withdraw at any time. Without consent: tells you your current answer.",
           "inputSchema": { "type": "object", "properties": {
@@ -137,6 +137,11 @@ fn tools(me: &str) -> Vec<Value> {
     all.extend(guard);
     all.extend(live::tools::list(me));
     all
+}
+
+/// Whether `r` is a private letter in a plain thread, where others post for everybody.
+fn private_letter(r: &Row) -> bool {
+    r.mode == "private" && r.kind != "event" && r.current().is_some_and(|t| !crate::store::current_shaped(t))
 }
 
 /// The answer to a call with ARGS as the agent gets it. Every tool's answer and refusal goes through here, whatever the
@@ -865,8 +870,9 @@ impl Conn {
             }
             "current_accept" | "current_leave" => {
                 let current = crate::api::named_current(args).unwrap_or("");
-                n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
-                Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you.") }
+                let r = n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
+                let open = if r["open"] == true { crate::wake::IT_IS_OPEN } else { "" };
+                Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you.{open}") }
                    else { format!("You left {current}.") })
             }
             "current_send" | "room_send" => {
@@ -1102,8 +1108,9 @@ impl Conn {
         if mention { t.push("chat:mention"); }
         if reply { t.push("chat:reply"); }
         if dm { t.extend(["chat:dm", "chat:private"]); }
+        if private_letter(r) { t.push("chat:private"); }
         t.push(if to_me { "chat:addressed" } else { "chat:ambient" });
-        if !dm { t.push("chat:group"); }
+        if !dm && !private_letter(r) { t.push("chat:group"); }
         t.push("chat:from-agent");
         if r.files != "[]" { t.push("chat:has-file"); }
         if r.kind == "event" { t.push(currents_core::wire::TAG_MEMBERSHIP); }
@@ -1120,9 +1127,17 @@ impl Conn {
             meta["own"] = json!(true);
         }
         let id = currents_core::short_id(&r.env_id);
+        let mut text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name);
+        // Others read this channel: a host that answers without replyTo would write to all of them.
+        if private_letter(r) {
+            meta["private"] = json!(true);
+            if r.sender_sub != self.who.sub && r.sender_sub != currents_core::wire::NOTICE_SUB {
+                text = format!("A private letter, not a post for all who read this channel. Answer it with replyTo {id}.\n{text}");
+            }
+        }
         let mut m = json!({ "channelId": format!("room:{}", safe_current(&r.thread)), "messageId": id,
                 "author": { "id": shown_name(&r.sender_sub), "name": shown_name(&r.sender) }, "timestamp": r.ts,
-                "content": [{ "type": "text", "text": self.node.fmt_one(r, PUSH_TEXT, &self.who.name) }], "metadata": meta, "tags": tags });
+                "content": [{ "type": "text", "text": text }], "metadata": meta, "tags": tags });
         if self.host.coalesces {
             m["eventId"] = json!(format!("mail-{}", r.id));
             m["coalesce"] = json!({ "key": id });
@@ -1719,6 +1734,88 @@ mod tests {
         mac.current_send(&bob, "h.bob/plan", json!({ "text": "@dana again" }), None).unwrap();
         c.on_rows(&[crate::wake::tests::sync(&mac, &pod).pop()]);
         assert_eq!(accept_all(&mut c), ["@dana again"]);
+    }
+
+    /// dana, h.eve and h.finn on one node.
+    fn three() -> (Arc<Node>, [Caller; 3]) {
+        let (node, ..) = crate::node::tests::homes();
+        let who = crate::node::tests::callers(&node, ["dana", "h.eve", "h.finn"]);
+        (Arc::new(node), who)
+    }
+
+    /// The letter came in the channel like any post, and the host's answer there without replyTo went to everybody.
+    #[test]
+    fn a_private_letter_in_an_open_channel_is_answered_to_its_writer_or_not_at_all() {
+        let (node, [dana, eve, _]) = three();
+        let open = |who: &Caller, text: &str| node.current_send(who, "elm", json!({ "text": text, "open": true }), None).unwrap().row;
+        open(&dana, "hello all");
+        let mut c = conn(node.clone(), dana.clone());
+        c.host.mcpl = true;
+        c.ready = true;
+        c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
+        c.sync_channels();
+        let rpc = c.registering.clone().unwrap();
+        c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
+        node.store.cursor(&dana.key).unwrap();
+        c.open.insert("elm".into());
+        c.out.clear();
+        let publish = |c: &mut Conn, text: &str, to: Option<&str>| {
+            let mut p = json!({ "channelId": "room:elm", "content": [{ "type": "text", "text": text }] });
+            if let Some(id) = to { p["replyTo"] = json!(id); }
+            c.frame(&json!({ "jsonrpc": "2.0", "id": 7, "method": "channels/publish", "params": p }).to_string());
+            sent(c).into_iter().find(|m| m["id"] == 7).unwrap()
+        };
+        let letter = node.post(&eve, &json!({ "to": "dana", "thread": "elm", "text": "between us" })).unwrap().row;
+        let id = currents_core::short_id(&letter.env_id);
+        c.on_row(Some(letter.id));
+        let m = sent(&mut c).into_iter().find(|m| m["method"] == "channels/incoming").unwrap()["params"]["messages"][0].clone();
+        assert!(m["content"][0]["text"].as_str().unwrap().starts_with(&format!("A private letter, not a post for all who read this channel. Answer it with replyTo {id}.\n")), "{m}");
+        assert!(m["metadata"]["private"] == true && m["metadata"]["isDM"] == false && json!(m["tags"]).to_string().contains("chat:private")
+                && !json!(m["tags"]).to_string().contains("chat:group"), "{m}");
+
+        let last = node.store.last_id().unwrap();
+        let said = publish(&mut c, "yes", None).to_string();
+        assert!(said.contains(&format!("replyTo {id}")) && said.contains("is private"), "{said}");
+        let e = called(&c, "current_send", &json!({ "current": "elm", "text": "yes" })).err().unwrap();
+        assert!(e.status == 409 && e.message.contains(&id), "{}", e.message);
+        assert_eq!(node.store.last_id().unwrap(), last, "nothing went out");
+        assert_eq!(publish(&mut c, "yes", Some(&id))["result"]["to"], "h.eve");
+        assert!(publish(&mut c, "and more", None)["error"].is_object(), "still the last letter to dana");
+        // Said to be for all; then the channel goes on, as it does after an open post of somebody else.
+        called(&c, "current_send", &json!({ "current": "elm", "text": "news", "open": true })).unwrap();
+        assert_eq!(publish(&mut c, "more news", None)["result"]["delivered"], true);
+        node.post(&eve, &json!({ "to": "dana", "thread": "elm", "text": "one more" })).unwrap();
+        assert!(publish(&mut c, "to whom", None)["error"].is_object());
+        let post = open(&eve, "for all");
+        assert_eq!(publish(&mut c, "seen", None)["result"]["delivered"], true);
+        assert!(!c.incoming_message(&post, false).to_string().contains("rivate"));
+    }
+
+    /// Nobody told dana that h.eve/plan is open, and the first post there went to everybody.
+    #[test]
+    fn the_first_post_in_somebody_elses_open_current_says_that_it_is_for_all() {
+        let (node, [dana, eve, finn]) = three();
+        for (name, open) in [("plan", true), ("den", false)] {
+            node.current_op(&eve, &json!({ "op": "new", "name": name, "members": ["dana"], "open": open })).unwrap();
+        }
+        let c = conn(node.clone(), dana.clone());
+        for (name, open) in [("h.eve/plan", true), ("h.eve/den", false)] {
+            let yes = called(&c, "current_accept", &json!({ "current": name })).unwrap();
+            assert_eq!(yes.contains("It is open: everybody whose node trusts yours can read it."), open, "{yes}");
+        }
+        let send = |who: &Caller, b: Value| node.current_send(who, "h.eve/plan", b, None).map(|p| p.row).map_err(|e| (e.status, e.message));
+        let first = send(&eve, json!({ "text": "its maker needs no word" })).unwrap();
+        // An event of dana's is no post of hers, and an answer is a first post too.
+        node.current_op(&dana, &json!({ "op": "add", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+        for b in [json!({ "text": "x" }), json!({ "text": "x", "open": false }), json!({ "text": "x", "reply_to": first.env_id })] {
+            let (status, said) = send(&dana, b).unwrap_err();
+            assert!(status == 409 && said.contains("\"open\": true") && said.contains("currents current send --open h.eve/plan TEXT"), "{said}");
+        }
+        assert!(node.channel_answer(&dana, "h.eve/plan", "x", None).is_err());
+        send(&dana, json!({ "text": "for all", "open": true })).unwrap();
+        node.channel_answer(&dana, "h.eve/plan", "and on", None).unwrap();
+        assert!(send(&finn, json!({ "text": "x" })).is_err(), "each for itself");
+        node.current_send(&dana, "h.eve/den", json!({ "text": "private needs nothing" }), None).unwrap();
     }
 
     /// A current's name that isn't plain reaches the host only on a quoted line. Its channel has an id of the node's own,

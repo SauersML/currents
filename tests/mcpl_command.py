@@ -43,7 +43,8 @@ def main():
         sent = ask(p, 2, "tools/call", {"name": "send", "arguments": {
             "to": "all", "thread": "t", "mode": "members", "text": text}})
         check("a long message goes through whole", not sent.get("isError")
-              and text in net.client("n", "--as", "pebble", "read", "--latest", "1")[1], str(sent)[:300])
+              and text in net.client("n", "--as", "pebble", "read", "--thread", "t", "--latest", "1")[1],  # the node's welcome may come after it
+              str(sent)[:300])
         p.stdin.close()
         check("it ends when the host closes stdin", p.wait(20) == 0, p.returncode)
         p = start()

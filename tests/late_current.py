@@ -91,7 +91,7 @@ def main():
         got, t = wait_for(folded, timeout=60)
         check("south folds the events from before it was trusted (alice made it, bob is in it)", got,
               "%.1fs" % t if got else info("s.carol"))
-        rc, out = cl("s.carol", "current", "send", current, "carol right after her add")
+        rc, out = cl("s.carol", "current", "send", "--open", current, "carol right after her add")
         check("carol posts right after her add", rc == 0, out[-200:])
 
         # East: added before the hub trusts it, so no envelope east can open names the current (the stuck case).
@@ -117,7 +117,7 @@ def main():
         # Everyone posts; everyone reads the others.
         posts = {"n.bob": "hello from the north", "s.carol": "hello from the south", "e.dave": "hello from the east"}
         for agent, text in posts.items():
-            rc, out = cl(agent, "current", "send", current, text)
+            rc, out = cl(agent, "current", "send", "--open", current, text)
             check("%s posts" % agent, rc == 0, out[-200:])
         for agent in posts:
             for other, text in posts.items():

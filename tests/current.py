@@ -487,6 +487,8 @@ def issue12_checks(cl, js, req, api, token, bg, orig):
     w = bg("alice", "watch", "--mine", "--until", "--name", "order", "--from-now")
     time.sleep(2)
     rc, out = cl("ops.bob", "reply", a["id"], "C answers A")
+    check("the first word in somebody's open current is refused without --open", rc != 0 and "reply --open" in out, out[-400:])
+    rc, out = cl("ops.bob", "reply", "--open", a["id"], "C answers A")
     try:
         wout, _ = w.communicate(timeout=30)
         check("a reply to an old message wakes its author on arrival", w.returncode == 0 and "C answers A" in wout, wout[-160:])

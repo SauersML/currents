@@ -83,8 +83,9 @@ mod tests {
         let said = taken(addr);
         assert!(said.contains(&format!("port {} is taken by ", addr.port())) && said.contains("--api 127.0.0.1:PORT"), "{said}");
         assert!(!said.contains("a Currents node"), "{said}");
-        // Every system CI runs on has the tool for it.
-        assert!(said.contains(&format!("(process {})", std::process::id())), "{said}");
+        // Every system CI runs on has the tool for it. On a busy one it can take longer than `output` waits.
+        let me = format!("(process {})", std::process::id());
+        assert!(said.contains(&me) || (0..9).any(|_| taken(addr).contains(&me)), "{said}");
     }
 
     #[test]

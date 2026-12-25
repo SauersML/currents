@@ -514,7 +514,7 @@ mod tests {
         n.mac.new_current(&n.moss, "town", &["dana".into(), "h.heron".into()], "", true).unwrap();
         sync(&n.mac, &n.pod);
         let post = |current: &str, text: &str| {
-            let p = n.pod.current_send(&n.dana, current, json!({ "text": text }), None).unwrap();
+            let p = n.pod.current_send(&n.dana, current, json!({ "text": text, "open": true }), None).unwrap();
             give(&n.pod, &n.mac, &p).unwrap();
             p
         };

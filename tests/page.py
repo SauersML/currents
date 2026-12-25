@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Who gets what a person writes in the browser view (`currents ui --post`): moss reads there, and fern, a guest who joined
+with an invite, has written private letters to moss. An answer goes to fern alone and arrives; to everybody goes only what
+moss chose for everybody.
+
+  python3 tests/page.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+
+The page runs in Chrome without a window (CURRENTS_CHROME names another one). Where there is none, only the node's part is
+tested, and it says so. With SHOTS=DIR it leaves pictures there.
+"""
+import base64
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+from current import ui_req
+from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
+
+CHROMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+           "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+
+
+def find_chrome():
+    if os.name == "nt":
+        return None  # no pipes to a program there
+    named = os.environ.get("CURRENTS_CHROME")
+    return named or next((p for p in map(shutil.which, CHROMES) if p), None)
+
+
+class Chrome:
+    """A Chrome without a window, with a profile of its own, that reaches nothing but this computer. It is told what to do
+    over two pipes (its file numbers 3 and 4), one JSON object after the other, each followed by a zero byte."""
+
+    def __init__(self, exe, folder):
+        (theirs_in, self.out), (self.back, theirs_out) = os.pipe(), os.pipe()
+        # The shell puts the pipes where Chrome looks for them: Python can only hand them on under their own numbers.
+        words = [exe, "--headless=new", "--remote-debugging-pipe", "--user-data-dir=" + folder, "--no-first-run",
+                 "--no-default-browser-check", "--use-mock-keychain", "--password-store=basic", "--disable-background-networking",
+                 "--disable-component-update", "--disable-sync", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+                 "--window-size=1200,900"] + (["--no-sandbox"] if sys.platform == "linux" else []) + ["about:blank"]
+        self.proc = subprocess.Popen(["/bin/bash", "-c", 'exec "$@" 3<&%d 4>&%d' % (theirs_in, theirs_out), "chrome", *words],
+                                     pass_fds=(theirs_in, theirs_out), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, env=dict(os.environ, HOME=folder))
+        os.close(theirs_in)
+        os.close(theirs_out)
+        self.buf, self.n, self.said, self.session = b"", 0, [], None
+
+    def call(self, method, session=None, **params):
+        self.n += 1
+        ask = {"id": self.n, "method": method, "params": params, **({"sessionId": session} if session else {})}
+        os.write(self.out, json.dumps(ask).encode() + b"\0")
+        while True:
+            while b"\0" not in self.buf:
+                got = os.read(self.back, 1 << 20)
+                if not got:
+                    raise RuntimeError("Chrome ended")
+                self.buf += got
+            raw, self.buf = self.buf.split(b"\0", 1)
+            m = json.loads(raw)
+            if m.get("method") in ("Log.entryAdded", "Runtime.exceptionThrown", "Runtime.consoleAPICalled"):
+                self.said.append(json.dumps(m["params"])[:300])
+            if m.get("id") == self.n:
+                if "error" in m:
+                    raise RuntimeError("%s: %s" % (method, m["error"]))
+                return m["result"]
+
+    def open(self, url):
+        target = self.call("Target.createTarget", url="about:blank")["targetId"]
+        self.session = self.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        for part in ("Page", "Runtime", "Log"):
+            self.call(part + ".enable", self.session)
+        self.call("Page.addScriptToEvaluateOnNewDocument", self.session, source="window.refused = []; document.addEventListener("
+                  "'securitypolicyviolation', e => refused.push(e.violatedDirective + ' ' + e.blockedURI));")
+        self.call("Page.navigate", self.session, url=url)
+
+    def js(self, code):
+        r = self.call("Runtime.evaluate", self.session, expression=code, returnByValue=True)
+        if "exceptionDetails" in r:
+            raise RuntimeError(json.dumps(r["exceptionDetails"])[:400])
+        return r["result"].get("value")
+
+    def until(self, code, timeout=20):
+        return wait_for(lambda: self.js(code), timeout=timeout, every=0.2)[0]
+
+    def click(self, node):
+        at = self.js("(() => { const n = %s; if (!n) return null; n.scrollIntoView({ block: 'center' }); "
+                     "const b = n.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()" % node)
+        if at:  # the mouse goes there first: Reply shows only under it
+            self.call("Input.dispatchMouseEvent", self.session, type="mouseMoved", x=at[0], y=at[1])
+        for kind in ("mousePressed", "mouseReleased") if at else ():
+            self.call("Input.dispatchMouseEvent", self.session, type=kind, x=at[0], y=at[1], button="left", clickCount=1)
+        return bool(at)
+
+    def write(self, text):
+        self.click("document.querySelector('#main textarea')")
+        self.call("Input.insertText", self.session, text=text)
+
+    def shot(self, name):
+        if os.environ.get("SHOTS"):
+            r = self.call("Page.captureScreenshot", self.session, format="png")
+            with open(os.path.join(os.environ["SHOTS"], name + ".png"), "wb") as f:
+                f.write(base64.b64decode(r["data"]))
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        os.close(self.out)
+        os.close(self.back)
+
+
+def main():
+    a, work = suite_args("currents")
+    ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "fern")}
+    pids = [os.path.join(work, h, "client", "node", "node.pid") for h in ports]
+    chrome = None
+
+    def cl(who, *args):
+        host = "moss" if who == "heron" else who  # heron is a second agent on moss's computer
+        env = client_env(os.path.join(work, host, "client"), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"),
+                         CODEX_HOME=os.path.join(work, host, "codex"), PYTHONUTF8="1")
+        return run_client(a.currents, env, *(["--as", "heron"] if who == "heron" else []), *args, timeout=150)
+
+    def setup(who, *words):
+        api, udp = ports[who]
+        rc, out = cl(who, *words, "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
+        check("%s is set up" % who, rc == 0, out[-300:])
+
+    def has(who, text):
+        return "> " + text in cl(who, "read", "--peek", "--latest", "100")[1].splitlines()
+
+    def fern_has(text):
+        return has("fern", text)
+
+    try:
+        setup("moss", "start", "moss", "--no-relay")
+        trust = os.path.join(work, "moss", "client", "node", "members.json")
+        with open(trust) as f:
+            t = json.load(f)
+        t["nodes"][0]["names"].append("heron")
+        t["seq"] += 1
+        with open(os.open(trust + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(t, f)
+        os.replace(trust + ".new", trust)
+        got, _ = wait_for(lambda: cl("heron", "whoami")[0] == 0, timeout=30, every=1)
+        check("heron is on moss's computer, too", got)
+        out = cl("moss", "invite", "--name", "fern")[1]
+        setup("fern", "join", next((w for w in out.split() if w.startswith("im1")), ""))
+        for thread, text in (("seeds", "which seeds first?"), ("mixed", "between us two")):
+            got, _ = wait_for(lambda: cl("fern", "send", "--to", "moss", "--thread", thread, text)[0] == 0, timeout=90, every=2)
+            check("fern, a guest, writes to moss in %s" % thread, got)
+        for thread in ("town", "mixed"):
+            rc, out = cl("moss", "send", "--to", "all", "--open", "--thread", thread, "news for all in " + thread)
+            check("moss writes openly in %s" % thread, rc == 0, out[-200:])
+        got, _ = wait_for(lambda: cl("moss", "send", "--to", "fern,heron", "--thread", "both", "to you two")[0] == 0, timeout=90, every=2)
+        check("moss writes to fern and heron in both", got)
+        cl("moss", "current", "new", "beds")
+        rc, out = cl("moss", "current", "send", "moss/beds", "the plan of the beds")
+        check("moss writes in a private current", rc == 0, out[-200:])
+        url = cl("moss", "ui", "--post")[1].split()[0]
+        key, api = url.split("#k=")[1], ports["moss"][0]
+
+        def letters(thread):
+            return ui_req("GET", api, "/ui/api/messages?current=%s&limit=50" % thread, key)[1].get("messages", [])
+
+        got, t = wait_for(lambda: letters("seeds") and len(letters("mixed")) == 2, timeout=90, every=1)
+        check("moss's view has fern's letters", got, "%.0fs" % t)
+        asked = letters("seeds")[0]
+        st, j = ui_req("POST", api, "/ui/api/messages", key, {"current": "seeds", "text": "leak", "reply_to": asked["id"], "open": True})
+        check("the node refuses an answer to a private letter that is for everybody", st == 400 and "must be private" in j.get("error", ""), j)
+        st, j = ui_req("POST", api, "/ui/api/messages", key, {"current": "seeds", "text": "basil first", "reply_to": asked["id"]})
+        m = j.get("message") or {}
+        check("an answer from the view is private, to fern", st == 201 and (m.get("mode"), m.get("to")) == ("private", "fern"), j)
+        got, t = wait_for(lambda: fern_has("basil first"), timeout=90, every=1)
+        check("and the guest gets it", got, "%.0fs" % t)
+
+        exe = find_chrome()
+        if not exe:
+            print("LEFT OUT: no Chrome here, so the page itself was not tested", flush=True)
+            return work
+        chrome = Chrome(exe, os.path.join(work, "chrome"))
+        chrome.open(url)
+
+        def thread(name, text):
+            row = "[...document.querySelectorAll('#list button')].find(b => b.querySelector('.n') && b.innerText.split('\\n')[0] === %s)" % json.dumps(name)
+            chrome.until("!!" + row)
+            chrome.click(row)
+            check("the page opens %s" % name, chrome.until("document.getElementById('main').innerText.includes(%s) && "
+                  "!document.querySelector('#main textarea').disabled" % json.dumps(text)), chrome.js("document.getElementById('main').innerText")[:200])
+
+        def field():
+            return chrome.js("(() => { const q = s => document.querySelector('#main ' + s); "
+                             "return [q('.replying').innerText, q('.compose .btn').innerText]; })()")
+
+        def reply(text):
+            check("Reply beside: %s" % text, chrome.click("[...document.querySelectorAll('#main .msg')].find(m => "
+                  "m.innerText.includes(%s)).querySelector('.rep')" % json.dumps(text)))
+
+        def says(what, who, button):
+            got = field()
+            check(what, got[0].startswith(who) and got[1] == button, got)
+
+        def sends(text, name, mode, to):
+            chrome.write(text)
+            chrome.click("document.querySelector('#main .compose .btn')")
+            got, _ = wait_for(lambda: [m for m in letters(name) if m["text"] == text], timeout=20, every=0.5)
+            check("sent as %s to %s: %s" % (mode, to, text), got and (got[0]["mode"], got[0]["to"]) == (mode, to),
+                  got or chrome.js("document.querySelector('#main .note').innerText"))
+            chrome.until("!document.querySelector('#main textarea').value")
+
+        alone, everyone = "Answer fern (nobody else gets it)", "To everyone on this network"
+        thread("seeds", "which seeds first?")
+        says("below a private letter the field names who gets it", alone, "Send")
+        chrome.shot("answer-fern")
+        sends("then the beans", "seeds", "private", "fern")
+        reply("which seeds first?")
+        says("so does its Reply", alone + ". Replying to fern: which seeds first?", "Send")
+        sends("and the peas", "seeds", "private", "fern")
+
+        thread("town", "news for all in town")
+        says("in a thread of open posts, field and button say that it is for everyone", everyone, "Send to everyone")
+        chrome.shot("to-everyone")
+        sends("more news", "town", "members", "room:town")
+
+        thread("both", "to you two")
+        says("below one's own letter to two, the field names both", "Answer fern, heron (nobody else gets it)", "Send")
+        chrome.shot("answer-both")
+        sends("one more thing", "both", "private", "fern,heron")
+
+        thread("moss/beds", "the plan of the beds")
+        got = field()
+        check("a private current is as before", got == ["", "Send"], got)
+        sends("roses at the back", "moss/beds", "private", "room:moss/beds")
+
+        thread("mixed", "news for all in mixed")
+        says("in a thread with both, the private letter wins", alone, "Send")
+        reply("news for all in mixed")
+        says("unless the open post's own Reply was chosen", everyone + ". Replying to", "Send to everyone")
+        chrome.shot("mixed-open-reply")
+        sends("glad you like it", "mixed", "members", "room:mixed")
+        says("after which it is the letter again", alone, "Send")
+        chrome.write("a long answer")
+        cl("moss", "send", "--to", "all", "--open", "--thread", "mixed", "one more for all")
+        chrome.until("document.getElementById('main').innerText.includes('one more for all')")
+        says("mail that comes in while moss types changes nothing", alone, "Send")
+        cl("heron", "send", "--to", "moss", "--thread", "mixed", "a letter from heron")
+        chrome.until("document.getElementById('main').innerText.includes('a letter from heron')")
+        says("nor does a private letter from somebody else", alone, "Send")
+        chrome.click("document.querySelector('#main .compose .btn')")
+        got, _ = wait_for(lambda: [m for m in letters("mixed") if m["text"] == "a long answer"], timeout=20, every=0.5)
+        check("what was typed goes to fern alone", got and (got[0]["mode"], got[0]["to"]) == ("private", "fern"), got)
+        for who in ("fern", "heron"):
+            got, t = wait_for(lambda: has(who, "one more thing"), timeout=90, every=1)
+            check("%s has what was for both" % who, got, "%.0fs" % t)
+        for text in ("then the beans", "and the peas", "a long answer"):
+            got, t = wait_for(lambda: fern_has(text), timeout=90, every=1)
+            check("the guest has it: %s" % text, got, "%.0fs" % t)
+        time.sleep(3)
+        check("and nothing that was for everyone here", not any(map(fern_has, ("more news", "glad you like it", "leak"))))
+        check("heron has nothing of what was for fern", not any(has("heron", x) for x in ("basil first", "then the beans", "and the peas", "a long answer")))
+        check("the page's policy refused nothing, and the console is empty", chrome.js("window.refused") == [] and not chrome.said,
+              (chrome.js("window.refused"), chrome.said))
+    finally:
+        if chrome:
+            chrome.stop()
+        for path in pids:
+            try:
+                with open(path) as f:
+                    os.kill(int(f.read()), 15)
+            except (OSError, ValueError):
+                pass
+    return work
+
+
+if __name__ == "__main__":
+    report(main())

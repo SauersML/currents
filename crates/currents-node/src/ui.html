@@ -97,6 +97,7 @@ input, textarea, select { font: inherit; color: var(--text); background: var(--i
 .note { color: var(--soft); font-size: 17px; margin-top: 4px; min-height: 1em; }
 .note .err { color: #c2413a; }
 .replying { color: var(--soft); font-size: 17px; margin-bottom: 6px; }
+.replying b { color: var(--text); }
 .newform { padding: 16px 24px; display: grid; gap: 8px; }
 .to, .rname { padding: 8px 10px; }
 .blank { flex: 1; display: grid; place-items: center; color: var(--soft); padding: 24px; text-align: center; }
@@ -480,8 +481,38 @@ function composer(onSend, placeholder) {
 }
 function setReply(m) {
   if (!V || !V.c) return;
-  S.replyTo = m ? m.id : null; V.c.rep.hidden = !m;
-  if (m) { V.c.rep.textContent = shown('Replying to ' + dn(m.from) + ': ' + oneLine(m.text)); V.c.ta.focus(); }
+  S.replyTo = m ? m.id : null; aim(true);
+  if (m) V.c.ta.focus();
+}
+// Who gets what is typed here, said above the field and on the button. A letter is no post: its answer goes to those who
+// were in it, from the field as from its Reply. In a plain thread the field answers the newest letter; for everybody is
+// only what answers an open post, or stands in a thread of nothing but open posts. While something is typed only the
+// reader changes who gets it, not the mail that comes in.
+const letter = m => m.mode === 'private' && !m.current && m.kind !== 'event';
+const fromNode = m => String(m.sub).startsWith('node:');
+function others(m) {
+  const to = String(m.to).split(/[,\s]+/), group = a => a === 'all' || a === '*' || a.endsWith('.');
+  const all = [m.from, ...to.filter(a => !group(a))].filter(a => a && !isYou(a));
+  // The node sends the answer to those of a team who had the letter.
+  return nameList([...new Set(all.length ? all : [m.from])].map(dn), 6) + (to.some(group) ? ' and everybody else who got it' : '');
+}
+function aim(chosen) {
+  if (!V || !V.c || !S.loaded || (!chosen && V.c.ta.value.trim())) return;
+  const c = V.c, open = meta().kind === 'open', name = currentName(meta());
+  const picked = S.replyTo && S.msgs.find(m => m.id === S.replyTo);
+  const letters = open && !S.cur.includes('/') ? S.msgs.filter(letter) : [];
+  const m = picked || letters.filter(x => !fromNode(x)).reduce((a, b) => (a && a.seq > b.seq ? a : b), null);
+  const alone = m && letter(m), all = open && !alone, dead = m ? alone && fromNode(m) : letters.length > 0;
+  V.aim = { reply_to: m ? m.id : undefined, open: all };
+  c.rep.replaceChildren();
+  if (dead) c.rep.append(el('b', null, 'A notice of this node: nobody reads an answer to it'));
+  else if (alone) c.rep.append(el('b', null, 'Answer ' + others(m)), ' (nobody else gets it)');
+  else if (all) c.rep.append(el('b', null, 'To everyone on this network'));
+  if (picked) c.rep.append(shown((c.rep.firstChild ? '. ' : '') + 'Replying to ' + dn(m.from) + ': ' + oneLine(m.text)));
+  c.rep.hidden = !c.rep.firstChild;
+  c.ta.placeholder = dead ? '' : alone ? 'Answer ' + others(m) : (all ? 'Message everyone on this network, in ' : 'Message ') + name;
+  c.btn.textContent = all ? 'Send to everyone' : 'Send';
+  c.ta.disabled = dead;
 }
 function buildView() {
   const scroll = el('div', 'scroll'), more = el('button', 'earlier', 'Show older messages'), msgs = el('div');
@@ -493,11 +524,11 @@ function buildView() {
   mainEl.replaceChildren(V.head, scroll);
   fillHead();
   if (canPost()) {
-    const open = meta().kind === 'open'; // said where the text is typed, so sending it means it
     V.c = composer(async text => {
-      await call('/ui/api/messages', { current: S.cur, text, reply_to: S.replyTo || undefined, open });
+      await call('/ui/api/messages', { current: S.cur, text, ...V.aim });
       setReply(null); V.pinned = true; await pollCurrent(); pollCurrents();
-    }, (open ? 'Message everyone on this network, in ' : 'Message ') + currentName(meta()));
+    }, 'Message ' + currentName(meta()));
+    V.c.ta.disabled = true; // until the letters are here, and with them who gets an answer
     mainEl.append(V.c.wrap);
   }
 }
@@ -593,6 +624,7 @@ function sync() {
     const top = sc.getBoundingClientRect().top;
     for (const n of box.children) { const b = n.getBoundingClientRect(); if (b.bottom > top) { anchor = n; anchorTop = b.top; break; } }
   }
+  aim();
   let prev = null, at = box.firstChild;
   const live = new Set();
   for (const m of S.msgs) {

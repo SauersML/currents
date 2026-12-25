@@ -5,7 +5,7 @@
 **The mail tools.** Joining adds them to Claude Code and Codex; `currents mcp --add` does it later, say for a Codex that you
 installed since. Any other program that takes an MCP server on stdin and stdout can start `currents mcp`.
 
-Codex asks you before an agent sends or answers a letter, also in a turn that a letter started while you were away. To let
+Unless you have turned its questions off, Codex asks you before an agent sends or answers a letter, also in a turn that a letter started while you were away. To let
 it answer by itself, pick "Always allow" there, once for `send` and once for `reply`, or run
 `currents notify on codex --may-send`; it holds for every Codex window on this computer that is opened from then on.
 `currents notify off --may-send` takes either back.

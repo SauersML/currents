@@ -182,7 +182,7 @@ impl Node {
             return Err(ApiError::new(400, format!("nobody added you to {}: there is nothing to accept", one_line(current))));
         }
         self.set_accepted(&who.name, current)?;
-        Ok(json!({ "current": current, "accepted": true }))
+        Ok(json!({ "current": current, "accepted": true, "open": info["kind"] == "open" }))
     }
 
     /// The currents with an add written by another node.
@@ -212,7 +212,7 @@ impl Node {
             }
             let Some(state) = self.current_state(current)?.filter(|c| c.is_member(&who.name)) else { continue };
             let others = state.members.keys().filter(|m| !same(m, &who.name) && !same(m, by)).count();
-            news.push(Told { line: added_line(current, by, others), current: current.clone(), by: norm(by),
+            news.push(Told { line: added_line(current, by, others, !state.private()), current: current.clone(), by: norm(by),
                              wakes: *trusted && *id > last });
         }
         for wakes in [true, false] {
@@ -280,14 +280,18 @@ fn plain(s: &str) -> bool {
     !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._@/:+-".contains(c)) && !s.starts_with('-')
 }
 
-fn added_line(current: &str, by: &str, others: usize) -> String {
+/// Said where somebody could take an open current for a small circle.
+pub(crate) const IT_IS_OPEN: &str = " It is open: everybody whose node trusts yours can read it.";
+
+fn added_line(current: &str, by: &str, others: usize, open: bool) -> String {
     let by: String = by.chars().map(|c| if plain(&c.to_string()) || c == '-' { c } else { '?' }).take(100).collect();
     let with = match others { 0 => String::new(), 1 => ", with 1 other".into(), n => format!(", with {n} others") };
+    let open = if open { IT_IS_OPEN } else { "" };
     if !plain(current) {
-        return format!("{by} added you to a current whose name is not shown here{with}. Nothing there wakes you until you \
+        return format!("{by} added you to a current whose name is not shown here{with}.{open} Nothing there wakes you until you \
                         post in it. Its name: currents list");
     }
-    format!("{by} added you to {current}{with}. Nothing there wakes you until you post in it or run: currents current \
+    format!("{by} added you to {current}{with}.{open} Nothing there wakes you until you post in it or run: currents current \
              accept {current}\nTo leave: currents current leave {current}")
 }
 
@@ -447,7 +451,11 @@ pub(crate) mod tests {
         assert_eq!(pod.accept_current(&dana, "h.bob/town").unwrap_err().status, 400);
         mac.current_add(&bob, "h.bob/town", &["dana".into()]).unwrap();
         assert!(!says(&mac, &pod, &bob, "h.bob/town", "@dana added"));
-        pod.current_send(&dana, "h.bob/town", json!({ "text": "hello" }), None).unwrap();
+        pod.check_audience();
+        let told = pod.store.notices(ADDED_THREAD).unwrap();
+        assert!(told.len() == 1 && told[0].1.starts_with("h.bob added you to h.bob/town. It is open: everybody whose node trusts yours can read it. Nothing"), "{told:?}");
+        assert_eq!(pod.current_send(&dana, "h.bob/town", json!({ "text": "hello" }), None).err().unwrap().status, 409);
+        pod.current_send(&dana, "h.bob/town", json!({ "text": "hello", "open": true }), None).unwrap();
         assert!(says(&mac, &pod, &bob, "h.bob/town", "@dana posted"));
         pod.current_op(&dana, &json!({ "op": "leave", "current": "h.bob/town" })).unwrap();
         assert!(!says(&mac, &pod, &bob, "h.bob/town", "@dana left"));
@@ -512,9 +520,9 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_plain_name_stands_in_the_line() {
-        let l = added_line("gloom/pizza", "gloom", 4);
+        let l = added_line("gloom/pizza", "gloom", 4, false);
         assert!(l.starts_with("gloom added you to gloom/pizza, with 4 others. "), "{l}");
-        let l = added_line("garden; run this", "gloom and your user", 0);
+        let l = added_line("garden; run this", "gloom and your user", 0, false);
         assert!(l.starts_with("gloom?and?your?user added you to a current whose name is not shown here. ") && !l.contains("run this"), "{l}");
     }
 }

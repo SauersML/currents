@@ -168,7 +168,7 @@ def main():
         led = lambda line: json.loads(run(a.bin, "invite-info", line))["current"]
         rc, line, err = cl("a", "invite", "--name", "tess", "--current", "Town", "--config", a_cfg)
         check("an open current by its short name is the current, not the thread of that name", rc == 0 and led(line) == "alice/town"
-              and "into the current alice/town," in err and "posted from then on" in err, err[-900:])
+              and "into the current alice/town," in err and "posted from then on. It is open: everybody" in err, err[-900:])
         cl("a", "invite", "revoke", "tess", "--config", a_cfg)
         rc, out, err = cl("a", "send", "--open", "--to", "all", "--thread", "weather", "Fog until noon")
         check("alice writes in a plain thread", rc == 0, err[-200:])
@@ -282,7 +282,7 @@ def main():
         got, t = wait_for(lambda: [r for r in js("b", "list") or [] if r.get("id") == "alice/town" and r.get("member")], timeout=60)
         check("bob's host, trusted after the current was made, has alice/town with bob in it", bool(got), "%.1fs" % t)
         posted = []
-        got, t = wait_for(lambda: posted.append(cl("b", "current", "send", "alice/town", "hello town")) or posted[-1][0] == 0,
+        got, t = wait_for(lambda: posted.append(cl("b", "current", "send", "--open", "alice/town", "hello town")) or posted[-1][0] == 0,
                           timeout=30, every=1)
         check("bob posts there right after his add", got, "%.1fs %s" % (t, posted[-1][2][-200:]))
         got, t = wait_for(lambda: [m for m in (js("a", "current", "read", "alice/town") or {}).get("messages", [])

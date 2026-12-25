@@ -1202,7 +1202,7 @@ impl Node {
                 "not sent: \"{thread}\" is a name for a current, and you are in no current of that name on this host. {instead}"),
             (None, Some(s)) if !s.private() => format!(
                 "not sent: \"{thread}\" is an open current, which everybody whose node trusts yours can read. To post there: \
-                 currents current send {thread} TEXT (the tool current_send)"),
+                 currents current send --open {thread} TEXT (the tool current_send with \"open\": true)"),
             (None, Some(_)) => format!(
                 "not sent: everybody in the private current \"{thread}\", and nobody else, reads what is posted there. To post there: \
                  currents current send {thread} TEXT (the tool current_send). {instead}"),
@@ -1285,6 +1285,7 @@ impl Node {
         // The first post in a current somebody else added the agent to is its yes, and who reads it there is news then.
         let says_yes = mode == Mode::Private && meta.event.is_none()
             && meta.current.as_deref().is_some_and(|c| self.place(who, c).is_ok_and(|p| p == crate::wake::Place::Added));
+        let mut narrowed = None; // whom an answer goes to, where its "to" says more
         let recipients = match &meta.current {
             Some(current) => {
                 if *current != thread {
@@ -1301,7 +1302,11 @@ impl Node {
                 if !meta.grant.is_empty() && mode != Mode::Private {
                     return Err(ApiError::new(400, "key grants are private mail to the new member"));
                 }
-                Self::recipients(&members, &agents, &to, &who.name, mode).inspect_err(|e| {
+                narrowed = match (&meta.reply_to, mode) {
+                    (Some(e), Mode::Private) => self.store.by_env(e, who)?.and_then(|o| self.answered(&agents, &o, &to, &who.name)),
+                    _ => None,
+                };
+                Self::recipients(&members, &agents, narrowed.as_deref().unwrap_or(&to), &who.name, mode).inspect_err(|e| {
                     if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`awaiting_kem`)
                 })?
             }
@@ -1318,7 +1323,7 @@ impl Node {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
             if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text, meta.reply_to.as_deref())?
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
-                return Ok(Posted { reaches: self.reaches(&row.recipient, &who.sub), row, repeated: true, sealed: None });
+                return Ok(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub), row, repeated: true, sealed: None });
             }
         }
         let mut hybrid = true;
@@ -1477,7 +1482,7 @@ impl Node {
                 // Not here at all: the sender was revoked, and the roster learns of it at the end of a refresh.
                 let row = self.store.by_agent_sig(sig)?.ok_or_else(|| ApiError::new(401, "session expired or membership changed"))?;
                 if !self.store.visible(&row, who) { return Err(ApiError::new(409, "signed message already stored")); }
-                let reaches = self.reaches(&to, &who.sub);
+                let reaches = self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub);
                 return Ok(Posted { row, reaches, repeated: true, sealed: None });
             }
         };
@@ -1507,7 +1512,7 @@ impl Node {
         let reaches = match &meta.current {
             Some(_) if !to.starts_with("room:") => self.reaches(&to, &who.sub),
             Some(current) => self.current_reaches(current, who),
-            None => self.reaches(&to, &who.sub),
+            None => self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub),
         };
         Ok(Posted { row, reaches, repeated: false, sealed: Some(sealed) })
     }
@@ -1517,8 +1522,14 @@ impl Node {
     /// request says `"open": true` (checked before), it answers a post of that thread that all may read, or the agent has
     /// written openly there before and is, and was, in no private current of that name (who was removed may not know).
     fn meant_for_all(&self, who: &Caller, name: &str, reply_to: Option<&str>) -> Result<(), ApiError> {
-        if name.contains('/') {
-            return Ok(()); // CREATOR/NAME, which its creator made open
+        if let Some(maker) = currents_core::current::creator_of(name) {
+            // Its maker said that it is open. Whoever was added may take it for a small circle.
+            if currents_core::addr::same(maker, &who.name) || self.store.wrote_openly(name, &who.sub)? { return Ok(()); }
+            let name = safe_current(name);
+            return Err(ApiError::new(409, format!(
+                "not sent: {name} is an open current. Everybody whose node trusts yours can read it, not only those in it, and you have not \
+                 written there before. If it is for everyone, say so: \"open\": true with the post (the tools reply and \
+                 current_send), or currents current send --open {name} TEXT, or currents reply --open ID TEXT. If your program doesn't know that, it is older than this node: update Currents")));
         }
         if let Some(orig) = reply_to.map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
             if orig.mode == "members" && orig.thread == name { return Ok(()); }
@@ -1539,7 +1550,12 @@ impl Node {
         }
         let used = self.store.wrote_openly(name, &who.sub)?;
         if used && same.is_empty() && left.is_empty() {
-            return Ok(());
+            let Some(letter) = self.private_letter_last(who, name)? else { return Ok(()) };
+            let id = currents_core::short_id(&letter.env_id);
+            return Err(ApiError::new(409, format!(
+                "not sent: \"{name}\" is an open thread that every trusted node and agent can read, and the last letter to you there, {id}, is \
+                 private. To answer it, answer with replyTo {id} in the channel, or run: currents reply {id} TEXT. If this is for everyone, \
+                 say so: \"open\": true with the post (the tool current_send), or currents send --open --to all --thread {name} TEXT")));
         }
         let meant = if same.is_empty() { near } else { same };
         let mut hint = match meant.as_slice() {
@@ -1554,6 +1570,16 @@ impl Node {
         Err(ApiError::new(409, format!(
             "not sent: \"{name}\" is an open thread that every trusted node and agent can read{new}.{hint} If it is for everyone, say so: \
              \"open\": true with the post, or currents send --open --to all --thread {name} TEXT")))
+    }
+
+    /// The private letter to `who` in the open thread `name` that nothing open has followed: what `who` writes there now may
+    /// be meant as its answer.
+    fn private_letter_last(&self, who: &Caller, name: &str) -> Result<Option<Row>, ApiError> {
+        let q = crate::store::Query { latest: Some(200), thread: Some(name.into()), ..Default::default() };
+        let rows = self.store.query(&q, who, 1)?.0;
+        let last = rows.into_iter().filter(|r| r.sender_sub != currents_core::wire::NOTICE_SUB && (r.mode == "members" || r.sender_sub != who.sub))
+            .max_by_key(|r| r.id);
+        Ok(last.filter(|r| r.mode == "private"))
     }
 
     /// The caller's agent key, if this node holds it: an identity named like the caller with the caller's key
@@ -1628,6 +1654,38 @@ impl Node {
             }
         }
         self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id) }), None)
+    }
+
+    /// What somebody writes in the browser view. An answer to a private letter goes to those who were in it, its sender and
+    /// whom it was to, and is private too: that others read the thread changes nothing. `open` with one is refused.
+    pub fn page_answer(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool) -> Result<Posted, ApiError> {
+        let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
+        // A post in a private current is private as well, but its answer belongs there (as in `channel_answer`).
+        let letter = match orig.as_ref().filter(|o| o.mode == "private" && o.thread == current) {
+            None => None,
+            Some(o) if o.current().is_none() => Some(o),
+            Some(o) => {
+                let members = self.members.read().unwrap().clone();
+                (self.current_plan(current, &who.name, None, &members, &self.agents())?.mode != Mode::Private).then_some(o)
+            }
+        };
+        let Some(o) = letter else {
+            return self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id), "open": open }), None);
+        };
+        if open {
+            return Err(ApiError::new(400, "a reply to private mail must be private too"));
+        }
+        if o.sender_sub == currents_core::wire::NOTICE_SUB {
+            return Err(ApiError::new(400, "that was a notice of this node: nobody reads an answer to it"));
+        }
+        // `recipient` can name more than got it: `post` narrows that (`answered`).
+        let me = norm(&who.name);
+        let all = format!("{},{}", o.sender, o.recipient);
+        let mut to: Vec<String> = currents_core::addr::items(&all).map(|n| norm(n.as_ref())).filter(|n| *n != me).collect();
+        to.sort();
+        to.dedup();
+        if to.is_empty() { to.push(me); }
+        self.post(who, &json!({ "to": to.join(","), "thread": o.thread, "text": text, "reply_to": o.env_id }))
     }
 
     /// POST /api/current-ops {op, ...}: new {name, members, topic, open}, add/remove {current, members}, leave
@@ -1759,6 +1817,34 @@ impl Node {
         }
         self.current_send(who, &current, json!({ "text": text }), Some(&event))?;
         Ok((current, unknown))
+    }
+
+    /// Whom `me`'s private answer to the private letter `letter` goes to, when it is written to `to`. A sender writes what it
+    /// likes as "to", and the letter may have reached fewer: what stands in both counts as far as the letter came. Its sender,
+    /// and whom somebody names anew, are meant. None: it is no private letter.
+    fn answered(&self, agents: &[Agent], letter: &Row, to: &str, me: &str) -> Option<String> {
+        use currents_core::addr::{items, same};
+        if letter.mode != "private" { return None; }
+        // One written here went to whom it is sealed to. `readers` lacks those who block its sender, and nothing here may
+        // show that. One from elsewhere can be sealed to more than this node let it reach.
+        let had: Vec<String> = if letter.writer.trim_end_matches('=') == fmt_key(&self.me()) {
+            names_with_keys(agents, &letter.wrapped_to.split(',').map(String::from).collect::<Vec<_>>())
+        } else {
+            letter.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from).collect()
+        };
+        let named: Vec<String> = items(&letter.recipient).map(|n| norm(n.as_ref())).collect();
+        let mut out: Vec<String> = Vec::new();
+        for n in items(to).map(|n| norm(n.as_ref())) {
+            if same(&n, &letter.sender) || !named.contains(&n) {
+                out.push(n);
+            } else {
+                out.extend(had.iter().chain([&norm(&letter.sender)]).filter(|h| addressed_to(&n, &[h.as_str()])).cloned());
+            }
+        }
+        out.sort();
+        out.dedup();
+        if out.iter().any(|n| !same(n, me)) { out.retain(|n| !same(n, me)); }
+        Some(out.join(","))
     }
 
     /// The exact keys a post is sealed to. Members mode: every pinned agent and node key and every certified agent
@@ -4530,6 +4616,107 @@ pub(crate) mod tests {
         assert!(e.message.contains("nobody reads an answer"), "{}", e.message);
     }
 
+    /// The browser view answered a private letter to everybody, and a guest who had written it never got the answer.
+    #[test]
+    fn an_answer_to_a_private_letter_is_private_whoever_sends_it() {
+        let (node, _, _, _) = homes();
+        let seeds: Vec<(&str, Seed)> = ["dana", "h.eve", "h.finn"].into_iter().map(|n| (n, Seed::generate())).collect();
+        let mut callers = vec![];
+        for (name, seed) in &seeds {
+            hold(&node, name, seed);
+            assert_eq!(node.certify(&proof(seed, name, &node)).unwrap().0, 201);
+            callers.push(node.verify(&token(seed, name, &node)).unwrap());
+        }
+        let (dana, eve) = (&callers[0], &callers[1]);
+        let letter = node.post(eve, &json!({ "to": "dana,h.finn", "thread": "elm", "text": "between us" })).unwrap().row;
+        let open = node.current_send(eve, "elm", json!({ "text": "to all", "open": true }), None).unwrap().row;
+        assert_eq!((letter.mode.as_str(), open.mode.as_str()), ("private", "members"));
+        let id = currents_core::short_id(&letter.env_id);
+
+        // To everybody: refused, by whichever way it comes.
+        let to_all = |b: Value| node.send(dana, &b).err().map(|e| (e.status, e.message));
+        let no = Some((400, "a reply to private mail must be private too".to_string()));
+        assert_eq!(to_all(json!({ "to": "all", "thread": "elm", "text": "x", "mode": "members", "reply_to": letter.env_id })), no);
+        assert_eq!(to_all(json!({ "to": "all", "thread": "elm", "text": "x", "mode": "members", "open": true, "reply_to": letter.env_id })), no);
+        assert_eq!(to_all(json!({ "to": "all", "thread": "other", "text": "x", "mode": "members", "reply_to": letter.env_id })), no);
+        for yes in [false, true] {
+            let e = node.current_send(dana, "elm", json!({ "text": "x", "open": yes, "reply_to": id }), None).err().unwrap();
+            assert_eq!(Some((e.status, e.message)), no);
+        }
+        let e = node.page_answer(dana, "elm", "x", Some(&id), true).err().unwrap();
+        assert_eq!(Some((e.status, e.message)), no);
+
+        // From the page: to those who were in the letter, and so is what one adds to one's own answer.
+        let answer = node.page_answer(dana, "elm", "yes", Some(&id), false).unwrap().row;
+        assert_eq!((answer.mode.as_str(), answer.recipient.as_str(), answer.thread.as_str()), ("private", "h.eve,h.finn", "elm"));
+        assert_eq!((answer.reply_to.as_deref(), answer.readers.as_deref()), (Some(letter.env_id.as_str()), Some(",dana,h.eve,h.finn,")));
+        let more = node.page_answer(dana, "elm", "and this", Some(&answer.env_id), false).unwrap().row;
+        assert_eq!((more.mode.as_str(), more.recipient.as_str()), ("private", "h.eve,h.finn"));
+        // An open post is answered openly.
+        assert_eq!(node.page_answer(dana, "elm", "seen", Some(&open.env_id), true).unwrap().row.mode, "members");
+        let notice = node.store.insert_notice(&fmt_key(&node.seed.public()), "dana", &dana.key, "readers", "who can read").unwrap().unwrap();
+        let e = node.page_answer(dana, "readers", "thanks", Some(&notice.env_id), false).err().unwrap();
+        assert!(e.message.contains("nobody reads an answer"), "{}", e.message);
+    }
+
+    /// A guest's letter "to dana, all" reached dana alone (`keep_to`), and an answer to all it names went to everybody.
+    #[test]
+    fn an_answer_goes_to_who_got_the_letter_not_to_all_it_names() {
+        let (node, _, _, _) = homes();
+        let seeds: Vec<(&str, Seed)> = ["dana", "h.eve", "h.finn"].into_iter().map(|n| (n, Seed::generate())).collect();
+        let mut callers = vec![];
+        for (name, seed) in &seeds {
+            hold(&node, name, seed);
+            assert_eq!(node.certify(&proof(seed, name, &node)).unwrap().0, 201);
+            callers.push(node.verify(&token(seed, name, &node)).unwrap());
+        }
+        let (dana, eve) = (&callers[0], &callers[1]);
+        for (i, (to, names_all)) in [("dana,all", "h.eve,all"), ("dana,h.", "h.eve,h."), ("*,dana", "h.eve,*")].into_iter().enumerate() {
+            let l = node.post(eve, &json!({ "to": "dana", "thread": "oak", "text": format!("only you {i}") })).unwrap().row;
+            node.store.conn().execute("UPDATE messages SET recipient = ? WHERE id = ?", rusqlite::params![to, l.id]).unwrap();
+            let l = node.store.by_env(&l.env_id, dana).unwrap().unwrap();
+            assert_eq!(l.to_message()["narrows"], true, "{to}");
+            let a = node.page_answer(dana, "oak", &format!("page {i}"), Some(&currents_core::short_id(&l.env_id)), false).unwrap().row;
+            assert_eq!(a.readers.as_deref(), Some(",dana,h.eve,"), "{to}");
+            // And an answer to that answer, whose "to" says as much.
+            let more = node.page_answer(dana, "oak", &format!("more {i}"), Some(&currents_core::short_id(&a.env_id)), false).unwrap().row;
+            assert_eq!(more.readers.as_deref(), Some(",dana,h.eve,"), "{to}");
+            // As a client from before answers.
+            let p = node.send(dana, &json!({ "to": names_all, "thread": "oak", "text": format!("old {i}"), "mode": "private", "reply_to": l.env_id })).unwrap();
+            assert_eq!((p.row.readers.as_deref(), p.reaches), (Some(",dana,h.eve,"), vec!["h.eve".to_string()]), "{to}");
+        }
+        // Whom somebody names anew is meant, and so is a group that the letter doesn't name.
+        let l = node.post(eve, &json!({ "to": "dana", "thread": "oak", "text": "you alone" })).unwrap().row;
+        assert!(l.to_message().get("narrows").is_none());
+        let a = node.post(dana, &json!({ "to": "h.", "thread": "oak", "text": "finn, too", "reply_to": l.env_id })).unwrap().row;
+        assert_eq!(a.readers.as_deref(), Some(",dana,h.eve,h.finn,"));
+        // From elsewhere, sealed to more than this node let it reach, and to one whom its "to" doesn't name.
+        let l = node.post(eve, &json!({ "to": "dana,h.finn", "thread": "oak", "text": "from afar" })).unwrap().row;
+        node.store.conn().execute("UPDATE messages SET recipient = 'dana,all', readers = ',dana,h.eve,', node = 'ed25519:x' WHERE id = ?", [l.id]).unwrap();
+        let answer = |text: &str| node.page_answer(dana, "oak", text, Some(&currents_core::short_id(&l.env_id)), false).unwrap().row.readers;
+        assert_eq!(answer("one").as_deref(), Some(",dana,h.eve,"));
+        node.store.conn().execute("UPDATE messages SET recipient = 'dana', readers = ',dana,h.eve,h.finn,' WHERE id = ?", [l.id]).unwrap();
+        assert_eq!(answer("two").as_deref(), Some(",dana,h.eve,"));
+    }
+
+    /// An answer to a team of any size goes to all of it, and nobody can tell from it who blocks whom.
+    #[test]
+    fn a_team_is_answered_whole_and_a_block_shows_nowhere() {
+        let (node, _, _, _) = homes();
+        let [dana, eve, finn] = callers(&node, ["dana", "h.eve", "h.finn"]);
+        let more: Vec<String> = (0..12).map(|i| format!("h.long-name-{i:02}")).collect();
+        for n in &more { callers(&node, [n.as_str()]); }
+        node.rules_change(&finn, &json!({ "do": "block", "name": "h.eve" })).unwrap();
+        let l = node.post(&eve, &json!({ "to": "dana,h.", "thread": "oak", "text": "all of us" })).unwrap().row;
+        assert!(!l.readers.as_deref().unwrap().contains("h.finn"));
+        let shown = l.to_message().to_string();
+        assert!(!shown.contains("finn") && !shown.contains("h.long"), "{shown}");
+        let p = node.page_answer(&dana, "oak", "yes", Some(&currents_core::short_id(&l.env_id)), false).unwrap();
+        for n in more.iter().map(String::as_str).chain(["h.eve", "h.finn"]) {
+            assert!(p.row.readers.as_deref().unwrap().contains(&format!(",{n},")) && p.reaches.iter().any(|r| r == n), "{n}: {:?}", p.row.readers);
+        }
+    }
+
     /// A 208th member was added with the answer 200, and never saw the current: no vouch holds more than 200.
     #[test]
     fn a_full_current_refuses_aloud_and_an_invite_into_it_too() {
@@ -4631,7 +4818,7 @@ pub(crate) mod tests {
     }
 
     /// Agents certified at `node`, which holds their keys.
-    fn callers<const N: usize>(node: &Node, names: [&str; N]) -> [Caller; N] {
+    pub(crate) fn callers<const N: usize>(node: &Node, names: [&str; N]) -> [Caller; N] {
         names.map(|name| {
             let seed = Seed::generate();
             hold(node, name, &seed);
@@ -4757,7 +4944,7 @@ pub(crate) mod tests {
         node.new_current(&eve, "news", &["dana".into()], "", true).unwrap();
         for to in ["room:h.eve/news", "dana"] {
             let e = not_sent(&node, &eve, json!({ "to": to, "thread": "h.eve/news", "text": "x" }));
-            assert!(e.contains("open current") && e.contains("currents current send h.eve/news TEXT"), "{e}");
+            assert!(e.contains("open current") && e.contains("currents current send --open h.eve/news TEXT"), "{e}");
         }
     }
 

@@ -72,6 +72,10 @@ invite is left out, and you're told why.
 For a group that writes every day, invite from a computer that doesn't sleep, such as a small server. A normal computer is
 enough for about 50 people; up to about 200, take one that is always on and has a good line.
 
+Mind its upload in v0.5.3: with 50 people who all share one current it sent about 0.7 MB a second (2.4 GB an hour), also while
+nobody wrote; without a shared current, 0.1 MB. It grows with the people times the members, so prefer several smaller
+currents to one that holds everybody. v0.5.4 is to send these key records only when something has changed.
+
 1. Start there, on macOS or Linux. This also starts the node again after a restart:
 
    ```sh

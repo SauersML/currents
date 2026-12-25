@@ -2105,6 +2105,58 @@ def queue_batches():
           "codex runs, updated or not, and no other)")
 
 
+def slow_start():
+    # A node that is starting on a busy computer takes the connection and says nothing for a while: the first run goes on asking.
+    im = load()
+    asked, was = [], (im.MAIL, im.new_node_key, im.subprocess.Popen, im.node_up)
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            if len(asked) < 3:
+                time.sleep(1.5)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *a):
+            pass
+
+    class Started:
+        pid = 1
+
+        def __init__(self, *a, **k):
+            pass
+
+        def poll(self):
+            return None
+
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    at = "127.0.0.1:%d" % s.server_port
+    try:
+        im.MAIL = "http://" + at
+        try:
+            im.http("GET", im.MAIL + "/api/node", timeout=0.5)
+            raise AssertionError("no answer passed for one")
+        except TimeoutError as e:
+            assert at + " did not answer within" in str(e), e
+        asked.clear()
+        im.new_node_key, im.subprocess.Popen = lambda exe, folder: "ed25519:x", Started
+        im.node_up = lambda wait=10: was[3](min(wait, 1))
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()) as said:
+            im.first_run(os.path.join(d, "config.json"), {"names": ["bob"], "network": "n", "relay": []},
+                         im.argparse.Namespace(api=at, listen=None, bin=sys.executable))
+        assert len(asked) >= 3 and "new node" in said.getvalue(), (asked, said.getvalue())
+    finally:
+        im.MAIL, im.new_node_key, im.subprocess.Popen, im.node_up = was
+        s.shutdown()
+        s.server_close()
+    print("ok: a node that answers late at its start is waited for")
+
+
 def pace():
     """notify pace: at 20 wakes in ten minutes, or 60 with nobody typing, the notice says so once; after 20 more, letters are
     gathered for 2, 5, 10, then 15 minutes, whoever writes; an @, a sender set to fast and the node's own notices wake at once,
@@ -2331,6 +2383,7 @@ if __name__ == "__main__":
     pi()
     codex_queue()
     pace()
+    slow_start()
     queue_batches()
     remove_computer()
     wake_currents()

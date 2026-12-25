@@ -3862,10 +3862,8 @@ mod tests {
         assert!(ok.is_ok(), "{what}");
     }
 
-    /// A guest's node and the one that invited it: once both have everything, one connection stays open and each sync is one
-    /// question on it. What is new comes at once, and a new connection begins with everything.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_guest_and_its_inviting_node_ask_only_whether_there_is_anything_new() -> Result<()> {
+    /// The node of dana and dora, whose seed comes first, and the node of cara, whom dana invited: not started yet.
+    fn inviter_and_guest() -> Result<(Seed, Vec<Stopped>)> {
         let (a, c) = (Seed::generate(), Seed::generate());
         let at_c = currents_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: currents_core::b64u(&currents_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
@@ -3874,16 +3872,25 @@ mod tests {
         };
         let mut at_a = at_c.clone();
         at_a.scoped = vec![currents_core::ScopedNode { key: fmt_key(&c.public()), share: vec!["dana".into(), "dora".into()] }];
-        let nodes = stopped(&[at_a, at_c], &[a.clone(), c.clone()], &[])?;
+        Ok((a.clone(), stopped(&[at_a, at_c], &[a, c], &[])?))
+    }
+
+    /// Whether the last N questions a node got are all the short one, on one and the same connection.
+    fn is_quiet(net: &Net, n: usize) -> bool {
+        let asked = net.sync.asked.lock().unwrap();
+        asked.len() >= n && asked[asked.len() - n..].iter().all(|(on, what)| what == "Receipts" && *on == asked.last().unwrap().0)
+    }
+
+    /// A guest's node and the one that invited it: once both have everything, one connection stays open and each sync is one
+    /// question on it. What is new comes at once, and a new connection begins with everything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_and_its_inviting_node_ask_only_whether_there_is_anything_new() -> Result<()> {
+        let (a, nodes) = inviter_and_guest()?;
         let ([dana, dora], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana", "dora"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
         let (addr, cfg) = (nodes[1].1, nodes[1].2.clone());
         let mut nodes = running(nodes).await?;
         let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
-        // The last questions each node got are all the short one, on one and the same connection.
-        let quiet = |net: &Net, n: usize| {
-            let asked = net.sync.asked.lock().unwrap();
-            asked.len() >= n && asked[asked.len() - n..].iter().all(|(on, what)| what == "Receipts" && *on == asked.last().unwrap().0)
-        };
+        let quiet = is_quiet;
         until("it became quiet", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         assert_eq!((net_a.sync.lines.0.lock().unwrap().len(), net_c.sync.lines.0.lock().unwrap().len()), (1, 1));
         // A letter each way.
@@ -3920,6 +3927,38 @@ mod tests {
         let net_c = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, nc.clone(), mpsc::channel(32).1).await?;
         until("quiet after a restart", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         assert!(net_a.sync.asked.lock().unwrap().iter().any(|(_, what)| what == "Days"));
+        net_a.shutdown().await?;
+        net_c.shutdown().await
+    }
+
+    /// In a quiet sync the guest hears of a newer list of people, and has it soon, though nothing else is new.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_in_a_quiet_sync_hears_of_a_newer_list_of_people() -> Result<()> {
+        let (_, nodes) = inviter_and_guest()?;
+        let [dana, dora] = crate::node::tests::callers(&nodes[0].0, ["dana", "dora"]);
+        let mut nodes = running(nodes).await?;
+        let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+        until("it became quiet", || is_quiet(&net_a, 5) && is_quiet(&net_c, 5)).await;
+        let made = na.current_op(&dana, &serde_json::json!({ "op": "new", "name": "tidepool", "people_only": true, "members": ["cara", "dora"] })).unwrap();
+        assert_eq!(made["current"], "dana/tidepool");
+        let version = |n: &Node| n.store.read().query_row("SELECT COALESCE(MAX(version), 0) FROM people_lists", [], |r| r.get::<_, i64>(0)).unwrap();
+        until("the guest has the list", || version(&na) > 0 && version(&nc) == version(&na)).await;
+        until("quiet with the list", || is_quiet(&net_a, 5) && is_quiet(&net_c, 5)).await;
+        for words in ["I count herons", "I count otters now"] {
+            let (days, before) = (na.store.served_day_hashes(&na.served())?, version(&na));
+            net_a.sync.asked.lock().unwrap().clear();
+            let began = std::time::Instant::now();
+            crate::people::act(&na, dora.clone(), serde_json::json!({ "do": "me", "words": words })).await.unwrap();
+            assert!(version(&na) > before && version(&nc) == before);
+            until("the guest asks for more than the short question", || net_a.sync.asked.lock().unwrap().iter().any(|(_, what)| what.starts_with("Certs"))).await;
+            let heard = began.elapsed();
+            until("the guest has the newer list", || version(&nc) == version(&na)).await;
+            // Syncs are 1 s apart here; a list that only grew is fetched after 5 to 15 of them.
+            assert!(heard < Duration::from_secs(10) && began.elapsed() < Duration::from_secs(40), "{heard:?}, {:?}", began.elapsed());
+            println!("a newer list: heard of after {heard:?}, here after {:?}", began.elapsed());
+            assert_eq!(na.store.served_day_hashes(&na.served())?, days, "no mail came with it");
+            until("quiet again", || is_quiet(&net_a, 5) && is_quiet(&net_c, 5)).await;
+        }
         net_a.shutdown().await?;
         net_c.shutdown().await
     }

@@ -3618,6 +3618,26 @@ mod tests {
         assert_eq!(held(), 0);
     }
 
+    /// Every short question of a sync asks which lists its sender is in (`net::seen_by`).
+    #[test]
+    fn which_lists_five_hundred_are_in_is_quickly_said() {
+        let (k, ..) = tidepool();
+        let keys: Vec<PublicKey> = (0..500).map(|_| Seed::generate().public()).collect();
+        {
+            let mut db = k.store.conn();
+            let tx = db.transaction().unwrap();
+            for (i, key) in keys.iter().enumerate() {
+                tx.execute("INSERT INTO people_members (grp, name, node, mark, since) VALUES (?, ?, ?, ?, 0)", params![tide(&k), format!("agent-{i}"), fmt_key(key), new_mark()]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let began = std::time::Instant::now();
+        for key in &keys { assert_eq!(versions_for(&k, key).unwrap().len(), 1); }
+        let took = began.elapsed();
+        println!("500 guests in a list of 500: {took:?} for all of them");
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    }
+
     #[test]
     fn the_list_of_five_hundred_is_small() {
         let k = Seed::generate();

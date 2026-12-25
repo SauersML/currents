@@ -7,6 +7,7 @@ searched for commands that name this home, and each of those is run as it stands
 
 For a machine without a node (CI): nodes are found and stopped by their name, and the API is at its usual address.
 """
+import one_process  # noqa: F401 - no signal reaches more than the process it is for
 import os
 import re
 import shlex

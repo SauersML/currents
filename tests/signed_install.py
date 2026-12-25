@@ -8,6 +8,7 @@ join.sh. GitHub's downloads come from a folder here (what isn't in it, from GitH
 --no-node  without the last case, in which join.sh starts a node
 --pwsh     on Windows: with PowerShell 7 and not with Windows PowerShell
 """
+import one_process  # noqa: F401 - no signal reaches more than the process it is for
 import base64
 import hashlib
 import os

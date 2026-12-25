@@ -1,6 +1,7 @@
 """Imported first by the suites: they run apart from the person and the agent session that start them. The home folder is
 a throwaway one (the client also sets up what lies in ~: every config folder of Claude Code, ~/.gemini, ~/.pi), and no
 variable says that this is a session."""
+import one_process  # noqa: F401 - no signal of a suite reaches more than the process it is for
 import atexit
 import os
 import shutil

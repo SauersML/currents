@@ -602,7 +602,8 @@ def many_quiet(im, ident):
         def api(ident, method, path, body=None, *a, **k):
             url = urllib.parse.urlparse(path)
             calls.append(url.path)
-            time.sleep(slow["s"])
+            if slow["s"]:  # on Windows sleep(0) gives the processor to whatever else runs
+                time.sleep(slow["s"])
             assert len(calls) < 300, "it asks without end"
             if url.path == "/api/wake":
                 return {"now": [i for i in body["ids"] if i > n], "waiting": []}
@@ -621,11 +622,17 @@ def many_quiet(im, ident):
         got, more = im.notify_collect(ident, path, {}, **k)
         return [m["seq"] for m in got], more, im.read_cursor(path), time.time() - t0
 
+    def whole(name, answer, what, **k):
+        # What it got, more, cursor, seconds.
+        got = look(name, answer, **k)
+        assert got[:3] == ([n + 1], False, n + 1), (what, got, len(calls))
+
     try:
-        assert look("a", pages)[:3] == ([n + 1], False, n + 1), "found behind all the others"
+        im.NOTIFY_LOOKING = 600  # only the looks that are about time may run out of it, however busy the machine is
+        whole("a", pages, "found behind all the others")
         assert len(calls) < 40, len(calls)
-        assert look("b", pages, seen=n + 1)[:3] == ([n + 1], False, n + 1), "what the stream showed skips nothing"
-        assert look("c", lambda after: pages(after, 7))[:3] == ([n + 1], False, n + 1), "short pages (large letters) with more behind them"
+        whole("b", pages, "what the stream showed skips nothing", seen=n + 1)
+        whole("c", lambda after: pages(after, 7), "short pages (large letters) with more behind them")
         # a node from before `more` and `upto`; one that gives its rows in any order; one that gives the same page for ever
         assert look("d", lambda after: {"messages": pages(after)["messages"]})[0] == [n + 1]
         assert look("e", lambda after: dict(pages(after), messages=pages(after)["messages"][::-1]))[0] == [n + 1]
@@ -636,7 +643,7 @@ def many_quiet(im, ident):
         got = look("g", pages)
         assert got[0] == [] and got[1] and 0 < got[2] < n and got[3] < 1.5, got
         assert look("g", pages)[2] > got[2]
-        slow["s"], im.NOTIFY_LOOKING = 0, was[1]
+        slow["s"], im.NOTIFY_LOOKING = 0, 600
         assert look("g", pages)[0] == [n + 1], "nothing is lost"
         # the node fails halfway: what was looked at isn't looked at again
         def fails(after):
@@ -2068,6 +2075,27 @@ def old_words():
     print("ok: the words from before a current was called that")
 
 
+def one_process_only():
+    # tests/one_process.py, in a process of its own: what an empty or broken pid file says ends neither it nor its group.
+    said = subprocess.run([sys.executable, "-c", """import sys; sys.path.insert(0, sys.argv[1])
+import alone, os, signal
+for pid in (0, -1, 1, -os.getpid(), os.getpid(), os.getppid(), "7", None):
+    try:
+        os.kill(pid, signal.SIGTERM)
+        print("sent", pid)
+    except ProcessLookupError:
+        pass
+if hasattr(os, "killpg"):
+    try:
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+os.kill(os.getppid(), 0)
+print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True, start_new_session=os.name != "nt")
+    assert (said.returncode, said.stdout.split()) == (0, ["still", "here"]), said
+    print("ok: a suite's signal reaches one process")
+
+
 def every_command_in_help():
     # `currents --help` has each command in a line of at most 100 characters; only other names of one and what programs
     # call themselves are left out.
@@ -3309,6 +3337,7 @@ if __name__ == "__main__":
     reprove()
     silent_ps()
     quiet_commands()
+    one_process_only()
     every_command_in_help()
     current_wake()
     antigravity()

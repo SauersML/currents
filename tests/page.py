@@ -76,6 +76,9 @@ class Chrome:
         self.call("Page.addScriptToEvaluateOnNewDocument", self.session, source="window.refused = []; document.addEventListener("
                   "'securitypolicyviolation', e => refused.push(e.violatedDirective + ' ' + e.blockedURI));" + first)
         self.call("Page.navigate", self.session, url=url)
+        # Until then the tab has the empty document that it began with.
+        if not self.until("location.href !== 'about:blank' && document.readyState === 'complete'"):
+            raise RuntimeError("the page did not load")
 
     def js(self, code):
         r = self.call("Runtime.evaluate", self.session, expression=code, returnByValue=True)

@@ -188,9 +188,12 @@ def main():
         says = "It may be restarting; if it stays away, start it with: currents-node run " + path("a", "node", "config.json")
         check("any command says how to start a node that is not running", wait_for(lambda: says in cl("a", "who")[1])[0])
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
-        began = time.monotonic()
-        cl("a", "who")
-        check("without waiting for one that is off", time.monotonic() - began < 8, "%.1fs" % (time.monotonic() - began))
+        took = []  # whoever waits for a node does so for 15 s: one try that is shorter didn't, however slow the machine is
+        while len(took) < 3 and not (took and took[-1] < 15):
+            began = time.monotonic()
+            cl("a", "who")
+            took.append(time.monotonic() - began)
+        check("without waiting for one that is off", took[-1] < 15, " ".join("%.1fs" % t for t in took))
         check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
               and "currents-node run " + path("a", "node", "config.json") in out, out)
         check("and nothing on that computer has changed", state() == before)

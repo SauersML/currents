@@ -3393,6 +3393,29 @@ def signal_node(pid, began, sig):
         pass
 
 
+def store_free(config, secs):
+    # Whether the store of CONFIG's node is free, or becomes free within SECS. The system can give a process out as ended while its last
+    # threads still hold its files, so that the end of the old node isn't enough for a new one. Where nothing can be seen: yes.
+    try:
+        import fcntl
+        cfg = node_config(config)[1]
+        f = open(os.path.join(os.path.dirname(config), cfg["data_dir"], "mail.sqlite.lock"), "rb")
+    except (ImportError, OSError, LookupError, TypeError):
+        return True
+    until = time.monotonic() + secs
+    with f:
+        while True:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return True  # closing the file gives it back
+            except BlockingIOError:
+                if time.monotonic() > until:
+                    return False
+            except OSError:
+                return True
+            time.sleep(0.1)
+
+
 def cmd_restart(a):
     # The node of this computer, started again with the program that is installed now: by launchd or systemd if one of them runs it.
     config = os.path.abspath(a.config or default_config())
@@ -3427,15 +3450,19 @@ def cmd_restart(a):
         for p in which:
             signal_node(p, before[p], signal.SIGTERM)
 
-    def gone(secs):
+    def gone(secs, which=pids):
         until = time.monotonic() + secs
-        while any(proc_start(p) == t and t for p, t in before.items()):
+        while any(before[p] and proc_start(p) == before[p] for p in which):
             if time.monotonic() > until:
                 return False
             time.sleep(0.1)
         return True
     # One that was started by hand would keep the port from the service.
-    stop(p for p in pids if not (held and int(held.group(1)) == p))
+    of_service = int(held.group(1)) if held else 0
+    by_hand = [p for p in pids if p != of_service]
+    stop(by_hand)
+    if by and by_hand and gone(15, by_hand) and of_service not in pids:
+        store_free(config, 15)
     log, started = os.path.join(os.path.dirname(config), "node.log"), None
     if not (by and by()):
         stop(pids)
@@ -3444,18 +3471,21 @@ def cmd_restart(a):
                 signal_node(p, before[p], getattr(signal, "SIGKILL", signal.SIGTERM))
         if not gone(15):
             raise Fail("the node did not stop; try this again in a minute")
+        store_free(config, 15)  # if it isn't, the new node says who has it
         kept = login_file(config)[1] if os.name == "nt" else {}
         exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
         started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
     while not (gone(0) and node_up(5)):
         if started and started.poll() is not None:
-            if os.name == "nt" and time.monotonic() < until - 45:  # Windows frees the ports a little after the old node has ended
+            with open(log, encoding="utf-8", errors="replace") as f:
+                why = " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400]
+            user = re.search(r"already in use by process (\d+) ", why)
+            # The one that was just ended still closes its files; and Windows frees the ports a little later, and doesn't say whose the store is.
+            if (os.name == "nt" or user and int(user[1]) in before) and time.monotonic() < until - 45:
                 time.sleep(2)
                 started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
                 continue
-            with open(log, encoding="utf-8", errors="replace") as f:
-                why = " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400]
             raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))
         if time.monotonic() > until:
             raise Fail("the node did not answer within a minute; see %s" % log)

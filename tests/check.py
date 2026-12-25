@@ -35,8 +35,31 @@ def kill(pid, sig, real=os.kill):  # writes down each signal, and lets none thro
     if pid > 1 or not sig:
         real(pid, sig)
 m.os.kill = kill
+if os.environ.get("BLIND"):
+    m.store_free = lambda config, secs: True
 sys.argv[0] = os.environ["CLIENT"]
 m.main()
+'''
+
+
+# In place of a node that takes some seconds to close: its process has ended at once, and its store stays locked for a while, as when
+# the last thread of a node still holds its files.
+SLOW = '''#!%s
+import fcntl, json, os, signal, sys, time
+data = os.path.join(os.path.dirname(sys.argv[2]), json.load(open(sys.argv[2]))["data_dir"])
+lock = open(os.path.join(data, "mail.sqlite.lock"), "r+")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+lock.truncate(0)
+lock.write("process %%d on here since now" %% os.getpid())
+lock.flush()
+def end(*a):
+    if not os.fork():
+        time.sleep(4)
+    os._exit(0)
+signal.signal(signal.SIGTERM, end)
+print("ready", flush=True)
+while True:
+    time.sleep(1)
 '''
 
 
@@ -275,6 +298,31 @@ def main():
             check("restart helps there, too", rc == 0, out)
             well("it answers again", "a")
 
+        # A node that takes some seconds to close, first with a look at its lock, then with nothing but the new node's own word.
+        def slow():
+            exe = path("a", "slow", "currents-node")
+            os.makedirs(os.path.dirname(exe), exist_ok=True)
+            with open(exe, "w") as f:
+                f.write(SLOW % sys.executable)
+            os.chmod(exe, 0o755)
+            p = subprocess.Popen([exe, "run", path("a", "mail", "node", "config.json")], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            assert p.stdout.readline() == b"ready\n"
+            threading.Thread(target=p.wait, daemon=True).start()  # so that it is gone when it has ended
+            return p.pid
+
+        def in_use(old):
+            with open(path("a", "mail", "node", "node.log"), encoding="utf-8", errors="replace") as f:
+                return "already in use by process %d " % old in f.read()
+        if os.name != "nt":
+            for more in ({}, {"BLIND": "1"}):
+                stop("a")
+                check("the store is free", im.store_free(path("a", "mail", "node", "config.json"), 20))
+                old = slow()
+                rc, out = cl("a", "restart", **more)
+                check("a node that takes some seconds to close: " + ("the new one, told that it's in use, is started again" if more else "the new one waits for it"),
+                      rc == 0 and in_use(old) == bool(more) and not im.proc_start(old), out)
+            well("it is well after that", "a")
+
         # Under launchd or systemd, first with a node started by hand that has the port, then with the service's own.
         if os.name != "nt":
             svc, tools = os.path.join(work, "service"), os.path.join(work, "tools")
@@ -302,6 +350,13 @@ def main():
             rc, out = cl("a", "restart", **under)
             check("again: the service alone is asked", rc == 0 and service() != first and im.proc_start(service()) and not im.proc_start(first), out)
             well("well under a service", "a", **under)
+            os.kill(service(), signal.SIGTERM)
+            wait_for(lambda: not im.proc_start(service()), timeout=20)
+            os.unlink(svc)
+            check("the store is free", im.store_free(config, 20))
+            slow()
+            rc, out = cl("a", "restart", **under)
+            check("the service waits, too, for one started by hand that takes some seconds to close", rc == 0 and im.proc_start(service()), out)
             os.kill(service(), signal.SIGTERM)
             wait_for(lambda: not im.proc_start(service()), timeout=20)
             os.unlink(unit)

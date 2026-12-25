@@ -548,6 +548,15 @@ impl Node {
         Ok(all)
     }
 
+    /// (how many, the line on them) of the letters that wait for `agent` without having woken it, the muted ones left out, as
+    /// the client's notices say it. For a host over MCPL.
+    pub(crate) fn waiting_line(&self, agent: &str) -> Result<Option<(i64, String)>> {
+        let all: Vec<_> = self.waiting_for(agent)?.into_iter().filter(|w| w.2 != "muted").map(|w| (shown_name(&w.0), w.1, w.2, w.3)).collect();
+        let n: i64 = all.iter().map(|w| w.3).sum();
+        Ok((n > 0).then(|| (n, format!("- {n} more letter{} waiting unread, without having woken you: {}. Why, and how to change it: the tool wake_in, \
+            without a current", if n == 1 { " is" } else { "s are" }, listed(&all)))))
+    }
+
     fn waiting_json(&self, agent: &str) -> Result<Vec<Value>> {
         Ok(self.waiting_for(agent)?.into_iter()
             .map(|(from, node, why, n)| json!({ "from": from, "host": self.host_name(&node), "why": why, "n": n })).collect())

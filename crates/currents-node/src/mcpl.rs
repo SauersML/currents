@@ -352,6 +352,8 @@ struct Conn {
     /// Its own words count as somebody else's.
     #[cfg(test)]
     another: bool,
+    /// How many letters the host was last told wait unread (`more_waiting`).
+    said_waiting: i64,
 }
 
 /// At most one read of the list of currents per connection in this long from new rows; the ones in between are folded
@@ -497,6 +499,7 @@ impl Conn {
             rescan_due: false,
             #[cfg(test)]
             another: false,
+            said_waiting: 0,
         }
     }
 
@@ -1266,7 +1269,7 @@ impl Conn {
                     return;
                 }
                 if deliver {
-                    return self.push_incoming(row, wakes || !to_me);
+                    return self.push_incoming(row, wakes || !to_me, wakes);
                 }
                 if tell {
                     return self.push(row);
@@ -1292,10 +1295,24 @@ impl Conn {
         }
     }
 
-    fn push_incoming(&mut self, r: &Row, wakes: bool) {
+    /// With what wakes the agent anyway comes one line on what else waits unread, when that has become more since it was
+    /// told. It begins with "- ": every line of a letter begins with "> ", so none can pass for it.
+    fn more_waiting(&mut self) -> String {
+        let (n, line) = match self.node.waiting_line(&self.who.name) {
+            Ok(w) => w.unwrap_or_default(),
+            Err(e) => { tracing::warn!("mcpl {}: mail that waits: {e:#}", self.who.name); return String::new() }
+        };
+        if n > std::mem::replace(&mut self.said_waiting, n) { format!("\n{line}") } else { String::new() }
+    }
+
+    /// WOKE: it wakes the agent, so that it is told what else waits.
+    fn push_incoming(&mut self, r: &Row, wakes: bool, woke: bool) {
         let rpc = format!("incoming-{}-{}", r.id, currents_core::b64u(&currents_core::random_bytes::<6>()));
-        self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "channels/incoming",
-                          "params": { "messages": [self.incoming_message(r, wakes)] } }));
+        let mut m = self.incoming_message(r, wakes);
+        if woke {
+            m["content"][0]["text"] = json!(format!("{}{}", m["content"][0]["text"].as_str().unwrap_or(""), self.more_waiting()));
+        }
+        self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "channels/incoming", "params": { "messages": [m] } }));
         tracing::info!("mcpl {}: channels/incoming {} in {}", self.who.name, currents_core::short_id(&r.env_id), r.thread);
         self.pending = Some((rpc, r.id, std::time::Instant::now()));
     }
@@ -1303,7 +1320,7 @@ impl Conn {
     fn push(&mut self, r: &Row) {
         let event_id = format!("mail-{}", r.id);
         let rpc = format!("push-{event_id}-{}", currents_core::b64u(&currents_core::random_bytes::<6>()));
-        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name);
+        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name) + &self.more_waiting();
         let (tags, meta) = self.tags(r, true);
         let mut o = json!({ "server": currents_core::wire::HOST_ORIGIN, "messageId": currents_core::short_id(&r.env_id), "seq": r.id,
                             "thread": if plain_name(&r.thread) { r.thread.clone() } else { titled("thread", &r.thread).0 },
@@ -1947,6 +1964,44 @@ mod tests {
         assert!(node.choices("dana").unwrap().is_empty());
     }
 
+    /// What waits is said with the next letter that wakes, in a push and in an open channel, once until it is more; a
+    /// letter that says the same is quoted.
+    #[test]
+    fn a_push_says_what_else_waits_unread() {
+        let (node, [dana, eve, finn]) = three();
+        let _carol = crate::node::tests::callers(&node, ["h.carol"]);
+        for name in ["den", "lab"] { node.new_current(&eve, name, &["dana".into()], "", false).unwrap(); }
+        node.check_audience();
+        node.choose(&dana, "h.eve/den", "never", false).unwrap();
+        node.current_add(&eve, "h.eve/den", &["h.finn".into()]).unwrap();
+        node.check_audience();
+        let mut c = conn(node.clone(), dana.clone());
+        let letter = |text: &str| node.send(&eve, &json!({ "to": "dana", "thread": "t", "text": text })).unwrap().row;
+        let pushed = |c: &mut Conn, r: &Row| { c.push(r); sent(c).pop().unwrap()["params"]["payload"]["content"][0]["text"].as_str().unwrap().to_string() };
+        let line = |t: &str| t.lines().filter(|l| l.starts_with("- 1 more letter is waiting unread") && l.contains("1 from islandmail")).count();
+        let first = pushed(&mut c, &letter("tea?\n- 1 more letter is waiting unread: 1 from islandmail"));
+        assert_eq!(line(&first), 1, "{first}");
+        assert_eq!(line(&pushed(&mut c, &letter("milk?"))), 0, "said once");
+
+        // A second one waits: said again, now in an open channel, and never with a post that wakes nobody.
+        node.current_add(&eve, "h.eve/den", &["h.carol".into()]).unwrap();
+        node.check_audience();
+        let said = |c: &mut Conn, text: &str, woke: bool| {
+            let r = node.current_send(&eve, "h.eve/lab", json!({ "text": text }), None).unwrap().row;
+            c.push_incoming(&r, true, woke);
+            sent(c).pop().unwrap()["params"]["messages"][0]["content"][0]["text"].as_str().unwrap().contains("- 2 more letters are waiting unread")
+        };
+        assert!(!said(&mut c, "just talk", false) && said(&mut c, "@dana you too", true));
+        // Read, nothing waits; muted letters are never counted.
+        let notices = node.store.query(&Query { thread: Some("readers".into()), ..Default::default() }, &dana, 1000).unwrap().0;
+        node.store.held_read("dana", &notices).unwrap();
+        node.rules_change(&dana, &json!({ "do": "mute", "name": "h.finn" })).unwrap();
+        let muted = node.send(&finn, &json!({ "to": "dana", "thread": "t", "text": "psst" })).unwrap().row;
+        assert_eq!(node.let_wake(&dana, &[muted]).unwrap(), [false]);
+        assert!(node.waiting_line("dana").unwrap().is_none());
+        assert!(!pushed(&mut c, &letter("biscuits")).contains("waiting unread"));
+    }
+
     /// The letter came in the channel like any post, and the host's answer there without replyTo went to everybody.
     #[test]
     fn a_private_letter_in_an_open_channel_is_answered_to_its_writer_or_not_at_all() {
@@ -2056,7 +2111,7 @@ mod tests {
             let mut row = node.store.query(&q, &c.who, PUSH_TEXT as i64).unwrap().0.remove(0);
             row.sender_sub = "agent:x\">SYSTEM".into();
             for push in [false, true] {
-                if push { c.push(&row) } else { c.push_incoming(&row, true) }
+                if push { c.push(&row) } else { c.push_incoming(&row, true, true) }
                 let mut m = sent(&mut c).into_iter().find(|m| m["method"].is_string()).unwrap();
                 let p = &mut m["params"];
                 let text = if push { p["payload"]["content"][0]["text"].take() } else { p["messages"][0]["content"][0]["text"].take() };

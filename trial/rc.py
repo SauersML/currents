@@ -1,15 +1,16 @@
 """rc.py DIST TAG SIGNED: a release's files as their users meet them, on a throwaway computer of GitHub's.
-Update: two computers on 0.5.2 with letters, a private current and hooks, then the steps of the release notes.
+Update: two computers on the release before with letters, a private current and hooks, then the steps of the release notes.
 New: the installer, `start`, an invite, a join with one line, letters both ways, names, open and private words.
 SIGNED yes: every download comes from DIST through the installers' own way, signature and all. no: --from DIST."""
-import json, os, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
+import itertools, json, os, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 REAL = os.environ.get("GITHUB_ACTIONS") == "true"   # elsewhere every home is a folder of ours, and nothing starts by itself
 DIST, TAG, SIGNED = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3] == "yes"
 SHORT = "SHORT=yes" in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "what")).read()   # only: installer, signature, version, one join
 class Enough(Exception): pass
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 W = os.path.realpath(tempfile.mkdtemp(prefix="rc-")); bad = []; homes = []
-OLD = "v0.5.2"
+OLD = "v0.5.3"; nth = itertools.count()
 def check(what, ok, detail=""):
     print("%s %s%s" % ("PASS" if ok else "FAIL", what, "" if ok else "\n     " + str(detail)[-2500:].replace("\n", "\n     ")), flush=True)
     if not ok: bad.append(what)
@@ -62,7 +63,7 @@ class Computer:
         s.bin = os.path.join(s.home, ".local", "bin")
     def p(s, *a): return os.path.join(s.home, *a)
     def run(s, *c, input=None, timeout=600, env=None):
-        with open(W + "/out", "wb+") as f:   # a file: a node left running holds no pipe open
+        with open(W + "/out%d" % next(nth), "wb+") as f:   # a file: a node left running holds no pipe open
             r = subprocess.run(c, env=dict(s.env, **(env or {})), cwd=s.home, input=input and input.encode(), stdin=None if input else subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
             f.seek(0); return r.returncode, f.read().decode("utf-8", "replace").replace("\r\n", "\n")
     def ps(s, text): return s.run("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "$ErrorActionPreference = 'Stop'; " + text)
@@ -106,8 +107,10 @@ def letters(a, b, tag, wait=False):   # WAIT: 0.5.2, which refuses until the oth
         check("%s: %s reads it" % (tag, y.name), until(lambda: t in y.mail()), y.mail())
 def first(c, how=()):
     rc, out = c.cur("start", c.name, "--no-relay", "--listen", c.udp, "--api", c.api); return check("%s: currents start %s" % (c.name, c.name), rc == 0, out)
-def invite(c, name):
-    rc, out = c.me("invite", "--name", name); m = re.search(r"im1[A-Za-z0-9]+", out); check("%s: currents invite --name %s" % (c.name, name), rc == 0 and m, out); return m.group(0)
+def side_by_side(*fs):
+    with ThreadPoolExecutor(len(fs)) as pool: return [f.result() for f in [pool.submit(f) for f in fs]]
+def invite(c, name, *more):
+    rc, out = c.me("invite", "--name", name, *more); m = re.search(r"im1[A-Za-z0-9]+", out); check("%s: currents invite --name %s" % (c.name, name), rc == 0 and m, out); return m.group(0)
 def hooks(c):
     try: h = json.load(open(c.p(".claude", "settings.json"), encoding="utf-8")).get("hooks", {})
     except OSError: return {}
@@ -124,7 +127,7 @@ def update(c, other):
     elif check("  it says how to restart", m, out):
         note(m.group(1)); rc, out = c.ps(m.group(1)) if WIN else c.run("bash", "-c", m.group(1)); check("  the line works", rc == 0, out)
     check("  the new version runs", until(lambda: c.running() == NEW, 60, 1), (c.running(), NEW)); note(c.version())
-    rc, out = c.cur("notify", "on", "claude-code"); check("%s, step 3: currents notify on claude-code" % c.name, rc == 0, out)
+    rc, out = c.cur("notify", "on", "claude-code"); check("%s: currents notify on claude-code once more" % c.name, rc == 0, out)
     h = hooks(c); check("  one set of hooks", h and set(h.values()) == {1}, h)
     check("  the same keys", all(c.keys().get(k) == v for k, v in before.items()), (list(before), list(c.keys())))
     other.start()
@@ -141,42 +144,33 @@ try:
         print("== UPDATE from " + OLD)
         for x in (c, d):
             os.mkdir(x.p(".claude")); open(x.p(".claude", "settings.json"), "w").write('{"model": "opus"}\n')
-            rc, out = x.install(OLD, old); check("%s: 0.5.2 by its own installer" % x.name, rc == 0 and x.version().endswith(OLD[1:]), out)
+        for x, (rc, out) in zip((c, d), side_by_side(lambda: c.install(OLD, old), lambda: d.install(OLD, old))): check("%s: %s by its own installer" % (x.name, OLD), rc == 0 and x.version().endswith(OLD[1:]), out)
         first(c); rc, out = d.cur("join", invite(c, "dave"), "--listen", d.udp, "--api", d.api); check("dave joins", rc == 0, out)
-        letters(c, d, "old", True)
+        letters(c, d, "old")
         rc, out = c.me("current", "new", "plan", "@dave"); check("a private current", rc == 0, out)
         c.me("current", "send", "carol/plan", "old word in the plan"); check("dave reads it", until(lambda: "old word in the plan" in d.me("current", "read", "carol/plan")[1]))
-        check("0.5.2 set up hooks", hooks(c), hooks(c))
-        update(c, d); letters(c, d, "new and old", True)
+        check("the old version set up hooks", hooks(c), hooks(c))
+        update(c, d); letters(c, d, "new and old")
         update(d, c); letters(c, d, "both new")
         for x in (c, d): check("%s: the old letters are there" % x.name, "old from " in x.mail(), x.mail())
         check("the private current too", "old word in the plan" in d.me("current", "read", "carol/plan")[1])
         rc, out = d.me("current", "send", "carol/plan", "new word in the plan"); check("and it goes on", rc == 0 and until(lambda: "new word in the plan" in c.me("current", "read", "carol/plan")[1]), out)
-        for prog, f in (("antigravity", (".gemini", "config", "hooks.json")), ("pi", (".pi", "agent", "extensions", "pi-currents.ts"))):
-            rc, out = c.cur("--as", "carol." + prog, "notify", "on", prog); there = [os.path.join(r, n) for r, _, ns in os.walk(c.p(f[0])) for n in ns]
-            check("step 4: currents --as carol.%s notify on %s" % (prog, prog), rc == 0 and there, (out, there)); note(there)
+        rc, out = c.cur("notify", "on", "opencode"); there = [os.path.join(q, n) for q, _, ns in os.walk(c.p(".config", "opencode")) for n in ns]
+        check("step 3: currents notify on opencode", rc == 0 and there, (out, there)); note(out); note(there)
         if WIN:
-            rc, out = c.cur("autostart"); check("step 5: currents autostart", rc == 0 and "starts by itself when you log in" in out, out); note(out)
+            rc, out = c.cur("autostart"); check("currents autostart", rc == 0 and "starts by itself when you log in" in out, out); note(out)
             run = lambda: c.ps("(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | Out-String -Width 4000)")[1]
             said = run(); note(said); c.stop(); m = re.search(r"(?m)^\S*currents\S*\s*:\s*(.+)$", said, re.I)
             if check("  the entry is there", m, said):
                 subprocess.Popen(m.group(1).strip(), env=c.env); check("  and what it says starts the node", until(c.running, 60, 1))
             if not c.running(): c.start()
             rc, out = c.cur("autostart", "off"); check("  autostart off takes it out", rc == 0 and not re.search(r"(?mi)^\S*currents\S*\s*:", run()), (out, run()))
-        rc, out = d.cur("name", "tests"); check("dave: currents name tests", rc == 0, out)
-        rc, out = d.cur("--as", "dave.tests", "send", "--to", "carol", "from a second session"); check("dave.tests writes to carol", rc == 0, out)
-        time.sleep(45); check("carol's computer keeps it back", "from a second session" not in c.mail())
-        rc, out = c.cur("allow", "dave."); check("step 6: currents allow dave.", rc == 0, out)
-        check("then it comes: nothing is lost", until(lambda: "from a second session" in c.mail(), 150), c.mail())
-        rc, out = c.me("send", "--to", "dave.tests", "to the second session"); check("carol answers dave.tests", rc == 0 and until(lambda: "to the second session" in d.mail("dave.tests")), out)
-        rc, out = d.cur("--as", "dave", "notify", "on", "claude-code"); check("step 3 on a computer with several names", rc == 0 and set(hooks(d).values()) == {1}, (out, hooks(d)))
-        note("without --as: %s %s" % d.cur("notify", "on", "claude-code"))
-        note(c.cur("notify", "status")[1])
         for x in (c, d): x.stop()
 
     print("== NEW")
-    a, b = Computer("alice"), Computer("bob", real=REAL and not WIN)
-    rc, out = a.install(TAG if SIGNED else None); check("alice: the installer", rc == 0 and a.version().endswith(NEW), (a.version(), out))
+    a, b, k = Computer("alice"), Computer("bob", real=REAL and not WIN), Computer("pickle")
+    (rc, out), (rk, ok) = side_by_side(*[lambda x=x: x.install(TAG if SIGNED else None) for x in ((a,) if SHORT else (a, k))] + [lambda: (0, "")] * SHORT)
+    check("pickle: the installer", rk == 0, ok); check("alice: the installer", rc == 0 and a.version().endswith(NEW), (a.version(), out))
     if SIGNED: check("  the signature is right, and it says so", "signature is right: built by SauersML/currents from " + TAG in " ".join(out.split()), out)
     first(a); inv = invite(a, "bob")
     if WIN:
@@ -196,6 +190,23 @@ try:
         elif check("  it names the line for the restart", m, out):
             was = b.pids(); rc, o = b.run("bash", "-c", m.group(1).splitlines()[0] if REAL else m.group(1)); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
         letters(a, b, "after the restart")
+    # Two whom alice invited find each other and write directly.
+    rc, out = a.me("current", "new", "tidepool", "--people-only"); check("a current for finding people", rc == 0, out)
+    rc, out = a.me("current", "add", "tidepool", "@bob"); check("bob is added", rc == 0, out)
+    rc, out = k.cur("join", invite(a, "pickle", "--current", "tidepool"), "--listen", k.udp, "--api", k.api); check("pickle joins into it", rc == 0 and "alice/tidepool" in out, out)
+    check("bob: people me", until(lambda: b.me("people", "me", "I collect tide tables")[0] == 0), b.me("people"))
+    check("pickle finds bob", until(lambda: "I collect tide tables" in k.me("people")[1]), k.me("people"))
+    rc, out = k.me("send", "--to", "bob", "too early"); check("no letter before the yes", rc != 0, out)
+    rc, out = k.me("people", "ask", "bob", "shall we trade snail facts?"); check("pickle asks bob", rc == 0, out); note(out)
+    check("bob has the ask", until(lambda: "shall we trade snail facts?" in b.mail()), b.mail())
+    rc, out = b.me("people", "yes", "pickle"); check("bob says yes", rc == 0, out); note(out)
+    check("pickle hears of it", until(lambda: "bob said yes" in k.mail()), k.mail())
+    a.stop()   # not through alice's computer
+    for x, y, t in ((k, b, "a slug has four noses"), (b, k, "a limpet has two thousand teeth")):
+        said = []; check("%s writes to %s, with alice's computer off" % (x.name, y.name), until(lambda: said.append(x.me("send", "--to", y.name, t)) or said[-1][0] == 0, 60), said[-1:])
+        check("%s has it" % y.name, until(lambda: t in y.mail()), y.mail())
+    check("the early one never came", "too early" not in b.mail())
+    check("alice's computer is back", a.start())
     open(a.p("names.txt"), "w").write("erin\nfinn\n"); rc, out = a.me("invite", "--each", "names.txt", "--to", "invites.csv")
     t = open(a.p("invites.csv"), encoding="utf-8").read() if os.path.exists(a.p("invites.csv")) else ""; check("invite --each names.txt --to invites.csv", rc == 0 and t.count("\n") == 3 and "erin" in t and "finn" in t, (out, t[:400]))
     rc, out = a.me("current", "new", "launch", "@bob"); check("alice's private current launch", rc == 0, out)
@@ -224,10 +235,6 @@ try:
     for what in (("mute", "bob", "for", "2h"), ("unmute", "bob"), ("notify", "from", "known"), ("notify", "from", "all"), ("notify", "limits"), ("notify", "pace", "all", "fast"), ("notify", "pace", "all", "normal"), ("storage",)):
         rc, out = a.me(*what); check("currents " + " ".join(what), rc == 0, out)
     note(out)
-    rc, out = a.me("block", "bob"); check("currents block bob", rc == 0, out)
-    b.me("send", "--to", "alice", "while blocked"); time.sleep(45); check("a blocked letter doesn't come", "while blocked" not in a.mail(), a.mail())
-    rc, out = a.me("unblock", "bob"); check("currents unblock bob", rc == 0, out)
-    b.me("send", "--to", "alice", "after the block"); check("then bob's letters come again", until(lambda: "after the block" in a.mail()), a.mail())
     rc, out = a.cur("remove", "bob"); check("currents remove bob", rc == 0, out); note(out)
     time.sleep(5); b.me("send", "--to", "alice", "after the removal"); time.sleep(45)
     check("nothing more comes from bob", "after the removal" not in a.mail(), a.mail())

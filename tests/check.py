@@ -87,7 +87,7 @@ def main():
     os.makedirs(bins)
     node = os.path.join(bins, "currents-node" + (".exe" if os.name == "nt" else ""))
     shutil.copy2(a.bin, node)
-    people = {"a": "moss", "b": "biscuit", "c": "pickle", "d": "fern"}
+    people = {"a": "moss", "b": "biscuit", "c": "pickle", "d": "fern", "e": "gloom"}
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in people}
     printed, signals = [], os.path.join(work, "signals")
 
@@ -378,8 +378,19 @@ def main():
         os.replace(config, config + ".whole")
         with open(config, "w"):
             pass
-        said("a setup that was cut off", "d", "node", "was cut off", im.JOIN_AGAIN)
+        said("a damaged config of a node with mail: nothing is named that could lose it", "d", "node", "its mail is there", None)
         os.replace(config + ".whole", config)
+        for left in ("members.json", "config.json"):  # what a setup that was cut off leaves: the first without the other, or an empty one
+            folder = path("e", "mail", "node")
+            os.makedirs(folder)
+            with open(os.path.join(folder, left), "w"):
+                pass
+            said("a setup that was cut off, with %s" % left, "e", "node", "was cut off", im.JOIN_AGAIN)
+            os.rename(folder, folder + "-" + left)
+        rc, out = cl("e", "join", invite("gloom"), *fresh("e"))
+        check("what it named helps", rc == 0 and "joined as gloom" in out, out)
+        well("e is well", "e")
+        stop("e")
 
         # What waits.
         rc, out = cl("a", "current", "new", "party", "@biscuit")
@@ -432,7 +443,7 @@ def main():
         text = "\n".join(printed)
         with open(path("b", "mail", "identities", "biscuit.json")) as f:
             key = json.load(f)
-        no = [work, "jane-oneil", "moss", "biscuit", "pickle", "fern", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
+        no = [work, "jane-oneil", "moss", "biscuit", "pickle", "fern", "gloom", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
               "444455556666", socket.gethostname()] + [str(p) for ps in ports.values() for p in ps]
         login = getpass.getuser()
         found = [w for w in no if w and w in text] + re.findall(r"i?mr?1[A-Za-z0-9]{6,}|[0-9a-f]{16,}|\d+\.\d+\.\d+\.\d+", text)

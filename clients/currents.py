@@ -3324,14 +3324,21 @@ def check_node():
     except (Fail, OSError):
         known = True
     again = "currents restart" if own else "currents check"
+    folder = os.path.dirname(config)
+    whole = not os.path.exists(os.path.join(folder, "members.json"))
+    if os.path.exists(config):
+        try:
+            whole = bool(node_config(None))
+        except (Fail, OSError, ValueError, LookupError, TypeError):
+            whole = False
+    if not whole and env_var("URL") is None:
+        if os.path.exists(os.path.join(folder, "data")):
+            return ("wrong", "its config is missing or damaged, but its mail is there. Don't set anything up anew; ask whoever invited you for help", None), None
+        return ("wrong", "its setup was cut off before it was done. Give the folder node in ~/.currents another name, then use the line you "
+                "set it up with again", JOIN_AGAIN), None
     fresh = "wrong", "nothing is set up on this computer yet. Take the invite you were sent", JOIN_AGAIN
     if not own and not known and env_var("URL") is None and not identities_here():
         return fresh, None  # whatever answers at the usual address is another user's
-    if own:
-        try:
-            node_config(None)
-        except (Fail, OSError, ValueError, LookupError, TypeError):
-            return ("wrong", "its setup was cut off before it was done. Use the line you set it up with again", JOIN_AGAIN), None
     by_hand = "" if own else "; start it the way it was started, then look again"
     try:
         http("GET", MAIL + "/api/node", timeout=10)

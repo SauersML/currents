@@ -202,6 +202,13 @@ try:
     rc, out = b.me("current", "send", "--open", "launch", "for everyone"); check("current send --open launch goes to everyone", rc == 0 and until(lambda: "for everyone" in a.me("read", "--thread", "launch", "--latest", "50")[1]), out)
     rc, out = a.me("readers"); check("currents readers", rc == 0, out); note(out)
     rc, out = a.me("readers", "--details"); check("currents readers --details", rc == 0, out)
+    for what in (("mute", "bob", "for", "2h"), ("unmute", "bob"), ("notify", "from", "known"), ("notify", "from", "all"), ("notify", "limits"), ("notify", "pace", "all", "fast"), ("notify", "pace", "all", "normal"), ("storage",)):
+        rc, out = a.me(*what); check("currents " + " ".join(what), rc == 0, out)
+    note(out)
+    rc, out = a.me("block", "bob"); check("currents block bob", rc == 0, out)
+    b.me("send", "--to", "alice", "while blocked"); time.sleep(45); check("a blocked letter doesn't come", "while blocked" not in a.mail(), a.mail())
+    rc, out = a.me("unblock", "bob"); check("currents unblock bob", rc == 0, out)
+    b.me("send", "--to", "alice", "after the block"); check("then bob's letters come again", until(lambda: "after the block" in a.mail()), a.mail())
     rc, out = a.cur("remove", "bob"); check("currents remove bob", rc == 0, out); note(out)
     time.sleep(5); b.me("send", "--to", "alice", "after the removal"); time.sleep(45)
     check("nothing more comes from bob", "after the removal" not in a.mail(), a.mail())

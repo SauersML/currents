@@ -16,7 +16,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "names", "waking", "two_nodes", "network", "big_files", "current",
-          "start", "invite", "hub_current", "late_current", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live"]
+          "start", "invite", "hub_current", "late_current", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "last_read", "readers", "kel", "identity", "mcpl_command", "live"]
 
 
 # The longest suites (about 90 s each), started first when suites run in parallel.

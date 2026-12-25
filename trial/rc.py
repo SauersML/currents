@@ -3,7 +3,7 @@ Update: two computers on 0.5.2 with letters, a private current and hooks, then t
 New: the installer, `start`, an invite, a join with one line, letters both ways, names, open and private words.
 SIGNED yes: every download comes from DIST through the installers' own way, signature and all. no: --from DIST."""
 import json, os, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
-assert os.environ.get("GITHUB_ACTIONS") == "true", "only on a throwaway computer: it installs into the real home"
+REAL = os.environ.get("GITHUB_ACTIONS") == "true"   # elsewhere every home is a folder of ours, and nothing starts by itself
 DIST, TAG, SIGNED = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3] == "yes"
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 W = os.path.realpath(tempfile.mkdtemp(prefix="rc-")); bad = []; homes = []
@@ -90,16 +90,16 @@ class Computer:
     def mail(s, who=None): return s.cur("--as", who or s.name, "read", "--to-me", "--latest", "50")[1]
     def keys(s):
         d = s.p(".currents", "identities"); return {f: json.load(open(os.path.join(d, f))).get("seed") for f in os.listdir(d) if f.endswith(".json")}
-def letters(a, b, tag):
+def letters(a, b, tag, wait=False):   # WAIT: 0.5.2, which refuses until the other's key is here
     for x, y in ((a, b), (b, a)):
         t = "%s from %s, gr\u00fc\u00dfe" % (tag, x.name)
         # Just after a join the other's key is seconds away: the refusal must say so, and trying again must be enough.
         began, tries = time.time(), 0
         while True:
             rc, out = x.me("send", "--to", y.name, t); tries += 1
-            if not rc or "ry again" not in out or time.time() - began > 90: break
+            if not rc or not wait or "ry again" not in out or time.time() - began > 90: break
             time.sleep(2)
-        if tries > 1: note("%s could write to %s after %.0f s, %d tries" % (x.name, y.name, time.time() - began, tries))
+        if tries > 1 or time.time() - began > 3: note("%s could write to %s after %.0f s, %d tries" % (x.name, y.name, time.time() - began, tries))
         check("%s: %s writes to %s" % (tag, x.name, y.name), rc == 0, out)
         check("%s: %s reads it" % (tag, y.name), until(lambda: t in y.mail()), y.mail())
 def first(c, how=()):
@@ -136,13 +136,13 @@ try:
         os.mkdir(x.p(".claude")); open(x.p(".claude", "settings.json"), "w").write('{"model": "opus"}\n')
         rc, out = x.install(OLD, old); check("%s: 0.5.2 by its own installer" % x.name, rc == 0 and x.version().endswith(OLD[1:]), out)
     first(c); rc, out = d.cur("join", invite(c, "dave"), "--listen", d.udp, "--api", d.api); check("dave joins", rc == 0, out)
-    letters(c, d, "old")
+    letters(c, d, "old", True)
     rc, out = c.me("current", "new", "plan", "@dave"); check("a private current", rc == 0, out)
     c.me("current", "send", "carol/plan", "old word in the plan"); check("dave reads it", until(lambda: "old word in the plan" in d.me("current", "read", "carol/plan")[1]))
     check("0.5.2 set up hooks", hooks(c), hooks(c))
     NEW = TAG[1:] if SIGNED else subprocess.run([os.path.join(DIST, [f for f in os.listdir(DIST) if f.startswith("currents-node-") and (f.endswith("windows.exe") if WIN else f.endswith("macos") if MAC else f.endswith("linux")) and (("aarch64" in f) == (os.uname().machine in ("arm64", "aarch64")) if not WIN else True)][0]), "--version"], capture_output=True, text=True).stdout.split()[-1]
     if "-" in NEW: NEW = NEW.split("-")[0]
-    update(c, d); letters(c, d, "new and old")
+    update(c, d); letters(c, d, "new and old", True)
     update(d, c); letters(c, d, "both new")
     for x in (c, d): check("%s: the old letters are there" % x.name, "old from " in x.mail(), x.mail())
     check("the private current too", "old word in the plan" in d.me("current", "read", "carol/plan")[1])
@@ -164,11 +164,13 @@ try:
     rc, out = c.cur("allow", "dave."); check("step 6: currents allow dave.", rc == 0, out)
     check("then it comes: nothing is lost", until(lambda: "from a second session" in c.mail(), 150), c.mail())
     rc, out = c.me("send", "--to", "dave.tests", "to the second session"); check("carol answers dave.tests", rc == 0 and until(lambda: "to the second session" in d.mail("dave.tests")), out)
+    rc, out = d.cur("--as", "dave", "notify", "on", "claude-code"); check("step 3 on a computer with several names", rc == 0 and set(hooks(d).values()) == {1}, (out, hooks(d)))
+    note("without --as: %s %s" % d.cur("notify", "on", "claude-code"))
     note(c.cur("notify", "status")[1])
     for x in (c, d): x.stop()
 
     print("== NEW")
-    a, b = Computer("alice"), Computer("bob", real=not WIN)
+    a, b = Computer("alice"), Computer("bob", real=REAL and not WIN)
     rc, out = a.install(TAG if SIGNED else None); check("alice: the installer", rc == 0 and a.version().endswith(NEW), (a.version(), out))
     if SIGNED: check("  the signature is right, and it says so", "signature is right: built by SauersML/currents from " + TAG in " ".join(out.split()), out)
     first(a); inv = invite(a, "bob")
@@ -177,14 +179,14 @@ try:
         rc, out = b.cur("join", inv, "--listen", b.udp, "--api", b.api); check("bob joins: joined as bob", rc == 0 and "joined as bob" in out, out)
     else:
         if SIGNED: rc, out = b.run("bash", "-s", "--", inv, "--api", b.api, input=open(DIST + "/join.sh").read())
-        else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--api", b.api, "--from", DIST)
-        check("bob joins with one line, autostart on: done: you are bob", rc == 0 and out.rstrip().endswith("done: you are bob"), out)
+        else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--api", b.api, "--from", DIST, "--no-test", *([] if REAL else ["--no-service"]))
+        check("bob joins with one line%s: done: you are bob" % (", autostart on" if REAL else ""), rc == 0 and out.rstrip().endswith("done: you are bob"), out)
     note(out); letters(a, b, "first")
     if not WIN:
         rc, out = b.install(TAG if SIGNED else None); check("bob: the installer again", rc == 0, out)
         m = re.search(r"To restart it:\n((?:  .*\n)+)", out)
-        if check("  it names the line for the node that the system starts", m, out):
-            was = b.pids(); rc, o = b.run("bash", "-c", m.group(1).splitlines()[0]); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
+        if check("  it names the line for the restart", m, out):
+            was = b.pids(); rc, o = b.run("bash", "-c", m.group(1).splitlines()[0] if REAL else m.group(1)); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
         letters(a, b, "after the restart")
     open(a.p("names.txt"), "w").write("erin\nfinn\n"); rc, out = a.me("invite", "--each", "names.txt", "--to", "invites.csv")
     t = open(a.p("invites.csv"), encoding="utf-8").read() if os.path.exists(a.p("invites.csv")) else ""; check("invite --each names.txt --to invites.csv", rc == 0 and t.count("\n") == 3 and "erin" in t and "finn" in t, (out, t[:400]))
@@ -196,6 +198,10 @@ try:
     rc, out = b.me("current", "send", "--open", "launch", "for everyone"); check("current send --open launch goes to everyone", rc == 0 and until(lambda: "for everyone" in a.me("read", "--thread", "launch", "--latest", "50")[1]), out)
     rc, out = a.me("readers"); check("currents readers", rc == 0, out); note(out)
     rc, out = a.me("readers", "--details"); check("currents readers --details", rc == 0, out)
+    rc, out = a.cur("remove", "bob"); check("currents remove bob", rc == 0, out); note(out)
+    time.sleep(5); b.me("send", "--to", "alice", "after the removal"); time.sleep(45)
+    check("nothing more comes from bob", "after the removal" not in a.mail(), a.mail())
+    rc, out = a.me("send", "--to", "bob", "are you there"); check("nor goes to bob", rc != 0 and "nothing was sent" in out, out)
     rc, out = a.cur("notify", "status"); check("currents notify status", rc == 0, out)
 finally:
     if bad or sys.exc_info()[0]: tail()

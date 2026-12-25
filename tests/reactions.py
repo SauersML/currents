@@ -168,12 +168,16 @@ def main():
         check("current read shows it", 'reactions: pickle "yes"' in out, out[-400:])
         if not old:
             becomes("comet", "seeds on Monday", ["pickle: yes"])
+        # moss tells nobody what it reads. A reaction goes out all the same, and says no more than its words.
+        must("moss", "receipts", "off")
         must("comet", "send", "--to", "moss", "--thread", "garden", "rain is coming")
         rain = arrives("rain is coming", "moss")
         must("moss", "react", rain["id"], "good to know")
         becomes("moss", "rain is coming", ["moss: good to know"])
         time.sleep(3 * SYNC)
         check("comet sees %s" % ("nothing of it" if old else "it"), beside("comet", "rain is coming") == ([] if old else ["moss: good to know"]))
+        got = [r for m in mail("comet") if m["text"] == "rain is coming" for r in m.get("receipts", [])]
+        check("comet hears that moss's computer has the letter, not that moss read it", len(got) == 1 and got[0]["delivered"] and not got[0]["read"], got)
         texts = [m["text"] for m in mail("comet")]
         check("comet has no letter that it isn't meant to see", not [t for t in texts if "reaction to" in t], texts)
         check("no node says that a letter wasn't delivered", not [m for w in home for m in mail(w) if m["thread"] == "undelivered"])

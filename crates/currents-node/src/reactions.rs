@@ -423,6 +423,35 @@ mod tests {
         assert!(!beside(&n.pod, &n.dana, &env).contains(&"h.heron: later".to_string()));
     }
 
+    /// A reaction says its words and nothing about who has the letter or read it: no receipt comes of it on either side, for
+    /// anybody, also when its writer sends none.
+    #[test]
+    fn it_is_no_receipt() {
+        let n = net();
+        let rows = |node: &Node| -> Vec<(String, String)> {
+            ["receipts", "receipt_nodes", "receipts_waiting", "receipts_out"].iter().map(|t| {
+                let n: i64 = node.store.read().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap();
+                (t.to_string(), n.to_string())
+            }).collect()
+        };
+        n.pod.set_receipts(&n.dana, false).unwrap();
+        let env = private(&n.mac, &n.moss, "h.heron,dana", "for two");
+        let letter = n.mac.store.row_of(&env).unwrap().unwrap();
+        // heron reacts while the letter hasn't reached dana's computer.
+        let (before, was) = (n.mac.receipts_json(&letter), rows(&n.mac));
+        n.mac.react(&n.heron, &env, Some("yes")).unwrap();
+        assert_eq!((n.mac.receipts_json(&letter), rows(&n.mac)), (before.clone(), was.clone()));
+        assert!(before.as_array().unwrap().iter().any(|r| r["to"] == "dana" && r["delivered"].is_null()), "{before}");
+        // dana does, who sends no read receipts.
+        sync(&n.mac, &n.pod);
+        let there = rows(&n.pod);
+        n.pod.react(&n.dana, &env, Some("thanks")).unwrap();
+        assert_eq!(rows(&n.pod), there);
+        sync(&n.pod, &n.mac);
+        assert_eq!(beside(&n.mac, &n.moss, &env).len(), 2);
+        assert_eq!((n.mac.receipts_json(&letter), rows(&n.mac)), (before, was));
+    }
+
     #[test]
     fn an_open_letters_is_open() {
         let n = net();

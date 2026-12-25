@@ -71,7 +71,7 @@ class Computer:
         return s.run("bash", (where or DIST) + "/install.sh", *(["--from", DIST] if tag is None else ["--tag", tag]))
     def version(s): return s.run(os.path.join(s.bin, "currents-node" + (".exe" if WIN else "")), "--version")[1].strip()
     def running(s):
-        try: return json.load(urllib.request.urlopen("http://%s/api/node" % s.api, timeout=3)).get("version") or "?"
+        try: return json.load(urllib.request.urlopen("http://%s/api/node" % s.api, timeout=3)).get("build") or "?"
         except (OSError, ValueError): return None
     def pids(s):   # this home's nodes only: by the config they run
         conf = s.p(".currents", "node", "config.json")
@@ -165,9 +165,8 @@ try:
         else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--api", b.api, "--from", DIST)
         check("bob joins with one line, autostart on: done: you are bob", rc == 0 and out.rstrip().endswith("done: you are bob"), out)
     note(out); letters(a, b, "first")
-    rc, out = b.run(*(["bash", DIST + "/install.sh", *(["--tag", TAG] if SIGNED else ["--from", DIST])] if not WIN else ["cmd", "/c", "ver"])); check("the installer again", rc == 0, out)
     if not WIN:
-        note(out[-600:]); a_was = a.running()
+        rc, out = b.install(TAG if SIGNED else None); check("bob: the installer again", rc == 0, out)
         m = re.search(r"To restart it:\n((?:  .*\n)+)", out)
         if check("  it names the line for the node that the system starts", m, out):
             was = b.pids(); rc, o = b.run("bash", "-c", m.group(1).splitlines()[0]); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))

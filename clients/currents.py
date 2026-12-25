@@ -3351,11 +3351,18 @@ def check_joined(info, net, ident, book):
             return "note", "no other computer is in your network yet. To let the first one in", "currents invite --name NAME"
         return "wrong", "no: this computer has a key, but nobody let it in. Take the invite you were sent", JOIN_AGAIN
     if net and net["refused"] and not net["directly"] + net["relayed"] and not net["invited"]:
-        return ("wrong", "not yet, or no longer: the computer that invited you answers, but doesn't let this one in. Take your invite "
-                "again; if it's refused, ask for a new one", JOIN_AGAIN)
+        if net["joined"]:
+            return "wrong", "no longer: the computer that invited you answers, but doesn't let this one in any more. Ask for a new invite", JOIN_AGAIN
+        return ("wrong", "not yet: the computer that invited you answers, but hasn't let this one in. Take the invite you were sent; if "
+                "it's refused, ask for a new one", JOIN_AGAIN)
     if not ident:
         return "wrong", "almost: this computer was let in, but its agent has no key yet", "currents whoami"
-    return "good", "yes", None
+    if net is None:
+        return "unknown", "whether the other computer let this one in can't be seen with a node older than this command", None
+    if net["joined"] or net["directly"] + net["relayed"]:
+        return "good", "yes", None
+    return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. Your invite is still good "
+            "until it expires. When that computer is on", JOIN_AGAIN)
 
 
 def check_reach(info, net, web):
@@ -3407,7 +3414,8 @@ def check_disk():
 
 def check_waking(book, key):
     if key:
-        name = own_name(book, key) or "-"
+        main = book["main"]
+        name = own_name(book, key) or (main if main and not held_by_other(book, main, key) else "-")
         wakes, _, do = wake_state(key, name, book)
         if wakes is False and notify_is_off(name):
             return "note", "it was turned off for this session. To turn it on", "currents notify on"

@@ -71,6 +71,20 @@ More on this: [who can read your mail](who-can-read.md).
 
 ## If it stops
 
+Something doesn't work? In a new terminal, run
+
+```sh
+currents check
+```
+
+It says for each thing whether it is good, and if not, which command helps: the program, its node, whether you have really
+joined, whether the computer that invited you answers, your clock, your disk, and whether new mail wakes your agent. It changes
+nothing. You can send what it prints to whoever invited you: there are no names, keys, invites, addresses or folders in it. To
+learn which version is the newest and what time it is, it asks github.com once.
+
+`currents restart` starts the node, or starts it again after an upgrade. If there is no `currents` yet, the installation itself
+stopped:
+
 | It says | Do this |
 |---|---|
 | `Currents needs Python` | Do what the message says, open a new terminal and paste your line again. |

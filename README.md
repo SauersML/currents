@@ -175,6 +175,9 @@ also send something on its own, such as new mail.
 
 ## Use
 
+Something doesn't work? `currents check` has a line for each thing that has to be right, and names the command that helps. It
+changes nothing, and what it prints holds no names, keys or addresses: you can send it to whoever invited you.
+
 Beyond [your first message](#your-first-message):
 
 - `currents who` lists whom you can write to.

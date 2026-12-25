@@ -656,9 +656,21 @@ fn let_in(node: &Node, inv: &Invite) -> Result<bool, ApiError> {
         list.nodes.iter().any(|n| n.key == inv.node.key)
             && split_names(&inv.name).is_ok_and(|names| list.nodes.iter().find(|n| n.key == me).is_some_and(|m| names.iter().all(|n| m.covers(n))))
     };
-    let contact: bool = node.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM people_nodes WHERE node = ?)", [&inv.node.key], |r| r.get(0))
-        .map_err(anyhow::Error::from)?;
-    Ok(ours && !contact && node.agents().iter().any(|a| a.homes.iter().any(|h| fmt_key(h) == inv.node.key)))
+    Ok(ours && gave_agents(node, &inv.node.key)?)
+}
+
+/// Whether we hold a certificate of an agent of node `key`, other than one that people gave us.
+fn gave_agents(node: &Node, key: &str) -> anyhow::Result<bool> {
+    let contact: bool = node.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM people_nodes WHERE node = ?)", [key], |r| r.get(0))?;
+    Ok(!contact && node.agents().iter().any(|a| a.homes.iter().any(|h| fmt_key(h) == key)))
+}
+
+/// Whether some computer has let this one in: an invite that went through is noted here, or, for a join before v0.5.5 or by
+/// a reply line, one of `keys` (the nodes on the trust file that this one has not let in itself) gave us its agents.
+pub fn joined(node: &Node, keys: &[String]) -> anyhow::Result<bool> {
+    if node.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM joined_with)", [], |r| r.get(0))? { return Ok(true); }
+    for k in keys { if gave_agents(node, k)? { return Ok(true); } }
+    Ok(false)
 }
 
 /// The answer to POST /api/joins for an invite this node has joined with already: nothing is asked or changed. For one

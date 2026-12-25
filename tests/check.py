@@ -14,6 +14,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -30,6 +31,22 @@ if os.environ.get("FREE"):
     m.shutil.disk_usage = lambda p: collections.namedtuple("u", "total used free")(1 << 40, 0, int(os.environ["FREE"]))
 sys.argv[0] = os.environ["CLIENT"]
 m.main()
+'''
+
+
+# In place of launchctl and systemctl: runs the node of the one service, whose pid is in SVC, and writes down what it was asked.
+SERVICE = '''#!%s
+import os, signal, subprocess, sys, time
+svc, args = os.environ["SVC"], sys.argv[1:]
+with open(svc + ".asked", "a") as f: f.write(" ".join(args) + "\\n")
+pid = int(open(svc).read()) if os.path.exists(svc) else 0
+if "show" in args: print(pid)
+elif "print" in args: print("\\tpid = %%d" %% pid)
+elif args[-1] in ("currents-node", "gui/%%d/org.currents.node" %% os.getuid()) and ("restart" in args or "kickstart" in args):
+    if pid: os.kill(pid, signal.SIGTERM); time.sleep(2)
+    p = subprocess.Popen([os.environ["NODE"], "run", os.environ["CONFIG"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    open(svc, "w").write(str(p.pid))
+else: sys.exit(1)
 '''
 
 
@@ -64,7 +81,7 @@ def main():
     os.makedirs(bins)
     node = os.path.join(bins, "currents-node" + (".exe" if os.name == "nt" else ""))
     shutil.copy2(a.bin, node)
-    people = {"a": "moss", "b": "biscuit"}
+    people = {"a": "moss", "b": "biscuit", "c": "pickle"}
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in people}
     printed = []
 
@@ -120,6 +137,10 @@ def main():
         rows, wrong, out = look(host, **more)
         check(what, not wrong, out)
         return rows
+
+    def store(host):
+        folder = path(host, "mail", "node", "data")
+        return next(os.path.join(d, n) for d, _, ns in os.walk(folder) for n in ns if n.endswith((".db", ".sqlite")))
 
     def pid(host):
         try:
@@ -197,6 +218,7 @@ def main():
         # The inviting computer is off, and comes back.
         stop("a")
         said("the inviting computer is off", "b", "others", "doesn't answer", "currents check")
+        check("it has joined all the same", look("b")[0]["joined"]["state"] == "good")
         said("on that one: the node isn't running", "a", "node", "isn't running", "currents restart")
         rc, out = cl("a", "restart")
         check("restart starts it", rc == 0 and "runs again" in out, out)
@@ -212,6 +234,38 @@ def main():
             rc, out = cl("a", "restart")
             check("restart helps there, too", rc == 0, out)
             well("it answers again", "a")
+
+        # Under launchd or systemd, first with a node started by hand that has the port, then with the service's own.
+        if os.name != "nt":
+            svc, tools = os.path.join(work, "service"), os.path.join(work, "tools")
+            os.makedirs(tools)
+            for name in ("launchctl", "systemctl"):
+                with open(os.path.join(tools, name), "w") as f:
+                    f.write(SERVICE % sys.executable)
+                os.chmod(os.path.join(tools, name), 0o755)
+            config = path("a", "mail", "node", "config.json")
+            unit = path("a", "home", *(("Library", "LaunchAgents", "org.currents.node.plist") if sys.platform == "darwin"
+                                       else (".config", "systemd", "user", "currents-node.service")))
+            os.makedirs(os.path.dirname(unit), exist_ok=True)
+            with open(unit, "w") as f:
+                f.write("%s run %s" % (node, config))
+            under = dict(PATH=os.pathsep.join([tools, bins, os.environ["PATH"]]), SVC=svc, NODE=node, CONFIG=config)
+
+            def service():
+                with open(svc) as f:
+                    return int(f.read())
+            by_hand = pid("a")
+            rc, out = cl("a", "restart", **under)
+            check("with a service, the service runs it, and the one started by hand is gone", rc == 0 and im.proc_start(service())
+                  and not im.proc_start(by_hand) and pid("a") == by_hand, out)
+            first = service()
+            rc, out = cl("a", "restart", **under)
+            check("again: the service alone is asked", rc == 0 and service() != first and im.proc_start(service()) and not im.proc_start(first), out)
+            well("well under a service", "a", **under)
+            os.kill(service(), signal.SIGTERM)
+            wait_for(lambda: not im.proc_start(service()), timeout=20)
+            os.unlink(unit)
+            check("a is started by hand again", cl("a", "restart")[0] == 0)
 
         # Another program has the port.
         stop("b")
@@ -229,10 +283,37 @@ def main():
         # Put out, and invited anew.
         rc, out = cl("a", "remove", "biscuit")
         check("moss puts biscuit out", rc == 0, out)
-        said("put out", "b", "joined", "doesn't let this one in", im.JOIN_AGAIN)
+        said("put out", "b", "joined", "no longer: ", im.JOIN_AGAIN)
         rc, out = cl("b", "join", invite("biscuit"), "--bin", node)
         check("what it named helps", rc == 0 and "joined as biscuit" in out, out)
         well("in again", "b")
+
+        # Joined with a version before 0.5.5: nothing was noted.
+        def forget():
+            stop("b")
+            with sqlite3.connect(store("b")) as db:
+                n = db.execute("DELETE FROM joined_with").rowcount
+            db.close()
+            return n
+        check("the invites that went through were noted", forget() > 0)
+        check("b runs again", cl("b", "restart")[0] == 0)
+        stop("a")
+        check("a home from before that has joined, too", look("b")[0]["joined"]["state"] == "good")
+        check("a runs again", cl("a", "restart")[0] == 0)
+
+        # A join that found nobody: everything looks finished on c, and it is not joined.
+        late = invite("pickle")
+        stop("a")
+        rc, out = cl("c", "join", late, "--wait", "3", *fresh("c"))
+        check("nobody is there to join", "currents check" in out and "joined as" not in out, out)
+        cl("c", "whoami")
+        said("not joined: the other one was off", "c", "joined", "has never let this one in", im.JOIN_AGAIN)
+        check("a runs again", cl("a", "restart")[0] == 0)
+        said("not joined: the other one is on again", "c", "joined", "hasn't let this one in", im.JOIN_AGAIN)
+        rc, out = cl("c", "join", late, "--bin", node)
+        check("the same invite helps", rc == 0 and "joined as pickle" in out, out)
+        well("c is well", "c")
+        stop("c")
 
         # What waits.
         rc, out = cl("a", "current", "new", "party", "@biscuit")
@@ -285,7 +366,7 @@ def main():
         text = "\n".join(printed)
         with open(path("b", "mail", "identities", "biscuit.json")) as f:
             key = json.load(f)
-        no = [work, "jane-oneil", "moss", "biscuit", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
+        no = [work, "jane-oneil", "moss", "biscuit", "pickle", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
               "444455556666", socket.gethostname()] + [str(p) for ps in ports.values() for p in ps]
         login = getpass.getuser()
         found = [w for w in no if w and w in text] + re.findall(r"i?mr?1[A-Za-z0-9]{6,}|[0-9a-f]{16,}|\d+\.\d+\.\d+\.\d+", text)

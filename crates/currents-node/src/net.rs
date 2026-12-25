@@ -665,7 +665,9 @@ pub async fn check(node: &Node) -> serde_json::Value {
     // Whoever invited this computer, if somebody did; else those it has invited.
     let invited = others.is_empty();
     let all = if invited { guests } else { others };
-    let mut out = serde_json::json!({ "network": "up", "relay": "none", "peers": all.len(), "invited": invited,
+    let keys: Vec<String> = all.iter().map(fmt_key).collect();
+    let joined = invited || block_in_place(|| crate::invite::joined(node, &keys)).unwrap_or(false);
+    let mut out = serde_json::json!({ "joined": joined, "network": "up", "relay": "none", "peers": all.len(), "invited": invited,
                                       "tried": 0, "directly": 0, "relayed": 0, "refused": 0 });
     let Some(d) = node.dialer.lock().unwrap().clone() else {
         out["network"] = if all.is_empty() { "resting" } else { "down" }.into();

@@ -9,7 +9,7 @@ permissions:
   actions: read
 concurrency:
   group: trial-rc
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   what:
     runs-on: ubuntu-24.04

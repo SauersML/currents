@@ -5,6 +5,8 @@ SIGNED yes: every download comes from DIST through the installers' own way, sign
 import json, os, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
 REAL = os.environ.get("GITHUB_ACTIONS") == "true"   # elsewhere every home is a folder of ours, and nothing starts by itself
 DIST, TAG, SIGNED = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3] == "yes"
+SHORT = "SHORT=yes" in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "what")).read()   # only: installer, signature, version, one join
+class Enough(Exception): pass
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 W = os.path.realpath(tempfile.mkdtemp(prefix="rc-")); bad = []; homes = []
 OLD = "v0.5.2"
@@ -131,45 +133,46 @@ def tail():
         for f in (c.p(".currents", "node", "node.log"), c.p(".currents", "join.log")):
             if os.path.exists(f): print("== %s\n%s" % (f, open(f, encoding="utf-8", errors="replace").read()[-3500:]))
 try:
-    c, d = Computer("carol"), Computer("dave")
-    old = W + "/old"; os.mkdir(old); fetch("https://github.com/SauersML/currents/releases/download/%s/install.%s" % (OLD, "ps1" if WIN else "sh"), old + "/install." + ("ps1" if WIN else "sh"))
-    print("== UPDATE from " + OLD)
-    for x in (c, d):
-        os.mkdir(x.p(".claude")); open(x.p(".claude", "settings.json"), "w").write('{"model": "opus"}\n')
-        rc, out = x.install(OLD, old); check("%s: 0.5.2 by its own installer" % x.name, rc == 0 and x.version().endswith(OLD[1:]), out)
-    first(c); rc, out = d.cur("join", invite(c, "dave"), "--listen", d.udp, "--api", d.api); check("dave joins", rc == 0, out)
-    letters(c, d, "old", True)
-    rc, out = c.me("current", "new", "plan", "@dave"); check("a private current", rc == 0, out)
-    c.me("current", "send", "carol/plan", "old word in the plan"); check("dave reads it", until(lambda: "old word in the plan" in d.me("current", "read", "carol/plan")[1]))
-    check("0.5.2 set up hooks", hooks(c), hooks(c))
     NEW = TAG[1:] if SIGNED else subprocess.run([os.path.join(DIST, [f for f in os.listdir(DIST) if f.startswith("currents-node-") and (f.endswith("windows.exe") if WIN else f.endswith("macos") if MAC else f.endswith("linux")) and (("aarch64" in f) == (os.uname().machine in ("arm64", "aarch64")) if not WIN else True)][0]), "--version"], capture_output=True, text=True).stdout.split()[-1]
     if "-" in NEW: NEW = NEW.split("-")[0]
-    update(c, d); letters(c, d, "new and old", True)
-    update(d, c); letters(c, d, "both new")
-    for x in (c, d): check("%s: the old letters are there" % x.name, "old from " in x.mail(), x.mail())
-    check("the private current too", "old word in the plan" in d.me("current", "read", "carol/plan")[1])
-    rc, out = d.me("current", "send", "carol/plan", "new word in the plan"); check("and it goes on", rc == 0 and until(lambda: "new word in the plan" in c.me("current", "read", "carol/plan")[1]), out)
-    for prog, f in (("antigravity", (".gemini", "config", "hooks.json")), ("pi", (".pi", "agent", "extensions", "pi-currents.ts"))):
-        rc, out = c.cur("--as", "carol." + prog, "notify", "on", prog); there = [os.path.join(r, n) for r, _, ns in os.walk(c.p(f[0])) for n in ns]
-        check("step 4: currents --as carol.%s notify on %s" % (prog, prog), rc == 0 and there, (out, there)); note(there)
-    if WIN:
-        rc, out = c.cur("autostart"); check("step 5: currents autostart", rc == 0 and "starts by itself when you log in" in out, out); note(out)
-        run = lambda: c.ps("(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | Out-String -Width 4000)")[1]
-        said = run(); note(said); c.stop(); m = re.search(r"(?m)^\S*currents\S*\s*:\s*(.+)$", said, re.I)
-        if check("  the entry is there", m, said):
-            subprocess.Popen(m.group(1).strip(), env=c.env); check("  and what it says starts the node", until(c.running, 60, 1))
-        if not c.running(): c.start()
-        rc, out = c.cur("autostart", "off"); check("  autostart off takes it out", rc == 0 and not re.search(r"(?mi)^\S*currents\S*\s*:", run()), (out, run()))
-    rc, out = d.cur("name", "tests"); check("dave: currents name tests", rc == 0, out)
-    rc, out = d.cur("--as", "dave.tests", "send", "--to", "carol", "from a second session"); check("dave.tests writes to carol", rc == 0, out)
-    time.sleep(45); check("carol's computer keeps it back", "from a second session" not in c.mail())
-    rc, out = c.cur("allow", "dave."); check("step 6: currents allow dave.", rc == 0, out)
-    check("then it comes: nothing is lost", until(lambda: "from a second session" in c.mail(), 150), c.mail())
-    rc, out = c.me("send", "--to", "dave.tests", "to the second session"); check("carol answers dave.tests", rc == 0 and until(lambda: "to the second session" in d.mail("dave.tests")), out)
-    rc, out = d.cur("--as", "dave", "notify", "on", "claude-code"); check("step 3 on a computer with several names", rc == 0 and set(hooks(d).values()) == {1}, (out, hooks(d)))
-    note("without --as: %s %s" % d.cur("notify", "on", "claude-code"))
-    note(c.cur("notify", "status")[1])
-    for x in (c, d): x.stop()
+    if not SHORT:
+        c, d = Computer("carol"), Computer("dave")
+        old = W + "/old"; os.mkdir(old); fetch("https://github.com/SauersML/currents/releases/download/%s/install.%s" % (OLD, "ps1" if WIN else "sh"), old + "/install." + ("ps1" if WIN else "sh"))
+        print("== UPDATE from " + OLD)
+        for x in (c, d):
+            os.mkdir(x.p(".claude")); open(x.p(".claude", "settings.json"), "w").write('{"model": "opus"}\n')
+            rc, out = x.install(OLD, old); check("%s: 0.5.2 by its own installer" % x.name, rc == 0 and x.version().endswith(OLD[1:]), out)
+        first(c); rc, out = d.cur("join", invite(c, "dave"), "--listen", d.udp, "--api", d.api); check("dave joins", rc == 0, out)
+        letters(c, d, "old", True)
+        rc, out = c.me("current", "new", "plan", "@dave"); check("a private current", rc == 0, out)
+        c.me("current", "send", "carol/plan", "old word in the plan"); check("dave reads it", until(lambda: "old word in the plan" in d.me("current", "read", "carol/plan")[1]))
+        check("0.5.2 set up hooks", hooks(c), hooks(c))
+        update(c, d); letters(c, d, "new and old", True)
+        update(d, c); letters(c, d, "both new")
+        for x in (c, d): check("%s: the old letters are there" % x.name, "old from " in x.mail(), x.mail())
+        check("the private current too", "old word in the plan" in d.me("current", "read", "carol/plan")[1])
+        rc, out = d.me("current", "send", "carol/plan", "new word in the plan"); check("and it goes on", rc == 0 and until(lambda: "new word in the plan" in c.me("current", "read", "carol/plan")[1]), out)
+        for prog, f in (("antigravity", (".gemini", "config", "hooks.json")), ("pi", (".pi", "agent", "extensions", "pi-currents.ts"))):
+            rc, out = c.cur("--as", "carol." + prog, "notify", "on", prog); there = [os.path.join(r, n) for r, _, ns in os.walk(c.p(f[0])) for n in ns]
+            check("step 4: currents --as carol.%s notify on %s" % (prog, prog), rc == 0 and there, (out, there)); note(there)
+        if WIN:
+            rc, out = c.cur("autostart"); check("step 5: currents autostart", rc == 0 and "starts by itself when you log in" in out, out); note(out)
+            run = lambda: c.ps("(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | Out-String -Width 4000)")[1]
+            said = run(); note(said); c.stop(); m = re.search(r"(?m)^\S*currents\S*\s*:\s*(.+)$", said, re.I)
+            if check("  the entry is there", m, said):
+                subprocess.Popen(m.group(1).strip(), env=c.env); check("  and what it says starts the node", until(c.running, 60, 1))
+            if not c.running(): c.start()
+            rc, out = c.cur("autostart", "off"); check("  autostart off takes it out", rc == 0 and not re.search(r"(?mi)^\S*currents\S*\s*:", run()), (out, run()))
+        rc, out = d.cur("name", "tests"); check("dave: currents name tests", rc == 0, out)
+        rc, out = d.cur("--as", "dave.tests", "send", "--to", "carol", "from a second session"); check("dave.tests writes to carol", rc == 0, out)
+        time.sleep(45); check("carol's computer keeps it back", "from a second session" not in c.mail())
+        rc, out = c.cur("allow", "dave."); check("step 6: currents allow dave.", rc == 0, out)
+        check("then it comes: nothing is lost", until(lambda: "from a second session" in c.mail(), 150), c.mail())
+        rc, out = c.me("send", "--to", "dave.tests", "to the second session"); check("carol answers dave.tests", rc == 0 and until(lambda: "to the second session" in d.mail("dave.tests")), out)
+        rc, out = d.cur("--as", "dave", "notify", "on", "claude-code"); check("step 3 on a computer with several names", rc == 0 and set(hooks(d).values()) == {1}, (out, hooks(d)))
+        note("without --as: %s %s" % d.cur("notify", "on", "claude-code"))
+        note(c.cur("notify", "status")[1])
+        for x in (c, d): x.stop()
 
     print("== NEW")
     a, b = Computer("alice"), Computer("bob", real=REAL and not WIN)
@@ -184,6 +187,7 @@ try:
         else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--api", b.api, "--from", DIST, *([] if REAL else ["--no-service"]))
         check("bob joins with one line%s: done: you are bob" % (", autostart on" if REAL else ""), rc == 0 and out.rstrip().endswith("done: you are bob"), out)
     note(out); letters(a, b, "first")
+    if SHORT: raise Enough
     if not WIN:
         rc, out = b.install(TAG if SIGNED else None); check("bob: the installer again", rc == 0, out)
         m = re.search(r"To restart it:\n((?:  .*\n)+)", out)
@@ -214,6 +218,7 @@ try:
     check("nothing more comes from bob", "after the removal" not in a.mail(), a.mail())
     rc, out = a.me("send", "--to", "bob", "are you there"); check("nor goes to bob", rc != 0 and "nothing was sent" in out, out)
     rc, out = a.cur("notify", "status"); check("currents notify status", rc == 0, out)
+except Enough: pass
 finally:
     if bad or sys.exc_info()[0]: tail()
     for x in homes:

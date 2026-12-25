@@ -179,7 +179,7 @@ try:
         rc, out = b.cur("join", inv, "--listen", b.udp, "--api", b.api); check("bob joins: joined as bob", rc == 0 and "joined as bob" in out, out)
     else:
         if SIGNED: rc, out = b.run("bash", "-s", "--", inv, "--api", b.api, input=open(DIST + "/join.sh").read())
-        else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--api", b.api, "--from", DIST, "--no-test", *([] if REAL else ["--no-service"]))
+        else: rc, out = b.run("bash", DIST + "/join.sh", inv, "--api", b.api, "--from", DIST, *([] if REAL else ["--no-service"]))
         check("bob joins with one line%s: done: you are bob" % (", autostart on" if REAL else ""), rc == 0 and out.rstrip().endswith("done: you are bob"), out)
     note(out); letters(a, b, "first")
     if not WIN:

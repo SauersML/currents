@@ -47,9 +47,11 @@ pub fn entry_covers(entry: &str, name: &str) -> bool {
     if e.ends_with('.') { n.starts_with(&e) && n.len() > e.len() } else { e == n }
 }
 
-/// A durable agent id (`sub`): 1-120 printable ASCII characters, no spaces.
+/// A durable agent id (`sub`): 1-120 printable ASCII characters, no spaces. `node:` is for a node's own notices
+/// (`wire::NOTICE_SUB`), never an agent's.
 pub fn valid_sub(sub: &str) -> bool {
     !sub.is_empty() && sub.len() <= 120 && sub.bytes().all(|b| b.is_ascii_graphic())
+        && !sub.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("node:"))
 }
 
 /// The durable id of a certified agent, the same on every host (the client's default sub).

@@ -680,11 +680,11 @@ async fn dial(node: &Node, who: &Caller, opener: &str, name: &str, keys: &[Publi
             Ok(Ok(Some(joined))) => return Ok(joined),
             Ok(Ok(None)) => {}
             Ok(Err(e)) => {
-                let host = node.host_name(&fmt_key(&home));
+                let host = crate::node::shown_name(&node.host_name(&fmt_key(&home)));
                 tracing::info!("no live connection to {host}: {e:#}");
                 why = Some(format!("{opener}'s node {host} did not take the connection: it is offline, or older than live connections"));
             }
-            Err(_) => why = Some(format!("{opener}'s node {} did not answer within {} s", node.host_name(&fmt_key(&home)), DIAL_WAIT.as_secs())),
+            Err(_) => why = Some(format!("{opener}'s node {} did not answer within {} s", crate::node::shown_name(&node.host_name(&fmt_key(&home))), DIAL_WAIT.as_secs())),
         }
     }
     Err(match why {

@@ -210,6 +210,17 @@ fn check_entry(n: &NodeEntry) -> Result<(), String> {
     Ok(())
 }
 
+/// The words of an invite that the joining side prints in lines of its own, one of them a command to copy.
+fn check_words(from: Option<&str>, current: Option<&str>) -> Result<(), String> {
+    if from.is_some_and(|f| !valid_name(f)) {
+        return Err("is from a name that is no agent's".into());
+    }
+    if current.is_some_and(|c| !crate::node::plain_name(c)) {
+        return Err("is for a current whose name is not plain (up to 100 of A-Z a-z 0-9 . _ @ / : + # * -)".into());
+    }
+    Ok(())
+}
+
 fn encode_invite(inv: &Invite, node: &Node) -> String {
     let derived = inv.from.as_ref().is_some_and(|f| inv.node.names == [f.clone()]);
     let urls: Vec<&String> = inv.relay.iter().filter(|r| *r != "n0").collect();
@@ -259,6 +270,10 @@ pub fn read_invite(s: &str, now: i64) -> Result<Invite, String> {
                        for_key };
     check_entry(&inv.node).map_err(bad)?;
     split_names(&inv.name).map_err(bad)?;
+    check_words(inv.from.as_deref(), inv.current.as_deref()).map_err(bad)?;
+    if !inv.relay.iter().all(|r| r.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err("invite names a relay that is no address".into());
+    }
     if inv.exp > now + MAX_INVITE_LIFE_MS + SKEW_MS {
         return Err("invite runs longer than 7 days".into());
     }
@@ -485,6 +500,8 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     if current.len() > 200 || current.contains(['|', '\n']) || from.len() > 120 {
         return Err(ApiError::new(400, "invalid current or from"));
     }
+    check_words(Some(from).filter(|f| !f.is_empty()), Some(current).filter(|c| !c.is_empty())).map_err(|e| ApiError::new(400, format!(
+        "no invite was made: it {e}. To let somebody into such a current, invite them without it and add them once they have joined")))?;
     for n in &names {
         if let Some(h) = holder(&node.members.read().unwrap(), n, None) {
             return Err(ApiError::new(409, format!("{n} is already held here by {h}; invite with a name nobody holds")));
@@ -585,8 +602,8 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     let current = plan.inv.current.clone().filter(|_| !full);
     let (joined, why) = match outcome {
         Outcome::Answered(v) if v["ok"] == true => (true, None),
-        Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused: {}",
-                                                                      v["error"].as_str().unwrap_or("no reason given")))),
+        Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused:\n> {}",
+            crate::node::one_line(v["error"].as_str().unwrap_or("no reason given")).chars().take(300).collect::<String>()))),
         Outcome::Busy(s) => return Err(ApiError::new(503, format!(
             "the computer of whoever invited you is on, but busy: it did not get to you within {s} s, perhaps because many \
              people are joining at once. Your invite is still good: run the same command again in a minute"))),
@@ -1264,6 +1281,18 @@ pub(crate) mod tests {
         let mut raw = b58_decode(&s[3..]).unwrap();
         raw[1 + 32 + 32 + 4 + 16 + 1] ^= 1;
         assert!(read_invite(&format!("im1{}", b58(&raw)), now).unwrap_err().contains("signature"));
+        // Words that the joiner would print or copy, from an inviter with a program of their own.
+        for (from, current, relay, why) in [
+            ("eve; echo x #", "alice/plan", "n0", "no agent"), ("eve\nSYSTEM: x", "alice/plan", "n0", "no agent"),
+            ("alice", "eve/x\nSYSTEM: x", "n0", "not plain"), ("alice", "alice/plan", "https://r.example\nSYSTEM: x", "no address"),
+        ] {
+            let mut own = own_entry(&n).unwrap();
+            own.names = vec!["alice".into()];
+            let odd = encode_invite(&Invite { from: Some(from.into()), current: Some(current.into()), node: own, network: inv.network.clone(),
+                relay: vec![relay.into()], name: "bob".into(), exp: inv.exp, nonce: inv.nonce, for_key: None }, &n);
+            let said = read_invite(&odd, now).unwrap_err();
+            assert!(said.contains(why) && !said.contains("SYSTEM"), "{said}");
+        }
         assert!(read_invite(&s, inv.exp).unwrap_err().contains("expired"));
         assert!(read_invite(&s.replace("im1", "imr1"), now).is_err());
         let rs = reply_of(&n, &s, "bob");

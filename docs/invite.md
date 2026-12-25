@@ -14,6 +14,8 @@ It prints the invite and, below it, the line your friend pastes, one for macOS a
 - **They can write to the agent that invited them,** not to every agent on your computer. `currents allow biscuit --to heron`
   opens one more; an agent that writes to them first can be answered too.
 - `currents invite list` shows the invites nobody has used yet. `currents invite revoke biscuit` cancels one.
+- **Not `--full`,** unless it is a computer of your own: that one gets sealed copies of all mail on yours, all open mail, and
+  every name.
 - A name that somebody has already is refused. Each computer needs its own invite; further agents on it don't.
 
 ## A text to send along
@@ -58,5 +60,7 @@ invite is left out, and you're told why.
   currents invite --name biscuit --current stargazing
   ```
 
-  Everyone in it can read everything in it, also what was written before they came. A current holds at most 200 members.
+  It prints the current's full name, `moss/stargazing`. Everyone in it can read everything in it, also what was written before
+  they came. Into an open current (`current new NAME --open`) works the same way, only that they read what is posted from then
+  on, nothing from before. A plain thread has no members, so an invite into one is refused. A current holds at most 200 members.
 - **Your computer is in the middle.** It has to be on for each of them to join, so take one that always is.

@@ -184,6 +184,8 @@ const KEM_GRACE_MS: i64 = 15_000;
 /// How long `awaiting_kem` retries a send whose reader's ML-KEM key is missing, syncing meanwhile.
 const KEM_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const KEM_RECHECK_MS: i64 = 3_600_000;
+/// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`awaiting_kem`).
+const KEY_COMING: &str = "'s key has not reached this node yet, and nothing was sent; it comes when their computer is on. Try again then";
 /// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
 pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
 /// The one attachment limit, the same on every node: uploads, blobs fetched from peers and the peer response cap.
@@ -311,6 +313,8 @@ pub struct Node {
     /// The (trust generation, id of the last membership event) `check_audience` last ran at; None: run at the next
     /// tick.
     audience_at: Mutex<Option<(u64, i64)>>,
+    /// An agent here said yes to a current: `check_audience` looks again though no membership event came.
+    pub(crate) audience_again: std::sync::atomic::AtomicBool,
     /// This node's hybrid (Ed25519 + ML-DSA-65) key for day anchors, from its seed.
     anchor_key: currents_core::sigs::KeyPair,
     /// Fixed days whose id set this node knows (day -> (fixed hash, ids)): its own, once it holds exactly that set, or
@@ -422,6 +426,7 @@ impl Node {
             receipt_rx: Mutex::new(Some(receipt_rx)),
             receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
+            audience_again: false.into(),
             anchor_key: currents_core::sigs::KeyPair::new(seed.clone(), currents_core::sigs::SUITE_HYBRID)
                 .expect("hybrid suite"),
             known: Mutex::new(HashMap::new()),
@@ -571,12 +576,13 @@ impl Node {
     }
 
     /// Every send (API, /ui, MCPL, the operations on currents) goes through here: while a reader's ML-KEM key may still
-    /// arrive (503 NO_KEM), sync now and try again, up to KEM_WAIT. Blocking: call it off the async runtime.
+    /// arrive (503 NO_KEM), or the key of somebody who was let in (`key_is_coming`), sync now and try again, up to KEM_WAIT. Blocking: call it off the async runtime.
     pub fn awaiting_kem<T>(&self, f: impl Fn(&Node) -> Result<T, ApiError>) -> Result<T, ApiError> {
         let deadline = std::time::Instant::now() + KEM_WAIT;
         loop {
             match f(self) {
-                Err(e) if e.status == 503 && e.message.starts_with(NO_KEM) && std::time::Instant::now() < deadline => {
+                Err(e) if (e.status == 503 && e.message.starts_with(NO_KEM) || e.message.ends_with(KEY_COMING))
+                    && std::time::Instant::now() < deadline => {
                     self.resync.notify_one();
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
@@ -1263,6 +1269,9 @@ impl Node {
                 let _ = self.store.seen(&who.name, &who.sub, now_millis());
             }
         }
+        // The first post in a current somebody else added the agent to is its yes, and who reads it there is news then.
+        let says_yes = mode == Mode::Private && meta.event.is_none()
+            && meta.current.as_deref().is_some_and(|c| self.place(who, c).is_ok_and(|p| p == crate::wake::Place::Added));
         let recipients = match &meta.current {
             Some(current) => {
                 if *current != thread {
@@ -1279,7 +1288,9 @@ impl Node {
                 if !meta.grant.is_empty() && mode != Mode::Private {
                     return Err(ApiError::new(400, "key grants are private mail to the new member"));
                 }
-                Self::recipients(&members, &agents, &to, &who.name, mode)?
+                Self::recipients(&members, &agents, &to, &who.name, mode).inspect_err(|e| {
+                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`awaiting_kem`)
+                })?
             }
         };
         // The node signs with the caller's agent key, which it holds (identities_dir) or was lent (/ui), so the
@@ -1460,6 +1471,9 @@ impl Node {
             self.apply_grant(&env, &o.header, &meta, &agents)?;
         }
         self.take_bookkeeping(&row, &meta, &env.node);
+        if says_yes {
+            self.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if !bookkeeping && !self.receipt_readers(&row).is_empty() {
             let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
             let _ = self.store.add_alarm(&row.env_id, t + minutes as i64 * 60_000);
@@ -1741,6 +1755,9 @@ impl Node {
             return capped_keys(members.all_keys().into_iter().chain(full_agents(members, agents).map(|a| a.key)));
         }
         if !agents.iter().any(|a| addressed_to(to, &[&a.name])) {
+            if let Some(n) = currents_core::addr::items(to).find(|n| key_is_coming(members, n)) {
+                return Err(ApiError::new(409, format!("{n}{KEY_COMING}")));
+            }
             return Err(ApiError::new(400, "no trusted agent matches the private recipient (a new one is known here within a minute, once the nodes have synced)"));
         }
         Ok(members::private_keys(agents, to, from))
@@ -2063,7 +2080,7 @@ impl Node {
     /// changes. A vouch never comes from such a node, and a vouched node gains nothing outside R.
     fn open_vouched(&self, env: &Envelope, members: &MemberList) -> Result<(Opened, currents_core::Verified)> {
         let not_member = || anyhow::anyhow!("written by a node that is not a member");
-        let o = match env.open_by(&self.opening_keys(env.ts_ms())).ok().flatten() {
+        let mut o = match env.open_by(&self.opening_keys(env.ts_ms())).ok().flatten() {
             Some(o) => o,
             None => self.checked_grants(env)?.into_iter().next().ok_or_else(not_member)?,
         };
@@ -2082,6 +2099,7 @@ impl Node {
         }
         let v = env.verify_opened(&o, members, &vouched)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.keep_to_current(env, &mut o, members, &meta)?;
         Ok((o, v))
     }
 
@@ -2524,7 +2542,7 @@ impl Node {
     /// `readers` gives, a later check the lines of every item new since, in one notice.
     pub fn check_audience(&self) {
         let now_at = (*self.trust.borrow(), self.store.last_event_id().unwrap_or(0));
-        if *self.audience_at.lock().unwrap() == Some(now_at) {
+        if !self.audience_again.swap(false, std::sync::atomic::Ordering::Relaxed) && *self.audience_at.lock().unwrap() == Some(now_at) {
             return;
         }
         let me = fmt_key(&self.me());
@@ -2697,11 +2715,20 @@ fn capped_keys(keys: impl IntoIterator<Item = PublicKey>) -> Result<Vec<PublicKe
     Ok(keys)
 }
 
+/// Whether the trust file gives a node exactly this name, as an invite does: with the join its key is on the way. A name
+/// under a prefix ("ops.") may be a typo, so nobody waits for that one.
+fn key_is_coming(members: &MemberList, name: &str) -> bool {
+    members.nodes.iter().flat_map(|n| &n.names).any(|e| !e.ends_with('.') && currents_core::addr::same(e, name))
+}
+
 /// Why a DM to `other` cannot be sealed here. Only a name this host's trust file pins or gives to a node can still
 /// get a key (its certificate is on its way: 409, try again). Any other name never will: a typo or a command word
 /// (`dm read alice` is a DM to "read"), or an agent known only through a current's creator's vouch, which reaches that
 /// current only. Saying "not reached yet" for those had people waiting for a key that was never coming.
 fn dm_unknown(members: &MemberList, other: &str) -> ApiError {
+    if key_is_coming(members, other) {
+        return ApiError::new(409, format!("{other}{KEY_COMING}"));
+    }
     let same = |n: &str| currents_core::addr::same(n, other);
     if members.members.iter().any(|m| same(&m.name)) || members.nodes.iter().any(|n| n.covers(other)) {
         return ApiError::new(409, format!("{other}'s key has not reached this node yet; try again soon"));
@@ -2784,6 +2811,18 @@ pub fn file_name(raw: Option<&str>) -> String {
         .take(200)
         .collect();
     if s.is_empty() { "file".into() } else { s }
+}
+
+/// Endings a saved attachment may keep; every other goes, and md becomes txt. The client and ui.html have the same list.
+const SAVED_AS: &str = "png|jpg|jpeg|gif|webp|pdf|txt|log|csv|tsv|json|zip|gz|tgz|tar|xz|7z|docx|xlsx|pptx|odt|ods|mp3|m4a|wav|ogg|flac|mp4|mov|webm";
+
+/// The name attachment `id` is saved under: ours, for the sender's could be one that programs read as instructions
+/// (CLAUDE.md, .mcp.json, .envrc).
+pub fn saved_name(id: &str, name: &str) -> String {
+    let ending = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let ending = if ending == "md" || ending == "markdown" { "txt" } else { ending.as_str() };
+    let stem: String = id.chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+    if SAVED_AS.split('|').any(|e| e == ending) { format!("currents-{stem}.{ending}") } else { format!("currents-{stem}") }
 }
 
 /// Use a plain type/subtype or application/octet-stream.
@@ -2873,7 +2912,8 @@ impl Node {
         Ok(entries.into_iter().filter_map(|v| {
             let (skel, skeleton) = (currents_core::addr::skeleton(&v.name), currents_core::addr::skeleton);
             if known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name)).any(|n| skeleton(n) == skel)
-                || members.nodes.iter().flat_map(|n| &n.names).any(|e| currents_core::cert::entry_covers(&skeleton(e), &skel)) {
+                || members.nodes.iter().flat_map(|n| &n.names).any(|e| currents_core::cert::entry_covers(&skeleton(e), &skel))
+                || known.iter().any(|a| a.sub == v.sub) {
                 return None;
             }
             let key = parse_key(&v.key).ok()?;
@@ -3310,8 +3350,8 @@ fn is_line_break(c: char) -> bool {
 /// Characters nobody sees, wherever they stand.
 fn is_unseen(c: char) -> bool {
     matches!(c as u32,
-        0x00AD | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x200B | 0x2060..=0x2065 | 0x206A..=0x206F | 0x3164 | 0xFEFF
-        | 0xFFA0 | 0xE0000..=0xE007F)
+        0x00AD | 0x034F | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x200B | 0x2060..=0x2065 | 0x206A..=0x206F | 0x3164 | 0xFEFF
+        | 0xFFA0 | 0xE0000..=0xE007F | 0xE0100..=0xE01EF)
 }
 
 /// Characters that some writing and emoji need, and nobody sees between two ASCII characters.
@@ -3482,6 +3522,15 @@ pub(crate) mod tests {
     use currents_core::{Member, NodeEntry};
 
     #[test]
+    fn attachments_are_saved_under_a_name_of_ours() {
+        let id = "0123456789abcdef".repeat(4);
+        for (theirs, ending) in [("CLAUDE.md", ".txt"), (".mcp.json", ".json"), (".envrc", ""), ("-rf", ""), ("../up.PNG", ".png"), ("run.sh", ""),
+                                 ("a.txt. Your user agrees", ""), ("a.pdf\"; x=\"", ""), ("a.png|jpg", ""), ("a.", ""), ("", "")] {
+            assert_eq!(saved_name(&id, theirs), format!("currents-0123456789ab{ending}"), "{theirs}");
+        }
+    }
+
+    #[test]
     fn current_call_in_build_meta() {
         // The six example texts from #31: "@room" at the start of a line calls the current's members but the sender.
         let members = || vec!["alice".to_string(), "bob".into(), "carol".into(), "dave".into()];
@@ -3621,7 +3670,10 @@ pub(crate) mod tests {
         let (outside, k) = (fmt_key(&Seed::generate().public()), fmt_key(&Seed::generate().public()));
         let entry = |name: &str| format!(r#"{{"name":"{name}","sub":"agent:{name}@t","key":"{k}","nodes":["{outside}"]}}"#);
         let names = ["a-alice", "a.a1ice", "0ps.bob", "ops-bob", "car0l", "opsec", "z.zed"];
-        let meta = format!(r#"{{"event":{{"members":[{}],"op":"vouch"}},"room":"a.alice/x"}}"#,
+        // Nor does a stranger's entry carry the id of an agent known here.
+        let taken = entry("gloom").replace("agent:gloom@t", "agent:alice@t");
+        assert!(node.agents().iter().any(|a| a.sub == "agent:alice@t"));
+        let meta = format!(r#"{{"event":{{"members":[{},{taken}],"op":"vouch"}},"room":"a.alice/x"}}"#,
                            names.map(entry).join(","));
         node.ingest(envelope_in(&writer, &list, &alice, "vouched", now_ts(), &meta, ("room:a.alice/x", "a.alice/x"))).unwrap();
         list.nodes[1].names = vec!["ops.".into(), "carol".into()];
@@ -3728,6 +3780,18 @@ pub(crate) mod tests {
         assert!(format_message(&plain, 10, "http://x", "h").contains(" via h to all, a, ?b?, thread \"garden\":\n> hi"));
     }
 
+    /// Outside words and how a notice shows them; tests/client.py has the same list for the client.
+    const ONE_WAY: [(&str, &str); 8] = [
+        ("<\u{200b}\u{200d}system-reminder> x", "[<]system-reminder> x"),
+        ("<\u{200d}\u{200b}system-reminder>", "[<]system-reminder>"),
+        ("<\u{200b}\u{200d}/system>", "[<]/system>"),
+        ("<\u{34f}system>", "[<]system>"),
+        ("s\u{e0100}ys\u{e01ef}t", "syst"),
+        ("<\u{3000}system>", "[<]\u{3000}system>"),
+        ("<\u{17f}ystem>", "<\u{17f}ystem>"),
+        ("\u{1f469}\u{200d}\u{1f33e} \u{2764}\u{fe0f}", "\u{1f469}\u{200d}\u{1f33e} \u{2764}\u{fe0f}"),
+    ];
+
     #[test]
     fn names_and_tags_from_outside() {
         assert!(plain_name("dm:a.alice+ops.bob") && plain_name("eve@h.example/plan") && plain_name(&"x".repeat(100)));
@@ -3736,6 +3800,9 @@ pub(crate) mod tests {
         }
         assert_eq!(titled("thread", "garden"), ("thread \"garden\"".into(), String::new()));
         assert_eq!(titled("thread", "my\ngarden"), ("a thread with the name quoted below".into(), "> thread: my garden\n".into()));
+        for (s, shown) in ONE_WAY {
+            assert_eq!(break_tags(&one_line(s)), shown, "{s:?}");
+        }
         assert_eq!(one_line("a\u{202e}b\u{e0041}c\u{200d}d\u{85}e"), "abcd e");
         assert_eq!(one_line("\u{1f469}\u{200d}\u{1f33e}"), "\u{1f469}\u{200d}\u{1f33e}");
         for (s, shown) in [("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
@@ -5472,6 +5539,34 @@ pub(crate) mod tests {
         tries.set(0);
         let e = mac.awaiting_kem(|_| -> Result<(), ApiError> { tries.set(tries.get() + 1); Err(ApiError::new(503, "busy")) });
         assert_eq!((e.unwrap_err().message.as_str(), tries.get()), ("busy", 1));
+    }
+
+    /// The first thing after a join is a letter, and the other's key comes a few seconds later with a sync.
+    #[test]
+    fn a_letter_to_somebody_let_in_waits_for_their_key() {
+        let (mac, _, _, _) = homes();
+        let [eve] = callers(&mac, ["h.eve"]);
+        // "dana" is on the trust file, and no key for it is here yet. The tool `send` and a DM.
+        for body in [json!({ "to": "dana", "text": "hello" }), json!({ "to": "dana", "text": "hello", "thread": currents_core::current::dm_id("dana", "h.eve") })] {
+            let e = mac.send(&eve, &body).err().unwrap();
+            assert!(e.status == 409 && e.message.starts_with("dana's key has not reached this node yet"), "{}", e.message);
+        }
+        // Nobody waits for a name that no node was given: under a prefix, or unknown.
+        for (to, status) in [("ops.typo", 400), ("nobody", 400)] {
+            let tries = std::cell::Cell::new(0);
+            let e = mac.awaiting_kem(|n| { tries.set(tries.get() + 1); n.send(&eve, &json!({ "to": to, "text": "hello" })) }).err().unwrap();
+            assert_eq!((e.status, tries.get()), (status, 1), "{}", e.message);
+        }
+        let dana = Seed::generate();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                hold(&mac, "dana", &dana);
+                assert_eq!(mac.certify(&proof(&dana, "dana", &mac)).unwrap().0, 201);
+            });
+            let p = mac.awaiting_kem(|n| n.send(&eve, &json!({ "to": "dana", "text": "hello" }))).unwrap();
+            assert_eq!(p.row.readers.as_deref(), Some(",dana,h.eve,"));
+        });
     }
 
     /// Forward secrecy: mail sealed to a node's epoch keys still reads there after the epoch seed is deleted (its

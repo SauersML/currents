@@ -134,8 +134,8 @@ input, textarea, select { font: inherit; color: var(--text); background: var(--i
 // Everything from the network (message text, names, file names, topics) goes into the page as text nodes only.
 const PAGE = 200;
 const $ = id => document.getElementById(id);
-// Without the marks that turn the direction of the text after them.
-const shown = s => String(s).replace(/[\u202a-\u202e\u2066-\u2069]/g, '');
+// Without the marks that turn the direction of the text after them, and characters nobody sees.
+const shown = s => String(s).replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]|\udb40[\udc00-\udc7f]/g, '');
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, currents: [], currentsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
@@ -262,8 +262,19 @@ const nameList = (a, max) => a.length > max ? a.slice(0, max).join(', ') + ' and
 
 /* ---------- message text: a small Markdown subset, built as DOM nodes ---------- */
 const INLINE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g;
-// A link says where it goes, where its text says something else.
-function link(text, url) { const a = el('a', null, text === url ? text : text + ' (' + url + ')'); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a; }
+// A link says where it goes, where its text says something else; and which computer that is, as the browser reads it,
+// where the address itself doesn't begin with it (a name in front, letters of other alphabets).
+function goes(text, url) {
+  let u; try { u = new URL(url); } catch (e) { return null; }
+  const bare = url.toLowerCase().startsWith(u.protocol + '//' + u.host) && /^([\/?#:]|$)/.test(url.slice((u.protocol + '//' + u.host).length));
+  const at = [text === url ? '' : url, bare ? '' : 'goes to ' + u.host].filter(Boolean).join(', ');
+  return at ? text + ' (' + at + ')' : text;
+}
+function link(text, url) {
+  const said = goes(text, url);
+  if (said == null) return document.createTextNode(text);
+  const a = el('a', null, said); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a;
+}
 function inline(box, text) {
   const re = new RegExp(INLINE.source, 'g');
   let i = 0, m;
@@ -290,7 +301,7 @@ function inline(box, text) {
   if (i < text.length) box.append(text.slice(i));
 }
 function renderText(box, text) {
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const lines = shown(text).replace(/\r\n?/g, '\n').split('\n');
   let para = [], list = null;
   const flush = () => { if (para.length) { const p = el('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
   for (let k = 0; k < lines.length; k++) {
@@ -356,8 +367,8 @@ function fillRow(b, r) {
   if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
   if (l) {
     const s = el('div', 's');
-    if (l.kind === 'event') s.append(dn(l.from) + ' ' + plain(l.snippet));
-    else s.append(el('b', null, dn(l.from) + ': '), plain(l.snippet));
+    if (l.kind === 'event') s.append(shown(dn(l.from) + ' ' + plain(l.snippet)));
+    else s.append(el('b', null, dn(l.from) + ': '), shown(plain(l.snippet)));
     kids.push(s);
   } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
   const w = alert ? [] : waitingOn(r);
@@ -470,7 +481,7 @@ function composer(onSend, placeholder) {
 function setReply(m) {
   if (!V || !V.c) return;
   S.replyTo = m ? m.id : null; V.c.rep.hidden = !m;
-  if (m) { V.c.rep.textContent = 'Replying to ' + dn(m.from) + ': ' + oneLine(m.text); V.c.ta.focus(); }
+  if (m) { V.c.rep.textContent = shown('Replying to ' + dn(m.from) + ': ' + oneLine(m.text)); V.c.ta.focus(); }
 }
 function buildView() {
   const scroll = el('div', 'scroll'), more = el('button', 'earlier', 'Show older messages'), msgs = el('div');
@@ -511,7 +522,7 @@ function displayOrder(arr) {
 function msgNode(m, newDay, first) {
   const d = when(m.ts), row = el('div', 'msg' + (first ? ' first' : ''));
   if (newDay) row.append(el('div', 'day', d ? dayLabel(d) : ''));
-  if (m.kind === 'event') { row.classList.add('event'); row.append(dn(m.from) + ' ' + (m.text || '')); return row; }
+  if (m.kind === 'event') { row.classList.add('event'); row.append(shown(dn(m.from) + ' ' + (m.text || ''))); return row; }
   if (m.reply_to) row.classList.add('reply');
   const top = first ? el('div') : row;
   if (first) {
@@ -530,7 +541,7 @@ function msgNode(m, newDay, first) {
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
-  for (const f of m.files || []) row.append(fileNode(f));
+  (m.files || []).forEach((f, i) => row.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1))));
   return row;
 }
 // Without hover (touch), tapping a message shows its reply button; tapping elsewhere hides it.
@@ -546,11 +557,18 @@ function onTap(ev) {
 const lazy = 'IntersectionObserver' in window ? new IntersectionObserver(es => {
   for (const e of es) if (e.isIntersecting) { lazy.unobserve(e.target); e.target.load(); }
 }, { rootMargin: '400px' }) : null;
-function fileNode(f) {
+// A file is saved under a name of ours: the sender's could be one that programs read as instructions (CLAUDE.md, .envrc).
+const SAVED_AS = 'png|jpg|jpeg|gif|webp|pdf|txt|log|csv|tsv|json|zip|gz|tgz|tar|xz|7z|docx|xlsx|pptx|odt|ods|mp3|m4a|wav|ogg|flac|mp4|mov|webm';
+function savedName(stem, name) {
+  let e = (/\.([A-Za-z0-9]+)$/.exec(name) || ['', ''])[1].toLowerCase();
+  if (e === 'md' || e === 'markdown') e = 'txt';
+  return 'currents-' + stem.replace(/[^A-Za-z0-9-]/g, '') + (SAVED_AS.split('|').includes(e) ? '.' + e : '');
+}
+function fileNode(f, stem) {
   const name = f.name || 'file', box = el('div'), a = el('a', 'file', name + (f.size ? ' (' + size(f.size) + ')' : ''));
   a.href = '#';
   a.onclick = ev => { if (a.dataset.ready) return; ev.preventDefault();
-    fileUrl(f.id).then(u => { a.href = u; a.download = name; a.dataset.ready = '1'; a.click(); }).catch(() => {}); };
+    fileUrl(f.id).then(u => { a.href = u; a.download = savedName(stem, name); a.dataset.ready = '1'; a.click(); }).catch(() => {}); };
   if (/^image\/(png|jpeg|gif|webp)$/.test(f.type || '')) {
     const img = el('img', 'pic'); img.alt = f.name || 'picture'; img.loading = 'lazy';
     img.onload = () => { if (V && V.pinned) toBottom(); };

@@ -1,0 +1,276 @@
+name: system
+
+# One system of build.yml, in jobs side by side: the node is built once, as it is published, and handed to the suites and to
+# the installers; the Rust tests build for themselves meanwhile.
+on:
+  workflow_call:
+    inputs:
+      os: {type: string, required: true}
+      target: {type: string, required: true}
+      asset: {type: string, required: true}   # the end of its file's name in a release
+      exe: {type: string, default: ""}
+
+permissions:
+  contents: read
+
+# The installers download from this repository, whatever it is called.
+env:
+  CURRENTS_REPO: ${{ github.repository }}
+
+jobs:
+  node:
+    # Linux binaries link the runner's glibc: they build on 22.04 so they run on 22.04 and newer.
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ inputs.exe }}
+      # The test harnesses read the client's UTF-8 output and print it; Windows defaults to cp1252.
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default stable && rustup target add ${{ inputs.target }}
+      # Only main saves the cache; pull requests and branches restore main's. Many pull requests saving their own
+      # copies evict each other (and main's) from the 10 GB cache, and the save itself costs 1-2 minutes on macOS.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ${{ github.event_name == 'pull_request' && 'rust' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The store's SQLCipher builds OpenSSL from source; its configure script needs a full Perl, which Git's on
+      # Windows is not.
+      - name: Perl for OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
+      # Pull requests exercise a debug node (its dependencies are in the cache of the Rust tests); main and tags build
+      # the release binary that is packaged and published.
+      - name: Build
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            cargo build --locked -p currents-node --target ${{ inputs.target }}
+            echo "NODE_DIR=target/${{ inputs.target }}/debug" >> "$GITHUB_ENV"
+          else
+            cargo build --locked --release -p currents-node --target ${{ inputs.target }}
+            echo "NODE_DIR=target/${{ inputs.target }}/release" >> "$GITHUB_ENV"
+          fi
+      - name: Package
+        run: |
+          mkdir -p out
+          cp "$NODE_DIR/currents-node$EXE" out/
+          cd out
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "currents-node$EXE" > "currents-node$EXE.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: currents-node-${{ inputs.target }}
+          path: out/
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}   # 0: as long as the repository keeps them
+
+  rust:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ inputs.exe }}
+      # The test harnesses read the client's UTF-8 output and print it; Windows defaults to cp1252.
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default stable && rustup target add ${{ inputs.target }}
+      # Only main saves the cache; pull requests and branches restore main's. Many pull requests saving their own
+      # copies evict each other (and main's) from the 10 GB cache, and the save itself costs 1-2 minutes on macOS.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rust-${{ inputs.os }}-${{ inputs.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The store's SQLCipher builds OpenSSL from source; its configure script needs a full Perl, which Git's on
+      # Windows is not.
+      - name: Perl for OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
+      - name: Build the tests
+        run: cargo test --locked --target ${{ inputs.target }} --no-run
+      # What `cargo test` runs, its three kinds side by side: most of their time is waiting on timers.
+      - name: Test
+        run: |
+          mkdir "$RUNNER_TEMP/rust"
+          part() {
+            local name=$1 rc=0
+            shift
+            cargo test --locked --target ${{ inputs.target }} "$@" > "$RUNNER_TEMP/rust/$name" 2>&1 || rc=$?
+            echo "$rc" > "$RUNNER_TEMP/rust/$name.exit"
+          }
+          part unit --lib --bins &
+          part integration --test '*' &
+          part doc --doc &
+          wait
+          failed=0
+          for name in unit integration doc; do
+            echo "==== $name"
+            cat "$RUNNER_TEMP/rust/$name"
+            [ "$(cat "$RUNNER_TEMP/rust/$name.exit")" = 0 ] || { echo "== $name: FAILED"; failed=1; }
+          done
+          exit "$failed"
+
+  # The Python suites, many at once, because most of their time is waiting on timers. On Windows, where starting programs is
+  # slow, on two machines; elsewhere on one: GitHub gives this account 20 machines at once, 5 of them with macOS.
+  suites:
+    needs: node
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(startsWith(inputs.os, 'windows') && '[1, 2]' || '[1]') }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ inputs.exe }}
+      NODE_DIR: node
+      # The test harnesses read the client's UTF-8 output and print it; Windows defaults to cp1252.
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: currents-node-${{ inputs.target }}
+          path: node
+      - name: The node, as it was built   # an artifact keeps no file modes
+        run: |
+          chmod 755 "node/currents-node$EXE"
+          node/currents-node$EXE --version
+      - name: Exercise direct-peer mail and agent clients
+        run: |
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" -m venv "$RUNNER_TEMP/mail-test"
+          if [ -d "$RUNNER_TEMP/mail-test/Scripts" ]; then py="$RUNNER_TEMP/mail-test/Scripts/python"; else py="$RUNNER_TEMP/mail-test/bin/python"; fi
+          "$py" -m pip install -r clients/requirements.txt
+          "$py" -m pip install 'websockets>=12,<17'
+          "$py" tests/release_signature.py
+          mkdir -p "$RUNNER_TEMP/mail-tests"
+          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || 8 }} \
+            --part ${{ matrix.part }}/${{ strategy.job-total }} --bin "$NODE_DIR/currents-node$EXE"
+      # A failed suite keeps its folder: its nodes' logs say why (a node that stopped, a dial that hung), which the
+      # suite's own output does not.
+      - name: Node logs of failed suites
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ inputs.target }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/mail-tests/**/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The installers, on a machine without another node: tests/printed_commands.py finds and stops nodes by their name.
+  install:
+    needs: node
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ inputs.exe }}
+      NODE_DIR: node
+      # The test harnesses read the client's UTF-8 output and print it; Windows defaults to cp1252.
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: currents-node-${{ inputs.target }}
+          path: node
+      - name: The node, as it was built   # an artifact keeps no file modes
+        run: |
+          chmod 755 "node/currents-node$EXE"
+          node/currents-node$EXE --version
+      # The installers as a newcomer runs them, which gives the last published release; then against this build's own files laid
+      # out as a release, twice (both are upgrades), and in a home with a space, where every command they print is run.
+      - name: Install from this build (install.sh)
+        if: runner.os != 'Windows'
+        run: |
+          bash install.sh
+          ~/.local/bin/currents-node --version
+          mkdir dist
+          cp "$NODE_DIR/currents-node" "dist/currents-node-${{ inputs.asset }}"
+          cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
+          bash .github/old-names.sh dist
+          (cd dist && shasum -a 256 -- * > SHA256SUMS)
+          bash install.sh --from dist
+          bash install.sh --from dist
+          ~/.local/bin/currents-node --version
+          ~/.local/bin/currents --help > /dev/null
+          python3 tests/printed_commands.py dist
+      # From the last release under the old name: its own installer, then this one over it, and its own with these files.
+      - name: Upgrade an install under the old name (install.sh)
+        if: runner.os != 'Windows'
+        run: bash tests/old_install.sh dist
+      - name: Install from this build (install.ps1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          # In Windows PowerShell and in PowerShell 7: they ask for the newest version with different .NETs.
+          .\install.ps1
+          & "$HOME\.local\bin\currents-node.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item "$env:NODE_DIR\currents-node.exe" "dist\currents-node-${{ inputs.asset }}"
+          Copy-Item clients\currents.py, clients\pi-currents.ts, clients\requirements.txt dist\
+          & "C:\Program Files\Git\bin\bash.exe" .github/old-names.sh dist
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $sums = foreach ($f in Get-ChildItem dist -File) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower() + "  " + $f.Name }
+          Set-Content -Path dist\SHA256SUMS -Value $sums
+          .\install.ps1 -From dist
+          .\install.ps1 -From dist
+          & "$HOME\.local\bin\currents-node.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$HOME\.local\bin\currents.cmd" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tests\printed_commands.py dist
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Upgrade an install under the old name (install.ps1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
+          Invoke-WebRequest -UseBasicParsing "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.4.4/install.ps1" -OutFile old-install.ps1
+          .\old-install.ps1 -Tag v0.4.4
+          .\install.ps1 -From dist
+          $new = & "$HOME\.local\bin\currents-node.exe" --version
+          $old = & "$HOME\.local\bin\islandmail-node.exe" --version
+          if ("$new" -ne "$old" -or "$new" -notlike "currents-node *") { throw "islandmail-node is not currents-node: $old, $new" }
+          foreach ($c in "currents", "islandmail") {
+            & "$HOME\.local\bin\$c.cmd" --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "$c does not run" }
+          }
+          if (Test-Path "$HOME\.local\share\currents") { throw "a second folder was made" }
+          if ((Get-FileHash "$HOME\.local\share\islandmail\islandmail.py").Hash -ne (Get-FileHash dist\currents.py).Hash) { throw "the old path runs another client" }
+          # Its own installer still finds its files in a release of this build.
+          .\old-install.ps1 -From dist
+          & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "islandmail does not run" }
+      # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
+      - name: Install only what is rightly signed
+        run: |
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" tests/signed_install.py
+          if [ "$RUNNER_OS" = Windows ]; then "$host_python" tests/signed_install.py --pwsh; fi
+      # The runner images bring Node 22.
+      - name: Exercise the Pi extension
+        if: runner.os != 'Windows'
+        run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts

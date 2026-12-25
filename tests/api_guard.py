@@ -4,6 +4,7 @@
   (Unix), and says how to fix it;
 - a request whose Host is not this node's (DNS rebinding) or names another port gets 403, GETs included; loopback
   names with the API port pass, also through a forwarder as an ssh tunnel to 127.0.0.1 would be;
+- a POST that a browser sends for a page of another origin gets 403;
 - a connection that trickles its headers (slowloris) is closed;
 - hundreds of idle connections (the node limited to 256 open files) neither stop it answering for long nor stop it
   adopting a trust file change.
@@ -23,10 +24,14 @@ from two_nodes import check, free_port, report, run, suite_args, wait_for
 IDLE = 300
 
 
-def get(port, path, host=None, timeout=10):
+def get(port, path, host=None, timeout=10, method="GET", origin=None):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        c.putrequest("GET", path, skip_host=True)
+        c.putrequest(method, path, skip_host=True)
+        if origin:
+            c.putheader("Origin", origin)
+        if method == "POST":
+            c.putheader("Content-Length", "0")
         if host != "":
             c.putheader("Host", host or "127.0.0.1:%d" % port)
         c.endheaders()
@@ -129,6 +134,9 @@ def main():
         st, _ = get(port, "/ui", host="localhost:%d" % port)
         st2, _ = get(port, "/api/node", host="[::1]:%d" % port)
         check("loopback Hosts with the API port are served", st == 200 and st2 == 200, "%s %s" % (st, st2))
+        page = lambda o: get(port, "/ui/api/x", method="POST", **({"origin": o} if o else {}))  # noqa: E731
+        got = [page(o)[0] for o in ("https://gloom.example", "null", "http://localhost:%d" % port, "http://127.0.0.1:%d" % port, None)]
+        check("a page of another origin posts nothing, the view itself does", got == [403, 403, 403, 401, 401], got)
         fwd = forwarder(port)
         st, body = get(fwd, "/ui", host="127.0.0.1:%d" % port)
         check("/ui through a tunnel to 127.0.0.1 (same port) is served", st == 200 and b"<html" in body.lower(), st)

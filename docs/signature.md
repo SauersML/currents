@@ -47,6 +47,19 @@ Releases up to v0.5.2 have no `release.sigstore.json`. You can still install one
 `install.sh --tag v0.4.4`: the installer knows the SHA-256 of the file list (`SHA256SUMS`) of each of them, compares the
 files with that, and says so. Those lists were checked with `gh` when they were written into it, on 2026-12-25.
 
+If you joined with v0.5.3 or newer and go back to v0.5.2, the mail tools in Claude Code and Codex no longer start, because
+v0.5.2 doesn't know `currents mcp`. These lines go back and put that right on macOS and Linux (leave out the line of a
+program you don't have). Then restart the node and your agent's session:
+
+```sh
+currents mcp --remove codex
+claude mcp remove --scope user currents
+curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh | bash -s -- --tag v0.5.2
+curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.2/join.sh | bash
+```
+
+If you joined with v0.5.2 and only updated, the third line and the restart are enough.
+
 The trial versions v0.3.1 to v0.3.3 are another, older program (`mailnode`) and were never signed. The installer
 refuses them. If you want one anyway, download it from its release page and compare its `SHA256SUMS` with these:
 

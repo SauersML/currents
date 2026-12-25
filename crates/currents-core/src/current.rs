@@ -677,5 +677,8 @@ mod tests {
         assert!(Meta::parse(&vouch("bob", "")).is_err(), "a vouched member names at least one node");
         assert!(Meta::parse(&vouch("bob", "\"x\"")).is_err(), "nodes are keys");
         assert!(Meta::parse(&vouch("a b", &format!("\"{k}\""))).is_err());
+        for sub in [crate::wire::NOTICE_SUB, "node:x", "Node:x"] {
+            assert!(Meta::parse(&vouch("bob", &format!("\"{k}\"")).replace("agent:bob", sub)).is_err(), "{sub} is a node's own");
+        }
     }
 }

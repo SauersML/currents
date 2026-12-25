@@ -6,7 +6,8 @@
 //! an accept of its own from then on counts. Being added is told once per adder, in a line of the node's own.
 //!
 //! An add written by this node, that is by another session on this computer, counts as the agent's own. So does an
-//! invite that names a current, once it is used here.
+//! invite that names a current, once it is used here, and an add from before the rule by a node trusted in full: the
+//! agent has read along since, and an update must not silence that.
 
 use std::collections::HashMap;
 
@@ -46,6 +47,8 @@ struct Steps {
     own: String,
     /// The last add by another computer: (time, envelope), who, whether its node is trusted, when it came here (ms).
     added: Option<((String, String), String, bool, i64)>,
+    /// The last add from before the rule by a node trusted in full.
+    before: String,
 }
 
 /// An add to tell the agent of.
@@ -96,7 +99,7 @@ impl Node {
             return Ok(Place::In);
         }
         let s = self.steps(current, &who.name)?;
-        if s.own > s.left || self.accepted_at(&who.name, current)?.is_some_and(|at| at > s.left)
+        if s.own > s.left || s.before > s.left || self.accepted_at(&who.name, current)?.is_some_and(|at| at > s.left)
             || self.store.posted_since(current, &who.name, &s.left)? {
             return Ok(Place::In);
         }
@@ -105,8 +108,18 @@ impl Node {
         Ok(if named { Place::Added } else { Place::Out })
     }
 
+    /// When the rule began here (ms).
+    fn added_since(&self) -> Result<i64> {
+        Ok(self.store.read().query_row("SELECT v FROM settings WHERE k = 'added_since'", [], |r| r.get::<_, String>(0))?.parse()?)
+    }
+
+    fn trusts_in_full(&self, node: &str) -> bool {
+        let list = self.members.read().unwrap();
+        parse_key(node).is_ok_and(|k| list.is_node(&k) && !list.is_scoped(&k))
+    }
+
     fn steps(&self, current: &str, name: &str) -> Result<Steps> {
-        let (here, creator) = (fmt_key(&self.me()), creator_of(current));
+        let (here, creator, since) = (fmt_key(&self.me()), creator_of(current), self.added_since()?);
         let mut s = Steps::default();
         for (env, ts, from, raw, node, received) in self.store.event_steps(current)? {
             let Some(event) = Meta::parse(&raw).ok().and_then(|m| m.event) else { continue };
@@ -125,7 +138,12 @@ impl Node {
                 Event::Create { members, .. } | Event::Add { members } if names(members) => {
                     if node == here {
                         s.own = s.own.max(ts);
-                    } else if s.added.as_ref().is_none_or(|a| a.0 < (ts.clone(), env.clone())) {
+                        continue;
+                    }
+                    if received < since && self.trusts_in_full(&node) {
+                        s.before = s.before.max(ts.clone().min(ts_from_millis(received)));
+                    }
+                    if s.added.as_ref().is_none_or(|a| a.0 < (ts.clone(), env.clone())) {
                         s.added = Some(((ts, env), from, self.trusts(&node), received));
                     }
                 }
@@ -144,6 +162,7 @@ impl Node {
     pub fn set_accepted(&self, name: &str, current: &str) -> Result<()> {
         self.store.conn().execute("INSERT INTO accepted (agent, thread, at) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET at = excluded.at",
                                   params![norm(name), current, now_ts()])?;
+        self.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
         // 0 is no row: every connection looks at its currents again.
         let _ = self.events.send(0);
         Ok(())
@@ -172,8 +191,7 @@ impl Node {
     /// Tells `who` of each current (among `currents`) that somebody added it to, once per adder and stay. The notice
     /// wakes only if the adder's node may write to the agent anyway; what was there before this rule is told quietly.
     pub(crate) fn tell_added(&self, who: &Caller, currents: &[String]) -> Result<()> {
-        let since: i64 = self.store.read().query_row("SELECT v FROM settings WHERE k = 'added_since'", [],
-                                                     |r| r.get::<_, String>(0))?.parse()?;
+        let since = self.added_since()?;
         let mut news = Vec::new();
         for current in currents {
             let s = self.steps(current, &who.name)?;
@@ -298,6 +316,14 @@ pub(crate) mod tests {
         assert!(!pod.store.notices(crate::node::READERS_THREAD).unwrap().iter().any(|n| n.1.contains("reads your posts")));
 
         op(&pod, &dana, "accept", "h.bob/plan").unwrap();
+        // Who reads its posts there is told right after the yes, also without another membership event.
+        pod.check_audience();
+        let read_by = || pod.store.notices(crate::node::READERS_THREAD).unwrap().iter()
+            .filter(|n| n.0 == "dana" && n.1.contains("h.bob reads your posts")).count();
+        assert_eq!(read_by(), 1);
+        pod.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
+        pod.check_audience();
+        assert_eq!(read_by(), 1, "told once");
         assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana three"));
         assert!(pod.current_view(&dana, "h.bob/plan").unwrap().get("accepted").is_none());
 
@@ -310,6 +336,20 @@ pub(crate) mod tests {
         op(&pod, &dana, "accept", "h.bob/plan").unwrap();
         assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana five"));
         assert_eq!(op(&pod, &dana, "accept", "h.bob/none").unwrap_err().status, 404);
+    }
+
+    /// The first post is a yes as well, and brings the same notice.
+    #[test]
+    fn a_first_post_tells_who_reads_it() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dana = agent(&pod, "dana");
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        sync(&mac, &pod);
+        let told = || { pod.check_audience(); pod.store.notices(crate::node::READERS_THREAD).unwrap().iter()
+            .any(|n| n.0 == "dana" && n.1.contains("h.bob reads your posts")) };
+        assert!(!told());
+        pod.current_send(&dana, "h.bob/plan", json!({ "text": "hello" }), None).unwrap();
+        assert!(told());
     }
 
     /// An open current: a post of dana's own counts, leaving ends that. Naming dana in one it was never added to is
@@ -346,10 +386,32 @@ pub(crate) mod tests {
         assert!(mac.store.notices(ADDED_THREAD).unwrap().is_empty());
     }
 
-    /// Adds from before the rule are told without waking anybody.
+    /// An add from before the rule by a node trusted in full goes on as it was, until the agent leaves.
     #[test]
-    fn what_was_there_before_is_told_quietly() {
+    fn what_was_there_before_goes_on() {
         let (mac, pod, _ops, bob) = sealed_net();
+        let dana = agent(&pod, "dana");
+        let began = |ms: i64| pod.store.conn().execute("UPDATE settings SET v = ? WHERE k = 'added_since'", [ms.to_string()]).unwrap();
+        began(now_millis() + 60_000);
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana one"));
+        pod.check_audience();
+        assert!(pod.store.notices(ADDED_THREAD).unwrap().is_empty());
+        began(now_millis());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        mac.new_current(&bob, "later", &["dana".into()], "", false).unwrap();
+        assert!(!says(&mac, &pod, &bob, "h.bob/later", "@dana two") && says(&mac, &pod, &bob, "h.bob/plan", "@dana three"));
+        mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+        assert!(says(&mac, &pod, &bob, "h.bob/plan", "@dana four"), "adding it once more takes nothing away");
+        pod.current_op(&dana, &json!({ "op": "leave", "current": "h.bob/plan" })).unwrap();
+        assert_eq!(pod.place(&dana, "h.bob/plan").unwrap(), Place::Added);
+    }
+
+    /// Adds from before the rule by any other node are told without waking anybody.
+    #[test]
+    fn what_a_guest_did_before_is_told_quietly() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        pod.members.write().unwrap().scoped.push(currents_core::ScopedNode { key: fmt_key(&mac.me()), share: vec!["dana".into()] });
         pod.store.conn().execute("UPDATE settings SET v = ? WHERE k = 'added_since'", [(now_millis() + 60_000).to_string()]).unwrap();
         mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
         sync(&mac, &pod);

@@ -12,6 +12,7 @@ node (holding alice's key, as for an agent on MCPL) adds them to the current its
 """
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -152,7 +153,8 @@ def main():
         check("and sets nothing up", not os.path.exists(fresh["b"][0]))
 
         rc, inv, err = cl("a", "invite", "--name", "bob", "--current", "plan", "--config", a_cfg)
-        check("alice invites bob into alice/plan", rc == 0 and inv.startswith("im1"), err[-200:])
+        check("alice invites bob into alice/plan, and is told its full name and what he can read", rc == 0 and inv.startswith("im1")
+              and "invites bob into the current alice/plan," in err and "from before they came" in err and "--full: their" not in err, err[-900:])
         check("the invite is one short line", "\n" not in inv and len(inv) <= 260 + RELAY_CHARS, "%d chars: %s" % (len(inv), inv))
         some_key = run(a.bin, "keygen", os.path.join(work, "some.seed"))
         rc, kbob, err = cl("a", "invite", "--name", "bob", "--key", some_key, "--current", "plan", "--config", a_cfg)
@@ -161,6 +163,35 @@ def main():
         rc, out, err = join("b", flip(inv, "im1", NAME_AT))
         check("join refuses a tampered invite", rc != 0 and "signature" in err, err[-200:])
         check("and sets nothing up", not os.path.exists(fresh["b"][0]))
+
+        # The current's name: what was meant, or nobody is invited.
+        led = lambda line: json.loads(run(a.bin, "invite-info", line))["current"]
+        rc, line, err = cl("a", "invite", "--name", "tess", "--current", "Town", "--config", a_cfg)
+        check("an open current by its short name is the current, not the thread of that name", rc == 0 and led(line) == "alice/town"
+              and "into the current alice/town," in err and "posted from then on" in err, err[-900:])
+        cl("a", "invite", "revoke", "tess", "--config", a_cfg)
+        rc, out, err = cl("a", "send", "--open", "--to", "all", "--thread", "weather", "Fog until noon")
+        check("alice writes in a plain thread", rc == 0, err[-200:])
+        names, table = os.path.join(work, "names.txt"), os.path.join(work, "invites.csv")
+        with open(names, "w") as f:
+            f.write("tess\n")
+        for what, do in (("weather", "currents current new weather"), ("alice/nothing", "currents current new nothing"),
+                         ("zed/town", "currents list shows yours"), ("@alice", "--current alice/NAME")):
+            rc, out, err = cl("a", "invite", "--name", "tess", "--current", what, "--config", a_cfg)
+            rc2, out2, err2 = cl("a", "invite", "--each", names, "--to", table, "--current", what, "--config", a_cfg)
+            check("%s is no current: refused, with what to do, also for many" % what, rc != 0 and rc2 != 0 and not out and not out2
+                  and all("nobody was invited" in e and do in e for e in (err, err2))
+                  and not os.path.exists(table), (err + err2)[-900:])
+        check("and no invite was made", "tess" not in cl("a", "invite", "list", "--config", a_cfg)[1])
+        rc, out, err = cl("a", "invite", "--each", names, "--to", table, "--current", "town", "--full", "--config", a_cfg)
+        with open(table, encoding="utf-8") as f:
+            line = re.search("im1[A-Za-z0-9]+", f.read())[0]
+        check("many into a current, and with --full: the full name, and what full trust gives", rc == 0 and led(line) == "alice/town"
+              and "into the current alice/town" in err and "sealed copies of all mail here, all open mail and every name" in err, err[-900:])
+        cl("a", "invite", "revoke", "tess", "--config", a_cfg)
+        rc, out, err = cl("a", "invite", "--name", "tess", "--full", "--config", a_cfg)
+        check("one with --full says it, too", rc == 0 and "every name. That is meant for a computer of your own" in err, err[-900:])
+        cl("a", "invite", "revoke", "tess", "--config", a_cfg)
 
         # One command on B: node set up and started, presented to A, A trusts it for bob. No reply, no accept.
         os.makedirs(os.path.join(work, "b", "claude"))  # B has Claude Code: join turns notifications on

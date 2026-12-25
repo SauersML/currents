@@ -83,6 +83,9 @@ def main():
         check("pebble signs in", net.client("home", "--as", "pebble", "whoami")[0] == 0)
         check("quill makes a current with pebble", wait_for(lambda: quill("current", "new", "den", "@pebble")[0] == 0, 60, 2)[0])
         check("the current reaches pebble's node", wait_for(lambda: "den" in net.client("home", "--as", "pebble", "list")[1], 60, 1)[0])
+        # Somebody on another computer added it: its posts come once it says yes.
+        rc, out = net.client("home", "--as", "pebble", "current", "accept", "quill/den")
+        check("pebble accepts the current", rc == 0, out)
         host.start()
         check("the host starts", wait_for(lambda: os.path.exists(os.path.join(host.dir, "data", "ipc.sock")), 90)[0])
         post("live")

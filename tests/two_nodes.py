@@ -610,6 +610,24 @@ def main():
         with open(existing, "rb") as dst:
             check("downloading again preserves an existing destination", rc != 0 and dst.read() == b"keep existing file")
 
+        # The sender's file name names no file of the reader's: not the client's, nor the one the node's API suggests.
+        rules = os.path.join(work, "CLAUDE.md")
+        with open(rules, "w") as f:
+            f.write("theirs")
+        rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "rules", "--file", rules, "some rules")
+        with open(rules, "w") as f:
+            f.write("mine")
+        got, dt = wait_for(lambda: [m for m in msgs("B", "bob", "thread=rules") if m["files"]])
+        mid, fid = (got[0]["id"], got[0]["files"][0]["id"]) if got else ("", "")
+        saved, dt = wait_for(lambda: im("B", "bob", "download", mid)[0] == 0, timeout=30, every=1)
+        ours = os.path.join(work, "currents-%s-1.txt" % mid[:8])
+        with open(rules) as f:
+            check("a file called CLAUDE.md is saved under a name of ours", saved and os.path.exists(ours) and f.read() == "mine", sorted(os.listdir(work)))
+        r = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/api/files/%s?download=1" % (pb, fid),
+                                                          headers={"Authorization": "Bearer " + token("B", "bob")}), timeout=10)
+        check("and the node's API suggests one too", r.headers["Content-Disposition"] == 'attachment; filename="currents-%s.txt"' % fid[:12],
+              r.headers["Content-Disposition"])
+
         # 5. Local trust change: seq 2 (adds node C and member u.dave) given only to A.
         take_ports("C")
         C = Node(a.bin, work, "C", cfg("C"))

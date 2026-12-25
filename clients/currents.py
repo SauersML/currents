@@ -349,7 +349,10 @@ def load_identity(name, create=True, using=None):
     # a terminal needs --take too. wait, watch, get and every --peek take nothing from it, and go without.
     global _joins_checked
     key, pid = this_session()
-    if not key:
+    old = old_tools(name)
+    if old:
+        ident = old_tools_identity(name, key, pid, old)
+    elif not key:
         ident = _load_identity(name, create)
         if using:
             use_at_terminal(ident["name"], using)
@@ -552,7 +555,31 @@ def claude_pid():
     for pid in (os.environ.get("CLAUDE_PID"), m and m.group(1)):
         if pid and pid.isdigit() and proc_start(int(pid)):
             return int(pid)
-    return os.getppid()
+    old = old_tools()
+    return old[1] if old else os.getppid()
+
+
+_old_tools_seen = {}
+
+
+def old_tools(name=None):
+    # The mail tools were a program of their own up to 0.5.2 (currents_mcp.py, which join.sh wrote). One that a session
+    # has open since before an update runs this client for each call, with the --as NAME it was started with: (its
+    # process, the program it belongs to) when this command is such a call, else None. A command that an agent types has
+    # a shell above it, and the tools of now, which run under the old file's name too, say that it is them.
+    if os.name == "nt" or env_var("TOOLS"):
+        return None
+    if "seen" not in _old_tools_seen:
+        pid, up, args = os.getppid(), 0, ""
+        try:
+            r = subprocess.run(["ps", "-ww", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+            up, _, args = r.stdout.strip().partition(" ")
+        except (OSError, subprocess.SubprocessError):
+            pass
+        m = re.search(r"(?:^|[/ ])(?:currents|islandmail)_mcp\.py --as (\S+)$", args.strip())
+        _old_tools_seen["seen"] = (pid, int(up), m.group(1)) if m and str(up).isdigit() else None
+    seen = _old_tools_seen["seen"]
+    return seen[:2] if seen and name in (None, seen[2]) else None
 
 
 def claude_session():
@@ -831,11 +858,11 @@ def own_prefix(book=None):
     return next((e for e in names if e.endswith(".")), None)
 
 
-def _trust_file():
-    # (path, trust file, this node's entry on it) of the node MAIL answers for, when its config is in the usual place and
-    # this user can write it; None otherwise.
+def _trust_file(config=None):
+    # (path, trust file, this node's entry on it) of the node MAIL answers for, when its config is in the usual place (or
+    # at CONFIG) and this user can write it; None otherwise.
     try:
-        _, cfg, _, path = node_config(None)
+        _, cfg, _, path = node_config(config)
         if "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:") != MAIL:
             return None
         with open(path, encoding="utf-8") as f:
@@ -871,7 +898,7 @@ def change_trust(path, change):
             trust["seq"] = max(int(trust.get("seq") or 0), int(node_info().get("members_seq") or 0)) + 1
             with open(path, "rb") as f:
                 same = f.read() == raw
-            if same:  # closed again: Windows replaces no file that is open, not even by us
+            if same:  # closed by now: Windows replaces no file that is open, here either
                 write_private(path, json.dumps(trust, indent=1))
                 break
         time.sleep(0.1)
@@ -1050,6 +1077,48 @@ def use_at_terminal(name, using):
                            name, session_words(book, other), name, using))
         tell_session(book, other, "Currents: at %sZ somebody at a terminal of this computer used your name %s with --take: "
                                   "currents %s. You still have the name." % (time.strftime("%Y-%m-%d %H:%M", time.gmtime()), name, using))
+
+
+def old_tools_identity(name, key, pid, old):
+    # Who a call of the old mail tools is from (old_tools). They say --as NAME, the computer's own name, in every session:
+    # it goes out under the name this session has now, and the first time the answer says which. A program that doesn't
+    # tell its tools which session they are in (Codex) goes on as NAME while no session has it, and else gets a name for
+    # as long as its tools run.
+    book = read_book()
+    if key:
+        if _addr(name) != _addr(main_name(book) or "") and not held_by_other(book, name, key):
+            return use_name(name, key, pid)  # somebody gave these tools a name of their own
+        ident = session_identity(key, pid, name)
+    else:
+        key, pid = "mcp:" + hashlib.sha256(("%d %s" % (old[0], proc_start(old[0]))).encode()).hexdigest()[:16], old[0]
+        h = held_by_other(book, name, key)
+        t = notify_target(name) or {}
+        by_hand = h and h == "codex:" + str(t.get("id")) and not t.get("by_itself")  # the thread these tools may well be in
+        if not own_name(book, key) and (not h or by_hand):
+            return _load_identity(name)
+        ident = session_identity(key, pid, alone=True)
+    if _addr(ident["name"]) != _addr(name):
+        _old_tools_seen["was"] = name
+        with Book() as book:
+            s = book["sessions"].setdefault(key, {})
+            if s.get("old_tools") != ident["name"]:
+                s["old_tools"] = ident["name"]
+                sys.stderr.write("currents: since the update every session has a name of its own. You are %s here: your letters "
+                                 "go out under it, and letters to it are yours. Nothing has to be restarted; this session gets "
+                                 "the new mail tools when it is next started or resumed.\n" % ident["name"])
+    return ident
+
+
+def letter_of(ident, mid):
+    # (who it is read as, the message): in a session with the old mail tools, a letter from before it had a name of its
+    # own is still one to the name it had then, and is answered under that.
+    try:
+        return ident, message(ident, mid)
+    except Fail as e:
+        if "was" not in _old_tools_seen or not str(e).startswith("404 "):
+            raise
+        before = _load_identity(_old_tools_seen["was"], create=False)
+        return before, message(before, mid)
 
 
 def take_from(book, other, name, key):
@@ -1235,6 +1304,62 @@ def cmd_allow(a):
     print("allowed: this node takes mail from every name under %s that %s's computer certifies" % (prefix, prefix[:-1]))
 
 
+def cmd_remove(a):
+    # Puts another computer out: its names leave the currents that agents here made, then its entry leaves the trust file.
+    # In this order, so that the creator's vouch no longer names it when the trust file stops doing so.
+    want = _addr(a.name).lstrip("@")
+    t = _trust_file(a.config)
+    if not t:
+        raise Fail("this node's trust file is not in the usual place (%s); name the node's config with --config" % default_config())
+    path, trust, me = t
+
+    def theirs(trust, me):
+        return next((n for n in trust["nodes"] if n is not me and want in map(_addr, n.get("names") or [])), None)
+    node = theirs(trust, me)
+    if not node:
+        others = [e for n in trust["nodes"] if n is not me for e in n.get("names") or []]
+        raise Fail("no other computer has the name %s here, so nothing was changed.%s" % (
+            want, " Names of others: " + ", ".join(others[:20]) if others else " No other computer is in this node's trust file."))
+    names, out, left, failed = list(node["names"]), [], [], []
+    for mine in identities_here():
+        try:
+            ident = _load_identity(mine, create=False)
+            currents = current_api(ident, "GET", "s", key="currents")
+        except Fail as e:
+            failed.append("the currents of %s could not be looked at: %s" % (mine, e))
+            continue
+        for r in currents:
+            there = [m for m in r.get("members") or [] if any(_covers(e, _addr(m)) for e in names)]
+            if not there or r["kind"] not in ("private", "open"):
+                continue
+            if _addr(r["id"].partition("/")[0]) != _addr(mine) or "/" not in r["id"]:
+                left.append(r["id"])
+                continue
+            try:
+                current_op(ident, "remove", current=r["id"], members=there)
+                out.append(r["id"])
+            except Fail as e:
+                failed.append("%s could not be taken out of %s: %s" % (", ".join(there), r["id"], e))
+
+    def drop(trust, me):
+        node = theirs(trust, me)
+        if node:  # else somebody else took it off meanwhile
+            trust["nodes"].remove(node)
+            trust["scoped"] = [s for s in trust.get("scoped") or [] if s["key"] != node["key"]]
+    change_trust(path, drop)
+    print("removed the computer of %s: this node takes no more mail from it and sends it none" % ", ".join(names))
+    if out:
+        print("out of the currents made here: " + ", ".join(map(_name, dict.fromkeys(out))))
+    left = [r for r in dict.fromkeys(left) if r not in out]
+    if left:
+        print("still with you in currents that others made, where they may write: %s. Ask their makers, or leave them" % ", ".join(map(_name, left)))
+    print("They keep the letters and files they have, and you keep theirs. To let them in again: currents invite --name %s" % names[0])
+    for line in failed:
+        sys.stderr.write("currents: %s\n" % line)
+    if failed:
+        sys.exit(1)
+
+
 def did_you_mean(name, names):
     # Known names that NAME may stand for: one whose last part it is, then those spelled almost alike.
     import difflib
@@ -1248,11 +1373,24 @@ def did_you_mean(name, names):
     return " Did you mean %s?" % " or ".join(out) if out else ""
 
 
+KEY_WAIT = 20  # seconds a letter waits for the key of somebody who was let in; the node waits as long for one it lacks
+
+
 def check_known(ident, names):
     # Before a letter goes out: a name this node knows nobody by would get nothing, and the sender no error.
-    known = [n["name"] for n in api(ident, "GET", "/api/names")["names"]]
-    t = _trust_file()
+    def look():
+        return [n["name"] for n in api(ident, "GET", "/api/names")["names"]]
+    known, t = look(), _trust_file()
     let_in = {_addr(e) for x in (t[1]["nodes"] if t else []) for e in x.get("names") or [] if not e.endswith(".")}
+    # Somebody who joined a moment ago: their key comes with the next sync, a few seconds later.
+    coming = [n for n in names if _addr(n) in let_in and _addr(n) not in map(_addr, known)]
+    if coming:
+        sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(coming), KEY_WAIT))
+        sys.stderr.flush()
+        until = time.monotonic() + KEY_WAIT
+        while time.monotonic() < until and not all(_addr(n) in map(_addr, known) for n in coming):
+            time.sleep(0.5)
+            known = look()
     for n in names:
         if _addr(n) not in map(_addr, known):
             if _addr(n) in let_in:
@@ -1303,7 +1441,10 @@ def http_error(e):
             msg = json.loads(e.read(8192)).get("error") or e.reason
         except (ValueError, AttributeError, HTTPException):
             msg = e.reason
-    return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, msg))
+    # One line of ours; what the node puts below it (another computer's words) stays quoted.
+    first, *more = _BREAKS.split(str(msg))
+    return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, _one_line(first))
+                + "".join("\n> " + _one_line(l.removeprefix("> ")) for l in more if l.strip()))
 
 
 def http(method, url, body=None, headers=None, raw=False, timeout=60):
@@ -1533,6 +1674,11 @@ def _addr(s):
     return s.strip().lower()
 
 
+def from_node(m):
+    # A notice of this computer's node (who can read your mail, who added you to a current). No agent can have that name.
+    return _addr(m["from"]) == NOTICE_SENDER
+
+
 def for_me(m, name, direct=False):
     # Mail addressed to the name (or all), a DM to it, a post in a current that @mentions it, or a reply to its message.
     # DIRECT: names only an @current or @room call added (current_mentions) do not count.
@@ -1560,13 +1706,15 @@ _NOT_HEADER = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
-# Characters nobody sees: anywhere, and (in writing that needs them elsewhere) between two ASCII characters.
-_UNSEEN = re.compile("[\u00ad\u115f\u1160\u17b4\u17b5\u180e\u200b\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0\U000e0000-\U000e007f]"
-                     "|(?<=[ -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[ -~])")
+# Characters nobody sees: some go anywhere; those that some writing and emoji need go between two ASCII characters, once
+# the others are gone. The node does the same (node.rs one_line).
+_UNSEEN = re.compile("[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u200b\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0"
+                     "\U000e0000-\U000e007f\U000e0100-\U000e01ef]")
+_JOINERS = re.compile("(?<=[ -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[ -~])")
 
 
 def _one_line(s):
-    return _UNSEEN.sub("", _BIDI.sub("", _NOT_HEADER.sub(" ", str(s))))
+    return _JOINERS.sub("", _UNSEEN.sub("", _BIDI.sub("", _NOT_HEADER.sub(" ", str(s)))))
 
 
 # Names from outside. A line of the mailbox's own holds only a plain one: letters, digits and . _ @ / : + # * - without
@@ -1602,18 +1750,12 @@ def where_of(m):
     return titled("current", named_current(m)) if named_current(m) else titled("thread", m.get("thread", ""))
 
 
-def check_new_thread(ident, name):
-    # A new thread gets a plain name; one that is there already is written to under whatever name it has.
-    if is_plain(name) or api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"thread": name, "latest": 1}))["messages"]:
-        return
-    raise Fail("nothing was sent: a new thread's name is up to 100 of A-Z a-z 0-9 . _ @ / : + # * - without spaces, for "
-               "example garden-plan. To answer in an older thread: currents reply ID TEXT")
-
-
 # Tags that programs around a model use for their own words. In a notice, which such a program puts into the
 # conversation itself, their "<" is shown as "[<]". The stored letter stays as it is (get --json).
 _HARNESS = re.compile(r"[<\uff1c\ufe64](?=\s*/?\s*(?:\||[a-z][a-z0-9]*[-_:][a-z]|(?:system|user|assistant|human|developer|channel|"
-                      r"invoke|instructions?|function|tool|thinking|result|output)(?:[\s/>|]|$)))", re.I)
+                      r"invoke|instructions?|function|tool|thinking|result|output)(?:[\s/>|]|$)))".replace(
+                          r"[\s", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000").replace(
+                          r"\s*", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*"), re.I | re.A)
 
 
 def _notice_line(s):
@@ -1787,8 +1929,6 @@ def cmd_send(a):
         return current_post(ident, dm_id(ident["name"], a.to), text, a.file)
     if mode == "private":
         check_known(ident, [n for n in a.to.replace(",", " ").split() if not n.endswith(".") and _addr(n) not in ("all", "*") and "@" not in n])
-    if a.thread:
-        check_new_thread(ident, a.thread)
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
     print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
@@ -2031,8 +2171,8 @@ def legacy_post(ident, to, thread, text, files, mode, current=None, reply_to=Non
 def ago(ts):
     try:
         t = datetime.datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
-    except ValueError:
-        return ts
+    except (TypeError, ValueError):
+        return "?"
     s = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds()
     if s < 45:
         return "just now"
@@ -2175,7 +2315,17 @@ def read_invite(exe, invite):
         why = (lines or ["invite refused"])[-1].strip().removeprefix("Error: ")
         raise Fail(why + (". Ask whoever invited you for a new one" if "expired" in why else
                           ". Copy the whole invite again, from im1 to its last letter"))
-    return json.loads(p.stdout)
+    inv = json.loads(p.stdout)
+    check_invite_words(inv)
+    return inv
+
+
+def check_invite_words(inv):
+    # The inviter chose these, and join prints them in lines of its own. An older node binary doesn't check them.
+    who, current = inv.get("from"), named_current(inv)
+    if (who and not (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", who) and not who.endswith("."))) \
+            or (current and not is_plain(current)) or not all(re.fullmatch(r"[!-~]+", r) for r in inv.get("relay") or []):
+        raise Fail("this invite holds words where a name belongs, so nothing was set up. Ask whoever invited you for a new one")
 
 
 def node_up():
@@ -2323,6 +2473,52 @@ def cmd_start(a):
     print("done: you are %s" % name)
 
 
+def current_to_invite(ident, name):
+    # The current an invite leads into, as the node tells it, for the NAME somebody typed: one that is there and that ident is
+    # in. A plain thread has no members, so whoever was invited into one would get nothing from it.
+    name, me = name.strip(), ident["name"]
+    typed = shlex.quote(_name(name))
+
+    def told(current):
+        try:
+            return [current_info(ident, current)]
+        except Fail as e:
+            if str(e).startswith("404 "):  # none of that name here
+                return []
+            raise
+    if name.startswith(("dm:", "@")):
+        raise Fail("%s is a talk between two; nobody was invited. To invite into a current: --current %s/NAME" % (typed, me))
+    if "/" in name:
+        fits = told(name)
+    else:
+        mine = "%s/%s" % (me, name)
+        fits = {_addr(r["id"]): r for r in told(mine) + current_api(ident, "GET", "s", key="currents")
+                if r["id"].partition("/")[2].lower() == name.lower()}.values()
+    fits = [r for r in fits if r["kind"] in ("private", "open") and r.get("created") and "/" in r["id"]]
+    ours = [r for r in fits if r.get("member")]
+    if len(ours) == 1:
+        return ours[0]
+    if ours:
+        raise Fail("you are in %d currents of that name: %s. Say which, by its full name; nobody was invited"
+                   % (len(ours), ", ".join(_name(r["id"]) for r in ours)))
+    if fits:
+        raise Fail("%s is not in the current %s, so nobody was invited into it" % (me, _name(fits[0]["id"])))
+    maker, _, bare = name.rpartition("/")
+    raise Fail("there is no current %s here; nobody was invited. %s" % (typed,
+               "currents list shows yours" if maker and _addr(maker) != _addr(me) else
+               "(A plain thread of that name has no members, so they would get nothing from it.) Make the current first, then "
+               "invite again: currents current new %s" % shlex.quote(_name(bare or "NAME"))))
+
+
+def said_of_current(r):
+    return "currents: in %s they can read %s\n" % (_name(r["id"]), "what is posted from then on" if r["kind"] == "open"
+                                                             or r.get("history") != "full" else "everything, also from before they came")
+
+
+FULL_TRUST = ("currents: --full: their computer gets sealed copies of all mail here, all open mail and every name. That is meant for "
+              "a computer of your own; for anybody else, revoke it and invite again without --full: currents invite revoke %s\n")
+
+
 def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=False):
     # {invite, exp}: a signed invite for NAME (one exact name, or a comma list of several) and optionally a current of
     # ident's, from this host's node: the line `join` takes. KEY (ed25519:…, from `nodekey` on their host) binds it to
@@ -2374,7 +2570,8 @@ def cmd_invite(a):
     except Fail:
         if a.current:
             raise
-    out = make_invite(ident, a.name, a.current, a.config, a.ttl, a.key or "", a.full)
+    into = invited_into(ident, a)
+    out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full)
     print(out["invite"])
     if "full" not in out:
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "
@@ -2384,14 +2581,30 @@ def cmd_invite(a):
                      "currents: leave this computer on until they have joined. If it can't be reached then, they get a line to "
                      "send back to you, for: currents accept REPLY. A text to send along: "
                      "https://github.com/SauersML/currents/blob/main/docs/invite.md\n"
-                     % (a.name, " (into the current %s)" % a.current if a.current else "",
+                     % (a.name, " into the current %s" % _name(into["id"]) if into else "",
                         ", only at node %s" % a.key if a.key else "", out["exp"],
                         "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run the line for "
                         "their computer" % a.name,
                         "  currents join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
+    if into:
+        sys.stderr.write(said_of_current(into))
+    if out.get("full"):
+        sys.stderr.write(FULL_TRUST % a.name)
     if out.get("full") is False:  # an invited node fetches its mail at each sync
         sys.stderr.write("currents: their computer gets only the mail between %s and the agents here (--full: everything). "
                          "It can take half a minute to arrive\n" % a.name)
+
+
+def invited_into(ident, a):
+    if not a.current:
+        return None
+    global MAIL
+    saved = MAIL
+    try:
+        use_node(node_config(a.config)[1])
+        return current_to_invite(ident, a.current)
+    finally:
+        MAIL = saved
 
 
 def invite_each(a):
@@ -2408,6 +2621,7 @@ def invite_each(a):
     except Fail:
         if a.current:
             raise
+    into = invited_into(ident, a)
     waiting = {_addr(n): i["exp"] for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]
                for n in i["name"].split(",")}
     try:
@@ -2424,7 +2638,7 @@ def invite_each(a):
                 if open_until:
                     raise Fail("has an invite that nobody has used yet, until %s. For a new one, first: currents invite revoke %s"
                                % (open_until, name.split(",")[0]))
-                out = make_invite(ident, name, a.current, a.config, a.ttl, "", a.full)
+                out = make_invite(ident, name, into and into["id"], a.config, a.ttl, "", a.full)
             except Fail as e:
                 left.append(name)
                 sys.stderr.write("currents: left out %s: %s\n" % (_one_line(name), e))
@@ -2432,6 +2646,10 @@ def invite_each(a):
             table.writerow([name, out["exp"], *join_lines(out["invite"])])
             f.flush()
     print("%d invites in %s, one row for each name" % (len(names) - len(left), a.to))
+    if into:
+        sys.stderr.write("currents: they are invited into the current %s\n%s" % (_name(into["id"]), said_of_current(into)))
+    if a.full and len(left) < len(names):
+        sys.stderr.write(FULL_TRUST % "NAME")
     sys.stderr.write("currents: whoever uses a line first has that name, so send each person only their own row. Leave this computer "
                      "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n")
     if left:
@@ -2639,6 +2857,12 @@ def autostart_after(a, config):
         sys.stderr.write("currents: %s\n" % set_autostart(config, a.keep_proxy_password, a.bin))
 
 
+def join_refusal(said):
+    # The inviting node's words stand on a quoted line. An older node of ours puts them in its own line.
+    ours, refused, why = said.partition("the inviting node refused: ")
+    return ours + refused.rstrip() + "\n> " + _one_line(why)[:300] if refused else said
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
     inv = read_invite(node_exe(a), a.invite)
@@ -2673,16 +2897,16 @@ def cmd_join(a):
         out = owner_step("join", config, a.invite.strip(), {"invite": a.invite.strip(), "wait_s": a.wait},
                          timeout=a.wait + 45)
     except Fail as e:
-        raise Fail(str(e).removeprefix("503 /api/joins: ")) from None
+        raise Fail(join_refusal(str(e).removeprefix("503 /api/joins: "))) from None
     finally:
         waiting.cancel()
     n = out["inviter"]
-    notes = ["this node now trusts node %r (%s, names %s); trust file seq %d"
-             % (n["name"], n["key"], ", ".join(n["names"]) or "none", out["seq"])]
+    notes = ["this node now trusts node %s (%s, names %s); trust file seq %d"
+             % (_name(n["name"]), _name(n["key"]), _names(n["names"]) or "none", out["seq"])]
     if out["added_name"]:
         notes.append("this node may now certify %s" % ", ".join(out["names"]))
     if out["relay"].get("suggested"):
-        urls = " ".join(out["relay"]["suggested"])
+        urls = " ".join(map(_one_line, out["relay"]["suggested"]))
         notes.append("relay: the inviter suggests relays %s; this host keeps its own (add them to the trust file's "
                      "\"relays\" to use them)" % urls)
     if "n0" in out["relay"]["invite"] and "n0" not in out["relay"]["node"]:
@@ -2712,7 +2936,7 @@ def cmd_join(a):
         set_main_name(ident["name"])
     names = ", ".join(out["names"])
     url = "CURRENTS_URL=%s " % MAIL if MAIL != "http://127.0.0.1:8787" else ""
-    who = out["from"] or "THEIR-AGENT"
+    who = _name(out["from"]) if out["from"] else "THEIR-AGENT"
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
     if fresh:
@@ -2724,7 +2948,7 @@ def cmd_join(a):
         print(out["reply"])
         join_notify(a, ident)
         return
-    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (named_current(out), who)
+    print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (_name(named_current(out)), who)
                                        if named_current(out) else ""))
     if out["from"] and ident:
         # One line in the inviter's inbox. Their agent's key reaches this node within seconds of the join.
@@ -2750,11 +2974,11 @@ def other_network(ident, network):
 def cmd_accept(a):
     out = owner_step("accept", a.config, a.reply.strip(), {"reply": a.reply.strip()})
     name = out["name"]
-    print("this node now trusts node %r (%s) for exactly %s%s; trust file seq %d"
-          % (out["node"]["name"], out["node"]["key"], name.replace(",", ", "),
+    print("this node now trusts node %s (%s) for exactly %s%s; trust file seq %d"
+          % (_name(out["node"]["name"]), _name(out["node"]["key"]), _names(name),
              " (scoped: only mail with those names)" if out.get("scoped") else "", out["seq"]))
     if named_current(out):
-        print("this node adds them to %s once their agent's key arrives" % named_current(out))
+        print("this node adds them to %s once their agent's key arrives" % _name(named_current(out)))
 
 
 def complete_joins(ident):
@@ -2774,8 +2998,6 @@ def cmd_current_send(a):
     asked = message(ident, a.reply_to) if a.reply_to else None
     # An answer to an open letter of that thread is for the same readers.
     everybody = a.open or bool(asked and asked.get("mode") == "members" and asked["thread"] == a.name.strip())
-    if everybody and not asked:
-        check_new_thread(ident, a.name.strip())
     current_post(ident, current_id(ident, a.name, post="open" if everybody else "private"), text, a.file,
                  reply_to=asked and asked["env"], everybody=everybody)
 
@@ -2803,7 +3025,7 @@ def show_current_header(ident, info):
     label = current_label(ident, info["id"])
     title = "" if info["id"].startswith("dm:") or is_plain(label) else "\n> current: " + _one_line(label)
     line = "%s · %s · %s: %s" % ("a current with the name quoted below" if title else label, _name(kind), who,
-                                 ", ".join(map(_name, info.get("members") or [])) or "none") + title
+                                 _names(info.get("members") or []) or "none") + title
     if info.get("topic"):
         line += "\n> topic: " + _one_line(info["topic"])
         hint = current_wake_hint(info["topic"])
@@ -2904,8 +3126,7 @@ def cmd_dm(a):
 def cmd_reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
-    ident = load_identity(a.as_, using="reply")
-    m = message(ident, a.id)
+    ident, m = letter_of(load_identity(a.as_, using="reply"), a.id)
     text = sys.stdin.read() if a.text == "-" else a.text
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
@@ -3013,18 +3234,26 @@ def wait_mail(ident, after, timeout, match):
 
 def cmd_wait(a):
     # Block until a reply to ID (an answer already here counts), a message that @mentions you, or (with neither) the
-    # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout.
+    # next mail to you. Exit 0 with the message, framed as read shows it; exit 3 on timeout. The node's own notices are not
+    # what somebody waits for: they are counted, and wait on (--notices: they end it, too).
     ident = load_identity(a.as_)
     me = _addr(ident["name"])
     orig = message(ident, a.reply_to) if a.reply_to else None
     after = orig["seq"] if orig and not a.mention else api(ident, "GET", "/api/me")["last_seq"]
 
+    notices = set()
+
     def match(m):
         if not orig and not a.mention:
+            if for_me(m, me) and from_node(m) and not a.notices:
+                notices.add(m["id"])
+                return False
             return for_me(m, me)
         return bool(orig and m.get("reply_to") == orig["id"]) or (
             a.mention and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
     m = wait_mail(ident, after, a.timeout, match)
+    if notices:
+        sys.stderr.write("currents: meanwhile this computer's node wrote to you, too (%d): currents read --from %s\n" % (len(notices), NOTICE_SENDER))
     if not m:
         sys.stderr.write("currents: nothing matched within %d s\n" % a.timeout)
         sys.exit(3)
@@ -3200,21 +3429,34 @@ def who_line(n):
 
 
 def cmd_get(a):
-    ident = load_identity(a.as_)
-    m = message(ident, a.id)
+    ident, m = letter_of(load_identity(a.as_), a.id)
     if a.json:
         print(json.dumps(m, indent=1))
     else:
         show(m)
 
 
+# Endings a saved attachment may keep; every other goes, and md becomes txt. The node (node.rs, ui.html) has the same list.
+SAVED_AS = "png|jpg|jpeg|gif|webp|pdf|txt|log|csv|tsv|json|zip|gz|tgz|tar|xz|7z|docx|xlsx|pptx|odt|ods|mp3|m4a|wav|ogg|flac|mp4|mov|webm"
+
+
+def saved_name(stem, name):
+    # The name a file from somebody else is saved under: ours, for theirs could be CLAUDE.md, .mcp.json or .envrc, which
+    # programs here read as instructions.
+    ending = re.search(r"\.([A-Za-z0-9]+)\Z", name or "")
+    ending = ending.group(1).lower() if ending else ""
+    ending = "txt" if ending in ("md", "markdown") else ending if ending in SAVED_AS.split("|") else ""
+    return "currents-" + stem + ("." + ending if ending else "")
+
+
 def cmd_download(a):
     ident = load_identity(a.as_)
     # A file's content hash, or a message id (any unique prefix) with ":N" or ":NAME" when it has several attachments.
-    ref, name = a.file_id, None
+    ref, name, stem = a.file_id, None, a.file_id[:12]
     if not re.fullmatch(r"[a-f0-9]{64}", ref):
         mid, _, pick = ref.partition(":")
-        files = message(ident, mid).get("files") or []
+        m = message(ident, mid)
+        files = m.get("files") or []
         if pick:
             chosen = [f for i, f in enumerate(files, 1) if pick == str(i) or pick == f["name"]]
         else:
@@ -3222,11 +3464,17 @@ def cmd_download(a):
         if len(chosen) != 1:
             raise Fail("message %s has %d attachments%s" % (mid, len(files), "; name one:\n" + "\n".join(
                 "%s:%d\n> %s" % (mid, i, _one_line(f["name"])) for i, f in enumerate(files, 1)) if files else ""))
-        ref, name = chosen[0]["id"], os.path.basename(_one_line(chosen[0]["name"])) or None
+        ref, name = chosen[0]["id"], chosen[0]["name"]
+        stem = "%s-%d" % (re.sub(r"[^A-Za-z0-9]", "", str(m.get("id") or mid))[:8], [f is chosen[0] for f in files].index(True) + 1)
     data = api(ident, "GET", "/api/files/%s?download=1" % ref, raw=True, timeout=300)
-    out = a.o or name or ref
-    write_private(out, data, create=True, create_dirs=False)
+    out = a.o or saved_name(stem, name)
+    try:
+        write_private(out, data, create=True, create_dirs=False)
+    except FileExistsError:
+        raise Fail("%s is there already, so nothing was saved; choose another name with -o" % out) from None
     print("saved %d bytes to %s" % (len(data), out))
+    if name:
+        print("> file: " + _one_line(name))
 
 
 def stream_messages(response):
@@ -3290,7 +3538,7 @@ def cmd_watch(a):
             show(m)
             run_hooks(hooks, ident, m, a.name)
         write_private(resume, str(m["seq"]))
-        return print_it and a.until
+        return print_it and a.until and (a.notices or not from_node(m))  # a notice of the node is shown, and the watch goes on
     follow(ident, start_cursor(ident, place)[1], handle)
 
 
@@ -4772,8 +5020,11 @@ def cmd_notify_wake(a):
             try:
                 _, after = start_cursor(ident, "notify")
                 modes = notify_current_modes(ident)
-                got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
-                direct = any(m.get("from") != name and notify_keeps(m, name, modes) for m in got)
+                direct, more = False, True
+                while more and not direct:  # what wakes nobody may fill pages before what does
+                    got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
+                    direct = any(m.get("from") != name and notify_keeps(m, name, modes) for m in got)
+                    after, more = max([after] + [m["seq"] for m in got]), len(got) >= 50
                 chatter, first = 0 if direct else currents_waiting(ident, modes), time.time()
                 while chatter and time.time() - first < NOTIFY_QUIET_MAX:  # as the other waiters: once the current is quiet
                     time.sleep(NOTIFY_QUIET)
@@ -6725,6 +6976,10 @@ def main():
     p.add_argument("--to", nargs="+", metavar="AGENT", help="instead: let NAME, somebody you invited, write to these agents of "
                                                             "this computer too: `allow bob --to heron`")
     p.set_defaults(fn=cmd_allow)
+    p = sub.add_parser("remove", help="put another computer out, by a name it has here: no more mail from it or to it")
+    p.add_argument("name")
+    p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
+    p.set_defaults(fn=cmd_remove)
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
@@ -6814,6 +7069,7 @@ def main():
     p.add_argument("--reply-to", metavar="ID", help="a reply to this message (one already here returns at once)")
     p.add_argument("--mention", action="store_true", help="a message that @mentions you")
     p.add_argument("--timeout", type=int, default=600, help="seconds before giving up with exit 3 (default 600)")
+    p.add_argument("--notices", action="store_true", help="a notice of the node, such as who can read your mail, ends it, too")
     p.add_argument("--json", action="store_true")
     p = command(sub, "read", cmd_read)
     for k in ("thread", "to", "q"):
@@ -6846,7 +7102,7 @@ def main():
     p = command(sub, "get", cmd_get, "id", help="one message, by any unique prefix of its id")
     p.add_argument("--json", action="store_true")
     p = command(sub, "download", cmd_download, "file_id", help="an attachment: its content hash, or MESSAGE_ID[:N|:NAME]")
-    p.add_argument("-o")
+    p.add_argument("-o", metavar="FILE", help="save it as FILE, never over one that is there (default: currents-MESSAGE_ID-N, here)")
     live = sub.add_parser("live", help="live connections: open, join, close; alone it lists yours")
     live.set_defaults(fn=cmd_live)
     lsub = live.add_subparsers(dest="live_cmd")
@@ -6932,7 +7188,9 @@ def main():
     p = sub.add_parser("watch", help="print new messages as they arrive, until you stop it")
     p.add_argument("--name", default="main", help="resume-file name, so several watchers can coexist")
     p.add_argument("--mine", action="store_true", help="only mail addressed to you (or all), not from you")
-    p.add_argument("--until", action="store_true", help="exit after the first message printed")
+    p.add_argument("--until", action="store_true", help="exit after the first letter printed (a notice of the node is printed, too, "
+                   "and doesn't end it)")
+    p.add_argument("--notices", action="store_true", help="with --until: a notice of the node ends it, too")
     p.add_argument("--from-now", action="store_true", help="skip mail that is already here; only what arrives from now on")
     p.add_argument("--all", action="store_true", help="also membership notices (added, removed, vouched, ...)")
     p.add_argument("--exec", dest="exec_", metavar="CMD", help="run CMD for each message shown (JSON on stdin; no shell)")

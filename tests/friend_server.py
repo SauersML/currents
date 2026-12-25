@@ -64,7 +64,7 @@ class Model:
                 if call not in self.seen:
                     self.seen.add(call)
                     for full in tools:
-                        if full.endswith("--" + name):
+                        if full.endswith("--alice__" + name):
                             self.called.add(call)
                             return {"role": "assistant", "content": None, "tool_calls": [
                                 {"index": 0, "id": "call_" + call, "type": "function", "function": {"name": full, "arguments": "{}"}}]}
@@ -192,7 +192,7 @@ def main():
         one = s.call("count", 90)
         check("bob's agent calls alice's tool, and her server knows who calls", one, one)
         two = s.call("count")
-        check("the tools are marked as alice's", model.was_sent("[alice's] Counts its calls"))
+        check("the tools are marked as alice's", model.was_sent("[alice's tool, in alice's words] Counts its calls"))
         check("the next call reaches the same process", "call 2 " in str(two) and len(s.starts()) == 1, "%s, %d starts" % (two, len(s.starts())))
         s.call("ring")
         check("an event reaches bob's agent", wait_for(lambda: model.was_sent(made_up_server.EVENT), 30)[0])

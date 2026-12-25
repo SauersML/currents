@@ -10,7 +10,7 @@
 //! two. A request id is taken once, within `FRESH_MS` of its time. The data routes are reachable only through here.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use axum::body::{Body, Bytes};
@@ -27,7 +27,19 @@ use crate::api::{blocking, json_resp, messages_json, named_current, params, pars
 use crate::node::{ApiError, Caller};
 use crate::store::{Query, MAX_TEXT};
 
-const PAGE: &str = include_str!("ui.html");
+/// With the line ends a browser counts by when it checks `POLICY`.
+static PAGE: LazyLock<String> = LazyLock::new(|| include_str!("ui.html").replace("\r\n", "\n"));
+/// Only the page's own script and style run, each named by its hash; it asks nobody but its node, and no other page may
+/// frame it or have it send a form.
+static POLICY: LazyLock<String> = LazyLock::new(|| {
+    let hash = |tag: &str| {
+        let own = PAGE.split_once(&format!("<{tag}>")).and_then(|(_, r)| r.split_once(&format!("</{tag}>"))).expect("in the page").0;
+        let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, own.as_bytes());
+        currents_core::b64u(sum.as_ref()).replace('-', "+").replace('_', "/") + "="
+    };
+    format!("default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; img-src blob:; worker-src blob:; \
+             connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", hash("script"), hash("style"))
+});
 const SESSION_MS: i64 = 12 * 3_600_000;
 const MAX_SESSIONS: usize = 256;
 const FRESH_MS: i64 = 120_000;
@@ -216,16 +228,17 @@ pub async fn exchange(s: AppState, body: Bytes, full: bool) -> Response {
 }
 
 pub async fn page() -> Response {
-    let mut r = Response::new(Body::from(PAGE));
+    let mut r = Response::new(Body::from(PAGE.as_str()));
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(header::HeaderName::from_static("x-frame-options"), HeaderValue::from_static("DENY"));
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-         img-src blob:; worker-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
+    for (k, v) in [("cross-origin-opener-policy", "same-origin"), ("cross-origin-resource-policy", "same-origin")] {
+        h.insert(header::HeaderName::from_static(k), HeaderValue::from_static(v));
+    }
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&POLICY).expect("ASCII"));
     r
 }
 
@@ -467,6 +480,23 @@ mod tests {
         bad[40] ^= 1;
         for (k, i, s) in [(&request, &id, &sealed), (&other, &id, &sealed), (&answer, &other_id, &sealed), (&answer, &id, &bad)] {
             assert!(open(k, i, s).is_none());
+        }
+    }
+
+    /// What others write goes into the page as text: nothing in it makes HTML of a string, and the browser runs only the
+    /// one script and style that the policy names.
+    #[tokio::test]
+    async fn the_page_makes_no_html_and_runs_only_its_own_script() {
+        let r = super::page().await;
+        let policy = r.headers()["content-security-policy"].to_str().unwrap().to_string();
+        assert!(!policy.contains("unsafe") && policy.contains("default-src 'none'; script-src 'sha256-") && policy.contains("style-src 'sha256-"), "{policy}");
+        assert!(["frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'", "connect-src 'self'"].iter().all(|p| policy.contains(p)), "{policy}");
+        assert_eq!((&r.headers()["x-frame-options"], &r.headers()["cross-origin-opener-policy"]), (&"DENY".parse().unwrap(), &"same-origin".parse().unwrap()));
+        let page = super::PAGE.as_str();
+        assert!(!page.contains('\r') && page.matches("<script").count() == 1 && page.matches("<style").count() == 1);
+        for no in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "createContextualFragment", "DOMParser", "srcdoc", "eval(", "new Function",
+                   "setAttribute('on", " style=\"", " onclick=\"", " onload=\"", "javascript:"] {
+            assert!(!page.contains(no), "{no}");
         }
     }
 

@@ -2,6 +2,7 @@
 """Live connections between two hosts on loopback, every key a throwaway made here.
 
   python3 tests/live.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+       [--half 1|2]   only the first half, or only what comes after a node stops; the two can run side by side
 
 Hosts: "a" (alice), "b" (bob, carol), "m" (also trusted with the name bob). Checks: the other agent hears of an open connection by mail and it starts only once it
 joins; 20 MB arrive unchanged and in order; both ways through a program; an offered one serves two agents at once, each apart; an agent that was not named, and one that may
@@ -80,7 +81,7 @@ class Host:
 
 
 def main():
-    a, work = suite_args("currents")
+    a, work = suite_args("currents", half=0)
     net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.currents,
                   cfg={h: {"iroh_ip": "127.0.0.1", "live_pace_s": 2} for h in "abm"},
                   trusts={"m": ["a", "m"]})  # m does not know the real bob, or it would refuse to certify another
@@ -120,12 +121,91 @@ def main():
               "%r %r" % (x.said, y.said))
         return x, y
 
+    known = lambda h, who, name: name in str(req("GET", net.api[h], "/api/agents", net.token(h, who))[1])  # noqa: E731
+
+    def broken():
+        """The second half: a node that stops, comes back, falls silent or vanishes."""
+        # A connection open to bob; then the node m, also trusted with that name, makes a bob of its own.
+        x = live("a", "alice", "open", "forbob", "--to", "bob")
+        says(x, "waiting for bob")
+        rc, made = net.client("m", "--as", "bob", "whoami")
+        bobs = lambda: [g for g in req("GET", net.api["a"], "/api/agents", net.token("a", "alice"))[1]["agents"] if g["name"] == "bob"]  # noqa: E731
+        two, _ = wait_for(lambda: len(bobs()) == 2, timeout=30)
+        z = live("m", "bob", "join", "alice/forbob")
+        check("another node's later bob is refused", bool(two) and ended(z) == 1 and "no live connection" in str(z.said),
+              "%d bobs, exit %s, %r, %r" % (len(bobs()), z.poll(), z.said, made[-200:]))
+        y = live("b", "bob", "join", "alice/forbob")
+        check("and the real one still joins", says(y, "connected with alice")[0], str(y.said))
+        net.nodes["b"].stop()
+        unsaid = 55 if os.name == "nt" else 11  # Windows ends a node without asking it to stop, so it cannot say so
+        check("a node that stops has not finished", ended(x, unsaid) == 1 and "the connection to bob's node was lost" in x.said, str(x.said))
+        # Both with --again: bob's node stops and comes back.
+        net.nodes["b"].start()
+        wait_for(lambda: known("b", "bob", "alice"), timeout=30)
+        hello = "import sys; print('hello', flush=True); [print('>', l.strip(), file=sys.stderr, flush=True) for l in sys.stdin]"
+        y = live("b", "bob", "join", "alice/again", "--again", "--", sys.executable, "-c", hello)
+        says(y, "trying again until it is there")
+        x = live("a", "alice", "open", "again", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
+        check("with --again the one who joins may be there first", says(x, "> hello")[0] and says(y, "> hello")[0], "%r %r" % (x.said, y.said))
+        mails = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("live join alice/again")
+        net.nodes["b"].stop()
+        net.nodes["b"].start()
+        back, t = wait_for(lambda: x.said.count("> hello") == 2 and y.said.count("> hello") == 2, timeout=unsaid + 20)
+        check("after a break both connect again and their programs start again", back, "%.1fs %r %r" % (t, x.said, y.said))
+        again = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("live join alice/again")
+        check("without another mail", mails == again == 1, "%d, %d" % (mails, again))
+        net.client("a", "live", "close", "again")
+        check("a close ends it for good", ended(x) is not None and ended(y) is not None, "%r %r" % (x.said, y.said))
+        # bob's host has a program of alice's as a server. His node stops, and the host starts its command again.
+        def serve():
+            procs.append(subprocess.Popen([sys.executable, a.currents, "--as", "bob", "mcpl", "alice/server"], stdin=subprocess.PIPE,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=net.env("b"), cwd=work))
+        x = live("a", "alice", "open", "server", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
+        serve()
+        says(x, "connected with bob")
+        net.nodes["b"].stop()
+        net.nodes["b"].start()
+        serve()
+        back, t = wait_for(lambda: x.said.count("connected with bob") == 2, timeout=unsaid + 40)
+        check("a host's server comes back after the host's node restarts", back, "%.1fs %r" % (t, x.said))
+        code, out = net.client("b", "--as", "bob", "mcpl", "alice/no such name")
+        check("a name that cannot be is refused at once", code == 1 and "name is 1 to 40" in out, "%s %s" % (code, out))
+        net.client("a", "live", "close", "server")
+        ended(x)
+        x = live("a", "alice", "open", "turned", "--to", "bob")
+        says(x, "waiting for bob")
+        y = live("b", "bob", "join", "alice/turned", "--again", "--", sys.executable, "-c", "import sys; sys.stdin.read()")
+        says(x, "connected with bob"), says(y, "connected with alice")
+        net.nodes["b"].stop()
+        ended(x, unsaid)
+        net.nodes["b"].start()
+        x = live("a", "alice", "open", "turned", "--from", "bob")
+        check("it does not come back with other directions than agreed", ended(y, 60) == 1 and "other directions" in str(y.said), str(y.said))
+        if hasattr(signal, "SIGSTOP"):
+            x, y = pair("late", "--with", "bob")
+            net.nodes["b"].proc.send_signal(signal.SIGSTOP)
+            x.stdin.write(b"sent into the silence\n")
+            x.stdin.flush()
+            time.sleep(8)
+            net.nodes["b"].proc.send_signal(signal.SIGCONT)
+            late = y.stdout.readline()
+            check("a node away for seconds only makes it late", late == b"sent into the silence\n" and x.poll() is None, "%r %r" % (late, x.said))
+            x.stdin.close(), y.stdin.close()
+            ended(x), ended(y)
+        x, y = pair("gone", "--to", "bob")
+        start = time.time()
+        net.nodes["b"].proc.kill()
+        check("a node that vanishes is noticed", ended(x, 55) == 1 and "the connection to bob's node was lost" in x.said,
+              "%.1fs %r" % (time.time() - start, x.said))
+
     try:
         net.start()
         for h, who in (("a", "alice"), ("b", "bob"), ("b", "carol")):
             net.client(h, "--as", who, "whoami")
-        known = lambda h, who, name: name in str(req("GET", net.api[h], "/api/agents", net.token(h, who))[1])  # noqa: E731
         wait_for(lambda: known("a", "alice", "bob") and known("a", "alice", "carol") and known("b", "bob", "alice"), timeout=30)
+        if a.half == 2:
+            broken()
+            return work
 
         if sys.platform == "linux":  # elsewhere 127.0.0.2 is no address
             check("a node with iroh_ip listens there only", free(net.udp["a"]))
@@ -553,85 +633,15 @@ def main():
               "median %.0f ms alone, %.0f ms beside %.0f MB/s" % (alone, beside, moved[0] / 1e6 / took))
         check("and the stream finishes", ended(x, 60) == 0, str(x.said))
 
-        # A connection open to bob; then the node m, also trusted with that name, makes a bob of its own.
-        x = live("a", "alice", "open", "forbob", "--to", "bob")
-        says(x, "waiting for bob")
-        rc, made = net.client("m", "--as", "bob", "whoami")
-        bobs = lambda: [g for g in req("GET", net.api["a"], "/api/agents", net.token("a", "alice"))[1]["agents"] if g["name"] == "bob"]  # noqa: E731
-        two, _ = wait_for(lambda: len(bobs()) == 2, timeout=30)
-        z = live("m", "bob", "join", "alice/forbob")
-        check("another node's later bob is refused", bool(two) and ended(z) == 1 and "no live connection" in str(z.said),
-              "%d bobs, exit %s, %r, %r" % (len(bobs()), z.poll(), z.said, made[-200:]))
-        y = live("b", "bob", "join", "alice/forbob")
-        check("and the real one still joins", says(y, "connected with alice")[0], str(y.said))
-        net.nodes["b"].stop()
-        unsaid = 55 if os.name == "nt" else 11  # Windows ends a node without asking it to stop, so it cannot say so
-        check("a node that stops has not finished", ended(x, unsaid) == 1 and "the connection to bob's node was lost" in x.said, str(x.said))
-        # Both with --again: bob's node stops and comes back.
-        net.nodes["b"].start()
-        wait_for(lambda: known("b", "bob", "alice"), timeout=30)
-        hello = "import sys; print('hello', flush=True); [print('>', l.strip(), file=sys.stderr, flush=True) for l in sys.stdin]"
-        y = live("b", "bob", "join", "alice/again", "--again", "--", sys.executable, "-c", hello)
-        says(y, "trying again until it is there")
-        x = live("a", "alice", "open", "again", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
-        check("with --again the one who joins may be there first", says(x, "> hello")[0] and says(y, "> hello")[0], "%r %r" % (x.said, y.said))
-        mails = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("live join alice/again")
-        net.nodes["b"].stop()
-        net.nodes["b"].start()
-        back, t = wait_for(lambda: x.said.count("> hello") == 2 and y.said.count("> hello") == 2, timeout=unsaid + 20)
-        check("after a break both connect again and their programs start again", back, "%.1fs %r %r" % (t, x.said, y.said))
-        again = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("live join alice/again")
-        check("without another mail", mails == again == 1, "%d, %d" % (mails, again))
-        net.client("a", "live", "close", "again")
-        check("a close ends it for good", ended(x) is not None and ended(y) is not None, "%r %r" % (x.said, y.said))
-        # bob's host has a program of alice's as a server. His node stops, and the host starts its command again.
-        def serve():
-            procs.append(subprocess.Popen([sys.executable, a.currents, "--as", "bob", "mcpl", "alice/server"], stdin=subprocess.PIPE,
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=net.env("b"), cwd=work))
-        x = live("a", "alice", "open", "server", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
-        serve()
-        says(x, "connected with bob")
-        net.nodes["b"].stop()
-        net.nodes["b"].start()
-        serve()
-        back, t = wait_for(lambda: x.said.count("connected with bob") == 2, timeout=unsaid + 40)
-        check("a host's server comes back after the host's node restarts", back, "%.1fs %r" % (t, x.said))
-        code, out = net.client("b", "--as", "bob", "mcpl", "alice/no such name")
-        check("a name that cannot be is refused at once", code == 1 and "name is 1 to 40" in out, "%s %s" % (code, out))
-        net.client("a", "live", "close", "server")
-        ended(x)
-        x = live("a", "alice", "open", "turned", "--to", "bob")
-        says(x, "waiting for bob")
-        y = live("b", "bob", "join", "alice/turned", "--again", "--", sys.executable, "-c", "import sys; sys.stdin.read()")
-        says(x, "connected with bob"), says(y, "connected with alice")
-        net.nodes["b"].stop()
-        ended(x, unsaid)
-        net.nodes["b"].start()
-        x = live("a", "alice", "open", "turned", "--from", "bob")
-        check("it does not come back with other directions than agreed", ended(y, 60) == 1 and "other directions" in str(y.said), str(y.said))
-        if hasattr(signal, "SIGSTOP"):
-            x, y = pair("late", "--with", "bob")
-            net.nodes["b"].proc.send_signal(signal.SIGSTOP)
-            x.stdin.write(b"sent into the silence\n")
-            x.stdin.flush()
-            time.sleep(8)
-            net.nodes["b"].proc.send_signal(signal.SIGCONT)
-            late = y.stdout.readline()
-            check("a node away for seconds only makes it late", late == b"sent into the silence\n" and x.poll() is None, "%r %r" % (late, x.said))
-            x.stdin.close(), y.stdin.close()
-            ended(x), ended(y)
-        x, y = pair("gone", "--to", "bob")
-        start = time.time()
-        net.nodes["b"].proc.kill()
-        check("a node that vanishes is noticed", ended(x, 55) == 1 and "the connection to bob's node was lost" in x.said,
-              "%.1fs %r" % (time.time() - start, x.said))
+        if a.half != 1:
+            broken()
+        return work
     finally:
         for p in procs:
             if p.poll() is None:
                 p.kill()
         net.stop()
-    report(work)
 
 
 if __name__ == "__main__":
-    main()
+    report(main())

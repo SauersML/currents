@@ -132,12 +132,24 @@ pub fn host_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
     !host.is_empty() && allowed.contains(&host)
 }
 
+/// Whether a request that may change something was sent by a page of another origin: browsers name it in every POST and
+/// WebSocket, and programs name none. What such a page may read is settled by its missing token and by `host_allowed`.
+fn from_another_page(req: &axum::extract::Request) -> bool {
+    let word = |k: header::HeaderName| req.headers().get(k).map(|v| v.to_str().unwrap_or("?").to_ascii_lowercase());
+    let socket = req.headers().contains_key(header::UPGRADE);
+    if !socket && (req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD) { return false }
+    let own = word(header::HOST).map(|h| format!("http://{h}"));
+    word(header::ORIGIN).is_some_and(|o| Some(&o) != own.as_ref() && (!socket || o.starts_with("http")))
+}
+
 pub fn guarded(app: Router, allowed: Vec<String>) -> Router {
     let allowed = Arc::new(allowed);
     app.layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
         let allowed = allowed.clone();
         async move {
-            if host_allowed(req.headers(), &allowed) {
+            if from_another_page(&req) {
+                ApiError::new(403, "this node takes nothing from a page of another origin").into_response()
+            } else if host_allowed(req.headers(), &allowed) {
                 next.run(req).await
             } else {
                 ApiError::new(403, format!("this node answers requests for Host {} only",
@@ -738,7 +750,7 @@ async fn download(
     }
     let (f, bytes) = blocking(&s.node, move |n| n.download(&id, &who)).await?;
     let ty = f["type"].as_str().unwrap_or("application/octet-stream").to_string();
-    let name = f["name"].as_str().unwrap_or("file").to_string();
+    let name = crate::node::saved_name(&id, f["name"].as_str().unwrap_or(""));
     let inline = INLINE_TYPES.contains(&ty.as_str()) && params(&raw).get("download").map(|s| s.as_str()) != Some("1");
     let ct = if !inline {
         "application/octet-stream".to_string()
@@ -747,11 +759,10 @@ async fn download(
     } else {
         ty
     };
-    let enc: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>().replace('+', "%20");
     let mut r = Response::new(Body::from(bytes));
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&ct).unwrap_or(HeaderValue::from_static("application/octet-stream")));
-    if let Ok(v) = HeaderValue::from_str(&format!("{}; filename*=UTF-8''{enc}", if inline { "inline" } else { "attachment" })) {
+    if let Ok(v) = HeaderValue::from_str(&format!("{}; filename=\"{name}\"", if inline { "inline" } else { "attachment" })) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     h.insert(
@@ -886,6 +897,22 @@ mod tests {
         // Another loopback address as listened on.
         let allowed = allowed_hosts("127.0.0.2:9000".parse().unwrap());
         assert!(host_allowed(&host("127.0.0.2:9000"), &allowed) && !host_allowed(&host("127.0.0.1:8787"), &allowed));
+    }
+
+    #[test]
+    fn a_page_of_another_origin_sends_nothing() {
+        let foreign = |method: &str, origin: Option<&str>, upgrade: bool| {
+            let mut r = axum::http::Request::builder().method(method).uri("/ui/api/x").header("Host", "127.0.0.1:8787");
+            if let Some(o) = origin { r = r.header("Origin", o); }
+            if upgrade { r = r.header("Upgrade", "websocket"); }
+            from_another_page(&r.body(Body::empty()).unwrap())
+        };
+        assert!(!foreign("POST", None, false) && !foreign("GET", None, true), "a program names no origin");
+        assert!(!foreign("POST", Some("http://127.0.0.1:8787"), false), "the view itself");
+        for o in ["https://gloom.example", "http://127.0.0.1:9999", "http://localhost:8787", "null", "http://127.0.0.1:8787.gloom.example"] {
+            assert!(foreign("POST", Some(o), false), "{o}");
+        }
+        assert!(foreign("GET", Some("https://gloom.example"), true) && !foreign("GET", Some("https://gloom.example"), false));
     }
 
     /// One request over TCP: the status code.

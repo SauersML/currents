@@ -63,8 +63,16 @@ def main():
 
         rc, out = im("B", "t.bob", "current", "new", "plan", "@t.alice")
         check("bob makes a private current with alice", rc == 0, out)
+        # On A bob's add comes from another computer: a notice of its own, and who reads her posts once she says yes.
+        added = lambda: [m["text"] for m in req("GET", net.api["A"], "/api/messages?to_me=1&thread=added&latest=100",
+                                                net.token("A", "t.alice"))[1].get("messages", [])]
+        got, dt = wait_for(lambda: [t for t in added() if t.startswith("t.bob added you to t.bob/plan")], timeout=40, every=1)
+        check("A tells alice that bob added her to t.bob/plan", got, added())
+        check("and nothing yet of who reads her posts there", not [t for t in notices("A") if "t.bob/plan" in t], notices("A"))
+        rc, out = im("A", "t.alice", "current", "accept", "t.bob/plan")
+        check("alice accepts it", rc == 0, out)
         got, dt = wait_for(lambda: [t for t in notices("A") or [] if "t.bob/plan" in t], timeout=40, every=1)
-        check("A tells alice that bob added her to t.bob/plan", got and '- t.bob reads your posts in the private current "t.bob/plan"' in got[0], got)
+        check("then A tells her who reads her posts in it", got and '- t.bob reads your posts in the private current "t.bob/plan"' in got[0], got)
         got, _ = wait_for(lambda: [t for t in notices("B") or [] if "t.bob/plan" in t], timeout=20, every=1)
         check("and so does B, her other home", got, got)
         check("bob is not told about his own current", not [t for t in notices("B", "t.bob") if "t.bob/plan" in t], notices("B", "t.bob"))

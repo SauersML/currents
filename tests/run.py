@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Every test: the client on its own, then each scenario on real nodes (loopback, throwaway keys and folders).
 
-  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [ONLY ...]
+  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [--part K/N] [ONLY ...]
 
 Each suite has its own folders and free ports, so --jobs N runs N suites at once (most of their time is waiting on
-timers); a suite's output is printed whole when it ends.
+timers); a suite's output is printed whole when it ends. --part 1/2 and --part 2/2 on two machines are all of them.
 """
 import argparse
 import concurrent.futures
@@ -15,28 +15,48 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = ["client", "settings", "names", "mistakes", "waking", "two_nodes", "network", "big_files", "current",
-          "start", "autostart", "invite", "guest", "join_many", "hub_current", "added", "late_current", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live", "private_talk"]
+SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
+          "start", "autostart", "invite", "guest", "join_many", "hub_current", "added", "late_current", "privacy", "notify", "api_guard", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live:1", "live:2", "private_talk"]
 
 
-# The longest suites (about 90 s each), started first when suites run in parallel.
-SLOW = ["join_many", "names", "waking", "gossip_churn", "receipts", "notify", "current", "added"]
+# About how many seconds each takes: the longest start first, and the parts take equally long. One that isn't here counts 60.
+SECONDS = {"live:1": 110, "live:2": 110, "names": 118, "big_files": 100, "network": 95, "receipts": 95, "gossip_churn": 92, "client": 92,
+           "join_many": 90, "added": 90, "notify": 80, "two_nodes": 50, "current": 45, "waking": 45, "api_guard": 36,
+           "readers": 36, "invite": 30, "identity": 28, "hub_current": 22, "late_current": 17, "kel": 12, "mistakes": 10,
+           "start": 10, "privacy": 4, "mcpl_command": 2, "settings": 2}
+
+
+def longest_first(names):
+    return sorted(names, key=lambda n: -SECONDS.get(n, 60))
+
+
+def part_of(names, k, n):
+    """Part K of N: each suite, longest first, goes to the part that has the least so far."""
+    parts = [[] for _ in range(n)]
+    for name in longest_first(names):
+        min(parts, key=lambda p: sum(SECONDS.get(x, 60) for x in p)).append(name)
+    return parts[k - 1]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--jobs", type=int, default=1, help="suites to run at once")
+    ap.add_argument("--part", default="1/1", metavar="K/N", help="only the K-th of N parts of the suites")
     ap.add_argument("only", nargs="*", help="run only these suites")
     a = ap.parse_args()
     root = tempfile.mkdtemp(prefix="currents-tests-")
     repo = os.path.dirname(HERE)
-    names = a.only or SUITES
+    k, n = map(int, a.part.split("/"))
+    if not 1 <= k <= n:
+        ap.error("--part %s: K is 1 to N" % a.part)
+    names = part_of(a.only or SUITES, k, n)
 
     def argv_of(name):
-        argv = [sys.executable, os.path.join(HERE, name + ".py")]
+        file, _, half = name.partition(":")
+        argv = [sys.executable, os.path.join(HERE, file + ".py")] + (["--half", half] if half else [])
         if name != "client":
-            argv += ["--bin", a.bin, "--workdir", os.path.join(root, name)]
+            argv += ["--bin", a.bin, "--workdir", os.path.join(root, name.replace(":", "-"))]
             argv += [] if name in ("api_guard", "gossip_churn") else ["--currents", os.path.join(repo, "clients", "currents.py")]
         return argv
 
@@ -57,9 +77,8 @@ def main():
             p = subprocess.run(argv_of(name), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             return name, p.returncode, p.stdout, start
 
-        order = sorted(names, key=lambda n: n not in SLOW)
         with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as pool:
-            for fut in concurrent.futures.as_completed([pool.submit(one, n) for n in order]):
+            for fut in concurrent.futures.as_completed([pool.submit(one, n) for n in longest_first(names)]):
                 name, rc, out, start = fut.result()
                 sys.stdout.flush()
                 sys.stdout.buffer.write(b"\n==== %s\n" % name.encode() + out)

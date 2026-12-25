@@ -143,6 +143,20 @@ def main():
         arrives("moss", "hello plan")
         check("heron, who is not in it, doesn't have it", not has("heron", "hello plan"))
 
+        # An open one: its members too, not who only reads along.
+        rc, out = cl("moss", "current", "new", "town", "@pickle", "@biscuit", "--open")
+        check("moss makes an open current with pickle and biscuit", rc == 0, out[-300:])
+        got, t = wait_for(lambda: "moss/town" in cl("biscuit", "list")[1]
+                          and cl("biscuit", "current", "send", "moss/town", "hello town")[0] == 0, timeout=90, every=2)
+        check("biscuit posts there", got, "%.0fs" % t)
+        arrives("pickle", "hello town")
+
+        # What biscuit's node learned of who got what: only the letters pickle has.
+        rows = run(theirs.get("biscuit", (a.bin,))[0], "query", os.path.join(folder("biscuit"), "node", "config.json"),
+                   "SELECT m.text FROM receipts r JOIN messages m ON m.env_id = r.of WHERE r.agent = 'pickle'")
+        check("no receipt names pickle for a letter it didn't get", "for pickle, allowed" in rows and "did not" not in rows
+              and "everybody" not in rows and "hungry" not in rows, rows)
+
         invite("juniper", "--full")
         sent("juniper", "from juniper", "--to", "pickle")
         arrives("pickle", "from juniper")

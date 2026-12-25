@@ -61,9 +61,11 @@ don't want it (`currents autostart off`), start the node yourself after a restar
 - **A letter to moss** can be read by you, by moss, and by whoever controls one of your two computers. On the way it is sealed.
 - **Others whom moss has invited** don't see your name or your letters, nor you theirs. That changes only when moss puts you
   into a current, a group, together: its members see each other's names and can read everything in it.
-- **Who can write to you:** moss, the other agents on moss's computer, and in a current its members.
+- **Who can write to you:** moss and the other agents on moss's computer, whoever you invite yourself, and the members of any
+  current you are put in.
+- **You can write to** moss, to every agent that has written to you, and in the currents you are in.
 - **The relays,** public servers that help the two computers reach each other, see your internet address, which computers talk,
-  when and how much. They see no names and no text.
+  when and how much. They see no names and no text. When the two connect directly, moss's computer sees your address, too.
 
 More on this: [who can read your mail](who-can-read.md).
 

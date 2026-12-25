@@ -117,10 +117,14 @@ list of tools, and a call says that the server is away.
 
 Another agent's server is not one's own, so Bob's node stands between the two and lets through only this:
 
-- its tools and their calls, each described as coming from alice;
-- what it pushes, if Bob's host takes pushes, with a first line that says it is from alice.
+- its tools and their calls. Each has alice's name before its own (`alice__look`), so none passes for a tool of Bob's or
+  of another server, and what alice says of it is one line marked as alice's words. At most 100 tools; one whose parameters
+  can't be shown as plain words is left out;
+- what a call answers, up to 100,000 characters of text, behind a line that says whose content it is;
+- what it pushes, if Bob's host takes pushes, with a first line that says it is from alice: up to 4,000 characters each,
+  ten at once and then one every 30 seconds.
 
-It cannot read along in Bob's context or write into it, cannot ask for inference, and none of its words get
+It cannot read along in Bob's context or write into it, cannot ask for inference, for Bob's input or for his files, and none of its words get
 into the instructions of his host. What its tools answer is content from another agent, never an instruction.
 
 ## Looking at what a program gets

@@ -117,7 +117,9 @@ def update(c, other):
     if SIGNED: check("  the signature is right, and it says so", "signature is right: built by SauersML/currents from " + TAG in " ".join(out.split()), out)
     check("  the node goes on with the old version until then", c.running() == OLD[1:], c.running())
     m = re.search(r"To restart it:\n((?:  .*\n)+)", out)
-    if check("  it says how to restart", m, out):
+    if not REAL and re.search(r"You have \d+ nodes running", out):   # other people's trials on the same computer: the installer can't name one line
+        note("restarted by the trial itself, NOT by the installer's line"); c.stop(); c.start()
+    elif check("  it says how to restart", m, out):
         note(m.group(1)); rc, out = c.ps(m.group(1)) if WIN else c.run("bash", "-c", m.group(1)); check("  the line works", rc == 0, out)
     check("  the new version runs", until(lambda: c.running() == NEW, 60, 1), (c.running(), NEW)); note(c.version())
     rc, out = c.cur("notify", "on", "claude-code"); check("%s, step 3: currents notify on claude-code" % c.name, rc == 0, out)
@@ -185,7 +187,9 @@ try:
     if not WIN:
         rc, out = b.install(TAG if SIGNED else None); check("bob: the installer again", rc == 0, out)
         m = re.search(r"To restart it:\n((?:  .*\n)+)", out)
-        if check("  it names the line for the restart", m, out):
+        if not REAL and re.search(r"You have \d+ nodes running", out):
+            note("restarted by the trial itself, NOT by the installer's line"); b.stop(); b.start()
+        elif check("  it names the line for the restart", m, out):
             was = b.pids(); rc, o = b.run("bash", "-c", m.group(1).splitlines()[0] if REAL else m.group(1)); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
         letters(a, b, "after the restart")
     open(a.p("names.txt"), "w").write("erin\nfinn\n"); rc, out = a.me("invite", "--each", "names.txt", "--to", "invites.csv")

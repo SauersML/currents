@@ -3434,6 +3434,40 @@ def cursor_lock_windows():
     print("ok: Windows _CursorLock raises TimeoutError past until and waits until free when until is None")
 
 
+def claude_waiter_stops_when_gone():
+    # A Claude Code Stop waiter stops waiting inside notify_wait as soon as its Claude Code process exits (gone()).
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        alive, seen = ["start-1"], {}
+        im.claude_pid = lambda: 424242
+        im.proc_start = lambda p: alive[0]
+        im.nobody_there = lambda k: False
+        im.hook_name = lambda k, as_, look=False: "moss"
+        im.notify_is_off = lambda n: False
+        im._load_identity = lambda n, create=False: {"name": n}
+
+        def fake_wait(ident, stop_cb, deadline, claims=None):
+            seen["while_alive"] = stop_cb()
+            alive[0] = None  # Claude Code exits while notify_wait is listening
+            seen["after_exit"] = stop_cb()
+            return None
+        im.notify_wait = fake_wait
+        old_stdin, old_env = sys.stdin, os.environ.pop("CLAUDE_PID", None)
+        sys.stdin = io.StringIO(json.dumps({"hook_event_name": "Stop", "session_id": "11111111-1111-1111-1111-111111111111"}))
+        try:
+            try:
+                im.cmd_notify_hook(type("A", (), {"harness": "claude-code", "as_": "moss"})())
+            except SystemExit as e:
+                assert e.code == 0, e
+        finally:
+            sys.stdin = old_stdin
+            if old_env is not None:
+                os.environ["CLAUDE_PID"] = old_env
+        assert seen == {"while_alive": False, "after_exit": True}, seen
+    print("ok: Claude Code waiter stops inside notify_wait once its process exits")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3469,3 +3503,4 @@ if __name__ == "__main__":
     networks()
     guard()
     cursor_lock_windows()
+    claude_waiter_stops_when_gone()

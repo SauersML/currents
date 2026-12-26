@@ -23,6 +23,7 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: x86_64-linux}
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: x86_64-linux, only: opencode, package: "opencode-ai@1"}
           - {os: macos-15, target: aarch64-apple-darwin, asset: aarch64-macos}
           - {os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe, asset: x86_64-windows.exe}
     runs-on: ${{ matrix.os }}
@@ -52,7 +53,7 @@ jobs:
           cargo build --locked --release -p currents-node --target ${{ matrix.target }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2  TEMPORARY
         with:
-          name: node-${{ matrix.asset }}
+          name: node-${{ matrix.asset }}${{ matrix.only }}
           path: target/${{ matrix.target }}/release/currents-node${{ matrix.exe }}
           retention-days: 3
       - name: Lay the files out as a release
@@ -65,6 +66,11 @@ jobs:
           (cd dist && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
       - name: The newest release of each program
         run: |
+          if [ -n "${{ matrix.package }}" ]; then
+            npm install -g --no-audit --no-fund "${{ matrix.package }}"
+            python3 -m pip install -q --break-system-packages --user pyte==0.8.2
+            exit
+          fi
           npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex @opencode/cli @google/gemini-cli @earendil-works/pi-coding-agent
           if [ "$RUNNER_OS" = Windows ]; then
             python -m pip install -q pywinpty==3.1.2 pyte==0.8.2
@@ -78,10 +84,10 @@ jobs:
       - name: Currents in each of them
         run: |
           python=python3; [ "$RUNNER_OS" != Windows ] || python=python
-          MODEL_LOG="$RUNNER_TEMP/model.jsonl" "$python" tests/agent_programs.py dist
+          MODEL_LOG="$RUNNER_TEMP/model.jsonl" "$python" tests/agent_programs.py dist ${{ matrix.only }}
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: model-${{ matrix.os }}
+          name: model-${{ matrix.os }}${{ matrix.only }}
           path: ${{ runner.temp }}/model.jsonl
           retention-days: 3

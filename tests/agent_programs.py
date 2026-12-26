@@ -157,7 +157,7 @@ def seen(pattern, since=0):
 
 class Program:
     title = command = ""
-    files, wakes, enter = (), True, []
+    files, wakes, enter, lists = (), True, [], True
     folder = property(lambda self: home("work-" + self.command))
 
     def before(self, port):
@@ -207,11 +207,15 @@ class Codex(Program):
 
 
 class OpenCode(Program):
-    title, command = "OpenCode", "opencode"
+    title, command, lists = "OpenCode", "opencode", False
     files = (home(".config", "opencode", "opencode.json"),)
 
     def before(self, port):
         os.environ["PRETEND_KEY"] = "pretend"
+        if run("opencode", "--version")[1].strip().split()[-1].startswith("1."):
+            return put(self.files[0], {"$schema": "https://opencode.ai/config.json", "model": "pretend/test", "small_model": "pretend/test", "autoupdate": False,
+                                       "provider": {"pretend": {"npm": "@ai-sdk/openai-compatible", "options": {
+                                           "baseURL": "http://127.0.0.1:%d/v1" % port, "apiKey": "pretend"}, "models": {"test": {"name": "Test"}}}}})
         put(self.files[0], {"$schema": "https://opencode.ai/config.json", "model": "pretend/test", "update": "disable", "providers": {"pretend": {
             "env": ["PRETEND_KEY"], "package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": "http://127.0.0.1:%d/v1" % port},
             "models": {"test": {"name": "Test"}}}}})
@@ -271,7 +275,7 @@ class Gemini(Program):
 
 
 class Pi(Program):
-    title, command = "Pi", "pi"
+    title, command, lists = "Pi", "pi", False
     files = (home(".pi", "agent", "settings.json"),)
     enter = ["--provider", "pretend", "--model", "test"]
 
@@ -450,7 +454,7 @@ def main():
         for p in here:
             try:
                 ok, out = p.listed()
-                check("%s: the program itself lists Currents, beside what was there" % p.title, ok, out)
+                check(("%s: the program itself lists Currents, beside what was there" if p.lists else "%s: our file is in its folder") % p.title, ok, out)
                 session(p)
             except Exception as e:  # noqa: BLE001 - the other programs are tested all the same
                 check("%s: its test runs" % p.title, False, repr(e))

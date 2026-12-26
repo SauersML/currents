@@ -301,7 +301,9 @@ pub fn take(node: &Node, from: &str, ts: i64, c: Carried) -> Result<(), ApiError
         // As in a sync: not over the size its letter says, nor the room there is, nor one that waits until somebody opens it.
         if data.len() > node.store.blob_cap(id)? || !node.fetch_now(id, data.len())? { continue; }
         // Over the writer's share: a sync brings it later.
-        if node.charge_blob(id, data.len() as f64).is_ok() { node.store.put_blob(id, &data, now_millis())?; }
+        let Ok(charged) = node.charge_blob(id, data.len() as f64) else { continue };
+        node.store.put_blob(id, &data, now_millis())?;
+        charged.came(data.len());
     }
     if !c.receipts.is_empty() && !node.opts.no_receipts {
         let ack = node.take_receipts(from, &c.receipts[..c.receipts.len().min(RECEIPTS)]);

@@ -3308,6 +3308,23 @@ mod tests {
         assert_eq!(left(&b), [own, other]);
     }
 
+    /// An attachment left with others costs its writer what one in a sync costs.
+    #[test]
+    fn an_attachment_left_with_others_is_charged_to_its_writer() {
+        let (_, p, b, _) = agree_apart();
+        let writer = who(&b, "biscuit");
+        let file = b.upload(&writer, "tide.txt", "text/plain", &[7; 5000]).unwrap()["id"].as_str().unwrap().to_string();
+        let sent = b.post(&writer, &json!({ "to": "pickle", "text": "a table", "mode": "private", "files": [file] })).unwrap().row;
+        let c = carry::pack(&b, &sent.env_id).unwrap().unwrap().0;
+        let (id, now) = (c.blobs[0].0.clone(), now_millis());
+        carry::take(&p, &me(&b), now, Carried { blobs: vec![], letter: c.letter, keys: c.keys, ..Default::default() }).unwrap();
+        let left = || (0..100).map_while(|_| p.charge_blob(&id, crate::node::MAX_BLOB as f64).ok()).collect::<Vec<_>>().len();
+        let whole = left();
+        carry::take(&p, &me(&b), now, Carried { blobs: c.blobs, ..Default::default() }).unwrap();
+        assert!(p.store.holds_blob(&id).unwrap());
+        assert_eq!(left(), whole - 1);
+    }
+
     #[test]
     fn a_block_deletes_what_came_from_the_contact_and_nobody_opened() {
         let (_, p, b, g) = agree_apart();

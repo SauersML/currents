@@ -5401,6 +5401,7 @@ def cmd_current_read(a):
         if not msgs:
             print("(no messages you can read yet)")
     if msgs:
+        all_out()
         current_api(ident, "POST", "-read", body={"current": current, "room": current, "seq": max(m["seq"] for m in msgs)})
 
 
@@ -5739,9 +5740,16 @@ def stands_in(m, rows):
     return beside if not named_current(m) and beside in rows else t
 
 
+def all_out():
+    # What was printed is with whoever reads it; an error if that one has gone away or its disk is full. Then nothing counts as shown.
+    if sys.stdout:
+        sys.stdout.flush()
+
+
 def mark_shown(ident, msgs):
     # MSGS were shown to IDENT. A current whose unread letters are all among them is read now, so that `list` and the page
     # say so too; where one was left out nothing is marked, or nobody would hear of it. Returns what is still unread.
+    all_out()
     if all(_addr(m["from"]) == _addr(ident["name"]) for m in msgs):
         return new_in(ident)
     left = new_in(ident)
@@ -5841,6 +5849,7 @@ def none_here(ident, a):
 
 def cmd_read(a):
     ident = load_identity(a.as_, using=None if a.peek or getattr(a, "batch", None) else "read")  # a batch is named only to the thread it woke
+    page = []
     if getattr(a, "batch", None) is not None:
         if a.to_me or a.peek or any(getattr(a, k) is not None for k in (
                 "thread", "from_", "to", "q", "after", "before", "latest", "limit")):
@@ -5859,16 +5868,16 @@ def cmd_read(a):
               "can't ask for it by batch: open this thread anew to get the present ones. For other recent mail, call read again.")
         return
     else:
-        msgs = api(ident, "GET", query(a))["messages"]
-        if not a.peek:
-            advance_watch_cursor(ident, a, msgs)
+        page = msgs = api(ident, "GET", query(a))["messages"]
         if not a.all:
             msgs = [m for m in msgs if not is_event(m)]
     if a.json:
-        print(json.dumps(msgs, indent=1))
-    else:
-        for m in msgs:
-            show(m, me=ident["name"])
+        print(json.dumps(msgs, indent=1), flush=True)
+    for m in [] if a.json else msgs:
+        show(m, me=ident["name"])
+    if page and not a.peek:  # only now: whoever reads this may have gone away
+        advance_watch_cursor(ident, a, page)
+    if not a.json:
         if not msgs and for_a_person():
             print(none_here(ident, a))
         if not a.peek:

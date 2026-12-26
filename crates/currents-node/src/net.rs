@@ -54,10 +54,54 @@ const GET_BUDGET: usize = 32 << 20;
 /// session cut off is not all for nothing.
 const HOLD_BYTES: usize = 64 << 20;
 const HOLD_TIME: Duration = Duration::from_secs(60);
+/// Most concurrent outbound `Req::Pull` hint dials at once, so a burst on a hub with hundreds of scoped guests
+/// does not open hundreds of simultaneous connections.
+const MAX_PULL_SENDS: usize = 16;
+
+/// Clears a peer from the in-flight pull-hint set when its task ends or panics.
+struct BusyGuard(Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>>>, [u8; 32]);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        let _ = self.0.lock().map(|mut b| b.remove(&self.1));
+    }
+}
+
+/// Peers to offer to gossip: full member nodes only. Scoped peers (and nodes whose guest this one is) are refused at
+/// `MemberGate`, so offering them to gossip only makes HyParView dial and drop them on every sync round.
+fn gossip_peers(node: &Node, peers: &[EndpointId]) -> Vec<EndpointId> {
+    let members = node.members.read().unwrap();
+    let accepts_pull = node.accepts_pull.lock().unwrap();
+    peers.iter().copied().filter(|p| !members.is_scoped(p.as_bytes()) && !accepts_pull.contains(p.as_bytes())).collect()
+}
 /// A `Compared` day is compared anew after this: a peer whose `relay_days` changed lists more, and no hash shows it.
 const COMPARED_FOR: Duration = Duration::from_secs(6 * 3600);
 /// Most ids kept in `Compared` for one peer, which names the days and the ids; a day counts as at least one.
 const COMPARED_IDS: usize = 100_000;
+/// Most day keys accepted in one `Days` answer (> 10 years of mail).
+const MAX_SYNC_DAYS: usize = 4000;
+/// Most `Ids` pages fetched from a peer in one sync session (512 * 200 = 102,400 ids; larger backlogs continue next sync).
+const MAX_ID_PAGES: usize = 512;
+/// Most `Req::Pull` hints accepted from one peer per `PULL_WINDOW`: bursts wake at once, floods fall back to periodic sync.
+const MAX_PULL_HINTS: usize = 12;
+const PULL_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+pub(crate) struct PullBudget(HashMap<[u8; 32], Vec<std::time::Instant>>);
+
+impl PullBudget {
+    pub(crate) fn allow(&mut self, peer: [u8; 32], now: std::time::Instant) -> bool {
+        let seen = self.0.entry(peer).or_default();
+        seen.retain(|t| now.saturating_duration_since(*t) < PULL_WINDOW);
+        if seen.len() >= MAX_PULL_HINTS { return false; }
+        seen.push(now);
+        true
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&[u8; 32]) -> bool) {
+        self.0.retain(|k, _| keep(k));
+    }
+}
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Req {
@@ -364,7 +408,7 @@ struct JoinProto {
 struct Stranger {
     conn: Connection,
     node: [u8; 32],
-    address: String,
+    address: Option<String>,
 }
 
 const JOIN_READ: Duration = Duration::from_secs(10);
@@ -379,18 +423,33 @@ const MAX_JOINS_PER_INVITE: usize = 2;
 /// The close code of a join there is no place for now (HTTP's "429 Too Many Requests").
 const JOIN_BUSY: u32 = 429;
 
-/// Where a connection comes from: its IPv4 address, its IPv6 /64 (what one host is given), or its relay.
-fn address_of(conn: &Connection) -> String {
-    let paths = conn.paths();
-    let path = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
-    match path.as_ref().map(|p| p.remote_addr()) {
-        Some(iroh::TransportAddr::Ip(a)) => match a.ip().to_canonical() {
+/// Where a direct connection comes from: its IPv4 address or IPv6 /64 (what one host is given).
+/// Relayed connections share the relay's address across unrelated NAT'd peers, so they have none.
+fn remote_address(addr: Option<&iroh::TransportAddr>) -> Option<String> {
+    match addr {
+        Some(iroh::TransportAddr::Ip(a)) => Some(match a.ip().to_canonical() {
             std::net::IpAddr::V6(ip) => format!("{:x?}", &ip.segments()[..4]),
             ip => ip.to_string(),
-        },
-        Some(other) => format!("{other:?}"),
-        None => String::new(),
+        }),
+        Some(iroh::TransportAddr::Relay(_)) | None => None,
+        Some(other) => Some(format!("{other:?}")),
     }
+}
+
+fn address_of(conn: &Connection) -> Option<String> {
+    let paths = conn.paths();
+    let path = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
+    remote_address(path.as_ref().map(|p| p.remote_addr()))
+}
+
+/// Which stranger loses its place when a new one arrives from `node` and `address`, if any.
+fn evict_stranger<T>(list: &[T], node: [u8; 32], address: Option<&str>, key: impl Fn(&T) -> ([u8; 32], Option<&str>)) -> Option<usize> {
+    let too_many = |max: usize, of: &dyn Fn(&T) -> bool| {
+        if list.iter().filter(|s| of(s)).count() < max { None } else { list.iter().position(of) }
+    };
+    too_many(MAX_STRANGERS_PER_NODE, &|s| key(s).0 == node)
+        .or_else(|| address.and_then(|a| too_many(MAX_STRANGERS_PER_ADDRESS, &|s| key(s).1 == Some(a))))
+        .or_else(|| too_many(MAX_STRANGERS, &|_| true))
 }
 
 /// Takes its entry off a list when dropped.
@@ -420,13 +479,9 @@ fn join_busy(conn: &Connection) {
 fn among(strangers: &Arc<std::sync::Mutex<Vec<Stranger>>>, conn: &Connection) -> impl Send + use<> {
     let new = Stranger { conn: conn.clone(), node: *conn.remote_id().as_bytes(), address: address_of(conn) };
     let mut list = strangers.lock().unwrap();
-    let too_many = |max: usize, of: &dyn Fn(&Stranger) -> bool| {
-        if list.iter().filter(|s| of(s)).count() < max { None } else { list.iter().position(of) }
-    };
-    let gone = too_many(MAX_STRANGERS_PER_NODE, &|s| s.node == new.node)
-        .or_else(|| too_many(MAX_STRANGERS_PER_ADDRESS, &|s| s.address == new.address))
-        .or_else(|| too_many(MAX_STRANGERS, &|_| true));
-    if let Some(i) = gone { join_busy(&list.remove(i).conn); }
+    if let Some(i) = evict_stranger(&list, new.node, new.address.as_deref(), |s| (s.node, s.address.as_deref())) {
+        join_busy(&list.remove(i).conn);
+    }
     list.push(new);
     let id = conn.stable_id();
     Place(strangers.clone(), move |s: &Stranger| s.conn.stable_id() == id)
@@ -953,6 +1008,10 @@ impl SyncProto {
             answer(&node, &peer, &req)
         }).await?
     }
+
+    fn prune(&self, peers: &[EndpointId]) {
+        self.each.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
+    }
 }
 
 impl ProtocolHandler for SyncProto {
@@ -1035,7 +1094,10 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     let since = if let Req::CertsSince { mark } = &req { Some(mark.clone()) } else { None };
     match req {
         Req::Pull => {
-            if node.pull.lock().unwrap().insert(*peer) {
+            let mut pull = node.pull.lock().unwrap();
+            if !pull.contains(peer) && node.pull_budget.lock().unwrap().allow(*peer, std::time::Instant::now()) {
+                pull.insert(*peer);
+                drop(pull);
                 node.pull_due.notify_one();
             }
         }
@@ -1230,8 +1292,33 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Backstop for a whole sync session with one peer. Sessions run independently per peer, so a long one delays no other.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(3600);
 
+/// Most bytes accepted for each sync answer: only `Blob` needs `MAX_RESP` (~134 MiB); small control
+/// answers are bounded tightly so a misbehaving peer cannot allocate hundreds of megabytes per RPC.
+fn max_resp(req: &Req) -> usize {
+    match req {
+        Req::Pull => 16 << 10,
+        Req::Ids { .. } | Req::DayIds { .. } => 256 << 10,
+        Req::Receipts { .. } => 512 << 10,
+        Req::Days => 2 << 20,
+        Req::CertsFor { .. } => 4 << 20,
+        Req::Kel { .. } => (4 * crate::kel::SYNC_PAGE_BYTES.div_ceil(3) + (1 << 20)).max(8 << 20),
+        Req::Anchors { .. } => 16 << 20,
+        Req::Certs | Req::CertsSince { .. } => 64 << 20,
+        Req::Get { .. } => (GET_BUDGET * 2).max(64 << 20),
+        Req::Blob { .. } => MAX_RESP,
+    }
+}
+
+fn check_days(days: &BTreeMap<String, String>) -> Result<()> {
+    anyhow::ensure!(days.len() <= MAX_SYNC_DAYS, "oversize day list ({} > {MAX_SYNC_DAYS})", days.len());
+    for day in days.keys() {
+        currents_core::anchor::day_end_ms(day).with_context(|| format!("invalid day key {day:?}"))?;
+    }
+    Ok(())
+}
+
 async fn call(conn: &Connection, network: &str, req: &Req) -> Result<Resp> {
-    call_within(conn, network, req, MAX_RESP).await
+    call_within(conn, network, req, max_resp(req)).await
 }
 
 /// `call`, for an answer of at most `most` bytes: the rest of a longer one is not read.
@@ -2144,6 +2231,7 @@ impl Ctx {
             (kel, more) = (page.kel, page.kel_more);
         }
         let theirs = call(&conn, &network, &Req::Days).await?.days;
+        check_days(&theirs)?;
         // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff:
         // old mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good
         // (`Compared`).
@@ -2177,13 +2265,21 @@ impl Ctx {
         // the first part, not after every older day. Within a part it comes last, so when a writer is over its share
         // (`Node::charge`), its newest mail is what waits.
         let fetched: Result<()> = async {
-            for day in differ.into_iter().rev() {
+            let mut id_pages = 0usize;
+            'days: for day in differ.into_iter().rev() {
                 let (mut after, mut left) = (String::new(), Vec::new());
                 let known = kept.compared.get(&day).map(|c| &c.left);
                 loop {
                     let page: Vec<String> = match known {
                         Some(ids) => ids[ids.partition_point(|id| *id <= after)..].iter().take(IDS_PER_GET).cloned().collect(),
-                        None => call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids,
+                        None => {
+                            if id_pages >= MAX_ID_PAGES {
+                                remembered = false;
+                                break 'days;
+                            }
+                            id_pages += 1;
+                            call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids
+                        }
                     };
                     anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
                     for id in &page {
@@ -2689,7 +2785,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     *node.dialer.lock().unwrap() = Some(Dialer { endpoint: endpoint.clone(), lookup: lookup.clone(), relays: in_use.clone(), since: std::time::Instant::now() });
 
     let topic = TopicId::from_bytes(node.members.read().unwrap().topic());
-    let first = peers(&node, &lookup, &relays);
+    let first = gossip_peers(&node, &peers(&node, &lookup, &relays));
     let (sender, mut receiver) = gossip.subscribe(topic, first).await?.split();
     let ctx = Ctx { endpoint: endpoint.clone(), node: node.clone(), lookup, relays: in_use,
                     local_relay: cfg.relay.clone(), sender, gate, sync };
@@ -2727,13 +2823,11 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     let mut rows = node.events.subscribe();
     tasks.push(tokio::spawn(async move {
         let mut sends = tokio::task::JoinSet::new();
-        let mut busy = std::collections::BTreeSet::new();
+        let busy = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<[u8; 32]>::new()));
         let mut again = std::collections::BTreeSet::<[u8; 32]>::new();
         loop {
             tokio::select! {
-                result = sends.join_next(), if !sends.is_empty() => {
-                    if let Some(Ok(peer)) = result { busy.remove(&peer); }
-                }
+                _ = sends.join_next(), if !sends.is_empty() => {}
                 event = rows.recv() => {
                     let mut ids = match event {
                         Ok(id) => vec![id],
@@ -2760,16 +2854,20 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 }
             }
             again.retain(|key| {
-                if busy.contains(key) { return true; }
+                let mut active = busy.lock().unwrap();
+                if active.contains(key) || active.len() >= MAX_PULL_SENDS { return true; }
                 let key = *key;
                 let Ok(peer) = EndpointId::from_bytes(&key) else { return false };
                 if !c.node.members.read().unwrap().is_node(&key) { return false; }
                 let (endpoint, line) = (c.endpoint.clone(), c.sync.lines.get(&peer));
                 let network = c.node.members.read().unwrap().network.clone();
-                busy.insert(key);
+                active.insert(key);
+                drop(active);
+                let guard = BusyGuard(busy.clone(), key);
                 sends.spawn(async move {
+                    let _guard = guard;
                     if let Some(conn) = line {
-                        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), call(&conn, &network, &Req::Pull)).await { return key; }
+                        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), call(&conn, &network, &Req::Pull)).await { return; }
                     }
                     let _ = tokio::time::timeout(Duration::from_secs(3), async {
                         let conn = endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN).await?;
@@ -2777,7 +2875,6 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                         conn.close(0u32.into(), b"done");
                         anyhow::Ok(())
                     }).await;
-                    key
                 });
                 false
             });
@@ -2854,7 +2951,11 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             hints.extend(c.node.pull.lock().unwrap().drain());
             let relays = c.relays.read().unwrap().urls::<Vec<_>>();
             let peers = peers(&c.node, &c.lookup, &relays);
+            left.retain(|p, _| peers.contains(p));
+            c.sync.prune(&peers);
             c.node.lost.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
+            c.node.accepts_pull.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
+            c.node.pull_budget.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
             if periodic { round.begin(&peers, every); }
             let now = tokio::time::Instant::now();
             let due = if periodic || now >= step { step = now + Round::STEP; round.next() } else { vec![] };
@@ -2882,7 +2983,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             }
             hints.retain(|k| sessions.has(k));
             // Bounded: this loop is also what dials every peer again.
-            if periodic && tokio::time::timeout(Duration::from_secs(10), c.sender.join_peers(peers)).await.is_err() {
+            if periodic && tokio::time::timeout(Duration::from_secs(10), c.sender.join_peers(gossip_peers(&c.node, &peers))).await.is_err() {
                 tracing::warn!("gossip did not take the peers to join within 10 s; syncing goes on");
             }
             // A hint during an unfinished pull stays queued. Coalesce bursts and keep
@@ -5182,5 +5283,214 @@ mod tests {
         });
         drop(node);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Relayed joiners share one relay URL across unrelated NAT'd machines, so they must not collide under
+    /// `MAX_STRANGERS_PER_ADDRESS`; per-node, direct-IP and total caps still apply.
+    #[test]
+    fn relayed_strangers_do_not_collide_under_per_address_cap() {
+        let relay: RelayUrl = "https://use1-1.relay.n0.iroh.link/".parse().unwrap();
+        let relayed = remote_address(Some(&iroh::TransportAddr::Relay(relay)));
+        assert_eq!(relayed, None, "a relay URL identifies the relay, not one peer's host");
+        assert_eq!(remote_address(None), None);
+        let direct = remote_address(Some(&iroh::TransportAddr::Ip("203.0.113.7:41234".parse().unwrap())));
+        assert_eq!(direct.as_deref(), Some("203.0.113.7"));
+
+        fn entry_key(s: &([u8; 32], Option<String>)) -> ([u8; 32], Option<&str>) { (s.0, s.1.as_deref()) }
+        // 200 distinct relayed peers fit without triggering the 128 per-address eviction.
+        let mut list: Vec<([u8; 32], Option<String>)> = Vec::new();
+        for i in 0..200u16 {
+            let mut node = [0u8; 32];
+            node[..2].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(evict_stranger(&list, node, None, entry_key), None, "relayed peer {i} should not evict");
+            list.push((node, None));
+        }
+        // Per-node cap (MAX_STRANGERS_PER_NODE = 4) still evicts for relayed peers.
+        let flood_node = [99u8; 32];
+        for _ in 0..MAX_STRANGERS_PER_NODE {
+            assert_eq!(evict_stranger(&list, flood_node, None, entry_key), None);
+            list.push((flood_node, None));
+        }
+        assert_eq!(evict_stranger(&list, flood_node, None, entry_key), Some(200));
+
+        // Total cap (MAX_STRANGERS = 256) still evicts oldest overall.
+        let mut full: Vec<([u8; 32], Option<String>)> = (0..MAX_STRANGERS as u16).map(|i| {
+            let mut node = [1u8; 32];
+            node[..2].copy_from_slice(&i.to_le_bytes());
+            (node, None)
+        }).collect();
+        assert_eq!(evict_stranger(&full, [255u8; 32], None, entry_key), Some(0));
+        full.clear();
+
+        // Direct IP per-address cap (MAX_STRANGERS_PER_ADDRESS = 128) still evicts oldest from that IP.
+        for i in 0..MAX_STRANGERS_PER_ADDRESS as u16 {
+            let mut node = [2u8; 32];
+            node[..2].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(evict_stranger(&full, node, direct.as_deref(), entry_key), None);
+            full.push((node, direct.clone()));
+        }
+        assert_eq!(evict_stranger(&full, [254u8; 32], direct.as_deref(), entry_key), Some(0));
+    }
+
+    /// Sync client response caps, day validation, per-peer pull hint rate limiting, and `Ids` page cap.
+    #[test]
+    fn sync_client_caps_and_pull_budget() {
+        assert!(max_resp(&Req::Pull) <= (16 << 10));
+        assert!(max_resp(&Req::Days) <= (2 << 20));
+        assert!(max_resp(&Req::Ids { day: "2026-12-26".into(), after: String::new() }) <= (256 << 10));
+        assert!(max_resp(&Req::Receipts { ack: vec![], since: None }) <= (512 << 10));
+        assert!(max_resp(&Req::Certs) < MAX_RESP);
+        assert_eq!(max_resp(&Req::Blob { id: "x".into() }), MAX_RESP);
+
+        let mut ok_days = BTreeMap::new();
+        ok_days.insert("2026-12-26".into(), "1:abc".into());
+        assert!(check_days(&ok_days).is_ok());
+
+        let mut bad_day = BTreeMap::new();
+        bad_day.insert("not-a-day".into(), "1:abc".into());
+        assert!(check_days(&bad_day).is_err());
+
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_SYNC_DAYS {
+            let day = currents_core::anchor::day_of(1_700_000_000_000 - (i as i64) * 86_400_000);
+            too_many.insert(day, "1:abc".into());
+        }
+        assert!(check_days(&too_many).is_err());
+
+        // Pull hints: bursts up to MAX_PULL_HINTS wake at once; floods within PULL_WINDOW are ignored per peer.
+        let (node, _, peer, list, _rx) = crate::node::tests::setup();
+        let req = serde_json::to_vec(&(&list.network, Req::Pull)).unwrap();
+        for i in 0..MAX_PULL_HINTS {
+            answer(&node, &peer.public(), &req).unwrap();
+            assert!(node.pull.lock().unwrap().remove(&peer.public()), "pull hint {i} should be accepted");
+        }
+        answer(&node, &peer.public(), &req).unwrap();
+        assert!(!node.pull.lock().unwrap().contains(&peer.public()), "excess pull hint should be rate-limited");
+
+        // Another peer's budget is independent, and advancing past PULL_WINDOW refills the first peer's budget.
+        let mut budget = PullBudget::default();
+        let start = std::time::Instant::now();
+        let p1 = [1u8; 32];
+        let p2 = [2u8; 32];
+        for _ in 0..MAX_PULL_HINTS { assert!(budget.allow(p1, start)); }
+        assert!(!budget.allow(p1, start + Duration::from_secs(1)));
+        assert!(budget.allow(p2, start + Duration::from_secs(1)));
+        assert!(budget.allow(p1, start + PULL_WINDOW + Duration::from_secs(1)));
+    }
+
+    /// A malicious peer returning endless valid sorted `Ids` pages stops at `MAX_ID_PAGES` instead of looping for an hour.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_stops_at_max_id_pages_against_endless_peer() -> Result<()> {
+        #[derive(Debug)]
+        struct EndlessIds { cur: Arc<AtomicU64>, peak: Arc<AtomicU64> }
+        impl ProtocolHandler for EndlessIds {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let mut resp = Resp::default();
+                    match req {
+                        Req::Days => {
+                            self.cur.store(0, Relaxed);
+                            resp.days = [("2026-12-26".to_string(), "999999:fake".into())].into();
+                        }
+                        Req::Ids { .. } => {
+                            let p = self.cur.fetch_add(1, Relaxed);
+                            self.peak.fetch_max(p + 1, Relaxed);
+                            let base = p * IDS_PER_GET as u64;
+                            resp.ids = (0..IDS_PER_GET as u64).map(|i| format!("{:064x}", base + i + 1)).collect();
+                        }
+                        Req::Get { ids } => resp.taken = Some(ids.len()),
+                        _ => {}
+                    }
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c) = (Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&a, &c], "olga");
+        let mut nodes = stopped(&[list.clone(), list], &[a, c.clone()], &[])?;
+        let (_, addr, ..) = nodes.pop().unwrap();
+        let (cur, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let peer = endpoint_builder(false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, EndlessIds { cur, peak: peak.clone() }).spawn();
+        let nodes = running(nodes).await?;
+        until("sync hits the page cap and completes a session", || nodes[0].0.synced.lock().unwrap().contains_key(&c.public())).await;
+        assert_eq!(peak.load(Relaxed), MAX_ID_PAGES as u64, "each session should stop cleanly at MAX_ID_PAGES");
+        for (_, net) in nodes { net.shutdown().await?; }
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// `Node::take_trust` refreshes the trust cache once per batch instead of once per certificate/revocation.
+    #[test]
+    fn take_trust_refreshes_once_for_many_certs() {
+        let (node, _, peer, mut list, _rx) = crate::node::tests::setup();
+        list.nodes.iter_mut().find(|n| n.key == fmt_key(&peer.public())).unwrap().names.push("b.".into());
+        *node.members.write().unwrap() = list.clone();
+        let now = currents_core::now_ts();
+        let net = node.bound_network(&list);
+        let certs: Vec<_> = (0..40).map(|i| {
+            let s = Seed::generate();
+            currents_core::Cert::issue(&peer, net.as_deref(), &format!("b.a{i}"), &s.public(), &now)
+        }).collect();
+        let revs: Vec<_> = (0..10).map(|i| {
+            let s = Seed::generate();
+            currents_core::Revocation::sign(&peer, net.as_deref(), &format!("b.r{i}"), &s.public(), &now)
+        }).collect();
+        let before = *node.trust.borrow();
+        assert!(node.take_trust(&revs, &certs).unwrap() > 0);
+        assert_eq!(*node.trust.borrow(), before + 1, "trust cache should refresh once for the whole batch");
+        assert_eq!(node.take_trust(&revs, &certs).unwrap(), 0, "re-applying identical trust batch is a no-op");
+        assert_eq!(*node.trust.borrow(), before + 1);
+    }
+
+    /// Scoped peers and pull-only peers are excluded from gossip joins; removed peers are pruned from SyncProto and PullBudget;
+    /// BusyGuard clears its key even if a spawned hint task unwinds.
+    #[test]
+    fn scaling_gossip_filter_prune_and_busy_guard() {
+        let (node, _, full_peer, mut list, _rx) = crate::node::tests::setup();
+        let scoped_peer = Seed::generate();
+        let pull_peer = Seed::generate();
+        list.nodes.push(NodeEntry { name: "scoped".into(), key: fmt_key(&scoped_peer.public()), addrs: vec![], names: vec!["s".into()] });
+        list.nodes.push(NodeEntry { name: "pull".into(), key: fmt_key(&pull_peer.public()), addrs: vec![], names: vec!["p".into()] });
+        list.scoped.push(currents_core::ScopedNode { key: fmt_key(&scoped_peer.public()), share: vec!["a".into()] });
+        *node.members.write().unwrap() = list;
+        node.accepts_pull.lock().unwrap().insert(pull_peer.public());
+
+        let full_id = EndpointId::from_bytes(&full_peer.public()).unwrap();
+        let scoped_id = EndpointId::from_bytes(&scoped_peer.public()).unwrap();
+        let pull_id = EndpointId::from_bytes(&pull_peer.public()).unwrap();
+        let all = vec![full_id, scoped_id, pull_id];
+        assert_eq!(gossip_peers(&node, &all), vec![full_id]);
+
+        let proto = SyncProto::new(Arc::new(node));
+        proto.each.lock().unwrap().insert(full_peer.public(), Arc::new(tokio::sync::Semaphore::new(ANSWERS_EACH)));
+        proto.each.lock().unwrap().insert(scoped_peer.public(), Arc::new(tokio::sync::Semaphore::new(ANSWERS_EACH)));
+        proto.prune(&[full_id]);
+        assert!(proto.each.lock().unwrap().contains_key(&full_peer.public()));
+        assert!(!proto.each.lock().unwrap().contains_key(&scoped_peer.public()));
+
+        let mut budget = PullBudget::default();
+        let now = std::time::Instant::now();
+        assert!(budget.allow(full_peer.public(), now));
+        assert!(budget.allow(scoped_peer.public(), now));
+        budget.retain(|k| k == &full_peer.public());
+        assert_eq!(budget.0.len(), 1);
+        assert!(budget.0.contains_key(&full_peer.public()));
+
+        let scoped_pub = scoped_peer.public();
+        let busy = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        busy.lock().unwrap().insert(scoped_pub);
+        let b2 = busy.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = BusyGuard(b2, scoped_pub);
+            panic!("boom");
+        }));
+        assert!(res.is_err());
+        assert!(!busy.lock().unwrap().contains(&scoped_pub), "BusyGuard must release key on panic");
     }
 }

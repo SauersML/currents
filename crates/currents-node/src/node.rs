@@ -329,6 +329,7 @@ pub struct Node {
     pub net_fault: Mutex<Option<String>>,
     /// A peer can ask us to pull from itself, never to dial a third party.
     pub pull: Mutex<HashSet<PublicKey>>,
+    pub(crate) pull_budget: Mutex<crate::net::PullBudget>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// The names each peer takes from this node, as it said in the last sync.
@@ -498,6 +499,7 @@ impl Node {
             net_way: Mutex::default(),
             net_fault: Mutex::new(None),
             pull: Mutex::new(HashSet::new()),
+            pull_budget: Mutex::default(),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
             known_as: Mutex::default(),
@@ -1173,13 +1175,22 @@ impl Node {
         Ok(out)
     }
 
+    fn store_cert(&self, list: &MemberList, c: &Cert) -> Result<bool> {
+        anyhow::ensure!(list.accepts(c) || self.kel_accepts_cert(list, c),
+                        "certificate for {:?} from a node not trusted for that name", c.name);
+        self.store.put_cert(c)
+    }
+
+    fn store_revocation(&self, list: &MemberList, r: &Revocation) -> Result<bool> {
+        r.check(list)?;
+        anyhow::ensure!(list.is_node(&parse_key(&r.node)?), "revocation from a node that is not trusted");
+        self.store.put_revocation(r)
+    }
+
     /// A certificate from a peer: kept if this host trusts its node for the name. Ok(true) when new here.
     pub fn take_cert(&self, c: &Cert) -> Result<bool> {
         let list = self.members.read().unwrap().clone();
-        anyhow::ensure!(list.accepts(c) || self.kel_accepts_cert(&list, c),
-                        "certificate for {:?} from a node not trusted for that name", c.name);
-
-        let new = self.store.put_cert(c)?;
+        let new = self.store_cert(&list, c)?;
         if new { self.refresh(); }
         Ok(new)
     }
@@ -1222,9 +1233,8 @@ impl Node {
 
     /// A revocation from a peer: kept if signed by a node on the trust file. Ok(true) when new here.
     pub fn take_revocation(&self, r: &Revocation) -> Result<bool> {
-        r.check(&self.members.read().unwrap())?;
-        anyhow::ensure!(self.members.read().unwrap().is_node(&parse_key(&r.node)?), "revocation from a node that is not trusted");
-        let new = self.store.put_revocation(r)?;
+        let list = self.members.read().unwrap().clone();
+        let new = self.store_revocation(&list, r)?;
         if new { self.refresh(); }
         Ok(new)
     }

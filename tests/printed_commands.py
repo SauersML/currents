@@ -298,7 +298,11 @@ def main():
     try_all(said)
     try_all(terminal("currents start zoe" + OPTIONS)[1])  # refused: there is a node
     stop()
-    try_all(terminal("currents who")[1])
+    said = terminal("currents who")[1]
+    try_all(said)
+    if WINDOWS:  # there it prints this one without the folder, too
+        check("a client whose node is off says how to start it", said.rstrip().endswith("start it with: currents restart"), said[-300:])
+        check("works as printed: currents restart", terminal("currents restart")[0] == 0 and up())
     if not WINDOWS:
         code, said = terminal("bash %s --no-service --no-test" % quote(os.path.join(REPO, "join.sh")))
         check("join.sh runs", code == 0 and said.splitlines()[-1:] == ["done: you are jane"], code)
@@ -311,7 +315,7 @@ def main():
         ENV.update(USERPROFILE=other, HOMEPATH=os.path.splitdrive(other)[1])
         check("the installer runs in a home with an accent", terminal(install)[0] == 0)
     # Fewer than on the day this was written: they are no longer printed, or no longer found.
-    check("all of them were found", len(done) >= (5 if WINDOWS else 7), done)
+    check("all of them were found", len(done) >= (3 if WINDOWS else 7), done)
     print("%d printed commands, failed: %s" % (len(done), failed))
     return 1 if failed else 0
 

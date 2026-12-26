@@ -1827,7 +1827,7 @@ def pi():
         assert rc == 0 and "installed Pi notifications for t.alice" in out, out
         assert open(ext).read() == open(os.path.join(os.path.dirname(client), "pi-currents.ts")).read()
         cfg = json.load(open(config))
-        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "client": client,
+        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "start": ["-c", im.START], "client": client,
                                                                 "url": env["CURRENTS_URL"], "dir": keys}], cfg
         body = open(skill).read()
         # Claude Code's skill as it is, then the part for Pi.
@@ -4100,6 +4100,36 @@ def node_beside_the_client():
     print("ok: the node's program beside an installed client, without ~/.local/bin on PATH")
 
 
+def compiled_once():
+    """START runs the client as `python CLIENT` does, but compiles it once; nothing comes from the current folder, and a changed
+    client counts at once."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        client, here = os.path.join(d, "share", "currents.py"), os.path.join(d, "repository")
+        os.mkdir(os.path.dirname(client))
+        os.mkdir(here)
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"), client)
+        for name in ("sys", "os", "argparse", "json", "_frozen_importlib_external", "importlib", "cryptography", "currents"):
+            with open(os.path.join(here, name + ".py"), "w") as f:
+                f.write("print('taken from the current folder')\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+
+        def run(*args, **more):
+            p = subprocess.run([sys.executable, *args], cwd=here, env=dict(env, CURRENTS_DIR=os.path.join(d, "keys"), PYTHONUTF8="1", **more),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            return p.returncode, p.stdout, p.stderr
+        for args in (("--help",), ("send", "--nope", "a b")):
+            for more in ({}, {"PYTHONPATH": os.pathsep + "."}):
+                assert run("-c", im.START, client, *args, **more) == run(client, *args, **more), (args, more)
+        kept = os.path.join(d, "share", "__pycache__")
+        assert os.path.isdir(kept) and len(os.listdir(kept)) == 1, "it is compiled once, beside the client"
+        with open(client, "w") as f:
+            f.write("print('the new one', __name__, __file__)\n")
+        assert run("-c", im.START, client)[1].split() == ["the", "new", "one", "__main__", client], run("-c", im.START, client)
+    print("ok: a client that is compiled once runs as it does by its path, from any folder and after an update")
+
+
 def agy_presence_lock():
     """A conversation counts as open while another holds its presence lock, and for no other reason: first with a real lock of
     this system, then with the errors that Windows and other file systems can give."""
@@ -4324,6 +4354,7 @@ if __name__ == "__main__":
     args_that_clash()
     agy_only_from_path()
     node_beside_the_client()
+    compiled_once()
     agy_presence_lock()
     words_for_cmd()
     push_that_fails()

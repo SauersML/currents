@@ -1090,6 +1090,13 @@ def named_identity(key, name, own):
         raise
 
 
+# For `python -c START CLIENT ...`, which does what `python CLIENT ...` does, only sooner: Python compiles a program that it is
+# given by its path anew each time, and that takes longer than most of our commands. What goes through its loader is compiled
+# once, into __pycache__ beside it. All that this line imports is loaded already, so nothing comes from the current folder.
+START = ("import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);"
+         "exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))")
+
+
 def session_identity(key, pid=None, prefer=None, alone=None):
     # The identity session KEY writes as when it names none: the name it has; else the one it had, PREFER or the
     # computer's own if no running session holds it; else one made from its ID. ALONE (None: look): nobody is at the
@@ -7287,7 +7294,7 @@ def install_pi(ident):
               and i["name"] != name]
     had = len(others) < len(s.get("identities", []))
     s.setdefault("preview", True)
-    s["identities"] = sorted(others + [{"name": name, "python": sys.executable, "client": os.path.abspath(__file__),
+    s["identities"] = sorted(others + [{"name": name, "python": sys.executable, "start": ["-c", START], "client": os.path.abspath(__file__),
                                         "url": MAIL, "dir": os.path.abspath(DIR)}], key=lambda i: i["name"])
     write_text(path, json.dumps(s, indent=2, ensure_ascii=False) + "\n")
     write_text(ext, code)
@@ -9238,6 +9245,12 @@ def cmd_mcp(a):
             out.flush()
 
     def session(meta):
+        if a.sessions:  # one server of a program with many sessions: each call says whose it is
+            said, pid = meta.get("currents/session") if isinstance(meta, dict) else None, env_var("SESSION_PID") or ""
+            key = "%s:%s" % (a.sessions, said or "")
+            if not _SESSION_KEY.fullmatch(key):
+                raise Fail("the call doesn't say which session it is from")
+            return key, int(pid) if pid.isdigit() else os.getppid()
         if env_var("SESSION"):
             pid = env_var("SESSION_PID") or ""  # the program the session lives in, when that is not this one
             return this_session()[0], int(pid) if pid.isdigit() else os.getpid()
@@ -9281,7 +9294,7 @@ def cmd_mcp(a):
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
         try:
-            p = subprocess.run([sys.executable, os.path.abspath(__file__), "--as", name] + command, input=stdin,
+            p = subprocess.run([sys.executable, "-c", START, os.path.abspath(__file__), "--as", name] + command, input=stdin,
                                capture_output=True, encoding="utf-8", errors="replace", timeout=TOOL_TIME,
                                env=dict(os.environ, CURRENTS_SESSION=key, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2",
                                         PYTHONUTF8="1"))
@@ -11443,6 +11456,7 @@ def main():
     p.set_defaults(fn=cmd_forget)
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
     p.add_argument("--add", action="store_true", help="set the mail tools up for Claude Code and Codex instead (join does it)")
+    p.add_argument("--sessions", metavar="PROGRAM", choices=("opencode",), help=argparse.SUPPRESS)
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
     p = join = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")

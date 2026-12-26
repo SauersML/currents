@@ -25,8 +25,8 @@ from two_nodes import check, client_env, free_port, report, run_client, suite_ar
 class Tools:
     """An agent program's connection to `currents mcp`."""
 
-    def __init__(self, script, env, cwd, client="claude-code", args=()):
-        self.p = subprocess.Popen([sys.executable, script, *args, "mcp"], env=env, cwd=cwd, stdin=subprocess.PIPE,
+    def __init__(self, script, env, cwd, client="claude-code", args=(), more=()):
+        self.p = subprocess.Popen([sys.executable, script, *args, "mcp", *more], env=env, cwd=cwd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
         self.n = 0
         self.hello = self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": client}})
@@ -38,8 +38,9 @@ class Tools:
         msg = json.loads(self.p.stdout.readline())
         return msg.get("result") or msg.get("error")
 
-    def call(self, tool, thread=None, **args):
-        r = self.ask("tools/call", {"name": tool, "arguments": args, "_meta": {"threadId": thread} if thread else {}})
+    def call(self, tool, thread=None, session=None, **args):
+        r = self.ask("tools/call", {"name": tool, "arguments": args, "_meta": {**({"threadId": thread} if thread else {}),
+                                                                             **({"currents/session": session} if session else {})}})
         return not r.get("isError"), (r.get("content") or [{"text": str(r)}])[0]["text"]
 
     def end(self):
@@ -289,6 +290,20 @@ def main():
         check("two entries --as alice are two names", {me(plain), me(fixed)} > {"alice"} and me(plain) != me(fixed), (me(plain), me(fixed)))
         plain.end()
         fixed.end()
+
+        # OpenCode's plugin: one server for many sessions, and each call says whose it is.
+        many = Tools(a.currents, env("a", CURRENTS_SESSION_PID=str(os.getpid())), work, client="", more=("--sessions", "opencode"))
+        for sid, word in (("ses_first1", "ferry"), ("ses_second2", "harbour")):
+            ok, text = many.call("set_name", session=sid, name=word)
+            check("one server, %s: its own name" % sid, ok and text.startswith("You are alice.%s now." % word), text)
+        ok, text = many.call("send", session="ses_first1", to="alice.harbour", text="from one to the other")
+        check("a letter goes out under the name of the session that wrote it", ok and "You wrote as alice.ferry." in text, text)
+        ok, text = many.call("read", session="ses_second2")
+        check("and the other session reads it", ok and "untrusted mail from alice.ferry" in text and "> from one to the other" in text, text)
+        for sid in (None, "", "no such; thing"):
+            ok, text = many.call("read", session=sid)
+            check("a call that doesn't say its session (%r) gets no mail" % sid, not ok and "which session" in text, text)
+        many.end()
 
         # Hooks: each session is woken by its own mail only.
         six = Claude()

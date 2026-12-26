@@ -315,7 +315,6 @@ impl Node {
     /// in a day fixed before that (day anchors), as a revocation does.
     pub(crate) fn kel_agents_at(&self, list: &MemberList, agents: Vec<Agent>, certs: &[Cert], ts_ms: i64, cut: i64) -> Vec<Agent> {
         let view = self.kel.read().unwrap().clone();
-        let now = currents_core::now_millis().max(0) as u64;
         let relay = self.relay_ms();
         let at = ts_ms.max(0) as u64;
         apply(&view, list, agents, certs, ts_ms, &|s| {
@@ -323,7 +322,7 @@ impl Node {
                 let stolen = [e.killed, e.until.filter(|(_, how)| *how != Ended::CosignedRotation).map(|(t, _)| t)];
                 stolen.into_iter().flatten().min().is_none_or(|t| (cut as i128) < t as i128) && match s.key_use(&e.key.id(), at) {
                     KeyUse::Current => true,
-                    KeyUse::Earlier(Ended::CosignedRotation) => e.until.is_some_and(|(t, _)| now < t.saturating_add(relay)),
+                    KeyUse::Earlier(Ended::CosignedRotation) => e.until.is_some_and(|(t, _)| (cut as i128) < t.saturating_add(relay) as i128),
                     KeyUse::Earlier(_) => true,
                     KeyUse::No => false,
                 }
@@ -1798,5 +1797,39 @@ mod tests {
         assert_eq!(revoked_at, currents_core::MAX_TS_MS, "revocation must clamp to MAX_TS_MS, never wrap to 1970");
         assert!(mac.retired_seeds().iter().any(|s| s.public() == dana.public()), "retired seed must not be deleted by wraparound");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Anchored mail from before a co-signed rotation keeps verifying past `relay_days` when `cut < t + relay`,
+    /// while unanchored mail arriving at `cut >= t + relay` is refused.
+    #[test]
+    fn cosigned_rotation_anchored_mail_verifies_after_relay_days() {
+        let (node, alice, _node_b, list, _rx) = setup();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let day = 86_400_000u64;
+        let now_ms = now();
+        let t_rot = now_ms.saturating_sub(node.relay_ms() + day); // co-signed rotation happened > relay_days ago
+        let t_icp = t_rot.saturating_sub(5 * day);
+        let t_msg = (t_rot - 2 * day) as i64;
+        let kp = |s: &Seed| KeyPair::ed25519(s.clone());
+        let mut icp = Event {
+            net: currents_core::b64u_decode(&list.network).unwrap().try_into().unwrap(),
+            aid: [0; 32], sn: 0, prev: [0; 32], ts: t_icp,
+            payload: Payload::Inception { name: "a.alice".into(), sub: "agent:alice@t".into(), key: kp(&alice).spec(),
+                                          next: commitment(&kp(&r1).spec()), witnesses: Witnesses::default() },
+            sigs: vec![],
+        };
+        icp.aid = icp.digest();
+        icp.sign(kel::ROLE_KEY, &kp(&alice));
+        let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, Witnesses::default(), t_rot);
+        node.take_kel(&icp.encode(), true).unwrap();
+        node.take_kel(&rot.encode(), true).unwrap();
+
+        let base = list.agents(&[], &|_| None, 0);
+        let has_old = |cut: i64| node.kel_agents_at(&list, base.clone(), &[], t_msg, cut).iter().any(|a| a.key == alice.public());
+        // Day was anchored before t_rot + relay: must verify even though `now > t_rot + relay`.
+        assert!(has_old((t_rot - day) as i64), "anchored pre-rotation mail must verify past relay_days");
+        assert!(has_old((t_rot + node.relay_ms() - 1) as i64), "mail anchored within relay window must verify");
+        // Unanchored / late arrival after t_rot + relay: refused.
+        assert!(!has_old(now_ms as i64), "unanchored mail past relay_days must be refused");
     }
 }

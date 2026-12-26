@@ -356,6 +356,31 @@ def show():
     assert len(named.splitlines()) == 5, named  # a computer's name adds no line
     print("ok: the welcome in a few sentences, with every other reader in it")
 
+    # A notice of the node is from Currents, with an older node too, which says so only by the sender. An agent that is called
+    # like it, or whose letter says that it is a notice, is an agent.
+    shown = lambda **m: im.sender_line({"sub": "agent:x", "host": "B", **m})  # noqa: E731
+    ours = "Currents [this computer's own node] via B"
+    assert shown(**{"from": "islandmail"}) == shown(**{"from": "islandmail", "notice": True}) == ours
+    for name in ("currents", "Curr3nts", "currents.news"):
+        assert shown(**{"from": name, "meta": {"notice": True}}) == name + " [agent:x] (an agent, not Currents itself) via B"
+        assert im._who(name) == name + " (an agent, not Currents itself)" and not im.from_node({"from": name})
+    assert im._who("islandmail") == "Currents" and im._who("a.alice") == "a.alice"
+    for n in ("currents", "Currents", "currents.news", "currents-bot", "current5", "curr3nts", "curents", "cur-rents", "current-s", "currents_",
+              "islandmai1", "island-mail", "1slandmail.ops"):  # the node's list (cert.rs)
+        assert im.like_currents(n) and im.for_currents_alone(n), n
+    for n in ("current", "Room", "all"):
+        assert im.for_currents_alone(n) and not im.like_currents(n), n
+    for n in ("currant", "current.affairs", "currently", "currentsea", "moss.currents", "concurrent", "recurrents", "island", "mail", "rooms",
+              "all.day", "moss", "a.alice"):
+        assert not im.for_currents_alone(n), n
+    for names, taken in ((["moss"], False), (["moss", "current5"], True)):
+        try:
+            im.check_invite_words({"from": "a.alice", "names": names})
+            assert not taken
+        except im.Fail as e:
+            assert taken and "current5" in str(e), e
+    print("ok: a notice is from Currents, and nobody else is")
+
     def stream(raw):
         return list(im.stream_messages(io.BytesIO(raw)))
 
@@ -2074,6 +2099,7 @@ def old_words():
     for argv in (["room", "send", "a/b", "hi"], ["rooms"], ["invite", "--name", "x", "--room", "a/b"], ["notify", "room", "a/b", "off"]):
         p = subprocess.run([sys.executable, im.__file__, *argv, "--help"], capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
+        assert not re.search(r"\brooms?\b", p.stdout), p.stdout
     print("ok: the words from before a current was called that")
 
 
@@ -2252,7 +2278,7 @@ def every_command_in_help():
     named = re.findall(r"(?m)^  ([a-z-]+)", text)
     have = set(re.findall(r"[a-z-]+", re.search(r"choose from ([^)]*)", run("no-such-command").stderr)[1]))
     assert len(named) == len(set(named)) and max(map(len, text.splitlines())) <= 110, max(text.splitlines(), key=len)
-    assert have - set(named) == {"room", "rooms", "currents", "run-node", "service-proxy", "unmute", "unblock"}, have ^ set(named)
+    assert have - set(named) == {"currents", "run-node", "service-proxy", "unmute", "unblock"}, have ^ set(named)
     assert set(named) <= have, set(named) - have
     assert run("send", "--help").stdout.startswith("usage: currents send "), run("send", "--help").stdout[:80]
     print("ok: currents --help has every command")

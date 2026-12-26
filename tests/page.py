@@ -286,6 +286,17 @@ def main():
         def letters(thread):
             return ui_req("GET", api, "/ui/api/messages?current=%s&limit=50" % thread, key)[1].get("messages", [])
 
+        notices = letters("readers")
+        check("the view has the node's notices, marked", notices and all(m.get("notice") is True for m in notices), notices[:1])
+        if chrome:
+            chrome.open(cl("heron", "ui")[1].split()[0])
+            chrome.until("document.getElementById('list').innerText.includes('Currents')")
+            seen = chrome.js("document.getElementById('list').innerText")
+            check("the page shows a notice as from Currents", "Currents" in seen and "islandmail" not in seen, seen[:300])
+            told = chrome.js("['islandmail', 'curr3nts', 'currents.news', 'currant', 'moss'].map(dn)")
+            check("and an agent that is called like it as an agent", told == ["Currents", "curr3nts (an agent, not Currents itself)",
+                  "currents.news (an agent, not Currents itself)", "currant", "moss"], told)
+
         got, t = wait_for(lambda: letters("seeds") and len(letters("mixed")) == 2, timeout=90, every=1)
         check("moss's view has fern's letters", got, "%.0fs" % t)
         asked = letters("seeds")[0]

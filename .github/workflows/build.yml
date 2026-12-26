@@ -214,6 +214,25 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install -q 'websockets>=12,<17'
           "$RUNNER_TEMP/venv/bin/python" tests/private_talk.py --bin target/debug/currents-node --currents clients/currents.py \
             --old-bin "$RUNNER_TEMP/node-0.5.2"
+      # Releases whose nodes certify an agent called currents: its letters are never shown as the node's notices.
+      - name: An agent called currents on v0.5.4 and v0.5.8
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: |
+          while read -r tag node client; do
+            dir="$RUNNER_TEMP/currents-$tag"
+            mkdir "$dir"
+            for f in currents-node-x86_64-linux currents.py; do
+              curl -fsSL -o "$dir/$f" "https://github.com/${{ github.repository }}/releases/download/$tag/$f"
+            done
+            echo "$node  $dir/currents-node-x86_64-linux" | sha256sum -c -
+            echo "$client  $dir/currents.py" | sha256sum -c -
+            chmod 755 "$dir/currents-node-x86_64-linux"
+            "$RUNNER_TEMP/venv/bin/python" tests/notices.py --bin target/debug/currents-node --currents clients/currents.py \
+              --old-bin "$dir/currents-node-x86_64-linux" --old-client "$dir/currents.py" < /dev/null
+          done <<'END'
+          v0.5.4 c151593ee1692ed3066e8bd2a5be4a5a7ec95903b04dba399d7bd69c9b253b34 1283e9df29af8f6876a85edd0c0c74c97d89177a139cd76aac2ab1ec76a6365e
+          v0.5.8 43c11f27ec09b56f5a00d6424d320c17d51f3fa3d52b40afcbed8a52047f3860 aba99b771ff1816ef730a287eebc05ed3c939994a8535b8fa4754230411b9513
+          END
       # A real Connectome host, its commit pinned, gets its mail through `currents mcpl` (tests/connectome_host.py).
       # In this job because it publishes nothing: the host and its npm packages never run where a release is packed.
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0

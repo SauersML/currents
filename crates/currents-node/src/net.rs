@@ -192,7 +192,10 @@ pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// HTTP(S) proxy that HTTPS_PROXY / HTTP_PROXY name, if any: in a sandbox whose only way out is such a proxy (many
 /// cloud agent workspaces), that is the only way the node meets a relay and so any other node.
 pub fn endpoint_builder(strict: bool) -> iroh::endpoint::Builder {
+    // Trial only, not for main: the relay of the lab has a certificate of its own.
+    let ca = std::env::var("TRIAL_CA").ok().and_then(|p| std::fs::read(p).ok()).map(|der| rustls::pki_types::CertificateDer::from(der));
     Endpoint::builder(presets::Minimal).crypto_provider(crypto_provider())
+        .ca_tls_config(iroh::tls::CaTlsConfig::embedded().with_extra_roots(ca))
         .proxy_from_env()
         .hooks(PostQuantumGate { strict, warned: Default::default() })
 }

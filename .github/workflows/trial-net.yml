@@ -1,0 +1,36 @@
+# Trial only, not for main: home networks on one machine.
+name: trial-net
+on:
+  push:
+    branches: [trial-net]
+permissions:
+  contents: read
+jobs:
+  lab:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [lab, real]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.mode == 'lab'
+        run: |
+          cargo build --locked -p currents-node
+          cargo install iroh-relay --version 1.4.1 --features server --locked --root "$RUNNER_TEMP/relay"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+      - run: |
+          sudo modprobe sch_netem || (sudo apt-get update -qq && sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem) || true
+          p=$( [ "${{ matrix.mode }}" = lab ] && echo "$RUNNER_TEMP/venv/bin/python" || command -v python3 )
+          sudo env RELAY="$RUNNER_TEMP/relay/bin/iroh-relay" "$p" trial/lab.py ${{ matrix.mode }} "$RUNNER_TEMP/out"
+      - if: always()
+        run: sudo chmod -R a+rX "$RUNNER_TEMP/out"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: net-${{ matrix.mode }}
+          path: ${{ runner.temp }}/out

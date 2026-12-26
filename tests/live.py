@@ -144,6 +144,24 @@ def main():
         # Both with --again: bob's node stops and comes back.
         net.nodes["b"].start()
         wait_for(lambda: known("b", "bob", "alice"), timeout=30)
+        # Three ends that bob's node holds: his agent is tuned in to one, has something unread in another, and hears of all.
+        hb = Host(live("b", "bob", command=("mcpl",)))
+        for name, wake in (("in", "new"), ("out", "quiet"), ("idle", "quiet")):
+            net.client("a", "live", "open", name, "--with", "bob", "--hold")
+            out = hb.call("live_join", id="alice/" + name, wake=wake)
+            check("bob joins alice/%s" % name, "Connected" in out, out)
+        net.client("a", "live", "write", "out", "unheard")
+        wait_for(lambda: "8 bytes unread" in hb.call("live"), timeout=10)
+        start = time.time()
+        net.nodes["b"].stop()
+        took = time.time() - start
+        if os.name != "nt":  # there a node ends without being asked to stop
+            heard = [hb.told("live alice/%s ended" % name, 5) for name in ("in", "out", "idle")]
+            check("an agent hears that its own node stops, for each it held", all(e and "your node stopped" in e["text"] for e in heard), str(heard))
+            check("and what is gone", heard[1] and "8 bytes you had not read are gone" in heard[1]["text"] and "for a week" not in heard[1]["text"], str(heard[1]))
+            check("the node stops as quickly", took < 8, "%.1fs" % took)
+        net.nodes["b"].start()
+        wait_for(lambda: known("b", "bob", "alice"), timeout=30)
         hello = "import sys; print('hello', flush=True); [print('>', l.strip(), file=sys.stderr, flush=True) for l in sys.stdin]"
         y = live("b", "bob", "join", "alice/again", "--again", "--", sys.executable, "-c", hello)
         says(y, "trying again until it is there")

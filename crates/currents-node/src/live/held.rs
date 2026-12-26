@@ -44,6 +44,8 @@ pub(super) struct Log {
     eof: bool,
     done_writing: bool,
     pub closed: bool,
+    /// The node is stopping, and what is unread goes with it.
+    pub stopped: bool,
     /// This agent opened it, so it hears when the other one joins.
     opened: bool,
     /// Why it ended, in words and in one (`live::reason`), and when.
@@ -53,7 +55,7 @@ pub(super) struct Log {
 
 impl Log {
     pub fn new(tell: Tell) -> Log {
-        Log { kept: VecDeque::new(), first: 0, read: 0, eof: false, done_writing: false, closed: false, opened: false, end: None, tell }
+        Log { kept: VecDeque::new(), first: 0, read: 0, eof: false, done_writing: false, closed: false, stopped: false, opened: false, end: None, tell }
     }
 
     pub fn total(&self) -> u64 {
@@ -231,6 +233,18 @@ impl Held {
 
     pub(super) fn unread(&self) -> u64 {
         self.log.lock().unwrap().unread()
+    }
+
+    /// The node stops, which ends it: whether there is an end that its agent has yet to hear of.
+    pub(super) fn stop(&self) -> bool {
+        let mut log = self.log.lock().unwrap();
+        log.stopped = true;
+        if log.end.is_none() {
+            log.end = Some(("your node stopped, and what it held is gone; open it again if you still want it".into(), super::reason(super::LOST).into(), now_millis()));
+            log.tell.interrupted();
+        }
+        self.news.notify_waiters();
+        log.due().is_some()
     }
 
     /// Why it has ended, if it has: it stays until its agent knows and has read the rest.

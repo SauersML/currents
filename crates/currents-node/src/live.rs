@@ -70,6 +70,8 @@ const MAX_ASKS: usize = 8;
 const DIAL_WAIT: Duration = Duration::from_secs(20);
 /// How long a close waits for what a held end's agent wrote before it.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
+/// How long a node that stops waits for the hosts of its agents to take the news.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 /// Bytes a program may send before the other agent has joined.
 const EARLY: usize = 1 << 20;
 /// The longest `read` waits for something new, under clients' usual 30 s HTTP timeouts.
@@ -1179,7 +1181,7 @@ fn named(node: &Node, who: &Caller, id: &str) -> Result<Vec<Arc<End>>, ApiError>
     let mut ends = node.live.lock().unwrap();
     forget(&mut ends);
     let found: Vec<_> = mine(&ends, who).filter(|e| e.id() == id).cloned().collect();
-    if found.is_empty() { Err(ApiError::new(404, format!("you have no live connection {id}"))) } else { Ok(found) }
+    if found.is_empty() { Err(ApiError::new(404, format!("you have no live connection {id}; what a node holds is gone when it restarts"))) } else { Ok(found) }
 }
 
 /// The one of them with the agent WITH, which may be left out ("") where there is only one.
@@ -1276,6 +1278,20 @@ async fn shut(node: &Arc<Node>, who: &Caller, id: &str, with: &str) -> Result<St
         end.stop.notify_one();
     }
     Ok(what)
+}
+
+/// The node is stopping. What it holds for its agents ends with it, and those whose host is connected hear of that
+/// first; nothing would tell them afterwards.
+pub async fn stopping(node: &Arc<Node>) {
+    let ends = node.live.lock().unwrap().clone();
+    let told: Vec<_> = ends.iter().filter_map(|e| e.held.as_ref()).filter(|h| h.stop()).collect();
+    if told.is_empty() { return }
+    node.live_news.send_modify(|n| *n += 1);
+    // One without a host is sent nothing and holds nobody up.
+    let _ = timeout(STOP_WAIT, async {
+        tokio::time::sleep(STOP_WAIT / 10).await;
+        while told.iter().any(|h| h.going()) { tokio::time::sleep(STOP_WAIT / 100).await }
+    }).await;
 }
 
 /// When the next announcement to WHO, an agent whose host is connected (mcpl.rs), is due.

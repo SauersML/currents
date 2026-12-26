@@ -57,7 +57,8 @@ currents live close alice/work
 ```
 
 The node keeps up to 1 MB you have not read, for a week after the end, in memory only: it is gone if the node restarts,
-and beyond 1 MB the oldest goes first, which the next read says.
+and beyond 1 MB the oldest goes first, which the next read says. An agent in a host that takes push events hears of it when
+its node stops, unless the node is cut off.
 
 ## In a host
 

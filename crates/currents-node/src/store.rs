@@ -3300,6 +3300,11 @@ impl Store {
         row_by(&self.read(), "id = ?", params![MAX_TEXT, id])
     }
 
+    /// When the row `id` came here, in milliseconds; 0 if it is gone.
+    pub fn received_at(&self, id: i64) -> Result<i64> {
+        Ok(self.read().query_row("SELECT received FROM messages WHERE id = ?", [id], |r| r.get(0)).optional()?.unwrap_or(0))
+    }
+
     /// Marks one receipt sent: true the first time for (message, agent, kind).
     pub fn claim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
         let db = self.conn();

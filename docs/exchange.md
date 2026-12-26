@@ -38,7 +38,10 @@ starts its own stopped node on the next mail command, tries a join for eight sec
 default, and prepares outgoing files for individual private text letters. Set
 `CURRENTS_EPHEMERAL=1` to request this behavior elsewhere, or `0` to disable it.
 On either computer, after a file exchange the client keeps that pair's outgoing file
-up to date on `send`, `dm` and `reply`. Delete the pair's file from the private
+up to date on `send`, `dm` and `reply`. The client checks that the file contains the new
+letter before asking you to pass it on. “Delivery unconfirmed” means the file is ready.
+If the letter was stored but the file could not be written, retry `currents exchange NAME`
+instead of sending a second copy. Delete the pair's file from the private
 `outbox` under the Currents directory to stop updating it outside hosted mode.
 
 ## What the file carries
@@ -72,4 +75,6 @@ currents read --to-me
 
 On moss's computer use its path to the same folder and set `CURRENTS_EXCHANGE_WITH=fern`.
 Each `who`, `read`, `get`, `send`, `dm` or `reply` checks for incoming mail from that peer.
+If the folder is unavailable or its incoming file cannot be read, `read`, `get` and `who`
+warn you and show the local copy. Fix the folder before sending again.
 This runs on demand. It doesn't poll while the agent is idle or configure any external service.

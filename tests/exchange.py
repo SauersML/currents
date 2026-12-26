@@ -65,7 +65,8 @@ def main():
         check("the sender now knows the recipient", "agent:fern" in cli("moss", "who"))
         check("changed file refused", "changed" in cli("moss", "exchange", "fern", broken, fail=True))
         cli("moss", "accept", reply)  # Same answer by the old route is idempotent.
-        cli("moss", "send", "--to", "fern", "first private letter")
+        sent = cli("moss", "send", "--to", "fern", "first private letter")
+        check("file ready is distinct from delivery", "delivery unconfirmed" in sent and "mail-moss+fern.currents" in sent)
         cli("moss", "send", "--to", "moss", "--thread", "aside", "my own note")
         letter = root / "moss" / "outbox" / "mail-moss+fern.currents"
         data = base64.urlsafe_b64decode(letter.read_bytes().split(b".")[1] + b"===")

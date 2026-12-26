@@ -331,6 +331,14 @@ pub struct Node {
     pub pull: Mutex<HashSet<PublicKey>>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
+    /// Tells every peer in `accepts_pull` to pull from this node now (`net::sync_now`).
+    pub nudge: tokio::sync::Notify,
+    /// When each peer last had everything that this node has for it, letters and receipts.
+    pub(crate) fetched: Mutex<HashMap<PublicKey, i64>>,
+    /// When this program went on after it had stood still, with the computer or the sandbox it is in.
+    pub(crate) thawed: Mutex<Option<std::time::Instant>>,
+    /// Milliseconds since 1970 at the last look whether it stood still, once a second; 0 before the first.
+    pub(crate) ticked: std::sync::atomic::AtomicI64,
     /// The names each peer takes from this node, as it said in the last sync.
     pub(crate) known_as: Mutex<HashMap<PublicKey, Vec<String>>>,
     /// The peers whose last sync failed, until one works again.
@@ -456,6 +464,14 @@ fn vouched_id(a: &Agent) -> String {
 }
 
 impl Node {
+    /// Whether this program has stood still, with the computer or the sandbox it is in, and goes on only since a moment ago: what came
+    /// meanwhile isn't here yet.
+    pub fn stood_still(&self) -> bool {
+        let last = self.ticked.load(std::sync::atomic::Ordering::Relaxed);
+        last > 0 && currents_core::now_millis() - last > crate::net::STOOD_STILL.as_millis() as i64
+            || self.thawed.lock().unwrap().is_some_and(|t| t.elapsed() < crate::net::STOOD_STILL)
+    }
+
     pub fn new(
         store: Store,
         members: MemberList,
@@ -500,6 +516,10 @@ impl Node {
             pull: Mutex::new(HashSet::new()),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
+            nudge: tokio::sync::Notify::new(),
+            fetched: Mutex::new(HashMap::new()),
+            thawed: Mutex::new(None),
+            ticked: Default::default(),
             known_as: Mutex::default(),
             lost: Mutex::default(),
             grant_failed: Default::default(),

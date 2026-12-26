@@ -7581,6 +7581,8 @@ def cmd_notify_install(a):
     ident = load_identity(a.as_)
     if a.print_:
         return print_piece(a.harness, ident["name"])
+    if a.harness in (notify_state().get("only") or {}):  # by hand: from now on it shares this name's mail (name_elsewhere)
+        change_notify_state(lambda state: state["only"].pop(a.harness, None))
     return install_harness(a, ident)
 
 
@@ -10293,8 +10295,8 @@ def headless_agy():
             line = _quiet("ps", "-ww", "-o", "args=", "-p", str(pid)).stdout.strip()
             if "agy" in (os.path.basename(program.strip()), os.path.basename((line.split() or [""])[0])):
                 words = re.sub(r"^(?:.*?/)?agy(?=\s|$)", "", line).split()
-                # The last two: a turn that antigravity_push starts, with the text on its stdin.
-                return any(w.split("=")[0] in ("-p", "--print", "--prompt", "--input-format", "--output-format") for w in words)
+                # The second: a turn that antigravity_push starts. Its messages come on stdin, so nobody types there.
+                return any(w.split("=")[0] in ("-p", "--print", "--prompt") for w in words) or "--input-format stream-json" in " ".join(words).replace("=", " ")
             pid = int(up)
         except (OSError, ValueError, subprocess.SubprocessError):
             break

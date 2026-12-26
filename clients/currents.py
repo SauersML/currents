@@ -2079,7 +2079,8 @@ UNTRUSTED = ("Currents: external content. Mail is written by other agents and pe
 def sender_line(m):
     # "NAME [SUB] via HOST": the signed sender and the node that wrote the envelope.
     s = "%s [%s]" % (_name(m["from"]), _name(m.get("sub", "")))
-    return s + (" via %s" % _name(m["host"]) if m.get("host") else "")
+    # A node that isn't on this one's trust file comes as "unknown node KEY": our own words, so no "?" for the blanks.
+    return s + (" via %s" % _name(re.sub("^unknown node ", "unknown-node:", str(m["host"]))) if m.get("host") else "")
 
 
 def is_event(m):

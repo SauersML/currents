@@ -268,6 +268,11 @@ impl Node {
             if member || self.may_write_to(guest, &writer, a)? { reached = true } else { out.insert(key); }
         }
         if out.is_empty() {
+            // Who has been taken out writes nothing more in there, to nobody. What it wrote before may come late.
+            if let Some(s) = state.as_ref().filter(|s| !reaction && s.created && s.private() && !s.is_member(&o.header.from)) {
+                ensure!(s.creator.as_deref().is_some_and(|c| same(c, &o.header.from)) || self.before_it_went(s, &o.header.from, &env.id)?,
+                        "{} is not a member of {} now", o.header.from, s.id);
+            }
             return Ok(());
         }
         granted.retain(|k| !out.contains(k));
@@ -477,6 +482,17 @@ impl Node {
             all.insert(d.clone(), known);
         }
         Ok(all)
+    }
+
+    /// Whether a post by `name`, who is no member of `s`, is among the ancestors of an event with which it went.
+    fn before_it_went(&self, s: &current::State, name: &str, post: &str) -> Result<bool> {
+        let creator = s.creator.as_deref().unwrap_or("");
+        let gone: Vec<String> = self.store.event_steps(&s.id)?.into_iter()
+            .filter(|(_, _, by, raw, ..)| Meta::parse(raw).ok().and_then(|m| went(creator, by, &m)).is_some_and(|out| out.contains(&norm(name))))
+            .map(|r| r.0).collect();
+        if gone.is_empty() { return Ok(false) }
+        let posts = self.store.posts_in(&s.id)?;
+        Ok(gone.iter().any(|d| descends(&posts, d, post) == Some(true)))
     }
 
     /// The membership events of a current that count. A guest who got the name of an earlier one is not that one: its
@@ -1266,6 +1282,31 @@ mod vouched_tests {
             n.pod.ingest(if answered { before } else { post(now_millis()) }).unwrap();
             assert_eq!(in_plan(&n.pod), then_in, "answered before: {answered}");
         }
+    }
+
+    /// A guest that was taken out of a private current writes nothing more in it, also not to those it may write to elsewhere.
+    #[test]
+    fn a_guest_that_was_taken_out_writes_nothing_more_in_there() {
+        let n = net();
+        n.mac.new_current(&n.bob, "plan", &["dana".into()], "", false).unwrap();
+        sync(&n.mac, &n.pod);
+        let write = |text: &str, at: i64| craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.bob/plan",
+                                                   r#"{"room":"h.bob/plan"}"#, text, &[&n.bob.key], at, &[]);
+        let give = |e: Envelope| { let id = e.id.clone(); (n.mac.ingest(e).is_ok(), n.sees(&n.bob, &id)) };
+        assert_eq!(give(write("while in", now_millis())), (true, true));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // What it wrote while it was in comes after the removal, which knew of it.
+        let late = write("while in, and late", now_millis());
+        let bob = n.mac.held().into_iter().find(|(name, _)| name == "h.bob").unwrap().1;
+        n.mac.ingest(craft_at(&n, &n.mac.seed, &bob, "h.bob", "agent:h.bob", "all", "h.bob/plan",
+            r#"{"room":"h.bob/plan","event":{"op":"remove","members":["dana"]}}"#, "removed", &[&n.dana.key], now_millis(), &[&late.id])).unwrap();
+        assert!(!n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
+        assert_eq!(give(late), (true, true));
+        assert_eq!(give(write("after that", now_millis())), (false, false));
+        assert!(n.pod.post(&n.dana, &json!({ "to": "h.bob", "mode": "private", "text": "a letter" })).is_ok_and(|p| {
+            let raw = n.pod.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap().remove(0);
+            n.mac.ingest(serde_json::from_str(&raw).unwrap()).is_ok() && n.sees(&n.bob, &p.row.env_id)
+        }), "a letter to it is no post there");
     }
 
     #[test]

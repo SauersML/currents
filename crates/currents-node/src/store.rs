@@ -1926,6 +1926,11 @@ impl Store {
                       params![c.node, c.key, norm(&c.name), serde_json::to_string(c)?])? > 0)
     }
 
+    /// How many certificates of `node` are here, revoked ones too.
+    pub fn certs_from(&self, node: &str) -> Result<i64> {
+        Ok(self.read().query_row("SELECT count(*) FROM certs WHERE node = ?", [node], |r| r.get(0))?)
+    }
+
     fn trust_rows<T: serde::de::DeserializeOwned>(&self, table: &str, clause: &str, args: &[&dyn rusqlite::ToSql], limit: i64) -> Result<Vec<T>> {
         let db = self.read_trust();
         let mut st = db.prepare(&format!("SELECT json FROM {table} {clause} ORDER BY node, key LIMIT {limit}"))?;

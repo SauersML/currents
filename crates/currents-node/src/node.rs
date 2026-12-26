@@ -1072,6 +1072,9 @@ impl Node {
                 "this node holds no identity file for {name} with that key: certify writes the key to this node's \
                  identities_dir first (the client's CURRENTS_DIR/identities must be one of them)")));
         }
+        if self.store.certs_from(&fmt_key(&me))? >= crate::store::MAX_CERTS_PER_NODE {
+            return Err(ApiError::new(409, format!("this computer has given out {} names, as many as one can: {name} can't be added. Go on under a name it has already", crate::store::MAX_CERTS_PER_NODE)));
+        }
         self.rate("node", "certificate", 60)?;
         let cert = Cert::issue(&self.seed, self.bound_network(&list).as_deref(), name, &k, &now_ts());
         self.store.put_cert(&cert)?;
@@ -5352,6 +5355,19 @@ pub(crate) mod tests {
         mac.check_alarms();
         mac.check_alarms();
         assert_eq!(mac.store.notices(UNDELIVERED_THREAD).unwrap().len(), 1);
+    }
+
+    /// One more than a node may certify: the agent hears why, not of an error of the server.
+    #[test]
+    fn a_full_table_of_certificates_is_said() {
+        let (node, _, _, _) = homes();
+        let me = fmt_key(&node.me());
+        node.store.conn().execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+            INSERT INTO certs (node, key, lname, json) SELECT ?1, 'k' || i, 'x' || i, '{}' FROM n", rusqlite::params![me, crate::store::MAX_CERTS_PER_NODE]).unwrap();
+        let agent = Seed::generate();
+        hold(&node, "h.eve", &agent);
+        let e = node.certify(&proof(&agent, "h.eve", &node)).unwrap_err();
+        assert!(e.status == 409 && e.message.contains("1000 names"), "{} {}", e.status, e.message);
     }
 
     /// dana, in the private current h.eve/launch, posted in "launch": it went to every trusted node, without a word.

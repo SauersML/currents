@@ -818,7 +818,7 @@ mod tests {
         let held = || n.mac.store.read().query_row("SELECT coalesce(sum(length(keys)), 0) FROM grants_due", [], |r| r.get::<_, i64>(0)).unwrap();
         let taken = (0..8).take_while(|i| {
             // For letters that are not here.
-            let grant = (0..100).map(|g| current::GrantItem { env: format!("{:064x}", i * 1000 + g), ck: currents_core::b64u(&[7; 32]) }).collect();
+            let grant = (0..20).map(|g| current::GrantItem { env: format!("{:064x}", i * 1000 + g), ck: currents_core::b64u(&[7; 32]) }).collect();
             let meta = serde_json::to_string(&Meta { current: Some("dana/tea".into()), grant, ..Default::default() }).unwrap();
             n.mac.ingest(craft_for(&n, &["h.bob"], &more, "dana/tea", &meta)).is_ok()
         }).count();
@@ -833,6 +833,63 @@ mod tests {
         n.mac.store.conn().execute("DELETE FROM grants_due", []).unwrap();
         assert!(room() < 1 << 20, "{} bytes", room());
         n.letter("h.bob").1.unwrap();
+    }
+
+    /// What a letter's grants will take up is asked for before any of it is stored.
+    #[test]
+    fn a_letter_whose_grants_do_not_fit_is_not_taken() {
+        let n = net();
+        n.mac.room_change(&n.moss, &json!({ "computer": fmt_key(&n.pod.me()), "bytes": 1 << 20 })).unwrap();
+        n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", &fields("dana/tea", created(vec!["h.bob".into()])))).unwrap();
+        let more: Vec<PublicKey> = (0..200).map(|_| Seed::generate().public()).collect();
+        let grant = (0..200).map(|g| current::GrantItem { env: format!("{g:064x}"), ck: currents_core::b64u(&[7; 32]) }).collect();
+        let e = craft_for(&n, &["h.bob"], &more, "dana/tea", &serde_json::to_string(&Meta { current: Some("dana/tea".into()), grant, ..Default::default() }).unwrap());
+        let id = e.id.clone();
+        let taken = n.mac.ingest(e).is_ok();
+        let due: i64 = n.mac.store.read().query_row("SELECT count(*) FROM grants_due", [], |r| r.get(0)).unwrap();
+        assert_eq!((taken, n.mac.store.has(&id).unwrap(), due), (false, false, 0));
+        n.letter("h.bob").1.unwrap();
+        // What is asked for is what is counted then, for letters that are here and for others.
+        n.mac.room_change(&n.moss, &json!({ "computer": fmt_key(&n.pod.me()), "bytes": 16 << 20 })).unwrap();
+        let here = craft(&n, &["h.bob"], "dana/tea", &serde_json::to_string(&Meta { current: Some("dana/tea".into()), ..Default::default() }).unwrap());
+        n.mac.ingest(here.clone()).unwrap().unwrap();
+        let mut grant = vec![current::GrantItem { env: here.id.clone(), ck: n.mac.store.content_key(&here.id).unwrap().map(|k| currents_core::b64u(&k)).unwrap() }];
+        grant.extend((0..5).map(|g| current::GrantItem { env: format!("{g:064x}"), ck: currents_core::b64u(&[7; 32]) }));
+        grant.push(grant[1].clone());
+        let e = craft_for(&n, &["h.bob"], &more, "dana/tea", &serde_json::to_string(&Meta { current: Some("dana/tea".into()), grant: grant.clone(), ..Default::default() }).unwrap());
+        let audience: Vec<String> = e.open_by(&n.mac.opening_keys(e.ts_ms())).unwrap().unwrap().header.audience;
+        let asked = n.mac.store.grants_take(&e.id, &grant, &audience).unwrap();
+        let room = || n.mac.store.read().query_row("SELECT bytes FROM guard_room WHERE node = ?", [fmt_key(&n.pod.me())], |r| r.get::<_, i64>(0)).unwrap();
+        let (before, len) = (room(), serde_json::to_string(&e).unwrap().len() as i64);
+        n.mac.ingest(e.clone()).unwrap().unwrap();
+        assert_eq!(asked, 200 * 200 + 5 * (200 + 200 * audience.len() as i64));
+        assert_eq!(room() - before - len, asked);
+        assert_eq!(n.mac.store.grants_take(&e.id, &grant, &audience).unwrap(), 0, "what is kept is not asked for again");
+    }
+
+    /// A grant of earlier letters goes to all members. Only those that could not read them yet take up room.
+    #[test]
+    fn earlier_letters_for_one_more_of_three_hundred_members_take_little_room() {
+        let n = net();
+        n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", &fields("dana/tea", created(vec!["h.bob".into()])))).unwrap();
+        let mut keys: Vec<PublicKey> = (0..600).map(|_| Seed::generate().public()).collect();
+        let post = serde_json::to_string(&Meta { current: Some("dana/tea".into()), ..Default::default() }).unwrap();
+        let ids: Vec<String> = (0..3).map(|_| {
+            let e = craft_for(&n, &["h.bob"], &keys, "dana/tea", &post);
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap().unwrap();
+            id
+        }).collect();
+        let new = [Seed::generate().public(), Seed::generate().public()];
+        keys.extend(new);
+        let grant = ids.iter().map(|id| current::GrantItem { env: id.clone(), ck: n.mac.store.content_key(id).unwrap().map(|k| currents_core::b64u(&k)).unwrap() }).collect();
+        n.mac.ingest(craft_for(&n, &["h.bob"], &keys, "dana/tea", &serde_json::to_string(&Meta { current: Some("dana/tea".into()), grant, ..Default::default() }).unwrap())).unwrap().unwrap();
+        let mut want: Vec<String> = new.iter().map(fmt_key).collect();
+        want.sort();
+        for id in &ids { assert_eq!(n.mac.store.granted_keys(id).unwrap(), want); }
+        let beside: i64 = n.mac.store.read().query_row("SELECT bytes - (SELECT sum(length(e.env)) FROM envelopes e JOIN messages m ON m.id = e.id WHERE m.node = guard_room.node)
+            FROM guard_room WHERE node = ?", [fmt_key(&n.pod.me())], |r| r.get(0)).unwrap();
+        assert_eq!(beside, 3 * 2 * 200);
     }
 
     #[test]

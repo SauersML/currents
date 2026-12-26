@@ -390,6 +390,11 @@ pub fn revocation_cut(ts: i64, arrived: i64, standing: Standing) -> i64 {
     ts.max(match standing { Standing::In(at) => at.min(arrived), _ => arrived })
 }
 
+/// What a sealed letter is counted with before it is opened.
+fn sealed_bytes(env: &Envelope) -> usize {
+    env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>()
+}
+
 /// A receipt to send: (envelope id, the agent that owes it, "delivered" or "read").
 pub type Owed = (String, String, &'static str);
 /// Mail to more readers than this gets no receipts (and no undelivered notice).
@@ -2311,7 +2316,7 @@ impl Node {
         }
         let standing = self.standing(&env)?;
         let writer = parse_key(&env.node)?;
-        let bytes = env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>();
+        let bytes = sealed_bytes(&env);
         self.charge(&writer, [env.keys.len() as f64, bytes as f64], &members)?;
         self.room_for(&writer, bytes, &members)?;
         let read = if members.is_node(&writer) {
@@ -2511,7 +2516,7 @@ impl Node {
         extra.hide = screened.hide;
         if screened.gone { files = "[]".into(); }
         let text = (!screened.gone).then_some(o.body.text.as_str());
-        self.store.settle_due(&env.id, &granted.fit)?;
+        self.store.settle_due(&env.id, &h.audience, &granted.fit)?;
         self.store.fill_opened(&env.id, Read { header: h, v, ck: &o.ck }, readers.as_deref(), text, &files, &extra)?;
         // Still sealed: one of the same words is here already, and this one says nothing more.
         if let Some(row) = self.store.row_of(&env.id)?.filter(|r| r.mode != "sealed") { self.take_bookkeeping(&row, &meta, &env.node); }
@@ -2582,6 +2587,7 @@ impl Node {
         };
         Ok(match opened {
             Some(mut o) => {
+                self.room_with_grants(env, sealed_bytes(env), &o, members)?;
                 let mut g = self.granted(env, &o)?;
                 let v = self.verify_read(env, &mut o, members, cut, &mut g.keys)?;
                 crate::people::check_mail(self, env, &mut o, &mut g.keys)?;
@@ -2601,6 +2607,7 @@ impl Node {
             Some(o) => o,
             None => self.open_by_grant(env)?.ok_or_else(not_member)?,
         };
+        self.room_with_grants(env, sealed_bytes(env), &o, members)?;
         let mut g = self.granted(env, &o)?;
         let meta = currents_core::current::Meta::parse(&o.body.meta).map_err(|_| not_member())?;
         let current = self.current_of(&o, &meta)?.ok_or_else(not_member)?;
@@ -2639,7 +2646,7 @@ impl Node {
         self.plan_blobs(env, Some(&o), &members, screened.gone)?;
         let read = Read { header: h, v: &v, ck: &o.ck };
         let text = (!screened.gone).then_some(o.body.text.as_str());
-        self.store.settle_due(&env.id, &granted.fit)?;
+        self.store.settle_due(&env.id, &h.audience, &granted.fit)?;
         let Some(row) = self.store.insert_with(env, Some(read), text, &files_json, readers.as_deref(), now_millis(), &extra)?
         else {
             return Ok(None);
@@ -3864,6 +3871,8 @@ impl Node {
     /// trusted host reads, opens only those.
     fn apply_grant(&self, grant: &Envelope, gh: &Header, meta: &currents_core::current::Meta, agents: &[Agent]) -> Result<()> {
         let members = self.members.read().unwrap().clone();
+        // Asked before with the letter, but for one that was kept sealed and opens only now.
+        self.room_for(&parse_key(&grant.node)?, self.store.grants_take(&grant.id, &meta.grant, &gh.audience)? as usize, &members)?;
         let mut learned = false;
         for item in &meta.grant {
             let g = Grant { ck: item.ck.clone(), thread: gh.thread.clone(), keys: gh.audience.clone(), source: grant.id.clone() };

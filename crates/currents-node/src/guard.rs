@@ -123,16 +123,17 @@ pub fn init(db: &Connection) -> Result<()> {
             WHERE node = (SELECT node FROM guard_blobs WHERE id = OLD.id);
           DELETE FROM guard_blobs WHERE id = OLD.id;
         END;
-        -- One letter can bring thousands of key grants, each with the keys of all its readers: they count for its writer, too.
+        -- One letter can bring thousands of key grants, each with the keys of all its readers: they count for its writer, too,
+        -- 200 bytes a key, the same while they wait and after (`Store::grants_take` says it before).
         -- Those of letters that were here before are never counted, neither when they come nor when they go.
         INSERT OR IGNORE INTO settings (k, v) VALUES ('grants_from', (SELECT coalesce(max(id), 0) FROM messages));
         CREATE TRIGGER IF NOT EXISTS guard_due_in AFTER INSERT ON grants_due BEGIN
-          INSERT INTO guard_room (node, bytes) SELECT node, 200 + length(NEW.keys) FROM messages WHERE env_id = NEW.grant_env AND day != 'local'
+          INSERT INTO guard_room (node, bytes) SELECT node, 200 + 200 * json_array_length(NEW.keys) FROM messages WHERE env_id = NEW.grant_env AND day != 'local'
             AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from')
             ON CONFLICT (node) DO UPDATE SET bytes = bytes + excluded.bytes;
         END;
         CREATE TRIGGER IF NOT EXISTS guard_due_out AFTER DELETE ON grants_due BEGIN
-          UPDATE guard_room SET bytes = max(0, bytes - 200 - length(OLD.keys)) WHERE node = (SELECT node FROM messages
+          UPDATE guard_room SET bytes = max(0, bytes - 200 - 200 * json_array_length(OLD.keys)) WHERE node = (SELECT node FROM messages
             WHERE env_id = OLD.grant_env AND day != 'local' AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from'));
         END;
         CREATE TRIGGER IF NOT EXISTS guard_grant_in AFTER INSERT ON grants BEGIN
@@ -897,6 +898,14 @@ impl Node {
         if *writer == self.me() { return Ok(()); }
         if self.fits(writer, bytes as i64, members, false)? { return Ok(()); }
         Err(self.full())
+    }
+
+    /// The same for a letter by `writer` with its key grants, which are kept beside it. Asked before either is stored.
+    pub(crate) fn room_with_grants(&self, env: &Envelope, bytes: usize, o: &Opened, members: &MemberList) -> Result<()> {
+        let writer = parse_key(&env.node)?;
+        let grant = Meta::parse(&o.body.meta).map(|m| m.grant).unwrap_or_default();
+        if grant.is_empty() || writer == self.me() { return Ok(()); }
+        self.room_for(&writer, bytes + self.store.grants_take(&env.id, &grant, &o.header.audience)? as usize, members)
     }
 
     pub(crate) fn full(&self) -> anyhow::Error { Deferred(now_millis() + FULL_RETRY_MS).into() }

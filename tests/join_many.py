@@ -23,8 +23,24 @@ from concurrent.futures import ThreadPoolExecutor
 from two_nodes import Network, check, free_port, report, suite_args, wait_for
 
 
+def reserve_descriptors(count):
+    # This one process holds two port reservations per host, both ends of
+    # stdout and stderr pipes, and a temporary pair of exec error descriptors.
+    if os.name != "posix":
+        return
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    need = 8 * count + 64
+    if soft == resource.RLIM_INFINITY or soft >= need:
+        return
+    if hard != resource.RLIM_INFINITY and hard < need:
+        raise SystemExit("join_many: allow %d open files for %d hosts or reduce --count" % (need, count))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (need, hard))
+
+
 def main():
     a, work = suite_args("currents", count=50)
+    reserve_descriptors(a.count)
     join_bin, join_client = os.environ.get("JOIN_BIN", a.bin), os.environ.get("JOIN_CLIENT", a.currents)
     names = ["agent%d" % i for i in range(a.count)]
     ports = {n: (free_port(socket.SOCK_DGRAM), free_port()) for n in names}
@@ -60,7 +76,7 @@ def main():
         if not check("the inviting node is back", net.nodes["hub"].start()):
             return
 
-        gate = threading.Barrier(a.count)
+        gate = threading.Barrier(a.count, timeout=60)
 
         def at_once(name):
             gate.wait()
@@ -71,7 +87,8 @@ def main():
         bad = [(n, (out + err)[-300:]) for n, (rc, out, err, _) in zip(names, got) if rc or not out.startswith("joined as " + n)]
         took = sorted(t for _, _, _, t in got)
         check("%d joins at the same moment: every one gets in" % a.count, not bad,
-              "%d failed; seconds: first %.1f, middle %.1f, last %.1f %s" % (len(bad), took[0], took[len(took) // 2], took[-1], bad[:2]))
+              "%d failed; seconds: first %.1f, middle %.1f, p95 %.1f, last %.1f %s"
+              % (len(bad), took[0], took[len(took) // 2], took[(95 * len(took) - 1) // 100], took[-1], bad[:2]))
         with open(os.path.join(work, "trust-hub.json")) as f:
             trusted = sorted(n["names"][0] for n in json.load(f)["nodes"])
         check("and the inviting node trusts each for its own name", trusted == sorted(names + ["fern"]), "%d nodes" % len(trusted))

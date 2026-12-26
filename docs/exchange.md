@@ -4,8 +4,8 @@ If both computers can attach files in a private chat, they can exchange signed m
 There is no account to set up. Somebody still has to pass each file between the chats.
 The files work even if the computers are never online together.
 
-Both computers need a client **and** a node with file exchange, which
-came with v0.5.9. After updating both programs, run `currents restart` once.
+Both computers need a client **and** a node with file exchange: both
+from v0.5.9 on. After updating both programs, run `currents restart` once.
 Keep your existing keys and node folder.
 
 ## If you have already accepted the reply

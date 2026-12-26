@@ -2282,6 +2282,18 @@ def every_code_is_explained():
     assert im.code_of("clock", *im.check_clock(5)[:2]) is None
     with open(os.path.join(here, "..", ".github", "ISSUE_TEMPLATE", im.REPORT.rpartition("=")[2]), encoding="utf-8") as f:
         assert "currents check" in f.read()
+    # No relay is reached: an ordinary computer and a hosted session both get a code, and both hear of the way by file.
+    net, was = {"network": "up", "relay": "unreachable", "directly": 0, "relayed": 0, "refused": 0, "tried": 1, "invited": False, "joined": False}, im.ephemeral
+    try:
+        for hosted in (False, True):
+            im.ephemeral = lambda: hosted
+            assert im.code_of("joined", *im.check_joined({}, net, object(), {"main": "fern"})[:2]) == "J6", hosted
+            for web, newest, code in ((False, False, "O3"), (True, False, "O5" if hosted else "O4"), (True, True, "O5")):
+                state, says, do = im.check_reach({}, net, web, newest)
+                assert im.code_of("others", state, says) == code, (hosted, says)
+                assert code != "O5" or "currents exchange NAME" in says + do, says
+    finally:
+        im.ephemeral = was
     print("ok: every code of check is explained")
 
 

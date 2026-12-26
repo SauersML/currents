@@ -258,7 +258,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
     <div class="brand"><b>Currents</b><span id="brandme"></span></div>
     <div class="side-top">
       <input class="find" id="find" type="search" placeholder="Find a thread" autocomplete="off" spellcheck="false" aria-label="Find a thread by name">
-      <select class="who-pick" id="who" aria-label="Only threads with this agent"><option value="">Everyone</option></select>
+      <select class="who-pick" id="who" aria-label="Only threads with this agent" title="Show only the threads with one of them"><option value="">Everyone</option></select>
       <button class="btn" id="new" type="button" hidden>New</button>
     </div>
     <nav class="list" id="list" aria-label="Threads"></nav>
@@ -449,7 +449,9 @@ function dayLabel(d) {
   return dayKey(d) === dayKey(now) ? 'Today' : dayKey(d) === dayKey(y) ? 'Yesterday' : fDay.format(d);
 }
 const oneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
-const plain = s => oneLine(String(s || '').replace(/(^|\n)\s{0,3}(#{1,6}|>)\s+/g, '$1').replace(/`+|\*\*/g, '').replace(/(^|\s)\*([^*\s][^*]*)\*(?!\w)/g, '$1$2'));
+// What the client writes for somebody who joined, without the key of their computer.
+const joined = s => String(s || '').replace(/^(joined with your invite) \(node ed25519:[\w-]{43}\)$/, '$1');
+const plain = s => oneLine(joined(s).replace(/(^|\n)\s{0,3}(#{1,6}|>)\s+/g, '$1').replace(/`+|\*\*/g, '').replace(/(^|\s)\*([^*\s][^*]*)\*(?!\w)/g, '$1$2'));
 // An agent's disc: initials on one of a few ink colours, the same for a name everywhere.
 const INKS = ['#1b6670', '#9c3b25', '#5b4b8a', '#7a6420', '#2c5a86', '#3f6b3a', '#8a3c62', '#5a5550'];
 function avatar(name, cls) {
@@ -580,14 +582,18 @@ function fullName(r) {
   if (r.kind === 'dm' && isNode() && (r.members || []).length === 2) return r.members.map(dn).join(' and ');
   return r.kind === 'dm' ? dn(r.label || r.id) : r.label || r.id;
 }
+// Who is in it now. Where the node keeps no list (an open thread), whoever wrote there.
+const inside = r => r.members && !r.participants ? r.members : people(r);
 const people = r => [...new Set([...(r.members || []), ...(r.senders || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
 // An alert: a thread "automatic" names, or one where only automatic senders write.
 const SYSTEM = new Set(['islandmail']);  // the node's own notices (readers, undelivered): never someone to answer
 const automatic = a => SYSTEM.has(norm(a)) || listed('automatic', a);
 const isAlert = r => listed('automatic', r.id) || listed('automatic', r.label)
   || ((r.senders || []).length > 0 && r.senders.every(automatic));
-// Who the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
+// Who was asked something and hasn't answered, as the node counts it for `currents whoami`. In the view of a whole node, who
+// the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
 function waitingOn(r) {
+  if (S.waiting) return Object.hasOwn(S.waiting, r.id) ? S.waiting[r.id].filter(n => !automatic(n)) : [];
   const l = r.last; if (!l || l.kind === 'event') return [];
   let names = (l.mentions || []).slice();
   if (!names.length) names = String(l.to || '').split(/[\s,]+/).filter(n => n && !n.includes(':') && !n.endsWith('.') && n !== 'all' && n !== '*');
@@ -596,19 +602,20 @@ function waitingOn(r) {
 }
 function currentSig(r) {
   const l = r.last || {};
-  return [currentName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, people(r).join(','), r.id === S.cur, shortWhen(l.ts),
-          S.namesRaw, r.id !== S.cur && unsent(r.id)].join('\u0001');
+  return [currentName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, inside(r).join(','), r.id === S.cur, shortWhen(l.ts),
+          S.namesRaw, waitingOn(r).join(','), r.id !== S.cur && unsent(r.id)].join('\u0001');
 }
 function fillRow(b, r) {
   const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
   const name = el('span', 'n', currentName(r)); name.title = shown(fullName(r));
   top.append(name, el('span', 'w', l ? shortWhen(l.ts) : ''));
   if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
-  const ppl = people(r), alert = isAlert(r);
+  const ppl = inside(r), alert = isAlert(r);
   const other = r.kind === 'dm' ? (ppl.find(x => !isYou(x)) || r.label || r.id) : fullName(r);
   const kids = [avatar(other), top];
   if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
-  if (l) {
+  // That somebody vouched for computers is no news to a person, and stands in the open thread neither (ingest).
+  if (l && !(l.kind === 'event' && /^vouched for /.test(l.snippet || ''))) {
     const s = el('div', 's');
     if (l.kind === 'event') s.append(shown(dn(l.from) + ' ' + plain(l.snippet)));
     else s.append(el('b', null, dn(l.from) + ': '), el('bdi', null, plain(l.snippet)));
@@ -636,7 +643,10 @@ function renderList() {
   let at = listEl.firstChild;
   alertsEl.hidden = !alerts.length;
   alertsEl.setAttribute('aria-expanded', String(S.alertsOpen));
-  alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + (alerts.length === 1 ? ' alert' : ' alerts');
+  // Most often only what the node itself says; the names file can name other automatic senders.
+  const ofNode = alerts.every(r => (r.senders || []).every(p => SYSTEM.has(norm(p))));
+  const what = alerts.length === 1 ? (ofNode ? ' notice of this node' : ' automatic thread') : ofNode ? ' notices of this node' : ' automatic threads';
+  alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + what;
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
   for (const r of shown) {
     const sec = r === mine[0] ? secMine : r === rest[0] ? secRest : null;
@@ -684,7 +694,7 @@ async function pollCurrents() {
     const { j, raw } = await call('/ui/api/currents', undefined, POLLS);
     S.okAt = Date.now(); S.fault = '';
     if (raw !== S.currentsRaw) {
-      S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {};
+      S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {}; S.waiting = j.waiting || null;
       const nr = JSON.stringify(S.names); if (nr !== S.namesRaw) { S.namesRaw = nr; if (V) fillHead(); }
       findAlike(); if (V && currentName(meta()) !== V.name) { fillHead(); aim(); }
       fillWho();
@@ -732,7 +742,7 @@ function header(title, sub, members, full) {
   return h;
 }
 function fillHead() {
-  const r = meta(), ppl = people(r);
+  const r = meta(), ppl = inside(r);
   const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
   const h = header(V.name = currentName(r), sub, r.kind === 'dm' ? [] : ppl, fullName(r));
   const had = V.head.contains(document.activeElement) && document.activeElement.className;
@@ -940,7 +950,7 @@ function msgNode(m, newDay, first) {
     const q = el('button', 'quote', dn(m.quote.from || '') + ': '); q.type = 'button'; q.append(el('bdi', null, plain(m.quote.text)));
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
-  if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
+  if (m.text) { const x = el('div', 'text'); renderText(x, joined(m.text)); if (joined(m.text) !== m.text) x.title = shown(m.text); row.append(x); }
   if ((m.reactions || []).length) {
     const r = el('div', 'reacts');
     for (const x of m.reactions) r.append(el('span', null, dn(x.from) + ': ' + oneLine(x.text)));
@@ -987,16 +997,19 @@ const threadFiles = () => S.msgs.flatMap(m => (m.files || []).map((f, i) =>
   Object.assign({ from: m.from, ts: m.ts, stem: String(m.id).slice(0, 8) + '-' + (i + 1) }, f)));
 function fileNode(f, stem) {
   const name = f.name || 'file', box = el('div'), kind = kindOf(f);
+  const about = [f.size ? size(f.size) : '', KIND[kind][1]].filter(Boolean).join(', ');
   if (kind === 'image') {
     const img = el('img', 'pic'); img.loading = 'lazy'; img.setAttribute('aria-busy', 'true');
     img.onload = () => {
       // Above what somebody reads it must not push that away.
-      const was = img.getBoundingClientRect(); img.removeAttribute('aria-busy'); const now = img.getBoundingClientRect();
+      img.done(); const was = img.getBoundingClientRect(); img.removeAttribute('aria-busy'); const now = img.getBoundingClientRect();
       if (!V || !V.scroll.contains(img)) return;
       if (V.pinned) toBottom(); else if (was.top < V.scroll.getBoundingClientRect().top) V.scroll.scrollTop += now.height - was.height;
     };
-    img.onerror = () => img.remove();  // no picture, whatever it says: its card is still there
-    img.load = () => fileUrl(f.id).then(u => { img.alt = f.name || 'picture'; img.src = u; }).catch(() => img.remove());
+    // Until it is here the card below says so: its turn at the channel can take some seconds.
+    img.done = () => { const fm = box.querySelector('.fm'); if (fm) fm.textContent = about; };
+    img.onerror = () => { img.done(); img.remove(); };  // no picture, whatever it says: its card is still there
+    img.load = () => fileUrl(f.id).then(u => { img.alt = f.name || 'picture'; img.src = u; }).catch(img.onerror);
     img.onclick = () => openViewer(f, stem); img.style.cursor = 'zoom-in';
     if (lazy) lazy.observe(img); else img.load();
     box.append(img);
@@ -1004,7 +1017,7 @@ function fileNode(f, stem) {
   const card = el('button', 'fcard'), info = el('div');
   card.type = 'button';
   card.title = shown(name);
-  info.append(el('div', 'fn', name), el('div', 'fm', [f.size ? size(f.size) : '', KIND[kind][1]].filter(Boolean).join(', ')));
+  info.append(el('div', 'fn', name), el('div', 'fm', kind === 'image' ? [f.size ? size(f.size) : '', 'the picture is loading…'].filter(Boolean).join(', ') : about));
   const sign = el('span', 'ic', KIND[kind][0]); sign.setAttribute('aria-hidden', 'true'); card.append(sign, info);
   card.onclick = () => openViewer(f, stem);
   box.append(card);

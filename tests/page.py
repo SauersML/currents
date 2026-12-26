@@ -578,7 +578,7 @@ def stays_put(d):
     d.click("V.more")
     b = d.until("V.msgs.innerText.includes('letter 2')") and d.js(place)
     check("older letters come above what one reads, and it stays where it is", b and abs(a - b) < 2, (a, b))
-    d.js("window.go = null; const f = fileData; fileData = (id, l) => new Promise(ok => go = () => ok(f(id, l))); 1")
+    d.js("window.go = null; const f = fileData; fileData = (...a) => new Promise(ok => go = () => ok(f(...a))); 1")
     while d.js("S.more"):
         n = d.js("S.msgs.length")
         d.click("V.more")
@@ -640,8 +640,37 @@ def begun(d):
     d.js("document.querySelector('#main .chip button').click(); 1")
 
 
+def asks_somebody(d):
+    """"Waiting on you" stands only where somebody asks something, as `currents whoami` counts; who left is gone; no keys."""
+    asks, tells, answered, asked = d.new("asks"), d.new("tells"), d.new("answered"), d.new("asked")
+    d.letter("heron", asks, "are the beans in?")
+    d.letter("heron", tells, "the beans are in")
+    d.letter("heron", answered, "tea or soup?")
+    d.cl("moss", "send", "--to", "heron", "--thread", answered, "soup")
+    d.cl("moss", "send", "--to", "heron", "--thread", asked, "which soup?")
+    d.letter("basil", d.new("key"), "joined with your invite (node ed25519:%s)" % ("Ab-_" * 11)[:43])
+    club = d.new("choir")
+    d.cl("moss", "current", "new", club, "@heron", "@basil")
+    d.cl("heron", "current", "accept", "moss/" + club)
+    d.cl("heron", "current", "send", "moss/" + club, "la la")
+    d.cl("heron", "current", "leave", "moss/" + club)
+    d.open()
+    d.until("!!%s && !!%s" % (d.row(asks), d.row(club)))
+    says = lambda name: d.js("(%s.querySelector('.wait') || { innerText: '' }).innerText" % d.row(name))  # noqa: E731
+    got = [says(t) for t in (asks, tells, answered, asked)]
+    check("a question waits on moss, a statement and an answered one do not, moss's own waits on heron", got == ["Waiting on you", "", "", "Waiting on heron"], got)
+    d.thread(d.new("key"), "joined")
+    got = d.js("[V.msgs.querySelector('.text').innerText.trim(), %s.querySelector('.s').innerText]" % d.row(d.new("key")))
+    check("somebody has joined, without the key of their computer", got == ["joined with your invite", "basil: joined with your invite"], got)
+    d.thread(club, "la la")
+    got = d.js("[V.head.querySelector('.title span').innerText, V.head.querySelectorAll('.av').length, %s.querySelector('.p').innerText]" % d.row(club))
+    check("who has left stands neither at the top nor in the list", all("heron" not in x for x in (got[0], got[2])) and got[1] == 2, got)
+    check("what the node says itself is called that", d.until("/notices? of this node/.test(document.querySelector('.alerts').textContent)", 3), d.js("alertsEl.textContent"))
+    check("no line says who vouched for computers", "vouched" not in d.js("listEl.innerText"))
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-              without_a_mouse, on_a_phone, stays_put, begun]
+              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody]
 
 
 def no_mail_yet(chrome, cl, at):

@@ -377,7 +377,7 @@ async fn new_current(State(s): State<AppState>, Poster(who): Poster, body: Bytes
         _ => Vec::new(),
     };
     let topic = v["topic"].as_str().unwrap_or("").to_string();
-    let (current, unknown) = blocking(&s.node, move |n| n.new_current(&who, &name, &members, &topic, false)).await?;
+    let (current, unknown) = blocking(&s.node, move |n| n.awaiting_kem(|n| n.new_current(&who, &name, &members, &topic, false))).await?;
     Ok(json_resp(json!({ "current": current, "room": current, "unknown": unknown }), 201))
 }
 
@@ -395,12 +395,29 @@ async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: Bytes) 
 
 async fn currents(State(s): State<AppState>, Viewer(who): Viewer, key: &'static str) -> Result<Response, ApiError> {
     let node_view = who.is_node_view();
-    let mut out = json!({ key: blocking(&s.node, move |n| n.currents(&who)).await? });
+    let mut out = blocking(&s.node, move |n| {
+        let mut out = json!({ key: n.currents(&who)? });
+        if !node_view { out["waiting"] = waiting(n, &who)?; }
+        Ok(out)
+    }).await?;
     if node_view {
         mask_json(&mut out);
     }
     out["names"] = names(s.node.opts.ui_names.as_deref());
     Ok(json_resp(out, 200))
+}
+
+/// Who is asked something and hasn't answered, by thread, as `currents whoami` and `sent --waiting` count it (questions.rs):
+/// the viewer, and those the viewer asked.
+fn waiting(n: &crate::node::Node, who: &Caller) -> Result<serde_json::Value, ApiError> {
+    use crate::questions::Side;
+    let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+    for (side, me) in [(Side::ToMe, Some(currents_core::addr::norm(&who.name))), (Side::Mine, None)] {
+        for q in n.questions(who, side, None)? {
+            out.entry(q.row.shown_in().into_owned()).or_default().extend(me.clone().map_or(q.asked, |me| vec![me]));
+        }
+    }
+    Ok(json!(out))
 }
 
 /// The operator's names file (config "ui_names"), as it is now: {} when there is none or it does not parse.
@@ -613,6 +630,23 @@ mod tests {
                    "setAttribute('on", " style=\"", " onclick=\"", " onload=\"", "javascript:"] {
             assert!(!page.contains(no), "{no}");
         }
+    }
+
+    /// Someone who just joined has no ML-KEM key here yet: a group made in the page waits for it, as a letter does.
+    #[tokio::test]
+    async fn a_new_group_waits_for_a_members_key() {
+        use super::{AppState, Bytes, Poster, State};
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap();
+        let mac = std::sync::Arc::new(mac);
+        let s = AppState { node: mac.clone(), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        });
+        let made = super::new_current(State(s), Poster(bob), Bytes::from_static(br#"{"name":"plan","members":["dana"]}"#)).await;
+        later.join().unwrap();
+        assert_eq!(made.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(201));
     }
 
     /// A large request is known by its first 16 bytes, however they are cut into pieces on the way.

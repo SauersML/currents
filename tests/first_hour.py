@@ -159,7 +159,7 @@ def main():
             # The installer cut off while it made its Python environment: a python without pip.
             env = os.path.join(work, "venv")
             run(sys.executable, "-m", "venv", "--without-pip", env)
-            script = ('set -euo pipefail; eval "$(sed -n "/^make_venv()/,/^}/p" "$1")"; os=Linux tmp=$2\n'
+            script = ('set -euo pipefail; eval "$(sed -n "/^find_python()/,/^}/p; /^right_python()/p; /^make_venv()/,/^}/p" "$1")"; os=Linux tmp=$2\n'
                       'command() { [ "$2" != uv ] && builtin command "$@"; }\n'
                       'die() { echo "$*"; exit 1; }; need_python() { die "$@"; }; no_package() { cat "$tmp/pip.log"; exit 1; }\n'
                       'make_venv "$3" --help >/dev/null')

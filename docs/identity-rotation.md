@@ -313,7 +313,8 @@ its bytes) and `kel_bind (lname, aid)` (which log speaks for a name here). The k
 resolves each bound log from its objects whenever trust changes (and every minute, for recoveries reaching `eff`), so
 it follows from the same objects on every node. After one event at most two rotation candidates (two already prove
 duplicity) and as many recovery candidates as its witnesses vouched for (two each), nothing that follows an event the log does not stand on (past a fork, the side
-without the receipts), and a recovery is stored and forwarded only once a vouch from a witness its
+without the receipts), nothing after a recovery that does not stand yet, rotations at most 4 past the event the log stands on while they
+wait for receipts, and a recovery is stored and forwarded only once a vouch from a witness its
 predecessor names is here (so a stranger cannot fill the table with self-signed recoveries). A rotation or recovery is
 taken only after the event it follows, with valid K and R signatures and a reveal that meets the commitment, and a copy
 of it only for the signatures it adds that verify (P against the event it follows). A receipt or vouch is kept only

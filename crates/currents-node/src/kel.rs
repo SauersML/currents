@@ -21,6 +21,8 @@ pub const MAX_OBJECTS_PER_AID: i64 = if cfg!(test) { 24 } else { 1024 };
 /// Distinct rotations kept after one event: two already prove a fork. Also the events that one witness signs at one sn for
 /// one kind, so the recoveries kept there are at most two for each witness.
 const MAX_CANDIDATES: usize = 2;
+/// How many events after the one a log stands on are kept while they wait for receipts.
+const MAX_AHEAD: u32 = 4;
 /// Most objects (and bytes) one sync answer carries.
 pub const SYNC_PAGE: usize = 512;
 pub const SYNC_PAGE_BYTES: usize = 4 << 20;
@@ -486,8 +488,12 @@ impl Node {
         // there.
         let s = log.resolve(&e.aid, currents_core::now_millis().max(0) as u64)?;
         let line = log.past_fork(&s).filter(|_| s.status == Status::Frozen).unwrap_or(s);
+        // What waits there is a few rotations. Behind a recovery nothing waits: it stands once enough witnesses vouched for it
+        // and its time has come, and until then its key speaks for nobody.
+        ensure!(e.sn <= line.sn.saturating_add(MAX_AHEAD), "too many events wait before it");
         let mut from = prev;
         while from.sn > line.sn {
+            ensure!(from.kind() != kel::KIND_RECOVERY, "it follows a recovery that doesn't stand yet");
             from = log.events.get(&from.prev).map(|c| &c[0]).ok_or_else(|| anyhow!("an event before it is not here"))?;
         }
         ensure!(line.eras.iter().any(|x| x.digest == from.digest()), "it follows an event the log does not stand on");
@@ -1541,6 +1547,36 @@ mod tests {
         let Payload::Recovery { eff, .. } = real.payload else { unreachable!() };
         let s = node.store.kel_log(&icp.aid).unwrap().resolve(&icp.aid, eff).unwrap();
         assert_eq!((s.sn, s.status, s.key.id()), (1, Status::Live, k2.public()));
+    }
+
+    /// Nothing hangs on a recovery that doesn't stand, and rotations wait for their receipts only a few deep: what a single
+    /// witness, or whoever has the keys, writes there leaves the room to others.
+    #[test]
+    fn few_events_wait_after_the_one_a_log_stands_on() {
+        let (node, alice, node_b, _list, _rx) = setup();
+        let w = Witnesses::new(vec![node_b.public(), Seed::generate().public(), Seed::generate().public()]).unwrap();
+        let (r1, k1) = (Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, w.clone());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let chain = |first: &Event, mut cur: Seed, mut reveal: Seed| {
+            let (mut head, mut kept) = (first.clone(), 0);
+            for _ in 0..12 {
+                let (key, next) = (Seed::generate(), Seed::generate());
+                head = rotate(&head, Some(&cur), &reveal, &key, &next, w.clone(), now());
+                kept += node.take_kel(&head.encode(), true).is_ok_and(|new| new) as u32;
+                (cur, reveal) = (key, next);
+            }
+            kept
+        };
+        let ts = now();
+        let mut rec = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts,
+                              payload: Payload::Recovery { key: KeyPair::ed25519(k1.clone()).spec(), next: commitment(&KeyPair::ed25519(r1.clone()).spec()),
+                                                           witnesses: w.clone(), eff: ts + kel::RECOVERY_WAIT_MS }, sigs: vec![] };
+        rec.sign(ROLE_KEY, &KeyPair::ed25519(k1.clone()));
+        node.take_kel(&Receipt::sign(&node_b, kel::VOUCH, &rec, now()).encode(), true).unwrap();
+        assert!(node.take_kel(&rec.encode(), true).unwrap());
+        assert_eq!(chain(&rec, k1, r1.clone()), 0, "behind a recovery with one vouch");
+        assert_eq!(chain(&icp, alice, r1), MAX_AHEAD, "rotations nobody receipted");
     }
 
     /// The trust file says that the name's log is further than its first key: without that log here the key signs nothing.

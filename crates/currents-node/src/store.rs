@@ -1519,13 +1519,18 @@ impl Store {
             .map(|(_, id, at, reply_to)| currents_core::order::Item { id, at: *at, reply_to: reply_to.as_deref() })
             .collect();
         let mut order = currents_core::order::current_order(&items);
-        let position = |id| order.iter().position(|&i| nodes[i].0 == id);
-        let start = q.after.filter(|&id| id != 0).map_or(0, |id| position(id).map_or(order.len(), |i| i + 1));
-        let end = q.before.map_or(order.len(), |id| position(id).unwrap_or(0));
+        let name = format!(",{},", norm(&viewer.name));
+        // A page begins or ends at a message the viewer can see; any other is like one that isn't here.
+        let mut seen = db.prepare(&format!("SELECT 1 FROM messages WHERE id = ? AND {}", visible_sql(viewer)))?;
+        let mut position = |id: i64| -> Result<Option<usize>> {
+            if !seen.exists(params![id, name, viewer.key, viewer.key])? { return Ok(None); }
+            Ok(order.iter().position(|&i| nodes[i].0 == id))
+        };
+        let start = match q.after.filter(|&id| id != 0) { Some(id) => position(id)?.map_or(order.len(), |i| i + 1), None => 0 };
+        let end = match q.before { Some(id) => position(id)?.unwrap_or(0), None => order.len() };
         let window = &mut order[start.min(end)..end];
         if q.latest.is_some() { window.reverse(); }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE) as usize;
-        let name = format!(",{},", norm(&viewer.name));
         let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {SHOWN_IN} = ? AND {}", visible_sql(viewer)))?;
         page(window.iter().filter_map(|&i| {
             read.query_row(params![text_cap, nodes[i].0, thread, name, viewer.key, viewer.key], read_row).optional().transpose()

@@ -6694,6 +6694,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// Where a page begins says nothing about a letter that the reader can't see.
+    #[test]
+    fn a_page_from_a_hidden_letter_is_like_one_from_no_letter() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        let mut callers = vec![];
+        for name in ["h.eve", "h.heron"] {
+            let s = Seed::generate();
+            hold(&mac, name, &s);
+            mac.certify_identities();
+            callers.push(mac.verify(&token(&s, name, &mac)).unwrap());
+        }
+        let say = |body: Value| { std::thread::sleep(std::time::Duration::from_millis(3)); mac.post(&bob, &body).unwrap().row.id };
+        let open = |t: &str| say(json!({ "to": "all", "mode": "members", "thread": "garden", "text": t }));
+        let first = open("one");
+        let hidden = say(json!({ "to": "h.heron", "mode": "private", "thread": "garden", "text": "psst" }));
+        let last = open("two");
+        let page = |who: &Caller, q: crate::store::Query| mac.store.thread_causal("garden", who, &q, 100).unwrap().0.iter().map(|r| r.id).collect::<Vec<_>>();
+        let after = |who: &Caller, id: i64| page(who, crate::store::Query { after: Some(id), ..Default::default() });
+        let before = |who: &Caller, id: i64| page(who, crate::store::Query { before: Some(id), ..Default::default() });
+        let (eve, heron, nowhere) = (&callers[0], &callers[1], last + 1000);
+        assert_eq!((after(eve, first), before(eve, last)), (vec![last], vec![first]));
+        assert_eq!((after(heron, hidden), before(heron, hidden)), (vec![last], vec![first]), "heron can read it");
+        assert_eq!(after(eve, hidden), after(eve, nowhere));
+        assert_eq!(before(eve, hidden), before(eve, nowhere));
+    }
+
     #[test]
     fn who_reads_along_again_is_news_again() {
         let (node, alice, ..) = setup();

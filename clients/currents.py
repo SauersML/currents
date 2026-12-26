@@ -7641,12 +7641,12 @@ def codex_mail_server(target):
 
 
 def codex_wake_text(ident, msgs, target):
-    # The fixed line `codex queue` delivers: only the name, the count and how to read exactly MSGS (`read --to-me` would
+    # The fixed line that `codex queue` delivers, and an agy that cmd.exe starts: only the name, the count and how to read exactly MSGS (`read --to-me` would
     # leave out ordinary posts in currents set to all): our mail tool, or this client's own command.
     name, batch = ident["name"], keep_batch(ident, msgs)
     start = "[Currents] %d new message%s for %s; not shown here. Read %s with" % (
         len(msgs), "" if len(msgs) == 1 else "s", name, "it" if len(msgs) == 1 else "them")
-    server = codex_mail_server(target)
+    server = codex_mail_server(target) if target.get("harness") != "antigravity" else None
     if server:
         write_private(batch_path(name, batch) + ".tool", "")
         return "%s the tool read of the MCP server %s, batch %s" % (start, server, batch)
@@ -8586,18 +8586,39 @@ def codex_push(target, text, wake=None):
     return True
 
 
+def through_cmd(program):
+    # Whether cmd.exe reads the arguments of PROGRAM once more, and would run what follows an & in them (agy.cmd from npm).
+    program = (program or "").lower()
+    return program.endswith((".cmd", ".bat")) or os.name == "nt" and bool(program) and not program.endswith(".exe")
+
+
+def push_wake(ident, msgs, target):
+    # The fixed line for a program that must not get a sender's words as an argument, None for the others.
+    if target.get("via") == "queue" or target["harness"] == "antigravity" and through_cmd(shutil.which("agy")):
+        return codex_wake_text(ident, msgs, target)
+    return None
+
+
 def antigravity_push(target, text, wake=None):
     # A headless turn in the conversation, unless a session has it open (agy holds presence/ID.lock then): that
     # session's hooks show the mail at its next step, and this waits.
     try:
-        import fcntl
         fd = os.open(os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", target["id"] + ".lock")),
                      os.O_RDONLY)
-    except (ImportError, FileNotFoundError):
+    except FileNotFoundError:
         fd = None
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        return False  # opened by a session that shares it with nobody
     if fd is not None:
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if os.name == "nt":
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError:
             return False
         finally:
@@ -8605,6 +8626,10 @@ def antigravity_push(target, text, wake=None):
     agy = shutil.which("agy")
     if not agy:
         raise Fail("agy is not on PATH")
+    if through_cmd(agy):  # looked at here, too: agy may have been put in another way since the line was made
+        if not wake or not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake):
+            raise Fail("refusing to give the text of mail to %s, which cmd.exe starts" % agy)
+        text = wake
     try:
         r = subprocess.run([agy, "--conversation", target["id"]] + target.get("args", []) + ["-p", text],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=7200)
@@ -9058,7 +9083,7 @@ def cmd_notify_push(a):
                 continue
             try:
                 # The batch is written before the wake goes out; if it can't be, nothing is sent and the mail goes back.
-                wake = codex_wake_text(ident, got[0], target) if target.get("via") == "queue" else None
+                wake = push_wake(ident, got[0], target)
                 if PUSH[target["harness"]](target, notify_text(ident, *got), wake):
                     delay = 1
                     continue

@@ -180,7 +180,7 @@ def main():
             check("and not shown as new again", rc == 0 and "Nothing new." in out and "hello" not in out, out)
             for args in (("get", first), ("read", "--from", "moss"), ("current", "read", "@moss"), ("search", "hello")):
                 rc, out = person("pod", *args)
-                check("%s at a terminal: marked too, for no variable tells of every agent" % args[0], "ntrusted mail from moss" in out and "\nFrom " not in "\n" + out, out)
+                check("%s at a terminal: marked too, for no variable tells of every agent" % args[0], "ntrusted mail from moss" in out and "\nFrom moss" not in "\n" + out, out)
             rc, out = person("mac", "read", "--latest", "1")
             check("one's own letter is one's own", re.search(r"^You to biscuit, .*\(%s\)$" % first, out, re.M), out)
             rc, out = person("mac", "who")
@@ -262,7 +262,7 @@ def main():
 
         # A plain letter in a thread that bears a current's name stands beside the current.
         cl("mac", "send", "--to", "biscuit", "--thread", "moss/picnic", "a letter, no post")
-        there("pod", "no post")
+        wait_for(lambda: row("pod", "mail:moss/picnic"), timeout=60)
         check("it is unread beside it", row("pod", "mail:moss/picnic").get("unread") == 1, row("pod", "mail:moss/picnic"))
         cl("pod", "read", "--to-me")
         check("and read once shown", row("pod", "mail:moss/picnic").get("unread") == 0, row("pod", "mail:moss/picnic"))

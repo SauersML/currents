@@ -407,6 +407,8 @@ pub const READERS_THREAD: &str = "readers";
 pub const READERS_LIMIT: &str = "This is only what this node can verify (certificates, its trust file, membership events, \
     settings); it cannot see who can read this host's disk, memory or your harness transcript (its owner and anyone \
     with admin rights on it can).";
+/// How far ahead a removal is dated for what those removed have written themselves (`Node::after_known_events`).
+const THEIRS_AHEAD_MS: i64 = 300_000;
 /// The longest hold ("delay_s", config "send_delay_s"): under the 10 minutes a reader allows an envelope's time to be
 /// ahead of its clock.
 pub const MAX_SEND_DELAY_S: u64 = 300;
@@ -1595,7 +1597,7 @@ impl Node {
         let hold_ms = t - now;
         // Sent now all the same, and what this node writes next has its own date.
         let t = match (&meta.current, &meta.event) {
-            (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, t, now)?,
+            (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, event, &who.name, t, now)?,
             _ => t,
         };
         let ahead = hold_ms == 0 && t > now;
@@ -1710,9 +1712,17 @@ impl Node {
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
         let (Some(current), false) = (&meta.current, matches!(meta.event, None | Some(Event::Vouch { .. }))) else { return Ok(raw) };
         // `after_known_events` dates it after all others.
-        let far = ts_from_millis(now_millis() + currents_core::envelope::FUTURE_SKEW_MS);
-        let after: Vec<String> = self.store.event_steps(current)?.into_iter()
-            .filter(|r| r.1 >= far && !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. }))).map(|r| r.0).collect();
+        let (now, out) = (now_millis(), Self::who_goes(meta.event.as_ref(), by));
+        let far = ts_from_millis(now + currents_core::envelope::FUTURE_SKEW_MS);
+        let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
+        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.into_iter()
+            .filter(|r| r.1 >= theirs && (r.1 >= far || out.contains(&norm(&r.2))))
+            .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
+            .partition(|r| out.contains(&norm(&r.2)));
+        // Those of whoever goes count only if named. However many they are, they keep nobody in.
+        let room = MAX_AFTER.saturating_sub(after.len());
+        after.extend(own.into_iter().take(room));
+        let after: Vec<String> = after.into_iter().map(|r| r.0).collect();
         if after.len() > MAX_AFTER {
             return Err(ApiError::new(409, format!("not done: {} changes of {current} are dated days ahead, from a time when a clock was wrong, and \
                 this one could not be put after them. Make a new current with those who should be in it", after.len())));
@@ -1720,6 +1730,16 @@ impl Node {
         if after.is_empty() { return self.with_known_adds(raw, by) }
         meta.ext.insert(AFTER.into(), json!(after));
         self.with_known_adds(serde_json::to_string(&meta).map_err(anyhow::Error::from)?, by)
+    }
+
+    /// Whom the event of `by` takes out.
+    fn who_goes(event: Option<&currents_core::current::Event>, by: &str) -> HashSet<String> {
+        use currents_core::current::Event;
+        match event {
+            Some(Event::Remove { members }) => members.iter().map(|m| norm(m)).collect(),
+            Some(Event::Leave {}) => HashSet::from([norm(by)]),
+            _ => HashSet::new(),
+        }
     }
 
     /// Whether those of `names` whom a change by `who` took out of a current are out of it here, where that is asked before
@@ -1754,12 +1774,16 @@ impl Node {
 
     /// When a change of a current's members is dated: at `t`, and after every other that this node has there, as those count
     /// in the order of their dates and the clock of who wrote one may be some minutes ahead. No later than others take it: what is
-    /// dated further ahead it names (`with_known_events`).
-    fn after_known_events(&self, current: &str, t: i64, now: i64) -> Result<i64> {
+    /// dated further ahead it names (`with_known_events`), and what those who go have dated some minutes ahead: a computer whose
+    /// clock is a little behind would else take their removal later.
+    fn after_known_events(&self, current: &str, event: &currents_core::current::Event, by: &str, t: i64, now: i64) -> Result<i64> {
         use currents_core::current::{Event, Meta};
+        let out = Self::who_goes(Some(event), by);
         let last = self.store.event_steps(current)?.into_iter()
             .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
-            .filter_map(|r| currents_core::parse_ts(&r.1)).filter(|ts| *ts < now + currents_core::envelope::FUTURE_SKEW_MS).max();
+            .filter_map(|r| Some((currents_core::parse_ts(&r.1)?, out.contains(&norm(&r.2)))))
+            .filter(|(ts, theirs)| *ts < now + if *theirs { THEIRS_AHEAD_MS } else { currents_core::envelope::FUTURE_SKEW_MS })
+            .map(|(ts, _)| ts).max();
         Ok(last.map_or(t, |last| t.max(last + 1)))
     }
 
@@ -7475,5 +7499,20 @@ pub(crate) mod tests {
                 assert_eq!(mac.store.served_day_hashes(&mac.served()).unwrap(), mac.store.day_hashes_scan(Some(&mac.served())).unwrap());
             }
         }
+    }
+
+    /// Whoever is taken out has dated a change of its own almost as far ahead as others take. The removal is dated well before
+    /// that and names it, so a computer whose clock is behind takes it at once, and one that was added there stays in.
+    #[test]
+    fn a_removal_is_not_dated_after_what_the_removed_one_dated_ahead() {
+        let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+        mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+        let ts = ts_from_millis(now_millis() + currents_core::envelope::FUTURE_SKEW_MS - 1500);
+        mac.store.conn().execute("UPDATE messages SET sender = 'dana', ts = ?1, day = substr(?1, 1, 10) WHERE kind = 'event' AND meta LIKE '%\"add\"%' AND meta LIKE '%h.heron%'", [&ts]).unwrap();
+        assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron"]);
+        take_out(&mac, &bob, "dana");
+        assert_eq!(in_plan(&mac), ["h.bob", "h.heron"]);
+        let at: String = mac.store.conn().query_row("SELECT ts FROM messages WHERE kind = 'event' AND meta LIKE '%\"remove\"%'", [], |r| r.get(0)).unwrap();
+        assert!(at < ts_from_millis(now_millis() + THEIRS_AHEAD_MS + 1000), "{at}");
     }
 }

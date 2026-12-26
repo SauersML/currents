@@ -535,10 +535,9 @@ impl Node {
     /// After a change: receipts this node owes as a witness, revocations it owes as a home node, retired held keys.
     pub fn kel_duties(&self) {
         let view = self.kel_view();
-        let me = self.me();
         let now = currents_core::now_millis();
         for s in view.states.values() {
-            if s.witnesses.contains(&me) && s.status != Status::Dead {
+            if s.status != Status::Dead {
                 if let Err(e) = self.witness(s, now) {
                     tracing::warn!("{}: receipting its rotation: {e:#}", s.name);
                 }
@@ -552,19 +551,22 @@ impl Node {
     }
 
     /// A witness receipts at most one rotation per (log, sn), none where it vouched a recovery, and none while two
-    /// rotations compete (a fork: an operator decides, by vouching a recovery).
+    /// rotations compete (a fork: an operator decides, by vouching a recovery). One dated ahead waits for its time: before
+    /// that its new key would sign nothing, and the one before it no more.
     fn witness(&self, s: &State, now: i64) -> Result<()> {
         let log = self.store.kel_log(&s.aid)?;
         // Frozen by a fork with one receipted side: what follows that side is what the agent's next rotation builds on.
         let past = (s.status == Status::Frozen).then(|| log.past_fork(s)).flatten();
         let s = past.as_ref().unwrap_or(s);
         let me = self.me();
+        if !s.witnesses.contains(&me) { return Ok(()) } // those of the event that the next one follows
         let sn = s.sn + 1;
         if log.receipts.iter().any(|r| r.witness == me && r.aid == s.aid && r.sn == sn) {
             return Ok(());
         }
         let rots = log.rotations_after(s);
         let [rot] = rots.as_slice() else { return Ok(()) };
+        if i128::from(rot.ts) > i128::from(now) + i128::from(currents_core::cert::CERTIFY_SKEW_MS) { return Ok(()) }
         let r = Receipt::sign(&self.seed, kel::RECEIPT, rot, now.max(0) as u64);
         tracing::info!("{}: receipted rotation to sn {sn} as a witness", s.name);
         self.take_kel(&r.encode(), true)?;
@@ -1565,5 +1567,50 @@ mod tests {
         node.take_kel(&rotate(&icp, Some(&alice), &r1, &k1, &r2, Witnesses::default(), now()).encode(), true).unwrap();
         node.verify(&agent_token(&k1, &me)).unwrap();
         assert!(node.ingest(mail(&k1)).unwrap().is_some());
+    }
+
+    /// Past a fork the witnesses of the agent's own branch confirm its next rotation, also when it changed them there.
+    #[test]
+    fn past_a_fork_the_witnesses_of_the_agents_branch_confirm_what_follows() {
+        for new in [true, false] {
+            let (node, alice, node_b, _list, _rx) = setup();
+            let me = node.seed.public();
+            let (before, after) = if new { (node_b.public(), me) } else { (me, node_b.public()) };
+            let (before, after) = (Witnesses::new(vec![before]).unwrap(), Witnesses::new(vec![after]).unwrap());
+            let (r1, k1, r2, k2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+            let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, before.clone());
+            node.take_kel(&icp.encode(), true).unwrap();
+            let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, after.clone(), now());
+            node.take_kel(&rot.encode(), true).unwrap();
+            if new { node.take_kel(&Receipt::sign(&node_b, kel::RECEIPT, &rot, now()).encode(), true).unwrap(); }
+            assert_eq!(node.kel_view().of("a.alice").unwrap().sn, 1);
+            node.take_kel(&rotate(&icp, None, &r1, &Seed::generate(), &r2, before.clone(), now()).encode(), true).unwrap();
+            assert_eq!(node.kel_view().of("a.alice").unwrap().status, Status::Frozen);
+            let rot2 = rotate(&rot, Some(&k1), &r2, &k2, &Seed::generate(), after.clone(), now());
+            node.take_kel(&rot2.encode(), true).unwrap();
+            if !new {
+                node.witness(&node.kel_view().of("a.alice").unwrap().clone(), now() as i64).expect("nothing to do for one that is no witness there");
+                continue;
+            }
+            let s = node.kel_view().of("a.alice").unwrap().clone();
+            assert_eq!((s.sn, s.status, s.key.id()), (2, Status::Live, k2.public()));
+        }
+    }
+
+    /// A witness confirms a rotation once its time has come: until then the key before it goes on.
+    #[test]
+    fn a_witness_waits_for_the_time_of_a_rotation() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let me = node.seed.public();
+        let w = Witnesses::new(vec![me]).unwrap();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, w.clone());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, w.clone(), now() + 3_600_000);
+        node.take_kel(&rot.encode(), true).unwrap();
+        assert_eq!(node.kel_view().of("a.alice").unwrap().sn, 0);
+        node.verify(&agent_token(&alice, &me)).unwrap();
+        node.witness(&node.kel_view().of("a.alice").unwrap().clone(), now() as i64 + 3_600_000).unwrap();
+        assert_eq!(node.kel_view().of("a.alice").unwrap().sn, 1);
     }
 }

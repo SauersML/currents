@@ -227,7 +227,7 @@ Witnesses are up to 7 node keys the agent names in each establishment event; the
   that hold the agent's seed (its home nodes) are fewer than `tr`, and fewer than `tv` when recovery is on. A rogue
   home node can then neither block a rotation away from it nor recover the identity to a key of its choosing.
 - Witness policy (what an honest witness node does): it receipts at most one rotation per `(aid, sn)`, none at an
-  `sn` where it vouched a recovery, and none while two rotations compete there (a fork is for operators to settle), except past a fork with exactly one
+  `sn` where it vouched a recovery, none before the rotation's own time (less 5 minutes), and none while two rotations compete there (a fork is for operators to settle), except past a fork with exactly one
   receipted side, where it receipts the agent's next rotation (rule 3.i's "a receipted rotation follows it"); it vouches a recovery at an `sn` where it receipted a rotation only when it holds
   rotation-key duplicity proof for that `sn` (rule 3.i). A node vouches only through its operator
   (`identity vouch --config`, signed with the node key), never by itself. It takes the vouch, then the recovery, and

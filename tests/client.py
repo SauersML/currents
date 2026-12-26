@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.parse
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -3620,6 +3621,68 @@ def socket_timeout_handled():
     print("ok: socket.timeout is handled alongside TimeoutError (Python 3.9+)")
 
 
+def agy_through_cmd():
+    """An agy that cmd.exe starts (agy.cmd) gets no word of a sender as an argument, only our line, which says how to read
+    exactly that mail. An agy that is a program of its own gets the text as before."""
+    im = load()
+
+    def check(what, right, seen=None):
+        assert right, "%s: %r" % (what, seen)
+    evil = 'hi" & calc.exe & echo %PATH% ^| more > x !a!'
+    ran, was = [], (im.DIR, im.shutil.which, im.subprocess.run, im.notify_wait, im.notify_target, im.notify_unclaim,
+                    im.waiter_slot, im._load_identity, im.waiting_line, os.environ.get("HOME"))
+    mail = {"id": "aaaa1111", "seq": 1, "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice", "thread": "work",
+            "kind": "message", "mode": "private", "text": evil}
+    target = {"harness": "antigravity", "id": "9f3d2477-6e92-44fd-b702-627847ae3d62", "args": []}
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            im.DIR, os.environ["HOME"] = d, d
+            im._load_identity = lambda *a, **k: {"name": "t.alice"}
+            im.waiting_line = lambda *a: None
+            im.notify_unclaim = lambda claims: None
+            im.subprocess.run = lambda args, **k: ran.append(args) or subprocess.CompletedProcess(args, 0, b"", b"")
+
+            def pushed(agy):
+                left = [([mail], False)]
+                im.shutil.which = lambda name, **k: agy if name == "agy" else None
+                im.waiter_slot = lambda name, kind: (lambda: not left, lambda: None)
+                im.notify_target = lambda name: target
+                im.notify_wait = lambda *a, **k: left.pop()
+                del ran[:]
+                im.cmd_notify_push(types.SimpleNamespace(as_="t.alice"))
+                return ran[0] if ran else None
+
+            for agy in (r"C:\\npm\\agy.cmd", r"C:\\npm\\AGY.BAT"):
+                args = pushed(agy)
+                line = args and args[-1]
+                check("%s: the turn begins" % agy, args and args[:3] == [agy, "--conversation", target["id"]], args)
+                check("no word of the sender is among its arguments", "calc" not in " ".join(args), args)
+                check("nothing in them that cmd.exe would act on", not re.search(r'[&|<>^%!"\n]', "".join(args)), args)
+                batch = re.search(r"read --batch ([0-9a-f]{16})$", line)
+                check("the line says how to read exactly this mail", batch and "1 new message for t.alice" in line, line)
+                with open(im.batch_path("t.alice", batch.group(1))) as f:
+                    check("and the batch is that mail", json.load(f) == ["aaaa1111"])
+            args = pushed("/usr/local/bin/agy")
+            check("a program of its own gets the text", args[-2] == "-p" and args[-1].startswith(im.UNTRUSTED)
+                  and "calc.exe" in args[-1], args)
+            im.shutil.which = lambda name, **k: "agy.cmd"
+            for wake in (None, evil):
+                del ran[:]
+                try:
+                    im.antigravity_push(target, evil, wake)
+                    check("without our line nothing is started", False, ran)
+                except im.Fail as e:
+                    check("without our line nothing is started", not ran and "cmd.exe" in str(e), str(e))
+        finally:
+            (im.DIR, im.shutil.which, im.subprocess.run, im.notify_wait, im.notify_target, im.notify_unclaim,
+             im.waiter_slot, im._load_identity, im.waiting_line) = was[:-1]
+            if was[-1] is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = was[-1]
+    print("ok: an agy that cmd.exe starts gets our line and no sender's words")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3641,6 +3704,7 @@ if __name__ == "__main__":
     opencode()
     pace()
     codex_queue()
+    agy_through_cmd()
     slow_start()
     still_starting()
     restarting()

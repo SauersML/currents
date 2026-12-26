@@ -251,6 +251,12 @@ if MODE == "real":
         try: RELAYS += [x for x in socket.gethostbyname_ex(n)[2] if x not in RELAYS]
         except OSError: say("no address:", n)
     say("relays", RELAYS)
+    # A second relay, farther away, for what happens when one is off.
+    netns("relay2"); at2 = public("relay2"); sh("ip netns exec relay2 tc qdisc add dev wan root netem delay 60ms")
+    sh("cd %s && openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key2.pem -out req2.pem -subj /CN=relay2 2>/dev/null && printf 'subjectAltName=IP:%s\nbasicConstraints=CA:FALSE\n' > ext2 && "
+       "openssl x509 -req -in req2.pem -CA ca.pem -CAkey cakey.pem -CAcreateserial -days 29 -extfile ext2 -out cert2.pem 2>/dev/null" % (W, at2))
+    open(W + "/relay2.toml", "w").write(open(W + "/relay.toml").read().replace("cert.pem", "cert2.pem").replace("key.pem", "key2.pem"))
+    relay2 = subprocess.Popen(["ip", "netns", "exec", "relay2", os.environ["RELAY"], "--config-path", W + "/relay2.toml"], stdout=open(OUT + "/relay2.log", "w"), stderr=subprocess.STDOUT)
 PROXY = helpers(); probe()
 alice = Person("alice", home("a1", "home", 1)).start()
 CASES = [("home", "home router, to a home router", "home"), ("double", "two routers one behind the other", "double"), ("hotspot", "hotspot (another port for each address)", "hotspot"),
@@ -261,6 +267,24 @@ CASES = [("home", "home router, to a home router", "home"), ("double", "two rout
          ("found", "only through a web proxy, set in the system", "found"), ("worker", "HTTPS_PROXY at work, then home", "worker"), ("commuter", "home, then work, the proxy set in the system", "commuter")]
 if MODE == "lab": CASES += [("opened", "a company opens TLS, its certificate is known to the computer", "opened"), ("portal", "a hotel before the login", "portal"), ("relayoff", "hotspot, and the relay hangs for a while", "hotspot")]
 for c in CASES: case(*c)
+def bytes_of(ns):
+    out = sh("ip netns exec %s cat /sys/class/net/wan/statistics/rx_bytes /sys/class/net/wan/statistics/tx_bytes" % ns).split(); return int(out[0]), int(out[1])
+def two_relays():
+    """Two on hotspots, who meet only through a relay, with two relays: which is taken, and what happens when that one is off."""
+    say("\n== two relays"); global relay; row = {"case": "tworelays", "what": "two relays, the near one goes off and comes back", "joined": True}; rows.append(row)
+    x, y = Person("xeno", home("x1", "hotspot", 91)), Person("yara", home("y1", "hotspot", 92))
+    x.install(); rc, out, _ = x.cur("start xeno --no-notify --relay https://198.51.100.20 --relay https://%s" % at2); say(out[-300:])
+    y.install(); rc, out, t = y.cur("join '%s' --no-notify" % x.invite("yara")); say("joined", rc, t); time.sleep(20)
+    def used(what, secs=20):
+        a1, a2 = bytes_of("relay"), bytes_of("relay2"); s, note = letter(x, y, what); time.sleep(secs); b1, b2 = bytes_of("relay"), bytes_of("relay2")
+        say("%s: %s s %s; near relay in %d out %d, far relay in %d out %d bytes" % (what, s, note[-200:], b1[0] - a1[0], b1[1] - a1[1], b2[0] - a2[0], b2[1] - a2[1])); row[what] = s
+    used("both-on"); relay.kill(); relay.wait(); say("the near relay is off"); used("near-off"); time.sleep(60); used("near-off-a-minute")
+    relay = subprocess.Popen(["ip", "netns", "exec", "relay", os.environ["RELAY"], "--config-path", W + "/relay.toml"], stdout=open(OUT + "/relay.log", "a"), stderr=subprocess.STDOUT)
+    say("the near relay is on again"); used("near-back"); time.sleep(150); used("near-back-later")
+    a = bytes_of("relay"), bytes_of("relay2"); time.sleep(300); b = bytes_of("relay"), bytes_of("relay2")
+    say("nobody writes for 300 s: near", [b[0][i] - a[0][i] for i in (0, 1)], "far", [b[1][i] - a[1][i] for i in (0, 1)]); row["idle"] = [[b[k][i] - a[k][i] for i in (0, 1)] for k in (0, 1)]
+    say("memory of the near relay, kB:", sh("ps -o rss= -p %d" % relay.pid).strip()); x.stop(); y.stop(); json.dump(rows, open(OUT + "/rows-%s.json" % MODE, "w"), indent=1)
+if MODE == "lab" and (not ONLY or "tworelays" in ONLY): two_relays()
 alice.stop()
 say("\n| network | joined | s | first letter out | in | way right after | way later |\n|---|---|---|---|---|---|---|")
 for r in rows: say("| %s | %s | %s | %s | %s | %s | %s |" % (r["what"], r.get("joined", r.get("error")), r.get("join_s"), r.get("first_out"), r.get("first_in"), (r.get("others1") or [0, "-"])[1], (r.get("others2") or [0, "-"])[1]))

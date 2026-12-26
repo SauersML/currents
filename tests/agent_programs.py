@@ -24,7 +24,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -225,7 +224,6 @@ class OpenCode(Program):
         os.environ["PRETEND_KEY"] = "pretend"
         self.one = run("opencode", "--version")[1].strip().split()[-1].startswith("1.")
         if self.one:
-            self.enter = ["--port", "4097"]
             return put(self.files[0], {"$schema": "https://opencode.ai/config.json", "model": "pretend/test", "small_model": "pretend/test", "autoupdate": False,
                                        "provider": {"pretend": {"npm": "@ai-sdk/openai-compatible", "options": {
                                            "baseURL": "http://127.0.0.1:%d/v1" % port, "apiKey": "pretend"}, "models": {"test": {"name": "Test"}}}}})
@@ -234,19 +232,14 @@ class OpenCode(Program):
             "models": {"test": {"name": "Test"}}}}})
 
     def window(self, *more):
+        if self.one:  # its first start after a plugin came fetches a package of its own, and until then it takes no keys
+            start = time.time()
+            rc, out = run("opencode", "run", "hello", timeout=400)
+            check("OpenCode 1: its first start with the plugin ends", rc == 0, out)
+            print("     after %.0f s" % (time.time() - start), flush=True)
         w = super().window(*more)
         until(lambda: "Ask anything" in w.screen(), 30)
-        time.sleep(10)
-        if self.one:  # it takes no keys in this pretend terminal, but the same window can be told what to type
-            def tell(what, body):
-                q = urllib.request.Request("http://127.0.0.1:4097/tui/" + what, json.dumps(body).encode(), {"content-type": "application/json"})
-                print("     opencode, %s: %s" % (what, urllib.request.urlopen(q, timeout=20).read()[:200]), flush=True)
-
-            def say(line):
-                tell("append-prompt", {"text": line})
-                time.sleep(1)
-                tell("submit-prompt", {})
-            w.type = say
+        time.sleep(3)
         return w
 
     def listed(self):

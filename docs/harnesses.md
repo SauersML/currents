@@ -86,8 +86,9 @@ For OpenCode 2 and 1: one plugin file with an entry for each. `join` and `start`
 OpenCode is there; so does `currents setup` or `notify on opencode`. It goes as `currents.js`, with its config
 `currents.json`, into `~/.config/opencode/plugins/` (or under `$OPENCODE_CONFIG_DIR`), and the skill into `skills/`.
 `opencode.json` stays as it is. If you change `currents.js`, the next install or `notify off` keeps your version beside it, as
-`currents.js.changed`. A running OpenCode 2 loads the plugin by itself; OpenCode 1 has to be started again. The
-next paragraphs are about OpenCode 2; what is different in 1 comes after them.
+`currents.js.changed`. A running OpenCode 2 loads the plugin by itself; OpenCode 1 has to be started again. When
+OpenCode 1 finds its first plugin, whichever it is, it fetches a package of its own (64 MB) and takes no input meanwhile. In our test that
+start took a minute and a half, and every later one 3 seconds. The next paragraphs are about OpenCode 2; what is different in 1 comes after them.
 
 **Waking.** The plugin runs one `notify bridge --sessions opencode` for the whole OpenCode server. It waits for the mail of
 every session that has a name (`notify_wait`, so the same cursor, batching and settings per current) and speaks JSON lines.

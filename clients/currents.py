@@ -10015,8 +10015,9 @@ def set_up_programs(name, waking=True):
             return "left alone, since its waking is turned off (currents notify on opencode)"
         # Ours stays as it is, for the name it has; somebody's own file under that name is refused.
         if not opencode_ours() and attempt("opencode", install_opencode, _load_identity(name)):
-            tell("OpenCode has the plugin %s: new mail wakes its sessions, and they get the mail tools. OpenCode 1 has to be started "
-                 "again for it. Opt out: currents --as %s notify off" % (opencode_paths()[0], name))
+            tell("OpenCode has the plugin %s: new mail wakes its sessions, and they get the mail tools. Opt out: currents --as %s "
+                 "notify off" % (opencode_paths()[0], name))
+            return "new mail wakes it. OpenCode 1 has to be started again, and that one start can take two minutes: it fetches a package for plugins"
         return "new mail wakes it"
 
     def shared(program, here, names, install, tools, said):

@@ -8611,12 +8611,16 @@ def live_rounds(a, path):
     # One connection; with --again another after each break, and in an offer after whatever ended the last. Returns the
     # exit code.
     code, why, seen, since, told, times = 1, "lost", False, time.time(), set(), 1  # 1: the first try, then 2
+    failed = 0  # how many times in a row an offered program ended soon and by itself, with an error
     while True:
         try:
             code, why = live_pipe(a, path + "&again=%d" % (a.again and times) + ("&quiet=1" if seen else "")
                                   + ("&until=%d" % a.until if a.until else ""))
             seen, since = True, time.time()
             told.clear()
+            failed = failed + 1 if a.offer and a.failed else 0
+            if failed:
+                sys.stderr.write("%sthe program ended by itself with exit code %d; it can start again in %d s\n" % (a.tag, a.failed, min(2 ** failed, 60)))
         except (Fail, OSError) as e:
             # The other side, or this node, is not back; or, the first time, the other side is not there yet.
             # 410: closed during the break. 412: the other agent has another key now.
@@ -8636,7 +8640,7 @@ def live_rounds(a, path):
         times = 2
         # The longer it has been away, the less often it is asked.
         away = time.time() - since
-        time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))
+        time.sleep(min(2 ** failed, 60) if failed else min(max(1, away / 10), 30 if away < 86400 else 600))
 
 
 def _live_time(ms):
@@ -8691,7 +8695,7 @@ def live_pipe(a, path):
     # program: its exit code) and 1 when it was cut short, and why it ended ("": this side wants no more).
     out, source, sys.stdout = sys.stdout.buffer, sys.stdin.buffer, sys.stderr
     send, receive = node_socket(load_identity(a.as_), path, REQUEST_TTL)
-    program, over = None, threading.Event()
+    program, over, began, a.failed = None, threading.Event(), 0, 0
     say = lambda text: sys.stderr.write("%s%s\n" % (a.tag, text))  # noqa: E731
 
     def nobody_yet(who):  # an agent without `live` gets the letter too, and can only wonder at it
@@ -8748,6 +8752,7 @@ def live_pipe(a, path):
                 a.ways = ways
                 say("connected with %s%s" % (_one_line(m["joined"]), _live_ends(m)))
                 if a.program:
+                    began = time.time()
                     argv = [typed_program(a.program[0]) or a.program[0]] + a.program[1:] if os.name == "nt" else a.program
                     program = subprocess.Popen(argv, env={**os.environ, "CURRENTS_WITH": m["joined"], "ISLANDMAIL_WITH": m["joined"]},
                                                stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
@@ -8772,6 +8777,7 @@ def live_pipe(a, path):
     over.set()
     sys.stderr.flush()
     if program:
+        a.failed = time.time() - began < 10 and program.poll() or 0  # it was gone before its input ended
         live_shut(out)
         code = (live_leave(program) if a.offer else program.wait()) or code
     return code, why

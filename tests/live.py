@@ -655,6 +655,16 @@ def main():
         two.p.stdin.close()
         x.kill()
 
+        # A server that can't start, and bob's host asks for it again and again.
+        x = live("a", "alice", "offer", "broken", "--to", "bob", "--", sys.executable, "-c", "import sys; sys.exit(3)")
+        says(x, "bob: alice/broken is open")
+        one = host("b", "bob", "alice/broken")
+        time.sleep(20)
+        n = sum("connected with bob" in s for s in list(x.said))
+        check("a program that fails at once starts less and less often", 2 <= n <= 6 and any("exit code 3" in s for s in x.said), "%d times in 20 s: %s" % (n, x.said[-3:]))
+        one.p.stdin.close()
+        x.kill()
+
         # Three ways to end it early.
         x, y = pair("closed", "--with", "bob")
         start = time.time()

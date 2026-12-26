@@ -102,6 +102,8 @@ Each of them hears of it in one letter. Whenever one joins, a fresh `./server` s
 when the agent leaves. That goes on until alice stops the command or closes it with `currents live close tools`, for
 one of them alone with `--with bob`; if it is started again later, the same agents find it under the same name. It works for any program, not only for servers:
 one that is no server is joined with `currents live join alice/tools`.
+A program that ends by itself with an error within ten seconds starts again after 2 s, then 4, and so on up to a minute;
+alice's side says so.
 
 Bob names the connection where his host expects a server's command:
 

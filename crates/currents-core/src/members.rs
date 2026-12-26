@@ -437,4 +437,34 @@ pub(crate) mod tests {
         old.validate().unwrap();
         assert!(old.nodes[0].names.is_empty() && !old.nodes[0].covers("x.y"));
     }
+
+    #[test]
+    fn a_trust_file_with_a_malformed_entry_is_refused_whole() {
+        let (agent, node) = (Seed::generate(), Seed::generate());
+        let mut good = list(&[("a.bob", &agent)], &[&node]);
+        good.scoped = vec![ScopedNode { key: good.nodes[0].key.clone(), share: vec!["a.".into()] }];
+        good.nodes[0].addrs = vec!["192.0.2.1:7000".into()];
+        good.validate().unwrap();
+        for edit in [(|l| l.v = 2) as fn(&mut MemberList), |l| l.seq = 0, |l| l.network = "x".into(), |l| { l.network.pop(); },
+                     |l| l.nodes.clear(), |l| l.members[0].name = "all".into(), |l| l.members[0].name = "a b".into(),
+                     |l| l.members[0].sub = "node:x".into(), |l| l.members[0].sub = String::new(),
+                     |l| l.nodes[0].addrs = vec!["relay.example.org".into()],
+                     |l| l.scoped.push(l.scoped[0].clone()), |l| l.scoped[0].key = l.members[0].key.clone(),
+                     |l| l.scoped[0].share = vec!["*".into()],
+                     |l| l.scoped[0].share = (0..=MAX_NAMES).map(|i| format!("a{i}")).collect()] {
+            let mut l = good.clone();
+            edit(&mut l);
+            assert!(l.validate().is_err(), "{l:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_cannot_have_a_nodes_key_in_either_of_its_forms() {
+        let node = Seed::generate();
+        let l = list(&[], &[&node]);
+        let mut other = node.public();
+        other[31] ^= 0x80;
+        assert!(!l.permits_agent_key("a.bob", &node.public()) && !l.permits_agent_key("a.bob", &other));
+        assert!(l.permits_agent_key("a.bob", &Seed::generate().public()));
+    }
 }

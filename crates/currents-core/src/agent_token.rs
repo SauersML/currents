@@ -399,4 +399,21 @@ mod tests {
         let wrong_sub = mint(&bob, None, "a.bob", "agent:a.bob@x", &second.public(), NOW, 60);
         assert!(matches!(verify(&wrong_sub, &agents, &second.public(), NOW, &net()), Err(Refusal::NotMember(_))));
     }
+
+    #[test]
+    fn a_hybrid_token_changed_by_one_letter_is_refused() {
+        let (alice, mallory, node) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let l = list(&[("a.alice", &alice)], &[&node]);
+        let mut hybrid = l.agents(&[], &|_| None, 0);
+        hybrid[0].hybrid = Some(crate::sigs::KeyPair::new(alice.clone(), crate::sigs::SUITE_HYBRID).unwrap().spec());
+        let by = |k: &Seed| mint_as(k, true, Some(&l.network), "a.alice", "agent:a.alice@test", &node.public(), NOW, 60);
+        assert!(verify(&by(&alice), &hybrid, &node.public(), NOW, &l).is_ok());
+        assert!(verify(&by(&mallory), &hybrid, &node.public(), NOW, &l).is_err(), "somebody else's hybrid key");
+        let raw = crate::b64u_decode(&by(&alice)[paseto::HYBRID_HEADER.len()..]).unwrap();
+        for at in [raw.len() - crate::sigs::HYBRID_SIG_LEN, raw.len() - 1] {
+            let mut raw = raw.clone();
+            raw[at] ^= 1;
+            assert!(verify(&format!("{}{}", paseto::HYBRID_HEADER, crate::b64u(&raw)), &hybrid, &node.public(), NOW, &l).is_err());
+        }
+    }
 }

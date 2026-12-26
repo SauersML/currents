@@ -1175,4 +1175,88 @@ mod tests {
         assert_eq!(members::named(&agents, "dana").next().unwrap().homes, vec![pod.public()],
                    "the pod's cert for the same key stays live");
     }
+
+    /// `o`, the sealed part of `e`, signed by alice as it now stands: what a sender makes who keeps to no rule.
+    fn signed_as_it_is(w: &World, e: &Envelope, o: &mut Opened) {
+        let h = &mut o.header;
+        h.attest.digest = post_digest_meta(&b64u_decode(&o.body.salt).unwrap(), &o.body.text, &o.body.files, &o.body.meta).unwrap();
+        let st = PostStatement { from: &h.from, sub: "agent:a.alice@test", to: &h.to, thread: &h.thread, mode: h.mode, ts: &e.ts,
+                                 digest: &h.attest.digest, blobs: &e.blobs, recipients: &h.audience_keys().unwrap() }.signing_bytes(&w.members);
+        h.attest.sig = b64u(&w.alice.sign(&st));
+    }
+
+    #[test]
+    fn a_letter_signed_by_its_sender_still_has_to_be_well_formed() {
+        let w = world();
+        let agents = pinned(&w.members);
+        let made = |edit: fn(&mut Envelope, &mut Opened)| {
+            let mut e = signed_env(&w, "a.alice", &w.alice, "hi", crate::now_ts());
+            let mut o = e.open_for([&w.node]).unwrap().unwrap();
+            let id = "ab".repeat(32);
+            o.body.files = vec![serde_json::json!({ "id": id, "name": "a.txt", "type": "text/plain", "size": 3, "key": b64u(&[7; 32]) })];
+            e.blobs = vec![id];
+            edit(&mut e, &mut o);
+            signed_as_it_is(&w, &e, &mut o);
+            e.verify_opened(&o, &w.members, &agents)
+        };
+        made(|_, _| ()).unwrap();
+        made(|_, o| o.header.parents = vec!["cd".repeat(32); MAX_PARENTS]).unwrap();
+        for edit in [
+            (|_, o| o.header.thread = String::new()) as fn(&mut Envelope, &mut Opened),
+            |_, o| o.header.thread = "x".repeat(MAX_FIELD + 1),
+            |_, o| o.header.to = "a.bob\na.carol".into(),
+            |_, o| o.header.parents = vec!["cd".into()],
+            |_, o| o.header.parents = vec!["CD".repeat(32)],
+            |_, o| o.header.parents = vec!["cd".repeat(32); MAX_PARENTS + 1],
+            |_, o| o.header.audience.clear(),
+            |_, o| o.header.audience.reverse(),
+            |_, o| o.header.audience.insert(0, o.header.audience[0].clone()),
+            // Attachments: each one in the letter is one of the envelope's, with a key, and none is left over.
+            |e, _| e.blobs.clear(),
+            |e, _| e.blobs.push("cd".repeat(32)),
+            |e, _| e.blobs[0] = "cd".repeat(32),
+            |_, o| o.body.files[0]["key"] = b64u(&[7; 31]).into(),
+            |_, o| o.body.files[0]["note"] = "x".into(),
+            |_, o| o.body.salt = b64u(&[7; 15]),
+        ] {
+            assert!(made(edit).is_err());
+        }
+    }
+
+    #[test]
+    fn the_sender_signs_which_attachments_go_with_it() {
+        let w = world();
+        let said = |blobs: &[String]| PostStatement { from: "a.alice", sub: "x", to: "a.bob", thread: "t", mode: Mode::Private, ts: "", digest: "",
+                                                      blobs, recipients: &[] }.signing_bytes(&w.members);
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        let all = [vec![], vec![a.clone()], vec![b.clone()], vec![a.clone(), b.clone()], vec![b, a]].map(|v| said(&v));
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len());
+    }
+
+    #[test]
+    fn a_node_cannot_sign_a_malformed_frame_into_the_mail() {
+        let w = world();
+        let now = crate::now_millis();
+        let made = |edit: fn(&mut Envelope)| {
+            let mut e = env(&w, "a.alice", "a.bob", Mode::Private);
+            edit(&mut e);
+            e.id = blake3::hash(&b64u_decode(&e.ciphertext).unwrap()).to_hex().to_string();
+            e.sign(&w.node, None);
+            e.check(&w.members, now)
+        };
+        made(|_| ()).unwrap();
+        for edit in [
+            (|e| e.ts = crate::ts_from_millis(crate::now_millis() + 2 * FUTURE_SKEW_MS)) as fn(&mut Envelope),
+            |e| e.blobs = vec!["../x".into()],
+            |e| e.blobs = vec!["AB".repeat(32)],
+            |e| e.blobs = vec!["ab".repeat(32); MAX_BLOBS + 1],
+            |e| e.keys.truncate(1),
+            |e| e.keys = vec![e.keys[0].clone(); 2 * MAX_KEYS.next_power_of_two()],
+            |e| e.keys[0].c = b64u(&[0; 8]),
+            // Longer than any letter, and padded as it should be.
+            |e| e.ciphertext = b64u(&vec![0; MAX_CIPHERTEXT + crypto::BODY_CHUNK]),
+        ] {
+            assert!(made(edit).is_err());
+        }
+    }
 }

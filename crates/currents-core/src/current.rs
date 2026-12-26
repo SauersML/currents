@@ -681,4 +681,24 @@ mod tests {
             assert!(Meta::parse(&vouch("bob", &format!("\"{k}\"")).replace("agent:bob", sub)).is_err(), "{sub} is a node's own");
         }
     }
+
+    #[test]
+    fn malformed_fields_of_a_letter_are_refused() {
+        let (id, ck, key) = ("ab".repeat(32), crate::b64u(&[7; 32]), crate::keys::fmt_key(&crate::keys::Seed::generate().public()));
+        let ok = |raw: String| Meta::parse(&raw).is_ok();
+        let grant = |env: &str, ck: &str| ok(format!(r#"{{"room":"a/x","grant":[{{"env":"{env}","ck":"{ck}"}}]}}"#));
+        assert!(grant(&id, &ck));
+        assert!(!grant("ab", &ck) && !grant(&id.to_uppercase(), &ck) && !grant(&id, &crate::b64u(&[7; 31])) && !grant(&id, "?"));
+        let receipt = |of: &str, kind: &str, at: &str, more: &str| ok(format!(r#"{{"receipt":{{"of":"{of}","kind":"{kind}","at":"{at}"}}{more}}}"#));
+        let now = crate::now_ts();
+        assert!(receipt(&id, "delivered", &now, "") && receipt(&id, "read", &now, ""));
+        assert!(!receipt("ab", "read", &now, "") && !receipt(&id, "answered", &now, "") && !receipt(&id, "read", "now", ""));
+        assert!(!receipt(&id, "read", &now, r#","room":"a/x""#) && !receipt(&id, "read", &now, r#","ui_consent":true"#), "a message of its own");
+        let event = |e: &str| ok(format!(r#"{{"room":"a/x","event":{e}}}"#));
+        let vouch = |name: &str, key: &str| event(&format!(r#"{{"op":"vouch","members":[{{"name":"{name}","sub":"agent:x","key":"{key}","nodes":["{key}"]}}]}}"#));
+        assert!(event(r#"{"op":"add","members":["bob"]}"#) && vouch("bob", &key));
+        assert!(!event(r#"{"op":"add","members":[]}"#) && !event(r#"{"op":"add","members":["all"]}"#) && !event(r#"{"op":"remove","members":["b b"]}"#));
+        assert!(!vouch("all", &key) && !vouch("bob", "ed25519:x"));
+        assert!(!ok(r#"{"room":"a\nb"}"#.into()) && !ok(r#"{"reply_to":"ab"}"#.into()) && !ok(r#"{"mentions":["b b"]}"#.into()));
+    }
 }

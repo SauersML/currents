@@ -672,6 +672,55 @@ fn kills_take_the_earliest_cutoff_and_leave_the_rotation_key_working() {
     assert_eq!(s.key_use(&kp(3).spec().id(), T0 + 1000 - 400_000), KeyUse::No, "a later key does not sign the past");
 }
 
+#[test]
+fn a_kill_counts_only_as_its_key_can_make_it() {
+    let mut a = Agent::new(kp(1), kp(2), witnesses(0));
+    let good = Kill::sign(&kp(1), &a.head, T0 + 1000, T0 + 100).unwrap();
+    // Another event, another number, a cutoff after the kill: signed by the key, and still not for this event.
+    for edit in [(|k| k.digest = [9; 32]) as fn(&mut Kill), |k| k.sn = 1, |k| k.cutoff = k.ts + 1] {
+        let mut k = good.clone();
+        edit(&mut k);
+        k.sig = kp(1).sign(KILL_TAG, &k.signed_part());
+        a.log.add(Object::Kill(k));
+    }
+    assert_eq!(a.state(T0 + 2000).eras[0].killed, None);
+    a.log.add(Object::Kill(good));
+    assert_eq!(a.state(T0 + 2000).eras[0].killed, Some(T0 + 100));
+}
+
+#[test]
+fn a_key_event_is_signed_by_the_keys_it_names() {
+    let a = Agent::new(kp(1), kp(2), witnesses(0));
+    a.head.check_signatures().unwrap();
+    let rotation = a.rotation(&kp(3), &kp(4), witnesses(0), false, T0 + DAY);
+    rotation.check_signatures().unwrap();
+    for (e, role) in [(&a.head, ROLE_KEY), (&rotation, ROLE_KEY), (&rotation, ROLE_REVEAL)] {
+        let (mut other, mut without) = (e.clone(), e.clone());
+        other.sign(role, &kp(9));
+        without.sigs.retain(|(r, _)| *r != role);
+        assert!(other.check_signatures().is_err() && without.check_signatures().is_err(), "role {role}");
+    }
+}
+
+#[test]
+fn a_witness_speaks_for_the_event_it_names_only() {
+    let mut a = Agent::new(kp(1), kp(2), witnesses(3));
+    let (w, at) = (a.state(T0).witnesses, T0 + DAY);
+    let e = a.rotation(&kp(3), &kp(4), w, true, at);
+    a.log.add(Object::Event(e.clone()));
+    for edit in [(|r| r.kind = VOUCH) as fn(&mut Receipt), |r| r.sn = 2, |r| r.aid = [9; 32], |r| r.digest = [9; 32]] {
+        for i in 0..3 {
+            let mut r = Receipt::sign(&node(i), RECEIPT, &e, at + 1);
+            edit(&mut r);
+            r.sig = node(i).sign(&r.message());
+            a.log.add(Object::Receipt(r));
+        }
+        assert_eq!(a.state(at + 2).sn, 0);
+    }
+    a.receipt(&e, &[0, 1], at + 1);
+    assert_eq!(a.state(at + 2).sn, 1);
+}
+
 /* Order independence */
 
 /// A small deterministic generator (xorshift), so a failing case replays.

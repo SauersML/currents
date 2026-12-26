@@ -121,4 +121,24 @@ mod tests {
         assert!(Seed::from_hex(&"é".repeat(32)).is_err());
         assert!(Seed::from_hex(&"+1".repeat(32)).is_err());
     }
+
+    #[test]
+    fn a_key_with_a_second_form_or_of_low_order_is_no_encryption_key() {
+        let k = Seed::generate().public();
+        x25519_public(&k).unwrap();
+        // y = -1, the point of order 2: alone, and added to a real key.
+        let mut two = [0xff; 32];
+        (two[0], two[31]) = (0xec, 0x7f);
+        let point = |k: &PublicKey| VerifyingKey::from_bytes(k).unwrap().to_edwards();
+        let mixed = (point(&k) + point(&two)).compress().to_bytes();
+        assert!(x25519_public(&two).is_err() && x25519_public(&mixed).is_err());
+        // The second way to write the few y below 19: y + p.
+        for y in 0..19u8 {
+            for sign in [0x7f, 0xff] {
+                let mut second = [0xff; 32];
+                (second[0], second[31]) = (0xed + y, sign);
+                assert!(x25519_public(&second).is_err(), "{y}");
+            }
+        }
+    }
 }

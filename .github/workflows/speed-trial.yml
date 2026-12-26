@@ -1,0 +1,51 @@
+name: speed trial
+on:
+  push:
+    branches: [speed-bench-trial]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        store: ["5x10 5x1000", "200x1000", "5x100000"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: rustup default stable && cargo build --locked --release -p currents-node
+      - run: |
+          git worktree add -q ../old v0.5.9
+          curl -fsSL -o ../old-node https://github.com/${{ github.repository }}/releases/download/v0.5.9/currents-node-x86_64-linux && chmod 755 ../old-node
+          python3 -m venv ../venv && ../venv/bin/pip install -q -r clients/requirements.txt && ../venv/bin/pip install -q "websockets>=12,<17" sqlcipher3-binary blake3
+          cc -O2 -shared -fPIC -o ../slowsync.so trial/slowsync.c -ldl
+          ulimit -n $(ulimit -Hn); export TMPDIR=$RUNNER_TEMP
+          for s in ${{ matrix.store }}; do
+            echo "#### v0.5.9 $s"; ../venv/bin/python -u trial/bench.py ../old ../old-node ../slowsync.so ../old-$s.json $s || echo "FAILED"
+            echo "#### speed $s"; ../venv/bin/python -u trial/bench.py . target/release/currents-node ../slowsync.so ../new-$s.json $s || echo "FAILED"
+          done
+  opens:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup default stable && cargo build --locked --release -p currents-node
+      - run: |
+          for v in 0.5.4 0.5.8 0.5.9; do curl -fsSL -o ../node-$v https://github.com/${{ github.repository }}/releases/download/v$v/currents-node-x86_64-linux; chmod 755 ../node-$v; done
+          python3 -m venv ../venv && ../venv/bin/pip install -q -r clients/requirements.txt && ../venv/bin/pip install -q "websockets>=12,<17" sqlcipher3-binary blake3
+          export TMPDIR=$RUNNER_TEMP
+          ../venv/bin/python -u trial/compat.py . target/release/currents-node ../node-0.5.4 ../node-0.5.8
+          ../venv/bin/python -u trial/compat.py . target/release/currents-node ../node-0.5.4 ../node-0.5.9
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup default stable && cargo build --locked --release -p currents-node
+      - run: |
+          python3 -m venv ../venv && ../venv/bin/pip install -q -r clients/requirements.txt && ../venv/bin/pip install -q "websockets>=12,<17"
+          ../venv/bin/python -u trial/mac.py target/release/currents-node

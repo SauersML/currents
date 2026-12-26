@@ -1052,6 +1052,8 @@ impl Store {
         // CACHE_MB of decrypted pages while the store is brought up to date below; then `set_cache_mb`.
         db.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; \
                                    PRAGMA cache_size=-{}", CACHE_MB * 1024))?;
+        // Trial only: what F_FULLFSYNC costs on a Mac.
+        if std::env::var_os("TRIAL_FULLFSYNC").is_some() { db.execute_batch("PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON")?; }
         let empty = !db.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(empty || version == STORE_VERSION || version == 1, "{}: unsupported store version {version}", path.display());

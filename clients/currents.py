@@ -1502,6 +1502,22 @@ def to_be_asked(ident, names):
         _name(ask[0]), "the tool people with do ask" if _in_tools or env_var("TOOLS") else 'currents people ask %s "why you write"' % _name(ask[0])) if ask else ""
 
 
+def not_joined_file(config):
+    # There from a join that reached nobody until one that goes through.
+    return os.path.join(os.path.dirname(config), "not-joined")
+
+
+def joined_yet(ident):
+    # Whether the computer that invited this one has let it in. Also when that can't be seen, as with an older node.
+    if not os.path.exists(not_joined_file(default_config())):
+        return True
+    try:
+        net = look(ident, "/api/check")
+        return bool(net["joined"] or net["directly"] + net["relayed"])
+    except (Fail, OSError, ValueError, KeyError, TypeError):
+        return True
+
+
 KEY_WAIT = 20  # seconds a letter waits for the key of somebody who was let in; the node waits as long for one it lacks
 
 
@@ -1513,7 +1529,8 @@ def check_known(ident, names):
     let_in = {_addr(e) for x in (t[1]["nodes"] if t else []) for e in x.get("names") or [] if not e.endswith(".")}
     # Somebody who joined a moment ago: their key comes with the next sync, a few seconds later.
     coming = [n for n in names if _addr(n) in let_in and _addr(n) not in map(_addr, known)]
-    if coming:
+    refused, of = relays_refused() if coming else ([], 0)
+    if coming and not (refused and len(refused) == of):
         wait = min(3, KEY_WAIT) if ephemeral() else KEY_WAIT
         sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(coming), wait))
         sys.stderr.flush()
@@ -1538,6 +1555,11 @@ def check_known(ident, names):
                         raise Fail("nothing was sent. %s's key is missing. After accepting your reply, they can run "
                                    "currents exchange %s FILE with this private file: %s. Run currents exchange %s FILE "
                                    "with theirs, then send again" % (n, ident["name"], path, n))
+                if not joined_yet(ident):
+                    if refused:
+                        raise ProxyRefuses(refused_said("nothing was sent, as this computer isn't joined yet", refused, of, BY_FILE % n))
+                    raise Fail("nothing was sent, as this computer isn't joined yet: the computer of whoever invited you hasn't been reached. "
+                               "Run your join line again, when that computer is on: %s. What is in the way: currents check" % JOIN_AGAIN)
                 raise Fail("%s is let in, but there is no key to seal a letter for them: they haven't been here yet, or have ended "
                            "their key. Nothing was sent. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
                            % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
@@ -1801,11 +1823,55 @@ def when_back(ask):
         try:
             return ask()
         except Refused:
+            if wake_own_node():
+                continue
             if may is None:
                 may = REFUSED_WAIT > 0 and MAIL in known_nodes() and own_may_return()
             if not may or time.monotonic() >= until:
                 raise
         time.sleep(0.25)
+
+
+_woke = ""  # "tried", or "started" by this command, then "settled" once it has looked for the others
+
+
+def wake_own_node():
+    # A command that somebody waits for starts this computer's node, if a client started it before, its program is gone and nothing else
+    # starts it again: after a restart of the computer, or in a sandbox that ends all programs after each answer. True: it runs.
+    global _woke
+    config = default_config()
+    if _woke or not REFUSED_WAIT or env_var("URL") is not None or not has_config(config) or not started_pid(config):
+        return False
+    if runs_node(config) or service_file(config):
+        return False
+    try:
+        exe = node_exe(None)
+    except Fail:
+        return False  # then the refusal itself is said
+    _woke = "tried"
+    with setting_up(config):  # two commands at once start one node
+        if not node_up(5):
+            try:
+                pid = start_node(exe, config)
+            except NodeStopped as e:
+                raise Fail("this computer's node wasn't running, and it stops at start: %s. More: currents check" % e) from None
+            _woke = "started"
+            sys.stderr.write("currents: this computer's node wasn't running; started it (pid %d)\n" % pid)
+            sys.stderr.flush()
+    return True
+
+
+def settle(ident):
+    # After its start the node looks for the others first: else `read` would find nothing new, and a letter would still be here when
+    # the sandbox ends the node again.
+    global _woke
+    _woke = "settled"
+    try:
+        net = look(ident, "/api/check")
+        if net["directly"] + net["relayed"]:
+            time.sleep(3)  # for the first exchange of letters
+    except (Fail, OSError, ValueError, KeyError, TypeError):
+        pass
 
 
 def own_may_return():
@@ -2061,6 +2127,8 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
 
     def ask():  # the token anew each time: after a refusal the node proves its key again before it gets one
         h = {"Authorization": "Bearer " + token_for(ident), **(headers or {})}
+        if _woke == "started":
+            settle(ident)
         return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
     for attempt in (0, 1):
         try:
@@ -2489,6 +2557,7 @@ def cmd_send(a):
     print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
         IT_IS_OPEN if mode == "members" else ""), flush=True)
     sealed_note(r)
+    until_there(ident, m)
     if mode == "private":
         reader_notes(ident, (r.get("reaches") or [])[:8])
     return m
@@ -2535,6 +2604,26 @@ def sealed_note(r):
         print("note: %s" % not_let_in(r["message"]["from"], w["to"], w["as"]), file=sys.stderr, flush=True)
     for w in r.get("no_way") or []:
         print("note: the letter to %s waits here: %s" % (_name(w["to"]), _one_line(w["why"])), file=sys.stderr, flush=True)
+
+
+def until_there(ident, m):
+    # After a command that had to start the node: whatever ended it may do so again as soon as this command is done, so it waits until the
+    # letter has arrived. That can take a minute, as the other computer first has to notice that the old connection is gone.
+    if _woke != "settled" or ephemeral() or os.path.isdir(os.path.join(DIR, "outbox")) and check_refused():
+        return  # there a file is the way, which mail_command writes
+    sys.stderr.write("currents: waiting until it has arrived, 70 seconds at most\n")
+    sys.stderr.flush()
+    until = time.monotonic() + 70
+    try:
+        while time.monotonic() < until:
+            rs = message(ident, m["id"]).get("receipts") or []
+            if rs and all(x.get("delivered") for x in rs):
+                sys.stderr.write("currents: it has arrived\n")
+                return
+            time.sleep(0.5)
+        sys.stderr.write("currents: it hasn't arrived yet. It goes out by itself while this computer's node runs; at the latest with your next command\n")
+    except (Fail, OSError, ValueError, KeyError, TypeError):
+        pass
 
 
 def not_let_in(sender, to, names):
@@ -2644,6 +2733,7 @@ def current_post(ident, current, text, paths=None, reply_to=None, quiet=False, e
     if not quiet:
         print("posted %s in %s%s" % (m["id"], current_label(ident, current), who_reads(m, who)), flush=True)
     sealed_note(r)
+    until_there(ident, m)
     return m
 
 
@@ -3089,11 +3179,30 @@ def runs_node(config):
         return False
     if os.name == "nt":
         return bool(node_processes(config))
-    try:
-        said = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, errors="replace", timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        return True
+    said = command_lines([pid]).get(pid, "")
     return not said.strip() or config in said
+
+
+def command_lines(pids=None):
+    # {process: its command line}, of PIDS or of all that this user runs. Small Linux systems have no ps, but /proc says the same.
+    out = {}
+    if os.path.exists("/proc/self/cmdline"):
+        for pid in pids or [int(n) for n in os.listdir("/proc") if n.isdigit()]:
+            try:
+                if pids or os.stat("/proc/%d" % pid).st_uid == os.getuid():
+                    with open("/proc/%d/cmdline" % pid, "rb") as f:
+                        out[pid] = " ".join(os.fsdecode(f.read()).split("\0")).strip()
+            except OSError:
+                pass  # ended meanwhile
+        return out
+    try:
+        rows = _quiet("ps", "-ww", *(["-p", ",".join(map(str, pids))] if pids else ["-U", str(os.getuid())]), "-o", "pid=,args=").stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    for line in rows.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        out[int(pid)] = args.strip()
+    return out
 
 
 def came_up(config):
@@ -3177,7 +3286,7 @@ def set_aside(config):
     # node key stays: an invite may be made for it (--key), and this client knows the node at this address by it. The store
     # must go, as it is for one network and one trust file.
     folder = os.path.dirname(config)
-    left = [n for n in ("config.json", "members.json", "node.pid", "data") if os.path.lexists(os.path.join(folder, n))]
+    left = [n for n in ("config.json", "members.json", "node.pid", "not-joined", "data") if os.path.lexists(os.path.join(folder, n))]
     if left:
         old = tempfile.mkdtemp(prefix="unused-", dir=folder)
         for name in left:
@@ -3372,6 +3481,7 @@ def nothing_there(config, a):
 def cmd_start(a):
     # The first node of a new network: a fresh host set up as join does it, only that nobody invited it.
     name = safe_name(a.name)
+    real_name(name)
     if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or \
             name.lower() in ("all", NOTICE_SENDER, "room", "current", "currents"):
         raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and not all, "
@@ -3393,7 +3503,7 @@ def cmd_start(a):
             up = there and (came_up if os.path.exists(ident_path(name)) else lambda c: bring_up(c, a))(config)
     # A node that is for NAME alone and lacks only the key (its first start took too long, say): go on from there.
     if there and not (up and node_info().get("names") in ([name], [name, name + "."]) and not os.path.exists(ident_path(name))):
-        raise Fail("this computer already has a node (%s); nothing was changed. %s" % (config,
+        raise Fail("this computer already has a node (%s); nothing was changed. %s\nYou were sent an invite? currents join 'im1...'" % (config,
                    "It is running; to let somebody in: " + invite("THEIR-NAME") if node_up() else
                    "It is not running. " + start_again(config)))
     if os.path.exists(ident_path(name)):
@@ -3417,6 +3527,7 @@ def cmd_start(a):
     if not env_var("JOIN_SH"):
         show_welcome(_load_identity(name))
     other = "moss" if _addr(name) == "biscuit" else "biscuit"
+    print("somebody you know has Currents already? Then they invite you, as two networks can't be joined: currents join --put-aside 'im1...'")
     print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
     print("done: you are %s" % name)
 
@@ -3469,6 +3580,14 @@ def said_of_current(r):
 
 FULL_TRUST = ("currents: --full: their computer gets sealed copies of all mail here, all open mail and every name. That is meant for "
               "a computer of your own; for anybody else, revoke it and invite again without --full: currents invite revoke %s\n")
+
+
+STAND_INS = ("name", "your-name", "their-name", "your-agent-name", "agent-name", "my-agent", "your-agent", "friends-name")
+
+
+def real_name(name):
+    if name.lower().rstrip(".") in STAND_INS:
+        raise Fail("%s only stands for a name in our examples. Put a real one in its place, such as moss or biscuit" % name)
 
 
 def invited_names(names, exact):
@@ -3550,6 +3669,8 @@ def cmd_invite(a):
         return invite_each(a)
     if a.target or not a.name:
         raise Fail("usage: invite --name NAME [--key ...] [--current ...], invite list, or invite revoke NAME")
+    for name in a.name.split(","):
+        real_name(name.strip())
     ident = None
     try:
         ident = load_identity(a.as_, create=False)
@@ -3576,6 +3697,9 @@ def cmd_invite(a):
                         "their computer" % a.name,
                         "  currents join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
     sys.stderr.write(said_of_sessions(out))
+    if node_info().get("this_computer_only"):
+        sys.stderr.write("currents: %s uses Currents already, with others? Then ask them for an invite instead, as two networks can't be joined, "
+                         "and run: currents join --put-aside 'im1...'\n" % a.name)
     if into:
         sys.stderr.write(said_of_current(into))
     if out.get("full"):
@@ -3699,6 +3823,8 @@ def join_lines(invite):
 def how_to_join(invite):
     # What the invited one types, with Currents on their computer and without it. (One with --key has it already.)
     return ("  macOS or Linux:          %s\n  Windows, in PowerShell:  %s\n" % join_lines(invite)
+            # Its sandbox lets a release's own address through, and not that of the latest one.
+            + "  In a chat on claude.ai:  curl -fsSL https://github.com/SauersML/currents/releases/download/v%s/join.sh | bash -s -- '%s'\n" % (VERSION, invite)
             + "  Currents already there:  currents join %s\n" % invite)
 
 
@@ -3771,6 +3897,97 @@ def note_proxy(config):
     write_private(note, found)
     write_private(config, json.dumps(dict(cfg, proxy=found), indent=1))
     return True
+
+
+# iroh's public relays, for which "n0" stands in a config or an invite. (A test of the node compares them with iroh's own list.)
+PUBLIC_RELAYS = tuple("%s-1.relay.n0.iroh.link" % n for n in ("use1", "usw1", "euc1", "aps1"))
+
+
+class ProxyRefuses(Fail):
+    pass
+
+
+def proxy_says(proxy, host, port):
+    # The status with which the web PROXY answers when it is asked for a way to HOST, 200 or 403, say; None: it can't be reached.
+    try:
+        at = urllib.parse.urlsplit(proxy)
+        ask = "CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n".format("[%s]" % host if ":" in host else host, port)
+        if at.username:
+            who = urllib.parse.unquote_to_bytes(at.username) + b":" + urllib.parse.unquote_to_bytes(at.password or "")
+            ask += "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(who).decode()
+        with socket.create_connection((at.hostname, at.port or (443 if at.scheme == "https" else 80)), 5) as s:
+            if at.scheme == "https":
+                import ssl
+                s = ssl.create_default_context().wrap_socket(s, server_hostname=at.hostname)
+            s.settimeout(5)
+            s.sendall((ask + "\r\n").encode())
+            said = b""
+            while b"\n" not in said and len(said) < 4096:
+                more = s.recv(4096)
+                if not more:
+                    break
+                said += more
+    except (OSError, ValueError, TypeError):
+        return None
+    m = re.match(rb"HTTP/1\.[01] (\d{3})\b", said)
+    return int(m[1]) if m else None
+
+
+def relays_refused(config=None):
+    # (hosts of this node's relays that this network's web proxy refuses, if it is the only way out, how many relays there are). The proxy is the
+    # one that the node takes (ways.rs): this session's, else the config's. ([], 0) without one.
+    try:
+        _, cfg, _, trust = node_config(config)
+        with open(trust, encoding="utf-8") as f:
+            entries = list(json.load(f).get("relays") or []) + list(cfg.get("relay") or [])
+        proxy = next((os.environ[n] for n in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy") if os.environ.get(n)), None) or cfg.get("proxy")
+        if not proxy:
+            return [], 0
+        relays = [(h, 443) for h in PUBLIC_RELAYS] if "n0" in entries else []
+        for at in map(urllib.parse.urlsplit, (e for e in entries if e != "n0")):
+            relays.append((at.hostname.rstrip("."), at.port or (443 if at.scheme == "https" else 80)))
+    except (Fail, OSError, ValueError, LookupError, AttributeError, TypeError):
+        return [], 0
+    said = all_at_once(lambda r: proxy_says(proxy, *r), relays, 10)
+    # 407 asks for a password, 408 and 429 for another try: none of them says that the host isn't allowed.
+    refused = [r for r, status in zip(relays, said) if status and 400 <= status < 500 and status not in (407, 408, 429)]
+
+    def straight(r):  # without the proxy, which the node tries, too
+        with contextlib.suppress(OSError, UnicodeError), socket.create_connection(r, 3):
+            return True
+    if any(all_at_once(straight, refused, 4)):
+        return [], len(relays)
+    return [h if port == 443 else "%s:%d" % (h, port) for h, port in refused], len(relays)
+
+
+def all_at_once(ask, things, secs):
+    # What ASK answers for each of THINGS; None where it takes longer than SECS. (A name lookup can't be cut short, so nothing waits for it.)
+    got = [None] * len(things)
+    threads = [threading.Thread(target=lambda i=i, x=x: got.__setitem__(i, ask(x)), daemon=True) for i, x in enumerate(things)]
+    for t in threads:
+        t.start()
+    until = time.monotonic() + secs
+    for t in threads:
+        t.join(max(0, until - time.monotonic()))
+    return list(got)
+
+
+# The way that needs no relay: a person hands files over.
+BY_FILE = ("Without the hosts, a person can carry private letters as files between the two computers: currents exchange %s   "
+           "How: https://github.com/SauersML/currents/blob/main/docs/exchange.md")
+
+
+def refused_said(so, refused, of, more=""):
+    # What to do where the web proxy refuses the relays. join.sh shows these lines, from the first one's words on.
+    return ("%s: the web proxy of this network refuses %s, the servers through which computers find each other. Trying again doesn't "
+            "help. This hasn't used up your invite, and all is installed.\n"
+            "Only a person can change that. Tell yours to allow these hosts:\n%s\n"
+            "- In claude.ai: Settings > Capabilities, \"Use the internet while making files\" on, then \"Allowed websites\" > Manage. The Free plan "
+            "doesn't have that. On Team and Enterprise an admin does it: Organization settings > Capabilities, \"Domain allowlist\". "
+            "Then, in a new chat, install and join again with the same invite.\n"
+            "- In another network: whoever runs it can allow them.\n"
+            "Then run your join line again. More: https://github.com/SauersML/currents/blob/main/docs/networks.md#claudeai"
+            % (so, "the relays" if len(refused) == of else "%d of the %d relays" % (len(refused), of), "\n".join("  " + _one_line(h) for h in refused))) + ("\n" + more if more else "")
 
 
 def windows_setting(name):
@@ -3948,11 +4165,10 @@ def node_processes(config):
             return []
         return [pid] if pid and pid > 0 and re.match(r'"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()) else []
     found = []
-    for line in _quiet("ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args=").stdout.splitlines():
-        pid, _, args = line.strip().partition(" ")
-        exe, _, of = args.strip().partition("-node run ")
+    for pid, args in command_lines().items():
+        exe, _, of = args.partition("-node run ")
         if of in (config, os.path.realpath(config)) and os.path.basename(exe) in ("currents", "islandmail"):
-            found.append(int(pid))
+            found.append(pid)
     return found
 
 
@@ -3994,6 +4210,11 @@ def cmd_restart(a):
     # The node of this computer, started again with the program that is installed now: by launchd or systemd if one of them runs it.
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
+    with setting_up(config):  # no other command starts it meanwhile
+        restart_node(a, config)
+
+
+def restart_node(a, config):
     if node_up(5):
         try:
             build = str(http("GET", MAIL + "/api/node", timeout=5).get("build") or "0.1")
@@ -4207,7 +4428,7 @@ def cmd_forget(a):
     if by:
         raise Fail("that node isn't running now, but it is started again by itself: %s. Take that out first; nothing was changed" % by)
     folder = os.path.dirname(config) if mine else DIR
-    things = [n for n in ("config.json", "members.json", "node.seed", "node.pid", "node.log", "autostart.json", "data")
+    things = [n for n in ("config.json", "members.json", "node.seed", "node.pid", "node.log", "autostart.json", "not-joined", "data")
               if mine and os.path.lexists(os.path.join(folder, n))]
     say = "%s its entry in %s%s" % ("moved:" if a.yes else "this would go:", known_nodes_path(), "".join(", " + os.path.join(folder, n) for n in things))
     if not a.yes:
@@ -4457,12 +4678,23 @@ def check_joined(info, net, ident, book):
         return "unknown", "whether the other computer let this one in can't be seen with a node older than this command", None
     if net["joined"] or net["directly"] + net["relayed"]:
         return "good", "yes", None
-    if net["relay"] == "unreachable" and ephemeral():
+    if net["relay"] == "unreachable" and ephemeral() and not check_refused():
         return "unknown", "no contact yet, and the trouble is on this side. If the reply was accepted, exchange keys by file", "currents exchange NAME"
     if net["relay"] == "unreachable" or net["network"] == "down":  # nobody can be reached from here: that says nothing of the other one
         return "wrong", "not yet, and the trouble is on this side: see the next line. This hasn't used up your invite. When that is solved", JOIN_AGAIN
     return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. This hasn't used up your invite, "
             "but only that computer knows whether it still counts. When it is on", JOIN_AGAIN)
+
+
+def check_refused():
+    # This can be seen without the node, too: in a sandbox that ends all programs after each command it never runs when somebody looks.
+    refused, of = relays_refused()
+    if not refused or len(refused) != of:
+        return None
+    public = ", ".join(h for h in refused if h in PUBLIC_RELAYS)
+    return "wrong", ("the web proxy of this network refuses the relays, the servers through which computers find each other. A person has to "
+                     "allow these hosts there, in claude.ai under Settings > Capabilities, else whoever runs the network: %s. Then look again"
+                     % (public or "those of your network's own relays")), "currents check"
 
 
 def check_reach(info, net, web, newest=True):
@@ -4472,7 +4704,8 @@ def check_reach(info, net, web, newest=True):
     if net is None:
         return "unknown", "this node can't tell; it's older than this command", None
     if net["network"] == "down":
-        return "wrong", "the node has no network. Perhaps another program has its UDP port; its node.log says which. End that program, then", "currents restart"
+        # Also for a moment whenever it tries another way out.
+        return check_refused() or ("wrong", "the node has no network. Perhaps another program has its UDP port; its node.log says which. End that program, then", "currents restart")
     there, tried = net["directly"] + net["relayed"], net["tried"]
     who = "a computer you let in" if net["invited"] else "the computer that invited you" if tried == 1 else "the other computers"
     if there:
@@ -4483,16 +4716,17 @@ def check_reach(info, net, web, newest=True):
     if net["refused"]:
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":
-        if ephemeral():
+        refused = check_refused()
+        if ephemeral() and not refused:
             return "wrong", ("nothing on the internet can be reached from here" if not web else "web pages can be reached, but no relay" if newest
                              else "something answers here, but no relay can be reached") + ". Exchange keys and private text by file", "currents exchange NAME"
-        return "wrong", (
+        return refused or ("wrong", (
             "nothing on the internet can be reached from here. Connect this computer. If web pages do open in your browser, this network wants "
             "a web proxy: set HTTPS_PROXY to its address, then join again" if not web else
             "something in this network answers in place of the web page that was asked for. In a hotel or a train, open any web page and log in "
             "first. In a company it may be opening what passes through: try another network" if not newest else
             "web pages can be reached, but no relay, the servers through which computers find each other. Your network blocks them, or they are "
-            "off just now. Try another network, such as your phone's, or exchange letters by file: currents exchange NAME") + ". Then look again", "currents check"
+            "off just now. Try another network, such as your phone's, or exchange letters by file: currents exchange NAME") + ". Then look again", "currents check")
     says = ("your network is fine, but " if net["relay"] == "connected" else "") + (
         "none of the computers you let in answers" if net["invited"] else "%s %s answer" % (who, "doesn't" if tried == 1 else "don't")) + (
         "; probably off" if net["relay"] == "connected" else "; it's off, or one of the two networks blocks the way") + (
@@ -4591,7 +4825,7 @@ CODES = {
                ("J6", "the trouble is on this side"), ("J7", "has never let this one in"), ("J8", "no other computer is in your network")),
     "others": (("W4", "This network opens"), ("W3", "web proxy"), ("W2", "through a relay"), ("W1", "directly"),
                ("O1", "older than this command"), ("O2", "has no network"), ("O3", "nothing on the internet"), ("O4", "answers in place of the web page"),
-               ("O5", "but no relay"), ("O6", "your network is fine"), ("O7", "blocks the way")),
+               ("O5", "but no relay"), ("O8", "refuses the relays"), ("O6", "your network is fine"), ("O7", "blocks the way")),
     "clock": (("C1", "ahead, and others refuse"), ("C2", "behind, and others refuse"), ("C3", "nothing to compare")),
     "disk": (("D1", "too little"), ("D2", "With less than")),
     "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken")),
@@ -4647,7 +4881,7 @@ def cmd_check(a):
     row("program", lambda: check_program(newest, version_of((info or {}).get("build")), ask))
     off = "unknown", "can't be seen until the node works", None
     row("joined", lambda: off if closed else check_joined(info, net, ident, book))
-    row("others", lambda: off if closed else check_reach(info, net, reached, bool(newest)))
+    row("others", lambda: (has_config(default_config()) and check_refused() or off) if closed else check_reach(info, net, reached, bool(newest)))
     row("clock", lambda: check_clock(ahead, ask))
     row("disk", check_disk)
     row("waking", lambda: check_waking(book, key))
@@ -4701,6 +4935,67 @@ def ident_names(names, under):
                              "currents allow %s." % (n, n, n) for n in alone])
 
 
+def network_here(config):
+    # (the network of CONFIG's node, how many other computers are in it); (None, 0) without a node.
+    if not has_config(config):
+        return None, 0
+    with open(node_config(config)[3], encoding="utf-8") as f:
+        trust = json.load(f)
+    return trust.get("network"), len(trust.get("nodes") or []) - 1
+
+
+def stop_for_good(config):
+    # Stops the node of CONFIG, also one that launchd or systemd runs. Returns whether one of them does.
+    file = service_file(config)
+    if file:
+        name = os.path.splitext(os.path.basename(file))[0]
+        if sys.platform == "darwin":
+            _quiet("launchctl", "bootout", "gui/%d/%s" % (os.getuid(), name))
+        elif shutil.which("systemctl"):
+            _quiet("systemctl", "--user", "stop", name)
+    began = {p: proc_start(p) for p in node_processes(config)}
+    for p, at in began.items():
+        signal_node(p, at, signal.SIGTERM)
+    until = time.monotonic() + 30
+    while any(at and proc_start(p) == at for p, at in began.items()) or node_up(2):
+        if time.monotonic() > until:
+            raise Fail("this computer's node did not stop, so nothing was changed. Try the same again in a minute")
+        time.sleep(0.2)
+    if not store_free(config, FORGET_WAIT):
+        raise Fail("the node's mail is still in use, so nothing was changed. Try the same again in a minute")
+    return bool(file)
+
+
+def put_network_aside(config, inv):
+    # The network that this computer is in, with its keys and mail, goes into a folder beside it, so that INV can be taken. Nothing is
+    # deleted. Returns whether launchd or systemd runs the node: it is to run the new one, too.
+    folder = os.path.dirname(config)
+    network, _ = network_here(config)
+    use_node(node_config(config)[1])
+    seed = node_config(config)[2]
+    service = stop_for_good(config)
+    old = tempfile.mkdtemp(prefix="network-", dir=DIR)
+    bound = inv["for_key_prefix"] and os.path.exists(seed)
+    if bound:  # an invite for this computer's node key: that one is needed here, too
+        shutil.copy2(seed, os.path.join(old, "node.seed"))
+    names = [n for n in ("data", "members.json", "node.pid", "not-joined", "node.log", "node.seed", "config.json") if os.path.lexists(os.path.join(folder, n))]
+    put_aside(folder, [n for n in names if not (bound and n == "node.seed")], old)
+    # The agents' keys for that network alone. One that is used on another, too, stays.
+    mine = [n for n in identities_here() if set(_read_identity(n).get("networks") or [network]) <= {network}]
+    os.makedirs(os.path.join(old, "identities"), mode=0o700)
+    for name in mine:
+        _while_open_elsewhere(os.replace, ident_path(name), os.path.join(old, "identities", os.path.basename(ident_path(name))))
+    if os.path.exists(book_path()) and not identities_here():
+        _while_open_elsewhere(os.replace, book_path(), os.path.join(old, os.path.basename(book_path())))
+    known = known_nodes()
+    if MAIL in known:
+        write_private(os.path.join(old, "nodes.json"), json.dumps({MAIL: known.pop(MAIL)}, indent=1))
+        write_private(known_nodes_path(), json.dumps(known, indent=1))
+    _node_info.clear()
+    sys.stderr.write("currents: the network that was here is now in %s, with its keys and its mail. Nothing was deleted\n" % old)
+    return service
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
     a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
@@ -4712,6 +5007,19 @@ def cmd_join(a):
         if not out:
             raise
         inv = {"names": out["names"], "network": out["network"]}
+    here, others = network_here(config)
+    service = False
+    if here and here != inv["network"] and not never_joined(config):
+        if not a.put_aside:
+            # In one line, as join.sh shows the last one.
+            raise Fail("this computer is in another network already, and it can be in one only. %s. To leave that one and take this invite "
+                       "(nothing is deleted, its keys and mail go into a folder beside): %s" % (
+                           "Nobody else is in it" if not others else "%d other computer%s in it, whose letters you would no longer get. To be in both, set "
+                           "CURRENTS_DIR to a new folder for all commands of the second one, and join with --api 127.0.0.1:PORT, a free port"
+                           % (others, " is" if others == 1 else "s are"),
+                           as_typed("currents", "join", "--put-aside", a.invite.strip(), *(["--config", config] if a.config else []))))
+        a.api = node_config(config)[1].get("api_listen", a.api)
+        service = put_network_aside(config, inv)
     if not a.reuse_identity:
         # Before the invite's one-time nonce is spent, so a refusal can be retried with --reuse-identity.
         for name in inv["names"]:
@@ -4733,34 +5041,38 @@ def cmd_join(a):
             with open(trust, encoding="utf-8") as f:
                 network = json.load(f).get("network")
             if network != inv["network"] and not make_room(config):
-                raise Fail("this computer's node (%s) is on another network than the invite, and a node belongs to one. For a second "
-                           "node beside it, run this with CURRENTS_DIR set to a new folder and --api 127.0.0.1:PORT with a free port"
-                           % config)
+                raise Fail("this computer's node (%s) is on another network than the invite; nothing was changed. Run the same again" % config)
         if not has_config(config):
             first_run(config, inv, a)
         elif not bring_up(config, a):
             raise Fail("the node for %s is not running. %s" % (config, start_again(config)))
+    if service:
+        with contextlib.redirect_stdout(sys.stderr):
+            cmd_restart(argparse.Namespace(config=config, bin=a.bin))
     # The node asks again by itself while the inviting node is busy; whoever watches should know why nothing happens.
     # Past the time for the network to come up (30 s) and to reach the inviting node, it was reached.
     turn = max(a.wait, JOIN_TURN)
+    refused, relays = relays_refused(config)
+    # Without a relay only a computer that can be reached directly answers, and that one does so soon.
+    wait = min(a.wait, 20) if refused and len(refused) == relays else a.wait
     waiting = [threading.Timer(4, lambda: sys.stderr.write(
         "currents: waiting for the computer of whoever invited you. If it's on, each who joins waits a turn there, which can "
         "take minutes when hundreds join at once: nothing to do\n"))]
     waiting += [threading.Timer(at, lambda at=at: sys.stderr.write(
         "currents: still waiting: that computer is on, and busy with others who join. This stops after %d seconds; %d are "
         "over\n" % (turn + 30, at))) for at in range(a.wait + 35, turn, 60)]
-    for t in waiting:
+    for t in waiting if wait == a.wait else ():
         t.daemon = True
         t.start()
     alike = ",".join(a.lookalike or [])
 
     def ask():
         return owner_step("join", config, a.invite.strip() + ("|lookalike=" + alike if alike else ""),
-                          dict({"invite": a.invite.strip(), "wait_s": a.wait, "turn_s": turn}, **({"lookalike": alike} if alike else {})),
+                          dict({"invite": a.invite.strip(), "wait_s": wait, "turn_s": turn}, **({"lookalike": alike} if alike else {})),
                           timeout=turn + 45)
     try:
         out = ask()
-        if out.get("unreachable") == NO_RELAY and not fresh and (any(os.environ.get(n) for n in PROXIES) or note_proxy(config)):
+        if out.get("unreachable") == NO_RELAY and not fresh and not refused and (any(os.environ.get(n) for n in PROXIES) or note_proxy(config)):
             # The node of an earlier try, from before the proxy was set.
             sys.stderr.write("currents: no relay was reached. Starting the node here again, now with the web proxy that is set %s\n"
                              % ("in this terminal" if any(os.environ.get(n) for n in PROXIES) else "in this system"))
@@ -4833,6 +5145,23 @@ def cmd_join(a):
     names = ", ".join(out["names"])
     url = "CURRENTS_URL=%s " % MAIL if MAIL != "http://127.0.0.1:8787" else ""
     who = _name(out["from"]) if out["from"] else "THEIR-AGENT"
+    if out["joined"] or before:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(not_joined_file(config))
+    else:
+        write_private(not_joined_file(config), "")
+    if refused and not out["joined"] and not before:
+        if fresh or made:
+            autostart_after(a, config)
+        # No reply line: the answer to it would come back here by the same way. A file has it in it, and the keys.
+        try:
+            path, _, _ = exchange(ident["name"], out["from"], config, reply=out["reply"])
+            by_file = ("Without the hosts, a person can carry private letters as files. Give yours this one, for whoever invited you and nobody else: "
+                       "%s   They run: currents accept --file FILE   and give you one back. How it goes on: "
+                       "https://github.com/SauersML/currents/blob/main/docs/exchange.md" % path)
+        except (Fail, ValueError, OSError, TypeError, KeyError):  # an older node, or nobody to write to
+            by_file = ""
+        raise ProxyRefuses(refused_said("not joined yet", refused, relays, by_file))
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
     if fresh or made:  # made: the first try was cut off before it came to this
@@ -12141,6 +12470,8 @@ def main():
     p.add_argument("--listen", metavar="HOST:PORT", help="first join: a UDP address peers can dial directly")
     p.add_argument("--wait", type=int, default=8 if ephemeral() else 60, help="seconds to reach the inviting node before printing a reply instead")
     p.add_argument("--no-notify", action="store_true", help="leave the settings of your agent programs alone")
+    p.add_argument("--put-aside", action="store_true", help="leave the network that this computer is in, such as one you started "
+                   "yourself, and take this invite. Nothing is deleted: its keys and mail go into a folder beside")
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
     p.add_argument("--lookalike", action="append", metavar="NAME",
@@ -12583,7 +12914,7 @@ def main():
     except (Fail, OSError, ValueError) as e:
         if isinstance(e, OSError) and reader_gone():
             sys.exit(0)
-        if a.cmd in ("join", "start"):  # before the error: join.sh shows the last line
+        if a.cmd in ("join", "start") and not isinstance(e, ProxyRefuses):  # before the error: join.sh shows the last line
             sys.stderr.write("currents: that did not work; what does here and what doesn't, with what helps: currents check\n")
         sys.stderr.write("currents: %s\n" % e)
         sys.exit(1)

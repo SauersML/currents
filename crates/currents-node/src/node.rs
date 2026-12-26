@@ -1127,13 +1127,22 @@ impl Node {
         Ok(out)
     }
 
+    fn store_cert(&self, list: &MemberList, c: &Cert) -> Result<bool> {
+        anyhow::ensure!(list.accepts(c) || self.kel_accepts_cert(list, c),
+                        "certificate for {:?} from a node not trusted for that name", c.name);
+        self.store.put_cert(c)
+    }
+
+    fn store_revocation(&self, list: &MemberList, r: &Revocation) -> Result<bool> {
+        r.check(list)?;
+        anyhow::ensure!(list.is_node(&parse_key(&r.node)?), "revocation from a node that is not trusted");
+        self.store.put_revocation(r)
+    }
+
     /// A certificate from a peer: kept if this host trusts its node for the name. Ok(true) when new here.
     pub fn take_cert(&self, c: &Cert) -> Result<bool> {
         let list = self.members.read().unwrap().clone();
-        anyhow::ensure!(list.accepts(c) || self.kel_accepts_cert(&list, c),
-                        "certificate for {:?} from a node not trusted for that name", c.name);
-
-        let new = self.store.put_cert(c)?;
+        let new = self.store_cert(&list, c)?;
         if new { self.refresh(); }
         Ok(new)
     }
@@ -1176,11 +1185,30 @@ impl Node {
 
     /// A revocation from a peer: kept if signed by a node on the trust file. Ok(true) when new here.
     pub fn take_revocation(&self, r: &Revocation) -> Result<bool> {
-        r.check(&self.members.read().unwrap())?;
-        anyhow::ensure!(self.members.read().unwrap().is_node(&parse_key(&r.node)?), "revocation from a node that is not trusted");
-        let new = self.store.put_revocation(r)?;
+        let list = self.members.read().unwrap().clone();
+        let new = self.store_revocation(&list, r)?;
         if new { self.refresh(); }
         Ok(new)
+    }
+
+    /// Stores a batch of revocations and certificates from sync, refreshing the trust cache once if any were new.
+    pub fn take_trust_batch(&self, revocations: &[Revocation], certs: &[Cert]) -> bool {
+        let list = self.members.read().unwrap().clone();
+        let mut new = false;
+        for r in revocations {
+            match self.store_revocation(&list, r) {
+                Ok(added) => new |= added,
+                Err(e) => tracing::debug!("sync: refused a revocation: {e:#}"),
+            }
+        }
+        for c in certs {
+            match self.store_cert(&list, c) {
+                Ok(added) => new |= added,
+                Err(e) => tracing::debug!("sync: refused a certificate: {e:#}"),
+            }
+        }
+        if new { self.refresh(); }
+        new
     }
 
     /// Held identities (identities_dir) in this node's names get a certificate at startup, so the node can sign for

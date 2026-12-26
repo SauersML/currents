@@ -21,6 +21,9 @@ pub const MAX_OBJECTS_PER_AID: i64 = if cfg!(test) { 24 } else { 1024 };
 /// Distinct rotations kept after one event: two already prove a fork. Also the events that one witness signs at one sn for
 /// one kind, so the recoveries kept there are at most two for each witness.
 const MAX_CANDIDATES: usize = 2;
+/// A kill that lowers the cutoff by less than this is a small step, and so many of them are taken in an hour for one key.
+const KILL_STEP_MS: u64 = 60_000;
+const SMALL_KILLS: usize = 20;
 /// How many events after the one a log stands on are kept while they wait for receipts.
 const MAX_AHEAD: u32 = 4;
 /// Most objects (and bytes) one sync answer carries.
@@ -372,10 +375,16 @@ impl Node {
             Object::Kill(k) => {
                 let e = log.events.get(&k.digest).map(|c| &c[0]).ok_or_else(|| anyhow!("a kill for an event not held here"))?;
                 ensure!(e.sn == k.sn && k.verify(e.key()), "the kill is not signed by the key its event set");
-                // The lowest cutoff wins: a kill is kept only if it lowers it, in the place of the one before it. One dated
-                // ahead counts as of now, so another such adds nothing, and one that is not dated ahead always does.
-                let by = |h: &kel::Kill| h.cutoff.min(now.max(0) as u64);
-                if log.kills.iter().any(|h| h.digest == k.digest && by(h) <= k.cutoff) { return Ok(false) }
+                // The lowest cutoff wins: a kill is kept only if it lowers it, in the place of the one before it. Also where
+                // that one is dated ahead and counts here as of now: older nodes wait for its date, and get the new one from
+                // here. Whoever has the key can lower it by a little without end, so small steps are for so many an hour.
+                // One that is not taken now comes again with a later sync.
+                if let Some(least) = log.kills.iter().filter(|h| h.digest == k.digest).map(|h| h.cutoff).min() {
+                    if least <= k.cutoff { return Ok(false) }
+                    let ahead = |cutoff: u64| cutoff > now.max(0) as u64;
+                    let small = if ahead(least) { ahead(k.cutoff) } else { least - k.cutoff < KILL_STEP_MS };
+                    if small && self.rate(&b64u(&k.digest), "small step of a kill", SMALL_KILLS).is_err() { return Ok(false) }
+                }
                 o
             }
         };
@@ -1335,11 +1344,13 @@ mod tests {
         stripped.sigs.retain(|(r, _)| *r != ROLE_PRIOR);
         assert!(!node.take_kel(&stripped.encode(), true).unwrap());
         assert_eq!(count(), before + 1, "only the other witness's receipt (this node receipted as it took the rotation)");
-        // Whoever has the current key signs many kills: only those that lower the cutoff count, and one is kept.
+        // Whoever has the current key signs many kills: only those that lower the cutoff count, some of those that lower it by
+        // little, and one is kept.
         let k1p = KeyPair::ed25519(k1.clone());
         let t = now();
         let kept = (0..100u64).filter(|i| node.take_kel(&Kill::sign(&k1p, &rot, t + i, t - i).unwrap().encode(), true).unwrap()).count();
-        assert_eq!((kept, node.store.kel_log(&icp.aid).unwrap().kills.len()), (100, 1));
+        assert_eq!((kept, node.store.kel_log(&icp.aid).unwrap().kills.len()), (1 + SMALL_KILLS, 1));
+        assert!(node.take_kel(&Kill::sign(&k1p, &rot, t, t - KILL_STEP_MS - 100).unwrap().encode(), true).unwrap(), "one that says much earlier is taken at once");
         assert!(!node.take_kel(&Kill::sign(&k1p, &rot, t + 200, t + 100).unwrap().encode(), true).unwrap());
         // The agent's rotation key still rotates: the log is not full.
         let (k2, r3) = (Seed::generate(), Seed::generate());
@@ -1451,8 +1462,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
             assert!(!writes(now() as i64), "a killed key writes nothing, whatever date the kill has ({far})");
             assert!(!writes(now() as i64 - 60_000));
+            // The agent's own says now, as its client writes it. Nodes before 0.5.9 count by the date alone, so it goes on to them.
             let t = now();
-            assert!(node.take_kel(&Kill::sign(&key, &icp, t, t - 1000).unwrap().encode(), true).unwrap(), "the agent's own kill ({far})");
+            assert!(node.take_kel(&Kill::sign(&key, &icp, t, t).unwrap().encode(), true).unwrap(), "the agent's own kill ({far})");
+            assert_eq!(node.store.kel_log(&icp.aid).unwrap().kills.iter().map(|k| k.cutoff).collect::<Vec<_>>(), [t]);
+            assert!(node.take_kel(&Kill::sign(&key, &icp, t, t - 1000).unwrap().encode(), true).unwrap(), "and an earlier time ({far})");
             let killed = node.kel_view().of("a.alice").unwrap().eras[0].killed.unwrap();
             assert!(killed < t, "{killed}");
             let log = node.store.kel_log(&icp.aid).unwrap();

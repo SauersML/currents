@@ -320,7 +320,8 @@ taken only after the event it follows, with valid K and R signatures and a revea
 of it only for the signatures it adds that verify (P against the event it follows). A receipt or vouch is kept only
 from a witness the predecessor names, once per event, for at most two events per witness, kind and `sn`; a receipt
 only for a rotation held here. A kill is kept only when signed by the key its event set and lowering that event's
-cutoff, in the place of the one before it: one for each event, also in a full log. So nobody without a key of the log can add objects to it: the cap of 1024 objects per
+cutoff, in the place of the one before it: one for each event, also in a full log. Of kills that lower it by less than a minute, or
+from one date ahead to another, a node takes 20 an hour for one key; the others come again with a later sync. So nobody without a key of the log can add objects to it: the cap of 1024 objects per
 log is never reached by spam. Only logs whose inception this host accepts.
 
 **One log per name.** Rule 1 alone lets two logs start from the same key: whoever holds the current key can incept,

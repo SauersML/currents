@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The installers take a release only with its right signature, and a refused one changes nothing: the files of v0.5.2 with
 its real signature, as the installers find them, then with something wrong. On Windows install.ps1, elsewhere install.sh and
-join.sh. GitHub's downloads come from a folder here (what isn't in it, from GitHub), each run has a home of its own.
+join.sh. GitHub's downloads come from a folder here (what isn't in it, from GitHub), a server here says which release is the
+newest, and each run has a home of its own.
 
   python3 tests/signed_install.py [--no-node] [--pwsh]
 
@@ -11,6 +12,7 @@ join.sh. GitHub's downloads come from a folder here (what isn't in it, from GitH
 import one_process  # noqa: F401 - no signal reaches more than the process it is for
 import base64
 import hashlib
+import http.server
 import os
 import platform
 import shutil
@@ -19,6 +21,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -36,6 +39,26 @@ else:
 FILES = ["SHA256SUMS", NODE, "currents.py", "pi-currents.ts", "requirements.txt"]
 INSTALLER = "install.ps1" if WINDOWS else "install.sh"
 failed = []
+
+
+class Latest(http.server.BaseHTTPRequestHandler):
+    """github.com's page of the newest release: it leads to the page of Latest.tag."""
+    tag = TAG
+
+    def do_HEAD(self):
+        there = self.path.endswith("/releases/latest")
+        self.send_response(302 if there else 200)
+        if there:
+            self.send_header("Location", self.path[:-len("latest")] + "tag/" + Latest.tag)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+GITHUB = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Latest)
+threading.Thread(target=GITHUB.serve_forever, daemon=True).start()
 
 
 def check(what, ok, detail=""):
@@ -100,7 +123,7 @@ def env_of(h, served):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "CLAUDE", "CODEX", "XDG", "PIP", "UV"))}
     tmp = os.path.join(W, "tmp of J\u00fcrgen")
     os.makedirs(tmp, exist_ok=True)
-    env.update(HOME=h, SERVED=served, PYTHONUTF8="1", TMPDIR=tmp, TEMP=tmp, TMP=tmp)
+    env.update(HOME=h, SERVED=served, GITHUB_HERE="http://127.0.0.1:%d" % GITHUB.server_port, NO_PROXY="127.0.0.1", PYTHONUTF8="1", TMPDIR=tmp, TEMP=tmp, TMP=tmp)
     if WINDOWS:
         env.pop("PSMODULEPATH", None)   # PowerShell 7's, if that started this: Windows PowerShell takes its modules for its own
         env.update(USERPROFILE=h, HOMEDRIVE=os.path.splitdrive(h)[0], HOMEPATH=os.path.splitdrive(h)[1])
@@ -114,7 +137,12 @@ def install(h, served, *options, script=None, **env):
     if WINDOWS:
         fake = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
                 "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; "
-                "if (Test-Path $f) { Copy-Item $f $OutFile } else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; ")
+                "if (Test-Path $f) { Copy-Item $f $OutFile } else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; "
+                # What install.ps1 asks with [Net.WebRequest] is the page of the newest release.
+                "Add-Type -IgnoreWarnings -TypeDefinition 'public class Here : System.Net.IWebRequestCreate { "
+                "public System.Net.WebRequest Create(System.Uri u) { return System.Net.WebRequest.Create("
+                "System.Environment.GetEnvironmentVariable(\"GITHUB_HERE\") + u.AbsolutePath); } }'; "
+                "[void][Net.WebRequest]::RegisterPrefix('https://github.com/', (New-Object Here)); ")
         said = " ".join({"--tag": "-Tag", "--from": "-From"}.get(o, "'%s'" % o) for o in options)
         argv = [SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                 "$ErrorActionPreference = 'Stop'; " + fake + "& '%s' %s" % (script, said)]
@@ -131,18 +159,33 @@ def refused(what, words, served, *options, **env):
     check("  and nothing is left behind", not everything(h), sorted(everything(h))[:20])
 
 
+def pretend(h, version):
+    """A node's program in H that only says that it is VERSION."""
+    there = os.path.join(h, ".local", "bin", "currents-node" + (".exe" if WINDOWS else ""))
+    os.makedirs(os.path.dirname(there))
+    if WINDOWS:
+        make = ("Add-Type -OutputType ConsoleApplication -OutputAssembly '%s' -TypeDefinition "
+                "'public class P { public static void Main() { System.Console.WriteLine(\"currents-node %s\"); } }'" % (there, version))
+        subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", base64.b64encode(make.encode("utf-16-le")).decode()], check=True, env=env_of(h, ""))
+    else:
+        write(there, ("#!/bin/sh\necho currents-node %s\n" % version).encode())
+        os.chmod(there, 0o755)
+
+
 def main():
     if not WINDOWS:   # a curl that takes a release's files from the folder
         os.mkdir(os.path.join(W, "bin"))
         path = os.path.join(W, "bin", "curl")
         write(path, b"""#!/bin/bash
-# Pairs of -o FILE URL with a file in $SERVED are answered from there; anything else goes to the real curl.
+# Pairs of -o FILE URL with a file in $SERVED are answered from there, and the page of the newest release by the server here;
+# anything else goes to the real curl.
 args=("$@"); out="" rest=() left=0
 for ((i = 0; i < ${#args[@]}; i++)); do
     case "${args[i]}" in
         -o) out="${args[i+1]}"; i=$((i + 1)) ;;
         https://*/releases/download/*)
             if [ -f "$SERVED/${args[i]##*/}" ]; then cp "$SERVED/${args[i]##*/}" "$out"; else rest+=(-o "$out" "${args[i]}"); left=1; fi ;;
+        https://github.com/*/releases/latest) rest+=(-o "$out" "$GITHUB_HERE/${args[i]#https://github.com/}"); left=1 ;;
         https://*) rest+=(-o "$out" "${args[i]}"); left=1 ;;
         *) rest+=("${args[i]}") ;;
     esac
@@ -215,21 +258,32 @@ case " $* " in *http_code*) printf 200 ;; esac
         shells = os.path.dirname(shutil.which(SHELL))
         refused("no Python", "winget install", right, "--tag", TAG, PATH=";".join((system, shells)))
 
+    # Without --tag: only a finished release, and none that is older than what is here.
+    for tag in ("v9.10.0-rc1", "v9.10.0+1", "v9.10", "v9.10.0.1"):
+        Latest.tag = tag
+        refused("%s as the newest release" % tag, "the newest release is said to be %s, which is not a finished one" % tag, "")
+    Latest.tag = "nothing"
+    code, said = install(home("none"), "")
+    check("refused: a page that names no release", code != 0 and "could not find the newest release" in said, said)
     h = home("newer")
-    there = os.path.join(h, ".local", "bin", "currents-node" + (".exe" if WINDOWS else ""))
-    os.makedirs(os.path.dirname(there))
-    if WINDOWS:
-        make = ("Add-Type -OutputType ConsoleApplication -OutputAssembly '%s' -TypeDefinition "
-                "'public class P { public static void Main() { System.Console.WriteLine(\"currents-node 9.10.0\"); } }'" % there)
-        subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", base64.b64encode(make.encode("utf-16-le")).decode()], check=True, env=env_of(h, ""))
-    else:
-        write(there, b"#!/bin/sh\necho currents-node 9.10.0\n")
-        os.chmod(there, 0o755)
+    pretend(h, "9.10.0")
     before = everything(h)
-    code, said = install(h, "")
-    check("refused: a newest release that is older than what is here", code != 0 and "v9.10.0 is here, and the newest release is said to be v" in said
-          and "Nothing was changed" in said, said)
-    check("  and nothing is changed", everything(h) == before)
+    for tag, words in (("v9.9.11", "v9.10.0 is here, and the newest release is said to be v9.9.11"),
+                       ("v9.9.11+1", "not a finished one"), ("v9.10.0-rc1", "not a finished one"), ("v9.11.0-rc1", "not a finished one")):
+        Latest.tag = tag
+        code, said = install(h, "")
+        check("refused: %s as the newest release, where 9.10.0 is" % tag, code != 0 and words in said and "Nothing was changed" in said, said)
+        check("  and nothing is changed", everything(h) == before)
+    Latest.tag = TAG
+    for version in ("0.4.10", "0.5.2-rc1", "0.5.2"):
+        h = home("older")
+        pretend(h, version)
+        code, said = install(h, right)
+        check("the newest release installs over %s" % version, code == 0 and "signature is right: built by %s from %s" % (NAME, TAG) in said, said)
+    h = home("back")
+    pretend(h, "9.10.0")
+    code, said = install(h, right, "--tag", TAG)
+    check("and an older one over a newer one by name", code == 0 and "signature is right" in said, said)
 
     if not WINDOWS:
         joins(right, swapped)

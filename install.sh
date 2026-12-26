@@ -69,6 +69,7 @@ else
         TAG=$("${CURL[@]}" -I --max-time 20 -o /dev/null -w '%{url_effective}' "$latest" || true)
         TAG=${TAG##*/}
         case "$TAG" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later, or give its version with --tag" ;; esac
+        [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the newest release is said to be $TAG, which is not a finished one. Nothing was changed. If you want it, run this again and give its version with --tag"
         # Somebody who can choose what is shown as the newest release could pass off an old one, with its right signature.
         have=$("$BIN_DIR/currents-node" --version 2>/dev/null || "$BIN_DIR/islandmail-node" --version 2>/dev/null || true)
         have=${have##* }

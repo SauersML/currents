@@ -5,6 +5,7 @@ has expired. Each person has a home of their own; macOS and Linux only.
 
   python3 tests/join_sh.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
+import http.server
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 from two_nodes import check, client_module, free_port, report, suite_args, wait_for
@@ -51,8 +53,8 @@ def main():
                 f.write('#!/bin/sh\nexec %s "$@"\n' % " ".join(map(shlex.quote, words)))
             os.chmod(path, 0o755)
 
-    def run(who, *argv, **more):
-        p = subprocess.run(argv, env=env(who), cwd=home(who), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    def run(who, *argv, also=None, **more):
+        p = subprocess.run(argv, env=dict(env(who), **(also or {})), cwd=home(who), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, timeout=600, **more)
         return p.returncode, p.stdout
 
@@ -65,13 +67,13 @@ def main():
     with open(os.path.join(ROOT, "join.sh"), encoding="utf-8") as f:
         script = f.read()
 
-    def paste(who, invite, *more, release=""):
+    def paste(who, invite, *more, release="", also=None):
         # RELEASE: the one that the script came with, as the release job writes it in.
         text = script.replace('RELEASE="" INSTALL_SHA256=""', "RELEASE=%s INSTALL_SHA256=%s" % (release, "0" * 64)) if release else script
         path = os.path.join(work, "join%s.sh" % release)
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-        return run(who, "bash", path, invite, *fresh(who), "--no-service", *more)
+        return run(who, "bash", path, invite, *fresh(who), "--no-service", *more, also=also)
 
     def invite(name):
         out = currents("moss", "invite", "--name", name)[1]
@@ -89,6 +91,18 @@ def main():
         if p > 1 and im.proc_start(p):
             os.kill(p, signal.SIGTERM)
             wait_for(lambda: not im.proc_start(p), timeout=30)
+
+    asked = []
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        # A company's web proxy: it knows nothing of this computer's own addresses.
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_error(403)
+        do_CONNECT = do_POST = do_GET
+
+        def log_message(self, *_):
+            pass
 
     names_check = re.compile(r"what works on this computer and what doesn't, with what helps: \S*currents check$", re.M)
     for who in ("moss", "bob", "fern"):
@@ -115,6 +129,17 @@ def main():
               and not names_check.search(out), out)
         rc, out = paste("fern", line, "--no-test")
         check("and says so when it's pasted again", rc == 0 and "already joined as fern" in out, out)
+
+        # Behind a web proxy: what is on this computer is never asked for through it.
+        stop("fern")
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        at = "http://127.0.0.1:%d" % proxy.server_port
+        rc, out = paste("fern", line, "--no-test", also={"http_proxy": at, "HTTP_PROXY": at, "no_proxy": "", "NO_PROXY": ""})
+        proxy.shutdown()
+        proxy.server_close()
+        check("behind a web proxy the node starts, and the same line goes on", rc == 0 and "already joined as fern" in out, out)
+        check("and the proxy hears nothing of this computer's node", not [x for x in asked if "127.0.0.1" in x or "localhost" in x], asked[:5])
 
         # Removed.
         check("moss removes fern", currents("moss", "remove", "fern")[0] == 0)

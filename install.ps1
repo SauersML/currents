@@ -550,13 +550,15 @@ try {
                 $answer.Close()
             } catch { Write-Host "$_" }
             if ($Tag -notmatch '^v[0-9]') { Die "could not find the newest release at ${latest}: try again later, or give its version with -Tag" }
+            if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') { Die "the newest release is said to be $Tag, which is not a finished one. Nothing was changed. If you want it, run this again and give its version with -Tag" }
             # Somebody who can choose what is shown as the newest release could pass off an old one, with its right signature.
             $newer = $false
+            $newest = [version]$Tag.Substring(1)
             $here = @("currents-node.exe", "islandmail-node.exe") | ForEach-Object { Join-Path $BinDir $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
             if ($here) {
                 try {
                     $have = "$(& $here --version)".Trim().Split(" ")[-1]
-                    $newer = [version]($have -replace '-.*') -gt [version]($Tag.TrimStart("v") -replace '-.*')
+                    $newer = [version]($have -replace '-.*') -gt $newest
                 } catch { }  # one that doesn't run has no version
             }
             if ($newer) { Die "v$have is here, and the newest release is said to be $Tag. Nothing was changed. If you want the older one, run this again with -Tag $Tag" }

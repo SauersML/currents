@@ -235,6 +235,9 @@ const WAL_STEP: u64 = 1 << 20;
 const PRUNE_ROWS: usize = 200;
 const PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// How long an upload waits for a letter that attaches it.
+const UPLOAD_MS: i64 = 86_400_000;
+
 /// Default MiB of decrypted store pages kept in memory (config "cache_mb"), shared among the connections.
 pub const CACHE_MB: u64 = 128;
 
@@ -2178,6 +2181,13 @@ impl Store {
                        key: &str, now: i64, quota: i64) -> Result<bool> {
         let mut db = self.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A letter takes its attachments along sealed anew, so an old upload is of no more use and gives its room back.
+        let old: Vec<String> = tx.prepare("DELETE FROM uploads WHERE owner = ? AND created < ? RETURNING id")?
+            .query_map(params![owner, now - UPLOAD_MS], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for id in old {
+            // Letters of the first versions name the upload itself.
+            tx.execute(&format!("DELETE FROM blobs WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM {NAMING} AND b.value = ?1)"), [id])?;
+        }
         let used: i64 = tx.query_row("SELECT COALESCE(SUM(size), 0) FROM uploads WHERE owner=?", [owner], |r| r.get(0))?;
         if size > quota - used { return Ok(false); }
         tx.execute("INSERT INTO blobs (id, data, size, created) VALUES (?, ?, ?, ?)", params![id, blob, blob.len() as i64, now])?;
@@ -3554,6 +3564,23 @@ mod tests {
         drop(store);
         let store = Store::open(&path)?;
         assert_eq!((store.content_key(&a.id)?, store.content_key(&b.id)?), (Some(ka), Some(kb)));
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Uploads were counted for good: after 1 GiB in all, an agent could attach nothing any more.
+    #[test]
+    fn old_uploads_give_their_room_back() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("uploads-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let store = Store::open(&dir.join("store"))?;
+        let day = 86_400_000;
+        let up = |id: &str, at: i64| store.save_upload(id, id.as_bytes(), "me", "f", "t/t", 6, "k", at, 10);
+        assert!(up("one", day)?);
+        assert!(!up("two", day + 1000)?, "no room so soon");
+        assert!(up("two", 3 * day)?);
+        assert!(!store.holds_blob("one")? && store.holds_blob("two")?);
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())

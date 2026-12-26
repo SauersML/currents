@@ -2483,7 +2483,7 @@ fn relay_mode(entries: &[String]) -> Result<RelayMode> {
 
 /// Moves to the current epoch's encryption keys. Seeds past retention are deleted only after the node has kept,
 /// under its store key, the content key of every stored envelope they open (an error keeps them for the next try).
-fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
+pub(crate) fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
     let retiring = keys.retiring(now)?;
     if !retiring.is_empty() {
         let n = node.rekey_before_retire(&retiring).context("keeping content keys before deleting old encryption keys")?;
@@ -2492,9 +2492,11 @@ fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &
         }
     }
     let (classical, hybrid) = keys.rotate(&node.seed, network, now)?;
+    // Before the new key is taken as done (`chores`): an error here is tried again soon, not in six hours.
+    *node.epoch_keys.write().unwrap() = keys.retained()?;
+    node.forget_ended_keys();
     *node.encryption_key.write().unwrap() = Some(classical);
     *node.hybrid_key.write().unwrap() = Some(hybrid);
-    *node.epoch_keys.write().unwrap() = keys.retained()?;
     Ok(())
 }
 
@@ -2584,6 +2586,8 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
     tasks.push(tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
+            // Also on a node that gets no mail, and for what a letter opened just then put back.
+            block_in_place(|| rotating.forget_ended_keys());
             let now = currents_core::now_millis();
             let epoch = now.div_euclid(currents_core::node_key::ROTATION_MS);
             if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }

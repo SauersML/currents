@@ -55,7 +55,7 @@ was open before doesn't have the mail tools yet.
 | what your system starts at login | `currents-node`, which sends and receives the mail |
 | your PATH | `~/.local/bin`, if it wasn't in it |
 
-Together that is 60 to 80 MB. On Windows, `~` is your user folder. If your company doesn't let programs start at login, or you
+Together that is 50 to 85 MB. On Windows, `~` is your user folder. If your company doesn't let programs start at login, or you
 don't want it (`currents autostart off`), start the node yourself after a restart; `join` prints the command.
 
 ## Who can read what

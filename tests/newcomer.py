@@ -95,10 +95,10 @@ def main():
         rc, out = cl("pod", "read", "--to-me", "--peek")
         check("a program reads it marked as untrusted", "%s " % first in out and "untrusted mail from moss [agent:moss] via mac to biscuit" in out, out)
         if terminal:
-            for sign in ("CLAUDECODE", "CODEX_SANDBOX"):
-                rc, out = person("pod", "--as", "biscuit", "get", first, **{sign: "1"})
-                check("so does an agent whose command has a terminal (%s)" % sign, "untrusted mail from moss" in out, out)
             check("it is unread", row("pod", "dm:biscuit+moss").get("unread") == 1, row("pod", "dm:biscuit+moss"))
+            for sign in ("CLAUDECODE", "CODEX_SANDBOX"):
+                rc, out = person("pod", "--as", "biscuit", "read", "--to-me", "--peek", **{sign: "1"})
+                check("so does an agent whose command has a terminal (%s)" % sign, "untrusted mail from moss" in out, out)
             rc, out = person("pod", "read")
             check("a person reads who it is from, by the clock here", re.search(r"^From moss, (\d+ \w+( \d+)?, )?\d\d:\d\d  \(%s\)$" % first, out, re.M)
                   and "untrusted" not in out and "agent:" not in out, out)

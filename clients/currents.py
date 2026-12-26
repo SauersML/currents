@@ -4748,8 +4748,10 @@ def which_letter(ident, a):
     try:
         message(ident, a.id)
     except Fail as e:
-        if str(e).startswith("409 ") or "was" in _old_tools_seen:
-            raise  # several, which it says; or an old window's, which letter_of looks for elsewhere
+        if "was" in _old_tools_seen:
+            return  # an old window's: letter_of looks for it under the name it had then
+        if str(e).startswith("409 "):
+            raise  # several, which it says
         if not str(e).startswith(("404 ", "a message id ")):
             raise
         raise Fail("nothing was sent: no letter that you can read has the ID %s. Write: %s\n%s" % (_one_line(a.id)[:60], how, last_letters(ident))) from None
@@ -11056,6 +11058,8 @@ def main():
     # Options may stand anywhere, also before the last words: people me --open "I grow moss".
     if words[:1] == ["people"]:
         argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--open", "--all", "--json"), ("--current",))
+    elif words[:1] == ["reply"]:  # reply ID --dm TEXT
+        argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--dm", "--open"), ("--file",))
     elif words[:2] in (["current", "new"], ["room", "new"]):
         argv = argv[:len(argv) - len(words) + 2] + options_first(words[2:], ("--open", "--people-only"), ("--topic", "--config"))
     if argv in (["--version"], ["version"], ["-V"]):

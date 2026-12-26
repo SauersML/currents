@@ -2161,6 +2161,27 @@ def the_systems_proxy():
     print("ok: the system's web proxy is found, and handed to the node")
 
 
+def every_code_is_explained():
+    # Each code of `currents check` stands in docs/networks.md, once, and each finds the answer it is for in the client's own words.
+    im = load()
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "docs", "networks.md"), encoding="utf-8") as f:
+        there = re.findall(r"(?m)^\| ([A-Z]\d) \|", f.read())
+    codes = [c for rows in im.CODES.values() for c, _ in rows]
+    assert sorted(codes) == sorted(there) and len(set(codes)) == len(codes), set(codes) ^ set(there)
+    with open(im.__file__, encoding="utf-8") as f:
+        text = f.read()
+    checks = re.sub(r'"\s*\n\s*"', "", text[text.index("def check_program"):text.index("CODES = {")] + text[text.index("def cmd_check"):])
+    lost = [c for rows in im.CODES.values() for c, words in rows if words not in checks and c not in ("C1", "C2")]  # those two are put together
+    assert not lost, lost
+    for ahead, code in ((7200, "C1"), (-7200, "C2"), (None, "C3")):
+        assert im.code_of("clock", *im.check_clock(ahead)[:2]) == code
+    assert im.code_of("clock", *im.check_clock(5)[:2]) is None
+    with open(os.path.join(here, "..", ".github", "ISSUE_TEMPLATE", im.REPORT.rpartition("=")[2]), encoding="utf-8") as f:
+        assert "currents check" in f.read()
+    print("ok: every code of check is explained")
+
+
 def the_view_can_be_read():
     # Its faintest words stand out from what is behind them (4.5 to 1), in light and dark, and commas part what stands in one line.
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "currents-node", "src", "ui.html"), encoding="utf-8") as f:
@@ -3448,6 +3469,7 @@ if __name__ == "__main__":
     one_key_for_a_name()
     one_process_only()
     the_systems_proxy()
+    every_code_is_explained()
     the_view_can_be_read()
     limits_allow_for_the_machine()
     every_command_in_help()

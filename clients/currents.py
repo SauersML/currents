@@ -3794,6 +3794,7 @@ def cmd_forget(a):
 
 RELEASES = "https://github.com/SauersML/currents/releases/latest"
 INSTALL = ("irm %s/download/install.ps1 | iex" if os.name == "nt" else "curl -fsSL %s/download/install.sh | bash") % RELEASES
+REPORT = "https://github.com/SauersML/currents/issues/new?template=it-doesnt-work.yml"
 JOIN_AGAIN = "currents join 'im1...'"
 
 
@@ -4033,6 +4034,31 @@ CHECKS = (("program", "program"), ("node", "node"), ("joined", "joined"), ("othe
           ("disk", "disk"), ("waking", "waking"), ("waiting", "waiting"))
 
 
+# A short code for each answer of `check` that tells something, by words that stand in it: easy to read out, and to look up in
+# docs/networks.md. A code keeps its meaning for good. The first that fits counts.
+CODES = {
+    "program": (("P1", "missing or doesn't run"), ("P2", "of different versions"), ("P3", " is out"), ("P4", "still runs"), ("P5", "whether that is the newest")),
+    "node": (("N1", "missing or damaged"), ("N2", "cut off before it was done"), ("N3", "nothing is set up"), ("N4", "isn't running"), ("N5", "doesn't answer"),
+             ("N6", "another program answers"), ("N7", "doesn't take this computer's key")),
+    "joined": (("J1", "nobody let it in"), ("J2", "no longer"), ("J3", "hasn't let this one in"), ("J4", "has no key yet"), ("J5", "a node older than"),
+               ("J6", "the trouble is on this side"), ("J7", "has never let this one in"), ("J8", "no other computer is in your network")),
+    "others": (("W4", "This network opens"), ("W3", "web proxy"), ("W2", "through a relay"), ("W1", "directly"),
+               ("O1", "older than this command"), ("O2", "has no network"), ("O3", "nothing on the internet"), ("O4", "answers in place of the web page"),
+               ("O5", "but no relay"), ("O6", "your network is fine"), ("O7", "blocks the way")),
+    "clock": (("C1", "ahead, and others refuse"), ("C2", "behind, and others refuse"), ("C3", "nothing to compare")),
+    "disk": (("D1", "too little"), ("D2", "With less than")),
+    "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken")),
+}
+
+
+def code_of(what, state, says):
+    if state == "good" and what != "others":
+        return None
+    if what == "others" and state != "good":  # its own words name a proxy and ways, too
+        return next((c for c, words in CODES[what] if c[0] == "O" and words in says), None)
+    return next((c for c, words in CODES.get(what, ()) if words in says), None)
+
+
 def cmd_check(a):
     global LOOK_ONLY
     LOOK_ONLY = True
@@ -4080,12 +4106,15 @@ def cmd_check(a):
     row("waiting", lambda: off if closed or not ident else check_waiting(ident))
     ok = not any(state == "wrong" for state, _, _ in rows.values())
     if a.json:
-        print(json.dumps({"ok": ok, "checks": [dict(zip(("what", "state", "says", "do"), (w,) + tuple(rows[w]))) for w, _ in CHECKS]}, indent=1))
+        print(json.dumps({"ok": ok, "checks": [dict(zip(("what", "state", "says", "do", "code"), (w,) + tuple(rows[w]) + (code_of(w, *rows[w][:2]),)))
+                                               for w, _ in CHECKS]}, indent=1))
     else:
         for what, title in CHECKS:
             state, says, do = rows[what]
             print("%-15s %s%s" % (title, {"good": "good: ", "wrong": "WRONG: ", "note": "", "unknown": "not known: "}[state], says) + (": " + do if do else ""))
-        print("Nothing was changed. No name, key, address or path is in this: you can send it to whoever invited you.")
+        system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
+        print("code            " + " ".join([VERSION, system] + [c for c in (code_of(w, *rows[w][:2]) for w, _ in CHECKS) if c]))
+        print("Nothing was changed. No name, key, address or path is in this: you can send it to whoever invited you, or to us: " + REPORT)
     sys.exit(0 if ok else 1)
 
 

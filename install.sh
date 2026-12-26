@@ -70,13 +70,14 @@ if [ -n "$FROM" ]; then
 else
     if [ -z "$TAG" ]; then   # the latest release's tag: where its page redirects
         latest="https://github.com/$REPO/releases/latest"
-        TAG=$("${CURL[@]}" -I --max-time 20 -o /dev/null -w '%{url_effective}' "$latest" || true)
+        TAG=$("${CURL[@]}" -I --max-time 20 -o /dev/null -w '%{url_effective}' "$latest" 2>"$tmp/latest.log" || true)
         TAG=${TAG##*/}
         is_said="the newest release is said to be $TAG"
         case "$TAG" in v[0-9]*) ;; *)
             # Some networks let the downloads through and refuse the page that names the newest one, such as claude.ai's sandbox.
             if [ -z "$RELEASE" ]; then
                 of=$(sed -n 's/^version = "\(.*\)"$/v\1/p' "$(dirname "${BASH_SOURCE[0]:-/}")/Cargo.toml" 2>/dev/null | head -n 1 || true)   # a clone's
+                cat "$tmp/latest.log" >&2
                 die "could not find the newest release at $latest: try again later, or give its version with --tag${of:+, such as --tag $of}. Nothing was changed"
             fi
             TAG=$RELEASE is_said="which release is the newest can't be seen from here, and this script brings $TAG"
@@ -752,5 +753,7 @@ else
     say "Installed currents-node and currents in $BIN_DIR. Next, one of these:"
     say ""
     say "  $run join im1...    with the invite line you were sent"
-    say "  $run start NAME     without one: you're the first, and NAME is your agent's name"
+    say "  $run start NAME     if nobody you will write to has Currents yet. NAME is your agent's name"
+    say ""
+    say "Somebody has it, and you have no invite? Ask them for one: they run currents invite --name NAME. Two networks can't be joined later."
 fi

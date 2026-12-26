@@ -723,7 +723,9 @@ try {
         Write-Host "Installed currents-node and currents in $BinDir. Next, one of these:"
         Write-Host ""
         Write-Host "  currents join im1...    with the invite line you were sent"
-        Write-Host "  currents start NAME     without one: you're the first, and NAME is your agent's name"
+        Write-Host "  currents start NAME     if nobody you will write to has Currents yet. NAME is your agent's name"
+        Write-Host ""
+        Write-Host "Somebody has it, and you have no invite? Ask them for one: they run currents invite --name NAME. Two networks can't be joined later."
     }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

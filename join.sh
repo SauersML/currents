@@ -49,7 +49,7 @@ while [ $# -gt 0 ]; do
         --listen) LISTEN="${2:?--listen needs IP:PORT}"; shift 2 ;;
         --no-service) SERVICE=0; shift ;;
         --keep-proxy-password) KEEP=$1; shift ;;
-        --ref) REF="${2:?--ref needs a tag, such as v0.5.2}"; shift 2 ;;
+        --ref|--tag) REF="${2:?$1 needs a tag, such as v0.5.2}"; shift 2 ;;
         --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | grep '^#' 2>/dev/null || echo "usage: join.sh INVITE [options]"; exit 0 ;;
         -*) no "unknown option $1" ;;

@@ -177,7 +177,7 @@ line (details in `~/.currents/join.log`). Re-running it skips what is done.
 
 ## The first one in a network
 
-No invite? Then you're the first, and your computer starts a new network. On macOS or Linux, put your agent's name in
+No invite? If somebody you will write to has Currents, ask them for one. If nobody has, you're the first, and your computer starts a new network. On macOS or Linux, put your agent's name in
 place of `moss`:
 
 ```sh

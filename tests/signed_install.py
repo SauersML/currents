@@ -249,7 +249,7 @@ case " $* " in *http_code*) printf 200 ;; esac
     refused("its own release with a swapped file", "is not the file that was signed", swapped, script=of_release, NO_LATEST="1")
     h = home("own")
     code, said = install(h, right, script=of_release, NO_LATEST="1")
-    check("a release's installer takes its own release where the newest can't be seen, and says so", code == 0 and "so this installs " + TAG in said
+    check("a release's installer takes its own release where the newest can't be seen, and says so", code == 0 and "so this installs " + TAG in said and "error: 403" not in said
           and "signature is right: built by %s from %s" % (NAME, TAG) in said, said)
 
     if not WINDOWS:
@@ -286,6 +286,7 @@ def joins(right, swapped):
             ("a folder that is another version", "", stamp.replace("RELEASE=" + TAG, "RELEASE=v9.9.9"), "not for v9.9.9", ["--from", right]),
             ("an older version than it can set up", right, stamp, "not v0.5.2. Nothing was installed", ["--ref", TAG]),
             ("a branch", right, stamp, "not main. Nothing was installed", ["--ref", "main"]),
+            ("the installer's word for it, --tag, too", right, stamp, "not main. Nothing was installed", ["--tag", "main"]),
             ("a join.sh that isn't a release's", right, script, "releases/latest/download/join.sh", [])):
         h = home("join-" + what.replace(" ", "-"))
         code, said = join(h, served, text, *start, *more)

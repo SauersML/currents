@@ -1561,6 +1561,13 @@ impl Store {
         }), limit, q.latest.is_some())
     }
 
+    /// The latest date up to `until` among what `node` wrote lately ("" when there is none): it dates nothing before that,
+    /// also after a restart. Who wrote ahead of the clock did so in the last few minutes, so the newest rows are enough.
+    pub fn last_dated(&self, node: &str, until: &str) -> Result<String> {
+        Ok(self.read().query_row("SELECT coalesce(max(ts), '') FROM (SELECT ts, node FROM messages ORDER BY id DESC LIMIT 2000) WHERE node = ? AND ts <= ?",
+                                 [node, until], |r| r.get(0))?)
+    }
+
     /// Thread heads: envelopes of the thread no other envelope of it names as a parent (latest 16 by ts).
     pub fn heads(&self, thread: &str) -> Result<Vec<String>> {
         let db = self.read();

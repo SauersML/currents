@@ -428,6 +428,9 @@ impl Node {
         let (events, _) = broadcast::channel(4096);
         let (trust_out, _) = broadcast::channel(256);
         let (receipt_tx, receipt_rx) = mpsc::unbounded_channel();
+        // Dates further ahead than a hold can reach are of a clock that was wrong by more: nothing waits for those.
+        let until = ts_from_millis(now_millis() + MAX_SEND_DELAY_S as i64 * 1000);
+        let last = store.last_dated(&fmt_key(&seed.public()), &until).ok().and_then(|ts| currents_core::parse_ts(&ts)).unwrap_or(0);
         let node = Node {
             store,
             encryption_key: RwLock::new(None),
@@ -436,7 +439,7 @@ impl Node {
             openers: Mutex::new(HashMap::new()),
             kem_missing: Mutex::new(HashMap::new()),
             kem_warned: Mutex::new(HashMap::new()),
-            last_written: Mutex::new(0),
+            last_written: Mutex::new(last),
             sending: Mutex::new(()),
             roster: RwLock::new(Vec::new()),
             refreshing: Mutex::new(()),
@@ -6807,6 +6810,25 @@ pub(crate) mod tests {
         *mac.last_written.lock().unwrap() = now_millis() + 60_000;
         let ts: Vec<String> = (0..4).map(|i| mac.post(&bob, &json!({"to": "all", "mode": "members", "text": format!("letter {i}")})).unwrap().row.ts).collect();
         assert!(ts.windows(2).all(|w| w[0] < w[1]), "{ts:?}");
+    }
+
+    /// The same when the node was restarted in between.
+    #[test]
+    fn a_restarted_node_dates_nothing_before_its_last_letter() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        *mac.last_written.lock().unwrap() = now_millis() + 60_000;
+        let say = |n: &Node, text: &str| n.post(&bob, &json!({"to": "all", "mode": "members", "text": text})).unwrap().row.ts;
+        let before = say(&mac, "before");
+        let path = std::path::PathBuf::from(mac.store.conn().path().unwrap());
+        let (seed, list, held) = (mac.seed.clone(), mac.members.read().unwrap().clone(), mac.held());
+        drop(mac);
+        let mac = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+        let after = say(&mac, "after");
+        assert!(before < after, "{before} {after}");
+        // Of a clock that was days ahead nothing is left after a restart: no letter is held for it.
+        let me = fmt_key(&mac.me());
+        mac.store.conn().execute("UPDATE messages SET ts = ? WHERE node = ?", [&ts_from_millis(now_millis() + 15 * 86_400_000), &me]).unwrap();
+        assert_eq!(mac.store.last_dated(&me, &ts_from_millis(now_millis() + 300_000)).unwrap(), "");
     }
 
     #[test]

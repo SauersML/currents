@@ -1759,6 +1759,20 @@ impl Store {
         Ok(false)
     }
 
+    /// Outgoing private text letters only, newest first. Even a full peer gets only letters
+    /// explicitly addressed to this name and originally sealed for this node. Exclude held mail.
+    pub fn direct_letters(&self, served: &Served, from: &str, to: &str, peer: &str, limit: usize) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare(&format!(
+            "SELECT env FROM replicated WHERE node = ?1 AND lower(sender) = ?6 AND lower(recipient) = ?7
+             AND mode = 'private' AND kind IN ('mail','post') AND blobs = '[]'
+             AND EXISTS (SELECT 1 FROM json_each(audience) WHERE value = ?8)
+             AND {} ORDER BY id DESC LIMIT ?9", Served::sql()))?;
+        let args = served.params([norm(from).into(), norm(to).into(), peer.to_string().into(), (limit as i64).into()]);
+        let rows = st.query_map(args, |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// `envelopes` as peers get them (`Served`).
     pub fn served_envelopes(&self, ids: &[String], served: &Served) -> Result<Vec<String>> {
         let db = self.read();

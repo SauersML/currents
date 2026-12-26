@@ -9422,7 +9422,7 @@ def cmd_notify_hook(a):
                         break
                     ident, claims = _load_identity(name, create=False), []  # not load_identity: its join check may print
                     # A session that takes another name meanwhile goes on under that one.
-                    got = notify_wait(ident, lambda: superseded() or hook_name(key, a.as_, look=True) != name,
+                    got = notify_wait(ident, lambda: gone() or hook_name(key, a.as_, look=True) != name,
                                       min(deadline, time.time() + NOTIFY_LOOK), claims=claims)
                     if got:  # not before: mail that waits already would end each hook at once
                         time.sleep(max(0, began + NOTIFY_LEAST - time.time()))

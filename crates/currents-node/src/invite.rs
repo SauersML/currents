@@ -1097,22 +1097,34 @@ const MAX_SEEN: usize = 10_000;
 /// them, and of more than MAX_SEEN new ones in a minute the longest unseen are forgotten: nobody is refused because of
 /// how many others there are. What stands before the first ':' is the kind of a key, and each kind is kept by itself.
 pub(crate) fn allow(key: &str, max: usize) -> bool {
-    static SEEN: Mutex<std::collections::BTreeMap<String, Seen>> = Mutex::new(std::collections::BTreeMap::new());
-    let now = now_millis();
-    let mut kinds = SEEN.lock().unwrap();
-    let kind = key.split(':').next().unwrap_or_default();
-    if !kinds.contains_key(kind) { kinds.insert(kind.into(), Seen::default()); }
-    let m = kinds.get_mut(kind).expect("just put there");
-    if m.now.len() >= MAX_SEEN || !(0..60_000).contains(&(now - m.since)) {
-        m.before = std::mem::take(&mut m.now);
-        m.since = now;
+    TRIES.lock().unwrap().allow(key, max)
+}
+
+static TRIES: Mutex<Tries> = Mutex::new(Tries(std::collections::BTreeMap::new()));
+
+/// There are about five kinds. Past MAX_KINDS, and for keys that name none, one more holds all the rest, so what this
+/// remembers has an end whatever the keys are.
+const MAX_KINDS: usize = 16;
+
+struct Tries(std::collections::BTreeMap<String, Seen>);
+
+impl Tries {
+    fn allow(&mut self, key: &str, max: usize) -> bool {
+        let now = now_millis();
+        let mut kind = key.split_once(':').map_or("", |(kind, _)| kind);
+        if !self.0.contains_key(kind) && self.0.len() >= MAX_KINDS { kind = ""; }
+        let m = self.0.entry(kind.into()).or_default();
+        if m.now.len() >= MAX_SEEN || !(0..60_000).contains(&(now - m.since)) {
+            m.before = std::mem::take(&mut m.now);
+            m.since = now;
+        }
+        let before = m.before.remove(key);
+        let v = m.now.entry(key.to_string()).or_insert_with(|| before.unwrap_or_default());
+        v.retain(|&t| t > now - 60_000);
+        if v.len() >= max { return false; }
+        v.push(now);
+        true
     }
-    let before = m.before.remove(key);
-    let v = m.now.entry(key.to_string()).or_insert_with(|| before.unwrap_or_default());
-    v.retain(|&t| t > now - 60_000);
-    if v.len() >= max { return false; }
-    v.push(now);
-    true
 }
 
 pub const MAX_JOIN_REQUEST: usize = 1024;
@@ -1458,6 +1470,17 @@ pub(crate) mod tests {
         println!("2000 tries of new keys: {few:?} with none before them, {many:?} with 12000");
         assert_eq!(one(8), 2, "five in a minute");
         assert!(many < few * 10 + std::time::Duration::from_millis(50), "{few:?}, then {many:?}");
+    }
+
+    /// However the keys look, few kinds of them are kept, and each key still counts.
+    #[test]
+    fn counting_tries_keeps_few_kinds_of_keys() {
+        let mut tries = Tries(Default::default());
+        let one = |t: &mut Tries, key: &str| (0..8).filter(|_| t.allow(key, 5)).count();
+        for i in 0..1000 {
+            assert_eq!((one(&mut tries, &format!("kind{i}:key")), one(&mut tries, &format!("bare{i}"))), (5, 5), "{i}");
+        }
+        assert!(tries.0.len() <= MAX_KINDS + 1, "{} kinds", tries.0.len());
     }
 
     /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with

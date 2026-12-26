@@ -6,6 +6,8 @@ an agent may have a terminal too, and the tools drop nothing in silence. Real no
   python3 tests/newcomer.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import alone  # noqa: F401 - first: a home folder of its own
+import contextlib
+import io
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 from names import Tools
 from two_nodes import Network, check, client_module, report, suite_args, wait_for
@@ -51,7 +54,47 @@ def at_a_terminal(script, env, cwd, *args, timeout=60):
     return rc, b"".join(got).decode("utf-8", "replace").replace("\r\n", "\n")
 
 
+def pages():
+    # `read` against a stand-in for the node: a whole page of membership notices, and pages cut short.
+    im, asked, marked = client_module(), [], []
+    ident = {"name": "biscuit"}
+
+    def m(seq, kind="post", who="moss"):
+        return {"id": "id%06d" % seq, "seq": seq, "ts": "2026-12-26T10:00:00.000Z", "from": who, "sub": "agent:" + who, "host": "mac", "to": "biscuit", "thread": "moss/picnic",
+                "current": "moss/picnic", "mode": "private", "kind": kind, "text": "post %d" % seq, "mentions": []}
+    rows = [m(i, "event") for i in range(1, 121)] + [m(121)] + [m(122, who="biscuit")] + [m(i) for i in range(123, 190)]
+
+    def api(who, method, path, body=None, **kw):
+        asked.append(path)
+        if path.startswith("/api/questions"):
+            return {"n": 1, "letters": [{"id": "id000121", "from": "moss"}]}
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(path.partition("?")[2]).items()}
+        return {"messages": [x for x in rows if x["seq"] > int(q["after"])][:min(20, int(q["limit"]))]}  # the node gives fewer when they are long
+
+    def current_api(who, method, what, body=None, key=None, **kw):
+        if method == "POST":
+            marked.append(body["seq"])
+            return {}
+        upto = max(marked, default=0)
+        return [{"id": "moss/picnic", "kind": "private", "member": True, "read_upto": upto,
+                 "unread": sum(1 for x in rows if x["seq"] > upto and x["kind"] == "post" and x["from"] == "moss")}]
+    im.api, im.current_api = api, current_api
+
+    def read():
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            im.read_new(ident)
+        return out.getvalue()
+    one = read()
+    check("behind 120 membership notices the posts are found, those of a page cut short too", "> post 121\n" in one and one.count("> post ") >= 50 and "There is more" in one, one[-600:])
+    check("what waits for an answer is asked for once", sum(p.startswith("/api/questions") for p in asked) == 1 and one.count("waits for your answer") == 1, asked)
+    two = read()
+    check("the rest comes with the next read, nothing twice and nothing left out", one.count("> post ") + two.count("> post ") == 68 and "> post 189\n" in two and "There is more" not in two, two[-600:])
+    check("then nothing is new", read().startswith("Nothing new to you."))
+
+
 def main():
+    pages()
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"mac": ["moss", "moss."], "pod": ["biscuit", "biscuit."]}, 1, a.currents)
     net.start()
@@ -156,8 +199,43 @@ def main():
         check("and --json is only JSON", isinstance(json.loads(out), list), out[-200:])
         if terminal:
             rc, out = person("pod", "read")
-            check("a person's read shows it", re.search(r"^Untrusted mail from moss in moss/picnic, .*\n> Who brings the blanket\?$", out, re.M), out)
+            check("a read at a terminal shows it", re.search(r"^Untrusted mail from moss in moss/picnic, .*\n> Who brings the blanket\?$", out, re.M), out)
             check("after which nothing waits elsewhere", "new posts" not in cl("pod", "read", "--to-me")[1])
+
+        # In a pipe it is the same: what is new, once.
+        cl("mac", "current", "send", "picnic", "And who the tea?")
+        there("pod", "the tea?")
+        rc, out = cl("pod", "read")
+        check("read in a pipe: the new post and nothing old, marked", rc == 0 and "> And who the tea?" in out and "untrusted mail from moss" in out
+              and "hello biscuit" not in out and "blanket" not in out, out)
+        rc, out = cl("pod", "read")
+        check("and not twice", rc == 0 and out.startswith("Nothing new to you.") and "tea" not in out, out)
+        cl("mac", "current", "send", "picnic", "Or juice?")
+        there("pod", "juice")
+        rc, out = cl("pod", "read", "--json")
+        check("--json too: the new one", rc == 0 and [m["text"] for m in json.loads(out)] == ["Or juice?"], out)
+        check("and then none", json.loads(cl("pod", "read", "--json")[1]) == [])
+
+        # Letters that aren't to biscuit, in a thread open to everybody: named, since `list` counts them.
+        cl("mac", "send", "--to", "moss", "--thread", "weather", "--open", "It rains on the mac")
+        there("pod", "It rains")
+        rc, out = cl("pod", "read")
+        check("an open thread with nothing to me is named, not called nothing", "rains" not in out and "New in open threads, to everybody and not to you: weather: currents current read weather" in out, out)
+        cl("mac", "send", "--to", "biscuit", "--thread", "weather", "--open", "And at yours, biscuit?")
+        there("pod", "And at yours")
+        check("what is to me in it is shown", "> And at yours, biscuit?" in cl("pod", "read")[1])
+        cl("mac", "send", "--to", "moss", "--thread", "weather", "--open", "Still rain")
+        there("pod", "Still rain")
+        cl("pod", "current", "read", "weather")
+        rc, out = cl("pod", "read")
+        check("once looked at, it is read", "weather" not in out and not row("pod", "weather").get("unread"), out)
+
+        # A plain letter in a thread that bears a current's name stands beside the current.
+        cl("mac", "send", "--to", "biscuit", "--thread", "moss/picnic", "a letter, no post")
+        there("pod", "no post")
+        check("it is unread beside it", row("pod", "mail:moss/picnic").get("unread") == 1, row("pod", "mail:moss/picnic"))
+        cl("pod", "read", "--to-me")
+        check("and read once shown", row("pod", "mail:moss/picnic").get("unread") == 0, row("pod", "mail:moss/picnic"))
 
         # The agents' tools.
         photo = os.path.join(work, "photo.png")

@@ -1,8 +1,8 @@
 //! Private encryption seeds live in a dedicated owner-only directory. Only signed public records leave it. Each
 //! six-hour epoch has its own random seed (never derived from the identity), from which its X25519 and ML-KEM-1024
-//! keys come; a seed past retention is deleted, so mail wrapped to it stays shut to whoever steals the node's files
-//! later, identity seed included. Before that, the node keeps the content keys of what it opened with it under its
-//! store key (`retiring`, `Node::rekey_before_retire`).
+//! keys come; a seed past retention is deleted once the node is in touch (`net::Retiring`), so mail wrapped to it stays
+//! shut to whoever steals the node's files later, identity seed included. Before that, the node keeps the content keys
+//! of what it opened with it under its store key (`retiring`, `Node::rekey_before_retire`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,11 +26,10 @@ impl EncryptionKeys {
         Ok(Self { dir })
     }
 
-    /// The current interval's signed records (its seed created on first use), after deleting seeds past retention.
+    /// The current interval's signed records (its seed created on first use). Deletes no seed: `delete` does.
     pub fn rotate(&self, identity: &Seed, network: &str, now: i64) -> Result<(NodeEncryptionKey, NodeHybridKey)> {
         let epoch = now.div_euclid(ROTATION_MS);
         ensure!(epoch >= 0, "invalid system clock");
-        let cutoff = epoch - RETENTION_EPOCHS;
         let mut removed = false;
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -38,8 +37,7 @@ impl EncryptionKeys {
             let Some(name) = name.to_str() else { continue };
             // A crash during atomic publication can leave a second link to a private key.
             let unpublished = [".currents-node-", ".islandmail-node-"].iter().any(|p| name.starts_with(p)) && name.ends_with(".tmp");
-            let stored = name.strip_suffix(".seed").and_then(|n| n.parse::<i64>().ok());
-            if unpublished || stored.is_some_and(|e| e <= cutoff) {
+            if unpublished {
                 fs::remove_file(entry.path())?;
                 removed = true;
             }
@@ -50,10 +48,20 @@ impl EncryptionKeys {
         Ok((NodeEncryptionKey::issue(identity, network, epoch, &secret), NodeHybridKey::issue(identity, network, epoch, &secret)))
     }
 
-    /// The seeds the next `rotate(.., now)` deletes (epoch, seed): past retention at `now`.
+    /// Deletes the seeds of these intervals.
+    pub fn delete(&self, epochs: &[i64]) -> Result<()> {
+        for e in epochs { fs::remove_file(self.dir.join(format!("{e}.seed")))?; }
+        crate::private_fs::sync_dir(&self.dir)
+    }
+
+    /// Whether the seed of the interval `epoch` is past retention at `now`.
+    pub fn past(epoch: i64, now: i64) -> bool {
+        epoch <= now.div_euclid(ROTATION_MS) - RETENTION_EPOCHS
+    }
+
+    /// The seeds (epoch, seed) past retention at `now`.
     pub fn retiring(&self, now: i64) -> Result<Vec<(i64, Seed)>> {
-        let cutoff = now.div_euclid(ROTATION_MS) - RETENTION_EPOCHS;
-        Ok(self.retained()?.into_iter().filter(|(e, _)| *e <= cutoff).collect())
+        Ok(self.retained()?.into_iter().filter(|(e, _)| Self::past(*e, now)).collect())
     }
 
     /// Every encryption seed still kept (epoch, seed), newest first: what opens mail wrapped to this node's keys.
@@ -92,9 +100,11 @@ mod tests {
         assert!(keys.retiring(RETENTION_EPOCHS * ROTATION_MS - 1)?.is_empty());
         keys.rotate(&identity, "net", RETENTION_EPOCHS * ROTATION_MS - 1)?;
         assert!(old.is_file());
-        // What `retiring` names at a time is exactly what `rotate` then deletes.
-        assert_eq!(keys.retiring(RETENTION_EPOCHS * ROTATION_MS)?.iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![0]);
+        let past = keys.retiring(RETENTION_EPOCHS * ROTATION_MS)?.iter().map(|(e, _)| *e).collect::<Vec<_>>();
+        assert_eq!(past, vec![0]);
         keys.rotate(&identity, "net", RETENTION_EPOCHS * ROTATION_MS)?;
+        assert!(old.is_file(), "the date alone deletes none");
+        keys.delete(&past)?;
         assert!(!old.exists() && !keys.dir.join(".currents-node-interrupted.tmp").exists());
         assert!(keys.dir.join("1.seed").is_file());
         assert_eq!(keys.retained()?.iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![RETENTION_EPOCHS, RETENTION_EPOCHS - 1, 1], "newest first, expired gone");

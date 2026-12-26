@@ -2481,16 +2481,37 @@ fn relay_mode(entries: &[String]) -> Result<RelayMode> {
     Ok(RelayMode::Custom(map))
 }
 
-/// Moves to the current epoch's encryption keys. Seeds past retention are deleted only after the node has kept,
-/// under its store key, the content key of every stored envelope they open (an error keeps them for the next try).
-fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
-    let retiring = keys.retiring(now)?;
-    if !retiring.is_empty() {
-        let n = node.rekey_before_retire(&retiring).context("keeping content keys before deleting old encryption keys")?;
+/// How long a seed past retention stays once the node is in touch, so that what waited at other nodes too comes first.
+const RETIRE_WAIT: Duration = Duration::from_secs(3600);
+
+/// Since when, on a clock that nobody sets, the seeds of these intervals were found past retention with the node in touch.
+#[derive(Default)]
+struct Retiring(std::collections::HashMap<i64, std::time::Instant>);
+
+impl Retiring {
+    /// Deletes the seeds past retention, RETIRE_WAIT after the node was `in_touch`: a letter sealed to one may still wait
+    /// at another node, and this node's clock alone doesn't say that the time is over. Before that the node keeps, under
+    /// its store key, the content key of every stored envelope they open (an error keeps them for the next try).
+    fn look(&mut self, node: &Node, keys: &crate::encryption_keys::EncryptionKeys, now: i64, at: std::time::Instant) -> Result<()> {
+        let past: Vec<i64> = node.epoch_keys.read().unwrap().iter().map(|(e, _)| *e).filter(|e| crate::encryption_keys::EncryptionKeys::past(*e, now)).collect();
+        if past.is_empty() || !node.in_touch(now)? { return Ok(()) }
+        self.0.retain(|e, _| past.contains(e));
+        for e in past { self.0.entry(e).or_insert(at); }
+        let mut over = keys.retiring(now)?;
+        over.retain(|(e, _)| self.0.get(e).is_some_and(|since| at.saturating_duration_since(*since) >= RETIRE_WAIT));
+        if over.is_empty() { return Ok(()) }
+        let n = node.rekey_before_retire(&over).context("keeping content keys before deleting old encryption keys")?;
         if n > 0 {
             tracing::info!("kept the content keys of {n} envelopes before deleting their epoch keys");
         }
+        keys.delete(&over.iter().map(|(e, _)| *e).collect::<Vec<_>>())?;
+        *node.epoch_keys.write().unwrap() = keys.retained()?;
+        Ok(())
     }
+}
+
+/// Moves to the current epoch's encryption keys.
+fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
     let (classical, hybrid) = keys.rotate(&node.seed, network, now)?;
     *node.encryption_key.write().unwrap() = Some(classical);
     *node.hybrid_key.write().unwrap() = Some(hybrid);
@@ -2582,9 +2603,13 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
 
     let rotating = node.clone();
     tasks.push(tokio::spawn(async move {
+        let mut retiring = Retiring::default();
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let now = currents_core::now_millis();
+            if let Err(e) = block_in_place(|| retiring.look(&rotating, &keys, now, std::time::Instant::now())) {
+                tracing::error!("deleting old encryption keys: {e:#}");
+            }
             let epoch = now.div_euclid(currents_core::node_key::ROTATION_MS);
             if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }
             if let Err(e) = block_in_place(|| rotate(&rotating, &keys, &network, now)) {
@@ -4030,6 +4055,113 @@ mod tests {
         until("both have synced again", || synced(0, 1) && synced(1, 0)).await;
         for (_, keeper) in up { keeper.shutdown().await; }
         Ok(())
+    }
+
+    /// A letter to a node whose key for the interval of `at` is this one, by a.alice at `writer`, dated `at`.
+    fn sealed_to(key: &Seed, writer: &Seed, list: &currents_core::MemberList, alice: &Seed, text: &str, at: i64) -> Envelope {
+        let ts = currents_core::ts_from_millis(at);
+        let e = crate::node::tests::envelope_at(writer, list, alice, text, ts.clone(), "");
+        let o = e.open_by(&[currents_core::crypto::OpeningKey::identity(alice)]).unwrap().unwrap();
+        Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts, from: "a.alice", to: "all", mode: Mode::Members, body: &o.body, blobs: vec![],
+            attest: o.header.attest.clone(), recipients: &list.all_keys() }, writer, &[currents_core::crypto::OpeningKey::epoch(key).target()]).unwrap()
+    }
+
+    /// `peer` has finished a sync that began at `began`, and its key for the interval of `epoch_at` came with it.
+    fn in_touch_with(node: &Node, peer: &Seed, network: &str, began: i64, epoch_at: i64) {
+        let epoch = epoch_at.div_euclid(currents_core::node_key::ROTATION_MS);
+        node.store.remember_hybrid_key(&currents_core::node_key::NodeHybridKey::issue(peer, network, epoch, &Seed::from_bytes([7; 32]))).unwrap();
+        node.synced.lock().unwrap().insert(peer.public(), began);
+    }
+
+    /// A computer that was off for weeks opens what waited for it, and then deletes the keys.
+    #[test]
+    fn letters_that_waited_for_weeks_open_and_then_the_keys_go() {
+        for days in [15, 60] {
+            let (node, alice, other, list, _rx) = crate::node::tests::setup();
+            let dir = std::env::temp_dir().join(format!("currents-days-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+            let (now, hour) = (currents_core::now_millis(), 3_600_000);
+            let off = now - days * 24 * hour;
+            rotate(&node, &keys, &list.network, off).unwrap();
+            let key = node.epoch_keys.read().unwrap()[0].1.clone();
+            let letter = |text: &str, at: i64| sealed_to(&key, &other, &list, &alice, text, at);
+            let (first, second) = (letter("just after", off), letter("hours later", off + 6 * hour));
+
+            // It is on again. What was sealed to its last key comes while it is in touch, and from another node a bit later.
+            rotate(&node, &keys, &list.network, now).unwrap();
+            let (mut retiring, start) = (Retiring::default(), std::time::Instant::now());
+            retiring.look(&node, &keys, now, start + 2 * RETIRE_WAIT).unwrap();
+            in_touch_with(&node, &other, &list.network, off, now);
+            retiring.look(&node, &keys, now, start + 4 * RETIRE_WAIT).unwrap();
+            assert_eq!(node.ingest(first.clone()).unwrap().unwrap().text.as_deref(), Some("just after"), "{days} days");
+            in_touch_with(&node, &other, &list.network, now, now);
+            let start = start + 5 * RETIRE_WAIT;
+            retiring.look(&node, &keys, now, start).unwrap();
+            retiring.look(&node, &keys, now, start + RETIRE_WAIT - Duration::from_secs(1)).unwrap();
+            assert_eq!(node.ingest(second.clone()).unwrap().unwrap().text.as_deref(), Some("hours later"), "{days} days");
+
+            retiring.look(&node, &keys, now, start + RETIRE_WAIT).unwrap();
+            assert_eq!(keys.retained().unwrap().len(), 1, "only today's is left");
+            for e in [&first, &second] {
+                assert!(e.open_by(&node.opening_keys(e.ts_ms())).unwrap().is_none());
+                assert!(node.store.content_key(&e.id).unwrap().is_some(), "still read here");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A clock that is weeks ahead for a moment, or for hours, costs no key: the other nodes go by another time.
+    #[test]
+    fn a_clock_weeks_ahead_costs_no_key_in_use() {
+        let (node, alice, other, list, _rx) = crate::node::tests::setup();
+        let dir = std::env::temp_dir().join(format!("currents-days-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let (now, day) = (currents_core::now_millis(), 86_400_000);
+        rotate(&node, &keys, &list.network, now).unwrap();
+        let key = node.epoch_keys.read().unwrap()[0].1.clone();
+        for ahead in [15 * day, 400 * day] {
+            // It syncs meanwhile, and the other node's key is one of today.
+            in_touch_with(&node, &other, &list.network, now + ahead, now);
+            rotate(&node, &keys, &list.network, now + ahead).unwrap();
+            let (mut retiring, start) = (Retiring::default(), std::time::Instant::now());
+            for hours in 0..5 { retiring.look(&node, &keys, now + ahead, start + hours * RETIRE_WAIT).unwrap(); }
+            rotate(&node, &keys, &list.network, now).unwrap();
+            let e = sealed_to(&key, &other, &list, &alice, &format!("{ahead} ahead"), now);
+            assert!(node.ingest(e).unwrap().unwrap().text.is_some(), "{} days ahead", ahead / day);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A node alone goes by its own clock. With others, one whose clock agrees is enough, however many disagree. No other
+    /// node makes a key go that is young by this node's own clock.
+    #[test]
+    fn nobody_else_holds_old_keys_or_hurries_young_ones() {
+        let (now, day) = (currents_core::now_millis(), 86_400_000);
+        let left = |alone: bool, others: &[i64], made: i64| {
+            let (mut node, pod, ops, list) = crate::node::tests::homes();
+            let peers = [Seed::from_bytes(*pod.seed.bytes()), ops];
+            if alone {
+                let me = fmt_key(&node.me());
+                node.members.get_mut().unwrap().nodes.retain(|n| n.key == me);
+            }
+            let dir = std::env::temp_dir().join(format!("currents-days-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+            rotate(&node, &keys, &list.network, made).unwrap();
+            rotate(&node, &keys, &list.network, now).unwrap();
+            for (peer, off) in peers.iter().zip(others) { in_touch_with(&node, peer, &list.network, now, now + off); }
+            let (mut retiring, start) = (Retiring::default(), std::time::Instant::now());
+            for hours in 0..4 { retiring.look(&node, &keys, now, start + hours * RETIRE_WAIT).unwrap(); }
+            let left = keys.retained().unwrap().len();
+            std::fs::remove_dir_all(dir).unwrap();
+            left
+        };
+        let (old, young) = (now - 15 * day, now - 13 * day);
+        assert_eq!(left(true, &[], old), 1, "alone");
+        assert_eq!(left(true, &[], young), 2, "alone, a young key");
+        assert_eq!(left(false, &[], old), 2, "others that were not reached");
+        assert_eq!(left(false, &[-40 * day], old), 2, "one, and its clock is wrong");
+        assert_eq!(left(false, &[-40 * day, 0], old), 1, "one of two agrees");
+        for off in [15, 400] { assert_eq!(left(false, &[off * day, off * day], young), 2, "all others are {off} days ahead"); }
     }
 
     /// While its only peer is off, a node opens its network anew, seldom; the peer is found once it is there.

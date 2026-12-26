@@ -2732,12 +2732,16 @@ impl Store {
     }
 
     /// Takes these out of `grants`, those marked true to wait for their letter, and writes down that `mark` is done.
-    pub fn sort_grants(&self, out: &[(String, Grant, bool)], mark: &str) -> Result<()> {
+    /// `unread`: (letter, name) of those whom only such a grant had made a reader.
+    pub fn sort_grants(&self, out: &[(String, Grant, bool)], unread: &[(String, String)], mark: &str) -> Result<()> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         for (env_id, g, waits) in out {
             tx.execute("DELETE FROM grants WHERE env_id = ? AND ck = ? AND thread = ? AND grant_env = ?", [env_id, &g.ck, &g.thread, &g.source])?;
             if *waits { due(&tx, env_id, g)?; }
+        }
+        for (env_id, name) in unread {
+            tx.execute("UPDATE messages SET readers = replace(readers, ',' || ? || ',', ',') WHERE env_id = ?", [name, env_id])?;
         }
         tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [mark])?;
         tx.commit()?;

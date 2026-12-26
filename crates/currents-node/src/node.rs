@@ -3933,11 +3933,13 @@ impl Node {
     }
 
     /// Once: the grants an older version wrote are looked at like new ones. What is for a letter not open here waits for it, and
-    /// what is wrong for its letter goes. Where the letter that carried a grant is gone since, how it came is not asked.
+    /// what is wrong for its letter goes, and whom only that had made a reader is none. Where the letter that carried a grant is
+    /// gone since, how it came is not asked.
     fn sort_grants(&self) -> Result<()> {
         const DONE: &str = crate::store::GRANTS_SORTED;
         if self.store.has_setting(DONE)? { return Ok(()) }
-        let mut out = Vec::new();
+        let (mut out, mut unread) = (Vec::new(), Vec::new());
+        let mut right: HashMap<String, Vec<String>> = HashMap::new();
         for (id, g) in self.store.all_grants()? {
             let Some(row) = self.store.row_of(&id)?.filter(|r| r.mode == "private" || r.mode == "members") else { out.push((id, g, true)); continue };
             let ck = currents_core::b64u_decode(&g.ck).and_then(|k| <[u8; 32]>::try_from(k).ok());
@@ -3948,9 +3950,18 @@ impl Node {
             };
             let open = self.store.row_of(&g.source)?.is_some_and(|s| s.mode == "members");
             if !own || row.thread != g.thread || (row.mode == "private" && open) { out.push((id, g, false)); }
+            else { right.entry(id).or_default().extend(g.keys); }
+        }
+        let agents = self.reader_agents(&self.agents());
+        for (id, g, _) in out.iter().filter(|o| !o.2) {
+            let Some(row) = self.store.row_of(id)?.filter(|r| r.mode == "private") else { continue };
+            let mut keys: Vec<String> = row.wrapped_to.split(',').map(String::from).collect();
+            keys.extend(right.get(id).into_iter().flatten().cloned());
+            let stay = names_with_keys(&agents, &keys);
+            unread.extend(names_with_keys(&agents, &g.keys).into_iter().filter(|n| !stay.contains(n) && *n != norm(&row.sender)).map(|n| (id.clone(), n)));
         }
         if !out.is_empty() { tracing::info!("{} key grants from before this version wait for their letter or are gone", out.len()); }
-        self.store.sort_grants(&out, DONE)
+        self.store.sort_grants(&out, &unread, DONE)
     }
 
     /// A key grant this node can read: the grant's audience may now read each listed envelope of the same current.
@@ -7598,10 +7609,32 @@ pub(crate) mod tests {
         assert!(pod.store.grants_due(&later).unwrap().is_empty());
     }
 
+    /// Whom a wrong grant had made a reader of a letter in an older store is none of its readers afterwards, and whom it was
+    /// sealed to or a right one had let in still is.
+    #[test]
+    fn a_wrong_grant_of_an_older_store_leaves_no_reader() {
+        for right in [false, true] {
+            let (mac, pod, _bob, id) = letter_beside();
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            let own = mac.store.content_key(&id).unwrap().unwrap();
+            let key = |name: &str| fmt_key(&pod.held().into_iter().find(|h| h.0 == name).unwrap().1.public());
+            for (n, ck) in [("dana", &[0; 32]), ("dana.lab", if right { &own } else { &[0; 32] })] {
+                pod.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', 'h.bob/plan')",
+                                         [&id, &key(n), &currents_core::b64u(ck)]).unwrap();
+            }
+            pod.store.add_readers(&id, &["dana.lab".into()]).unwrap();
+            pod.store.conn().execute("DELETE FROM settings WHERE k = 'grants_sorted'", []).unwrap();
+            pod.look_at_old_grants();
+            assert!(reads(&pod, "dana", &id) && reads(&pod, "dana.lab", &id) == right);
+            assert_eq!(pod.store.row_of(&id).unwrap().unwrap().readers.unwrap(), if right { ",dana,dana.lab,h.bob," } else { ",dana,h.bob," });
+        }
+    }
+
     /// If what an older version left can't be looked at, its grants let nobody read until it can. That needs no restart.
     #[test]
     fn old_grants_count_only_once_they_were_looked_at() {
         let (mac, mut pod, _bob, id) = letter_beside();
+        assert_eq!(offer(&mac, &pod, ""), 0);
         let (own, lab) = (mac.store.content_key(&id).unwrap().unwrap(), fmt_key(&pod.held().into_iter().find(|h| h.0 == "dana.lab").unwrap().1.public()));
         pod.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', 'h.bob/plan')", [&id, &lab, &currents_core::b64u(&own)]).unwrap();
         pod.store.conn().execute_batch("DELETE FROM settings WHERE k = 'grants_sorted';

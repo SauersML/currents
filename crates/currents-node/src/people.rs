@@ -200,6 +200,18 @@ pub(crate) fn narrow(node: &Node, key: &str, from: &str, scope: &mut Scope) -> R
     Ok(())
 }
 
+/// Whether `local` here and `remote` at the computer `peer` may give each other their keys and letters in a file: as in a sync, and
+/// what a contact added counts for its two agents alone. Not once `local` has ended it.
+pub(crate) fn may_exchange(node: &Node, peer: &PublicKey, local: &str, remote: &str) -> Result<bool> {
+    let key = fmt_key(peer);
+    if ended_by(&node.store.read(), &key, remote)?.iter().any(|m| under(local, m)) { return Ok(false); }
+    let scope = node.members.read().unwrap().scope(peer);
+    if scope.is_none() && !known_by_contact(node, &key, remote)? { return Ok(true); }
+    let mut scope = scope.unwrap_or(Scope { names: vec![], share: vec![] });
+    narrow(node, &key, remote, &mut scope)?;
+    Ok(scope.may_know(local))
+}
+
 /// Whom of those at the computer KEY agents here have agreed to write to.
 pub(crate) fn agreed(db: &Connection, key: &str) -> Result<Vec<String>> {
     let mut st = db.prepare_cached("SELECT DISTINCT them FROM people_contacts WHERE node = ?")?;
@@ -4110,6 +4122,21 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
             b.ingest(brings(json!({ "op": "add", "members": ["biscuit"] }))).unwrap();
             assert!(member(), "asked again, and added again");
+        }
+    }
+
+    /// A file goes between two who may write to each other, and between no others at the same two computers.
+    #[test]
+    fn a_file_goes_only_between_two_who_may_write_to_each_other() {
+        for full in [false, true] {
+            let (_, _p, b) = invited_and_agreed(full, "yes");
+            let goes = |mine: &str, them: &str| crate::exchange::exchange(&b, mine, them, "").is_ok();
+            let all = [("biscuit", "pickle"), ("bun", "plum"), ("biscuit", "plum"), ("bun", "pickle")].map(|(mine, them)| goes(mine, them));
+            // pickle was invited to biscuit alone, or its computer is trusted in full. plum is there by its contact with bun.
+            assert_eq!(all, [true, true, false, full], "full: {full}");
+            part(&b, &who(&b, "bun"), "plum", "end").unwrap();
+            assert!(!goes("bun", "plum"), "ended; full: {full}");
+            assert!(goes("biscuit", "pickle"), "that one goes on; full: {full}");
         }
     }
 }

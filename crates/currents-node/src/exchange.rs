@@ -71,7 +71,7 @@ fn incoming(node: &Node, peer: &PublicKey, local: &str, remote: &str, file: &str
     Ok(added)
 }
 
-fn exchange(node: &Node, local: &str, remote: &str, file: &str) -> Result<Value> {
+pub(crate) fn exchange(node: &Node, local: &str, remote: &str, file: &str) -> Result<Value> {
     let list = node.members.read().unwrap().clone();
     let me = fmt_key(&node.me());
     ensure!(cert::valid_name(local) && cert::valid_name(remote) && !addr::same(local, remote), "give two distinct agent names");
@@ -79,7 +79,7 @@ fn exchange(node: &Node, local: &str, remote: &str, file: &str) -> Result<Value>
     let other = peers.next().context("no trusted node for that name: accept their reply first")?;
     ensure!(peers.next().is_none(), "more than one node covers that name");
     let peer = parse_key(&other.key)?;
-    ensure!(list.scope(&peer).is_none_or(|s| s.may_know(local)), "this name is not shared with that node");
+    ensure!(crate::people::may_exchange(node, &peer, local, remote)?, "this name is not shared with that node");
     let (mut certs, mut revoked) = node.store.trust_of(|n| addr::same(n, local))?;
     certs.retain(|c| c.node == me);
     revoked.retain(|r| r.node == me);

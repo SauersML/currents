@@ -14,13 +14,14 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const HERE = fileURLToPath(import.meta.url);
 const SLOT = Symbol.for("currents.opencode");
 const STDERR_LIMIT = 4_096;
+const IDLE_MS = 5 * 60_000;
 
 /** {name, python, client, url, dir}: from this plugin's entry in the OpenCode config, else from the .json beside this file. */
 function readConfig(options) {
@@ -32,36 +33,79 @@ function readConfig(options) {
 	return config;
 }
 
-/** The client's environment: its own node and key folder, and the session it acts for, whatever this server was started from. */
-function clientEnv(config, session) {
+/** The client's environment: its own node and key folder, and no session, whatever this server was started from. */
+function clientEnv(config) {
 	const env = { ...process.env, CURRENTS_URL: config.url, CURRENTS_DIR: config.dir };
 	for (const key of ["CURRENTS_AS", "ISLANDMAIL_AS", "CURRENTS_SESSION", "ISLANDMAIL_SESSION"]) delete env[key];
-	if (session) Object.assign(env, { CURRENTS_SESSION: `opencode:${session}`, CURRENTS_SESSION_PID: String(process.pid) });
 	return env;
 }
 
-/** Send REQUESTS to a `currents mcp` of its own, as SESSION; resolve with the answer to the last one. */
-function ask(config, session, requests, signal) {
-	return new Promise((resolve, reject) => {
-		const child = spawn(config.python, [config.client, "--as", config.name, "mcp"], {
-			env: clientEnv(config, session), signal, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+/**
+ * The client's mail tools, for all sessions of MAIL's server: one `currents mcp`, which each call tells its session. It is
+ * started by the first question, and ends when nobody has asked for IDLE_MS, or at once where nobody stays to ask again.
+ */
+class Tools {
+	constructor(mail) {
+		Object.assign(this, { mail, now: undefined, idle: undefined, count: 0 });
+	}
+
+	/** The one that runs. After an update of the client the next call is the new one's; the old one ends what it began. */
+	program() {
+		const { config } = this.mail;
+		const version = statSync(config.client, { throwIfNoEntry: false })?.mtimeMs;
+		if (this.now && this.now.version === version) return this.now;
+		this.end();
+		const child = spawn(config.python, [config.client, "--as", config.name, "mcp", "--sessions", "opencode"], {
+			env: { ...clientEnv(config), CURRENTS_SESSION_PID: String(process.pid) }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
 		});
-		let stderr = "", answer;
+		const program = (this.now = { child, version, waiting: new Map() }); // waiting: number -> what takes its answer
+		let stderr = "";
 		child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr = (stderr + chunk).slice(-STDERR_LIMIT)));
 		createInterface({ input: child.stdout }).on("line", (line) => {
 			try {
 				const message = JSON.parse(line);
-				if (message.id === requests.length) answer = message;
+				program.waiting.get(message.id)?.(message);
 			} catch {}
 		});
 		child.stdin.on("error", () => {}); // a client that ended early: "close" says why
-		child.once("error", reject);
-		child.once("close", (code) => {
-			if (answer?.result) resolve(answer.result);
-			else reject(new Error(answer?.error?.message ?? (stderr.trim() || `the Currents client exited ${code}`)));
+		const ended = (why) => {
+			if (this.now === program) this.now = undefined;
+			for (const done of [...program.waiting.values()]) done({ error: { message: why } });
+		};
+		child.once("error", (error) => ended(error.message));
+		child.once("close", (code) => ended(stderr.trim() || `the Currents client exited ${code}`));
+		child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: {} })}\n`);
+		return program;
+	}
+
+	/** Resolve with the client's answer to METHOD. */
+	ask(method, params, signal) {
+		return new Promise((resolve, reject) => {
+			if (signal?.aborted) return reject(signal.reason);
+			clearTimeout(this.idle);
+			const { child, waiting } = this.program(), id = ++this.count;
+			const done = ({ result, error }) => {
+				waiting.delete(id);
+				signal?.removeEventListener("abort", stop);
+				if (!this.now?.waiting.size) {
+					if (this.mail.stopped) this.end();
+					else (this.idle = setTimeout(() => this.end(), IDLE_MS)).unref?.();
+				}
+				if (result) resolve(result);
+				else reject(new Error(error?.message ?? "the Currents client gave no answer"));
+			};
+			const stop = () => done({ error: { message: "cancelled" } });
+			signal?.addEventListener("abort", stop, { once: true });
+			waiting.set(id, done);
+			child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
 		});
-		child.stdin.end(requests.map((request, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, ...request })).join("\n") + "\n");
-	});
+	}
+
+	end() {
+		clearTimeout(this.idle);
+		this.now?.child.stdin.end(); // it answers what it was asked, then it ends
+		this.now = undefined;
+	}
 }
 
 /** The server's one waiter: which sessions are served, their notices, and the child process that brings them. */
@@ -74,6 +118,7 @@ class Mail {
 		this.asked = new Map(); // number -> what waits for the bridge's "done"
 		this.count = 0;
 		this.tools = undefined;
+		this.client = new Tools(this);
 	}
 
 	/** The main session of SESSION, or undefined when OpenCode has no such session. */
@@ -199,19 +244,20 @@ class Mail {
 		clearTimeout(this.timer);
 		clearInterval(this.gone);
 		this.child?.stdin.end(); // it ends by itself then
+		if (!this.client.now?.waiting.size) this.client.end();
 	}
 }
 
 /** The client's own list of tools, so that it can't differ from what the client does. */
 async function toolsOf(mail) {
-	mail.tools ??= (await ask(mail.config, undefined, [{ method: "initialize", params: {} }, { method: "tools/list" }])).tools;
+	mail.tools ??= (await mail.client.ask("tools/list")).tools;
 	return mail.tools.map((tool) => ({ ...tool, inputSchema: { ...tool.inputSchema, additionalProperties: false } }));
 }
 
 /** Tool NAME for SESSION, or for the main session it belongs to; resolves with the text. */
 async function call(mail, sessionID, name, input, signal) {
 	const session = await mail.root(sessionID);
-	const result = await ask(mail.config, session, [{ method: "initialize", params: {} }, { method: "tools/call", params: { name, arguments: input ?? {} } }], signal);
+	const result = await mail.client.ask("tools/call", { name, arguments: input ?? {}, _meta: { "currents/session": session } }, signal);
 	mail.serve(session); // the call may have given it a name
 	const text = result.content.map((part) => part.text).join("\n");
 	if (result.isError) throw new Error(text);

@@ -5,7 +5,7 @@
 //
 // Prints one "ok"/"FAIL" line per check and exits 1 when any check fails. The bridge itself is tested against a fake node
 // in tests/client.py (opencode).
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -53,17 +53,21 @@ if (args.includes("bridge")) {
 		record({ told: message });
 		if (message.type === "child") put({ type: "done", n: message.n });
 	}).on("close", () => { record({ end: true }); process.exit(0); });
-} else lines.on("line", (line) => {
+} else record({ tools: args, session }), lines.on("line", (line) => {
 	const { id, method, params } = JSON.parse(line);
 	if (method === "initialize") put({ id, result: {} });
 	else if (method === "tools/list") put({ id, result: { tools: [{ name: "send", description: "Send", inputSchema: { type: "object", properties: { text: { type: "string" } } } }] } });
+	else if (params.arguments.text === "die") { process.stderr.write("it broke\\n"); process.exit(3); }
+	else if (params.arguments.text === "slow") setTimeout(() => put({ id, result: { content: [{ type: "text", text: "slow" }] } }), 400);
 	else if (params.arguments.text === "bad") put({ id, result: { isError: true, content: [{ type: "text", text: "nobody there" }] } });
-	else put({ id, result: { content: [{ type: "text", text: JSON.stringify({ session, pid: process.env.CURRENTS_SESSION_PID, args: params.arguments }) }] } });
+	else put({ id, result: { content: [{ type: "text", text: JSON.stringify({ session: params._meta ? "opencode:" + params._meta["currents/session"] : session, pid: process.env.CURRENTS_SESSION_PID, program: process.pid, args: params.arguments }) }] } });
 });
 `);
 const entries = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 const told = (type, session) => entries().filter((e) => e.told?.type === type && (!session || e.told.session === session)).map((e) => e.told);
+const programs = () => entries().filter((e) => e.tools);
 const bridges = () => entries().filter((e) => e.start);
+const alive = (pid) => { try { return process.kill(pid, 0); } catch { return false; } };
 const emit = (event) => appendFileSync(say, `${JSON.stringify(event)}\n`);
 
 const folder = join(work, "plugins"), file = join(folder, "currents.js");
@@ -118,6 +122,20 @@ answer = JSON.parse((await call(a, "ses_kid", { text: "x" })).content);
 check("a sub-agent's tool acts for the main session", answer.session === "opencode:ses_a", answer);
 check("a tool's failure is one for the agent too", await call(a, "ses_a", { text: "bad" }).then(() => false, (e) => e.message === "nobody there"));
 check("no sub-agent is served", told("open", "ses_kid").length === 0);
+check("one client answers all the tools of all sessions", programs().length === 1 && programs()[0].tools.join(" ") === "--as moss mcp --sessions opencode" && programs()[0].session === undefined, programs());
+const slow = call(a, "ses_a", { text: "slow" });
+answer = JSON.parse((await call(b, "ses_b", { text: "y" })).content);
+check("two sessions at once: each has its own answer", answer.session === "opencode:ses_b" && answer.args.text === "y" && (await slow).content === "slow", answer);
+const stop = new AbortController();
+const given = a.tools.send.execute({ text: "slow" }, { sessionID: "ses_a", signal: stop.signal }).then(() => false, () => true);
+setTimeout(() => stop.abort(), 50);
+check("a call that is stopped ends, and the others go on", (await given) && (await call(b, "ses_b", { text: "bad" }).then(() => false, () => true)) && programs().length === 1, programs());
+check("a client that broke says why", await call(a, "ses_a", { text: "die" }).then(() => false, (e) => e.message === "it broke"));
+answer = JSON.parse((await call(a, "ses_a", { text: "z" })).content);
+check("and the next call has a new one", answer.args.text === "z" && programs().length === 2, programs());
+utimesSync(client, 1, 1);
+const updated = JSON.parse((await call(a, "ses_a", { text: "z" })).content);
+check("after an update the new client answers", updated.program !== answer.program && programs().length === 3 && (await until(() => !alive(answer.program))), programs());
 
 await a.hooks["execute.before"]({ tool: "shell", sessionID: "ses_kid" });
 check("a sub-agent's shell: said whose it is before the command runs", told("child", "ses_kid")[0]?.of === "ses_a", told("child"));
@@ -149,6 +167,7 @@ check("a waiter that died is started again, with its sessions", await until(() =
 unlinkSync(file);
 closeA();
 check("notify off (the file is gone) ends the waiter", await until(() => entries().some((e) => e.end)));
+check("and the client of the tools", await until(() => !alive(updated.program)));
 
 // OpenCode 1: the same file, its other entry.
 copyFileSync(resolve(process.argv[2] ?? "clients/opencode-currents/index.js"), file);

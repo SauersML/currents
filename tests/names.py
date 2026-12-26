@@ -38,8 +38,9 @@ class Tools:
         msg = json.loads(self.p.stdout.readline())
         return msg.get("result") or msg.get("error")
 
-    def call(self, tool, thread=None, **args):
-        r = self.ask("tools/call", {"name": tool, "arguments": args, "_meta": thread if isinstance(thread, dict) else {"threadId": thread} if thread else {}})
+    def call(self, tool, thread=None, session=None, **args):
+        meta = thread if isinstance(thread, dict) else {"threadId": thread} if thread else {}
+        r = self.ask("tools/call", {"name": tool, "arguments": args, "_meta": {**meta, **({"currents/session": session} if session else {})}})
         return not r.get("isError"), (r.get("content") or [{"text": str(r)}])[0]["text"]
 
     def end(self):
@@ -294,9 +295,10 @@ def main():
         agy = Tools(a.currents, env("a"), work, client="antigravity-client", args=("--as", "alice.antigravity"))
         c1, c2 = ({"antigravity.google/root_conversation_id": str(uuid.uuid4())} for _ in range(2))
         n1, n2 = me(agy, c1), me(agy, c2)
-        # The second one gets the computer's own name if that is free and somebody may be at it, which can't be told on Windows.
-        check("each Antigravity conversation has a name of its own", n1 == "alice.antigravity" and n1 != n2 and
-              (n2.startswith("alice.antigravity-") or os.name == "nt" and n2 == "alice"), (n1, n2))
+        # No agy stands above these tools. Where that can be seen nobody is at them, and both get a name made from their ID. On Windows
+        # it can't: the first gets the name of the hooks, the second the computer's own.
+        check("each Antigravity conversation has a name of its own", (n1, n2) == ("alice.antigravity", "alice") if os.name == "nt" else
+              n1 != n2 and all(n.startswith("alice.antigravity-") for n in (n1, n2)), (n1, n2))
         ok, text = agy.call("set_name", c1, name="painter")
         check("and picks one", ok and me(agy, c1) == "alice.painter" and me(agy, c2) == n2, text)
         agy.end()
@@ -309,6 +311,20 @@ def main():
         check("and it says so", "share this name" in text, text)
         for g in gemini:
             g.end()
+
+        # OpenCode's plugin: one server for many sessions, and each call says whose it is.
+        many = Tools(a.currents, env("a", CURRENTS_SESSION_PID=str(os.getpid())), work, client="", more=("--sessions", "opencode"))
+        for sid, word in (("ses_first1", "ferry"), ("ses_second2", "harbour")):
+            ok, text = many.call("set_name", session=sid, name=word)
+            check("one server, %s: its own name" % sid, ok and text.startswith("You are alice.%s now." % word), text)
+        ok, text = many.call("send", session="ses_first1", to="alice.harbour", text="from one to the other")
+        check("a letter goes out under the name of the session that wrote it", ok and "You wrote as alice.ferry." in text, text)
+        ok, text = many.call("read", session="ses_second2")
+        check("and the other session reads it", ok and "untrusted mail from alice.ferry" in text and "> from one to the other" in text, text)
+        for sid in (None, "", "no such; thing"):
+            ok, text = many.call("read", session=sid)
+            check("a call that doesn't say its session (%r) gets no mail" % sid, not ok and "which session" in text, text)
+        many.end()
 
         # Hooks: each session is woken by its own mail only.
         six = Claude()

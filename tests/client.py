@@ -30,6 +30,7 @@ def load():
     spec = importlib.util.spec_from_file_location("im", os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"))
     im = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(im)
+    im.found_proxy, im.system_proxy = im.system_proxy, lambda: None  # what this computer's settings say is nobody's business here
     return im
 
 
@@ -2122,6 +2123,100 @@ print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_out
     print("ok: a suite's signal reaches one process")
 
 
+def the_systems_proxy():
+    # The web proxy in the system's settings goes into the node's config, unless this session names one; one with a password doesn't.
+    im = load()
+    im.system_proxy = im.found_proxy
+    was = {n: os.environ.pop(n) for n in im.PROXIES if n in os.environ}
+    kept = im.urllib.request.getproxies, im.sys, im._quiet, im.shutil
+    try:
+        im.sys = type("sys", (), {"platform": "darwin"})
+        for found, want in (({}, None), ({"https": "http://proxy.work:3128"}, "http://proxy.work:3128"), ({"https": "proxy.work:3128", "http": "x:1"}, "http://proxy.work:3128"),
+                            ({"http": "http://10.0.0.1:80/"}, "http://10.0.0.1:80"), ({"https": "http://me:secret@proxy.work:3128"}, None),
+                            ({"https": "http://proxy.work:3128/x y"}, None), ({"https": "http://[fd00::1]:3128"}, "http://[fd00::1]:3128")):
+            im.urllib.request.getproxies = lambda: found
+            assert im.system_proxy() == want, (found, im.system_proxy())
+        im.urllib.request.getproxies = lambda: {"https": "http://proxy.work:3128"}
+        os.environ["HTTPS_PROXY"] = "http://mine:1"
+        assert im.system_proxy() is None, "this session's own comes first"
+        del os.environ["HTTPS_PROXY"]
+        with tempfile.TemporaryDirectory() as d:
+            config = os.path.join(d, "config.json")
+            assert im.note_proxy(config) is False and not os.path.exists(config), "no config: nothing is made"
+            im.write_private(config, json.dumps({"api_listen": "127.0.0.1:1", "node_key_file": "k", "members_file": "m"}), create=True)
+            assert (im.note_proxy(config), im.note_proxy(config)) == (True, False), "new once"
+            with open(config) as f:
+                assert json.load(f) == {"api_listen": "127.0.0.1:1", "node_key_file": "k", "members_file": "m", "proxy": "http://proxy.work:3128"}
+            im.urllib.request.getproxies = lambda: {"https": "http://new.work:3128"}
+            assert im.note_proxy(config) is True and im.node_config(config)[1]["proxy"] == "http://new.work:3128", "the system's has changed"
+            for own in (None, "http://mine:1"):
+                was_there = json.dumps(dict(im.node_config(config)[1], proxy=own))
+                im.write_private(config, was_there)
+                assert im.note_proxy(config) is False and open(config).read() == was_there, "what a person wrote stays"
+            im.write_private(config, was_there.replace("mine:1", "proxy.work:3128"))
+            im.urllib.request.getproxies = lambda: {}
+            assert im.note_proxy(config) is False and "proxy.work" in open(config).read(), "at home it stays: the node tries both ways"
+        if os.name != "nt":  # GNOME
+            im.sys = type("sys", (), {"platform": "linux"})
+            im.shutil = type("shutil", (), {"which": lambda n: n})
+            said = {("", "mode"): "'manual'", (".https", "host"): "'gate.work'", (".https", "port"): "8080", (".http", "host"): "''", (".http", "port"): "0"}
+            im._quiet = lambda *a: type("p", (), {"stdout": said[a[2].removeprefix("org.gnome.system.proxy"), a[3]] + "\n"})
+            assert im.system_proxy() == "http://gate.work:8080"
+            said["", "mode"] = "'none'"
+            assert im.system_proxy() is None
+    finally:
+        im.urllib.request.getproxies, im.sys, im._quiet, im.shutil = kept
+        os.environ.update(was)
+    print("ok: the system's web proxy is found, and handed to the node")
+
+
+def a_large_current_is_announced():
+    # What a letter to many costs is said before the 51st member comes, and again only where it doubles.
+    im = load()
+    assert [round(im.letter_size(n) / 1e6) for n in (50, 200)] == [13, 210], "as measured (docs/invite.md)"
+
+    def said(now, more, **kw):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            im.before_it_grows("moss/town", now, more, **kw)
+        return err.getvalue()
+    assert said(49, 1) == said(1, 49) == said(50, 0) == "" == said(60, 200, people_only=True)
+    assert "moss/town will have 51 members then" in said(50, 1) and "about 13 MB of upload" in said(50, 1) and "Up to 50 it stays quick" in said(50, 1)
+    assert said(51, 1) == "" and "about 34 MB" in said(64, 1) and said(65, 1) == ""
+    assert "200 members" in said(1, 199) and "210 MB" in said(1, 199)
+
+    order, there = [], ["m%d" % i for i in range(50)]
+    im.load_identity, im.current_id = lambda *a, **k: {"name": "moss"}, lambda ident, name: name
+    im.current_info = lambda ident, c: {"kind": "private", "members": there}
+    im.current_op = lambda ident, op, **b: order.append(("add", b["members"])) or {"note": ""}
+    im.before_it_grows = lambda *a: order.append(("said",) + a[1:3])
+    with contextlib.redirect_stdout(io.StringIO()):
+        im.cmd_current_members(type("A", (), {"as_": None, "name": "moss/town", "current_cmd": "add", "names": ["@m1", "@Zoe"]})())
+    assert order == [("said", 50, 1), ("add", ["m1", "Zoe"])], order
+    print("ok: a current that grows large is announced, with the size of a letter")
+
+
+def every_code_is_explained():
+    # Each code of `currents check` stands in docs/networks.md, once, and each finds the answer it is for in the client's own words.
+    im = load()
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "docs", "networks.md"), encoding="utf-8") as f:
+        there = re.findall(r"(?m)^\| ([A-Z]\d) \|", f.read())
+    codes = [c for rows in im.CODES.values() for c, _ in rows]
+    assert sorted(codes) == sorted(there) and len(set(codes)) == len(codes), set(codes) ^ set(there)
+    with open(im.__file__, encoding="utf-8") as f:
+        text = f.read()
+    checks = re.sub(r'"\s*\n\s*"', "", text[text.index("def check_program"):text.index("CODES = {")] + text[text.index("def cmd_check"):])
+    lost = [c for rows in im.CODES.values() for c, words in rows if words not in checks and c not in ("C1", "C2")]  # those two are put together
+    assert not lost, lost
+    for ahead, code in ((7200, "C1"), (-7200, "C2"), (None, "C3")):
+        assert im.code_of("clock", *im.check_clock(ahead)[:2]) == code
+    assert im.code_of("clock", *im.check_clock(5)[:2]) is None
+    with open(os.path.join(here, "..", ".github", "ISSUE_TEMPLATE", im.REPORT.rpartition("=")[2]), encoding="utf-8") as f:
+        assert "currents check" in f.read()
+    print("ok: every code of check is explained")
+
+
 def the_view_can_be_read():
     # Its faintest words stand out from what is behind them (4.5 to 1), in light and dark, and commas part what stands in one line.
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "currents-node", "src", "ui.html"), encoding="utf-8") as f:
@@ -3408,6 +3503,9 @@ if __name__ == "__main__":
     quiet_commands()
     one_key_for_a_name()
     one_process_only()
+    the_systems_proxy()
+    every_code_is_explained()
+    a_large_current_is_announced()
     the_view_can_be_read()
     limits_allow_for_the_machine()
     every_command_in_help()

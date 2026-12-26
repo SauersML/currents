@@ -194,6 +194,11 @@ Currents protects mail from the host it runs on](../README.md#security).
   within seconds, and each node passes it on to nodes that were off. Your own copy is served too, so even a node that
   has not fetched it yet will. If something went to the wrong readers, treat it as read, and change a password or key
   that was in it.
+- **Whose certificate a relay may have.** One from the list that is built into the program, as in browsers; and one from an
+  issuer that your computer's system trusts, as companies have that open every TLS connection in their network. Only the
+  connection to a relay takes the second kind, and only where the built-in list doesn't know the issuer; a wrong name or an
+  expired date is refused. Such a company sees what a relay sees, below, and no letter. `currents check` says when it is so.
+  `"system_certificates": false` in the node's config refuses it.
 - **What a relay sees.** A node with other nodes on its trust file uses iroh's public relays unless told otherwise. A
   relay sees the computer's IP address, the node's public key, when it is connected, and with which other node keys it
   exchanges how much and when, as long as they have no direct way to each other. It sees no text, names or trust file:

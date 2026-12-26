@@ -648,6 +648,8 @@ try {
     & $clear  # nothing stays of a program that doesn't run
     Copy-Item (Join-Path $tmp "requirements.txt") $Share -Force
     Copy-Item (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py") -Force
+    # `currents update` checks the next release's installer with it before that runs.
+    [IO.File]::WriteAllText((Join-Path $Share "check_release.py"), $CheckRelease)
     if ($sums.ContainsKey($pi)) { Copy-Item (Join-Path $tmp $pi) $Share -Force }
     if ($sums.ContainsKey($opencode)) {  # OpenCode takes a plugin as a folder
         $folder = Join-Path $Share "opencode-currents"

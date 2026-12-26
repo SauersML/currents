@@ -95,7 +95,7 @@ moment within 14 seconds. Memory on macOS and Windows was not measured.
 
 What costs is a letter to a large current: the inviting computer sends about 13 MB for one letter to 50 members and about
 210 MB for one to 200. On a line with 20 Mbit/s of upload that would be, by calculation, a minute and a half. So have
-conversations in currents of up to about 50, and let many people find each other in one for that only (`--people-only`).
+conversations in currents of up to about 50 (`currents` says so before the 51st comes in, with the size of a letter), and let many people find each other in one for that only (`--people-only`).
 
 1. Start there, on macOS or Linux. This also starts the node again after a restart:
 

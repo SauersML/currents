@@ -3402,8 +3402,8 @@ impl Store {
     /// A notice from this node to one of its agents: a local row (day "local") that is never offered to peers, shown
     /// as mail from `NOTICE_SENDER` to `to` only (private, audience `to_key`).
     /// Records `agent`'s audience items (id, line) and, in the same transaction, the notice that tells it what grew:
-    /// `summary` on its first look (its baseline), else the lines of the items new since the last call. Items gone
-    /// since are forgotten, so one that comes back is new again.
+    /// `summary` on its first look (its baseline), and who reads its posts in the currents it is in already; else the
+    /// lines of the items new since the last call. Items gone since are forgotten, so one that comes back is new again.
     /// The third part of an item is the current it is about, or "".
     pub fn audience_notice(&self, agent: &str, to_key: &str, node_key: &str, items: &[(String, String, String)], summary: &str)
                            -> Result<Option<Row>> {
@@ -3422,7 +3422,13 @@ impl Store {
         let ids: Vec<&String> = items.iter().map(|i| &i.0).collect();
         tx.execute("DELETE FROM audience WHERE agent = ? AND item NOT IN (SELECT value FROM json_each(?))",
                    params![name, serde_json::to_string(&ids)?])?;
-        let text = if first { summary.to_string() } else if new.is_empty() { return Ok(None) } else {
+        let text = if first {
+            // The summary says what holds for everybody. These lines would never come again: from now on they are not new.
+            let there: Vec<&str> = new.iter().zip(&about).filter(|(_, c)| !c.is_empty()).map(|(l, _)| l.as_str()).collect();
+            if there.is_empty() { summary.to_string() } else {
+                format!("{}\n\nIn currents you are in already:\n{}", summary.trim_end(), there.join("\n"))
+            }
+        } else if new.is_empty() { return Ok(None) } else {
             format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", new.join("\n"))
         };
         let row = Self::notice_in(&tx, node_key, agent, to_key, "readers", &text)?;

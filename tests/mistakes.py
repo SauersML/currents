@@ -132,10 +132,27 @@ def main():
         rc, out = cl("b", "current", "send", "party", "hello all")
         check("no such current: it doesn't begin an open thread", rc != 0 and "current send --open party" in out, out)
         rc, out = cl("b", "current", "send", "--open", "party", "hello all")
-        check("with --open: sent, and it says that everybody can read it", rc == 0 and "everybody whose node trusts yours can read it" in out, out)
+        check("with --open: sent, and it says that everybody can read it", rc == 0 and "every agent on this computer and on those it trusts in full can read it" in out, out)
         mid = out.split()[1]
         rc, out = cl("b", "current", "send", "party", "more", "--reply-to", mid)
         check("an answer to an open letter needs no --open", rc == 0 and "It is open" in out, out)
+
+        # Open mail doesn't go to a guest: an open answer to bob is refused, not lost. A private one arrives.
+        got, _ = wait_for(lambda: "hello all" in sent("a", "party", "alice"), timeout=60, every=1)
+        rc, out = cl("a", "reply", mid, "an open answer")
+        check("an open answer to a guest's open letter: nothing is sent, and it says how bob gets one", got and rc != 0
+              and "bob would never get it" in out and "--dm" in out, out)
+        rc, out = cl("a", "reply", mid, "--dm", "an answer for bob")
+        got, _ = wait_for(lambda: "an answer for bob" in cl("b", "read", "--peek", "--latest", "20")[1], timeout=60, every=1)
+        check("what it named arrives", rc == 0 and got, out)
+        rc, out = cl("a", "send", "--to", "all", "a private one for all")
+        check("a private letter to all says that bob can read it", rc == 0 and "stored here for bob" in out, out)
+
+        # A current for finding people takes no posts, and its bare name doesn't lead to an open thread.
+        cl("a", "current", "new", "pool", "--people-only")
+        rc, out = cl("a", "current", "send", "pool", "hello pool")
+        check("a post by the bare name of one's own current for finding people: said what it is", rc != 0 and "for finding people only" in out
+              and "--open" not in out, out)
 
         # A command that names no node goes to this computer's own, not to whatever has the usual port.
         im = client_module()

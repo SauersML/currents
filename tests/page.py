@@ -811,6 +811,8 @@ def files(chrome, work, letters):
             check("  of the page in it there is the text, and nothing else", all(x in got[0] for x in ("beans", "[a rose]", "the garden (https://garden.example/)", "or not"))
                   and "reached" not in got[0] and got[1:] == ["class div h3 p table tbody td tr", 0], got)
             check("  and its sender does not learn that somebody opened it", not asked, asked)
+            room = "(() => { const t = document.querySelector('.reader .page').firstElementChild, a = t.getBoundingClientRect(), b = document.querySelector('.reader .sheet').getBoundingClientRect(); return a.left - b.left; })()"
+            check("  its text does not touch the edge", chrome.js(room) >= 14, chrome.js(room))
             chrome.click("document.querySelector('.reader .hbar button')")
             check("  Source shows its source", chrome.until("(document.querySelector('.reader .src') || { innerText: '' }).innerText.includes('<h1')"))
             chrome.click("document.querySelector('.reader .hbar button')")

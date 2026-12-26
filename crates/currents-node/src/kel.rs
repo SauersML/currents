@@ -554,6 +554,7 @@ impl Node {
             let Some(era) = s.era(&seed.public()) else { continue };
             let Some((t, _)) = era.until else { continue };
             let until = t.saturating_add(self.relay_ms());
+            if until <= currents_core::now_millis().max(0) as u64 { continue } // `retired_seeds` has deleted it
             if let Err(e) = retire(&dir, &name, &seed, until as i64) {
                 tracing::warn!("{name}: keeping its replaced key for opening: {e:#}");
             }
@@ -826,6 +827,25 @@ mod tests {
             e.sign(ROLE_PRIOR, &kp(c));
         }
         e
+    }
+
+    /// A key that was replaced longer ago than it is kept for is not written down again.
+    #[test]
+    fn a_key_replaced_long_ago_is_not_kept_again() {
+        let (mut node, alice, _node_b, _list, _rx) = setup();
+        let dir = std::env::temp_dir().join(format!("currents-retired-{}", b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir).unwrap();
+        node.opts.data_dir = Some(dir.clone());
+        let (r1, k1, r2, day) = (Seed::generate(), Seed::generate(), Seed::generate(), 86_400_000);
+        let mut icp = Event::inception(node.network_id().unwrap(), "a.alice", "agent:alice@t", &KeyPair::ed25519(alice.clone()).spec(),
+                                       commitment(&KeyPair::ed25519(r1.clone()).spec()), Witnesses::default(), now() - 40 * day).unwrap();
+        icp.sign(ROLE_KEY, &KeyPair::ed25519(alice.clone()));
+        node.take_kel(&icp.encode(), true).unwrap();
+        hold(&node, "a.alice", &k1);
+        node.take_kel(&rotate(&icp, Some(&alice), &r1, &k1, &r2, Witnesses::default(), now() - 30 * day).encode(), true).unwrap();
+        node.kel_duties();
+        assert_eq!(std::fs::read_dir(dir.join(RETIRED_DIR)).map_or(0, |d| d.count()), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

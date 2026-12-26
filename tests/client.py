@@ -3630,6 +3630,8 @@ argv, how = sys.argv[1:], json.load(open(os.path.join(os.path.dirname(os.path.ab
 if argv == ["--version"]:
     print(how["version"])
     sys.exit(0)
+if how["version"].startswith(("1.0.", "1.1.7")) and "--output-format" in argv:
+    sys.exit("flags provided but not defined: -output-format")
 got = None
 if "--input-format" in argv and not how.get("deaf"):
     got = sys.stdin.buffer.read().decode("ascii")
@@ -3690,9 +3692,10 @@ STREAM = ["--input-format", "stream-json", "--output-format", "stream-json"]
 
 def only_our_line(im, run, ids):
     # RUN of agy got our line as its argument, which names exactly the letters IDS, and nothing on stdin.
-    line = run["argv"][-1]
+    at = run["argv"].index("-p")
+    line = run["argv"][at + 1]
     batch = re.search(r": .* read --batch ([0-9a-f]{16})$", line)
-    assert run["argv"][-2] == "-p" and run["stdin"] is None and batch and " for t.alice" in line, run
+    assert run["argv"][at + 2:] in ([], ["--output-format", "stream-json"]) and run["stdin"] is None and batch and " for t.alice" in line, run
     assert not re.search(r'[&|<>^%!"()\n]', line) and "calc" not in line, line
     with open(im.batch_path("t.alice", batch.group(1))) as f:
         assert json.load(f) == ids
@@ -3705,10 +3708,10 @@ def agy_through_cmd():
     evil = 'hi" & calc.exe & echo %PATH% ^| more > x !a!'
     with fake_agy(im) as push:
         begin = ["--conversation", push.target["id"], "--model", "m"]
-        for program, version in ((r"C:\npm\agy.cmd", "1.6.4"), (r"C:\npm\AGY.BAT", "1.6.4"), (AGY, "1.1.14"), (AGY, "1.0.20"), (AGY, ""),
+        for program, version in ((r"C:\npm\agy.cmd", "1.6.4"), (r"C:\npm\AGY.BAT", "1.6.4"), (AGY, "1.1.14"), (AGY, "1.1.7"), (AGY, "1.0.20"), (AGY, ""),
                                  (AGY, "unknown"), (AGY, "node 18.2.0")):
             got, runs = push(program, evil, version=version)
-            assert got is True and len(runs) == 1 and runs[0]["argv"][:4] == begin and len(runs[0]["argv"]) == 6, (program, version, got, runs)
+            assert got is True and len(runs) == 1 and runs[0]["argv"][:4] == begin and len(runs[0]["argv"]) == (6 if version in ("1.1.7", "1.0.20") else 8), (program, version, got, runs)
             only_our_line(im, runs[0], ["aaaa1110"])
         im.program_on_path = lambda name, **k: "agy.cmd"
         for wake in (None, evil):
@@ -3729,7 +3732,7 @@ def agy_by_stdin():
     evil = 'hi" & calc.exe \u00e9\u2028 \U0001f600'
     with fake_agy(im) as push:
         conversation = push.target["id"]
-        for version in ("1.6.4", "1.1.15", "2.0.0", "agy version 1.10.0"):
+        for version in ("1.6.4", "1.1.15", "2.0.0", "agy version 1.10.0", "1.6.5-rc.1"):
             got, runs = push(AGY, evil, "second", version=version)
             assert got is True and len(runs) == 1, (got, runs)
             assert runs[0]["argv"] == ["--conversation", conversation, "--model", "m"] + STREAM, runs
@@ -3754,14 +3757,40 @@ def agy_by_stdin():
                           (dict(say=result(status="ERROR", response="half", error="cut off")), None), (dict(say=result(status="CANCELED")), None)):
             got, runs = push(AGY, "hello", **how)
             assert len(runs) == 1 and (got is True if want is None else isinstance(got, im.Fail) and want in str(got)), (how, got)
-        # Stopped when it takes too long: the turn ran if it says so. One that never reads holds nothing up.
+        # Stopped when it takes too long: not delivered. One that never reads holds nothing up.
         im.AGY_TURN = 3
-        step = {"event": "step_update", "step_update": {"conversation_id": conversation}}
-        assert push(AGY, "hello", say=[step], sleep=60)[0] is True
         began = time.time()
         got = push(AGY, *["\U0001f600" * 8000] * 3, say=[], sleep=60, deaf=True)[0]
         assert isinstance(got, im.Fail) and time.time() - began < 30, (got, time.time() - began)
     print("ok: agy gets the letters on its stdin, none of their words as an argument, and its result is judged")
+
+
+def our_line_is_judged():
+    """A turn that got our line counts only if agy says that it ran in this conversation: not one that was stopped, ended in an
+    error or began another conversation."""
+    im = load()
+    with fake_agy(im) as push:
+        conversation = push.target["id"]
+        begun = lambda c: {"event": "init", "conversation_id": c}
+        result = lambda **r: {"event": "result", "result": dict({"conversation_id": conversation}, **r)}
+        step = {"event": "step_update", "step_update": {"conversation_id": conversation}}
+        good = [begun(conversation), step, result(status="SUCCESS", response="ok")]
+        for program, version, plain in ((AGY, "1.6.4", True), (AGY, "1.1.14", False), (AGY, "1.1.8", False), ("agy.cmd", "1.6.4", False), (AGY, "odd", False)):
+            for how, want in ((dict(say=good), None), (dict(say=[begun("another"), result(conversation_id="another", status="SUCCESS")]), "began another"),
+                              (dict(say=[begun("another")], exit=1), "began another"),
+                              (dict(say=[begun(conversation), result(status="ERROR", error="no quota")]), "no quota"),
+                              (dict(say=[]), "it gave no result"), (dict(say=good, exit=3, err="cut off"), "exited 3: cut off")):
+                got, runs = push(program, "hello", version=version, plain=plain, **how)
+                only_our_line(im, runs[0], ["aaaa1110"])
+                assert got is True if want is None else isinstance(got, im.Fail) and want in str(got), (program, version, how, got)
+        for how, want in ((dict(say=["done"]), True), (dict(say=[]), "it gave no result")):  # before 1.1.8: no events
+            got = push(AGY, "hello", version="1.1.7", **how)[0]
+            assert got is True if want is True else want in str(got), (how, got)
+        im.AGY_TURN = 2
+        for version, plain in (("1.6.4", True), ("1.6.4", False), ("1.1.7", False)):
+            got = push(AGY, "hello", version=version, plain=plain, say=[begun(conversation), step], sleep=60)[0]
+            assert isinstance(got, im.Fail) and "stopped" in str(got), (version, plain, got)
+    print("ok: a turn with our line counts only if agy says that it ran in this conversation")
 
 
 def agy_only_from_path():
@@ -3883,7 +3912,8 @@ def words_for_cmd():
     im.agy_open = lambda conversation: False
     im.codex_program = lambda target: codex
     im.subprocess.run = lambda args, **k: ran.append(args) or subprocess.CompletedProcess(args, 0, b"", b"")
-    im.agy_run = lambda args, line=None: ran.append(args) or (0, {}, "")
+    im.agy_run = lambda args, line=None: ran.append(args) or (0, {"result": {"result": {"status": "SUCCESS"}}}, True, "")
+    im.agy_version = lambda agy: (1, 6, 4)
 
     def refused(push, wake="[Currents] 1 new message", id=conversation, args=()):
         del ran[:]
@@ -3978,9 +4008,7 @@ def push_that_fails():
         assert pauses[:4] == [1, 2, 4, 8] and max(pauses) == pauses[13] == 900 and pauses[14:] == [0, 1], pauses
         got = run(target, *[no() for _ in range(9)], False, True)
         assert got[10][0] - got[9][0] <= 60 and got[10][3][0] is True and got[10][1], "open in a session: looked at again within a minute"
-        gone = no()
-        gone.gone = True
-        assert all(text for _, text, _, _ in run(target, gone, gone, gone, gone, gone)), "a conversation that is gone gets no line of ours"
+        run(target, *[no() for _ in range(5)])
         assert im.wake_state("antigravity:x", "t.alice", {"names": {}, "sessions": {}})[0] is False
         im.attached_targets = lambda: {"t.alice": dict(target, id="another-conversation")}
         assert im.wake_state("antigravity:x", "t.alice", {"names": {}, "sessions": {}})[0] is True, "attached to another since"
@@ -4012,6 +4040,7 @@ if __name__ == "__main__":
     codex_queue()
     agy_through_cmd()
     agy_by_stdin()
+    our_line_is_judged()
     agy_only_from_path()
     agy_presence_lock()
     words_for_cmd()

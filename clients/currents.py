@@ -8646,19 +8646,19 @@ def push_wake(ident, msgs, target):
 AGY_TURN = 7200  # seconds a headless turn may take
 
 
-def agy_reads_stdin(agy):
-    # Whether this agy takes prompts as JSON lines on stdin: since 1.1.15, by its changelog. No if it doesn't say its version.
+def agy_version(agy):
+    # (1, 6, 4), or None if it doesn't say.
     try:
         r = subprocess.run([agy, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
     except (OSError, subprocess.SubprocessError):
-        return False
-    m = re.fullmatch(rb"(?:agy )?(?:version )?v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})", r.stdout.strip())
-    return bool(m) and not r.returncode and tuple(map(int, m.groups())) >= (1, 1, 15)
+        return None
+    m = re.fullmatch(rb"(?:agy )?(?:version )?v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:[-+][0-9A-Za-z.+-]*)?", r.stdout.strip())
+    return tuple(map(int, m.groups())) if m and not r.returncode else None
 
 
 def agy_run(argv, line=None):
     # Runs agy with LINE on its stdin: (its exit code, None if it was stopped after AGY_TURN; its JSON events that say how the turn
-    # went; the end of its stderr). Its output goes into unnamed files, not pipes: neither a full pipe nor a program that the turn
+    # went; whether it printed anything; the end of its stderr). Its output goes into unnamed files, not pipes: neither a full pipe nor a program that the turn
     # left running holds this up. A thread writes the line, as an agy that doesn't read must not hold it up either.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL if line is None else subprocess.PIPE, stdout=out, stderr=err)
@@ -8681,14 +8681,14 @@ def agy_run(argv, line=None):
                 p.wait()
         events = {}
         out.seek(0)
-        for raw in out if line is not None else ():
+        for raw in out:
             try:
                 event = json.loads(raw)
                 events[event["event"]] = event
             except (ValueError, KeyError, TypeError):
                 pass
         err.seek(max(0, err.seek(0, os.SEEK_END) - 4000))
-        return code, events, _one_line(err.read().decode(errors="replace"))[-300:]
+        return code, events, out.tell() > 0, _one_line(err.read().decode(errors="replace"))[-300:]
 
 
 def agy_open(conversation, windows=os.name == "nt"):
@@ -8732,33 +8732,35 @@ def antigravity_push(target, text, wake=None):
     agy = program_on_path("agy")
     if not agy:
         raise Fail("agy is not on PATH")
-    argv = [agy, "--conversation", target["id"]] + target.get("args", [])
-    if text is None or through_cmd(agy) or not agy_reads_stdin(agy):
+    argv, line, version = [agy, "--conversation", target["id"]] + target.get("args", []), None, agy_version(agy)
+    says = ["--output-format", "stream-json"]  # its events say how the turn went: since 1.1.8, by its changelog
+    if text is not None and not through_cmd(agy) and version and version >= (1, 1, 15):
+        argv += ["--input-format", "stream-json"] + says
+        line = json.dumps({"event": "user", "message": {"content": text}}).encode() + b"\n"
+    else:
         # An argument: other users see it in the list of processes, Windows takes 32767 characters in all, and cmd.exe acts on
         # some of them. So our line, without a word of a sender.
         if not wake or not re.fullmatch(r"[A-Za-z0-9_ .:/\\=,+~;\[\]-]+" if through_cmd(agy) else r"[\w .:/\\=,+~;\[\]-]+", wake):
             raise Fail("refusing to give the text of mail to %s as an argument" % agy)
         for_cmd(agy, target)
-        code, _, said = agy_run(argv + ["-p", wake])
-        if code:
-            raise Fail("agy exited %d: %s" % (code, said))
-        return True  # also when it was stopped: the turn ran
-    line = json.dumps({"event": "user", "message": {"content": text}}).encode() + b"\n"
-    code, events, said = agy_run(argv + ["--input-format", "stream-json", "--output-format", "stream-json"], line)
+        if version and version < (1, 1, 8):
+            says = []
+        argv += ["-p", wake] + says
+    code, events, printed, said = agy_run(argv, line)
     result = (events.get("result") or {}).get("result")
     result = result if isinstance(result, dict) else {}
-    if code:
-        raise Fail("agy exited %d: %s" % (code, said or _one_line(result.get("error") or "")[-300:]))
     began = (events.get("init") or {}).get("conversation_id") or result.get("conversation_id")
     if began and began != target["id"]:  # before 1.5.20, for an id it doesn't know
-        gone = Fail("agy has no conversation %s and began another" % target["id"])
-        gone.gone = True  # our line would go into another new one, and nothing would say so
-        raise gone
-    if code is None and "step_update" in events:
-        return True  # stopped, but the turn ran
+        raise Fail("agy has no conversation %s and began another" % target["id"])
+    if code is None:
+        raise Fail("agy was stopped, as its turn had not ended after %d minutes" % (AGY_TURN // 60))
+    why = _one_line(result.get("error") or "")[-300:]
+    if code:
+        raise Fail("agy exited %d: %s" % (code, said or why))
     # An error after an answer: the model had the text (and before 1.5.13 it says ERROR after a request that it repeated).
-    if not result or result.get("status") == "ERROR" and not result.get("response"):
-        raise Fail("agy began no turn: %s" % (_one_line(result.get("error") or "")[-300:] or said or "it gave no result"))
+    # An agy without events has at least to have answered something.
+    if (not result or result.get("status") == "ERROR" and not result.get("response")) if says else not printed:
+        raise Fail("agy began no turn: %s" % (why or said or "it gave no result"))
     return True
 
 
@@ -9256,7 +9258,7 @@ def cmd_notify_push(a):
                 notify_log("%s: push to %s %s: %s" % (name, target["harness"], target["id"], e))
                 failed += 1
                 if failed >= PUSH_TRIES:
-                    plain = target["harness"] == "antigravity" and not getattr(e, "gone", False)
+                    plain = target["harness"] == "antigravity"
                     push_failing(name, target, failed, str(e))
             notify_unclaim(claims)
             until = time.time() + delay

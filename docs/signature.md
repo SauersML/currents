@@ -10,8 +10,8 @@ installer again. You see
 signature is right: built by SauersML/currents from v0.5.4
 ```
 
-or a line that says what is wrong, and then nothing is installed. `join.sh` also takes only the `install.sh` it was
-published with.
+or a line that says what is wrong, and then nothing is installed. `join.sh` brings the
+`install.sh` it was published with, and takes no other.
 
 ## What it doesn't protect from
 

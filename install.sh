@@ -152,8 +152,8 @@ find_python() {  # $py: a Python for the client
     # A Mac without Apple's developer tools has a python3 that only opens a window offering to install them.
     [ "$os $py" != "Darwin /usr/bin/python3" ] || xcode-select -p >/dev/null 2>&1 || py=""
     [ -n "$py" ] || need_python "Currents needs Python, and there is none here"
-    "$py" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"
 }
+right_python() { "$py" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"; }
 
 # A Python environment in $1 with what pip is told after it (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
@@ -165,6 +165,7 @@ make_venv() {
         uv pip install -q --python "$venv/bin/python" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
     else
         find_python
+        right_python
         # One that was cut off while it was made has a python and no pip, and one from uv or from the files below never had it.
         if ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
             "$py" -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }

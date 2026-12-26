@@ -4,7 +4,7 @@ name: agents
 # and no key (tests/agent_programs.py). It publishes nothing and keeps no cache, since programs of others run here.
 on:
   push:
-    branches: [harnesses]
+    branches: [harnesses-off]
   workflow_dispatch:
   schedule:
     - cron: "41 5 * * 1"   # these programs change by the week

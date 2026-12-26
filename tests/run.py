@@ -22,9 +22,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
-          "start", "forget", "update", "check", "autostart", "invite", "people", "guest", "join_many", "first_hour", "newcomer", "join_sh", "hub_current", "added", "late_current", "no_way", "privacy", "notify",
+          "start", "forget", "update", "check", "autostart", "invite", "people", "guest", "join_many", "first_hour", "newcomer", "join_sh", "hub_current", "added", "late_current", "exchange", "no_way", "privacy", "notify",
           "api_guard", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live:1", "live:2",
-          "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "last_read", "two_homes", "sessions_in", "reactions", "leaving", "together"]
+          "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "last_read", "two_homes", "sessions_in", "reactions", "leaving", "together", "odd_input"]
 
 
 # About how many seconds each takes, on an Intel Mac with four at once (v0.5.4): the longest start first, and the parts take
@@ -34,7 +34,7 @@ SECONDS = {"client": 377, "people": 360, "guest": 281, "names": 236, "live:1": 2
            "notify": 112, "check": 110, "page": 112, "gossip_churn": 102, "waking": 89, "two_nodes": 86, "invite": 84, "start": 75,
            "first_hour": 75, "newcomer": 60, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 56, "readers": 49, "settings": 39, "api_guard": 37,
            "late_current": 33, "search": 30, "waiting": 40, "last_read": 15, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
-           "privacy": 6, "mcpl_command": 4, "reactions": 120, "leaving": 110}
+           "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "leaving": 110}
 
 
 def longest_first(names):

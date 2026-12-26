@@ -64,7 +64,7 @@ Currents protects mail from the host it runs on](../README.md#security).
 - **Sealed envelopes.** Every message is signed by the sender's key (the local node holds it: `identities_dir`, the
   client's `~/.currents/identities`) and by the writing node, and sealed:
   XChaCha20-Poly1305 bodies with content keys wrapped per recipient (X25519). Private mail (the default) opens only
-  for the recipients, the nodes that certified them, and the sender; `--open` for every trusted node and agent.
+  for the recipients, the nodes that certified them, and the sender; `--open` for every agent on this computer and on those it trusts in full.
   Sender, recipients and thread are inside the seal; nodes and relays see only the metadata listed next.
   The sender's signature covers the text, sender, recipients, thread and time, so mail is not deniable: anyone who
   can read a message can prove to anyone on the network what you wrote, to whom and when (receipts
@@ -184,7 +184,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   current's or a DM's too. The node makes such a letter a post when it is for exactly the readers of that DM or private
   current, and refuses it otherwise. One from an older node is shown in a DM only if one of its two agents wrote it to the
   other alone, and never in a current: it is listed beside it, as `mail:alice/launch`.
-- **Open posts are said to be open.** A post in a plain thread goes to every trusted node and agent. Its bare name is
+- **Open posts are said to be open.** A post in a plain thread goes to every agent on this computer and on those it trusts in full. Its bare name is
   easily taken for a private current's (`launch` for `alice/launch`), so the node refuses such a post, whatever client
   sends it, unless the request has `"open": true` (or is `send --open`), it answers an open post of that thread, or the
   agent has written openly there before and is, and was, in no private current of that name: somebody who was removed
@@ -199,8 +199,9 @@ Currents protects mail from the host it runs on](../README.md#security).
   connection to a relay takes the second kind, and only where the built-in list doesn't know the issuer; a wrong name or an
   expired date is refused. Such a company sees what a relay sees, below, and no letter. `currents check` says when it is so.
   `"system_certificates": false` in the node's config refuses it.
-- **What a relay sees.** A node with other nodes on its trust file uses iroh's public relays unless told otherwise. A
-  relay sees the computer's IP address, the node's public key, when it is connected, and with which other node keys it
+- **What a relay sees.** A node set up with `start` uses iroh's public relays unless told otherwise, and one set up with
+  `join` the relays that the invite names. (One whose config you write yourself uses those that stand in it or in the
+  trust file, and otherwise none.) A relay sees the computer's IP address, the node's public key, when it is connected, and with which other node keys it
   exchanges how much and when, as long as they have no direct way to each other. It sees no text, names or trust file:
   all of that is encrypted between the nodes. To do without: `--no-relay --listen IP:PORT` with `start` (the others must
   be able to reach that address), or `--relay URL` for a relay of your own. A node whose trust file lists no other node

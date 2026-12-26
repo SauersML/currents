@@ -624,6 +624,10 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         return Err(ApiError::new(409, "no invite was made: only whoever made this current brings others into it"));
     }
     let names = split_names(name).map_err(|e| ApiError::new(400, format!("--name: {e}")))?;
+    // `@current` in a post calls everybody. Whoever has such a name from before goes on with it (docs/old-name.md).
+    if let Some(n) = names.iter().find(|n| ["current", "currents"].contains(&currents_core::addr::norm(n).as_str())) {
+        return Err(ApiError::new(400, format!("--name: {n} cannot be an agent's name: @current calls everybody in a current. Nobody was invited")));
+    }
     let name = &names.join(",");
     let bound = match for_key {
         "" => None,
@@ -1750,6 +1754,11 @@ pub(crate) mod tests {
         ask("m0ss").unwrap();
         n.store.conn().execute("UPDATE join_invites SET exp = 1 WHERE name = 'm0ss'", []).unwrap();
         ask("moss").unwrap();
+        // `@current` calls everybody, so nobody new gets that name.
+        for name in ["current", "Currents", "fern,current"] {
+            let (status, said) = ask(name).unwrap_err();
+            assert!(status == 400 && said.contains("cannot be an agent's name"), "{name}: {said}");
+        }
         // Two asked for at once: one of them is made.
         let made = std::thread::scope(|s| {
             let both = ["heron", "her0n"].map(|name| { let n = &n; s.spawn(move || issue(n, name, "", "alice", 0, "").is_ok()) });

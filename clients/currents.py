@@ -7507,9 +7507,13 @@ def cmd_notify_wake(a):
                     continue
                 direct, more = [], True
                 while more and not direct:  # what wakes nobody may fill pages before what does
-                    got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
+                    page = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10)
+                    got = page.get("messages") or []
                     direct = that_wake(ident, [m for m in got if m.get("from") != name and notify_keeps(m, name, modes)])
-                    after, more = max([after] + [m["seq"] for m in got]), len(got) >= 50
+                    upto = page.get("upto")
+                    end = max([after] + [m["seq"] for m in got] + ([upto] if type(upto) is int else []))
+                    more = bool(page.get("more", len(got) >= 50)) and end > after
+                    after = end
                 posts = {}
                 chatter, first = 0 if direct else currents_waiting(ident, modes, quiet, posts), time.time()
                 while chatter and time.time() - first < NOTIFY_QUIET_MAX:  # as the other waiters: once the current is quiet

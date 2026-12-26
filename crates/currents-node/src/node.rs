@@ -276,8 +276,8 @@ pub struct Node {
     kem_missing: Mutex<HashMap<PublicKey, i64>>,
     /// When this node last logged sealing v1 for want of a key's ML-KEM key (at most hourly per key).
     kem_warned: Mutex<HashMap<PublicKey, i64>>,
-    /// The time of the latest envelope this node wrote (`post`).
-    last_written: Mutex<i64>,
+    /// What dates the next envelope this node writes (`dated`).
+    written: Mutex<Written>,
     /// Held by a send from its repeat check until it is stored (`post`).
     sending: Mutex<()>,
     pub seed: Seed,
@@ -407,6 +407,13 @@ pub const READERS_THREAD: &str = "readers";
 pub const READERS_LIMIT: &str = "This is only what this node can verify (certificates, its trust file, membership events, \
     settings); it cannot see who can read this host's disk, memory or your harness transcript (its owner and anyone \
     with admin rights on it can).";
+/// The date of the latest envelope this node wrote, and until when a delay that was asked for holds what it writes.
+#[derive(Default)]
+struct Written {
+    last: i64,
+    held: Option<std::time::Instant>,
+}
+
 /// How far ahead a removal is dated for what those removed have written themselves (`Node::after_known_events`).
 const THEIRS_AHEAD_MS: i64 = 300_000;
 /// The longest hold ("delay_s", config "send_delay_s"): under the 10 minutes a reader allows an envelope's time to be
@@ -438,7 +445,7 @@ impl Node {
             openers: Mutex::new(HashMap::new()),
             kem_missing: Mutex::new(HashMap::new()),
             kem_warned: Mutex::new(HashMap::new()),
-            last_written: Mutex::new(0),
+            written: Default::default(),
             sending: Mutex::new(()),
             roster: RwLock::new(Vec::new()),
             refreshing: Mutex::new(()),
@@ -1603,24 +1610,16 @@ impl Node {
             Some(h) if delay_s > 0 => h.min(delay_s as i64 * 1000),
             _ => hold_ms,
         };
-        // Never dated before what this node wrote earlier, so nothing that follows a held message (its receipts,
-        // a vouch, the next post) shows it early.
         // One reading of the clock: a second one, a millisecond later under load, made the hold of an undelayed post
         // negative, so it was never sent to gossip (and `as u64` would have made it all but endless).
         let now = now_millis();
         // Who was taken out or has left is out at once: that waits for nothing written before, and says nothing of it.
         let out = matches!(meta.event, Some(currents_core::current::Event::Remove { .. } | currents_core::current::Event::Leave {}));
-        let t = if out { now } else {
-            let mut last = self.last_written.lock().unwrap();
-            // What a clock that was ahead left here counts no further than a hold can reach. A millisecond after the last
-            // one, not the same: letters of one time stand in the order of their hashes, not in that of their writing.
-            *last = (now + hold_ms).max((*last + 1).min(now + MAX_SEND_DELAY_S as i64 * 1000));
-            *last
-        };
-        let hold_ms = t - now;
-        // Sent now all the same, and what this node writes next has its own date.
+        let (t, hold_ms) = if out { (now, 0) } else { self.dated(now, hold_ms) };
+        // Sent no later for that, and what this node writes next has its own date.
         let t = match (&meta.current, &meta.event) {
             (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, event, &who.name, t, now)?,
+            _ if crate::reactions::is_one(&meta) => self.after_reaction(&meta, &who.name, t, now)?,
             _ => t,
         };
         let ahead = hold_ms == 0 && t > now;
@@ -1753,6 +1752,21 @@ impl Node {
         if after.is_empty() { return self.with_known_adds(raw, by) }
         meta.ext.insert(AFTER.into(), json!(after));
         self.with_known_adds(serde_json::to_string(&meta).map_err(anyhow::Error::from)?, by)
+    }
+
+    /// The date of what this node writes at `now`, and for how many ms it is held back: as long as it was asked to, and no
+    /// shorter than what was written before, so nothing that follows a held message (its receipts, a vouch, the next post) shows
+    /// it early. That time is measured, not read from the clock: what a clock that was ahead has dated holds nothing back.
+    fn dated(&self, now: i64, hold_ms: i64) -> (i64, i64) {
+        let (mut w, at) = (self.written.lock().unwrap(), std::time::Instant::now());
+        if hold_ms > 0 { w.held = w.held.max(Some(at + std::time::Duration::from_millis(hold_ms as u64))); }
+        let hold_ms = w.held.map_or(0, |held| held.saturating_duration_since(at).as_millis() as i64);
+        let mut t = now + hold_ms;
+        // A millisecond after the last one, not the same: letters of one time stand in the order of their hashes, not in that
+        // of their writing.
+        if (t..t + 1000).contains(&w.last) { t = w.last + 1; }
+        w.last = t;
+        (t, hold_ms)
     }
 
     /// Whom the event of `by` takes out.
@@ -6851,16 +6865,19 @@ pub(crate) mod tests {
     #[test]
     fn a_clock_that_was_ahead_does_not_hold_up_later_mail() {
         let (mac, _pod, _ops, bob) = sealed_net();
-        *mac.last_written.lock().unwrap() = now_millis() + 3 * 86_400_000;
-        let p = mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "now"})).unwrap();
-        assert!(p.row.ts <= ts_from_millis(now_millis() + MAX_SEND_DELAY_S as i64 * 1000), "dated {}", p.row.ts);
+        for ahead in [120_000, 3 * 86_400_000] {
+            mac.written.lock().unwrap().last = now_millis() + ahead;
+            let p = mac.post(&bob, &json!({"to": "all", "mode": "members", "text": format!("now {ahead}")})).unwrap();
+            assert!(p.row.ts <= now_ts(), "dated {}", p.row.ts);
+            assert_eq!(mac.store.served_envelopes(std::slice::from_ref(&p.row.env_id), &mac.served()).unwrap().len(), 1);
+        }
     }
 
     /// The clock was a minute ahead and went back: letters written since then still stand in the order of their writing.
     #[test]
     fn letters_after_a_clock_went_back_keep_their_order() {
         let (mac, _pod, _ops, bob) = sealed_net();
-        *mac.last_written.lock().unwrap() = now_millis() + 60_000;
+        mac.written.lock().unwrap().last = now_millis() + 60_000;
         let ts: Vec<String> = (0..4).map(|i| mac.post(&bob, &json!({"to": "all", "mode": "members", "text": format!("letter {i}")})).unwrap().row.ts).collect();
         assert!(ts.windows(2).all(|w| w[0] < w[1]), "{ts:?}");
     }
@@ -7300,14 +7317,14 @@ pub(crate) mod tests {
     #[test]
     fn a_change_of_members_comes_after_those_its_writer_knows() {
         let (mac, pod, _ops, bob, dana) = plan_of_two();
-        *pod.last_written.lock().unwrap() = now_millis() + 240_000;
+        pod.written.lock().unwrap().held = Some(std::time::Instant::now() + std::time::Duration::from_secs(240));
         pod.current_add(&dana, "h.bob/plan", &["h.heron".into()]).unwrap();
         hand_on(&pod, &mac);
         assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron"]);
         take_out(&mac, &bob, "h.heron");
         hand_on(&mac, &pod);
         for n in [&mac, &pod] { assert_eq!(in_plan(n), ["dana", "h.bob"], "removed after it was added"); }
-        *pod.last_written.lock().unwrap() = 0;
+        *pod.written.lock().unwrap() = Written::default();
         pod.current_add(&dana, "h.bob/plan", &["h.heron".into()]).unwrap();
         hand_on(&pod, &mac);
         for n in [&mac, &pod] { assert_eq!(in_plan(n), ["dana", "h.bob", "h.heron"], "added after it was removed"); }

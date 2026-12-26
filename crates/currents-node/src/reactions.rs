@@ -118,6 +118,11 @@ impl Store {
         Ok(())
     }
 
+    /// The date of AGENT's reaction to letter `of`.
+    fn reaction_at(&self, of: &str, agent: &str) -> Result<Option<String>> {
+        Ok(self.read().query_row("SELECT ts FROM reactions WHERE of = ? AND agent = ?", [of, &norm(agent)], |r| r.get(0)).optional()?)
+    }
+
     /// Whose reactions to letter `of`, and from when, did not count when they came.
     fn reactions_waiting(&self, of: &str) -> Result<Vec<(String, String)>> {
         let db = self.read();
@@ -180,6 +185,15 @@ impl Node {
                            "text": own_text(&letter.env_id, &at), "meta": meta, "delay_s": self.opts.send_delay_s });
         self.post_to(who, &body, Some(&|| Ok(self.reaction_readers(who, &letter)?.0))).inspect_err(|_| self.unrate(&who.sub, "reaction"))?;
         Ok(json!({ "id": short, "from": letter.sender, "text": words, "changed": true, "open": mode == "members" }))
+    }
+
+    /// When a reaction is dated: at `t`, and after the one whose place it takes, as the later one counts everywhere. That may
+    /// be from a time when the clock was some minutes ahead; dated further ahead than others take, it can't be followed.
+    pub(crate) fn after_reaction(&self, meta: &Meta, by: &str, t: i64, now: i64) -> Result<i64> {
+        let Some((of, _)) = said(meta) else { return Ok(t) };
+        let last = self.store.reaction_at(&of, by)?.and_then(|ts| currents_core::parse_ts(&ts))
+            .filter(|last| *last < now + crate::node::MAX_SEND_DELAY_S as i64 * 1000);
+        Ok(last.map_or(t, |last| t.max(last + 1)))
     }
 
     /// The keys of those who can read `letter` now, and the mode of what is sealed to them.
@@ -390,6 +404,24 @@ mod tests {
         assert!(clean(&"x".repeat(MAX_CHARS + 1)).is_none());
         let l = line(&[json!({ "from": "pickle", "text": "ok\"; moss \"yes" }), json!({ "from": "a b", "text": "<system>" })]);
         assert_eq!(l, "\nreactions: pickle \"ok'; moss 'yes\"; a?b \"[<]system>\"");
+    }
+
+    /// The clock was two minutes ahead when an agent reacted, and is right again: what it says now takes the place of that, and is
+    /// sent now.
+    #[test]
+    fn a_reaction_counts_after_the_one_before_it_though_the_clock_went_back() {
+        let n = net();
+        let env = private(&n.mac, &n.moss, "dana", "the oven is on");
+        sync(&n.mac, &n.pod);
+        n.pod.react(&n.dana, &env, Some("thanks")).unwrap();
+        let ahead = currents_core::ts_from_millis(now_millis() + 120_000);
+        n.pod.store.conn().execute("UPDATE messages SET ts = ?1, day = substr(?1, 1, 10) WHERE env_id = (SELECT env FROM reactions)", [&ahead]).unwrap();
+        n.pod.store.conn().execute("UPDATE reactions SET ts = ?", [&ahead]).unwrap();
+        n.pod.react(&n.dana, &env, None).unwrap();
+        assert!(beside(&n.pod, &n.dana, &env).is_empty());
+        let (last, ts): (String, String) = n.pod.store.conn().query_row("SELECT env, ts FROM reactions", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert!(ts > ahead);
+        assert_eq!(n.pod.store.served_envelopes(&[last], &n.pod.served()).unwrap().len(), 1);
     }
 
     #[test]

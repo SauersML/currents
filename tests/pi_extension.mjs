@@ -112,7 +112,11 @@ function load(as, oldName) {
 	const pi = {
 		tools: new Map(), handlers: {}, sent: [],
 		registerTool(tool) { this.tools.set(tool.name, tool); },
-		on(event, handler) { this.handlers[event] = handler; },
+		// Every handler for an event runs, as in Pi: also those of an earlier session_start.
+		on(event, handler) {
+			const earlier = this.handlers[event];
+			this.handlers[event] = earlier ? (...args) => (earlier(...args), handler(...args)) : handler;
+		},
 		fail: false,
 		busy: false,
 		sendMessage(message, options) {
@@ -267,6 +271,31 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	await pi.handlers.session_shutdown({}, ctx);
 	const replies = entries().slice(before).filter((e) => e.reply);
 	check("a notice still queued when the session ends is neither put into it nor acked", pi.sent.length === 1 && !replies.length, JSON.stringify([pi.sent, replies]));
+	delete process.env.FAKE_NOTICES;
+}
+
+// The same Pi goes on with another session: the notice the first one still had is the next bridge's to bring, once.
+{
+	process.env.FAKE_NOTICES = JSON.stringify(["for either"]);
+	const pi = load("bob");
+	pi.busy = true;
+	const first = tui(), second = tui();
+	first.idle = false;
+	await pi.handlers.session_start({}, first);
+	await until(() => pi.sent.length === 1);
+	pi.handlers.agent_settled({ aborted: true });
+	await pi.handlers.session_shutdown({}, first);
+	second.idle = false;
+	const before = entries().length;
+	await pi.handlers.session_start({}, second);
+	await until(() => pi.sent.length === 2);
+	pi.handlers.before_agent_start();
+	pi.show();
+	const replies = () => entries().slice(before).filter((e) => e.reply).map((e) => e.reply.type).join();
+	await until(replies);
+	const sent = pi.sent.map(({ message, options }) => `${message.content}:${options.triggerTurn}`).join();
+	check("the next session gets a notice from its own bridge only", sent === "for either:true,for either:true" && replies() === "ack", JSON.stringify([sent, replies()]));
+	await pi.handlers.session_shutdown({}, second);
 	delete process.env.FAKE_NOTICES;
 }
 

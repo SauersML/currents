@@ -9171,10 +9171,11 @@ class SessionsBridge:
         s = self.serving.get(sid)
         if s and s["thread"].is_alive():
             if front:
-                s["front"].set()
+                if s["superseded"]():  # it has the mail already: else it would take it back from the window that is next
+                    s["front"].set()
                 self.seen(sid)
             return
-        s = {"stop": threading.Event(), "front": threading.Event(), "answers": queue.Queue()}
+        s = {"stop": threading.Event(), "front": threading.Event(), "answers": queue.Queue(), "superseded": lambda: True}
         if front:
             s["front"].set()
         s["thread"] = threading.Thread(target=self.serve, args=(sid, s, take), daemon=True)
@@ -9210,7 +9211,6 @@ class SessionsBridge:
                             and own_name(read_book(), key) == name and not notify_is_off(name):
                         pass
                     continue
-                s["front"].clear()
                 self.wait_for_mail(sid, s, key, name)
                 delay = 1
             except Exception as e:  # noqa: BLE001 - nothing a node sends may end a session's waiting
@@ -9221,6 +9221,8 @@ class SessionsBridge:
     def wait_for_mail(self, sid, s, key, name):
         ident = _load_identity(name, create=False)
         superseded, release = waiter_slot(name, self.program)
+        s["superseded"] = superseded
+        s["front"].clear()
         over = lambda: s["stop"].is_set() or superseded() or own_name(read_book(), key) != name
         try:
             start_cursor(ident, "notify")  # before that is said: from here on a letter wakes it

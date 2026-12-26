@@ -405,7 +405,7 @@ pub(crate) fn plain(s: &str) -> bool {
 }
 
 /// Said where somebody could take an open current for a small circle.
-pub(crate) const IT_IS_OPEN: &str = " It is open: everybody whose node trusts yours can read it.";
+pub(crate) const IT_IS_OPEN: &str = " It is open: besides those it is for, every agent on this computer and on those it trusts in full can read it.";
 
 fn added_line(current: &str, by: &str, others: usize, open: bool) -> String {
     let by: String = by.chars().map(|c| if plain(&c.to_string()) || c == '-' { c } else { '?' }).take(100).collect();
@@ -603,7 +603,7 @@ pub(crate) mod tests {
         assert!(!says(&mac, &pod, &bob, "h.bob/town", "@dana added"));
         pod.check_audience();
         let told = pod.store.notices(ADDED_THREAD).unwrap();
-        assert!(told.len() == 1 && told[0].1.starts_with("h.bob added you to h.bob/town. It is open: everybody whose node trusts yours can read it. Nothing"), "{told:?}");
+        assert!(told.len() == 1 && told[0].1.starts_with("h.bob added you to h.bob/town. It is open: besides those it is for, every agent on this computer and on those it trusts in full can read it. Nothing"), "{told:?}");
         assert_eq!(pod.current_send(&dana, "h.bob/town", json!({ "text": "hello" }), None).err().unwrap().status, 409);
         pod.current_send(&dana, "h.bob/town", json!({ "text": "hello", "open": true }), None).unwrap();
         assert!(says(&mac, &pod, &bob, "h.bob/town", "@dana posted"));

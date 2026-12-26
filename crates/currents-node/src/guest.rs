@@ -644,6 +644,59 @@ mod tests {
         assert_eq!(give(&n.pod, &n.mac, &p).unwrap_err().to_string(), NOT_INVITED);
     }
 
+    /// What a send says about whom it goes to is so: an open letter that names a guest is refused, as it would never get
+    /// there, and a private one to `all` or a prefix counts the guests that can open it.
+    #[test]
+    fn who_a_letter_goes_to_is_said_right_where_guests_are_concerned() {
+        let n = net();
+        let open = |to: &str| n.mac.post(&n.moss, &json!({ "to": to, "thread": "garden", "mode": "members", "text": "open" }));
+        for to in ["dana", "h.heron,Dana"] {
+            let e = open(to).err().unwrap();
+            assert!(e.status == 400 && e.message.contains("so dana would never get it"), "{to}: {}", e.message);
+        }
+        assert_eq!(open("all").unwrap().reaches, ["h.bob.tests", "h.heron", "h.pickle"], "not dana");
+        // An open answer to an open letter of the guest's would not get there either.
+        let p = n.pod.post(&n.dana, &json!({ "to": "h.bob", "thread": "garden", "mode": "members", "text": "who is up?" })).unwrap();
+        assert_eq!(p.reaches, ["h.bob"], "the guest trusts moss's node in full");
+        give(&n.pod, &n.mac, &p).unwrap();
+        let answer = |mode: &str| n.mac.post(&n.moss, &json!({ "to": "dana", "thread": "garden", "mode": mode, "text": "me", "reply_to": p.row.env_id }));
+        assert!(answer("members").err().unwrap().message.contains("--dm"));
+        give(&n.mac, &n.pod, &answer("private").unwrap()).unwrap();
+        // The same in an open thread's posts; in an open current that the guest is in, it gets them.
+        let there = |by: &Node, who: &Caller, current: &str, reply_to: Option<&str>| by.current_send(who, current,
+            json!({ "text": "tea?", "open": true, "reply_to": reply_to }), None);
+        let q = there(&n.pod, &n.dana, "kitchen", None).unwrap();
+        give(&n.pod, &n.mac, &q).unwrap();
+        assert!(there(&n.mac, &n.moss, "kitchen", Some(&q.row.env_id)).err().unwrap().message.contains("so dana would never get it"));
+        there(&n.mac, &n.moss, "kitchen", None).unwrap();
+        n.mac.new_current(&n.moss, "town", &["dana".into()], "", true).unwrap();
+        sync(&n.mac, &n.pod);
+        let q = there(&n.pod, &n.dana, "h.bob/town", None).unwrap();
+        give(&n.pod, &n.mac, &q).unwrap();
+        let p = there(&n.mac, &n.moss, "h.bob/town", Some(&q.row.env_id)).unwrap();
+        give(&n.mac, &n.pod, &p).unwrap();
+        assert!(n.pod.store.visible(&n.pod.store.row_of(&p.row.env_id).unwrap().unwrap(), &n.dana), "a member of the open current reads it");
+
+        for (to, gets) in [("all", vec!["dana", "h.bob.tests", "h.heron", "h.pickle"]), ("dana", vec!["dana"])] {
+            let p = n.mac.post(&n.moss, &json!({ "to": to, "mode": "private", "text": format!("private to {to}") })).unwrap();
+            assert_eq!(p.reaches, gets);
+            give(&n.mac, &n.pod, &p).unwrap();
+            assert!(n.pod.store.visible(&n.pod.store.row_of(&p.row.env_id).unwrap().unwrap(), &n.dana), "dana reads the one to {to}");
+        }
+    }
+
+    /// Whoever is added hears how many posts it can read, without the changes of who is in the current.
+    #[test]
+    fn an_add_counts_the_posts_alone() {
+        let n = net();
+        n.mac.new_current(&n.moss, "plan", &["h.heron".into()], "crabs", false).unwrap();
+        let add = |who: &str| n.mac.current_op(&n.moss, &json!({ "op": "add", "current": "h.bob/plan", "members": [who] })).unwrap().to_string();
+        assert!(add("h.bob.tests").contains("nothing was posted there before"));
+        for t in ["one", "two"] { n.mac.current_send(&n.moss, "h.bob/plan", json!({ "text": t }), None).unwrap(); }
+        let said = add("h.pickle");
+        assert!(said.contains("its 2 earlier messages"), "{said}");
+    }
+
     #[test]
     fn a_guest_makes_only_agents_it_may_write_to_members() {
         let n = net();

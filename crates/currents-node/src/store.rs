@@ -898,7 +898,7 @@ fn page(rows: impl IntoIterator<Item = rusqlite::Result<Row>>, limit: usize, lat
 
 /// Using the store on an async worker keeps every other task on that worker waiting, so a debug build stops there: use
 /// `spawn_blocking` or `block_in_place`. It aborts because a panic would end only that task, and no test would see it.
-fn off_the_workers() {
+pub(crate) fn off_the_workers() {
     #[cfg(debug_assertions)]
     if tokio::task::try_id().is_some() && std::panic::catch_unwind(|| drop(tokio::sync::Mutex::new(()).blocking_lock())).is_err() {
         use std::io::Write;

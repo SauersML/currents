@@ -714,7 +714,9 @@ pub async fn check(node: &Node) -> serde_json::Value {
             let proxy = node.net_way.lock().unwrap().proxy();
             if proxy.is_some() { out["proxy"] = true.into(); }
             let relay = home.or_else(|| d.relays.read().unwrap().urls::<Vec<RelayUrl>>().into_iter().next());
-            if let Some(r) = relay && crate::relay_tls::opens(&d.endpoint, r, proxy).await { out["relay_opened"] = true.into(); }
+            if let Some(r) = relay {
+                if crate::relay_tls::opens(&d.endpoint, r, proxy).await { out["relay_opened"] = true.into(); }
+            }
         }
     }
     out

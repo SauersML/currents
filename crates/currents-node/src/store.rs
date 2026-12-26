@@ -525,6 +525,7 @@ pub struct Store {
     db: Mutex<Connection>,
     wal: std::path::PathBuf,
     wal_stuck: Mutex<(u64, Option<i64>)>,
+    grants_count: GrantsCount,
     /// How often a key grant undid a drop (`put_grant`).
     undropped: std::sync::atomic::AtomicU64,
     /// How often a key record of another node or identity was stored or replaced.
@@ -559,6 +560,11 @@ pub const LATE: &str = "arrived after a majority of nodes had anchored its day w
 
 type Aliases = std::sync::Arc<std::sync::RwLock<HashMap<String, HashSet<String>>>>;
 type Consent = std::sync::Arc<std::sync::RwLock<HashSet<String>>>;
+/// Whether the rows of `grants` count. Not as long as some of an older version are there that nobody looked at
+/// (`Node::sort_grants`): every query that lets somebody read by them asks this (`grants_count()`).
+type GrantsCount = std::sync::Arc<std::sync::atomic::AtomicBool>;
+/// In `settings`: those of an older version were looked at.
+pub const GRANTS_SORTED: &str = "grants_sorted";
 
 /// Whether `viewer` reads what was sealed to `key`: the same key, or one its key event log replaced.
 fn reads_as(aliases: &Aliases, key: &str, viewer: &str) -> bool {
@@ -586,7 +592,7 @@ const SHOWN: &str = "shown";
 const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode, substr(text, 1, ?) AS text, \
                     length(text) AS len, files, readers, \
                     (SELECT group_concat(k) FROM (SELECT value AS k FROM json_each(messages.audience) \
-                     UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id)), \
+                     UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id AND grants_count())), \
                     kind, meta, mentions, reply_to, received, node, \
                     EXISTS (SELECT 1 FROM late WHERE late.env_id = messages.env_id)";
 
@@ -673,7 +679,7 @@ pub(crate) fn visible_sql(viewer: &Caller) -> &'static str {
     "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') \
       AND (mode = 'members' OR (mode = 'private' AND instr(readers, ?) > 0)) \
       AND (EXISTS (SELECT 1 FROM json_each(audience) WHERE reads_as(value, ?)) \
-           OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND reads_as(g.key, ?))))"
+           OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND grants_count() AND reads_as(g.key, ?))))"
 }
 
 /// What this node serves peers in sync. Once `relay_days` has dropped the envelopes it cannot open, the old ones it
@@ -702,7 +708,7 @@ pub struct Served {
 /// to a scoped node, `Node::recipients`), nor rows this node cannot open (their audience is unknown here).
 const SCOPE_SQL: &str = "(?5 IS NULL OR node = json_extract(?5, '$.node')
     OR EXISTS (SELECT 1 FROM json_each(audience) a, json_each(?5, '$.keys') k WHERE a.value = k.value)
-    OR env_id IN (SELECT g.env_id FROM grants g, json_each(?5, '$.keys') k WHERE g.key = k.value))";
+    OR env_id IN (SELECT g.env_id FROM grants g, json_each(?5, '$.keys') k WHERE g.key = k.value AND grants_count()))";
 
 impl Served {
     /// Whether a `replicated` row is served; ?1 to ?5 are `params`' own, a query's start at ?6.
@@ -986,7 +992,8 @@ impl Store {
             db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         }
         let (aliases, consent) = (Aliases::default(), Consent::default());
-        add_functions(&db, &aliases, &consent)?;
+        let grants = GrantsCount::default();
+        add_functions(&db, &aliases, &consent, &grants)?;
         // A store that holds no mail yet has none from before: its receipts wait for no clock, which may have been ahead
         // when the node first ran.
         db.execute("INSERT OR IGNORE INTO settings (k, v)
@@ -1003,11 +1010,13 @@ impl Store {
         crate::wake::init(&db)?;
         crate::guard::init(&db)?;
         crate::reactions::init(&db)?;
+        grants.store(db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE k = ?) OR NOT EXISTS (SELECT 1 FROM grants)", [GRANTS_SORTED], |r| r.get(0))?,
+                     std::sync::atomic::Ordering::Release);
         let mut free = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
             r.execute_batch("PRAGMA trusted_schema=OFF")?;
-            add_functions(&r, &aliases, &consent)?;
+            add_functions(&r, &aliases, &consent, &grants)?;
             Ok(r)
         }).collect::<Result<Vec<_>>>()?;
         let trust = free.pop().unwrap();
@@ -1015,7 +1024,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -2620,7 +2629,7 @@ impl Store {
     fn content_keys(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<(String, String)>> {
         let db = self.read();
         let mut st = db.prepare(&format!(
-            "SELECT env_id, COALESCE(ck, (SELECT ck FROM grants g WHERE g.env_id = messages.env_id LIMIT 1)) AS k \
+            "SELECT env_id, COALESCE(ck, (SELECT ck FROM grants g WHERE g.env_id = messages.env_id AND grants_count() LIMIT 1)) AS k \
              FROM messages WHERE thread = ? AND {filter} AND k IS NOT NULL ORDER BY ts, env_id"))?;
         let rows: Vec<(String, String)> = st.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         // A row's own key is under the store key; a granted one is as the grant carried it.
@@ -2732,6 +2741,7 @@ impl Store {
         }
         tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [mark])?;
         tx.commit()?;
+        self.grants_count.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -2750,7 +2760,7 @@ impl Store {
     /// The keys that a checked grant lets read an envelope.
     pub fn granted_keys(&self, env_id: &str) -> Result<Vec<String>> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT key FROM grants WHERE env_id = ? ORDER BY key")?;
+        let mut st = db.prepare_cached("SELECT key FROM grants WHERE env_id = ? AND grants_count() ORDER BY key")?;
         let rows = st.query_map([env_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -2970,8 +2980,10 @@ fn empty_wal(db: &Connection, wait: bool, before: Option<i64>) -> rusqlite::Resu
 }
 
 /// The SQL functions queries use.
-fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Result<()> {
+fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent, grants: &GrantsCount) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
+    let g = grants.clone();
+    db.create_scalar_function("grants_count", 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(g.load(std::sync::atomic::Ordering::Acquire)))?;
     db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(c.get_raw(0).as_str_or_null()?.is_some_and(current_shaped)))?;
     db.create_scalar_function("shown_in", 5, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {

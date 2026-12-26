@@ -500,10 +500,16 @@ impl Node {
         if let Err(e) = node.note_vouched() {
             tracing::warn!("who was vouched for before this version: {e:#}");
         }
-        if let Err(e) = node.sort_grants() {
-            tracing::error!("looking at the key grants from before this version: {e:#}");
-        }
+        node.look_at_old_grants();
         node
+    }
+
+    /// Until the grants that an older version wrote have been looked at, none counts: if that fails, as with a full disk, it is
+    /// tried again with the node's regular duties.
+    pub fn look_at_old_grants(&self) {
+        if let Err(e) = self.sort_grants() {
+            tracing::error!("the key grants from before this version could not be looked at, and count for nobody until that is done: {e:#}");
+        }
     }
 
     /// Recompute who this host accepts (now: any known revocation counts) and wake open sessions.
@@ -3857,7 +3863,7 @@ impl Node {
     /// Once: the grants an older version wrote are looked at like new ones. What is for a letter not open here waits for it, and
     /// what is wrong for its letter goes. Where the letter that carried a grant is gone since, how it came is not asked.
     fn sort_grants(&self) -> Result<()> {
-        const DONE: &str = "grants_sorted";
+        const DONE: &str = crate::store::GRANTS_SORTED;
         if self.store.has_setting(DONE)? { return Ok(()) }
         let mut out = Vec::new();
         for (id, g) in self.store.all_grants()? {
@@ -7515,6 +7521,27 @@ pub(crate) mod tests {
         assert_eq!(offer(&mac, &pod, ""), 0);
         assert!(reads(&pod, "dana", &later) && !reads(&pod, "dana.lab", &later));
         assert!(pod.store.grants_due(&later).unwrap().is_empty());
+    }
+
+    /// If what an older version left can't be looked at, its grants let nobody read until it can. That needs no restart.
+    #[test]
+    fn old_grants_count_only_once_they_were_looked_at() {
+        let (mac, mut pod, _bob, id) = letter_beside();
+        let (own, lab) = (mac.store.content_key(&id).unwrap().unwrap(), fmt_key(&pod.held().into_iter().find(|h| h.0 == "dana.lab").unwrap().1.public()));
+        pod.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', 'h.bob/plan')", [&id, &lab, &currents_core::b64u(&own)]).unwrap();
+        pod.store.conn().execute_batch("DELETE FROM settings WHERE k = 'grants_sorted';
+            CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k = 'grants_sorted' BEGIN SELECT RAISE(ABORT, 'no room'); END").unwrap();
+        let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+        let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
+        drop(pod);
+        pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+        let sealed = |n: &Node| n.store.row_of(&id).unwrap().unwrap().wrapped_to.contains(&lab);
+        assert!(pod.store.granted_keys(&id).unwrap().is_empty() && !sealed(&pod));
+        pod.look_at_old_grants();
+        assert!(pod.store.granted_keys(&id).unwrap().is_empty() && !sealed(&pod), "still no room");
+        pod.store.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        pod.look_at_old_grants();
+        assert!(pod.store.granted_keys(&id).unwrap() == [lab.clone()] && sealed(&pod));
     }
 
     /// The creator's clock was ahead when it made the current, or when it added somebody, and is right again; its node was

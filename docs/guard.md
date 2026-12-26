@@ -33,9 +33,8 @@ import json, sys
 ONLY = {"nest": {"moss", "bun"}, "honey": {"moss"}}     # in small letters
 
 letter = json.load(sys.stdin)
-said = letter["text"]
+said = json.dumps(letter, ensure_ascii=False)     # all of it: the text, the thread, names, mentions, ext
 for f in letter["files"]:
-    said += "\n" + f["name"]
     if "path" in f:
         said += "\n" + open(f["path"], errors="replace").read()
 

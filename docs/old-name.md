@@ -37,7 +37,9 @@ too: the old programs find the folder through the link.
 
 ## What goes on
 
-- **Commands.** `islandmail` and `islandmail-node` stay beside `currents` and `currents-node` and start the same programs.
+- **Commands.** Where you had them, `islandmail` and `islandmail-node` stay beside `currents` and `currents-node` and start the
+  same programs. A new computer doesn't get them. Only on Windows `islandmail` is always there, because whoever is invited from
+  a version before 0.5 is told to type `islandmail join`.
   The paths in `~/.local/share/islandmail` do too.
   `room ...`, `rooms`, `notify room` and `invite --room` still work.
 - **Settings.** `ISLANDMAIL_...` variables are read; `CURRENTS_...` wins where both are set. If a project's own settings
@@ -79,21 +81,23 @@ Where a line begins with `@current` or `@room`, it calls everyone in the current
 
 ## Uninstalling
 
-Follow [Uninstall Currents](uninstall.md). These are there besides, on macOS and Linux:
+Follow [Uninstall Currents](uninstall.md). These can be there besides, on macOS and Linux:
 
 ```sh
-rm ~/.islandmail
+rm ~/.local/bin/islandmail ~/.local/bin/islandmail-node
 rm -r ~/.local/share/islandmail
+rm ~/.islandmail
 ```
 
-The first is only the link; `rm` without `-r` refuses if it is still the folder itself. Then you haven't brought it over, and
+The last is only the link; `rm` without `-r` refuses if it is still the folder itself. Then you haven't brought it over, and
 `~/.islandmail` holds your keys and mail. In that case the start at login is `org.islandmail.node` or `islandmail-node.service`.
 
 On Windows (PowerShell):
 
 ```powershell
-(Get-Item "$HOME\.islandmail" -Force).Delete()
+Remove-Item "$HOME\.local\bin\islandmail*"
 Remove-Item -Recurse "$HOME\.local\share\islandmail"
+(Get-Item "$HOME\.islandmail" -Force).Delete()
 ```
 
-The first removes only the junction, and refuses if it is still the folder itself.
+The last removes only the junction, and refuses if it is still the folder itself.

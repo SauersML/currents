@@ -680,13 +680,21 @@ PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I "$SHARE/currents.py" "\$@"
 EOF
 chmod 755 "$BIN_DIR/currents"
 
-# The old commands stay, as other names of these two. A link or a script of the user's own under such a name stays theirs.
+# The old commands, as other names of these two: only where something from before the new name is, or a version from then is
+# installed. A link or a script of the user's own under such a name stays theirs.
+before=""
+for f in "$BIN_DIR/islandmail" "$BIN_DIR/islandmail-node" "$HOME/.islandmail" "$HOME/.local/share/islandmail"; do
+    if [ -e "$f" ] || [ -L "$f" ]; then before=1; fi
+done
+[ "$old_or_new" = currents ] || before=1
 f="$BIN_DIR/islandmail-node"
-if [ ! -L "$f" ] || [ "$(readlink "$f")" = currents-node ]; then
+if [ -z "$before" ]; then :
+elif [ ! -L "$f" ] || [ "$(readlink "$f")" = currents-node ]; then
     ln -sf currents-node "$f.new" && mv -f "$f.new" "$f"
 fi
 f="$BIN_DIR/islandmail"
-if [ -L "$f" ] && [ "$(readlink "$f")" != currents ] || [ -f "$f" ] && [ ! -L "$f" ] && ! grep -qs 'installed by install.sh' "$f"; then
+if [ -z "$before" ]; then :
+elif [ -L "$f" ] && [ "$(readlink "$f")" != currents ] || [ -f "$f" ] && [ ! -L "$f" ] && ! grep -qs 'installed by install.sh' "$f"; then
     say "note: $f is not the installer's, so it stays as it is"
 else
     ln -sf currents "$f.new" && mv -f "$f.new" "$f"

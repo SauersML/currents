@@ -659,10 +659,12 @@ try {
     # A running exe cannot be overwritten but can be renamed: move the old one aside first. One moved aside earlier may
     # still run, and then can't be deleted: this one gets another name.
     $node = Join-Path $BinDir "currents-node.exe"
-    $oldNode = Join-Path $BinDir "islandmail-node.exe"  # the old command stays, as another name of this one
+    $oldNode = Join-Path $BinDir "islandmail-node.exe"  # the old command: only where something from before the new name is
     $clear = { foreach ($exe in $node, $oldNode) {
         Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
     } }
+    $before = $was -eq "islandmail"
+    foreach ($f in $oldNode, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
     & $clear
     foreach ($exe in $node, $oldNode) {
         $aside = "$exe.old"
@@ -670,7 +672,7 @@ try {
         if (Test-Path -LiteralPath $exe) { Move-Item -LiteralPath $exe -Destination $aside }
     }
     Copy-Item (Join-Path $tmp $NodeAsset) $node
-    Copy-Item $node $oldNode
+    if ($before) { Copy-Item $node $oldNode }
     & $clear  # nothing stays of a program that doesn't run
     Copy-Item (Join-Path $tmp "requirements.txt") $Share -Force
     Copy-Item (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py") -Force
@@ -697,6 +699,7 @@ try {
         "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\currents`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
         "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
     [IO.File]::WriteAllText((Join-Path $BinDir "currents.cmd"), $wrapper)
+    # On every computer: whoever is invited from a version before 0.5 is told to type `islandmail join im1...` after this installer.
     $oldCmd = Join-Path $BinDir "islandmail.cmd"
     if ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
         Write-Host "note: $oldCmd is not the installer's, so it stays as it is"

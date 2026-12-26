@@ -46,8 +46,8 @@ jobs:
           grep -q "signature is right: built by $GITHUB_REPOSITORY from $TAG" "$RUNNER_TEMP/said"
           ~/.local/bin/currents-node --version
           ~/.local/bin/currents --help > /dev/null
-          ~/.local/bin/islandmail-node --version
-          ~/.local/bin/islandmail --help > /dev/null
+          # A computer that never had the old name doesn't get it.
+          if ls ~/.local/bin | grep islandmail; then exit 1; fi
       - name: The README's first steps
         if: matrix.os == 'ubuntu-22.04' && !github.event.release.prerelease
         run: bash tests/first_steps.sh
@@ -83,7 +83,7 @@ jobs:
           mkdir "$HOME"
           curl -fsSL https://github.com/SauersML/islandmail/releases/latest/download/install.sh | bash
           [ "$(~/.local/bin/currents-node --version)" = "currents-node ${TAG#v}" ]
-          ~/.local/bin/islandmail --help > /dev/null
+          ~/.local/bin/currents --help > /dev/null
       - name: The address from before the new name, and a first node, on Windows
         if: runner.os == 'Windows' && !github.event.release.prerelease
         shell: powershell
@@ -92,6 +92,9 @@ jobs:
           irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1 | iex
           $version = currents-node --version
           if ($version -ne "currents-node $($env:TAG.TrimStart('v'))") { throw "the old address installed: $version" }
+          # Whoever is invited from a version before 0.5 is told to type this next.
+          islandmail join --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "islandmail join does not run" }
           # What the README says for Windows after installing.
           currents start alice
           if ($LASTEXITCODE -ne 0) { exit 1 }

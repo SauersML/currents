@@ -51,6 +51,13 @@ case "$("$bin/currents-node" --version)" in "islandmail-node 0.4.4") ;; *) fail 
 case "$(ISLANDMAIL_URL="http://127.0.0.1:$api" "$bin/islandmail" --as moss read --latest 9)" in *"the kettle sings"*) ;; *) fail "v0.4.4 does not read the mail" ;; esac
 stop
 
+# A computer that never had the old name doesn't get it.
+export HOME="$W/new"
+mkdir "$HOME"
+bash "$repo/install.sh" --from "$dist" >/dev/null
+"$HOME/.local/bin/currents" --help >/dev/null || fail "currents does not run on a new computer"
+[ -z "$(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')" ] || fail "a new computer has the old name: $(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')"
+
 export HOME="$W/old-installer"
 mkdir "$HOME"
 bash "$W/old-install.sh" --from "$dist"

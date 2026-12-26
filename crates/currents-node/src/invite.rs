@@ -934,7 +934,13 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
                                                   currents_core::ts_from_millis(t))));
         }
         if let Some(by) = spent {
-            if by == r.node.key { row = Some((current, from)); return Ok(()); }  // the same node again: nothing to do
+            if by == r.node.key {
+                if !list.nodes.iter().any(|n| n.key == by) {
+                    return Err(ApiError::new(409, "this computer was let in with this invite and has been removed since; it needs a new invite"));
+                }
+                row = Some((current, from));
+                return Ok(());  // the same node again: nothing to do
+            }
             return Err(ApiError::new(409, "this invite was already used"));
         }
         if now_millis() >= exp {
@@ -1406,6 +1412,25 @@ pub(crate) mod tests {
         }
         assert!(answer(&a, &probe, "imr1junk")["error"].as_str().unwrap().contains("too many"));
         assert_eq!(answer(&a, &g, &reply_of(&g, &inv3, "gail"))["ok"], true);
+    }
+
+    /// A used invite of a computer that was put out since lets nobody in, and doesn't say that it did.
+    #[test]
+    fn a_used_invite_of_a_computer_that_was_put_out_is_refused() {
+        let a = node_on([6u8; 32], &["alice"]);
+        let b = node_on([6u8; 32], &[]);
+        let reply = reply_of(&b, &week(&a, "moss"), "moss");
+        assert_eq!(admit(&a, &reply, None).unwrap()["ok"], true);
+        let key = fmt_key(&b.seed.public());
+        edit_trust(&a, |list, _, _| {
+            list.nodes.retain(|n| n.key != key);
+            list.scoped.retain(|s| s.key != key);
+            Ok(())
+        }).unwrap();
+        let e = admit(&a, &reply, None).unwrap_err();
+        assert!(e.status == 409 && e.message.contains("new invite"), "{} {}", e.status, e.message);
+        assert!(answer(&a, &b, &reply)["error"].as_str().unwrap().contains("new invite"));
+        assert!(a.members.read().unwrap().node_by_key(&b.seed.public()).is_none());
     }
 
     /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with

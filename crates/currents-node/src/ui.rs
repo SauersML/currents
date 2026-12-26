@@ -10,7 +10,8 @@
 //! two. A request id is taken once, within `FRESH_MS` of its time. The data routes are reachable only through here.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use axum::body::{Body, Bytes};
@@ -20,7 +21,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post as posted};
 use axum::Router;
 use currents_core::now_millis;
+use futures::StreamExt;
 use serde_json::json;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
 use crate::api::{blocking, json_resp, messages_json, named_current, params, parse_json, AppState};
@@ -102,12 +105,22 @@ struct View {
     seen: HashMap<String, i64>,
 }
 
-#[derive(Default)]
 pub struct Sessions {
     open: Mutex<HashMap<[u8; 16], View>>,
+    /// Requests over SMALL that are read or worked on now.
+    large: Arc<Semaphore>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self { Sessions { open: Mutex::default(), large: Arc::new(Semaphore::new(LARGE_AT_ONCE)) } }
 }
 
 impl Sessions {
+    /// Whether a live view has this id. Whoever sends one knows the link, or has seen a request of its page.
+    fn knows(&self, id: &[u8]) -> bool {
+        <[u8; 16]>::try_from(id).is_ok_and(|id| self.open.lock().unwrap().get(&id).is_some_and(|v| v.auth.who.exp_ms > now_millis()))
+    }
+
     /// A new view key for `who`, valid until the earlier of 12 hours and the agent token's own expiry.
     pub fn open(&self, mut who: Caller, post: bool) -> (String, i64) {
         let now = now_millis();
@@ -181,9 +194,49 @@ fn data_routes(state: AppState, full: bool) -> Router {
     r.fallback(|| async { ApiError::new(404, "no such endpoint") }).with_state(state)
 }
 
+/// What anybody may send to /ui/api/x before it is known who it is.
+const SMALL: usize = 2 * 1024 * 1024;
+/// How many larger requests, each a file, are held at once. Opening one takes several times its size.
+const LARGE_AT_ONCE: usize = 2;
+/// How long a sender may pause, and how long a whole request may take.
+const PAUSE: Duration = Duration::from_secs(15);
+const WHOLE: Duration = Duration::from_secs(300);
+
+/// Reads a request to /ui/api/x. Over SMALL, only what begins with the id of a live view is kept (`full`), and
+/// LARGE_AT_ONCE of them; the rest is read and dropped, so that its sender gets to the answer. The permit goes on until the
+/// request is done with. Err: the answer.
+async fn take_body(s: &AppState, body: Body, full: bool) -> Result<(Vec<u8>, Option<OwnedSemaphorePermit>), ApiError> {
+    let (mut out, mut n, mut permit, mut refused) = (Vec::new(), 0usize, None, None);
+    let mut body = body.into_data_stream();
+    let slow = || ApiError::new(408, "the request came too slowly; send it again");
+    let until = tokio::time::Instant::now() + WHOLE;
+    loop {
+        let next = tokio::time::timeout_at(until.min(tokio::time::Instant::now() + PAUSE), body.next()).await.map_err(|_| slow())?;
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|_| ApiError::new(400, "the request was cut off"))?;
+        n += chunk.len();
+        if n > UI_EXCHANGE_BODY { return Err(ApiError::new(413, "the request is too large")); }
+        if refused.is_some() { continue; }
+        if n > SMALL && permit.is_none() {
+            // Fewer than 16 bytes so far: then this chunk alone is over SMALL, and it holds the id.
+            let id = if out.len() >= 16 { &out[..16] } else { &chunk[..16] };
+            if !full || !s.ui.knows(id) { refused = Some(expired()); } else {
+                permit = s.ui.large.clone().try_acquire_owned().ok();
+                if permit.is_none() {
+                    refused = Some(ApiError::new(503, "this computer is taking other files from its pages just now; try again in some seconds"));
+                }
+            }
+            if refused.is_some() { out = Vec::new(); continue; }
+        }
+        out.extend_from_slice(&chunk);
+    }
+    match refused { Some(e) => Err(e), None => Ok((out, permit)) }
+}
+
 /// POST /ui/api/x. Anything that does not open under a live view's key gets the same 401; a stale or repeated request
 /// gets a sealed 409 carrying the node's time.
-pub async fn exchange(s: AppState, body: Bytes, full: bool) -> Response {
+pub async fn exchange(s: AppState, body: Body, full: bool) -> Response {
+    let (body, _large) = match take_body(&s, body, full).await { Ok(b) => b, Err(e) => return e.into_response() };
     let now = now_millis();
     let Some(id) = body.get(..16).and_then(|b| <[u8; 16]>::try_from(b).ok()) else { return expired().into_response() };
     let Some((auth, request, answer)) = s.ui.open.lock().unwrap().get(&id).filter(|v| v.auth.who.exp_ms > now)
@@ -253,11 +306,12 @@ async fn me(State(s): State<AppState>, Viewer(who): Viewer, parts: axum::http::E
 }
 
 /// The largest file the page may attach (the node takes up to MAX_FILE from its own clients). The page sends it as
-/// base64url in its padded, sealed request, so the request is up to about 2.7 times that: see UI_EXCHANGE_BODY.
+/// base64url in its padded, sealed request, so the request is up to twice that: see UI_EXCHANGE_BODY.
 pub const UI_MAX_UPLOAD: usize = 16 * 1024 * 1024;
 const UI_UPLOAD_BODY: usize = UI_MAX_UPLOAD / 3 * 4 + 4096;
-/// What /ui/api/x takes on a view that can post: a request padded to the next power of two over UI_UPLOAD_BODY.
-pub const UI_EXCHANGE_BODY: usize = 64 * 1024 * 1024;
+/// What /ui/api/x takes on a view that can post: a request padded to the next power of two over UI_UPLOAD_BODY, with its id,
+/// nonce and tag (`take_body`).
+const UI_EXCHANGE_BODY: usize = UI_UPLOAD_BODY.next_power_of_two() + 64;
 
 /// POST /ui/api/files {name, type, data}: store a file for a post of the key's agent; data is base64url. Answers {file}
 /// as POST /api/files does, whose id then goes in /ui/api/messages' files.

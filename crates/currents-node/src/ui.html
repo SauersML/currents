@@ -257,6 +257,7 @@ async function exchange(q) {
                                                         frame(te.encode(JSON.stringify(inner)), MIN_REQUEST)));
   const r = await fetch('/ui/api/x', { method: 'POST', body: new Blob([C.id, iv, ct]), cache: 'no-store', headers: { 'Content-Type': 'application/octet-stream' } });
   if (r.status === 401) { expired(); throw new Error('link expired'); }
+  if (r.status === 503) { const e = new Error('the computer is busy with other files; try again in a moment'); e.busy = true; throw e; }
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const buf = new Uint8Array(await r.arrayBuffer());
   const pt = unframe(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12), additionalData: C.id },
@@ -601,7 +602,12 @@ function composer(onSend, placeholder) {
       for (let i = 0; i < files.length; i++) {
         note.textContent = 'Sending ' + files[i].name + (files.length > 1 ? ' (' + (i + 1) + ' of ' + files.length + ')' : '') + '…';
         const data = new Uint8Array(await files[i].arrayBuffer());
-        const r = await call('/ui/api/files', { name: files[i].name, type: files[i].type || 'application/octet-stream', data: b64uBig(data) });
+        const file = { name: files[i].name, type: files[i].type || 'application/octet-stream', data: b64uBig(data) };
+        let r;
+        for (let tries = 0; !r; tries++) {
+          try { r = await call('/ui/api/files', file); }
+          catch (e) { if (!e.busy || tries > 5) throw e; await new Promise(go => setTimeout(go, 2000 + 3000 * Math.random())); }
+        }
         ids.push(r.j.file.id);
       }
       await onSend(text, ids);

@@ -95,8 +95,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/welcome", get(welcome))
         .route("/api/ui-sessions", axum::routing::post(ui_session))
         .route("/ui", get(crate::ui::page))
-        .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Bytes| crate::ui::exchange(s.0, b, true))
-            .layer(axum::extract::DefaultBodyLimit::max(crate::ui::UI_EXCHANGE_BODY)))  // a view that posts may attach files
+        .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Body| crate::ui::exchange(s.0, b, true)))
         .route("/api/names", get(names))
         .route("/api/stream", get(stream))
         .route(
@@ -122,7 +121,7 @@ pub fn ui_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(crate::ui::page))
         .route("/ui", get(crate::ui::page))
-        .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Bytes| crate::ui::exchange(s.0, b, false)))
+        .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Body| crate::ui::exchange(s.0, b, false)))
         .fallback(|| async { ApiError::new(404, "no such endpoint") })
         .with_state(state)
 }

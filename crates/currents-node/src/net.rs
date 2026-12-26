@@ -4012,6 +4012,33 @@ mod tests {
         Ok(())
     }
 
+    /// A relay that goes away after a long time changes nothing at once. Only if it stays away the other way is tried.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_has_just_gone_does_not_close_the_network() -> Result<()> {
+        use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+        let mut server = ServerConfig::default();
+        server.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let relay = Server::spawn(server).await?;
+        let seeds = [Seed::generate(), Seed::generate()];
+        let mut list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        list.relays = vec![format!("http://{}", relay.http_addr().unwrap())];
+        let mut one = stopped(&[list.clone(), list], &seeds, &[])?;
+        one.truncate(1);
+        one[0].2.proxy = Some("http://127.0.0.1:9".into());
+        let up = kept(one, CLOSELY).await?;
+        let dialer = || up[0].0.dialer.lock().unwrap().clone();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while !dialer().is_some_and(|d| d.has_relay() && d.since.elapsed() > RELAY_TIME + Duration::from_secs(1)) { tokio::time::sleep(Duration::from_millis(50)).await; }
+        }).await.context("the relay is not reached")?;
+        let first = dialer().unwrap();
+        relay.shutdown().await?;
+        tokio::time::timeout(Duration::from_secs(60), async { while first.has_relay() { tokio::time::sleep(Duration::from_millis(20)).await; } }).await.context("it doesn't notice")?;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!first.endpoint.is_closed(), "closed at the first look without a relay");
+        tokio::time::timeout(Duration::from_secs(60), first.endpoint.closed()).await.context("it stays with a way that leads to no relay")?;
+        Ok(())
+    }
+
     /// The trust file names a new relay and the endpoint never takes it over: the sync loop goes on without.
     #[tokio::test(flavor = "multi_thread")]
     async fn relays_that_are_not_taken_over_do_not_stop_the_sync() -> Result<()> {

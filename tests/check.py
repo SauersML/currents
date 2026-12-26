@@ -208,6 +208,7 @@ def main():
         spent = invite("biscuit")
         rc, out = cl("a", "invite", "revoke", "biscuit")
         check("the invite is cancelled", rc == 0, out)
+        time.sleep(15)  # moss is alone now: its node still answers for a while, or a slow computer would hear nothing
         rc, out = cl("b", "join", spent, *fresh("b"))
         check("the join is refused, and the error names check before its last line", rc == 1 and "helps: currents check" in out
               and "currents check" not in out.splitlines()[-1], out)

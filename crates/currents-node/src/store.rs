@@ -3449,7 +3449,10 @@ impl Store {
             if there.is_empty() { summary.to_string() } else {
                 format!("{}\n\nIn currents you are in already:\n{}", summary.trim_end(), there.join("\n"))
             }
-        } else if new.is_empty() { return Ok(None) } else {
+        } else if new.is_empty() {
+            tx.commit()?; // what is gone is forgotten
+            return Ok(None);
+        } else {
             format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", new.join("\n"))
         };
         let row = Self::notice_in(&tx, node_key, agent, to_key, "readers", &text)?;

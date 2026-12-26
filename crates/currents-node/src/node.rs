@@ -6684,6 +6684,18 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn who_reads_along_again_is_news_again() {
+        let (node, alice, ..) = setup();
+        let item = |id: &str| (id.to_string(), format!("{id} can read it"), String::new());
+        let look = |items: &[&str]| node.store.audience_notice("a.alice", &fmt_key(&alice.public()), &fmt_key(&node.me()),
+            &items.iter().map(|i| item(i)).collect::<Vec<_>>(), "all of them").unwrap().map(|r| r.text.unwrap());
+        assert!(look(&["bob", "carol"]).is_some());
+        assert_eq!(look(&["bob"]), None, "one fewer is no news");
+        assert!(look(&["bob", "carol"]).is_some_and(|t| t.contains("carol can read it")), "carol is back");
+        assert_eq!(look(&["bob", "carol"]), None);
+    }
+
     /// h.bob sends dana the key `ck` for `id`, right or wrong.
     fn grant(mac: &Node, bob: &Caller, id: &str, ck: &[u8; 32]) {
         let ck = currents_core::b64u(ck);

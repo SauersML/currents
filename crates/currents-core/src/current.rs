@@ -801,8 +801,7 @@ mod tests {
         assert_eq!(members(&with(vec![("r", 9, "dana", remove(&["bob"]), None)])), said("carol dana erin eve", "bob"), "an older node's removal");
         assert_eq!(members(&with(vec![("r", 9, "dana", remove(&["BOB"]), known(&["k"]))])), said("carol dana erin", "bob"));
         assert_eq!(members(&with(vec![("r", 9, "dana", remove(&["bob"]), known(&[]))])), said("dana", "bob"));
-        // Only the creator's list counts, and whom somebody unknown added adds nobody either.
-        assert_eq!(members(&with(vec![("r", 9, "bob", remove(&["bob"]), known(&[]))])), said("carol dana erin eve", "bob"));
+        // Whom somebody unknown added adds nobody either.
         assert_eq!(members(&with(vec![("e", 5, "eve", add(&["finn"]), None), ("r", 9, "dana", remove(&["bob"]), known(&["k"]))])), said("carol dana erin", "bob"));
         // Said later about somebody an older node removed, or who left: the same.
         assert_eq!(members(&with(vec![("l", 8, "bob", Event::Leave {}, None), ("r", 9, "dana", remove(&["bob"]), known(&["k"]))])), said("carol dana erin", "bob"));

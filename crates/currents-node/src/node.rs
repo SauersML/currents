@@ -7842,7 +7842,7 @@ pub(crate) mod tests {
                 (SELECT max(id) FROM messages WHERE kind = 'event' AND (meta LIKE '%\"add\"%' OR meta LIKE '%\"topic\"%') AND meta NOT LIKE '%\"create\"%')", [&ts]).unwrap(), 1);
             take_out(&mac, &bob, "dana");
             assert_eq!(in_plan(&mac).join(" "), there, "{what}");
-            let steps: Vec<_> = mac.store.event_steps("h.bob/plan").unwrap().into_iter().map(|r| { let m = Meta::parse(&r.3).unwrap(); let after = m.after(); (r.0, r.1, r.2, m, after) }).collect();
+            let steps: Vec<_> = mac.store.event_steps("h.bob/plan").unwrap().iter().map(|r| { let m = Meta::parse(&r.3).unwrap(); let after = m.after(); (r.0.clone(), r.1.clone(), r.2.clone(), m, after) }).collect();
             let removal = steps.iter().find(|r| matches!(r.3.event, Some(Event::Remove { .. }))).unwrap();
             assert_eq!(removal.4.len(), usize::from(what == "dana"), "{what}: it names only what concerns dana");
             let members = |until: &str, named: bool| {
@@ -7886,7 +7886,7 @@ pub(crate) mod tests {
         write(&Event::Add { members: vec!["dana".into()] });
         take_out(&mac, &bob, "dana");
         assert_eq!(in_plan(&mac), ["h.bob", "h.heron", "h.pickle"]);
-        let named = mac.store.event_steps("h.bob/plan").unwrap().into_iter().map(|r| Meta::parse(&r.3).unwrap())
+        let named = mac.store.event_steps("h.bob/plan").unwrap().iter().map(|r| Meta::parse(&r.3).unwrap())
             .find(|m| matches!(m.event, Some(Event::Remove { .. }))).unwrap().after();
         assert_eq!(named.len(), 1, "the add of dana");
     }

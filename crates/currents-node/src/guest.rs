@@ -147,7 +147,8 @@ impl Node {
     /// Keeps a letter that a guest's node wrote to the readers here it may write to. Refused if none is left.
     pub(crate) fn keep_to_invited(&self, env: &Envelope, o: &mut Opened, members: &MemberList) -> Result<()> {
         let writer = parse_key(&env.node)?;
-        let Some(guest) = members.scope(&writer) else { return Ok(()) };
+        let Some(mut guest) = members.scope(&writer) else { return Ok(()) };
+        crate::people::narrow(self, &env.node, &o.header.from, &mut guest)?;
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
         self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))?;
         self.keep_to(&guest, false, env, o, &meta)

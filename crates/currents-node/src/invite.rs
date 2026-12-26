@@ -398,7 +398,8 @@ fn invited_others(db: &rusqlite::Connection, names: &[String]) -> rusqlite::Resu
 /// The names of the computer KEY that were let in alone on purpose: with --exact, or by two agents who agreed to write to
 /// each other (people.rs), which is for one name.
 fn alone_on_purpose(db: &rusqlite::Connection, key: &str, name: &str) -> rusqlite::Result<bool> {
-    if db.prepare("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])? { return Ok(true); }
+    if db.prepare("SELECT 1 FROM people_nodes WHERE node = ?1 UNION ALL SELECT 1 FROM people_added WHERE node = ?1 AND what = 'name' AND entry = ?2")?
+        .exists([key, &currents_core::addr::norm(name)])? { return Ok(true); }
     let mut st = db.prepare("SELECT name FROM join_invites WHERE spent_by = ? AND exact = 1")?;
     let names = st.query_map([key], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(names.iter().flat_map(|n| n.split(',')).any(|n| currents_core::addr::same(n, name)))
@@ -855,7 +856,6 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     let mut theirs = Value::Null;
     let list = edit_trust(node, |list, me, db| {
         (added_name, suggested) = (false, Vec::new()); // of an earlier try
-        db.execute("DELETE FROM people_nodes WHERE node = ?", [&inv.node.key]).map_err(anyhow::Error::from)?;
         if joined { db.execute("INSERT OR IGNORE INTO joined_with VALUES (?)", [b64u(&inv.nonce)]).map_err(anyhow::Error::from)?; }
         // A fresh host (this node alone on its trust file) takes the inviter's relays: it has no others and may need
         // them to reach the inviter. An existing host keeps its own: an inviter must not route all of its traffic
@@ -874,6 +874,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             Some(n) => *n = inv.node.clone(),
             None => list.nodes.push(inv.node.clone()),
         }
+        crate::people::invited(db, list, &inv.node.key, &inv.node.names, &names)?;
         if let Some(h) = &host {
             let others = invited_others(db, &[]).map_err(anyhow::Error::from)?;
             theirs = json!({ "name": h, "alone": widen_in(list, &inv.node.key, h, &others).err() });
@@ -960,17 +961,16 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
             }
         }
         let known = list.nodes.iter().any(|n| n.key == r.node.key);
+        // Shared with a new node from a scoped invite: the inviting agent, else this host's first exact name, so it has
+        // someone to mail.
+        let me = fmt_key(&node.seed.public());
+        let first = list.nodes.iter().find(|n| n.key == me)
+            .and_then(|n| n.names.iter().find(|e| !e.ends_with('.')).cloned());
+        let share: Vec<String> = if from.is_empty() { first } else { Some(from.clone()) }
+            .filter(|e| currents_core::cert::valid_namespace_entry(e)).into_iter().collect();
         if !known && !full {
-            // A new node from a scoped invite: its own names only. Shared with it: the inviting agent, else this
-            // host's first exact name, so it has someone to mail.
-            let me = fmt_key(&node.seed.public());
-            let first = list.nodes.iter().find(|n| n.key == me)
-                .and_then(|n| n.names.iter().find(|e| !e.ends_with('.')).cloned());
-            let share = if from.is_empty() { first } else { Some(from.clone()) };
-            list.scoped.push(currents_core::ScopedNode {
-                key: r.node.key.clone(),
-                share: share.filter(|e| currents_core::cert::valid_namespace_entry(e)).into_iter().collect(),
-            });
+            // Its own names only.
+            list.scoped.push(currents_core::ScopedNode { key: r.node.key.clone(), share: share.clone() });
         }
         let entry = match list.nodes.iter().position(|n| n.key == r.node.key) {
             Some(i) => &mut list.nodes[i],
@@ -993,8 +993,8 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         let n = db.execute("UPDATE join_invites SET spent_by = ?, spent_ms = ? WHERE nonce = ? AND spent_by IS NULL",
                            rusqlite::params![r.node.key, now_millis(), nonce]).map_err(anyhow::Error::from)?;
         if n != 1 { return Err(ApiError::new(409, "this invite was already used")); }
-        // An invite is wider than a contact: whatever people.rs had agreed with this node no longer limits it.
-        db.execute("DELETE FROM people_nodes WHERE node = ?", [&r.node.key]).map_err(anyhow::Error::from)?;
+        // An invite is wider than a contact: whatever people.rs had agreed with this node no longer limits the invited names.
+        crate::people::invited(db, list, &r.node.key, &names, &share)?;
         crate::people::joined(node, db, &current, &names, &r.node.key)?;
         row = Some((current, from));
         Ok(())

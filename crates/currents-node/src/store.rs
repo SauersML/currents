@@ -2340,6 +2340,12 @@ impl Store {
         Ok(seen)
     }
 
+    /// Whether a node view may show every change of the current THREAD that this node can read (`ui_shown`).
+    pub fn events_shown(&self, thread: &str) -> Result<bool> {
+        Ok(!self.read().prepare_cached("SELECT 1 FROM messages WHERE kind = 'event' AND thread = ? AND text IS NOT NULL AND NOT ui_shown(sender, sender_sub, mode, readers)")?
+            .exists([thread])?)
+    }
+
     pub fn current_events(&self, thread: &str) -> Result<Vec<(String, String, String, String)>> {
         let db = self.read();
         let mut st = db.prepare("SELECT env_id, ts, sender, meta FROM messages WHERE kind = 'event' AND thread = ? \

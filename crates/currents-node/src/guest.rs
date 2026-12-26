@@ -853,6 +853,46 @@ mod tests {
         }
     }
 
+    /// The view of a computer's owner says of a current who is in it, who made it and what it is about only if every change of that
+    /// may show there. Else it says that there is one.
+    #[test]
+    fn the_owners_view_says_who_is_in_a_current_only_if_they_agreed() {
+        let n = net();
+        let view = Caller::node_view(i64::MAX);
+        let shown = |id: &str| {
+            let one = n.mac.current_view(&view, id).unwrap();
+            let listed = n.mac.currents(&view).unwrap().into_iter().find(|c| c["id"] == json!(id));
+            for c in listed.iter() { for k in ["kind", "topic", "creator", "members", "former"] { assert_eq!(c[k], one[k], "{k}, in the list and by itself"); } }
+            (one, listed.is_some())
+        };
+        let nothing = |v: &Value| assert_eq!((&v["kind"], &v["topic"], &v["creator"], &v["former"]), (&json!(null), &json!(""), &json!(null), &json!(null)), "{v}");
+        for open in [false, true] {
+            let name = if open { "square" } else { "secret" };
+            for a in ["h.bob", "h.heron"] { n.mac.store.set_consent(a, false, &currents_core::now_ts()).unwrap(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+            let (id, _) = n.mac.new_current(&n.moss, name, &[], "a cake", open).unwrap();
+            n.mac.current_send(&n.moss, &id, json!({ "text": "alone here" }), None).unwrap();
+            let (v, listed) = shown(&id);
+            nothing(&v);
+            assert_eq!((&v["members"], listed), (&json!([]), false));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            n.mac.store.set_consent("h.bob", true, &currents_core::now_ts()).unwrap();
+            let (v, listed) = shown(&id);
+            assert_eq!((&v["topic"], &v["members"], &v["creator"], listed), (&json!("a cake"), &json!(["h.bob"]), &json!("h.bob"), true), "all in it agreed");
+            // Somebody who did not agree has a part in it, and is gone again: what h.bob writes for itself shows.
+            n.mac.current_add(&n.moss, &id, &["h.heron".into()]).unwrap();
+            let topic = currents_core::current::Event::Topic { topic: "a cake for dana".into() };
+            n.mac.current_send(&n.heron, &id, json!({ "text": "a cake for dana" }), Some(&topic)).unwrap();
+            nothing(&shown(&id).0);
+            n.mac.current_op(&n.heron, &json!({ "op": "leave", "current": id })).unwrap();
+            n.mac.current_send(&n.moss, &id, json!({ "text": "alone again" }), None).unwrap();
+            let (v, listed) = shown(&id);
+            nothing(&v);
+            assert_eq!((&v["members"], listed), (&json!(["h.bob"]), true), "who wrote what shows");
+        }
+        let (v, _) = shown("dm:h.bob+h.heron");
+        assert_eq!(v["kind"], "dm");
+    }
+
     /// Whoever is added hears how many posts it can read, without the changes of who is in the current.
     #[test]
     fn an_add_counts_the_posts_alone() {

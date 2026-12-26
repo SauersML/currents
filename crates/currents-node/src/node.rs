@@ -4034,6 +4034,11 @@ impl Node {
         let state = self.current_state(current)?;
         let me = norm(&who.name);
         Ok(match state {
+            // The changes of a current are mail too: who is in it and what it is about show only if all of them may. Else it
+            // says that there is one, and who wrote what shows of it.
+            Some(_) if who.is_node_view() && !self.store.events_shown(current)? =>
+                json!({ "id": current, "label": current, "kind": null, "topic": "", "creator": null, "history": null,
+                        "members": senders, "participants": true, "member": false, "created": true }),
             Some(s) => {
                 let label = match (&s.kind, currents_core::current::dm_pair(current)) {
                     (Kind::Dm, Some((a, b))) => if a == me { b } else { a },

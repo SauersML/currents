@@ -3289,6 +3289,12 @@ mod tests {
     fn relay_selection_is_opt_in() {
         assert_eq!(relay_mode(&[]).unwrap(), RelayMode::Disabled);
         assert_eq!(relay_mode(&["n0".into()]).unwrap(), RelayMode::Default);
+        // The client names their hosts, for whoever has to allow them in a web proxy: PUBLIC_RELAYS.
+        let client = include_str!("../../../clients/currents.py");
+        let ours: Vec<&str> = client.split("PUBLIC_RELAYS = ").nth(1).unwrap().lines().next().unwrap().split('"').filter(|w| w.len() == 4).collect();
+        let public: Vec<String> = RelayMode::Default.relay_map().urls::<Vec<RelayUrl>>().iter().map(|u| u.host_str().unwrap().trim_end_matches('.').to_string()).collect();
+        assert_eq!(public.len(), ours.len());
+        for n in ours { assert!(public.contains(&format!("{n}-1.relay.n0.iroh.link")), "{n} {public:?}"); }
         let custom = "https://relay.example.org";
         let url = custom.parse::<RelayUrl>().unwrap();
         let only = relay_mode(&[custom.into()]).unwrap().relay_map();

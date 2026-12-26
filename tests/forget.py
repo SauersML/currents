@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""`currents forget`: a node that is gone for good leaves room for a new one. It shows first what would go, refuses while the node
+answers or the system starts it, and deletes nothing. Loopback only.
+
+  python3 tests/forget.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+"""
+import json
+import os
+import signal
+import socket
+
+from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
+
+
+def main():
+    a, work = suite_args("currents")
+    im = client_module()
+    api, udp = free_port(), free_port(socket.SOCK_DGRAM)
+    home, mail = os.path.join(work, "home"), os.path.join(work, "mail")
+    node, entry = os.path.join(mail, "node"), os.path.join(mail, "nodes.json")
+    os.makedirs(home)
+
+    def cl(*args):
+        env = client_env(mail, api, HOME=home, USERPROFILE=home, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"))
+        for n in ("CURRENTS_URL", "ISLANDMAIL_URL"):  # the node's address is in its config
+            del env[n]
+        return run_client(a.currents, env, *args, timeout=150)
+
+    def start(name):
+        return cl("start", name, "--no-relay", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
+
+    def pid(folder=node):
+        try:
+            with open(os.path.join(folder, "node.pid")) as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            return 0
+
+    def stop(folder=node):
+        p = pid(folder)
+        if p > 1 and im.proc_start(p):
+            os.kill(p, signal.SIGTERM)
+            wait_for(lambda: not im.proc_start(p), timeout=30)
+
+    def there():
+        out = {}
+        for d, _, names in os.walk(mail):
+            for n in names:
+                with open(os.path.join(d, n), "rb") as f:
+                    out[os.path.relpath(os.path.join(d, n), mail)] = None if n in ("node.log", "setup.lock") or "data" in d else f.read()
+        return out
+
+    def refused(what, words, *args):
+        was = there()
+        rc, out = cl("forget", *args)
+        check(what, rc == 1 and all(w in out for w in words) and set(there()) >= set(was) and all(there()[n] == v for n, v in was.items()), out)
+
+    try:
+        rc, out = start("moss")
+        check("moss has a node", rc == 0, out)
+        refused("a node that answers isn't forgotten, by its port", ["still answers", "nothing was changed"], str(api), "--yes")
+        refused("nor by its name", ["still answers"], "moss", "--yes")
+        refused("a name that no node here has", ["no node here is zebra", "127.0.0.1:%d" % api], "zebra", "--yes")
+        stop()
+        with socket.socket() as s:  # as a node that hangs, or another program
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if wait_for(lambda: not s.bind(("127.0.0.1", api)), timeout=60, every=1)[0]:
+                s.listen(5)
+                refused("nor one whose port still takes connections", ["takes connections"], "moss", "--yes")
+        config = os.path.join(node, "config.json")
+        if os.name != "nt":
+            for path, text in ((("Library", "LaunchAgents", "x.plist"), "<string>/opt/currents-node</string><string>run</string><string>%s</string>"),
+                               ((".config", "systemd", "user", "x.service"), "[Service]\nExecStart=/opt/currents-node run %s\n")):
+                file = os.path.join(home, *path)
+                os.makedirs(os.path.dirname(file))
+                with open(file, "w") as f:
+                    f.write(text % config)
+                refused("nor one that the system starts again: " + path[-1], ["started again by itself", file], str(api), "--yes")
+                os.unlink(file)
+
+        was = there()
+        rc, out = cl("forget", "moss")
+        check("it shows what would go, and changes nothing", rc == 0 and out.startswith("this would go: ") and all(w in out for w in (
+            entry, config, os.path.join(node, "data"), "Nothing is deleted", "currents forget moss --yes")) and there() == was, out)
+        rc, out = cl("forget", "moss", "--yes")
+        aside = [os.path.join(node, n) for n in os.listdir(node) if n.startswith("unused-")]
+        check("with --yes all of it goes into one folder", rc == 0 and len(aside) == 1 and aside[0] in out, out)
+        now = there()
+        kept = {n: os.path.relpath(os.path.join(aside[0], os.path.relpath(n, "node")), mail) for n in was if n.startswith("node" + os.sep) and not n.endswith("setup.lock")}
+        check("nothing is lost", all(now.get(to, 0) == was[n] for n, to in kept.items()) and not os.path.exists(config), sorted(now))
+        with open(os.path.join(aside[0], "nodes.json")) as f, open(entry) as g:
+            check("its entry is there, too, and no longer in nodes.json", list(json.load(f)) == ["http://127.0.0.1:%d" % api] and json.load(g) == {})
+        check("the agent's key stays", os.path.join("identities", "moss.json") in now and "stay where they are: moss" in out, out)
+        rc, out = start("pine")
+        check("there is room for a new one at the same address", rc == 0 and "done: you are pine" in out, out)
+
+        # One whose config is somewhere else, or was thrown away by hand.
+        stop()
+        os.rename(node, os.path.join(work, "gone"))
+        rc, out = start("oak")
+        check("a start in its place names forget", rc == 1 and "currents forget %d" % api in out, out)
+        rc, out = cl("forget")
+        check("without a name it lists what was seen", rc == 0 and "127.0.0.1:%d" % api in out, out)
+        im.DIR, im.MAIL, im.LOOK_ONLY = mail, "http://127.0.0.1:%d" % api, True
+        os.environ.pop("CURRENTS_URL", None)
+        os.environ.pop("ISLANDMAIL_URL", None)
+        row = im.check_node()[0]
+        check("check names it, without the address", row[0] == "wrong" and "currents forget" in row[1] and str(api) not in str(row), str(row))
+        was = there()
+        rc, out = cl("forget", str(api))
+        check("only its entry would go", rc == 0 and entry in out and "isn't known here" in out and "config.json" not in out and there() == was, out)
+        rc, out = cl("forget", str(api), "--yes")
+        check("and it goes", rc == 0 and json.load(open(entry)) == {} and not os.path.exists(node), out)
+        rc, out = start("oak")
+        check("then the new one starts", rc == 0 and "done: you are oak" in out, out)
+    finally:
+        stop()
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

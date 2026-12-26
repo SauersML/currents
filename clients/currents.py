@@ -20,6 +20,7 @@ on every later use.
 """
 import argparse
 import base64
+import contextlib
 import csv
 import datetime
 import errno
@@ -2787,7 +2788,7 @@ def no_node_at(api):
     if MAIL in known_nodes():
         raise Fail("this computer has had a node at %s, and it may only be restarting; nothing was changed. If it stays away, "
                    "start it the way it was started. For a second node beside it: --api 127.0.0.1:PORT. If the old one is gone "
-                   "for good: remove the entry %s from %s" % (MAIL, MAIL, known_nodes_path()))
+                   "for good: currents forget %d" % (MAIL, urllib.parse.urlsplit(MAIL).port or 80))
 
 
 def spawn_node(exe, config, env=None):
@@ -3588,6 +3589,125 @@ def cmd_restart(a):
     print("the node runs again")
 
 
+def starts_node(at):
+    # What starts a node with the API address AT (127.0.0.1:PORT) by itself: a file of launchd or systemd, or cron. None: nothing seen.
+    texts = []
+    for folder, end in (("Library/LaunchAgents", ".plist"), (".config/systemd/user", ".service")):
+        folder = os.path.join(os.path.expanduser("~"), folder)
+        for name in os.listdir(folder) if os.path.isdir(folder) else ():
+            if name.endswith(end):
+                try:
+                    with open(os.path.join(folder, name), encoding="utf-8") as f:
+                        texts.append((os.path.join(folder, name), html.unescape(f.read())))
+                except (OSError, ValueError):
+                    pass
+    if os.name != "nt" and shutil.which("crontab"):
+        try:
+            texts += [("crontab -e", line) for line in _quiet("crontab", "-l").stdout.splitlines() if line.startswith("@reboot")]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for where, text in texts:
+        if "-node" not in text:
+            continue
+        # Its config: a path in a <string>, in quotes, with escaped blanks, or plain.
+        for path in re.findall(r"(?:(?<=<string>)|(?<=\")|(?<=[\s=]))(/(?:\\.|[^\\\n<>\"'])*?\.json)(?=[<\"\s]|$)", text):
+            for p in (path, re.sub(r"\\(.)", r"\1", path)):
+                try:
+                    if node_config(p)[1].get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:") == at:
+                        return where
+                except (Fail, OSError, ValueError, LookupError, AttributeError, TypeError):
+                    pass
+    return None
+
+
+def cmd_forget(a):
+    # A node that is gone for good: its address leaves nodes.json, so that a new one can take it. Nothing is deleted: what was
+    # its goes into a folder unused-*.
+    config = os.path.abspath(default_config())
+    try:
+        own = node_config(config)[1].get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
+    except (Fail, OSError, ValueError, LookupError, AttributeError, TypeError):
+        own = None
+    known = known_nodes()
+    if not a.node:
+        if not known:
+            print("no node has been seen from here")
+        for url in known:
+            at = urllib.parse.urlsplit(url).netloc
+            print("%s%s" % (at, ", this computer's own" if at == own else ""))
+        if known:
+            print("One that is gone for good: currents forget PORT, which first shows what would go")
+        return
+    want = a.node.strip().rstrip("/").rpartition("//")[2]
+    try:
+        with open(node_config(config)[3], encoding="utf-8") as f:
+            entry = json.load(f)
+        me = "ed25519:" + b64u(ed25519_public(read_node_seed(node_config(config)[2])))
+        names = next(n.get("names") or [] for n in entry["nodes"] if n["key"] == me)
+    except (Fail, OSError, ValueError, LookupError, TypeError, StopIteration):
+        names = []
+    if own and any(_covers(n, _addr(want).lstrip("@")) for n in names):
+        url = "http://" + own
+    else:
+        fits = [u for u in known if want in (urllib.parse.urlsplit(u).netloc, str(urllib.parse.urlsplit(u).port))]
+        if own and want in (own, own.rpartition(":")[2]):
+            fits = ["http://" + own]
+        if len(fits) != 1:
+            raise Fail("%s here is %s. Those seen: %s" % ("no node" if not fits else "more than one node", _one_line(want),
+                                                       ", ".join(urllib.parse.urlsplit(u).netloc for u in known) or "none"))
+        url = fits[0]
+    at, mine = urllib.parse.urlsplit(url).netloc, own is not None and url == "http://" + own
+    where = urllib.parse.urlsplit(url)
+    if where.scheme != "http":
+        raise Fail("%s is a server, not a node of this computer; nothing was changed" % at)
+    # Whatever takes the connection there, also one that hangs or that is another's: then nothing here is touched.
+    with socket.socket() as s:
+        s.settimeout(5)
+        try:
+            taken = s.connect_ex((where.hostname, where.port or 80)) not in (errno.ECONNREFUSED, getattr(errno, "WSAECONNREFUSED", errno.ECONNREFUSED))
+        except OSError:
+            taken = True
+    if taken or mine and node_processes(config):
+        raise Fail("a program still answers at %s, or takes connections there, so nothing was changed. If it is that node, stop it first" % at)
+    by = (service_file(config) if mine else None) or starts_node(at)
+    if not by and mine and os.name == "nt":
+        found = []
+
+        def look_up(w, k):
+            try:
+                found.append(w.QueryValueEx(k, at_login(config)[0])[0])
+            except FileNotFoundError:
+                pass
+        _run_key(look_up)
+        by = "the entry for your login; to take it out: currents autostart off" if found else None
+    if by:
+        raise Fail("that node isn't running now, but it is started again by itself: %s. Take that out first; nothing was changed" % by)
+    folder = os.path.dirname(config) if mine else DIR
+    things = [n for n in ("config.json", "members.json", "node.seed", "node.pid", "node.log", "autostart.json", "data")
+              if mine and os.path.lexists(os.path.join(folder, n))]
+    say = "%s its entry in %s%s" % ("moved:" if a.yes else "this would go:", known_nodes_path(), "".join(", " + os.path.join(folder, n) for n in things))
+    if not a.yes:
+        print(say)
+        if "data" in things:
+            print("in the last of these is all mail of that node. Nothing is deleted: it all goes into a folder unused-*, beside it")
+        if not mine:
+            print("its own folder isn't known here, and stays as it is")
+        print("to do it: currents forget %s --yes" % shlex.quote(want))
+        return
+    with setting_up(config) if mine else contextlib.nullcontext():
+        old = tempfile.mkdtemp(prefix="unused-", dir=folder)
+        known = known_nodes()
+        if url in known:
+            write_private(os.path.join(old, "nodes.json"), json.dumps({url: known.pop(url)}, indent=1))
+        for name in things:
+            _while_open_elsewhere(os.replace, os.path.join(folder, name), os.path.join(old, name))
+        write_private(known_nodes_path(), json.dumps(known, indent=1))
+    print(say)
+    print("they are now in %s; nothing was deleted" % old)
+    if mine and identities_here():
+        print("the keys of your agents stay where they are: %s" % ", ".join(map(_name, identities_here())))
+
+
 # --- check: what works here and what doesn't. Its output is passed on to others, so it is put together from the words below, numbers and
 # versions alone: never an error's own text, a name, a key, an address or a path.
 
@@ -3679,7 +3799,8 @@ def check_node():
     fresh = "wrong", "nothing is set up on this computer yet. Take the invite you were sent", JOIN_AGAIN
     if not own and not known and env_var("URL") is None and not identities_here():
         return fresh, None  # whatever answers at the usual address is another user's
-    by_hand = "" if own else "; start it the way it was started, then look again"
+    by_hand = "" if own else ("; start it the way it was started, then look again. If it is gone for good, `currents forget` says what "
+                              "is left of it")
     try:
         http("GET", MAIL + "/api/node", timeout=10)
         return ("good", "it runs and answers", None), node_info()
@@ -9877,6 +9998,7 @@ HELP = (
         ("restart", "start its node, or start it again after an update"),
         ("allow NAME.", "names under one that another computer has here, or more agents to write to"),
         ("remove NAME", "put another computer out"),
+        ("forget PORT", "a node here that is gone for good: what is left of it; --yes puts that aside"),
         ("storage", "what other computers take up here, and how much they may"),
         ("nodekey", "its key, for an invite that only it can use"),
         ("accept REPLY", "the answer to your invite, if it couldn't come by itself"),
@@ -9937,6 +10059,11 @@ def main():
     p.add_argument("name")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_remove)
+    p = sub.add_parser("forget", help="a node of this computer that is gone for good: without --yes this shows what is left of it. It "
+                                      "must not run, nor be started by the system. Nothing is deleted")
+    p.add_argument("node", metavar="NAME-OR-PORT", nargs="?", help="a name that the node held, or its port; without it: the nodes seen here")
+    p.add_argument("--yes", action="store_true", help="do it: its entry and its files go into a folder unused-*")
+    p.set_defaults(fn=cmd_forget)
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
     p.add_argument("--add", action="store_true", help="set the mail tools up for Claude Code and Codex instead (join does it)")
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
@@ -10366,7 +10493,7 @@ def main():
     a.program = program
     _take = a.take
     # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.
-    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart") else 15
+    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart", "forget") else 15
     try:
         MAIL = checked_node_url(MAIL)
         own_node()

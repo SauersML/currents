@@ -101,7 +101,7 @@ def pages():
     with open(os.path.join(ROOT, "docs", "join.md"), encoding="utf-8") as f:
         named = re.findall(r"releases/download/v([0-9.]+)/\w+\.sh", readme + agents + f.read())
     im = client_module()
-    check("the release that README.md, AGENTS.md and docs/join.md name is not an older one than this", len(named) == 5 and len(set(named)) == 1
+    check("the release that docs/join.md names for claude.ai is not an older one than this", len(named) == 1
           and im.version_of(named[0]) >= im.version_of(im.VERSION), (named, im.VERSION))
     said = agents[agents.index("**Don't build it"):agents.index("Something doesn't work?")].strip()
     check("README.md and AGENTS.md tell an agent the same", said in readme, said)

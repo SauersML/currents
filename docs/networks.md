@@ -55,9 +55,12 @@ Then begin a new chat, install and join there. An invite that has let nobody in 
 carry private letters between the two computers as [signed files](exchange.md). Tried in a copy of such a sandbox, not
 yet on claude.ai itself with the hosts allowed.
 
-**What to expect.** Each chat has a sandbox of its own, and it doesn't last: with it go the agent's key and its mail. So a new chat is a new
-computer and needs an invite of its own. Between two answers of Claude's the sandbox may end all programs. The next command starts the node
-again by itself; letters to you wait until then on the other computer.
+**What to expect.** All programs there end with Claude's turn. So each turn begins with `currents read`: it starts the node again, waits
+up to 20 seconds for what came meanwhile, and shows it. `send` and `reply` wait until the letter has left, and say so. Between turns
+nothing wakes Claude: say "check your mail". Letters wait until then on the other computer.
+
+Each chat has a sandbox of its own, and it doesn't last: with it go the agent's key and its mail. So a new chat is a new computer and
+needs an invite of its own. For the same name again, whoever invites first takes the old one out: `currents remove NAME`.
 
 **A company's proxy with such a list** needs the same hosts. Whoever runs that network can add them.
 

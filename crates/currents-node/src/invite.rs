@@ -785,6 +785,13 @@ pub fn joined_already(node: &Node, body: &Value) -> Result<Option<Value>, ApiErr
     })))
 }
 
+/// The answer instead of `joined_already` when the inviting node is there and has removed this one since. The client and
+/// join.sh show it as it is.
+pub fn put_out() -> ApiError {
+    ApiError::new(409, "whoever invited you has removed this computer since, and an invite works only once. Ask them for a new \
+        invite, and use that one. Your letters are all still here")
+}
+
 /// POST /api/joins {invite, lookalike?, ts, sig}, first half: check the invite and make the reply. Nothing changes yet.
 /// `lookalike`: names of the inviting node, by commas, to take though they look like others here (signed as a trailing
 /// "|lookalike=NAMES").

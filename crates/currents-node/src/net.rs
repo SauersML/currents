@@ -656,6 +656,14 @@ async fn reach(d: &Dialer, network: &str, peer: EndpointId) -> Reached {
     tried.unwrap_or(Reached::No)
 }
 
+/// Whether the node with KEY is there now and doesn't let this one in any more. False also when it can't be reached.
+pub async fn put_out_by(node: &Node, key: &str) -> bool {
+    let Some(d) = node.dialer.lock().unwrap().clone() else { return false };
+    let network = node.members.read().unwrap().network.clone();
+    let Some(id) = parse_key(key).ok().and_then(|k| EndpointId::from_bytes(&k).ok()) else { return false };
+    reach(&d, &network, id).await == Reached::Refused
+}
+
 /// GET /api/check: whether other computers can be reached now. For the output of `currents check`, which people pass on:
 /// numbers only, no name, key or address.
 pub async fn check(node: &Node) -> serde_json::Value {

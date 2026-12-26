@@ -505,7 +505,11 @@ async fn join(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Res
     // A client from before v0.5.4 names no turn_s, and hangs up soon after wait_s.
     let (wait, turn) = (secs("wait_s", 120), if v.get("turn_s").is_some() { secs("turn_s", 600) } else { Duration::ZERO });
     let asked = v.clone();
-    if let Some(done) = blocking(&s.node, move |n| crate::invite::joined_already(n, &asked)).await? { return Ok(json_resp(done, 200)); }
+    if let Some(done) = blocking(&s.node, move |n| crate::invite::joined_already(n, &asked)).await? {
+        // Used before, and since then perhaps put out: only the inviting node knows.
+        if crate::net::put_out_by(&s.node, done["inviter"]["key"].as_str().unwrap_or("")).await { return Err(crate::invite::put_out()); }
+        return Ok(json_resp(done, 200));
+    }
     let plan = blocking(&s.node, move |n| crate::invite::join_prepare(n, &v)).await?;
     let outcome = crate::net::dial_join(&s.node, &plan.inv.node, &plan.reply, wait, turn).await;
     Ok(json_resp(blocking(&s.node, move |n| crate::invite::join_finish(n, plan, outcome)).await?, 200))

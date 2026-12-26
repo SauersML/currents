@@ -3890,7 +3890,9 @@ def joined_before(config, invite):
         return None
     try:
         out = owner_step("join", config, invite.strip(), {"invite": invite.strip()})
-    except Fail:
+    except Fail as e:
+        if "has removed this computer" in str(e):
+            raise Fail(join_refusal(str(e).removeprefix("409 /api/joins: "))) from None
         return None
     return out if out.get("already") else None
 
@@ -3961,6 +3963,8 @@ def cmd_join(a):
                          timeout=turn + 45)
     except Fail as e:
         said = join_refusal(str(e).removeprefix("503 /api/joins: "))
+        if "has removed this computer" in said:
+            said = said.removeprefix("409 /api/joins: ")
         if "try again" not in said:
             said = said.replace("409 /api/joins: the inviting node refused:", "the inviting node refused, so ask whoever invited you for "
                                 "a new invite. It said:", 1)

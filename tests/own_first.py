@@ -40,7 +40,9 @@ def main():
             api, udp = ports.setdefault(who, (free_port(), free_port(socket.SOCK_DGRAM)))
             words += ("--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp, "--no-notify", "--no-autostart")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}
-        env.update(HOME=at(who), USERPROFILE=at(who), CURRENTS_DIR=at(who, ".currents"), PATH=bins + os.pathsep + env["PATH"], **more)
+        # One of them has nothing but our programs in its PATH, as on a small system: no ps there.
+        few = sys.platform.startswith("linux") and who == "new"
+        env.update(HOME=at(who), USERPROFILE=at(who), CURRENTS_DIR=at(who, ".currents"), PATH=bins + ("" if few else os.pathsep + env["PATH"]), **more)
         p = subprocess.run([sys.executable, a.currents, *words], env=env, cwd=at(who), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, encoding="utf-8", timeout=300)
         return p.returncode, p.stdout
@@ -97,6 +99,10 @@ def main():
         rc, out = go("new", "join", "--put-aside", line)
         check("the same command again changes nothing", rc == 0 and "already joined as biscuit" in out
               and len([d for d in os.listdir(at("new", ".currents")) if d.startswith("network-")]) == 1, out)
+
+        old = pid("new")
+        rc, out = go("new", "restart")
+        check("restart ends the old one and starts another", rc == 0 and pid("new") != old and not im.proc_start(old), out)
 
         # All programs end between two commands.
         check("(the node ends)", end("new"))

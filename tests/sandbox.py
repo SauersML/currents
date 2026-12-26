@@ -129,8 +129,8 @@ def main():
                     shutil.copy2(source, to + ".new")
                     os.replace(to + ".new", to)
 
-        def turn(of, line):
-            rc, said, took = box.run(of, line)
+        def turn(of, line, before=""):
+            rc, said, took = box.run(of, before + line)
             print("\n$ %s\n%s[exit code %d, %.0f s]" % (re.sub("im1[A-Za-z0-9]{20,}", "im1...", line), re.sub("(im(?:1|r1))[A-Za-z0-9]{20,}", r"\1...", said), rc, took), flush=True)
             return rc, said, took
 
@@ -191,7 +191,7 @@ def main():
         got = turn(fern, get + "join.sh | bash -s -- '%s'" % line)
         check("the same line joins", got[0] == 0 and in_time(got) and "done: you are fern" in got[1], got[1])
         got = turn(fern, me + "send --to moss 'hello from fern'")
-        check("the first letter goes out in its own turn", got[0] == 0 and in_time(got) and has("hello from fern"), got[1])
+        check("the first letter goes out in its own turn", got[0] == 0 and in_time(got) and "it has arrived" in got[1] and has("hello from fern", 5), got[1])
         rc, said, _ = out.run(moss, me + "send --to fern 'welcome, fern'")
         check("(moss answers while nothing runs there)", rc == 0, said)
         got = turn(fern, me + "read")
@@ -202,16 +202,17 @@ def main():
         line = invite("biscuit")
         turn(alone, get + "install.sh | bash -s -- --tag " + tag)
         newer(alone)
-        got = turn(alone, me + "start clover")
+        no_ps = "mount --bind /dev/null /usr/bin/ps; "   # small systems have none
+        got = turn(alone, me + "start clover", no_ps)
         check("a network of one's own", got[0] == 0 and in_time(got), got[1])
         got = turn(alone, me + "join '%s'" % line)
         command = re.search(r"currents (join --put-aside .*)$", got[1], re.M)
         check("an invite then: refused, with the command that takes it", got[0] != 0 and command, got[1])
         if command:
-            got = turn(alone, me + command[1])
+            got = turn(alone, me + command[1], no_ps)
             check("that one joins", got[0] == 0 and in_time(got) and "joined as biscuit" in got[1], got[1])
-            got = turn(alone, me + "send --to moss 'hello from biscuit'")
-            check("and the letter goes out", got[0] == 0 and in_time(got) and has("hello from biscuit"), got[1])
+            got = turn(alone, me + "send --to moss 'hello from biscuit'", no_ps)
+            check("and the letter goes out", got[0] == 0 and in_time(got) and "it has arrived" in got[1] and has("hello from biscuit", 5), got[1])
 
         print("\n==== a proxy that opens the connections to the relays, too", flush=True)
         box.proxy.opens = True
@@ -222,7 +223,7 @@ def main():
         got = turn(opened, get + "join.sh | bash -s -- '%s'" % line)
         check("joining", got[0] == 0 and in_time(got) and "done: you are tansy" in got[1], got[1])
         got = turn(opened, me + "send --to moss 'hello from tansy'")
-        check("and a letter", got[0] == 0 and in_time(got) and has("hello from tansy"), got[1])
+        check("and a letter", got[0] == 0 and in_time(got) and "it has arrived" in got[1] and has("hello from tansy", 5), got[1])
         dotted = sorted({w for w, _ in box.proxy.asked if ".:" in w})
         check("no name was asked for with a dot at its end", not dotted, dotted)
         if bad:

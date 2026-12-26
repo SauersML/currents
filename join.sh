@@ -82,11 +82,14 @@ failed() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; look_here >
 
 # One at a time: two of these would stop each other's node while they set up its service. The lock is a link that names the
 # process; one that was cut off leaves its link behind.
+program() {  # PID [stat]: the name of the program with that number, or its state; nothing when it has ended. Small systems have no ps
+    ps -p "$1" -o "${2:-comm}=" 2>/dev/null || if [ "${2:-}" = stat ]; then sed 's/.*) //; s/ .*//' "/proc/$1/stat" 2>/dev/null; else cat "/proc/$1/comm" 2>/dev/null; fi || true
+}
 LOCK="$IM/join.lock" waited=0
 until ln -s "$$" "$LOCK" 2>/dev/null; do
     [ -L "$LOCK" ] || [ "$waited" -lt 3 ] || break   # no links on this disk: go on without
     pid=$(readlink "$LOCK" 2>/dev/null || true)
-    case "$(ps -p "${pid:-0}" -o comm= 2>/dev/null || true)" in
+    case "$(program "${pid:-0}")" in
         *sh)
             [ "$waited" != 0 ] || echo "currents: the same is being done here already (process $pid): waiting for it"
             [ "$waited" -lt 900 ] || die "process $pid has been at it for 15 minutes. If it hangs, end it (kill $pid) and run your command again" ;;
@@ -210,17 +213,17 @@ bg_node_pid() {  # the pid of a node this script or join started by hand, if it 
     local pid comm
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 1
-    comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
+    comm=$(program "$pid")
     case "$comm" in *currents-node*|*islandmail-node*) echo "$pid" ;; *) return 1 ;; esac
 }
 stop_bg_node() {  # the node join started by hand, so the service can take its port
     local pid comm
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 0
-    comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
+    comm=$(program "$pid")
     case "$comm" in *currents-node*|*islandmail-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
     # Until it has ended: it stops answering a few seconds before it lets go of its store, and a new one needs that.
-    for _ in $(seq 1 150); do case "$(ps -p "$pid" -o stat= 2>/dev/null || true)" in ""|*Z*) return 0 ;; esac; sleep 0.2; done
+    for _ in $(seq 1 150); do case "$(program "$pid" stat)" in ""|*Z*) return 0 ;; esac; sleep 0.2; done
 }
 node_url() {  # wherever this host's node listens
     printf 'http://%s' "$(pyq 'import json,sys; print(json.load(open(sys.argv[1])).get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:"))' "$CONFIG")"

@@ -2447,12 +2447,12 @@ def sealed_note(r):
 
 def until_there(ident, m):
     # After a command that had to start the node: whatever ended it may do so again as soon as this command is done, so it waits until the
-    # letter has arrived. That can take half a minute, as the other computer first has to notice that the old connection is gone.
+    # letter has arrived. That can take a minute, as the other computer first has to notice that the old connection is gone.
     if _woke != "settled":
         return
-    sys.stderr.write("currents: waiting until it has arrived, 45 seconds at most\n")
+    sys.stderr.write("currents: waiting until it has arrived, 70 seconds at most\n")
     sys.stderr.flush()
-    until = time.monotonic() + 45
+    until = time.monotonic() + 70
     try:
         while time.monotonic() < until:
             rs = message(ident, m["id"]).get("receipts") or []
@@ -2929,11 +2929,30 @@ def runs_node(config):
         return False
     if os.name == "nt":
         return bool(node_processes(config))
-    try:
-        said = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        return True
+    said = command_lines([pid]).get(pid, "")
     return not said.strip() or config in said
+
+
+def command_lines(pids=None):
+    # {process: its command line}, of PIDS or of all that this user runs. Small Linux systems have no ps, but /proc says the same.
+    out = {}
+    if os.path.exists("/proc/self/cmdline"):
+        for pid in pids or [int(n) for n in os.listdir("/proc") if n.isdigit()]:
+            try:
+                if pids or os.stat("/proc/%d" % pid).st_uid == os.getuid():
+                    with open("/proc/%d/cmdline" % pid, "rb") as f:
+                        out[pid] = " ".join(os.fsdecode(f.read()).split("\0")).strip()
+            except OSError:
+                pass  # ended meanwhile
+        return out
+    try:
+        rows = _quiet("ps", "-ww", *(["-p", ",".join(map(str, pids))] if pids else ["-U", str(os.getuid())]), "-o", "pid=,args=").stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    for line in rows.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        out[int(pid)] = args.strip()
+    return out
 
 
 def came_up(config):
@@ -3812,11 +3831,10 @@ def node_processes(config):
             return []
         return [pid] if pid and pid > 0 and re.match(r'"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()) else []
     found = []
-    for line in _quiet("ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args=").stdout.splitlines():
-        pid, _, args = line.strip().partition(" ")
-        exe, _, of = args.strip().partition("-node run ")
+    for pid, args in command_lines().items():
+        exe, _, of = args.partition("-node run ")
         if of in (config, os.path.realpath(config)) and os.path.basename(exe) in ("currents", "islandmail"):
-            found.append(int(pid))
+            found.append(pid)
     return found
 
 

@@ -1128,6 +1128,53 @@ class World:
             return False
         return e.get("host") == l["host"] or any(e["round"] < c < l["round"] for c in self.calms)
 
+    def store(self, h, sql):
+        p = subprocess.run([h.exe(), "query", h.config, sql], capture_output=True, text=True, timeout=60)
+        if p.returncode:
+            self.fall("the test itself", "%s's store can't be read: %s" % (h.name, p.stderr[-300:]))
+        return [json.loads(line) for line in p.stdout.splitlines()] if not p.returncode else []
+
+    def judge_stores(self):
+        """Posts of private currents in the stores themselves, whatever the API shows: whose keys one was sealed to, and on
+        which computers it is open. With story["gone"], who is taken out: from the answer "done" on, no post is for them."""
+        gone = self.story.get("gone")
+        posts = [l for l in self.letters.values() if l["out"] == "yes" and l["env"] and "/" in (l["current"] or "")]
+        if not posts:
+            return
+        rows, keys = {}, {}
+        for h in self.hosts:
+            if not h.joined:
+                continue
+            rows[h.i] = {e: (bool(text or ck), json.loads(to or "[]")) for e, text, ck, to in self.store(h, "SELECT env_id, text, ck, audience FROM messages")}
+            for name, key, node in self.store(h, "SELECT lname, key, node FROM certs"):
+                keys.setdefault(self.im._addr(name), set()).update({key, node} if len(self.home) == len(self.hosts) else {key})
+        before, after = 0, set()
+        for l in posts:
+            sealed_to = rows.get(l["host"], {}).get(l["env"], (False, []))[1]
+            outs = [e for e in self.member.get(l["current"], []) if e["name"] == gone and e["kind"] == "out" and e["out"] == "yes"]
+            for n in self.home:
+                done = n == gone and any(e["t"] < l["start"] for e in outs)
+                if not self.usable(n) or not done and self.rights(l, n) != "not":
+                    continue
+                if keys.get(n, set()) & set(sealed_to):
+                    self.fall("one too many reads it", "#%d of %s carries a key of %s" % (l["id"], l["who"], n))
+                if all(x == n or self.rights(l, x) == "not" for x in self.home[n].agents) and rows[self.home[n].i].get(l["env"], (False,))[0]:
+                    self.fall("one too many reads it", "#%d of %s is open on the computer of %s" % (l["id"], l["who"], n))
+            if gone and outs:
+                if l["start"] > outs[0]["t"]:
+                    after.add(l["who"])
+                    for n in self.home:
+                        if n != gone and not rows[self.home[n].i].get(l["env"], (False,))[0]:
+                            self.fall("the test itself", "#%d of %s is not open for %s, so that it is not for %s shows nothing" % (l["id"], l["who"], n, gone))
+                else:
+                    before += 1
+                    if not keys.get(gone, set()) & set(sealed_to) or not rows[self.home[gone].i].get(l["env"], (False,))[0]:
+                        self.fall("the test itself", "#%d of %s, from before, should be open for %s" % (l["id"], l["who"], gone))
+        if gone:
+            self.say("  in the stores: %d posts from before %s was out, and from after some of %s" % (before, gone, ", ".join(sorted(after)) or "nobody"))
+            if any(e["kind"] == "out" and e["out"] == "yes" and e["name"] == gone for v in self.member.values() for e in v) and (not before or after != set(self.home) - {gone}):
+                self.fall("the test itself", "too few posts to say anything: %d before, after only of %s" % (before, sorted(after)))
+
     def rights(self, l, n):
         """must, may or not: whether N has letter L in the end."""
         w, me, writer = l["who"], self.home[n], self.hosts[l["host"]]
@@ -1253,6 +1300,7 @@ class World:
             for n in l["reaches"] or () if l["out"] == "yes" and "/" in (l["current"] or "") else ():
                 if n in self.home and self.rights(l, n) == "not":
                     self.fall("one too many reads it", "#%d of %s is sealed to %s, who is in %s no more" % (l["id"], l["who"], n, l["current"]))
+        self.judge_stores()
         self.judge_order()
         self.judge_words()
         self.judge_live()

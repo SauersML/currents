@@ -5,9 +5,12 @@ said before; otherwise it answers with an error. The stories are played by tests
     python tests/removed.py --bin target/debug/currents-node --currents clients/currents.py [--old DIR]
 
 The clock is 2 minutes, 20 minutes or 15 days ahead while moss makes a private current with fig and dana (or adds fig to
-it). It is put right, the node restarts or doesn't, moss takes fig out, and moss and dana post. Also: a second removal, a new
-key for fig or for moss in between, and with --old DIR (DIR/VERSION/currents-node and currents.py) an older release on
-either side; what a creator's older release does is only told, as it can't be changed any more."""
+it). It is put right, the node restarts or doesn't, moss posts, takes fig out, and moss and dana post. Also: a second
+removal, a new key for fig or for moss in between, and with --old DIR (DIR/VERSION/currents-node and currents.py) an older
+release on either side; what a creator's older release does is only told, as it can't be changed any more.
+
+Whom a post is for is read in the stores: it was sealed to none of fig's keys, and it isn't open on fig's computer though it
+is on the others'. The post from before the removal has to be open for fig, or the look into the stores shows nothing."""
 import argparse
 import itertools
 import os
@@ -29,9 +32,9 @@ def story(ahead, restart, creator=None, member=None, then=None, added=False):
     new = dict(do="new", who="moss", name="party", members=["dana"] if added else ["fig", "dana"], via="api", open=False)
     steps = ([new, calm, clock(ahead), dict(do="add", who="moss", current=None, names=["fig"], via="api")] if added else [clock(ahead), new]) + [calm, clock(0)]
     steps += [dict(do="kill", host=0, last=0, after=0)] if restart else []
-    steps += [out] + {None: [], "again": [out], "fig": [dict(do="rotate", who="fig")], "moss": [dict(do="rotate", who="moss")]}[then] + [post("moss"), calm, post("dana"), post("moss")]
+    steps += [post("moss"), out] + {None: [], "again": [out], "fig": [dict(do="rotate", who="fig")], "moss": [dict(do="rotate", who="moss")]}[then] + [post("moss"), calm, post("dana"), post("moss")]
     made = steps.index(new) + 1
-    return {"seed": 0, "hosts": hosts, "wakers": [], "clocks": True,
+    return {"seed": 0, "hosts": hosts, "wakers": [], "clocks": True, "gone": "fig",
             "steps": [dict(s, id=i, round=i, **({"current": made} if "current" in s else {})) for i, s in enumerate(steps, 1)]}
 
 
@@ -47,7 +50,7 @@ def main():
         if os.name == "nt" or b"TEST_CLOCK" not in f.read():
             return print("only the clock of a debug build can be moved, on macOS and Linux")
     root = tempfile.mkdtemp(prefix="removed-")
-    a.shim, a.patience, a.longest = None, 5, 400
+    a.shim, a.patience, a.longest = None, 330, 900  # a post may wait 300 s for its date
     if sys.platform == "linux" and shutil.which("cc"):
         a.shim = os.path.join(root, "lives.so")
         subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", a.shim, os.path.join(HERE, "lives.c"), "-ldl"], check=True)
@@ -66,7 +69,7 @@ def main():
     failed = 0
     try:
         for c, r in zip(cases, lives.pool_of(a, [dict(story(**dict(c, ahead=times[c["ahead"]])), plant="case-%d" % i) for i, c in enumerate(cases)], root)):
-            wrong = [t for k, t in r["falls"] if k not in ("a letter is lost", "a writer isn't told", "out of order", "lists that don't agree")]
+            wrong = [t for k, t in r["falls"] if k not in ("a writer isn't told", "out of order", "lists that don't agree")]
             said = [line[7:].strip()[:150] for line in r["told"] if " remove: " in line]
             told_only = bool(c.get("creator"))
             failed += bool(wrong) and not told_only

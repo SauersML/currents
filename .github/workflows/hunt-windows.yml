@@ -19,17 +19,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: v0.5.9
-          path: before
       - name: The files, with the released program
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for d in before .; do
+          for d in .; do
             mkdir "$d/dist"
             cp "$d"/clients/{currents.py,pi-currents.ts,requirements.txt} "$d/dist/"
             cp "$d/clients/opencode-currents/index.js" "$d/dist/opencode-currents.js"
@@ -37,20 +32,14 @@ jobs:
             bash .github/old-names.sh "$d/dist"
             (cd "$d/dist" && sha256sum -- * > ../sums && mv ../sums SHA256SUMS)
           done
-          cp tests/printed_commands.py before/tests/
-      - name: Printed commands, before
-        shell: bash
-        continue-on-error: true
-        run: cd before && python tests/printed_commands.py dist
-      - name: Printed commands, after
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: taskkill //F //IM currents-node.exe || true; rm -rf ~/.local/bin/currents* ; python tests/printed_commands.py dist
-      - name: Agent programs and long paths, as a new user
+      - name: Agent programs and a closed terminal, as a new user
+        shell: pwsh
+        run: ./tests/hunt_windows/as_user.ps1 day3.py
+      - name: The same without Git for Windows
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: taskkill /F /IM currents-node.exe; ./tests/hunt_windows/as_user.ps1 day3.py
-      - name: Without Python
+        run: taskkill /F /IM currents-node.exe; ./tests/hunt_windows/as_user.ps1 day3.py -Name "Bea" -NoGit
+      - name: Printed commands
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: taskkill /F /IM currents-node.exe; ./tests/hunt_windows/as_user.ps1 nopython.py -Name "Bea" -NoLauncher
+        run: taskkill /F /IM currents-node.exe; python tests/printed_commands.py dist

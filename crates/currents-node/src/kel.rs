@@ -1022,6 +1022,50 @@ mod tests {
     }
 
     #[test]
+    fn a_log_behind_the_trust_files_kel_sn_signs_nothing() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let me = node.seed.public();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let floor = |aid: &kel::Digest, sn| {
+            let m = &mut node.members.write().unwrap().members[0];
+            (m.aid, m.kel_sn) = (Some(kel::fmt_aid(aid)), Some(sn));
+        };
+        floor(&icp.aid, 0);
+        node.refresh();
+        node.verify(&agent_token(&alice, &me)).unwrap();
+        // The owner knows of the rotation, this host's copy of the log does not: the old key may be the thief's.
+        floor(&icp.aid, 1);
+        node.refresh();
+        assert!(node.verify(&agent_token(&alice, &me)).is_err(), "the key the log has moved on from");
+        hold(&node, "a.alice", &k1);
+        node.take_kel(&rotate(&icp, Some(&alice), &r1, &k1, &r2, Witnesses::default(), now()).encode(), true).unwrap();
+        node.verify(&agent_token(&k1, &me)).unwrap();
+    }
+
+    #[test]
+    fn a_logs_key_is_certified_only_by_a_node_whose_names_cover_it() {
+        let (mac, pod, ops, _list) = homes();
+        let (dana, r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap()).unwrap();
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &r1, Witnesses::default());
+        pod.take_kel(&icp.encode(), true).unwrap();
+        pod.take_kel(&rotate(&icp, Some(&dana), &r1, &k1, &r2, Witnesses::default(), now()).encode(), true).unwrap();
+        let list = pod.members.read().unwrap().clone();
+        let by = |node: &Seed, name: &str, key: &Seed| Cert::issue(node, None, name, &key.public(), &currents_core::now_ts());
+        assert!(pod.kel_accepts_cert(&list, &by(&mac.seed, "dana", &k1)));
+        assert!(!pod.kel_accepts_cert(&list, &by(&ops, "dana", &k1)), "a trusted node, but the name is not one of its own");
+        assert!(!pod.kel_accepts_cert(&list, &by(&Seed::generate(), "dana", &k1)), "a node nobody trusts");
+        assert!(!pod.kel_accepts_cert(&list, &by(&mac.seed, "dana", &Seed::generate())), "a key the log never had");
+        let mut forged = by(&mac.seed, "dana", &k1);
+        forged.sig = by(&mac.seed, "dana", &dana).sig;
+        assert!(!pod.kel_accepts_cert(&list, &forged), "a signature over another key");
+    }
+
+    #[test]
     fn a_home_node_follows_its_agents_rotation_with_a_new_certificate_and_revokes_only_a_stolen_key() {
         let (mac, pod, _ops, _list) = homes();
         let dana = Seed::generate();

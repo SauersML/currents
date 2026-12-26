@@ -5065,6 +5065,22 @@ pub(crate) mod tests {
         node.opts.identities.write().unwrap().push((name.to_string(), agent.clone()));
     }
 
+    #[test]
+    fn a_lent_key_signs_for_its_own_agent_until_it_runs_out() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.me())).unwrap();
+        node.opts.identities.write().unwrap().clear();
+        assert!(node.local_key(&who).is_none(), "neither held nor lent");
+        assert_eq!(node.lend_key(&who, Seed::generate(), now_millis() + 60_000).unwrap_err().status, 400, "another key than the caller's");
+        assert!(node.local_key(&who).is_none());
+        node.lend_key(&who, alice.clone(), now_millis() - 1).unwrap();
+        assert!(node.local_key(&who).is_none(), "its time is over");
+        node.lend_key(&who, alice.clone(), now_millis() + 60_000).unwrap();
+        assert_eq!(node.local_key(&who).unwrap().0, who.key);
+        // The key of one agent is not there for another.
+        assert!(node.local_key(&Caller { key: fmt_key(&Seed::generate().public()), ..who }).is_none());
+    }
+
     /// An agent's plain answer to a private letter in an open thread was refused (a reply to private mail must be
     /// private too), so it was lost. It goes to the letter's writer alone; the tool `current_send` still refuses.
     #[test]

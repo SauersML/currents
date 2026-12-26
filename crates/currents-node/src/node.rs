@@ -1208,6 +1208,31 @@ impl Node {
         Ok(new)
     }
 
+    /// `take_revocation` and `take_cert` for all that a peer has sent: one write, and the agents are read anew once.
+    pub fn take_trust(&self, revocations: &[Revocation], certs: &[Cert]) -> Result<usize> {
+        let list = self.members.read().unwrap().clone();
+        let mut refused = Vec::new();
+        let revocations: Vec<&Revocation> = revocations.iter().filter(|r| match r.check(&list) {
+            Ok(_) if parse_key(&r.node).is_ok_and(|k| list.is_node(&k)) => true,
+            Ok(_) => { refused.push(anyhow::anyhow!("revocation from a node that is not trusted")); false }
+            Err(e) => { refused.push(e); false }
+        }).collect();
+        let certs: Vec<&Cert> = certs.iter().filter(|c| {
+            let fine = list.accepts(c) || self.kel_accepts_cert(&list, c);
+            if !fine { refused.push(anyhow::anyhow!("certificate for {:?} from a node not trusted for that name", c.name)); }
+            fine
+        }).collect();
+        let mut new = 0;
+        if !revocations.is_empty() || !certs.is_empty() {
+            let (n, full) = self.store.put_trust(&revocations, &certs)?;
+            new = n;
+            refused.extend(full);
+        }
+        for e in refused { tracing::debug!("sync: refused a certificate or revocation: {e:#}"); }
+        if new > 0 { self.refresh(); }
+        Ok(new)
+    }
+
     /// Held identities (identities_dir) in this node's names get a certificate at startup, so the node can sign for
     /// them.
     pub fn certify_identities(&self) {
@@ -5459,6 +5484,26 @@ pub(crate) mod tests {
         not_sent(&node, &dana, answer("h.finn,h.eve"));
         // Any other thread is as it was.
         assert_eq!(node.send(&finn, &json!({ "to": "dana,h.eve", "thread": "elm", "text": "x" })).unwrap().row.kind, "mail");
+    }
+
+    /// The certificates of all agents come when a computer joins, and again with each sync.
+    #[test]
+    fn all_certificates_of_a_peer_are_one_write() {
+        let (mac, pod, ops, _) = homes();
+        let certs: Vec<Cert> = (0..100).map(|i| {
+            Cert::issue(&ops, None, &format!("ops.a{i}"), &Seed::generate().public(), &currents_core::now_ts())
+        }).chain([Cert::issue(&ops, None, "h.stolen", &Seed::generate().public(), &currents_core::now_ts())]).collect();
+        let (work, new) = pod.store.counts.of(|| pod.take_trust(&[], &certs).unwrap());
+        assert_eq!((new, work.flushes), (100, 1), "{work:?}");
+        assert!(pod.agents().iter().any(|a| a.name == "ops.a99") && !pod.agents().iter().any(|a| a.name == "h.stolen"));
+        // Again: nothing is new, and nothing is written. One that is revoked goes.
+        let (work, new) = pod.store.counts.of(|| pod.take_trust(&[], &certs).unwrap());
+        assert_eq!((new, work.flushes), (0, 0), "{work:?}");
+        let gone = Revocation::sign(&ops, None, "ops.a7", &parse_key(&certs[7].key).unwrap(), &currents_core::now_ts());
+        let stolen = Revocation::sign(&Seed::generate(), None, "ops.a8", &parse_key(&certs[8].key).unwrap(), &currents_core::now_ts());
+        assert_eq!(pod.take_trust(&[gone, stolen], &[]).unwrap(), 1);
+        assert!(!pod.agents().iter().any(|a| a.name == "ops.a7") && pod.agents().iter().any(|a| a.name == "ops.a8"));
+        drop(mac);
     }
 
     /// The page asks for the list every few seconds: what is known of 30 currents is worked out once, and anew as soon as

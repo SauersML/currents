@@ -1930,14 +1930,7 @@ impl Ctx {
     async fn apply_trust(&self, trust: Resp, limit: usize) -> Result<()> {
         anyhow::ensure!(trust.certs.len() <= limit && trust.revocations.len() <= limit, "oversize certificate list");
         let node = self.node.clone();
-        tokio::task::spawn_blocking(move || {
-            for r in &trust.revocations {
-                if let Err(e) = node.take_revocation(r) { tracing::debug!("sync: refused a revocation: {e:#}"); }
-            }
-            for c in &trust.certs {
-                if let Err(e) = node.take_cert(c) { tracing::debug!("sync: refused a certificate: {e:#}"); }
-            }
-        }).await?;
+        tokio::task::spawn_blocking(move || node.take_trust(&trust.revocations, &trust.certs)).await??;
         Ok(())
     }
 

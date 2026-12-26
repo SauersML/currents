@@ -2092,7 +2092,23 @@ impl Store {
     /// past MAX_CERTS_PER_NODE from one node, so no node can crowd out the others'; except that a network-bound one
     /// replaces the same node's v1 certificate for that key and name.
     pub fn put_cert(&self, c: &currents_core::Cert) -> Result<bool> {
-        let db = self.conn();
+        Self::insert_cert(&self.conn(), c)
+    }
+
+    /// `put_revocation` and `put_cert` for all that a peer has sent, in one step: how many are new, and what was refused.
+    pub fn put_trust(&self, revocations: &[&currents_core::Revocation], certs: &[&currents_core::Cert]) -> Result<(usize, Vec<anyhow::Error>)> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let (mut new, mut refused) = (0, Vec::new());
+        let done = revocations.iter().map(|r| Self::insert_revocation(&tx, r)).chain(certs.iter().map(|c| Self::insert_cert(&tx, c)));
+        for one in done {
+            match one { Ok(is_new) => new += is_new as usize, Err(e) => refused.push(e) }
+        }
+        tx.commit()?;
+        Ok((new, refused))
+    }
+
+    fn insert_cert(db: &Connection, c: &currents_core::Cert) -> Result<bool> {
         if c.bound() && db.execute("UPDATE certs SET json = ? WHERE node = ? AND key = ? AND lname = ? AND json->>'v' = 1",
                                    params![serde_json::to_string(c)?, c.node, c.key, norm(&c.name)])? > 0 {
             return Ok(true);

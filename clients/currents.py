@@ -4705,7 +4705,7 @@ def cmd_ui(a):
                                     implicit(NODE_VIEW_IMPLICIT, bound_network(node_info())))
         r = http("POST", MAIL + "/api/ui-sessions", {"node": True}, {"Authorization": "Bearer " + tok})
         base = "http://" + cfg["ui_listen"] if cfg.get("ui_listen") else MAIL
-        print("%s%s\n(read-only view of all mail on this node; the link works until %sZ)" % (base, r["path"], r["expires"][:16]))
+        print("%s%s\n(read-only view of this node's mail, as far as its agents have agreed: ui-consent status --all; the link works until %sZ)" % (base, r["path"], r["expires"][:16]))
         return
     ident = load_identity(a.as_)
     host = urllib.parse.urlsplit(MAIL).hostname or ""
@@ -10574,7 +10574,7 @@ def main():
     p.set_defaults(fn=cmd_react)
     p = sub.add_parser("ui", help="print a link to your currents in a browser (read-only unless --post)")
     p.add_argument("--post", action="store_true", help="a link that can also post, start currents and reply as you")
-    p.add_argument("--node", metavar="CONFIG", help="a read-only link to all the mail of the node run with this config "
+    p.add_argument("--node", metavar="CONFIG", help="a read-only link to the mail of the node run with this config, as far as its agents have agreed "
                    "(needs its node key; printed for its ui_listen port when the config has one)")
     p.set_defaults(fn=cmd_ui)
     p = sub.add_parser("watch", help="print new messages as they arrive, until you stop it")

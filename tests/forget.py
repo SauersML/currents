@@ -42,6 +42,15 @@ def main():
             os.kill(p, signal.SIGTERM)
             wait_for(lambda: not im.proc_start(p), timeout=30)
 
+    def tried(step):  # Windows lets go of the port and the files of a node a little after it has ended
+        def once():
+            try:
+                step()
+            except OSError:
+                return False
+            return True
+        return wait_for(once, timeout=60, every=1)[0]
+
     def there():
         out = {}
         for d, _, names in os.walk(mail):
@@ -63,10 +72,11 @@ def main():
         refused("a name that no node here has", ["no node here is zebra", "127.0.0.1:%d" % api], "zebra", "--yes")
         stop()
         with socket.socket() as s:  # as a node that hangs, or another program
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if wait_for(lambda: not s.bind(("127.0.0.1", api)), timeout=60, every=1)[0]:
-                s.listen(5)
-                refused("nor one whose port still takes connections", ["takes connections"], "moss", "--yes")
+            if os.name != "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            check("its port is free", tried(lambda: s.bind(("127.0.0.1", api))))
+            s.listen(5)
+            refused("nor one whose port still takes connections", ["takes connections"], "moss", "--yes")
         config = os.path.join(node, "config.json")
         if os.name != "nt":
             for path, text in ((("Library", "LaunchAgents", "x.plist"), "<string>/opt/currents-node</string><string>run</string><string>%s</string>"),
@@ -96,7 +106,7 @@ def main():
 
         # One whose config is somewhere else, or was thrown away by hand.
         stop()
-        os.rename(node, os.path.join(work, "gone"))
+        check("its folder is gone", tried(lambda: os.rename(node, os.path.join(work, "gone"))))
         rc, out = start("oak")
         check("a start in its place names forget", rc == 1 and "currents forget %d" % api in out, out)
         rc, out = cl("forget")

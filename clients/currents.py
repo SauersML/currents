@@ -3833,6 +3833,13 @@ REPORT = "https://github.com/SauersML/currents/issues/new?template=it-doesnt-wor
 JOIN_AGAIN = "currents join 'im1...'"
 
 
+def by_installer():
+    # Whether this copy is the one that an installer of 0.5.9 or later keeps, with the check of a release beside it.
+    share = os.path.dirname(os.path.realpath(__file__))
+    return (os.path.dirname(share) == os.path.realpath(os.path.join(os.path.expanduser("~"), ".local", "share"))
+            and os.path.exists(os.path.join(share, "check_release.py")))
+
+
 def cmd_update(a):
     # The newest release, by its own installer. That is checked first, with the check that this version brought along (docs/signature.md),
     # and then checks all it installs itself. Nothing does this unasked.
@@ -3854,14 +3861,14 @@ def cmd_update(a):
             print("but the node still runs %s: currents restart" % version_text(running))
         return
     if a.check:
-        print("%s is installed, and %s is out. What is new: %s\nTo update: currents update" % (
-            version_text(ours), version_text(newest), RELEASES.replace("/latest", "/tag/v" + version_text(newest))))
+        print("%s is installed, and %s is out. What is new: %s\nTo update: %s" % (
+            version_text(ours), version_text(newest), RELEASES.replace("/latest", "/tag/v" + version_text(newest)), "currents update" if by_installer() else INSTALL))
         sys.exit(1)
     if running and running < (0, 2):
         raise Fail("the node here is of version 0.1. Read this first, nothing was changed: "
                    "https://github.com/SauersML/currents/blob/main/docs/upgrade-before-2027-01-15.md")
-    checker, usual = os.path.join(share, "check_release.py"), os.path.join(os.path.expanduser("~"), ".local", "share")
-    if not os.path.exists(checker) or os.path.dirname(share) != os.path.realpath(usual):
+    checker = os.path.join(share, "check_release.py")
+    if not by_installer():
         raise Fail("this copy wasn't put here by the installer, or by one before 0.5.9. This updates it: %s" % INSTALL)
     tag, script = "v" + version_text(newest), "install.ps1" if os.name == "nt" else "install.sh"
     print("updating from %s to %s" % (version_text(ours), version_text(newest)), flush=True)
@@ -3949,8 +3956,7 @@ def check_program(newest, running):
     if there != ours:
         return "wrong", "its two parts are of different versions, %s and %s" % (version_text(ours), version_text(there)), INSTALL
     if newest and ours < newest:
-        here = os.path.exists(os.path.join(os.path.dirname(os.path.realpath(__file__)), "check_release.py"))
-        return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if here else INSTALL
+        return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if by_installer() else INSTALL
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)), "currents restart"
     if not newest:

@@ -200,6 +200,7 @@ def main():
         check("version, clock and disk", rows["program"]["state"] == rows["clock"]["state"] == "good" and im.VERSION in rows["program"]["says"], str(rows))
 
         # A join that is refused leaves a node behind, and perhaps a key: that is not joined.
+        invite("heron")  # stays open: with none, moss's node closes its network after a few seconds, and nobody would refuse
         spent = invite("biscuit")
         rc, out = cl("a", "invite", "revoke", "biscuit")
         check("the invite is cancelled", rc == 0, out)

@@ -1077,7 +1077,9 @@ impl Conn {
             return true;
         }
         match r.kind.as_str() {
-            "receipt" => false,
+            "receipt" | "consent" => false,
+            // Its members and topic are the same for whoever has the current; to the others it is nothing.
+            "event" => self.channels.contains_key(&r.thread) || self.node.store.visible(r, &self.who),
             "mail" | "post" => {
                 let Some(current) = r.current() else { return false };
                 if !self.node.store.visible(r, &self.who) {
@@ -1613,6 +1615,16 @@ mod tests {
         let mut event = again.row.clone();
         event.kind = "event".into();
         assert!(c.changes_channels(&event), "a membership event can change a current's members or topic");
+        // Of a current the agent has, also one it can't read itself; of others only what it can.
+        event.wrapped_to = String::new();
+        assert!(c.changes_channels(&event), "an event of a current it has");
+        event.thread = "a.carol/elsewhere".into();
+        assert!(!c.changes_channels(&event), "an event of a current it has nothing of");
+        event.wrapped_to = again.row.wrapped_to.clone();
+        assert!(c.changes_channels(&event), "an event that shows it a new current");
+        let mut consent = again.row.clone();
+        consent.kind = "consent".into();
+        assert!(!c.changes_channels(&consent), "who may be shown in the browser view changes no current");
         let mut stranger = again.row.clone();
         stranger.sender = "a.carol".into();
         assert!(c.changes_channels(&stranger), "a new sender joins a current's members");

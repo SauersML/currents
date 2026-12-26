@@ -2554,12 +2554,43 @@ def current_info(ident, current):
     return current_api(ident, "GET", "", "?" + urllib.parse.urlencode({"id": current}), key="current")
 
 
+QUICK = 50  # members up to which a current stays quick
+
+
+def letter_size(members):
+    # Bytes that one short letter to a current is for the computer that invited its members: a copy for each, and in each the letter's
+    # key sealed for every agent and every computer, about 2 KB each, their number rounded up to a power of two. It gives the 13 MB
+    # at 50 and the 210 MB at 200 that were measured.
+    slots = 1
+    while slots < 2 * members:
+        slots *= 2
+    return members * slots * 2050
+
+
+def before_it_grows(current, now, more, people_only=False):
+    # Said before members are added, where the current gets larger than it stays quick, and again at each doubling of a letter's size.
+    then = now + more
+    if people_only or then <= QUICK or not more or (now > QUICK and letter_size(then) < 1.9 * letter_size(now)):
+        return
+    sys.stderr.write("currents: %s will have %d members then. Each letter in it, however short, is about %d MB of upload for the computer that "
+                     "invited them. Up to %d it stays quick. For finding each other only: currents current new NAME --people-only\n"
+                     % (_name(current), then, round(letter_size(then) / 1e6), QUICK))
+
+
 def cmd_current_members(a):
     # current add, remove, leave, accept, allow and vouch: one membership op, then a line saying what it did.
     ident = load_identity(a.as_)
     current = current_id(ident, a.name)
     if a.current_cmd == "add":
-        note = current_op(ident, "add", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])["note"]
+        want = [n.lstrip("@") for n in a.names if n.lstrip("@")]
+        try:
+            r = current_info(ident, current)
+            there = set(map(_addr, r.get("members") or []))
+            if r.get("kind") == "private":
+                before_it_grows(current, len(there), len(set(map(_addr, want)) - there), r.get("people_only"))
+        except Fail:
+            pass  # the node says what is wrong when it's asked to add
+        note = current_op(ident, "add", current=current, members=want)["note"]
         print("added %s to %s%s" % (", ".join(a.names), current, note))
     elif a.current_cmd == "remove":
         current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])
@@ -3164,6 +3195,8 @@ def cmd_invite(a):
             raise
     a.name = invited_names(a.name, a.exact)
     into = invited_into(ident, a)
+    if into and into["kind"] == "private":
+        before_it_grows(into["id"], len(into.get("members") or []), len(a.name.split(",")), into.get("people_only"))
     out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.exact)
     print(out["invite"])
     if "full" not in out:
@@ -3216,6 +3249,8 @@ def invite_each(a):
         if a.current:
             raise
     into = invited_into(ident, a)
+    if into and into["kind"] == "private":
+        before_it_grows(into["id"], len(into.get("members") or []), len(names), into.get("people_only"))
     waiting = {_addr(n): i["exp"] for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]
                for n in i["name"].split(",")}
     try:
@@ -4669,6 +4704,8 @@ def cmd_current_new(a):
     # One line to a group chat: a private current YOU/NAME with these members, full history for anyone added later.
     ident = load_identity(a.as_)
     want = [w.lstrip("@") for x in a.members for w in re.split(r"[,\s]+", x) if w.lstrip("@")]
+    if not a.open:
+        before_it_grows("%s/%s" % (ident["name"], a.name.strip()), 1, len(set(map(_addr, want)) - {_addr(ident["name"])}), a.people_only)
     r = current_op(ident, "new", name=a.name.strip(), members=want, topic=a.topic or "", open=a.open,
                    **({"people_only": True} if a.people_only else {}))
     if a.people_only and not r.get("people_only"):

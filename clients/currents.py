@@ -3867,6 +3867,8 @@ def cmd_update(a):
         if running and running != ours:
             print("but the node still runs %s: currents restart" % version_text(running))
         return
+    if newest[3] < 10 ** 6:  # GitHub never names a trial as the latest release
+        raise Fail("the newest release is said to be %s, a trial. Those are installed only with --tag. Nothing was changed" % version_text(newest))
     if a.check:
         print("%s is installed, and %s is out. What is new: %s\nTo update: %s" % (
             version_text(ours), version_text(newest), RELEASES.replace("/latest", "/tag/v" + version_text(newest)), "currents update" if by_installer() else INSTALL))
@@ -3895,9 +3897,11 @@ def cmd_update(a):
         if r.returncode:
             raise Fail("%s was not installed: %s. Nothing was changed" % (tag, _one_line(r.stdout.strip() or "the check of its signature did not run")[:400]))
         print(_one_line(r.stdout)[:400], flush=True)
-        argv = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(tmp, script), "-Tag", tag] if os.name == "nt"
+        # In that folder and with the system's own PowerShell: nothing that lies in the folder of whoever calls is run.
+        shell = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        argv = ([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(tmp, script), "-Tag", tag] if os.name == "nt"
                 else ["bash", os.path.join(tmp, script), "--tag", tag])
-        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", cwd=tmp)
         if r.returncode:
             raise Fail("the installer of %s stopped. It said:\n%s" % (tag, "\n".join("> " + _one_line(line) for line in r.stdout.strip().splitlines()[-12:])))
     # From here on by the new version, as this is still the old one.

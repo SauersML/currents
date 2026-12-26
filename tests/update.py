@@ -54,7 +54,7 @@ def main():
     share, bins, mail = os.path.join(home, ".local", "share", "currents"), os.path.join(home, ".local", "bin"), os.path.join(home, ".currents")
     os.makedirs(share)
     os.makedirs(bins)
-    api, udp = free_port(), free_port(socket.SOCK_DGRAM)
+    api, udp, ran_in = free_port(), free_port(socket.SOCK_DGRAM), os.path.join(work, "ran-in")
     shutil.copy2(a.bin, os.path.join(bins, "currents-node" + (".exe" if os.name == "nt" else "")))
     with open(a.currents, encoding="utf-8") as f:
         text = f.read()
@@ -95,14 +95,14 @@ def main():
         return out
 
     def release(tag, end=None, stops=False):
-        # An installer that puts the new client there, as the real one would.
+        # An installer that puts the new client there, as the real one would, and notes the folder it runs in.
         source = os.path.join(work, "new.py")
         put(source, text)
         if os.name == "nt":
-            script = "param([string]$Tag)\r\n" + ("Write-Host 'no room on the disk'; exit 1\r\n" if stops else "Copy-Item -LiteralPath '%s' -Destination '%s' -Force\r\n" % (source, client))
+            script = "param([string]$Tag)\r\n" + ("Write-Host 'no room on the disk'; exit 1\r\n" if stops else "Copy-Item -LiteralPath '%s' -Destination '%s' -Force\r\n(Get-Location).Path | Out-File -Encoding utf8 '%s'\r\n" % (source, client, ran_in))
             end, hash_ = end or "# SIGNED %s\n" % tag, "install.ps1"
         else:
-            script = "set -e\n[ \"$1 $2\" = '--tag %s' ]\n" % tag + ("echo 'no room on the disk'; exit 1\n" if stops else "cp '%s' '%s'\n" % (source, client))
+            script = "set -e\n[ \"$1 $2\" = '--tag %s' ]\n" % tag + ("echo 'no room on the disk'; exit 1\n" if stops else "cp '%s' '%s'\npwd >'%s'\n" % (source, client, ran_in))
             end, hash_ = end or "# SIGNED %s\n" % tag, "install.sh"
         GitHub.files = {"%s/%s" % (tag, hash_): (script + end).encode(), tag + "/SHA256SUMS": ("SIGNED %s\n" % tag).encode(), tag + "/release.sigstore.json": b"{}"}
 
@@ -120,6 +120,12 @@ def main():
         rc, out = cl("update", "--check")
         check("--check only looks", rc == 1 and "0.4.9 is installed, and %s is out" % new in out and "currents update" in out and here() == was and not GitHub.asked, out)
 
+        GitHub.newest = "99.0.0-rc1"
+        release("v99.0.0-rc1")
+        rc, out = cl("update")
+        check("a trial isn't taken for the newest release", rc == 1 and "99.0.0-rc1, a trial" in out and here() == was and not GitHub.asked, out)
+        GitHub.newest = new
+
         for what, kw, said in (("a changed installer isn't run", {"end": "# somebody else\n"}, "is not the file that was signed"),
                                ("an installer that stops says why", {"stops": True}, "> no room on the disk")):
             release("v" + new, **kw)
@@ -130,9 +136,14 @@ def main():
         check("a release without files: nothing was changed", rc == 1 and "could not download" in out and "Nothing was changed" in out and here() == was, out)
 
         release("v" + new)
+        if os.name == "nt":  # Windows looks for a program in the current folder first
+            shutil.copy2(a.bin, os.path.join(work, "powershell.exe"))
         rc, out = cl("update")
         check("it updates, says from what to what, and that the signature is right", rc == 0 and "updated from 0.4.9 to %s" % new in out
               and "signature is right" in out and "the node runs again" in out and here()["currents.py"] == text.encode(), out)
+        with open(ran_in, encoding="utf-8-sig") as f:
+            folder = f.read().strip()
+        check("the installer doesn't run in the folder of whoever calls", "currents-update-" in os.path.basename(folder), folder)
         check("the node was started anew", wait_for(lambda: pid() and (pid(), im.proc_start(pid())) != old and im.proc_start(old[0]) != old[1], timeout=30)[0], (old, pid()))
         rc, out = cl("update")
         check("again: the newest", rc == 0 and out == "%s is installed, the newest" % new, out)

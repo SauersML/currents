@@ -2654,6 +2654,15 @@ impl Store {
         Ok(rows)
     }
 
+    /// Rows of the next `limit` key grants after row `after` whose keys are held here for mail that is still sealed.
+    pub fn grants_waiting(&self, after: i64, limit: usize) -> Result<Vec<i64>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT DISTINCT o.id FROM grants g JOIN messages m ON m.env_id = g.env_id JOIN messages o ON o.env_id = g.grant_env
+            WHERE m.mode = 'sealed' AND o.id > ? ORDER BY o.id LIMIT ?")?;
+        let rows = st.query_map([after, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// The envelope id of the key grant in `row`, if it names mail still sealed here, or mail not here for which no
     /// grant is held.
     pub fn unused_grant(&self, row: i64) -> Result<Option<String>> {

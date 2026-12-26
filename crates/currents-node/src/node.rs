@@ -297,6 +297,8 @@ pub struct Node {
     pub lost: Mutex<HashMap<PublicKey, crate::net::Lost>>,
     /// Row of the key grant that failed last in `retake_grants`.
     grant_failed: std::sync::atomic::AtomicI64,
+    /// Who was trusted (`trust`) when `retake_waiting` last looked, and the last grant it looked at; None before the first time.
+    grants_waiting: Mutex<Option<(u64, i64)>>,
     /// Whom the guests' nodes may write to here (`guest`).
     pub(crate) guests: Mutex<crate::guest::Guests>,
     /// The answers of the last hour in each current (`Node::count_answer`).
@@ -452,6 +454,7 @@ impl Node {
             known_as: Mutex::default(),
             lost: Mutex::default(),
             grant_failed: Default::default(),
+            grants_waiting: Default::default(),
             guests: Mutex::default(),
             answers: Mutex::default(),
             keys_given: Mutex::default(),
@@ -3673,6 +3676,26 @@ impl Node {
     /// a grant's letter and its keys, or mail arrived in the same moment as its grant and was kept sealed. Returns how
     /// many it looked at.
     pub fn retake_grants(&self) -> Result<usize> {
+        let new = self.retake_new_grants()?;
+        Ok(new + self.retake_waiting()?)
+    }
+
+    /// Grants whose keys are held for mail that is still sealed here: its writer did not count yet, since a certificate, a
+    /// key event log or a name in the trust file came later. Looked at again after each change of who is trusted, and once
+    /// after a start, GRANTS_PER_ROUND a round.
+    pub fn retake_waiting(&self) -> Result<usize> {
+        let now = *self.trust.borrow();
+        let after = self.grants_waiting.lock().unwrap().filter(|(then, _)| *then == now).map_or(0, |(_, row)| row);
+        if after == i64::MAX { return Ok(0); }
+        let next = self.store.grants_waiting(after, GRANTS_PER_ROUND)?;
+        for row in &next {
+            if let Err(e) = self.retake_grant(*row) { tracing::warn!("the key grant in row {row}, for mail still sealed here: {e:#}"); }
+        }
+        *self.grants_waiting.lock().unwrap() = Some((now, if next.len() < GRANTS_PER_ROUND { i64::MAX } else { next[next.len() - 1] }));
+        Ok(next.len())
+    }
+
+    fn retake_new_grants(&self) -> Result<usize> {
         let next = self.store.grants_to_check(GRANTS_PER_ROUND)?;
         let (mut done, mut failed) = (None, None);
         for row in &next {
@@ -6611,6 +6634,45 @@ pub(crate) mod tests {
             assert_eq!(offer(&mac, &pod, ""), 0);
             let row = pod.store.row_of(&id).unwrap().unwrap();
             assert_eq!(row.text.as_deref(), Some("from before"), "here before its grant: {here}");
+            assert!(row.readers.unwrap().contains(",dana,"));
+        }
+    }
+
+    /// The pod gets the key to a letter before it lets the writer's name in, which it does later: the letter opens then, by
+    /// itself, and so it does in a store where that had its second look long ago.
+    #[test]
+    fn a_letter_whose_writer_is_let_in_after_its_grant_opens_then() {
+        for restart in [false, true] {
+            let (mac, mut pod, _ops, bob) = sealed_net();
+            let moss = Seed::generate();
+            hold(&mac, "h.moss", &moss);
+            mac.certify_identities();
+            let moss = mac.verify(&token(&moss, "h.moss", &mac)).unwrap();
+            let named = |n: &Node, names: &[&str]| {
+                n.members.write().unwrap().nodes[0].names = names.iter().map(|x| x.to_string()).collect();
+                n.refresh();
+            };
+            named(&pod, &["h.bob"]);
+            current_with_a_letter(&mac, &pod, &bob);
+            mac.current_add(&bob, "h.bob/plan", &["h.moss".to_string()]).unwrap();
+            let id = mac.current_send(&moss, "h.bob/plan", json!({ "text": "from moss" }), None).unwrap().row.env_id;
+            offer(&mac, &pod, "");
+            mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+            offer(&mac, &pod, "");
+            while pod.retake_grants().unwrap() > 0 {}
+            assert_eq!(pod.store.env_state(&id).unwrap().map(|s| s.1), Some(false), "here, and not open");
+            assert!(!pod.store.grants_for(&id).unwrap().is_empty());
+            if restart {
+                let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+                let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
+                drop(pod);
+                pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+            }
+            named(&pod, &["h."]);
+            for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
+            while pod.retake_grants().unwrap() > 0 {}
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!(row.text.as_deref(), Some("from moss"), "restart: {restart}");
             assert!(row.readers.unwrap().contains(",dana,"));
         }
     }

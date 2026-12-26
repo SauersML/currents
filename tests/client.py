@@ -1327,6 +1327,10 @@ def antigravity():
             check("Claude Code on the same cursor does not repeat gggg7777",
                   p_cc.returncode == 0 and p_cc.stdout.strip() == "", p_cc.stdout)
 
+            # That session is over: while one runs the name is its own, and Antigravity's hooks leave the mail to it. This one would
+            # count as running as long as this test does.
+            im.write_private(os.path.join(keys, "sessions.json"), "{}")
+
             # 4b. The adapter's per-current settings apply here too: a current set to off stays quiet unless mail is direct.
             im.write_private(os.path.join(keys, "notify.json"), json.dumps({"rooms": {"t.alice": {"t.dana/quiet": "off"}}}))
             post("chatter in a current set to off", "hhhh8888", current="t.dana/quiet")

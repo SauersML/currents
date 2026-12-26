@@ -4106,7 +4106,9 @@ impl Node {
         Ok(match state {
             // The changes of a current are mail too: who is in it and what it is about show only if all of them may. Else it
             // says that there is one, and who wrote what shows of it.
-            Some(_) if who.is_node_view() && !self.store.events_shown(current)? =>
+            // One in a private current may have got none of them yet, so each is asked for by name.
+            Some(s) if who.is_node_view() && !(self.store.events_shown(current)?
+                && (s.kind != Kind::Private || self.store.all_consent(s.members.keys().chain(&s.former)))) =>
                 json!({ "id": current, "label": current, "kind": null, "topic": "", "creator": null, "history": null,
                         "members": senders, "participants": true, "member": false, "created": true }),
             Some(s) => {

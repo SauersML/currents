@@ -3281,6 +3281,12 @@ impl Store {
                 || r.readers.as_deref().unwrap_or("").split(',').filter(|x| !x.is_empty()).all(|x| set.contains(x)))
     }
 
+    /// Whether each of NAMES (normalized) consents to the node view.
+    pub fn all_consent<'a>(&self, mut names: impl Iterator<Item = &'a String>) -> bool {
+        let set = self.consent.read().unwrap();
+        names.all(|n| set.contains(n))
+    }
+
     /// Records a signed consent (or its withdrawal) of `name`; a later statement replaces an earlier one.
     pub fn set_consent(&self, name: &str, consent: bool, at: &str) -> Result<bool> {
         let db = self.conn();

@@ -889,6 +889,12 @@ mod tests {
             nothing(&v);
             assert_eq!((&v["members"], listed), (&json!(["h.bob"]), true), "who wrote what shows");
         }
+        // No letter here has gone to a member whose key nobody here knows, so it is named in no letter's readers.
+        let (id, _) = n.mac.new_current(&n.moss, "far", &["fern".into()], "a cake for dana", false).unwrap();
+        assert!(n.mac.store.events_shown(&id).unwrap() && n.mac.current_state(&id).unwrap().unwrap().is_member("fern"));
+        nothing(&shown(&id).0);
+        n.mac.store.set_consent("fern", true, &currents_core::now_ts()).unwrap();
+        assert_eq!(shown(&id).0["topic"], "a cake for dana");
         let (v, _) = shown("dm:h.bob+h.heron");
         assert_eq!(v["kind"], "dm");
     }

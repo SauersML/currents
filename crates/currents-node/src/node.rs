@@ -1390,9 +1390,13 @@ impl Node {
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the current's fields")),
         };
         let meta = currents_core::current::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
-        if keys.is_none() && crate::reactions::is_one(&meta) {
+        if keys.is_none() && crate::reactions::claims_one(&meta) {
             return Err(ApiError::new(400, "a reaction is made with POST /api/reactions"));
         }
+        // The sender's guard sees what was understood of these fields, so that is what goes out, and nothing else they held.
+        let guarded = !own && self.guarded(&who.name);
+        let meta_raw = if guarded && !meta.is_empty() { serde_json::to_string(&meta).map_err(anyhow::Error::from)? } else { meta_raw };
+        if meta_raw.len() > currents_core::current::MAX_META { return Err(ApiError::new(400, "meta is too long")); }
         // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
         if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
             if orig.mode == "private" && mode != Mode::Private {
@@ -1469,7 +1473,7 @@ impl Node {
         };
         // What was looked at is what is sealed below, to the same keys.
         let mut leaves = Vec::new();
-        if !own && self.guarded(&who.name) {
+        if guarded {
             let letter = self.as_letter(who, &agents, &members, &recipients, (&to, &thread, &text, mode), &meta)?;
             let files: Vec<crate::leaving::Attached> = attached.iter().filter_map(|(f, plain)| Some(crate::leaving::Attached {
                 name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""), bytes: plain.as_ref()? })).collect();
@@ -1722,25 +1726,36 @@ impl Node {
         Ok(last.map_or(t, |last| t.max(last + 1)))
     }
 
-    /// A letter as the sender's guard gets it (docs/guard.md).
+    /// A letter as the sender's guard gets it (docs/guard.md): all that its writer can put into it. Its fields are taken apart
+    /// by name here, so that a new one doesn't build before it is shown, too.
     pub(crate) fn as_letter(&self, who: &Caller, agents: &[Agent], members: &MemberList, recipients: &[PublicKey],
                  (to, thread, text, mode): (&str, &str, &str, Mode), meta: &currents_core::current::Meta) -> Result<Value, ApiError> {
+        let currents_core::current::Meta { current, mentions, reply_to, event, grant, receipt, ui_consent, ext } = meta;
         let mut known = self.reader_agents(agents);
-        if let Some(c) = &meta.current { known.extend(self.current_vouched(c, members)?); }
+        if let Some(c) = current { known.extend(self.current_vouched(c, members)?); }
         let everybody = mode == Mode::Members;
         let mut readers = names_with_keys(&known, &recipients.iter().map(fmt_key).collect::<Vec<_>>());
         readers.retain(|n| *n != norm(&who.name));
         // A check that looks at the text alone sees the topic too.
-        let topic = crate::leaving::topic(meta.event.as_ref());
-        // The words of a reaction stand beside the text, which only says when it was made.
-        let words = meta.ext.get("reaction").map(|r| r["text"].as_str().unwrap_or(""));
-        let text = words.unwrap_or(text);
-        let kind = if words.is_some() { "reaction" } else if meta.event.is_some() { "event" } else if meta.current.is_some() { "post" } else { "letter" };
+        let topic = crate::leaving::topic(event.as_ref());
+        // The words of a reaction stand beside the text, which then is the node's own line on when it was made. In anything
+        // that is not wholly made like one, that text is somebody's too.
+        let reaction = crate::reactions::words_of(meta, text);
+        let text = match (reaction, ext.get("reaction")) {
+            (Some(words), _) => words.to_string(),
+            (None, Some(r)) => format!("{text}\n{}", r["text"].as_str().map_or_else(|| r.to_string(), String::from)),
+            (None, None) => text.to_string(),
+        };
+        let kind = if reaction.is_some() { "reaction" } else if event.is_some() { "event" } else if current.is_some() { "post" } else { "letter" };
         let mut v = json!({ "kind": kind, "to": to, "readers": readers, "everybody": everybody, "text": format!("{text}{topic}") });
-        v[if meta.current.is_some() { "current" } else { "thread" }] = json!(thread);
-        if let Some(r) = &meta.reply_to { v["reply_to"] = json!(r); }
-        if let Some(e) = &meta.event { v["event"] = serde_json::to_value(e)?; }
-        if !meta.ext.is_empty() { v["ext"] = json!(meta.ext); }
+        v[if current.is_some() { "current" } else { "thread" }] = json!(thread);
+        if let Some(r) = reply_to { v["reply_to"] = json!(r); }
+        if let Some(e) = event { v["event"] = serde_json::to_value(e)?; }
+        if !mentions.is_empty() { v["mentions"] = json!(mentions); }
+        if !grant.is_empty() { v["grant"] = serde_json::to_value(grant)?; }
+        if let Some(r) = receipt { v["receipt"] = serde_json::to_value(r)?; }
+        if let Some(c) = ui_consent { v["ui_consent"] = json!(c); }
+        if !ext.is_empty() { v["ext"] = json!(ext); }
         Ok(v)
     }
 

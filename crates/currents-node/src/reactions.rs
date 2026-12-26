@@ -66,6 +66,25 @@ pub fn is_one(meta: &Meta) -> bool {
     meta.receipt.is_some() && meta.ext.contains_key(EXT)
 }
 
+/// The text of a reaction to letter `of`: nobody is shown it. It holds the time, or the same words a second time would pass
+/// for the first sent again.
+fn own_text(of: &str, at: &str) -> String {
+    format!("reaction to {} at {at}", currents_core::short_id(of))
+}
+
+/// Whether `meta` says it is a reaction, in whatever way.
+pub fn claims_one(meta: &Meta) -> bool {
+    meta.ext.contains_key(EXT)
+}
+
+/// The words of a reaction that is, with its `text`, all just as `react` makes one: then nothing but these words is anybody's.
+pub fn words_of<'a>(meta: &'a Meta, text: &str) -> Option<&'a str> {
+    let (r, said) = (meta.receipt.as_ref()?, meta.ext.get(EXT)?.as_object()?);
+    let (of, words) = (said.get("of")?.as_str()?, said.get("text")?.as_str()?);
+    (meta.ext.len() == 1 && said.len() == 2 && is_id(of) && r.of == NO_LETTER && r.kind == "delivered" && text == own_text(of, &r.at)
+        && clean(words).as_deref() == Some(words)).then_some(words)
+}
+
 /// The letter a reaction is about, and its words; empty words take the earlier one back.
 fn said(meta: &Meta) -> Option<(String, String)> {
     let v = meta.ext.get(EXT).filter(|_| meta.receipt.is_some())?;
@@ -162,9 +181,8 @@ impl Node {
         let at = currents_core::now_ts();
         let meta = json!({ "receipt": { "of": NO_LETTER, "kind": "delivered", "at": at },
                            "ext": { EXT: { "of": letter.env_id, "text": words } } }).to_string();
-        // Its text is shown nowhere. It holds the time, or the same words a second time would pass for the first sent again.
         let body = json!({ "to": if mode == "members" { "all" } else { letter.sender.as_str() }, "thread": RECEIPTS_THREAD, "mode": mode,
-                           "text": format!("reaction to {short} at {at}"), "meta": meta, "delay_s": self.opts.send_delay_s });
+                           "text": own_text(&letter.env_id, &at), "meta": meta, "delay_s": self.opts.send_delay_s });
         self.post_to(who, &body, Some(&|| Ok(self.reaction_readers(who, &letter)?.0))).inspect_err(|_| self.unrate(&who.sub, "reaction"))?;
         Ok(json!({ "id": short, "from": letter.sender, "text": words, "changed": true, "open": mode == "members" }))
     }

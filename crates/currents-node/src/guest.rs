@@ -147,7 +147,7 @@ impl Node {
     }
 
     /// Keeps a letter that a guest's node wrote to the readers here it may write to. Refused if none is left.
-    pub(crate) fn keep_to_invited(&self, env: &Envelope, o: &mut Opened, members: &MemberList) -> Result<()> {
+    pub(crate) fn keep_to_invited(&self, env: &Envelope, o: &mut Opened, members: &MemberList, granted: &mut Vec<String>) -> Result<()> {
         let writer = parse_key(&env.node)?;
         let (key, scope) = (fmt_key(&writer), members.scope(&writer));
         let scoped = scope.is_some();
@@ -157,12 +157,12 @@ impl Node {
         crate::people::narrow(self, &key, &o.header.from, &mut guest)?;
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
         self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))?;
-        if scoped { self.keep_to(&guest, false, env, o, &meta) } else { Ok(()) }
+        if scoped { self.keep_to(&guest, false, env, o, &meta, granted) } else { Ok(()) }
     }
 
     /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
     /// members. It is a guest of the creator, so it may bring in the creator's sessions and who wrote to it.
-    pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
+    pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, meta: &Meta, granted: &mut Vec<String>) -> Result<()> {
         // A reaction comes with the vouch of the current that its letter was posted in.
         let current = self.current_of(o, meta)?.unwrap_or_else(|| o.header.thread.clone());
         let of_creator = Scope { names: vec![], share: creator_of(&current).map(norm).into_iter().collect() };
@@ -172,10 +172,10 @@ impl Node {
         let homes: Vec<PublicKey> = self.current_vouched(&current, &list)?.into_iter()
             .filter(|a| same(&a.name, &o.header.from)).flat_map(|a| a.homes).collect();
         self.guest_since(&stranger.names, &parse_key(&env.node)?, &list, &homes)?;
-        self.keep_to(&stranger, true, env, o, meta)
+        self.keep_to(&stranger, true, env, o, meta, granted)
     }
 
-    fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
+    fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, meta: &Meta, granted: &mut Vec<String>) -> Result<()> {
         let writer = parse_key(&env.node)?;
         // Shown to nobody (`HIDDEN_KINDS`), and a receipt counts only from a reader of the letter it is for.
         // A reaction is shown beside its letter, so it reaches those whom a post there, or a letter, would.
@@ -209,6 +209,7 @@ impl Node {
         if out.is_empty() {
             return Ok(());
         }
+        granted.retain(|k| !out.contains(k));
         if reaction {
             o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
             return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
@@ -220,7 +221,7 @@ impl Node {
         if let Some(s) = state.as_ref().filter(|s| s.created && s.private()) {
             ensure!(s.is_member(&o.header.from), "{} is not a member of {} now", o.header.from, s.id);
         }
-        if !reached && self.store.grants_for(&env.id)?.is_empty() {
+        if !reached && !self.lets_in(o, granted) {
             ensure!(!vouched, NOT_INVITED);
             let mut guests = self.guests.lock().unwrap();
             let refused = guests.refused.entry(writer).or_default();

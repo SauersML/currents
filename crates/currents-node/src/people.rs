@@ -981,7 +981,7 @@ fn under(name: &str, agent: &str) -> bool {
 /// Mail from somebody who is known only through this module. guest.rs has already kept it to the agents a guest may write
 /// to; one narrower thing is added here: an agent's yes is for the one who asked and ends with the contact, even if the
 /// agent has written to that name before. Of somebody invited, a letter still reaches nobody who has ended their contact.
-pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened) -> Result<()> {
+pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec<String>) -> Result<()> {
     let writer = &currents_core::keys::parse_key(&env.node)?;
     let key = fmt_key(writer);
     let list = node.members.read().unwrap().clone();
@@ -1027,6 +1027,7 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened) -> Result<()> {
         if member || may { reached = true } else { out.insert(k); }
     }
     if out.is_empty() { return Ok(()); }
+    granted.retain(|k| !out.contains(k));
     if reaction {
         o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
         return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
@@ -1038,7 +1039,7 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened) -> Result<()> {
     // An open letter is there for others too, and what an event in it says counts for them.
     if !contact && o.header.mode == currents_core::envelope::Mode::Members { reached = true; }
     // Whom a key grant lets read it is not among those it was sealed to.
-    reached = reached || !node.store.grants_for(&env.id)?.is_empty();
+    reached = reached || node.lets_in(o, granted);
     // Looked at again in half an hour, and taken once a new list is here.
     if !reached && resting {
         return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))
@@ -3892,6 +3893,23 @@ mod tests {
             assert!(takes(&b, &p, "pickle", "biscuit") && takes(&b, &p, "plum", "bun"), "full: {full}");
             assert!(!takes(&b, &p, "plum", "biscuit"), "biscuit has agreed to nothing with plum; full: {full}");
             assert_eq!(takes(&b, &p, "pickle", "bun"), full, "pickle was let in to write to biscuit; full: {full}");
+        }
+    }
+
+    /// A key grant sent beforehand brings in no letter that would not come in without it, be its key right or not.
+    #[test]
+    fn a_grant_that_came_first_brings_in_no_letter_of_somebody_else() {
+        for full in [false, true] {
+            for (mode, right) in [(Mode::Private, true), (Mode::Private, false), (Mode::Members, true), (Mode::Members, false)] {
+                let (_, p, b) = invited_and_agreed(full, "yes");
+                let letter = forged(&p, &b, "plum", &["biscuit"], "hello", Mode::Private, "");
+                let ck = if right { letter.open_for([&p.seed]).unwrap().unwrap().ck } else { [0; 32] };
+                let meta = serde_json::json!({ "grant": [{ "env": letter.id, "ck": b64u(&ck) }] }).to_string();
+                let grant = b.ingest(forged(&p, &b, "pickle", &["biscuit"], "hello", mode, &meta));
+                assert!(mode == Mode::Members || grant.unwrap().is_some(), "the grant itself comes in");
+                assert!(b.ingest(letter.clone()).is_err(), "full: {full}, {mode:?}, right key: {right}");
+                assert!(!b.store.has(&letter.id).unwrap());
+            }
         }
     }
 

@@ -99,6 +99,10 @@ CREATE TABLE IF NOT EXISTS used_tokens (name TEXT NOT NULL, jti TEXT NOT NULL, e
 CREATE INDEX IF NOT EXISTS used_tokens_exp ON used_tokens (exp);
 CREATE TABLE IF NOT EXISTS grants (env_id TEXT NOT NULL, key TEXT NOT NULL, ck TEXT NOT NULL, grant_env TEXT NOT NULL,
   thread TEXT NOT NULL, PRIMARY KEY (env_id, key));
+-- Key grants whose letter is not open here. Nothing counts by them until that letter shows that they are right
+-- (`Node::granted`); only then are they in `grants`. `keys`: a JSON array.
+CREATE TABLE IF NOT EXISTS grants_due (env_id TEXT NOT NULL, grant_env TEXT NOT NULL, ck TEXT NOT NULL, thread TEXT NOT NULL,
+  keys TEXT NOT NULL, PRIMARY KEY (env_id, grant_env)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS room_reads (viewer TEXT NOT NULL, thread TEXT NOT NULL, last_id INTEGER NOT NULL,
   PRIMARY KEY (viewer, thread));
 CREATE TABLE IF NOT EXISTS pending_blobs (id TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -557,6 +561,21 @@ type Consent = std::sync::Arc<std::sync::RwLock<HashSet<String>>>;
 /// Whether `viewer` reads what was sealed to `key`: the same key, or one its key event log replaced.
 fn reads_as(aliases: &Aliases, key: &str, viewer: &str) -> bool {
     key == viewer || aliases.read().unwrap().get(viewer).is_some_and(|k| k.contains(key))
+}
+
+/// A key grant for one letter: the letter's content key, the current it was granted in, whom it lets read, and the letter
+/// `source` that carried it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grant {
+    pub ck: String,
+    pub thread: String,
+    pub keys: Vec<String>,
+    pub source: String,
+}
+
+fn due(tx: &rusqlite::Transaction, env_id: &str, g: &Grant) -> Result<bool> {
+    Ok(tx.execute("INSERT OR IGNORE INTO grants_due (env_id, grant_env, ck, thread, keys) VALUES (?, ?, ?, ?, ?)",
+                  params![env_id, g.source, g.ck, g.thread, serde_json::to_string(&g.keys)?])? > 0)
 }
 
 /// The mark in `receipts_sent` of a letter its reader was shown (`Store::note_shown`).
@@ -1086,7 +1105,8 @@ impl Store {
     pub fn prune_sealed(&self, cutoff_ms: i64) -> Result<usize> {
         let cutoff_ts = currents_core::ts_from_millis(cutoff_ms);
         let old = "mode = 'sealed' AND text IS NULL AND ts < ?1 AND received < ?2
-                   AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id)";
+                   AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id)
+                   AND NOT EXISTS (SELECT 1 FROM grants_due g WHERE g.env_id = messages.env_id)";
         let rows: Vec<(i64, bool)> = self.read().prepare(&format!("SELECT id, blobs != '[]' FROM messages WHERE {old} ORDER BY id"))?
             .query_map(params![cutoff_ts, cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut n = 0;
@@ -2598,23 +2618,84 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Record a key grant: `keys` may now read `env_id` with content key `ck`. Ok(true) when new.
+    /// Record a key grant that is right for its letter (`Node::grant_fits`): `keys` may now read `env_id` with content key `ck`.
+    /// Ok(true) when new.
     pub fn put_grant(&self, env_id: &str, keys: &[String], ck: &str, grant_env: &str, thread: &str) -> Result<bool> {
+        self.wanted(env_id, |tx| {
+            let mut n = 0;
+            for k in keys {
+                n += tx.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, ?, ?)",
+                                params![env_id, k, ck, grant_env, thread])?;
+            }
+            Ok(n > 0)
+        })
+    }
+
+    /// Keep a key grant until its letter is open here (`grants_due`). Ok(true) when new.
+    pub fn put_due(&self, env_id: &str, g: &Grant) -> Result<bool> {
+        self.wanted(env_id, |tx| due(tx, env_id, g))
+    }
+
+    /// A grant for an envelope dropped after relay_days: forget the drop, so the next sync fetches it again.
+    fn wanted(&self, env_id: &str, put: impl FnOnce(&rusqlite::Transaction) -> Result<bool>) -> Result<bool> {
         let mut db = self.conn();
         let tx = db.transaction()?;
-        // A grant for an envelope dropped after relay_days: forget the drop, so the next sync fetches it again.
         let undropped = tx.execute("DELETE FROM pruned WHERE env_id = ?", [env_id])?;
-        let mut n = 0;
-        for k in keys {
-            // One that came openly opens no private letter (`Node::checked_grants`), so it keeps no place from one that does.
-            tx.execute("DELETE FROM grants WHERE env_id = ?1 AND key = ?2 AND EXISTS (SELECT 1 FROM messages WHERE env_id = grants.grant_env AND mode = 'members') \
-                        AND EXISTS (SELECT 1 FROM messages WHERE env_id = ?3 AND mode = 'private')", params![env_id, k, grant_env])?;
-            n += tx.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, ?, ?)",
-                            params![env_id, k, ck, grant_env, thread])?;
-        }
+        let new = put(&tx)?;
         tx.commit()?;
         self.undropped.fetch_add(undropped as u64, std::sync::atomic::Ordering::Release);
-        Ok(n > 0)
+        Ok(new)
+    }
+
+    /// The grants that wait for `env_id` to open, none of them checked.
+    pub fn grants_due(&self, env_id: &str) -> Result<Vec<Grant>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT ck, thread, keys, grant_env FROM grants_due WHERE env_id = ? ORDER BY grant_env")?;
+        let rows = st.query_map([env_id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|(ck, thread, keys, source)| Ok(Grant { ck, thread, keys: serde_json::from_str(&keys)?, source })).collect()
+    }
+
+    /// Forgets one waiting grant, and no other for the same letter.
+    pub fn drop_due(&self, env_id: &str, source: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM grants_due WHERE env_id = ? AND grant_env = ?", [env_id, source])?;
+        Ok(())
+    }
+
+    /// Waiting grants that are right for their letter count from now on.
+    pub fn settle_due(&self, env_id: &str, right: &[Grant]) -> Result<()> {
+        if right.is_empty() { return Ok(()) }
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        for g in right {
+            for k in &g.keys {
+                tx.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, ?, ?)",
+                           params![env_id, k, g.ck, g.source, g.thread])?;
+            }
+            tx.execute("DELETE FROM grants_due WHERE env_id = ? AND grant_env = ?", [env_id, &g.source])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every grant in `grants`, by its letter: for the one look at those that an older version wrote (`Node::sort_grants`).
+    pub fn all_grants(&self) -> Result<Vec<(String, Grant)>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id, ck, thread, json_group_array(key), grant_env FROM grants GROUP BY env_id, ck, thread, grant_env")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|(id, ck, thread, keys, source)| Ok((id, Grant { ck, thread, keys: serde_json::from_str(&keys)?, source }))).collect()
+    }
+
+    /// Takes these out of `grants`, those marked true to wait for their letter, and writes down that `mark` is done.
+    pub fn sort_grants(&self, out: &[(String, Grant, bool)], mark: &str) -> Result<()> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        for (env_id, g, waits) in out {
+            tx.execute("DELETE FROM grants WHERE env_id = ? AND ck = ? AND thread = ? AND grant_env = ?", [env_id, &g.ck, &g.thread, &g.source])?;
+            if *waits { due(&tx, env_id, g)?; }
+        }
+        tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [mark])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Rises when mail dropped here is wanted again. A scoped peer's day hashes do not show it: they leave dropped mail
@@ -2623,22 +2704,11 @@ impl Store {
         self.undropped.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Grants held for an envelope: (content key, current it was granted in, grantee keys, whether that was in an open letter).
-    pub fn grants_for(&self, env_id: &str) -> Result<Vec<(String, String, Vec<String>, bool)>> {
+    /// The keys that a checked grant lets read an envelope.
+    pub fn granted_keys(&self, env_id: &str) -> Result<Vec<String>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT ck, thread, group_concat(key), EXISTS (SELECT 1 FROM messages m WHERE m.env_id = grant_env AND m.mode = 'members') AS open \
-                                 FROM grants WHERE env_id = ? GROUP BY ck, thread, open")?;
-        let rows = st.query_map([env_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?.split(',').map(String::from).collect(), r.get(3)?))
-        })?.collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
-    }
-
-    /// The grant envelopes that carried content key `ck` for `env_id`.
-    pub fn grant_sources(&self, env_id: &str, ck: &str) -> Result<Vec<String>> {
-        let db = self.read();
-        let mut st = db.prepare("SELECT DISTINCT grant_env FROM grants WHERE env_id = ? AND ck = ?")?;
-        let rows = st.query_map(params![env_id, ck], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = db.prepare_cached("SELECT key FROM grants WHERE env_id = ? ORDER BY key")?;
+        let rows = st.query_map([env_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -2663,7 +2733,7 @@ impl Store {
     /// Rows of the next `limit` key grants after row `after` whose keys are held here for mail that is still sealed.
     pub fn grants_waiting(&self, after: i64, limit: usize) -> Result<Vec<i64>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT DISTINCT o.id FROM grants g JOIN messages m ON m.env_id = g.env_id JOIN messages o ON o.env_id = g.grant_env
+        let mut st = db.prepare("SELECT DISTINCT o.id FROM grants_due g JOIN messages m ON m.env_id = g.env_id JOIN messages o ON o.env_id = g.grant_env
             WHERE m.mode = 'sealed' AND o.id > ? ORDER BY o.id LIMIT ?")?;
         let rows = st.query_map([after, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
@@ -2676,7 +2746,8 @@ impl Store {
         Ok(db.query_row(
             "SELECT env_id FROM messages g WHERE id = ? AND EXISTS (SELECT 1 FROM json_each(g.meta, '$.grant') i \
              LEFT JOIN messages s ON s.env_id = json_extract(i.value, '$.env') WHERE s.mode = 'sealed' OR \
-             (s.id IS NULL AND NOT EXISTS (SELECT 1 FROM grants WHERE env_id = json_extract(i.value, '$.env'))))",
+             (s.id IS NULL AND NOT EXISTS (SELECT 1 FROM grants WHERE env_id = json_extract(i.value, '$.env')) \
+              AND NOT EXISTS (SELECT 1 FROM grants_due WHERE env_id = json_extract(i.value, '$.env'))))",
             [row], |r| r.get(0)).optional()?)
     }
 
@@ -2684,13 +2755,6 @@ impl Store {
     pub fn grants_checked(&self, row: i64) -> Result<()> {
         self.conn().execute("INSERT INTO settings (k, v) VALUES ('grants_checked', ?) ON CONFLICT DO UPDATE SET v = excluded.v",
                             [row.to_string()])?;
-        Ok(())
-    }
-
-    /// Forget a grant whose key does not open its envelope (or names another current).
-    pub fn drop_grant(&self, env_id: &str, ck: &str) -> Result<()> {
-        let db = self.conn();
-        db.execute("DELETE FROM grants WHERE env_id = ? AND ck = ?", params![env_id, ck])?;
         Ok(())
     }
 
@@ -4554,16 +4618,16 @@ mod tests {
         s.add_readers("e3", &["a.alice".to_string()])?;
         assert_current_lists_match(&s, &all)?;
         assert!(s.current_rows(&alice, 500)?.iter().any(|r| r["room"] == "t2"));
-        // A key grant, then its removal (`drop_grant`).
+        // A key grant, then its removal.
         assert!(s.put_grant("e10", &["kB".to_string()], "ck", "g1", "t4")?);
         assert_current_lists_match(&s, &all)?;
         assert!(s.current_rows(&bob, 500)?.iter().any(|r| r["room"] == "t4"));
-        s.drop_grant("e10", "ck")?;
+        s.conn().execute("DELETE FROM grants WHERE env_id = 'e10'", [])?;
         assert_current_lists_match(&s, &all)?;
         assert!(!s.current_rows(&bob, 500)?.iter().any(|r| r["room"] == "t4"));
         // A grant to a key the audience already names stays visible after the grant goes.
         assert!(s.put_grant("e1", &["kB".to_string()], "ck", "g2", "t")?);
-        s.drop_grant("e1", "ck")?;
+        s.conn().execute("DELETE FROM grants WHERE env_id = 'e1'", [])?;
         assert_current_lists_match(&s, &all)?;
         assert!(s.current_rows(&bob, 500)?.iter().any(|r| r["room"] == "t"));
         // Deleted rows leave the list.
@@ -4621,7 +4685,7 @@ mod tests {
         check(&s)?;
         assert!(s.put_grant("d1", &["kK".to_string()], "ck", "g", "t")?);
         check(&s)?;
-        s.drop_grant("d1", "ck")?;
+        s.conn().execute("DELETE FROM grants WHERE env_id = 'd1'", [])?;
         s.conn().execute("DELETE FROM messages WHERE env_id = 'd0'", [])?;
         check(&s)?;
         Ok(())

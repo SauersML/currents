@@ -3794,6 +3794,58 @@ def agy_presence_lock():
     print("ok: an Antigravity conversation is open while another holds its lock, and no other error counts as that")
 
 
+def words_for_cmd():
+    """Where cmd.exe starts agy or codex, the conversation's id, the arguments given to notify attach and our own line hold
+    nothing that it would act on; a program of its own gets any argument."""
+    im, ran = load(), []
+    was, codex = im.subprocess.run, os.path.join(tempfile.gettempdir(), "codex.cmd")
+    conversation = "9f3d2477-6e92-44fd-b702-627847ae3d62"
+    im.agy_open = lambda conversation: False
+    im.codex_program = lambda target: codex
+    im.subprocess.run = lambda args, **k: ran.append(args) or subprocess.CompletedProcess(args, 0, b"", b"")
+
+    def refused(push, wake="[Currents] 1 new message", id=conversation, args=()):
+        del ran[:]
+        try:
+            push({"harness": "antigravity", "id": id, "args": list(args)}, wake)
+        except im.Fail:
+            assert not ran, ran
+            return True
+        assert len(ran) == 1, ran
+        return False
+    agy = lambda target, wake: im.antigravity_push(target, "text", wake)
+    try:
+        im.program_on_path = lambda name, **k: "agy.cmd"
+        for push in (agy, im.codex_queue):
+            assert not refused(push), push
+            for id in ("9f3d2477&calc", "9f3d2477 calc", '9f3d2477"', "9f3d2477%PATH%", "9f3d2477\n"):
+                assert refused(push, id=id), (push, id)
+            for line in ("a\u01c0b", "a\u01c3b", "a&b", "a\nb", "a\n"):
+                assert refused(push, wake=line), (push, line)
+        assert refused(agy, wake="a (b)"), "no brackets in the line for agy"
+        for word in ("a & calc.exe", "a&calc", "%PATH%", "!a!", 'a"b', "a|b", "a>b", "a<b", "a^b", "a\nb"):
+            assert refused(agy, args=["--model", word]), word
+        for word in ("Gemini Neon (High)", "C:\\Users\\Jos\u00e9\\work", "--dangerously-skip-permissions"):
+            assert not refused(agy, args=["--model", word]), word
+        try:
+            im.cmd_notify_attach(types.SimpleNamespace(harness="antigravity", id=conversation, args=["a&b"], queue=False, codex=None, as_="t.nobody"))
+            raise AssertionError("attach took it")
+        except im.Fail as e:
+            assert "cmd.exe starts" in str(e), e
+        im.program_on_path = lambda name, **k: "/usr/local/bin/agy" if os.name != "nt" else r"C:\bin\agy.exe"
+        assert im.through_cmd(im.program_on_path("agy")) is False
+        im.for_cmd(im.program_on_path("agy"), {"id": conversation, "args": ["a & b"]})
+        # Our line names this client by its path; on Windows only if that is ASCII, else by its command's name.
+        with tempfile.TemporaryDirectory() as d:
+            im.DIR, im.__dict__["__file__"] = d, os.path.join(os.sep, "Jos\u00e9", "currents.py")
+            im.sys = types.SimpleNamespace(executable="/bin/python3")
+            line = lambda windows: im.codex_wake_text({"name": "t.alice"}, [{"id": "aaaa1111"}], {"harness": "antigravity"}, windows=windows)
+            assert "Jos\u00e9" in line(False) and line(True).isascii() and ": currents --as t.alice read --batch " in line(True), line(True)
+    finally:
+        im.subprocess.run = was
+    print("ok: what cmd.exe gets for agy and codex holds nothing that it would act on")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3818,6 +3870,7 @@ if __name__ == "__main__":
     agy_through_cmd()
     agy_only_from_path()
     agy_presence_lock()
+    words_for_cmd()
     slow_start()
     still_starting()
     restarting()

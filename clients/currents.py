@@ -7653,7 +7653,7 @@ def codex_mail_server(target):
     return found[0] if found else "currents" if target.get("by_itself") else None
 
 
-def codex_wake_text(ident, msgs, target):
+def codex_wake_text(ident, msgs, target, windows=os.name == "nt"):
     # The fixed line that `codex queue` delivers, and an agy that cmd.exe starts: only the name, the count and how to read exactly MSGS (`read --to-me` would
     # leave out ordinary posts in currents set to all): our mail tool, or this client's own command.
     name, batch = ident["name"], keep_batch(ident, msgs)
@@ -7664,8 +7664,9 @@ def codex_wake_text(ident, msgs, target):
         write_private(batch_path(name, batch) + ".tool", "")
         return "%s the tool read of the MCP server %s, batch %s" % (start, server, batch)
     run = "%s %s --as %s" % (sys.executable, os.path.abspath(__file__), name)
-    # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through.
-    if not re.fullmatch(r"[\w.:/\\=,+~-]+ [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run):
+    # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through. On Windows
+    # ASCII only: a program there may get other letters turned into the nearest ones of its code page, | and " among them.
+    if not re.fullmatch(r"[\w.:/\\=,+~-]+ [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run, re.ASCII if windows else 0):
         run = "currents --as %s" % name
     return "%s: %s read --batch %s" % (start, run, batch)
 
@@ -7693,8 +7694,9 @@ def codex_queue(target, wake):
     # The wake line into the thread with `codex queue` (Codex delivers it when the thread can take a turn). Only argv:
     # no shell. The line holds no sender's text (codex_wake_text), so a codex.cmd shim's cmd.exe finds nothing to run.
     codex = codex_program(target)
-    if not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake):
+    if not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake, re.ASCII if through_cmd(codex) else 0):
         raise Fail("refusing a wake line with shell characters")
+    for_cmd(codex, target)
     try:
         r = subprocess.run([codex, "queue", "--thread", target["id"], "--message", wake], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120,
@@ -8605,6 +8607,18 @@ def through_cmd(program):
     return program.endswith((".cmd", ".bat")) or os.name == "nt" and bool(program) and not program.endswith(".exe")
 
 
+def for_cmd(program, target):
+    # Refuses a TARGET whose id or arguments cmd.exe would act on, if it starts PROGRAM. They are this person's own words, from
+    # `notify attach`, but nothing in them is meant for cmd.exe.
+    if not through_cmd(program):
+        return
+    if not re.fullmatch(r"[0-9A-Za-z._-]{1,80}", str(target["id"])):
+        raise Fail("%r is not a thread or conversation id" % target["id"])
+    for word in target.get("args") or []:
+        if not isinstance(word, str) or re.search(r'[&|<>^%!"\x00-\x1f]', word):
+            raise Fail("cmd.exe starts %s, and would act on & | < > ^ %% ! or a quotation mark in the argument %r" % (program, word))
+
+
 def program_on_path(name, path=None, windows=os.name == "nt"):
     # The program NAME in the folders of PATH and nowhere else. shutil.which looks in the current folder first on Windows, whatever
     # PATH it is given, and an empty or relative entry means that folder everywhere: the waiter runs in whatever folder it was
@@ -8670,8 +8684,9 @@ def antigravity_push(target, text, wake=None):
     if not agy:
         raise Fail("agy is not on PATH")
     if through_cmd(agy):  # looked at here, too: agy may have been put in another way since the line was made
-        if not wake or not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake):
+        if not wake or not re.fullmatch(r"[A-Za-z0-9_ .:/\\=,+~;\[\]-]+", wake):
             raise Fail("refusing to give the text of mail to %s, which cmd.exe starts" % agy)
+        for_cmd(agy, target)
         text = wake
     try:
         r = subprocess.run([agy, "--conversation", target["id"]] + target.get("args", []) + ["-p", text],
@@ -8708,6 +8723,8 @@ def cmd_notify_attach(a):
             raise Fail("--codex goes with --queue")
         a.codex = os.path.expanduser(a.codex)
         codex_program({"codex": a.codex})
+    if a.harness == "antigravity":
+        for_cmd(program_on_path("agy"), {"id": a.id, "args": a.args})  # said now, not only in notify.log
     ident = load_identity(a.as_)
     name = ident["name"]
     target = {"harness": a.harness, "id": a.id, "args": a.args}

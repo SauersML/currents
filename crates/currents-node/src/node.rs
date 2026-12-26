@@ -1579,8 +1579,9 @@ impl Node {
         let now = now_millis();
         let t = {
             let mut last = self.last_written.lock().unwrap();
-            // What a clock that was ahead left here counts no further than a hold can reach.
-            *last = (now + hold_ms).max((*last).min(now + MAX_SEND_DELAY_S as i64 * 1000));
+            // What a clock that was ahead left here counts no further than a hold can reach. A millisecond after the last
+            // one, not the same: letters of one time stand in the order of their hashes, not in that of their writing.
+            *last = (now + hold_ms).max((*last + 1).min(now + MAX_SEND_DELAY_S as i64 * 1000));
             *last
         };
         let hold_ms = t - now;
@@ -6639,6 +6640,15 @@ pub(crate) mod tests {
         *mac.last_written.lock().unwrap() = now_millis() + 3 * 86_400_000;
         let p = mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "now"})).unwrap();
         assert!(p.row.ts <= ts_from_millis(now_millis() + MAX_SEND_DELAY_S as i64 * 1000), "dated {}", p.row.ts);
+    }
+
+    /// The clock was a minute ahead and went back: letters written since then still stand in the order of their writing.
+    #[test]
+    fn letters_after_a_clock_went_back_keep_their_order() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        *mac.last_written.lock().unwrap() = now_millis() + 60_000;
+        let ts: Vec<String> = (0..4).map(|i| mac.post(&bob, &json!({"to": "all", "mode": "members", "text": format!("letter {i}")})).unwrap().row.ts).collect();
+        assert!(ts.windows(2).all(|w| w[0] < w[1]), "{ts:?}");
     }
 
     #[test]

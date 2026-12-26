@@ -4133,11 +4133,18 @@ def check_waiting(ident):
             raise
         currents = look(ident, "/api/rooms")["rooms"]
     invited = sum(r.get("accepted") is False for r in currents)
+    try:
+        letters = look(ident, "/api/questions?to=me")["n"]
+    except Fail as e:  # a node from before 0.5.6 doesn't count them
+        if not str(e).startswith("404 "):
+            raise
+        letters = 0
     some = lambda n, one, many: ["%d %s" % (n, one if n == 1 else many)] if n else []
-    waits = some(asks, "ask", "asks") + some(offered + invited, "current you were invited into", "currents you were invited into")
+    waits = some(letters, "letter", "letters") + some(asks, "ask", "asks") + some(offered + invited, "current you were invited into", "currents you were invited into")
     if not waits:
         return "good", "nothing waits for your answer", None
-    return "note", "waiting for your answer: " + " and ".join(waits), "currents people" if asks or offered else "currents currents"
+    return "note", "waiting for your answer: " + " and ".join(waits), (
+        "currents sent --waiting" if letters else "currents people" if asks or offered else "currents currents")
 
 
 CHECKS = (("program", "program"), ("node", "node"), ("joined", "joined"), ("others", "other computer"), ("clock", "clock"),

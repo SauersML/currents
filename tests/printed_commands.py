@@ -149,6 +149,22 @@ def path_kept():
     check("the installer adds its folder to the user's Path once, and leaves the rest as it was", code == 0 and once == twice == want, (once, twice))
 
 
+def held(install):
+    """Windows: a file that another program has open for a moment, as a virus scanner does, stops no install."""
+    import ctypes
+    import threading
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    for name in ("bin/currents-node.exe", "bin/islandmail-node.exe", "bin/currents.cmd", "share/currents/currents.py"):
+        handle = kernel.CreateFileW(os.path.join(HOME, ".local", *name.split("/")), 0x80000000, 1, None, 3, 0, None)  # others may read it, no more
+        freed = threading.Timer(12, lambda: kernel.CloseHandle(handle))
+        freed.start()
+        code, said = terminal(install)
+        check("the installer waits for a program that has %s open" % name, handle not in (None, ctypes.c_void_p(-1).value) and code == 0, said[-600:])
+        freed.join()
+
+
 def join_again():
     """The line for joining, pasted again after a first try that failed or was cut off, joins; after one that worked it
     says so and changes nothing; and another invite on a computer that has joined is a join of its own."""
@@ -251,6 +267,7 @@ def main():
     check("the installer runs", code == 0, code)
     if WINDOWS:
         path_kept()
+        held(install)
     words.extend(re.findall(r"(?m)^  ([a-z-]+) ", terminal("currents --help")[1]) + ["unmute", "unblock"])
     try_all(said)
     if WINDOWS:  # there it prints this one without the folder

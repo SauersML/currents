@@ -86,3 +86,12 @@ jobs:
         run: |
           py=$(command -v python3 || command -v python)
           "$py" tests/signed_trial.py $SHORT dist "$TAG" $OLD
+      - name: The installer takes nothing from the folder it is started in
+        if: ${{ !cancelled() }}
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          py=$(command -v python3 || command -v python) rc=0
+          "$py" tests/signed_install.py --strange dist "$TAG" || rc=$?
+          if [ "$RUNNER_OS" = Windows ]; then "$py" tests/signed_install.py --strange dist "$TAG" --pwsh || rc=$?; fi
+          exit "$rc"

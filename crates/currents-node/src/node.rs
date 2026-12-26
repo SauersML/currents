@@ -2511,7 +2511,7 @@ impl Node {
             self.trust.send_modify(|g| *g += 1);
         }
         if h.mode == Mode::Private {
-            let granted: Vec<String> = self.store.grants_for(&env.id)?.into_iter().flat_map(|g| g.2).collect();
+            let granted: Vec<String> = self.store.grants_for(&env.id)?.into_iter().filter(|g| !g.3).flat_map(|g| g.2).collect();
             if !granted.is_empty() {
                 let mut names = names_with_keys(&self.reader_agents(&agents), &granted);
                 self.unblocked(&mut names, &h.from, &env.node, extra.kind)?;
@@ -3641,15 +3641,16 @@ impl Node {
         out
     }
 
-    /// Grants held for `env` whose key opens it in its own current, opened; others are dropped.
+    /// Grants held for `env` whose key opens it in its own current, opened; others are dropped. As in `apply_grant`, one in
+    /// an open letter opens no private one.
     fn checked_grants(&self, env: &Envelope) -> Result<Vec<Opened>> {
         let mut out = Vec::new();
-        for (ck, thread, _) in self.store.grants_for(&env.id)? {
+        for (ck, thread, _, open) in self.store.grants_for(&env.id)? {
             let key: Option<[u8; 32]> = currents_core::b64u_decode(&ck).and_then(|k| k.try_into().ok());
             // A v2 envelope opens only through a grant that came in a v2 envelope itself.
             let weaker = env.v >= currents_core::envelope::V2 && env.v > self.store.grant_sources(&env.id, &ck)?.iter().map(|g| self.stored_version(g)).max().unwrap_or(0);
             match key.filter(|_| !weaker).map(|k| env.open_with(&k)) {
-                Some(Ok(o)) if grantable(&o, &thread).is_some() && env.check_body(&o.header, &o.body).is_ok() => out.push(o),
+                Some(Ok(o)) if grantable(&o, &thread).is_some_and(|private| !(private && open)) && env.check_body(&o.header, &o.body).is_ok() => out.push(o),
                 _ => self.store.drop_grant(&env.id, &ck)?,
             }
         }
@@ -6941,5 +6942,44 @@ pub(crate) mod tests {
         e.node.push('=');
         e.sign(&node_b, None);
         assert!(node.ingest(e.clone()).is_err() && !node.store.has(&e.id).unwrap());
+    }
+
+    /// A key grant that everybody can read opens no private letter, whether it comes before the letter or after it, and takes
+    /// no place from one that does.
+    #[test]
+    fn an_open_grant_opens_no_private_letter_that_comes_later() {
+        for before in [true, false] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            let id = current_with_a_letter(&mac, &pod, &bob);
+            let ck = mac.store.content_key(&id).unwrap().unwrap();
+            let seed = mac.held().into_iter().find(|(n, _)| n == "h.bob").unwrap().1;
+            let list = mac.members.read().unwrap().clone();
+            let mut keys = list.all_keys();
+            keys.push(pod.held()[0].1.public());
+            keys.sort();
+            keys.dedup();
+            let (ts, salt) = (now_ts(), currents_core::envelope::bound_salt(&mac.me()));
+            let meta = json!({ "room": "h.bob/plan", "grant": [{ "env": id, "ck": currents_core::b64u(&ck) }] }).to_string();
+            let digest = currents_core::envelope::post_digest_meta(&salt, "key grant", &[], &meta).unwrap();
+            let st = PostStatement { from: "h.bob", sub: "agent:h.bob", to: "room:h.bob/plan", thread: "h.bob/plan", mode: Mode::Members, ts: &ts,
+                                     digest: &digest, blobs: &[], recipients: &keys }.signing_bytes(&list);
+            let attest = Attest { key: fmt_key(&seed.public()), digest, sig: currents_core::b64u(&seed.sign(&st)), cert: None };
+            let body = Body { text: "key grant".into(), files: vec![], salt: currents_core::b64u(&salt), meta };
+            // As new as the letter: an older one opens nothing in it anyway.
+            let targets: Vec<Target> = [&pod.seed, &mac.seed, &pod.held()[0].1].map(|s| OpeningKey::identity(s).target()).to_vec();
+            let open = Envelope::seal_hybrid(Draft { thread: "h.bob/plan", parents: vec![], ts, from: "h.bob", to: "room:h.bob/plan", mode: Mode::Members,
+                                              body: &body, blobs: vec![], attest, recipients: &keys }, &mac.seed, &targets).unwrap();
+            if !before { offer(&mac, &pod, ""); }
+            assert!(pod.ingest(open).unwrap().is_some_and(|r| r.text.is_some()), "the grant itself opens");
+            if before { offer(&mac, &pod, ""); }
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!((row.text, row.readers), (None, None), "before: {before}");
+            // The private one that follows opens it.
+            mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+            offer(&mac, &pod, "");
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!(row.text.as_deref(), Some("from before"), "before: {before}");
+            assert!(row.readers.unwrap().contains(",dana,"));
+        }
     }
 }

@@ -2604,6 +2604,9 @@ impl Store {
         let undropped = tx.execute("DELETE FROM pruned WHERE env_id = ?", [env_id])?;
         let mut n = 0;
         for k in keys {
+            // One that came openly opens no private letter (`Node::checked_grants`), so it keeps no place from one that does.
+            tx.execute("DELETE FROM grants WHERE env_id = ?1 AND key = ?2 AND EXISTS (SELECT 1 FROM messages WHERE env_id = grants.grant_env AND mode = 'members') \
+                        AND EXISTS (SELECT 1 FROM messages WHERE env_id = ?3 AND mode = 'private')", params![env_id, k, grant_env])?;
             n += tx.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, ?, ?)",
                             params![env_id, k, ck, grant_env, thread])?;
         }
@@ -2618,12 +2621,13 @@ impl Store {
         self.undropped.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Grants held for an envelope: (content key, current it was granted in, grantee keys).
-    pub fn grants_for(&self, env_id: &str) -> Result<Vec<(String, String, Vec<String>)>> {
+    /// Grants held for an envelope: (content key, current it was granted in, grantee keys, whether that was in an open letter).
+    pub fn grants_for(&self, env_id: &str) -> Result<Vec<(String, String, Vec<String>, bool)>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT ck, thread, group_concat(key) FROM grants WHERE env_id = ? GROUP BY ck, thread")?;
+        let mut st = db.prepare("SELECT ck, thread, group_concat(key), EXISTS (SELECT 1 FROM messages m WHERE m.env_id = grant_env AND m.mode = 'members') AS open \
+                                 FROM grants WHERE env_id = ? GROUP BY ck, thread, open")?;
         let rows = st.query_map([env_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?.split(',').map(String::from).collect()))
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?.split(',').map(String::from).collect(), r.get(3)?))
         })?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }

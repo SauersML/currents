@@ -141,7 +141,7 @@ pub fn init(db: &Connection) -> Result<()> {
 /// here. The invites say which names and which agent were theirs. Of a computer whose own invite was used here, nothing says
 /// that, and nothing is noted.
 fn note_added_before(db: &Connection) -> Result<()> {
-    if db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', '1')", [])? == 0 { return Ok(()); }
+    if db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? == 0 { return Ok(()); }
     let contacts: Vec<(String, String, String)> = db.prepare("SELECT node, them, me FROM (SELECT node, them, me FROM people_contacts
             UNION SELECT node, them, me FROM people_ended WHERE how = 'end') WHERE node NOT IN (SELECT node FROM people_nodes)")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -183,12 +183,14 @@ fn ended_by(db: &Connection, node: &str, them: &str) -> Result<HashSet<String>> 
 
 /// What the guest `scope`, the computer `node`, may do in a letter from `from`: what a contact added counts for its two agents.
 pub(crate) fn narrow(node: &Node, key: &str, from: &str, scope: &mut Scope) -> Result<()> {
+    let list = node.members.read().unwrap().clone();
     let db = node.store.read();
     let (names, share) = (added(&db, key, "name")?, added(&db, key, "share")?);
-    if names.is_empty() && share.is_empty() { return Ok(()); }
+    let alone = db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])?;
+    if !alone && names.is_empty() && share.is_empty() { return Ok(()); }
     let mine: Vec<String> = db.prepare_cached("SELECT me FROM people_contacts WHERE node = ? AND them = ?")?
         .query_map([key, &norm(from)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    if by_contact(&db, &node.members.read().unwrap().clone(), key, from)? {
+    if alone || by_contact(&db, &list, key, from)? {
         *scope = Scope { names: vec![from.into()], share: mine };
     } else {
         scope.names.retain(|n| !names.contains(&norm(n)));
@@ -196,6 +198,29 @@ pub(crate) fn narrow(node: &Node, key: &str, from: &str, scope: &mut Scope) -> R
         scope.share.extend(mine);
     }
     Ok(())
+}
+
+/// Whom of those at the computer KEY agents here have agreed to write to.
+pub(crate) fn agreed(db: &Connection, key: &str) -> Result<Vec<String>> {
+    let mut st = db.prepare_cached("SELECT DISTINCT them FROM people_contacts WHERE node = ?")?;
+    let rows = st.query_map([key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// The computers with a name that a contact added, and since when (ms) it counts between the two alone also in events of currents:
+/// currents from before that go on as they were.
+pub(crate) fn contacts_since(node: &Node) -> Result<(HashSet<String>, i64)> {
+    let db = node.store.read();
+    let nodes = db.prepare_cached("SELECT node FROM people_added UNION SELECT node FROM people_nodes")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let since: Option<String> = db.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get(0)).optional()?;
+    Ok((nodes, since.and_then(|v| v.parse().ok()).unwrap_or(0)))
+}
+
+/// Whether the name `from` at the computer KEY is there by a contact alone.
+pub(crate) fn known_by_contact(node: &Node, key: &str, from: &str) -> Result<bool> {
+    let list = node.members.read().unwrap().clone();
+    let db = node.store.read();
+    Ok(db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])? || by_contact(&db, &list, key, from)?)
 }
 
 /// The computer `node` is here by an invite now, for `names`, and may write to `share`. That is wider than a contact, which no
@@ -947,20 +972,28 @@ fn consequences(node: &Node, id: &str) {
     }
 }
 
+/// Whether `name` is `agent` or one of its own sessions.
+fn under(name: &str, agent: &str) -> bool {
+    let (name, agent) = (norm(name), norm(agent));
+    name == agent || name.starts_with(&format!("{agent}."))
+}
+
 /// Mail from somebody who is known only through this module. guest.rs has already kept it to the agents a guest may write
 /// to; one narrower thing is added here: an agent's yes is for the one who asked and ends with the contact, even if the
 /// agent has written to that name before. Of somebody invited, a letter still reaches nobody who has ended their contact.
-pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened) -> Result<()> {
+pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec<String>) -> Result<()> {
     let writer = &currents_core::keys::parse_key(&env.node)?;
     let key = fmt_key(writer);
     let list = node.members.read().unwrap().clone();
     let (contact, ended) = {
         let db = node.store.read();
         let contact = db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&key])? || by_contact(&db, &list, &key, &o.header.from)?;
-        (contact, if contact { HashSet::new() } else { ended_by(&db, &key, &o.header.from)? })
+        (contact, ended_by(&db, &key, &o.header.from)?)
     };
-    if !contact && (ended.is_empty() || o.header.mode != currents_core::envelope::Mode::Private) { return Ok(()); }
+    if !contact && ended.is_empty() { return Ok(()); }
     let meta = Meta::parse(&o.body.meta).unwrap_or_default();
+    // Whoever has ended the contact is not brought into a current by that one either.
+    if let (false, Some(event)) = (ended.is_empty(), &meta.event) { node.mark_ended(&env.id, event, |n| ended.iter().any(|m| under(n, m)))?; }
     let reaction = crate::reactions::is_one(&meta);
     if (meta.receipt.is_some() && !reaction) || meta.ui_consent.is_some() { return Ok(()); }
     let state = match node.current_of(o, &meta)? {
@@ -982,23 +1015,31 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened) -> Result<()> {
         let k = fmt_key(&a.key);
         if !audience.contains(k.as_str()) { continue; }
         let name = norm(&a.name);
-        // The agent who agreed, and its own sessions.
-        let of = |m: &String| name == *m || name.starts_with(&format!("{m}."));
+        let of = |m: &String| under(&name, m);
         let how = contacts.iter().find(|(m, ..)| of(m));
         let rests = how.is_some_and(|(_, how, c)| how == "open" && old.contains(c));
         resting |= rests;
         // An open current counts where the computer is trusted in full: a guest's posts there are guest.rs's to keep.
-        let member = state.as_ref().is_some_and(|s| (s.kind == Kind::Private || (s.kind == Kind::Open && !list.is_scoped(writer))) && s.is_member(&a.name));
+        // It is one between members: the writer is in it, too.
+        let member = state.as_ref().is_some_and(|s| (s.kind == Kind::Private || (s.kind == Kind::Open && !list.is_scoped(writer)))
+            && s.is_member(&o.header.from) && s.is_member(&a.name));
         let may = if contact { how.is_some() && !rests } else { !ended.iter().any(of) };
         if member || may { reached = true } else { out.insert(k); }
     }
     if out.is_empty() { return Ok(()); }
+    granted.retain(|k| !out.contains(k));
     if reaction {
         o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
         return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
     }
+    // Offered again: its add may still be on its way here.
+    if let Some(s) = state.as_ref().filter(|s| contact && s.created && s.kind == Kind::Private) {
+        ensure!(s.is_member(&o.header.from) || s.former.contains(&norm(&o.header.from)), "{} is not a member of {} now", o.header.from, s.id);
+    }
+    // An open letter is there for others too, and what an event in it says counts for them.
+    if !contact && o.header.mode == currents_core::envelope::Mode::Members { reached = true; }
     // Whom a key grant lets read it is not among those it was sealed to.
-    reached = reached || !node.store.grants_for(&env.id)?.is_empty();
+    reached = reached || node.lets_in(o, granted);
     // Looked at again in half an hour, and taken once a new list is here.
     if !reached && resting {
         return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))
@@ -3855,6 +3896,23 @@ mod tests {
         }
     }
 
+    /// A key grant sent beforehand brings in no letter that would not come in without it, be its key right or not.
+    #[test]
+    fn a_grant_that_came_first_brings_in_no_letter_of_somebody_else() {
+        for full in [false, true] {
+            for (mode, right) in [(Mode::Private, true), (Mode::Private, false), (Mode::Members, true), (Mode::Members, false)] {
+                let (_, p, b) = invited_and_agreed(full, "yes");
+                let letter = forged(&p, &b, "plum", &["biscuit"], "hello", Mode::Private, "");
+                let ck = if right { letter.open_for([&p.seed]).unwrap().unwrap().ck } else { [0; 32] };
+                let meta = serde_json::json!({ "grant": [{ "env": letter.id, "ck": b64u(&ck) }] }).to_string();
+                let grant = b.ingest(forged(&p, &b, "pickle", &["biscuit"], "hello", mode, &meta));
+                assert!(mode == Mode::Members || grant.unwrap().is_some(), "the grant itself comes in");
+                assert!(b.ingest(letter.clone()).is_err(), "full: {full}, {mode:?}, right key: {right}");
+                assert!(!b.store.has(&letter.id).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn a_contact_on_an_invited_computer_ends_like_any_other() {
         for (full, how) in [(false, "yes"), (true, "yes"), (false, "open"), (true, "open")] {
@@ -3956,5 +4014,102 @@ mod tests {
             drop(others);
             assert_eq!(seen.expect("it waits for a second connection"), json!(["gloom/fog"]));
         });
+    }
+
+    /// The fields of a membership event in `current`.
+    fn event(current: &str, event: Value) -> String {
+        json!({ "room": current, "event": event }).to_string()
+    }
+
+    /// Whom of the agents here the letter is shown to.
+    fn shown_to(b: &Node, e: &Envelope) -> Vec<&'static str> {
+        let Some(row) = b.store.row_of(&e.id).unwrap() else { return vec![] };
+        ["biscuit", "bun"].into_iter().filter(|n| b.store.visible(&row, &who(b, n))).collect()
+    }
+
+    /// Two agents who agreed on a contact are no way to the others here, in a current either: not in one that the other made,
+    /// and not in one it is no member of.
+    #[test]
+    fn a_contact_brings_nobody_else_into_a_current() {
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            for n in [&p, &k] { for r in n.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); } }
+            assert!(takes(&b, &p, "pickle", "biscuit"));
+            b.post(&who(&b, "biscuit"), &json!({ "to": "pickle", "mode": "private", "text": "hello pickle" })).unwrap();
+            let post = |from: &Node, name: &str, current: &str| forged(from, &b, name, &["biscuit", "bun"], current, Mode::Private, &json!({ "room": current }).to_string());
+            let made = |from: &Node, name: &str, current: &str| forged(from, &b, name, &["biscuit", "bun"], current, Mode::Private,
+                &event(current, json!({ "op": "create", "private": true, "members": ["biscuit", "bun"] })));
+            b.ingest(made(&p, "plum", "plum/trap")).unwrap();
+            let state = b.current_state("plum/trap").unwrap().unwrap();
+            assert!(state.is_member("bun") && !state.is_member("biscuit"), "full: {full}: {:?}", state.members);
+            let e = post(&p, "plum", "plum/trap");
+            b.ingest(e.clone()).unwrap();
+            assert_eq!(shown_to(&b, &e), ["bun"], "full: {full}");
+            // moss is trusted in full. Its current is one that plum is not in yet.
+            b.ingest(made(&k, "moss", "moss/plan")).unwrap();
+            assert!(b.current_state("moss/plan").unwrap().unwrap().is_member("biscuit"));
+            let e = post(&p, "plum", "moss/plan");
+            assert!(b.ingest(e.clone()).is_err(), "full: {full}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            b.ingest(forged(&k, &b, "moss", &["biscuit", "bun"], "moss/plan", Mode::Private, &event("moss/plan", json!({ "op": "add", "members": ["plum"] })))).unwrap();
+            b.ingest(e.clone()).unwrap();
+            assert_eq!(shown_to(&b, &e), ["biscuit", "bun"], "added by somebody else; full: {full}");
+        }
+    }
+
+    /// The same where a computer is known by its contacts alone.
+    #[test]
+    fn one_contact_of_a_computer_is_none_of_another_on_it() {
+        let (k, p, b, _) = tidepool();
+        p.opts.identities.write().unwrap().push(("plum".into(), Seed::generate()));
+        edit_trust(&p, |list, me, _| { list.nodes.iter_mut().find(|n| n.key == me).unwrap().names.push("plum".into()); Ok(()) }).unwrap();
+        for (them, mine) in [("plum", "bun"), ("pickle", "biscuit")] {
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them, me: mine, grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+        }
+        b.ingest(forged(&p, &b, "plum", &["biscuit", "bun"], "plum/trap", Mode::Private,
+                        &event("plum/trap", json!({ "op": "create", "private": true, "members": ["biscuit", "bun"] })))).unwrap();
+        let state = b.current_state("plum/trap").unwrap().unwrap();
+        assert!(state.is_member("bun") && !state.is_member("biscuit"), "{:?}", state.members);
+    }
+
+    /// Currents from before that rule go on as they were.
+    #[test]
+    fn a_current_from_before_keeps_whom_a_contact_brought_in() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        b.ingest(forged(&p, &b, "plum", &["biscuit", "bun"], "plum/tea", Mode::Private,
+                        &event("plum/tea", json!({ "op": "create", "private": true, "members": ["biscuit", "bun"] })))).unwrap();
+        {
+            let db = b.store.conn();
+            db.execute("DELETE FROM receipts_sent", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k = 'people_added'", []).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            init(&db).unwrap();
+        }
+        assert!(b.current_state("plum/tea").unwrap().unwrap().is_member("biscuit"));
+    }
+
+    /// An end holds for open letters as for private ones, and for being brought into a current.
+    #[test]
+    fn an_end_holds_in_open_letters_and_new_currents() {
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            assert!(takes(&b, &p, "pickle", "biscuit"));
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+            let open = forged(&p, &b, "pickle", &["biscuit", "bun"], "garden", Mode::Members, "");
+            b.ingest(open.clone()).unwrap();
+            assert_eq!(shown_to(&b, &open), if full { vec!["bun"] } else { vec![] }, "full: {full}");
+            if !full { continue; }
+            let brings = |op: Value| forged(&p, &b, "pickle", &["biscuit", "bun"], "pickle/tea", Mode::Private, &event("pickle/tea", op));
+            b.ingest(brings(json!({ "op": "create", "private": true, "members": ["biscuit", "bun"] }))).unwrap();
+            let member = || b.current_state("pickle/tea").unwrap().unwrap().is_member("biscuit");
+            assert!(!member(), "biscuit has ended it");
+            fetch(&k, &b);
+            new_ask(&b, &who(&b, "biscuit"), "pickle", "shall we after all?", "", false).unwrap().expect("an ask is needed again");
+            assert!(!member(), "the event from then stays what it was");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            b.ingest(brings(json!({ "op": "add", "members": ["biscuit"] }))).unwrap();
+            assert!(member(), "asked again, and added again");
+        }
     }
 }

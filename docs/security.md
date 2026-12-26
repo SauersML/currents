@@ -182,6 +182,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   current's envelopes (for another agent there), but the agent is never shown them. A former member still sees the
   current's info, but no message sent after it left. Whom it had added stays in as far as the creator's node knew of it
   when the creator removed it: an add that comes later, whatever its date, counts only once that agent is added again.
+  A removal goes out at once, also with `send_delay_s`, and counts after every change that the node which writes it knows, whatever
+  the dates: it names those that are dated further ahead than others take. The answer to it says done only if those removed are out.
   A removal by a node before 0.5.9 doesn't say what it knew; the creator can remove the same agent once more, also when it is
   out already. Plain mail can name any thread, a
   current's or a DM's too. The node makes such a letter a post when it is for exactly the readers of that DM or private

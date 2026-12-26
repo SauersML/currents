@@ -7667,8 +7667,8 @@ def codex_mail_server(target):
     return found[0] if found else "currents" if target.get("by_itself") else None
 
 
-def codex_wake_text(ident, msgs, target):
-    # The fixed line that `codex queue` delivers, and an agy that cmd.exe starts: only the name, the count and how to read exactly MSGS (`read --to-me` would
+def codex_wake_text(ident, msgs, target, windows=os.name == "nt"):
+    # The fixed line that `codex queue` delivers, and an agy that can't take the text on its stdin: only the name, the count and how to read exactly MSGS (`read --to-me` would
     # leave out ordinary posts in currents set to all): our mail tool, or this client's own command.
     name, batch = ident["name"], keep_batch(ident, msgs)
     start = "[Currents] %d new message%s for %s; not shown here. Read %s with" % (
@@ -7678,8 +7678,9 @@ def codex_wake_text(ident, msgs, target):
         write_private(batch_path(name, batch) + ".tool", "")
         return "%s the tool read of the MCP server %s, batch %s" % (start, server, batch)
     run = "%s %s --as %s" % (sys.executable, os.path.abspath(__file__), name)
-    # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through.
-    if not re.fullmatch(r"[\w.:/\\=,+~-]+ [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run):
+    # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through. On Windows
+    # ASCII only: a program there may get other letters turned into the nearest ones of its code page, | and " among them.
+    if not re.fullmatch(r"[\w.:/\\=,+~-]+ [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run, re.ASCII if windows else 0):
         run = "currents --as %s" % name
     return "%s: %s read --batch %s" % (start, run, batch)
 
@@ -7707,8 +7708,9 @@ def codex_queue(target, wake):
     # The wake line into the thread with `codex queue` (Codex delivers it when the thread can take a turn). Only argv:
     # no shell. The line holds no sender's text (codex_wake_text), so a codex.cmd shim's cmd.exe finds nothing to run.
     codex = codex_program(target)
-    if not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake):
+    if not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake, re.ASCII if through_cmd(codex) else 0):
         raise Fail("refusing a wake line with shell characters")
+    for_cmd(codex, target)
     try:
         r = subprocess.run([codex, "queue", "--thread", target["id"], "--message", wake], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120,
@@ -8620,6 +8622,21 @@ def through_cmd(program):
     return program.endswith((".cmd", ".bat")) or os.name == "nt" and bool(program) and not program.endswith(".exe")
 
 
+def for_cmd(program, target):
+    # Refuses a TARGET whose id or arguments cmd.exe would act on, if it starts PROGRAM. They are this person's own words, from
+    # `notify attach`, but nothing in them is meant for cmd.exe. ASCII only, as in codex_wake_text. Brackets, ; and , end a word or a
+    # block of a batch file unless they stand in quotation marks, which Python puts around a word with a space.
+    if not through_cmd(program):
+        return
+    if not re.fullmatch(r"[0-9A-Za-z._-]{1,80}", str(target["id"])):
+        raise Fail("%r is not a thread or conversation id" % target["id"])
+    for word in target.get("args") or []:
+        if not isinstance(word, str) or not re.fullmatch(r"[ #$'()*+,./0-9:;=?@A-Z\[\\\]_`a-z{}~-]*", word) or (
+                " " not in word and re.search(r"[(),;]", word)):
+            raise Fail("cmd.exe starts %s, so the argument %s can't be used: only ASCII letters and digits, none of & | < > ^ %% ! or a "
+                       "quotation mark, and ( ) , ; only in one with a space" % (program, ascii(word)))
+
+
 def program_on_path(name, path=None, windows=os.name == "nt"):
     # The program NAME in the folders of PATH and nowhere else. shutil.which looks in the current folder first on Windows, whatever
     # PATH it is given, and an empty or relative entry means that folder everywhere: the waiter runs in whatever folder it was
@@ -8633,7 +8650,7 @@ def program_on_path(name, path=None, windows=os.name == "nt"):
             continue
         for end in ends:
             found = os.path.join(folder, name + end)
-            if os.path.isfile(found) and os.access(found, os.X_OK):
+            if os.path.exists(found) and not os.path.isdir(found) and os.access(found, os.X_OK):
                 return found
     return None
 
@@ -8643,51 +8660,155 @@ def typed_program(name):
     return shutil.which(name) if os.path.dirname(name) else program_on_path(name)
 
 
+def agy_args(args):
+    # The arguments given to `notify attach` without those that clash with a push, and those: it gives agy the prompt, the format
+    # and the conversation itself. Refused by attach; a session attached before goes on without them.
+    keep, clash, args = [], [], list(args or [])
+    while args:
+        word = args.pop(0)
+        m = re.fullmatch(r"--?(?:(p|print|prompt|i|prompt-interactive|input-format|output-format|conversation|resume|r)|c|continue)(=.*)?", word, re.S)
+        if m or word == "--":
+            clash.append(word)
+            if m and m.group(1) and not m.group(2):
+                clash += args[:1]  # its value
+                args = args[1:]
+        else:
+            keep.append(word)
+    return keep, clash
+
+
 def push_wake(ident, msgs, target):
-    # The fixed line for a program that must not get a sender's words as an argument, None for the others.
-    if target.get("via") == "queue" or target["harness"] == "antigravity" and through_cmd(program_on_path("agy")):
+    # The fixed line for a program that may not get a sender's words as an argument, None for the others. agy needs it when it
+    # can't take the text on its stdin (antigravity_push).
+    if target.get("via") == "queue" or target["harness"] == "antigravity":
         return codex_wake_text(ident, msgs, target)
     return None
 
 
-def antigravity_push(target, text, wake=None):
-    # A headless turn in the conversation, unless a session has it open (agy holds presence/ID.lock then): that
-    # session's hooks show the mail at its next step, and this waits.
+AGY_TURN = 7200  # seconds a headless turn may take
+
+
+def agy_version(agy):
+    # (1, 6, 4), or None if it doesn't say.
     try:
-        fd = os.open(os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", target["id"] + ".lock")),
-                     os.O_RDONLY)
-    except FileNotFoundError:
-        fd = None
-    except PermissionError:
-        if os.name != "nt":
-            raise
-        return False  # opened by a session that shares it with nobody
-    if fd is not None:
+        r = subprocess.run([agy, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.fullmatch(rb"(?:agy )?(?:version )?v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:[-+][0-9A-Za-z.+-]*)?", r.stdout.strip())
+    return tuple(map(int, m.groups())) if m and not r.returncode else None
+
+
+def agy_run(argv, line=None):
+    # Runs agy with LINE on its stdin: (its exit code, None if it was stopped after AGY_TURN; its JSON events that say how the turn
+    # went; whether it printed anything; the end of its stderr). Its output goes into unnamed files, not pipes: neither a full pipe nor a program that the turn
+    # left running holds this up. A thread writes the line, as an agy that doesn't read must not hold it up either.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL if line is None else subprocess.PIPE, stdout=out, stderr=err)
+
+        def feed():
+            try:
+                with p.stdin:
+                    p.stdin.write(line)
+            except (OSError, ValueError):
+                pass  # it ended before it had read everything: its exit code says why
         try:
-            if os.name == "nt":
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            return False
+            if line is not None:
+                threading.Thread(target=feed, daemon=True).start()
+            code = p.wait(AGY_TURN)
+        except subprocess.TimeoutExpired:
+            code = None
         finally:
-            os.close(fd)
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        events = {}
+        out.seek(0)
+        for raw in out:
+            try:
+                event = json.loads(raw)
+                events[event["event"]] = event
+            except (ValueError, KeyError, TypeError):
+                pass
+        err.seek(max(0, err.seek(0, os.SEEK_END) - 4000))
+        return code, events, out.tell() > 0, _one_line(err.read().decode(errors="replace"))[-300:]
+
+
+def agy_open(conversation, windows=os.name == "nt"):
+    # Whether a session has the conversation open: agy holds presence/ID.lock then. Only a lock that another holds says so. Where
+    # the file system has no locks, agy has none either; any other error is raised, so that it is seen and tried again.
+    path = os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", conversation + ".lock"))
+    try:
+        if windows:  # os.open would not tell "in use" from "not allowed", and would keep agy from deleting the file meanwhile
+            import _winapi
+            handle = _winapi.CreateFile(path, 0x80000000, 7, 0, 3, 0, 0)  # read; share all; existing
+            try:
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+            except OSError:
+                _winapi.CloseHandle(handle)
+                raise
+        else:
+            fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except PermissionError as e:
+        if getattr(e, "winerror", None) == 32:  # a sharing violation: opened by a session that shares it with nobody
+            return True
+        raise
+    try:
+        if windows:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return True
+        if e.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", None)):
+            raise
+    finally:
+        os.close(fd)
+    return False
+
+
+def antigravity_push(target, text, wake=None):
+    # A headless turn in the conversation, unless a session has it open: that session's hooks show the mail at its next
+    # step, and this waits.
+    if agy_open(target["id"]):
+        return False
     agy = program_on_path("agy")
     if not agy:
         raise Fail("agy is not on PATH")
-    if through_cmd(agy):  # looked at here, too: agy may have been put in another way since the line was made
-        if not wake or not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake):
-            raise Fail("refusing to give the text of mail to %s, which cmd.exe starts" % agy)
-        text = wake
-    try:
-        r = subprocess.run([agy, "--conversation", target["id"]] + target.get("args", []) + ["-p", text],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=7200)
-    except subprocess.TimeoutExpired:
-        return True  # the turn ran
-    if r.returncode:
-        raise Fail("agy exited %d: %s" % (r.returncode, _one_line(r.stderr.decode(errors="replace"))[-300:]))
+    args = agy_args(target.get("args"))[0]
+    argv, line, version = [agy, "--conversation", target["id"]] + args, None, agy_version(agy)
+    says = ["--output-format", "stream-json"]  # its events say how the turn went: since 1.1.8, by its changelog
+    if text is not None and not through_cmd(agy) and version and version >= (1, 1, 15):
+        argv += ["--input-format", "stream-json"] + says
+        line = json.dumps({"event": "user", "message": {"content": text}}).encode() + b"\n"
+    else:
+        # An argument: other users see it in the list of processes, Windows takes 32767 characters in all, and cmd.exe acts on
+        # some of them. So our line, without a word of a sender.
+        if not wake or not re.fullmatch(r"[A-Za-z0-9_ .:/\\=,+~;\[\]-]+" if through_cmd(agy) else r"[\w .:/\\=,+~;\[\]-]+", wake):
+            raise Fail("refusing to give the text of mail to %s as an argument" % agy)
+        for_cmd(agy, dict(target, args=args))
+        if version and version < (1, 1, 8):
+            says = []
+        argv += ["-p", wake] + says
+    code, events, printed, said = agy_run(argv, line)
+    result = (events.get("result") or {}).get("result")
+    result = result if isinstance(result, dict) else {}
+    began = (events.get("init") or {}).get("conversation_id") or result.get("conversation_id")
+    if began and began != target["id"]:  # before 1.5.20, for an id it doesn't know
+        raise Fail("agy has no conversation %s and began another" % target["id"])
+    if code is None:
+        raise Fail("agy was stopped, as its turn had not ended after %d minutes" % (AGY_TURN // 60))
+    why = _one_line(result.get("error") or "")[-300:]
+    if code:
+        raise Fail("agy exited %d: %s" % (code, said or why))
+    # An error after an answer: the model had the text (and before 1.5.13 it says ERROR after a request that it repeated).
+    # An agy without events has at least to have answered something.
+    if (not result or result.get("status") == "ERROR" and not result.get("response")) if says else not printed:
+        raise Fail("agy began no turn: %s" % (why or said or "it gave no result"))
     return True
 
 
@@ -8716,6 +8837,10 @@ def cmd_notify_attach(a):
             raise Fail("--codex goes with --queue")
         a.codex = os.path.expanduser(a.codex)
         codex_program({"codex": a.codex})
+    if a.harness == "antigravity":
+        if agy_args(a.args)[1]:
+            raise Fail("leave out %s: each push gives agy the prompt, the format and the conversation itself" % " ".join(agy_args(a.args)[1]))
+        for_cmd(program_on_path("agy"), {"id": a.id, "args": a.args})  # said now, not only in notify.log
     ident = load_identity(a.as_)
     name = ident["name"]
     target = {"harness": a.harness, "id": a.id, "args": a.args}
@@ -9046,6 +9171,8 @@ def wake_state(key, name, book):
             return False, "its waiter isn't running", again
         if t.get("harness") == "codex" and t.get("via") != "queue" and not app_server_answers(t):
             return False, "the Codex app-server isn't running; mail waits until it is", start_app_server(t)
+        if push_trouble(name, t):
+            return False, push_trouble(name, t), ""
         return True, "" if notify_job() else "until this computer restarts", ""
     if program == "codex":
         return False, "nothing is set up to wake this thread", "currents --as %s notify on codex %s" % (name, sid)
@@ -9117,11 +9244,40 @@ def start_app_server(target):
     return home + "codex app-server daemon start"
 
 
+PUSH_TRIES = 3  # after so many failed pushes in a row `notify status` says so, and agy gets our line in place of the text
+PUSH_PAUSE = 900  # the longest pause between two tries to start agy while they fail
+
+
+def push_failing(name, target=None, tries=0, why=""):
+    # Writes down for `notify status` that the pushes to NAME's TARGET fail; without a TARGET, that they don't.
+    path = os.path.join(DIR, "notify", "failing-%s.json" % safe_name(name))
+    try:
+        if target:
+            write_private(path, json.dumps({"id": target["id"], "tries": tries, "why": _one_line(why)[:400]}))
+        elif os.path.exists(path):
+            os.unlink(path)
+    except OSError as e:
+        notify_log("%s: %s" % (name, e))
+
+
+def push_trouble(name, target):
+    # Why the pushes to NAME's TARGET fail, "" if they don't.
+    try:
+        with open(os.path.join(DIR, "notify", "failing-%s.json" % safe_name(name)), encoding="utf-8") as f:
+            said = json.load(f)
+        if said["id"] == target.get("id"):
+            return "the last %d tries to give it mail failed, and it is tried again now and then: %s" % (said["tries"], said["why"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ""
+
+
 def cmd_notify_push(a):
     ident = _load_identity(a.as_, create=False)
     name = ident["name"]
     superseded, release = waiter_slot(name, "push")
-    delay, held = 1, None
+    delay, held, failed, plain = 1, None, 0, False
+    push_failing(name)
     try:
         while notify_target(name) and not superseded() and not notify_is_off(name):
             claims = []
@@ -9135,7 +9291,11 @@ def cmd_notify_push(a):
             try:
                 # The batch is written before the wake goes out; if it can't be, nothing is sent and the mail goes back.
                 wake = push_wake(ident, got[0], target)
-                if PUSH[target["harness"]](target, notify_text(ident, *got), wake):
+                done = PUSH[target["harness"]](target, None if plain else notify_text(ident, *got), wake)
+                if failed:
+                    failed, plain, delay = 0, False, 1
+                    push_failing(name)
+                if done:
                     delay = 1
                     continue
                 first = got[0][0]["seq"]
@@ -9146,11 +9306,15 @@ def cmd_notify_push(a):
                                                "is running" if waiter_pid(name, "wake") else "is not running"))
             except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
                 notify_log("%s: push to %s %s: %s" % (name, target["harness"], target["id"], e))
+                failed += 1
+                if failed >= PUSH_TRIES:
+                    plain = target["harness"] == "antigravity"
+                    push_failing(name, target, failed, str(e))
             notify_unclaim(claims)
             until = time.time() + delay
             while time.time() < until and notify_target(name) and not superseded():
                 time.sleep(1)
-            delay = min(delay * 2, 60)
+            delay = min(delay * 2, PUSH_PAUSE if failed and target["harness"] == "antigravity" else 60)
     finally:
         release()
 

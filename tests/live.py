@@ -40,13 +40,14 @@ def free(port):
 class Host:
     """An agent's host over MCPL: it takes what its node pushes, or leaves live announcements unanswered."""
 
-    def __init__(self, p):
+    def __init__(self, p, mcpl=True):
         self.p, self.takes, self.events, self.answers, self.n = p, True, [], {}, 0
         threading.Thread(target=self.listen, daemon=True).start()
         self.ask("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "test", "version": "1"},
-                                "capabilities": {"experimental": {"mcpl": {"version": "0.5"}}}})
+                                "capabilities": {"experimental": {"mcpl": {"version": "0.5"}}} if mcpl else {}})
         self.say({"method": "notifications/initialized"})
-        self.ask("featureSets/update", {"effectiveCapabilities": ["pushEvents", "tools"], "deniedCapabilities": []})
+        if mcpl:
+            self.ask("featureSets/update", {"effectiveCapabilities": ["pushEvents", "tools"], "deniedCapabilities": []})
 
     def say(self, m):
         self.p.stdin.write(json.dumps({"jsonrpc": "2.0", **m}).encode() + b"\n")
@@ -447,11 +448,11 @@ def main():
         check("and that end finishes", ended(x) == 0, str(x.said))
 
         # Two agents in hosts, over MCPL.
-        def host(h, who, *of):
+        def host(h, who, *of, mcpl=True):
             p = subprocess.Popen([sys.executable, a.currents, "--as", who, "mcpl", *of], stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=net.env(h), cwd=work)
             procs.append(p)
-            return Host(p)
+            return Host(p, mcpl)
         ha, hb = host("a", "alice"), host("b", "bob")
         desk = {"id": "alice/desk"}
         about = {t["name"]: t["description"] for t in ha.ask("tools/list", {})["tools"]}
@@ -603,6 +604,14 @@ def main():
         check("alice closes it for all", ended(x, 40) == 0 and ended(z) == 1, "%s %s %s" % (out, x.said, z.said))
         z = live("b", "carol", "join", "alice/tool")
         check("then nobody gets in", ended(z) == 1 and "no live connection" in str(z.said), str(z.said))
+
+        # A host that takes tools only.
+        plain = host("b", "bob", mcpl=False)
+        out = plain.call("live_open", name="plain", agent="alice", wake="new")
+        out += plain.call("live_wake", id="bob/plain", wake="new")
+        check("where nothing can be pushed no tool promises it", "takes no events" in out and "you hear" not in out.lower(), out)
+        plain.call("live_close", id="bob/plain")
+        plain.p.stdin.close()
 
         # Two sessions of bob's have the same server of alice's in their hosts.
         serves = ("import json, sys\nfor l in sys.stdin:\n    m = json.loads(l)\n    if 'id' in m and 'method' in m:\n"

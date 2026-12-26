@@ -67,7 +67,8 @@ pub enum Call {
 }
 
 /// The tool NAME, if it is one of these.
-pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<Call> {
+/// PUSHES: whether the agent's host takes events; without them the agent has to look itself, and is told so.
+pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value, pushes: bool) -> Option<Call> {
     let text = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
     let hear = |now: Option<String>| match (text("wake").as_str(), text("wake_text")) {
         (_, t) if !t.is_empty() => Some(t),
@@ -86,8 +87,8 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
             let ask = Opening { name: text("name"), agent: text("agent"), puts: way != "receive", gets: way != "send", quiet: false, offer: false, until, times: Times::Once };
             Some(Call::Later(Box::pin(async move {
                 let end = hold_open(&node, who, ask, wishes.clone()).await?;
-                Ok(format!("{} is open. {} gets a letter about it and has to join; you hear when it has.{}{} {}", end.id(), end.other,
-                    if end.puts { " What you write before that waits for it." } else { "" }, end.ends_at(), hears(&end, &wishes)))
+                Ok(format!("{} is open. {} gets a letter about it and has to join{}.{}{} {}", end.id(), end.other,
+                    if pushes { "; you hear when it has" } else { "" }, if end.puts { " What you write before that waits for it." } else { "" }, end.ends_at(), hears(&end, &wishes, pushes)))
             })))
         }
         "live_join" => {
@@ -95,7 +96,7 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
             let until = match limit(&text("for"), "") { Ok(t) => t, Err(e) => return Some(Call::Now(Err(e))) };
             Some(Call::Later(Box::pin(async move {
                 let end = hold_join(&node, who, &id, until, wishes.clone()).await?;
-                Ok(format!("Connected with {} as {}: {}.{} {}", end.other, end.id(), way(&end), end.ends_at(), hears(&end, &wishes)))
+                Ok(format!("Connected with {} as {}: {}.{} {}", end.other, end.id(), way(&end), end.ends_at(), hears(&end, &wishes, pushes)))
             })))
         }
         "live_write" => {
@@ -134,7 +135,7 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
                 if let Some(p) = args["pace"].as_u64() { w.pace = Some(p).filter(|p| *p > 0); }
             });
             node.live_news.send_modify(|n| *n += 1);
-            Ok(hears(end, &w) + &w.pace.map_or(String::new(), |p| format!(" At most once in {p} s.")))
+            Ok(hears(end, &w, pushes) + &w.pace.map_or(String::new(), |p| format!(" At most once in {p} s.")))
         }),
         "live_close" => {
             let (id, with) = (text("id"), text("with"));
@@ -149,8 +150,9 @@ fn way(end: &End) -> &'static str {
 }
 
 /// What the agent hears of END now, in words for it.
-fn hears(end: &End, w: &Wishes) -> String {
+fn hears(end: &End, w: &Wishes, pushes: bool) -> String {
     match w.hear.as_deref() {
+        _ if !pushes => "Your host takes no events from here, so nothing tells you of it: look with live and live_read.".into(),
         _ if !end.gets => "You hear when it ends.".into(),
         None => "You hear when it ends; what arrives waits for live_read.".into(),
         Some("") => "You are tuned in: you hear of all that arrives, and when it ends.".into(),

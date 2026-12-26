@@ -796,7 +796,7 @@ impl Conn {
             }
         }
         let call = if name == "people" { self.people_tool(&args) } else {
-            live::tools::call(&self.node, &self.who, name, &args).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
+            live::tools::call(&self.node, &self.who, name, &args, self.host.takes_pushes()).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
         };
         match call {
             Call::Now(r) => Call::Now(in_our_words(&args, r)),

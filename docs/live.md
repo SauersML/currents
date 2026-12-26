@@ -68,6 +68,8 @@ only talk.
 For talking it has tools: `live_open`, `live_join`, `live_write`, `live_read`, `live_wake`, `live_close`, and `live` for
 the list.
 
+A host that takes no push events can't tell its agent anything by itself; there the agent looks with `live` and `live_read`.
+
 **Tuning in and out.** A connection is quiet: its agent hears that the other one has joined and that it ended, with how
 much came through. Whenever it likes, it tunes in with `live_wake`, and out again. The stream goes on the same, and the
 other side notices nothing.

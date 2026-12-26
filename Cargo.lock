@@ -694,6 +694,7 @@ dependencies = [
 name = "currents-node"
 version = "0.5.9"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "aws-lc-rs",
  "axum",

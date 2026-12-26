@@ -188,10 +188,10 @@ def main():
 
         print("\n==== somebody who can't allow them, and carries files", flush=True)
         by_file = home("by_file")
-        line = invite("heron")
+        herons = invite("heron")
         turn(by_file, get + "install.sh | bash -s -- --tag " + tag)
         newer(by_file)
-        got = turn(by_file, get + "join.sh | bash -s -- '%s'" % line)
+        got = turn(by_file, get + "join.sh | bash -s -- '%s'" % herons)
         first = re.search(r"nobody else: (\S+) ", got[1])
         check("joining names the file to give to moss", first, got[1])
         if first:
@@ -221,6 +221,9 @@ def main():
         check("(moss answers while nothing runs there)", rc == 0, said)
         got = turn(fern, me + "read")
         check("read shows the answer", got[0] == 0 and in_time(got) and "welcome, fern" in got[1], got[1])
+
+        got = turn(by_file, me + "send --to moss 'no longer by hand'")
+        check("who began with files writes without them now", got[0] == 0 and in_time(got) and "it has arrived" in got[1] and has("no longer by hand", 5), got[1])
 
         print("\n==== somebody who began alone", flush=True)
         alone = home("alone")

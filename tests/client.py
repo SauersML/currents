@@ -3490,6 +3490,41 @@ def wake_short_pages():
     print("ok: notify wake pages past short pages using more and upto")
 
 
+def remove_with_config_port():
+    # currents remove NAME --config CONFIG targets that config's node address even when MAIL is another port.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        im.MAIL = "http://127.0.0.1:8787"
+        node_dir = os.path.join(d, "node")
+        os.makedirs(node_dir)
+        seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                                          serialization.NoEncryption())
+        me_key = "ed25519:" + im.b64u(im.ed25519_public(seed))
+        im.write_private(os.path.join(node_dir, "node.seed"), seed.hex())
+        members = os.path.join(node_dir, "members.json")
+        im.write_private(members, json.dumps({
+            "seq": 2, "members": [], "scoped": [{"key": "ed25519:g", "share": ["alice"]}],
+            "nodes": [{"name": "a", "key": me_key, "names": ["alice"]}, {"name": "gloom", "key": "ed25519:g", "names": ["gloom"]}],
+        }))
+        cfg = os.path.join(node_dir, "config.json")
+        im.write_private(cfg, json.dumps({
+            "api_listen": "127.0.0.1:9999", "node_key_file": "node.seed", "members_file": "members.json",
+        }))
+        im.identities_here = lambda: []
+        im.node_info = lambda: {"node": me_key, "members_seq": json.load(open(members))["seq"]}
+        im.node_key = lambda: me_key
+        keep, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            im.cmd_remove(type("A", (), {"name": "gloom", "config": cfg})())
+        finally:
+            sys.stdout = keep
+        assert im.MAIL == "http://127.0.0.1:9999", im.MAIL
+        now = json.load(open(members))
+        assert [n["name"] for n in now["nodes"]] == ["a"] and now["seq"] == 3, now
+    print("ok: remove --config uses the configured node address on a non-default port")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3526,3 +3561,4 @@ if __name__ == "__main__":
     guard()
     claude_waiter_stops_when_gone()
     wake_short_pages()
+    remove_with_config_port()

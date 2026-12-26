@@ -907,12 +907,13 @@ impl Node {
         self.seed.public()
     }
 
-    /// Whether this node lets no other node in and has asked none to come: all its agents are on this computer.
+    /// Whether this node lets no other node in and has asked none to come, or not taken that back within the last hour: all its
+    /// agents are on this computer.
     pub fn is_alone(&self) -> Result<bool> {
         let me = self.me();
         if self.members.read().unwrap().node_keys().iter().any(|k| *k != me) { return Ok(false); }
         if self.net_wanted.lock().unwrap().is_some_and(|t| t > std::time::Instant::now()) { return Ok(false); }
-        Ok(!crate::invite::any_open(self)?)
+        Ok(!crate::invite::any_awaited(self)?)
     }
 
     /// Reload only from the local configuration file. Remote input never changes peer trust.

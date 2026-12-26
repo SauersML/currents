@@ -3416,12 +3416,18 @@ impl Store {
         Ok(())
     }
 
-    /// Alarms due by `now_ms`, which are removed: each is checked once.
-    pub fn take_due_alarms(&self, now_ms: i64) -> Result<Vec<String>> {
-        let db = self.conn();
-        let mut st = db.prepare("DELETE FROM alarms WHERE due <= ? RETURNING env_id")?;
+    /// Alarms due by `now_ms`.
+    pub fn due_alarms(&self, now_ms: i64) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id FROM alarms WHERE due <= ?")?;
         let rows = st.query_map([now_ms], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// One that was looked at: each is told once.
+    pub fn drop_alarm(&self, env_id: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM alarms WHERE env_id = ?", [env_id])?;
+        Ok(())
     }
 
     /// Whether `agent` had its first audience notice (`audience_notice`).

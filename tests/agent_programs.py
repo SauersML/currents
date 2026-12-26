@@ -142,15 +142,12 @@ class Window:
             time.sleep(0.3)
 
     def type(self, line):
-        for _ in range(5):  # a program may show its prompt before it takes what is typed there
-            size = len(self.raw)
-            for c in line:
-                self.write(c.encode())
-                time.sleep(0.01)
-            time.sleep(1)
-            if len(self.raw) - size >= len(line) // 2:
-                break
-        for _ in range(4):  # nor does it always take the first Enter while it still starts something
+        for c in line:
+            self.write(c.encode())
+            time.sleep(0.01)
+        until(lambda: line[:11] in self.screen(), 20)  # one that still starts something shows it later
+        time.sleep(1)
+        for _ in range(4):  # nor does it always take the first Enter then
             asked = len(Model.asked)
             self.write(b"\r")
             if until(lambda: len(Model.asked) > asked, 15):

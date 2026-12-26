@@ -8544,8 +8544,8 @@ def codex_tools_out(path):
                    "[mcp_servers.islandmail] from before the new name" % (path, e)) from None
 
 
-CODEX_ASKS = ("Codex asks you before an agent sends or answers mail. To let it answer while you're away, choose Always allow the "
-              "first time it asks, or run: currents notify on codex --may-send")
+CODEX_ASKS = ("Codex asks you before an agent sends or answers mail. To let it answer while you're away, also with files of this "
+              "computer, choose Always allow the first time it asks, or run: currents notify on codex --may-send")
 
 
 def codex_sends(path):

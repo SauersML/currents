@@ -217,7 +217,8 @@ case "$1" in -f*) exit $rc ;; esac
 
     refused("a trial version that was never signed", "v0.3.3 is not installed", "", "--tag", "v0.3.3")
 
-    refused("an own Python package index that doesn't answer", "from pypi.org: ", right, "--tag", TAG, PIP_INDEX_URL="http://127.0.0.1:9", PIP_RETRIES="0")
+    refused("an own Python package index that doesn't answer", "from pypi.org: ", right, "--tag", TAG, PIP_INDEX_URL="http://127.0.0.1:9", PIP_RETRIES="0",
+            UV_DEFAULT_INDEX="http://127.0.0.1:9", UV_HTTP_RETRIES="0")
     if not WINDOWS:   # neither the packages' own files nor pip
         refused("no way to the Python package index", "from pypi.org: ", right, "--tag", TAG, HTTPS_PROXY="http://127.0.0.1:9", PIP_RETRIES="0")
     if WINDOWS:

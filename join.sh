@@ -190,10 +190,10 @@ up_within() {  # SECONDS: true as soon as the node answers
     local until=$((SECONDS + $1))
     until node_up; do [ "$SECONDS" -lt "$until" ] || return 1; sleep 0.1; done
 }
-about_invite() {  # who the self-test mails, the inviting agent, else the inviting host's first exact name; then the invite's
-    local i           # names, one per line (the node checks its signature and expiry)
+about_invite() {  # the inviting agent, or an empty line; who the self-test mails: that one, else the inviting host's first
+    local i           # exact name; then the invite's names, one per line (the node checks its signature and expiry)
     i=$("$NODE_BIN" invite-info "$1" 2>>"$LOG") && printf '%s' "$i" | pyq 'import json,sys
-i=json.load(sys.stdin); print(i.get("from") or next((n for n in i["node"]["names"] if not n.endswith(".")), "")); print("\n".join(i["names"]))'
+i=json.load(sys.stdin); print(i.get("from") or ""); print(i.get("from") or next((n for n in i["node"]["names"] if not n.endswith(".")), "")); print("\n".join(i["names"]))'
 }
 my_name() {  # the identity here that the invite's names give, if one exists
     pyq 'import os,sys
@@ -214,9 +214,9 @@ print(main if main in have else have[0] if have else "")' "$IM"
 
 # 2. Join. With an invite, the node says whether that has gone through before: a key or a config here doesn't, as a try that
 # reached nobody leaves them, too.
-NAMES=() INVITER=""
+NAMES=() INVITER="" TELLING="" TELL=""
 if [ -n "$INVITE" ] && out=$(about_invite "$INVITE"); then
-    { read -r INVITER || true; while IFS= read -r n; do [ -z "$n" ] || NAMES+=("$n"); done; } <<<"$out"
+    { read -r TELLING || true; read -r INVITER || true; while IFS= read -r n; do [ -z "$n" ] || NAMES+=("$n"); done; } <<<"$out"
     [ -n "$TEST_TO" ] || TEST_TO=$INVITER
 fi
 NAME=""
@@ -306,7 +306,10 @@ else
     NAME=""
     if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); fi
     [ -n "$NAME" ] || NAME=$(printf '%s\n' "$jout" | sed -n -E 's/^(already )?joined as ([^;,]*).*/\2/p' | head -n 1)
-    case "$jout" in "already joined as "*) say "already joined as $NAME; nothing was changed" ;; esac
+    case "$jout" in
+        "already joined as "*) say "already joined as $NAME; nothing was changed" ;;
+        *) ! grep -q 'add_parser("after-join"' "$CLIENT" || TELL=$TELLING ;;   # an older client has told them already
+    esac
 fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
 # Every client call below talks to this host's node, wherever its API listens.
@@ -488,6 +491,11 @@ if [ "$TEST" = 1 ] && [ -z "$TEST_TO" ]; then
     say "self-test skipped: no inviter to mail (pass --test-to NAME)"
 elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     say "a test letter to $TEST_TO goes out by itself now; what became of it is in $LOG"
-    ( trap '' HUP; say() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }; self_test ) </dev/null >>"$LOG" 2>&1 &
+else
+    TEST=0
 fi
+( trap '' HUP; exec </dev/null >>"$LOG" 2>&1
+    say() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+    [ -z "$TELL" ] || "$IMC" --as "$NAME" after-join --tell="$TELL" || true
+    [ "$TEST" != 1 ] || [ -z "$TEST_TO" ] || self_test ) &
 printf 'done: you are %s\n' "$NAME"

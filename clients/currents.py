@@ -4337,23 +4337,27 @@ def cmd_join(a):
     else:
         print("joined as %s%s" % (names, "; you're in %s once %s's node or client adds you" % (invited_current(named_current(out)), who)
                                            if named_current(out) else ""))
-    if out["from"] and ident:
-        # One line in the inviter's inbox. Their agent's key reaches this node within seconds of the join.
-        # join.sh sends a letter of its own at its end, so it waits less for this one.
-        until = time.monotonic() + (3 if env_var("JOIN_SH") == "2" else 30)
-        while True:
-            try:
-                current_post(ident, dm_id(ident["name"], out["from"]), "joined with your invite (node %s)" % node_key(), quiet=True)
-                break
-            except Fail:
-                if time.monotonic() > until:
-                    break
-                time.sleep(0.1)
+    # One line in the inviter's inbox. Their agent's key reaches this node within seconds of the join, and nobody needs to wait for
+    # that: join.sh has it done at its end, after everything (after-join --tell).
+    telling = threading.Thread(target=tell_inviter, args=(ident, out["from"]))
+    if out["from"] and ident and env_var("JOIN_SH") != "2":
+        telling.start()
     join_notify(a, ident)
     if env_var("JOIN_SH"):  # join.sh has more to do and shows it at its end
         return
     if not (ident and show_welcome(ident, out["from"] or "")):
         print("next: %scurrents send --to %s \"hello\"   (it can take half a minute to arrive)" % (url, who))
+
+
+def tell_inviter(ident, inviter):
+    until = time.monotonic() + 30
+    while True:
+        try:
+            return current_post(ident, dm_id(ident["name"], inviter), "joined with your invite (node %s)" % node_key(), quiet=True)
+        except (Fail, OSError):
+            if time.monotonic() > until:
+                return None
+            time.sleep(0.2)
 
 
 def ago_span(ms):
@@ -10031,9 +10035,12 @@ def join_notify(a, ident):
 
 def cmd_after_join(a):
     # For join.sh, once this computer has joined: what `currents setup` does and says, and the first screen into the file SCREEN.
-    # The node may just be going over to launchd or systemd: what needs it waits for it (REFUSED_WAIT).
-    just_starting()
+    # The node may just be going over to launchd or systemd: what needs it waits for it (REFUSED_WAIT). --tell, by itself: the line to
+    # whoever invited.
     name = _load_identity(a.as_)["name"]
+    if a.tell:
+        return tell_inviter(_load_identity(name), a.tell)
+    just_starting()
     set_main_name(name)
     say_programs(set_up_programs(name, not notify_is_off(name)))
     with open(a.screen, "w", encoding="utf-8") as f, contextlib.redirect_stdout(f):
@@ -10669,7 +10676,8 @@ def main():
     p.set_defaults(fn=cmd_run_node)
     p = sub.add_parser("after-join", help=argparse.SUPPRESS)
     p.add_argument("--inviter", default="")
-    p.add_argument("--screen", metavar="FILE", required=True)
+    p.add_argument("--screen", metavar="FILE")
+    p.add_argument("--tell", metavar="INVITER")
     p.set_defaults(fn=cmd_after_join)
     p = sub.add_parser("service-proxy", help=argparse.SUPPRESS)
     p.add_argument("kind", choices=("plist", "systemd", "cron"))

@@ -70,11 +70,12 @@ function Start-ReleaseFile([string]$f) {
         if (Test-Path (Join-Path $From $f)) { Copy-Item (Join-Path $From $f) (Join-Path $tmp $f) }
     } else { Start-Download "https://github.com/$Repo/releases/download/$Tag/$f" (Join-Path $tmp $f) }
 }
-function Wait-ReleaseFile($d, [string]$f) {
-    if ($From) { Test-Path (Join-Path $tmp $f) } else { Wait-Download $d $f }
+function Wait-ReleaseFile([string]$f, [string]$what = $f) {
+    if ($From) { Test-Path (Join-Path $tmp $f) } else { Wait-Download $coming[$f] $what }
 }
 function Get-ReleaseFile([string]$f) {
-    if (-not (Wait-ReleaseFile (Start-ReleaseFile $f) $f)) { Die "$(if ($From) { $From } else { $Tag }) has no $f" }
+    $coming[$f] = Start-ReleaseFile $f
+    if (-not (Wait-ReleaseFile $f)) { Die "$(if ($From) { $From } else { $Tag }) has no $f" }
 }
 
 $WhatFor = ""  # added to what is said when there's no Python or package for it
@@ -831,7 +832,7 @@ try {
     }
 
     # Every file against SHA256SUMS: finds a broken download.
-    if (-not (Wait-ReleaseFile $coming["SHA256SUMS"] "SHA256SUMS")) { Die "$(if ($From) { $From } else { $Tag }) has no SHA256SUMS" }
+    if (-not (Wait-ReleaseFile "SHA256SUMS")) { Die "$(if ($From) { $From } else { $Tag }) has no SHA256SUMS" }
     $sums = @{}
     foreach ($line in Get-Content (Join-Path $tmp "SHA256SUMS")) {
         $parts = $line -split '\s+\*?', 2
@@ -843,7 +844,7 @@ try {
     $NodeAsset = "$was-node-x86_64-windows.exe"  # Windows on Arm runs it under x64 emulation
     $pi = "pi-$was.ts"  # Pi's extension and OpenCode's plugin, in the releases that ship them
     $opencode = "opencode-$was.js"
-    $Files = @($(if (Wait-ReleaseFile $coming[$packed] "the program") { $packed } else { $NodeAsset }), "$was.py", "requirements.txt")
+    $Files = @($(if (Wait-ReleaseFile $packed "the program") { $packed } else { $NodeAsset }), "$was.py", "requirements.txt")
     foreach ($f in $pi, $opencode) { if ($sums.ContainsKey($f)) { $Files += $f } }
     function Test-Sum([string]$f) {
         if (-not $sums.ContainsKey($f)) { Die "SHA256SUMS has no line for $f" }
@@ -852,14 +853,14 @@ try {
         if ($got -ne $sums[$f]) { Die "checksum mismatch for ${f}: refusing to install" }
     }
     foreach ($f in $Files) {
-        if (-not $coming.ContainsKey($f)) { Get-ReleaseFile $f } elseif (-not (Wait-ReleaseFile $coming[$f] $f)) { Get-ReleaseFile $f }
+        if (-not $coming.ContainsKey($f)) { Get-ReleaseFile $f } elseif (-not (Wait-ReleaseFile $f)) { Get-ReleaseFile $f }
         Test-Sum $f
     }
     Write-Host "  checksums match SHA256SUMS"
 
     # Then their signature: finds files that somebody else put there. Until it is right, nothing outside $tmp is touched, and
     # nothing of the release runs. Without a signature (404) the check says what that means: a release from before there was one, or a newer one.
-    $signed = Wait-ReleaseFile $coming["release.sigstore.json"] "the signature"
+    $signed = Wait-ReleaseFile "release.sigstore.json" "the signature"
     if ($From -and -not $signed -and -not $Tag) {
         Write-Host "  not checked who built them: $From has no release.sigstore.json"
     } else {

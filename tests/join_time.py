@@ -95,7 +95,7 @@ class Watch:
             time.sleep(0.005)
 
 
-def join(invite, files, base, no_uv):
+def join(invite, files, base, no_uv, trace):
     env = dict(os.environ)
     env.pop("CI", None)
     if no_uv:
@@ -103,9 +103,10 @@ def join(invite, files, base, no_uv):
     if WINDOWS:
         env.pop("PSMODULEPATH", None)
         get = "$t = [IO.File]::ReadAllText('%s'); iex $t" % os.path.join(files, "install.ps1") if files else "irm %s/install.ps1 | iex" % base
-        argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "Set-PSDebug -Trace 1; %s; Set-PSDebug -Off; currents join '%s'" % (get, invite)]
+        argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "%s%s; Set-PSDebug -Off; currents join '%s'" % ("Set-PSDebug -Trace 1; " if trace else "", get, invite)]
     else:
-        env["SHELLOPTS"] = "xtrace"
+        if trace:
+            env["SHELLOPTS"] = "xtrace"
         get = "cat '%s/join.sh'" % files if files else "curl -fsSL %s/join.sh" % base
         argv = ["bash", "-c", "%s | bash -s -- '%s'" % (get, invite)]
     watch, done = Watch(), threading.Event()
@@ -130,12 +131,13 @@ def main():
     ap.add_argument("--tag")
     ap.add_argument("--limit", type=float)
     ap.add_argument("--no-uv", action="store_true")
+    ap.add_argument("--plain", action="store_true", help="without the shell's trace, which costs a little time itself")
     ap.add_argument("--gap", type=float, default=0.05)
     a = ap.parse_args()
     home = tempfile.mkdtemp(prefix="inviter-")
     invite = inviter(home)
     forget_files()
-    code, took, lines = join(invite, a.files and os.path.abspath(a.files), RELEASES + ("download/" + a.tag if a.tag else "latest/download"), a.no_uv)
+    code, took, lines = join(invite, a.files and os.path.abspath(a.files), RELEASES + ("download/" + a.tag if a.tag else "latest/download"), a.no_uv, not a.plain)
     out("---- on the screen")
     for at, kind, line in lines:
         if kind == "screen" and re.match("currents|done|  |You are|Installing", line):

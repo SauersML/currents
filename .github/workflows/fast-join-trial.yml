@@ -40,7 +40,7 @@ jobs:
         run: |
           python=$(command -v python3 || command -v python)
           "$python" .github/bench_files.py
-          "$python" tests/join_time.py --files bench ${{ matrix.uv == 'no-uv' && '--no-uv' || '' }}
+          "$python" tests/join_time.py --plain --files bench ${{ matrix.uv == 'no-uv' && '--no-uv' || '' }}
       - name: Log
         if: always()
         shell: bash

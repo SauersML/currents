@@ -319,6 +319,7 @@ python tests/run.py --bin target/debug/currents-node
 ```
 
 `tests/two_machines.py` measures live connections and mail between two real machines.
+[docs/testing.md](docs/testing.md) has the tests that run on GitHub, such as those of a release before it is published.
 
 ## License
 

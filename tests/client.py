@@ -2255,6 +2255,7 @@ def every_command_in_help():
     assert have - set(named) == {"room", "rooms", "currents", "run-node", "service-proxy", "unmute", "unblock"}, have ^ set(named)
     assert set(named) <= have, set(named) - have
     assert run("send", "--help").stdout.startswith("usage: currents send "), run("send", "--help").stdout[:80]
+    assert "SUPPRESS" not in run("notify", "--help").stdout, "a word of argparse's in the help"
     print("ok: currents --help has every command")
 
 

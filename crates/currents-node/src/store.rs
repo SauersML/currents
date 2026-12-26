@@ -785,13 +785,18 @@ fn row_by(db: &Connection, clause: &str, args: impl rusqlite::Params) -> Result<
     Ok(db.query_row(&format!("SELECT {COLS} FROM messages WHERE {clause}"), args, read_row).optional()?)
 }
 
+/// What a row counts toward PAGE_CHARS.
+fn weight(r: &Row) -> usize {
+    r.text.as_deref().map_or(0, str::len) + r.files.len() + 200
+}
+
 /// Rows up to `limit` or PAGE_CHARS of text (at least one), and whether more were left; `latest`: `rows` came newest
 /// first, and the page is returned oldest first.
 fn page(rows: impl IntoIterator<Item = rusqlite::Result<Row>>, limit: usize, latest: bool) -> Result<(Vec<Row>, bool)> {
     let (mut out, mut chars, mut more) = (Vec::new(), 0, false);
     for r in rows {
         let r = r?;
-        chars += r.text.as_deref().map_or(0, str::len) + r.files.len() + 200;
+        chars += weight(&r);
         if out.len() == limit || (!out.is_empty() && chars > PAGE_CHARS) {
             more = true;
             break;
@@ -1349,6 +1354,7 @@ impl Store {
             let Some(id) = r[id_key].as_i64() else { continue };
             if let Some((sender, env_id)) = self.matches_rule(&re, id)? {
                 r["snippet"] = json!(withheld_stub(&viewer.name, &sender, &env_id));
+                if let Some(m) = r.get_mut("mentions") { *m = json!(""); } // they stand in its text
             }
         }
         Ok(())
@@ -1368,12 +1374,32 @@ impl Store {
     /// resumes after it does not read again the rows it may not see (others' mail, receipts), so a poll with nothing
     /// new reads next to nothing.
     pub fn query_upto(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool, i64)> {
-        let (mut rows, more, upto) = self.query_unscreened(q, viewer, text_cap)?;
-        let withheld = self.screen_rows(viewer, &mut rows)?;
-        // A search matched the text the viewer may not see: no hit, or the search would tell what it holds.
-        if q.q.is_some() || !q.words.is_empty() || q.asks {
-            rows.retain(|r| !withheld.contains(&r.id));
+        if self.rule_for(viewer).is_none() { return self.query_unscreened(q, viewer, text_cap); }
+        // A search matched the text the viewer may not see: no hit, or the search would tell what it holds. So the page is made
+        // of what is left, and its end and `more` say nothing of the others.
+        let (searches, latest) = (q.q.is_some() || !q.words.is_empty() || q.asks, q.latest.is_some());
+        let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE);
+        let some = Some((limit + 1).min(PAGE));
+        let mut next = Query { latest: q.latest.and(some), limit: some, ..q.clone() };
+        let (mut found, mut chars, mut upto): (Vec<Row>, _, _) = (Vec::new(), 0, None);
+        loop {
+            let (mut rows, more, to) = self.query_unscreened(&next, viewer, text_cap)?;
+            // Newest first, what came since the first read is not looked at.
+            upto = if latest { upto.or(Some(to)) } else { Some(to) };
+            if latest { next.before = rows.first().map(|r| r.id) } else { next.after = rows.last().map(|r| r.id) }
+            let ended = !more || rows.is_empty();
+            let withheld = self.screen_rows(viewer, &mut rows)?;
+            rows.retain(|r| !withheld.contains(&r.id) || !(searches || (q.to.is_some() && r.thread == WITHHELD_THREAD)));
+            if latest { rows.reverse(); }
+            chars += rows.iter().map(weight).sum::<usize>();
+            found.extend(rows);
+            if ended || found.len() as i64 > limit || (found.len() > 1 && chars > PAGE_CHARS) { break; }
         }
+        let (rows, more) = page(found.into_iter().map(Ok), limit as usize, latest)?;
+        let upto = match rows.last() {
+            Some(r) if more && !latest => r.id,
+            _ => upto.unwrap_or(0),
+        };
         Ok((rows, more, upto))
     }
 

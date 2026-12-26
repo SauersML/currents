@@ -2311,6 +2311,61 @@ mod tests {
         let _ = miss;
     }
 
+    /// Whoever searches learns nothing of a letter withheld from it: a page, its `more` and its `upto` are the same whether or not
+    /// the words looked for are in one. A list of its currents does not say whom such a letter names.
+    #[test]
+    fn a_search_says_nothing_of_what_is_withheld() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        let say = |text: &str| node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": text })).unwrap().row.id;
+        say("capsid yields?");
+        let first = say("tea at noon?");
+        for _ in 0..3 { say("capsid yields?"); }
+        let second = say("tea at six?");
+        say("capsid yields?");
+        let (current, _) = node.new_current(&who, "capsid", &[], "", true).unwrap();
+        let last = node.current_send(&who, &current, json!({ "text": "see you" }), None).unwrap().row.id;
+        let look = |q: Query| { let (rows, more, upto) = node.store.query_upto(&q, &hypha, 1000).unwrap(); (rows.iter().map(|r| r.id).collect::<Vec<_>>(), more, upto) };
+        let mut wrong = vec![];
+        let ends = (0..=last + 1).map(Some).chain([None]);
+        for (after, before) in ends.clone().flat_map(|a| ends.clone().map(move |b| (a, b))) {
+            for limit in [1, 2, 3, 1000] {
+                for latest in [None, Some(limit)] {
+                    let q = Query { after, before, latest, limit: Some(limit), ..Default::default() };
+                    let at = format!("after {after:?}, before {before:?}, limit {limit}, latest {latest:?}");
+                    for (what, there, not) in [
+                        ("text", Query { q: Some("yields".into()), ..q.clone() }, Query { q: Some("yieldz".into()), ..q.clone() }),
+                        ("words", Query { words: vec!["yields".into()], ..q.clone() }, Query { words: vec!["yieldz".into()], ..q.clone() }),
+                        ("a place's name", Query { to: Some(format!("room:{}", &current[..current.len() - 2])), ..q.clone() }, Query { to: Some("room:a.alice/x".into()), ..q.clone() }),
+                    ] {
+                        let (there, not) = (look(there), look(not));
+                        if there != not { wrong.push(format!("{what}, {at}: {there:?}, not {not:?}")); }
+                    }
+                    // Both letters about tea ask something, and so do the withheld ones.
+                    let (tea, asks) = (look(Query { q: Some("tea".into()), ..q.clone() }), look(Query { asks: true, ..q.clone() }));
+                    if tea != asks { wrong.push(format!("questions, {at}: {asks:?}, not {tea:?}")); }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong, the first: {:#?}", wrong.len(), &wrong[..wrong.len().min(8)]);
+        // Page by page, each hit comes once.
+        for q in [Query { q: Some("tea".into()), ..Default::default() }, Query { asks: true, ..Default::default() }] {
+            let (mut got, mut after) = (vec![], 0);
+            loop {
+                let (rows, more, upto) = look(Query { after: Some(after), limit: Some(1), ..q.clone() });
+                got.extend(rows);
+                after = upto;
+                if !more { break; }
+            }
+            assert_eq!(got, [first, second]);
+        }
+        let (lab, _) = node.new_current(&who, "lab", &[], "", true).unwrap();
+        node.current_send(&who, &lab, json!({ "text": "ask @b.bob about the capsids" }), None).unwrap();
+        let named = |v: &Caller| node.currents(v).unwrap().iter().find(|c| c["id"] == json!(lab)).unwrap()["last"]["mentions"].clone();
+        assert_eq!((named(&who), named(&hypha)), (json!(["b.bob"]), json!([])));
+    }
+
     /// Review of #156: the rule's own reach. Its default pattern covers serotypes, plurals and compound
     /// names; a matching thread name, a current's topic or attachment never reaches the viewer either, nor does a
     /// search hit on withheld text; and the header of a post in a current does not repeat its current.

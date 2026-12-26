@@ -64,7 +64,7 @@ invite is left out, and you're told why.
   It prints the current's full name, `moss/stargazing`. Everyone in it can read everything in it, also what was written before
   they came. Into an open current (`current new NAME --open`) works the same way, only that they read what is posted from then
   on, nothing from before. A plain thread has no members, so an invite into one is refused. A current holds at most 200 members, you
-  included. Up to about 50 it stays quick; with 200 a letter took up to 40 seconds to reach everybody.
+  included. Up to about 50 it stays quick; with 200 a letter took 5 to 40 seconds to reach everybody.
 - **Your computer is in the middle.** It has to be on for each of them to join, and their letters to each other in a current go
   through it. While it's off, those wait, and arrive some seconds to minutes after it is back.
 
@@ -80,7 +80,7 @@ members, and prefer several smaller ones to one that holds everybody. v0.5.4 sen
 only when something has changed, and needs 0.08 MB a second with 50 guests and 0.3 MB with 200, but still more than 1 GB of
 memory with 200 in one current: with it, keep to about 50 guests for each inviting computer.
 
-What v0.5.5 needs there, measured on Linux with all computers in one machine, no relay and one run each:
+What v0.5.6 needs there, measured shortly before it on Linux with all computers in one machine, no relay and one run each:
 
 | Guests, and the largest current | Sent while nobody writes | Sent with a letter a minute | Memory |
 |---|---|---|---|

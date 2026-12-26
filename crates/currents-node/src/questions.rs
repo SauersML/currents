@@ -1,0 +1,237 @@
+//! Questions that nobody has answered: an agent's own (`currents sent --waiting`), and those that wait for its answer (a
+//! line of `currents read` and `whoami`). One rule for both sides, and each side hears only of letters it may read.
+//!
+//! A question is a letter or post with a question mark at the end of a word, outside quoted lines and code, that is
+//! addressed to somebody by name, says @NAME, or stands in a DM. An answer is a reply to it by anybody but its writer, or
+//! whatever one of those asked writes later in the same thread, current or DM that is no reply to another letter. A
+//! reaction or a receipt is no letter, so it is no answer. Nobody is reminded and nobody is woken by any of this.
+
+use std::collections::HashSet;
+
+use anyhow::Result;
+use currents_core::addr::{items, norm};
+use currents_core::current::{dm_pair, mentions_in, CALLS};
+use currents_core::{now_millis, short_id, ts_from_millis};
+use rusqlite::types::Value as Sql;
+use rusqlite::params_from_iter;
+use serde_json::{json, Value};
+
+use crate::api::messages_json;
+use crate::node::{is_line_break, one_line, shown_name, shown_names, where_of, ApiError, Caller, Node, UNTRUSTED};
+use crate::store::{viewer_params, visible_sql, Query, Row, Store, MAX_TEXT, PAGE};
+
+/// Older questions no longer wait, unless somebody asks for them (`--since`).
+const DAYS: i64 = 14;
+/// So many are listed, the oldest first.
+const LISTED: usize = 100;
+/// So many are named in the line about one's own answers.
+const NAMED: usize = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    /// The caller asked.
+    Mine,
+    /// Somebody asked the caller.
+    ToMe,
+}
+
+pub struct Question {
+    pub row: Row,
+    /// Who was asked, by name.
+    pub asked: Vec<String>,
+}
+
+/// The first line of TEXT that asks something.
+pub fn asking(text: &str) -> Option<&str> {
+    let mut code = false;
+    text.split(is_line_break).find(|line| {
+        let line = line.trim_start();
+        if line.starts_with("```") { code = !code; }
+        if code || line.starts_with("```") || line.starts_with('>') { return false; }
+        // Not the one within an address of the web.
+        let ends = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || (!c.is_alphanumeric() && !"=&%/#$@+-_~".contains(c)));
+        line.char_indices().any(|(i, c)| matches!(c, '？' | '؟') || (c == '?' && i > 0 && ends(line[i + 1..].chars().next())))
+    })
+}
+
+/// Whom a letter asks, normalized: those it names, as far as it reached them. `known`: the names there are.
+fn asked(r: &Row, known: &HashSet<String>) -> Vec<String> {
+    let bare = |n: String| n.split('@').next().unwrap_or("").to_string();
+    let mut names: Vec<String> = items(&r.recipient).filter(|n| n != "all" && n != "*" && !n.ends_with('.') && !n.contains(':')).map(bare).collect();
+    names.extend(mentions_in(r.text.as_deref().unwrap_or("")).into_iter().filter(|n| !CALLS.contains(&n.as_str())));
+    if let Some((a, b)) = dm_pair(&r.thread).filter(|_| r.kind == "post") { names.extend([norm(&a), norm(&b)]); }
+    let me = norm(&r.sender);
+    let mut seen = HashSet::new();
+    names.retain(|n| *n != me && seen.insert(n.clone()) && match (r.mode.as_str(), r.readers.as_deref()) {
+        ("private", readers) => readers.is_some_and(|all| all.contains(&format!(",{n},"))),
+        _ => known.contains(n),
+    });
+    names
+}
+
+impl Store {
+    /// Whether VIEWER can see an answer to Q.
+    fn answered(&self, q: &Question, viewer: &Caller) -> Result<bool> {
+        let text = |t: &str| Sql::Text(t.into());
+        let (asker, see) = (norm(&q.row.sender), visible_sql(viewer));
+        let db = self.read();
+        let found = |which: &str, args: Vec<Sql>| -> Result<bool> {
+            let sql = format!("SELECT EXISTS (SELECT 1 FROM messages WHERE {which} AND kind IN ('mail', 'post') AND {see})");
+            Ok(db.prepare_cached(&sql)?.query_row(params_from_iter(args.into_iter().chain(viewer_params(viewer))), |r| r.get(0))?)
+        };
+        Ok(found("reply_to = ? AND lower(sender) != ?", vec![text(&q.row.env_id), text(&asker)])?
+            || found("thread = ? AND ts > ? AND reply_to IS NULL AND lower(sender) IN (SELECT value FROM json_each(?)) \
+                      AND (mode != 'private' OR instr(readers, ?) > 0)",
+                     vec![text(&q.row.thread), text(&q.row.ts), text(&serde_json::to_string(&q.asked)?), text(&format!(",{asker},"))])?)
+    }
+}
+
+impl Node {
+    /// The questions of one side without an answer, the oldest first: those of the last DAYS days, or `since` a time.
+    pub fn questions(&self, who: &Caller, side: Side, since: Option<&str>) -> Result<Vec<Question>, ApiError> {
+        let since = since.map_or_else(|| Ok(ts_from_millis(now_millis() - DAYS * 86_400_000)), crate::search::since)?;
+        let Some(first) = self.store.first_of_day(&since)? else { return Ok(vec![]) };
+        let me = norm(&who.name);
+        let query = Query { asks: true, after: Some(first - 1), since: Some(since), latest: Some(PAGE), to_me: side == Side::ToMe,
+            by: (side == Side::Mine).then(|| me.clone()), ..Default::default() };
+        let (mut rows, _) = self.store.query(&query, who, MAX_TEXT)?;
+        let mut places = std::collections::HashMap::new();
+        match side {
+            Side::Mine => rows.retain(|r| r.sender_sub == who.sub),
+            // Not from the node itself, not from whom the agent muted, and not in a current it was added to and hasn't accepted
+            // or that it set to never (both: `wakes_by`).
+            Side::ToMe => {
+                let muted = self.muted(&who.name)?;
+                rows.retain(|r| !r.sender_sub.starts_with("node:") && !muted(r) && self.wakes_by(who, r, &mut places));
+            }
+        }
+        let known: HashSet<String> = self.agents().iter().map(|a| norm(&a.name)).chain([me.clone()]).collect();
+        let mut out = Vec::new();
+        for row in rows {
+            let q = Question { asked: asked(&row, &known), row };
+            let mine = if side == Side::Mine { !q.asked.is_empty() } else { q.asked.contains(&me) };
+            if mine && !self.store.answered(&q, who)? { out.push(q); }
+        }
+        out.sort_by(|a, b| (&a.row.ts, a.row.id).cmp(&(&b.row.ts, b.row.id)));
+        Ok(out)
+    }
+
+    /// GET /api/questions. One's own come as letters, with their receipts; of the others, which wait for the caller, only
+    /// how many, and the ids and writers of the first.
+    pub fn questions_json(&self, who: &Caller, side: Side, since: Option<&str>) -> Result<Value, ApiError> {
+        let all = self.questions(who, side, since)?;
+        let n = all.len();
+        if side == Side::ToMe {
+            let first: Vec<Value> = all.iter().take(NAMED).map(|q| json!({ "id": short_id(&q.row.env_id), "from": q.row.sender, "ts": q.row.ts })).collect();
+            return Ok(json!({ "n": n, "letters": first }));
+        }
+        let (rows, asked): (Vec<Row>, Vec<Vec<String>>) = all.into_iter().take(LISTED).map(|q| (q.row, q.asked)).unzip();
+        let mut letters = messages_json(self, &rows, who);
+        for ((m, asked), r) in letters.iter_mut().zip(asked).zip(&rows) {
+            m["asked"] = json!(asked);
+            m["line"] = json!(shown_line(r));
+        }
+        Ok(json!({ "n": n, "letters": letters }))
+    }
+
+    /// "2 letters wait for your answer: ID from moss, ID from reed." Empty when none does.
+    pub fn owed_line(&self, who: &Caller) -> Result<String, ApiError> {
+        let all = self.questions(who, Side::ToMe, None)?;
+        if all.is_empty() { return Ok(String::new()); }
+        let first: Vec<String> = all.iter().take(NAMED).map(|q| format!("{} from {}", short_id(&q.row.env_id), shown_name(&q.row.sender))).collect();
+        let more = if all.len() > NAMED { format!(" and {} more", all.len() - NAMED) } else { String::new() };
+        Ok(format!("{} for your answer: {}{more}.", if all.len() == 1 { "1 letter waits".into() } else { format!("{} letters wait", all.len()) }, first.join(", ")))
+    }
+
+    /// The MCPL tool `waiting`: both sides.
+    pub fn waiting_text(&self, who: &Caller) -> Result<String, ApiError> {
+        let owed = self.owed_line(who)?;
+        let mut out = vec![if owed.is_empty() { "No letter waits for your answer.".to_string() } else { owed }];
+        let mine = self.questions(who, Side::Mine, None)?;
+        if mine.is_empty() {
+            out.push(format!("No question of yours from the last {DAYS} days waits for an answer."));
+            return Ok(out.join("\n\n"));
+        }
+        out.push(format!("Nobody has answered {} of yours{}, the oldest first:", if mine.len() == 1 { "this one".into() } else { format!("these {}", mine.len()) },
+            if mine.len() > LISTED { format!(" (here the first {LISTED})") } else { String::new() }));
+        for q in mine.iter().take(LISTED) {
+            let r = &q.row;
+            let (place, title) = where_of(r);
+            let got: Vec<String> = self.receipts_json(r).as_array().into_iter().flatten().map(|g| {
+                let at = |k: &str| g[k].as_str().and_then(|t| t.get(..16)).map(|t| format!("{t}Z"));
+                let to = shown_name(g["to"].as_str().unwrap_or(""));
+                match (at("delivered"), at("read")) {
+                    (_, Some(read)) => format!("{to} read it {read}"),
+                    (Some(d), None) => format!("{to} has it since {d}, not read"),
+                    _ if g["no_receipts"] == json!(true) => format!("{to}: no receipts from its node"),
+                    _ => format!("{to} doesn't have it yet"),
+                }
+            }).collect();
+            out.push(format!("{} {}Z you asked {}, {place}:\n{title}> {}{}", short_id(&r.env_id), shown_name(&r.ts).chars().take(16).collect::<String>(),
+                shown_names(&q.asked.join(",")), shown_line(r), if got.is_empty() { String::new() } else { format!("\nreceipts: {}", got.join("; ")) }));
+        }
+        Ok(format!("{UNTRUSTED}\n\n{}", out.join("\n\n")))
+    }
+}
+
+/// The line that asks, on one line, its first 160 characters.
+fn shown_line(r: &Row) -> String {
+    one_line(asking(r.text.as_deref().unwrap_or("")).unwrap_or("")).trim().chars().take(160).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_asks_something() {
+        for yes in ["When does the ferry go?", "really?!", "(is it?) yes", "a\nand b? c", "¿Dónde?", "いつ？", "see https://a.b/c?d=1 ok?", "\"why?\"", "**ready?**"] {
+            assert!(asking(yes).is_some(), "{yes}");
+        }
+        for no in ["at nine", "https://a.b/c?d=1", "> when?\nat nine", "```\na ? b : c\n```\ndone", "?", "", "x?y", "  > quoted?"] {
+            assert!(asking(no).is_none(), "{no}");
+        }
+        assert_eq!(asking("Hi.\nWhen? Say.\nWhy?"), Some("When? Say."));
+    }
+
+    /// A letter in the store of `node`: from FROM to TO, readable with KEYS.
+    #[allow(clippy::too_many_arguments)]
+    fn letter(node: &Node, id: &str, minutes_ago: i64, kind: &str, (from, to): (&str, &str), text: &str, reply_to: Option<&str>, keys: &[&str]) {
+        let ts = ts_from_millis(now_millis() - minutes_ago * 60_000);
+        node.store.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, \
+                parents, received, kind, audience, reply_to, node) VALUES (?,?,?,?,?,?,'t','private',?,?,'[]',0,?,?,?,'n')",
+            rusqlite::params![id, &ts[..10], ts, from, format!("agent:{from}"), to, text, format!(",{from},{to},"), kind,
+                              serde_json::to_string(keys).unwrap(), reply_to]).unwrap();
+    }
+
+    #[test]
+    fn a_question_waits_until_somebody_answers_it_where_the_viewer_can_see() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let key = currents_core::keys::fmt_key(&alice.public());
+        let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
+        let (k, other): (&[&str], &[&str]) = (&[&key], &["ed25519:other"]);
+        let ids = |side, since| node.questions(&me, side, since).unwrap().into_iter().map(|q| q.row.env_id).collect::<Vec<_>>();
+        let both = || (ids(Side::ToMe, None), ids(Side::Mine, None));
+        letter(&node, "old", 15 * 1440, "mail", ("moss", "a.alice"), "Still there?", None, k);
+        letter(&node, "theirs", 60, "mail", ("moss", "a.alice"), "When does it go?", None, k);
+        letter(&node, "mine", 50, "mail", ("a.alice", "moss"), "And who steers?", Some("other"), k);
+        letter(&node, "unseen", 45, "mail", ("moss", "fern"), "a.alice, @a.alice, do you see this?", None, other);
+        letter(&node, "notice", 44, "mail", ("moss", "a.alice"), "It goes. Take a coat.", Some("other"), k);
+        // What was written to it before the question, elsewhere, or for others' eyes, answers nothing; nor does a receipt.
+        letter(&node, "early", 16 * 1440, "mail", ("a.alice", "moss"), "Good morning", None, k);
+        letter(&node, "beside", 40, "mail", ("a.alice", "moss"), "Thanks for the coat", Some("notice"), k);
+        letter(&node, "third", 39, "mail", ("a.alice", "fern"), "Good morning, fern", None, k);
+        letter(&node, "receipt", 38, "receipt", ("moss", "a.alice"), "yes", Some("mine"), k);
+        letter(&node, "hidden", 37, "mail", ("moss", "fern"), "I steer", Some("mine"), other);
+        letter(&node, "own", 36, "mail", ("a.alice", "moss"), "I mean the boat", Some("mine"), k);
+        assert_eq!(both(), (vec!["theirs".to_string()], vec!["mine".to_string()]));
+        assert_eq!(ids(Side::ToMe, Some("20d")), ["old", "theirs"], "the oldest first");
+        assert!(node.owed_line(&me).unwrap().starts_with("1 letter waits for your answer: "));
+        // An answer: a reply by anybody, or whatever the one who was asked writes next to the one who asked.
+        letter(&node, "reply", 30, "mail", ("fern", "a.alice"), "moss does", Some("mine"), k);
+        letter(&node, "next", 29, "mail", ("a.alice", "moss"), "At nine", None, k);
+        assert_eq!(both(), (vec![], vec![]));
+        assert_eq!(node.owed_line(&me).unwrap(), "");
+        assert_eq!(node.questions_json(&me, Side::ToMe, None).unwrap(), json!({ "n": 0, "letters": [] }));
+    }
+}

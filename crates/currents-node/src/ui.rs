@@ -345,6 +345,8 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
                            else { n.store.thread_causal(&current, &who, &q, MAX_TEXT)? };
         let info = n.current_view(&who, &current)?;
         let mut out = json!({ "current": info, "room": info, "messages": messages_json(n, &rows, &who), "more": more });
+        // Letters the page has already may have got one since.
+        if let Some(since) = since { out["reactions"] = json!(n.reactions_since(&who, &current, since)?); }
         if q.latest.is_some() && q.before.is_none() && !who.is_node_view() {
             if let Some(mut m) = n.store.last_letter(&current, &who)?.map(|r| r.to_message()) {
                 // What the page says of it: who wrote it, and to whom.

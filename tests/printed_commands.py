@@ -7,6 +7,7 @@ searched for commands that name this home, and each of those is run as it stands
 
 For a machine without a node (CI): nodes are found and stopped by their name, and the API is at its usual address.
 """
+import one_process  # noqa: F401 - no signal reaches more than the process it is for
 import os
 import re
 import shlex
@@ -133,8 +134,9 @@ def join_again():
     """The line for joining, pasted again after a first try that failed or was cut off, joins; after one that worked it
     says so and changes nothing; and another invite on a computer that has joined is a join of its own."""
     jane, fern, ash = HOME, HOME.replace("Jane", "Fern"), HOME.replace("Jane", "Ash")
-    invites = {n: re.search(r"\bim1\w{16,}", terminal("currents invite --name " + n)[1]) for n in ("fern", "ash", "pine")}
-    if not check("jane invites three", all(invites.values())):
+    invites = {n: re.search(r"\bim1\w{16,}", terminal("currents invite --name " + n)[1]) for n in ("fern", "ash", "pine", "elm", "yew")}
+    terminal("currents invite revoke elm")
+    if not check("jane invites five", all(invites.values())):
         return
     stop()
 
@@ -201,6 +203,19 @@ def join_again():
     pid = jane_on()
     said, ok = paste(fern, "pine", 8797)
     check("and joins when jane's computer is on", ok and "already joined" not in said)
+    if not WINDOWS:  # tests/first_hour.py has the same for the client itself
+        yew = HOME.replace("Jane", "Yew")
+        os.mkdir(yew)
+        said, ok = paste(yew, "elm", 8817)
+        check("a revoked invite: join.sh says why, and to ask for a new one", not ok and "for a new invite" in said and "the invite was revoked" in said)
+        as_user(yew)
+        both = [subprocess.Popen(["bash", "-c", line("yew", 8817)], env=ENV, cwd=yew, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True) for _ in range(2)]
+        as_user(jane)
+        said = [p.communicate(timeout=300)[0] for p in both]
+        check("the same line twice at once: one waits for the other, and both end as joined", all("done: you are yew" in s for s in said)
+              and sum("waiting for it" in s for s in said) == 1 and sum("already joined as yew" in s for s in said) == 1, said)
+        check("and no lock stays", not os.path.lexists(os.path.join(yew, ".currents", "join.lock")))
     stop()
     as_user(fern)
     code, _ = terminal(("& %s -From %s" if WINDOWS else "bash %s --from %s") % (quote(os.path.join(REPO, "install.ps1" if WINDOWS else "install.sh")), quote(DIST)))
@@ -215,7 +230,7 @@ def main():
     install = ("& %s -From %s" if WINDOWS else "bash %s --from %s") % (quote(os.path.join(REPO, "install.ps1" if WINDOWS else "install.sh")), quote(DIST))
     code, said = terminal(install)
     check("the installer runs", code == 0, code)
-    words.extend(re.search(r"\{([a-z,-]+)\}", terminal("currents --help")[1])[1].split(","))
+    words.extend(re.findall(r"(?m)^  ([a-z-]+) ", terminal("currents --help")[1]) + ["unmute", "unblock"])
     try_all(said)
     if WINDOWS:  # there it prints this one without the folder
         check("the installer says how to start", "  currents start NAME  " in said)

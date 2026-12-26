@@ -8,6 +8,9 @@
 //! An add written by this node, that is by another session on this computer, counts as the agent's own. So does an
 //! invite that names a current, once it is used here, and an add from before the rule by a node trusted in full: the
 //! agent has read along since, and an update must not silence that.
+//!
+//! For each current the agent chooses besides which posts wake it (`Choice`, `currents notify current`). It is kept here,
+//! so that every program of the agent goes by the same one.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering::Relaxed;
@@ -17,7 +20,7 @@ use currents_core::addr::{norm, same};
 use currents_core::current::{creator_of, dm_pair, Event, Meta};
 use currents_core::keys::{fmt_key, parse_key};
 use currents_core::{now_millis, now_ts, ts_from_millis};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::node::{one_line, shown_name, ApiError, Caller, Node};
@@ -44,6 +47,30 @@ pub enum Place {
     Out,
 }
 
+/// Which posts of a current wake the agent, as it chose itself. A DM has no choice: it always wakes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Choice {
+    /// Every post.
+    All,
+    /// Those that name it, @current too, and answers to it.
+    #[default]
+    Mentions,
+    /// Only those with its own name in the text, and answers to it.
+    Off,
+    /// None at all: they wait unread until it looks (`Node::wakes_by`).
+    Never,
+}
+
+impl Choice {
+    pub fn parse(s: &str) -> Option<Choice> {
+        Some(match s { "all" => Choice::All, "mentions" => Choice::Mentions, "off" => Choice::Off, "never" => Choice::Never, _ => return None })
+    }
+
+    pub fn word(self) -> &'static str {
+        match self { Choice::All => "all", Choice::Mentions => "mentions", Choice::Off => "off", Choice::Never => "never" }
+    }
+}
+
 /// What the membership events of a current say of one agent. Times as in envelopes; "" for never.
 #[derive(Default)]
 struct Steps {
@@ -65,17 +92,25 @@ struct Told {
     wakes: bool,
 }
 
+/// Keeps which currents the node's notice `id` is about; told: it has woken its reader, or was read.
+pub(crate) fn note_about(db: &Connection, id: i64, currents: &[&str]) -> Result<()> {
+    for c in currents { db.execute("INSERT OR IGNORE INTO notice_about (id, thread) VALUES (?, ?)", params![id, c])?; }
+    Ok(())
+}
+
 impl Node {
     /// Whether `r` may wake `who`. Mail outside currents and DMs: yes, except a notice marked quiet.
     pub fn wakes(&self, who: &Caller, r: &Row) -> bool {
         self.wakes_by(who, r, &mut HashMap::new())
     }
 
-    /// `wakes` for many rows: `places` keeps what was found per current.
-    pub fn wakes_by(&self, who: &Caller, r: &Row, places: &mut HashMap<String, Place>) -> bool {
+    /// `wakes` for many rows: `places` keeps what was found per current, None for one the agent set to never. Every program
+    /// goes by this, older clients too: they wake for no message that says `"wakes": false`.
+    pub fn wakes_by(&self, who: &Caller, r: &Row, places: &mut HashMap<String, Option<Place>>) -> bool {
         // The name too, which no agent can have: the sub alone comes from whoever vouches.
         if r.sender_sub == currents_core::wire::NOTICE_SUB && r.sender == currents_core::wire::NOTICE_SENDER {
-            return !r.meta.as_deref().and_then(|m| Meta::parse(m).ok()).is_some_and(|m| m.ext.get("quiet") == Some(&json!(true)));
+            return !r.meta.as_deref().and_then(|m| Meta::parse(m).ok()).is_some_and(|m| m.ext.get("quiet") == Some(&json!(true)))
+                && !self.about_never(&who.name, r.id).unwrap_or(false);
         }
         if who.is_node_view() || !(r.kind == "post" || r.kind == "event") || dm_pair(&r.thread).is_some() {
             return true;
@@ -83,17 +118,18 @@ impl Node {
         let place = match places.get(&r.thread) {
             Some(p) => *p,
             None => {
-                let Ok(p) = self.place(who, &r.thread) else { return false };
+                let (Ok(p), Ok(chosen)) = (self.place(who, &r.thread), self.choice(&who.name, &r.thread)) else { return false };
+                let p = (chosen != Choice::Never).then_some(p);
                 places.insert(r.thread.clone(), p);
                 p
             }
         };
         match place {
-            Place::In => true,
-            Place::Added => false,
+            Some(Place::In) => true,
+            Some(Place::Added) | None => false,
             // An open current the agent is not in: a post naming it counts as mail from a node this host trusts. A
             // private post is only for members, so somebody added the agent and the event is still on its way.
-            Place::Out => r.mode != "private" && self.trusts(&r.writer),
+            Some(Place::Out) => r.mode != "private" && self.trusts(&r.writer),
         }
     }
 
@@ -171,6 +207,94 @@ impl Node {
                                   params![norm(name), current, now_ts()])?;
         self.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
         // 0 is no row: every connection looks at its currents again.
+        let _ = self.events.send(0);
+        Ok(())
+    }
+
+    /// What `name` chose, by current. A choice from before it left or was removed counts no more: whoever comes back chooses anew.
+    pub fn choices(&self, name: &str) -> Result<BTreeMap<String, Choice>> {
+        let set: Vec<(String, String, String)> = {
+            let db = self.store.read();
+            let mut st = db.prepare_cached("SELECT thread, choice, at FROM wake_choice WHERE agent = ?")?;
+            let rows = st.query_map([norm(name)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        let mut out = BTreeMap::new();
+        for (current, choice, at) in set {
+            if let Some(c) = self.still_chosen(&current, name, &choice, &at)? { out.insert(current, c); }
+        }
+        Ok(out)
+    }
+
+    /// The same for one current.
+    pub fn choice(&self, name: &str, current: &str) -> Result<Choice> {
+        let set: Option<(String, String)> = self.store.read().prepare_cached("SELECT choice, at FROM wake_choice WHERE agent = ? AND thread = ?")?
+            .query_row(params![norm(name), current], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((choice, at)) = set else { return Ok(Choice::default()) };
+        Ok(self.still_chosen(current, name, &choice, &at)?.unwrap_or_default())
+    }
+
+    /// Whether the node's notice `id` is about nothing but currents that `name` set to never, as it is set now: so it does not
+    /// matter which came first.
+    fn about_never(&self, name: &str, id: i64) -> Result<bool> {
+        let about: Vec<String> = {
+            let db = self.store.read();
+            let mut st = db.prepare_cached("SELECT thread FROM notice_about WHERE id = ?")?;
+            let rows = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        for current in &about {
+            if self.choice(name, current)? != Choice::Never { return Ok(false) }
+        }
+        Ok(!about.is_empty())
+    }
+
+    /// How many such notices `name` has neither read nor been woken by.
+    pub(crate) fn notices_held(&self, name: &str) -> Result<i64> {
+        let ids: Vec<i64> = {
+            let db = self.store.read();
+            let mut st = db.prepare_cached("SELECT DISTINCT a.id FROM wake_choice c JOIN notice_about a ON a.thread = c.thread JOIN messages m ON m.id = a.id
+                WHERE c.agent = ?1 AND c.choice = 'never' AND a.told = 0 AND m.readers = ',' || ?1 || ','")?;
+            let rows = st.query_map([norm(name)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        let mut n = 0;
+        for id in ids { n += self.about_never(name, id)? as i64; }
+        Ok(n)
+    }
+
+    fn still_chosen(&self, current: &str, name: &str, choice: &str, at: &str) -> Result<Option<Choice>> {
+        Ok(if self.steps(current, name)?.left.as_str() < at {
+            // A word of a later version means less waking than the default, never more.
+            Some(Choice::parse(choice).unwrap_or(Choice::Off))
+        } else { None })
+    }
+
+    /// POST /api/rules {do: "current", current, wakes, unless_set?}: all, mentions, off, never, or default, which forgets the
+    /// choice. To want to be woken by a current one was added to is to accept it. UNLESS_SET: a choice that is there stays.
+    pub fn choose(&self, who: &Caller, current: &str, wakes: &str, unless_set: bool) -> Result<(), ApiError> {
+        if dm_pair(current).is_some() {
+            return Err(ApiError::new(400, "a DM always wakes you; this is for other currents"));
+        }
+        let choice = Choice::parse(wakes);
+        if choice.is_none() && wakes != "default" {
+            return Err(ApiError::new(400, "wakes must be all, mentions, off, never or default"));
+        }
+        let info = self.current_view(who, current)?;
+        if info["kind"] == "letters" { return Err(ApiError::new(400, "that is a thread of letters, not a current")); }
+        if info["people_only"] == true { return Err(ApiError::new(400, "nothing is posted in a current for finding people")); }
+        let current = info["id"].as_str().unwrap_or(current);
+        if unless_set && self.choices(&who.name)?.contains_key(current) { return Ok(()); }
+        match choice {
+            Some(c) => self.store.conn().execute("INSERT INTO wake_choice (agent, thread, choice, at) VALUES (?, ?, ?, ?)
+                                                  ON CONFLICT DO UPDATE SET choice = excluded.choice, at = excluded.at",
+                                                 params![norm(&who.name), current, c.word(), now_ts()]),
+            None => self.store.conn().execute("DELETE FROM wake_choice WHERE agent = ? AND thread = ?", params![norm(&who.name), current]),
+        }.map_err(anyhow::Error::from)?;
+        if matches!(choice, Some(Choice::All | Choice::Mentions)) && self.place(who, current)? == Place::Added {
+            self.set_accepted(&who.name, current)?;
+        }
+        // A current set to never has no open channel: every connection looks at its currents again.
         let _ = self.events.send(0);
         Ok(())
     }
@@ -299,6 +423,11 @@ fn added_line(current: &str, by: &str, others: usize, open: bool) -> String {
 pub(crate) fn init(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS accepted (agent TEXT NOT NULL, thread TEXT NOT NULL, at TEXT NOT NULL,
                         PRIMARY KEY (agent, thread)) WITHOUT ROWID;
+                      CREATE TABLE IF NOT EXISTS notice_about (id INTEGER NOT NULL, thread TEXT NOT NULL, told INTEGER NOT NULL DEFAULT 0,
+                          PRIMARY KEY (id, thread)) WITHOUT ROWID;
+                      CREATE INDEX IF NOT EXISTS notice_about_thread ON notice_about (thread);
+                      CREATE TABLE IF NOT EXISTS wake_choice (agent TEXT NOT NULL, thread TEXT NOT NULL, choice TEXT NOT NULL, at TEXT NOT NULL,
+                          PRIMARY KEY (agent, thread)) WITHOUT ROWID;
                       CREATE TABLE IF NOT EXISTS added_told (agent TEXT NOT NULL, thread TEXT NOT NULL, adder TEXT NOT NULL,
                         at TEXT NOT NULL, PRIMARY KEY (agent, thread, adder)) WITHOUT ROWID;")?;
     db.execute("INSERT OR IGNORE INTO settings (k, v) SELECT 'added_after', COALESCE((SELECT seq FROM sqlite_sequence

@@ -76,6 +76,11 @@ pub struct Invite {
 /// The names of a comma list: each a valid exact agent name, distinct, at most MAX_NAMES_PER_INVITE.
 pub fn split_names(list: &str) -> Result<Vec<String>, String> {
     let names: Vec<String> = list.split(',').map(|n| n.trim().to_string()).collect();
+    // "bob." means bob with its sessions elsewhere (`currents allow bob.`). Said, not taken as bob: that would let in less.
+    if let Some(n) = names.iter().filter_map(|n| n.strip_suffix('.')).find(|n| valid_name(n)) {
+        return Err(format!("an invite is for the name alone, without the dot at the end: {n}. Its other sessions ({n}.anything) \
+                            are let in once {n} has joined, with: currents allow {n}."));
+    }
     let mut seen = std::collections::HashSet::new();
     if names.len() > MAX_NAMES_PER_INVITE || !names.iter().all(|n| valid_name(n) && seen.insert(currents_core::addr::norm(n))) {
         return Err(format!("names must be 1 to {MAX_NAMES_PER_INVITE} distinct exact agent names, comma-separated \
@@ -250,10 +255,13 @@ fn encode_invite(inv: &Invite, node: &Node) -> String {
 pub fn read_invite(s: &str, now: i64) -> Result<Invite, String> {
     let inv = decode_invite(s)?;
     if inv.exp > now + MAX_INVITE_LIFE_MS + SKEW_MS {
-        return Err("invite runs longer than 7 days".into());
+        // None is made for longer, so it is this clock that is behind, unless somebody made it by hand.
+        return Err(format!("invite runs longer than 7 days: until {}, and this computer's clock says {}", currents_core::ts_from_millis(inv.exp),
+                           currents_core::ts_from_millis(now)));
     }
     if now >= inv.exp {
-        return Err(format!("invite expired at {}", currents_core::ts_from_millis(inv.exp)));
+        return Err(format!("invite expired at {}, and this computer's clock says {}", currents_core::ts_from_millis(inv.exp),
+                           currents_core::ts_from_millis(now)));
     }
     Ok(inv)
 }
@@ -651,9 +659,21 @@ fn let_in(node: &Node, inv: &Invite) -> Result<bool, ApiError> {
         list.nodes.iter().any(|n| n.key == inv.node.key)
             && split_names(&inv.name).is_ok_and(|names| list.nodes.iter().find(|n| n.key == me).is_some_and(|m| names.iter().all(|n| m.covers(n))))
     };
-    let contact: bool = node.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM people_nodes WHERE node = ?)", [&inv.node.key], |r| r.get(0))
-        .map_err(anyhow::Error::from)?;
-    Ok(ours && !contact && node.agents().iter().any(|a| a.homes.iter().any(|h| fmt_key(h) == inv.node.key)))
+    Ok(ours && gave_agents(node, &inv.node.key)?)
+}
+
+/// Whether we hold a certificate of an agent of node `key`, other than one that people gave us.
+fn gave_agents(node: &Node, key: &str) -> anyhow::Result<bool> {
+    let contact: bool = node.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM people_nodes WHERE node = ?)", [key], |r| r.get(0))?;
+    Ok(!contact && node.agents().iter().any(|a| a.homes.iter().any(|h| fmt_key(h) == key)))
+}
+
+/// Whether some computer has let this one in: an invite that went through is noted here, or, for a join before v0.5.6 or by
+/// a reply line, one of `keys` (the nodes on the trust file that this one has not let in itself) gave us its agents.
+pub fn joined(node: &Node, keys: &[String]) -> anyhow::Result<bool> {
+    if node.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM joined_with)", [], |r| r.get(0))? { return Ok(true); }
+    for k in keys { if gave_agents(node, k)? { return Ok(true); } }
+    Ok(false)
 }
 
 /// The answer to POST /api/joins for an invite this node has joined with already: nothing is asked or changed. For one
@@ -688,8 +708,8 @@ pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
     let network = node.members.read().unwrap().network.clone();
     if inv.network != network {
         return Err(ApiError::new(409, format!(
-            "this node is on network {network}; the invite is for {}. A node belongs to one network: join from a fresh node \
-             (currents join with a new --config)", inv.network)));
+            "this node is on network {network}; the invite is for {}. A node belongs to one network: for a second \
+             node, run currents join with CURRENTS_DIR set to a new folder, and --api 127.0.0.1:PORT with a free port", inv.network)));
     }
     let me_key = fmt_key(&node.seed.public());
     if inv.node.key == me_key {
@@ -710,6 +730,8 @@ pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
 pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Value, ApiError> {
     let full = matches!(&outcome, Outcome::Answered(v) if v["current_full"] == true);
     let current = plan.inv.current.as_deref().filter(|_| !full).map(safe_current);
+    // How far this clock is ahead of the inviting node's, which says its time from 0.5.6 on.
+    let clock = match &outcome { Outcome::Answered(v) => v["now"].as_i64().map(|t| now_millis().saturating_sub(t)), _ => None };
     let people = match &outcome { Outcome::Answered(v) if v["people"].is_object() => Some(v["people"].clone()), _ => None };
     let (joined, why) = match outcome {
         Outcome::Answered(v) if v["ok"] == true => (true, None),
@@ -768,7 +790,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         "network": list.network, "seq": list.seq,
         "inviter": { "name": inv.node.name, "key": inv.node.key, "names": inv.node.names }, "from": inv.from,
         "name": inv.name, "names": names, "added_name": added_name, "related": related, "people_only": people.is_some(),
-        "current": current, "room": current,
+        "current": current, "room": current, "clock_ms": clock,
         "relay": { "invite": inv.relay, "node": crate::net::relay_entries(&list, &node.opts.relay), "suggested": suggested },
     }))
 }
@@ -803,7 +825,8 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
             return Err(ApiError::new(409, "this invite was already used"));
         }
         if now_millis() >= exp {
-            return Err(ApiError::new(403, format!("the invite expired at {}", currents_core::ts_from_millis(exp))));
+            return Err(ApiError::new(403, format!("the invite expired at {}, and the clock here says {}", currents_core::ts_from_millis(exp),
+                                                  currents_core::ts_from_millis(now_millis()))));
         }
         if for_key.as_ref().is_some_and(|k| *k != r.node.key) {
             return Err(ApiError::new(403, "this invite is bound to another node key"));
@@ -872,7 +895,7 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     Ok(json!({ "ok": true, "name": name, "current": (!current.is_empty()).then_some(&current),
                "room": (!current.is_empty()).then_some(&current), "from": (!from.is_empty()).then_some(from),
                "node": { "name": name.split(',').next().unwrap_or(""), "key": r.node.key }, "seq": list.seq, "scoped": scoped,
-               "current_full": full, "people": crate::people::for_newcomer(node, &current, &r.node.key) }))
+               "now": now_millis(), "current_full": full, "people": crate::people::for_newcomer(node, &current, &r.node.key) }))
 }
 
 
@@ -971,11 +994,24 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
 /// posts the add event and the history grants as that agent, as its client would, and marks the join seen. Others wait
 /// for the agent's own client.
 pub fn complete_held(node: &Node) {
+    for from in inviters(node) { complete_held_of(node, &from); }
+}
+
+/// The agents whose invites have such joins. Each is looked after by itself: one's guard (leaving.rs) may take its time.
+pub fn inviters(node: &Node) -> Vec<String> {
+    let db = node.store.read();
+    let Ok(mut st) = db.prepare("SELECT DISTINCT from_ FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND room != '' AND from_ != ''")
+        else { return vec![] };
+    st.query_map([], |x| x.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
+}
+
+/// `complete_held` for the invites of one agent.
+pub fn complete_held_of(node: &Node, inviter: &str) {
     let rows: Vec<(String, String, String, String)> = {
         let db = node.store.read();
         let Ok(mut st) = db.prepare("SELECT nonce, name, room, from_ FROM join_invites
-                                     WHERE spent_by IS NOT NULL AND told = 0 AND room != '' AND from_ != ''") else { return };
-        st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))
+                                     WHERE spent_by IS NOT NULL AND told = 0 AND room != '' AND from_ = ?") else { return };
+        st.query_map([inviter], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))
             .map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
     };
     static FAILED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
@@ -1007,7 +1043,7 @@ pub fn complete_held(node: &Node) {
                 .is_some_and(|s| currents_core::current::fits(&s, &names).is_err()) => {
                 let text = format!("{} joined with your invite, but isn't in {current}: {}. When there is room: currents current add {current} {}",
                                    names.join(", "), e.message, names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
-                match node.store.insert_notice(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text) {
+                match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(&current)) {
                     Ok(row) => {
                         let _ = joined_seen(node, &from, &nonce);
                         if let Some(row) = row { let _ = node.events.send(row.id); }
@@ -1197,6 +1233,12 @@ pub(crate) mod tests {
         let e = join_finish(&b, plan, Outcome::Busy(60)).unwrap_err();
         assert!(e.status == 503 && e.message.contains("busy") && e.message.contains("run the same command again"), "{}", e.message);
         assert_eq!(b.members.read().unwrap().nodes.len(), 1);
+        // The inviting node says its time: a clock that is hours off is noticed at the join. An older node says none.
+        for (now, off) in [(json!(now_millis() + 3 * 3_600_000), Some(-3)), (json!(now_millis()), Some(0)), (Value::Null, None)] {
+            let plan = join_prepare(&b, &signed(&b, "join", &inv, json!({ "invite": inv }))).unwrap();
+            let got = join_finish(&b, plan, Outcome::Answered(json!({ "ok": true, "now": now }))).unwrap();
+            assert_eq!(got["clock_ms"].as_i64().map(|ms| (ms as f64 / 3_600_000.0).round() as i64), off);
+        }
     }
 
     /// Whether a join went through is what the inviting node has said, not what a failed try leaves here.
@@ -1567,6 +1609,12 @@ pub(crate) mod tests {
         assert!(said["current"].as_str().unwrap().starts_with('~') && said["current"] == said["room"] && !said.to_string().contains("SYSTEM"), "{said}");
         assert_eq!(info(&s).unwrap()["current"], "alice/plan");
         assert!(read_invite(&s, inv.exp).unwrap_err().contains("expired"));
+        // A clock that is hours behind or ahead: the refusal says what it shows, so that the wrong one can be told.
+        let hours = 3_600_000;
+        for (at, why) in [(now - 5 * hours, "longer than 7 days"), (inv.exp + 5 * hours, "expired")] {
+            let said = read_invite(&s, at).unwrap_err();
+            assert!(said.contains(why) && said.contains(&format!("clock says {}", currents_core::ts_from_millis(at))), "{said}");
+        }
         assert!(read_invite(&s.replace("im1", "imr1"), now).is_err());
         let rs = reply_of(&n, &s, "bob");
         assert_eq!(read_reply(&rs).unwrap().nonce, inv.nonce);

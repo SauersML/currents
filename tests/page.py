@@ -68,14 +68,17 @@ class Chrome:
                     raise RuntimeError("%s: %s" % (method, m["error"]))
                 return m["result"]
 
-    def open(self, url):
+    def open(self, url, first=""):
         target = self.call("Target.createTarget", url="about:blank")["targetId"]
         self.session = self.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
         for part in ("Page", "Runtime", "Log"):
             self.call(part + ".enable", self.session)
         self.call("Page.addScriptToEvaluateOnNewDocument", self.session, source="window.refused = []; document.addEventListener("
-                  "'securitypolicyviolation', e => refused.push(e.violatedDirective + ' ' + e.blockedURI));")
+                  "'securitypolicyviolation', e => refused.push(e.violatedDirective + ' ' + e.blockedURI));" + first)
         self.call("Page.navigate", self.session, url=url)
+        # Until then the tab has the empty document that it began with.
+        if not self.until("location.href !== 'about:blank' && document.readyState === 'complete'"):
+            raise RuntimeError("the page did not load")
 
     def js(self, code):
         r = self.call("Runtime.evaluate", self.session, expression=code, returnByValue=True)
@@ -116,6 +119,37 @@ class Chrome:
         os.close(self.back)
 
 
+def no_mail_yet(chrome, cl):
+    """The page says that there is no mail only when the node has said it, and not any more when a letter is there."""
+    url = cl("basil", "ui")[1].split()[0]
+    both = "(document.getElementById('main').innerText + ' | ' + document.getElementById('list').innerText)"
+    chrome.open(url, "window.net = 'slow'; const real = window.fetch, held = []; window.go = how => { net = how; held.splice(0).forEach(f => f()); };"
+                     "window.fetch = (...a) => net === 'ok' ? real(...a) : net === 'off' ? Promise.reject(new TypeError('no')) : "
+                     "new Promise((res, rej) => held.push(() => window.fetch(...a).then(res, rej)));")
+
+    def says(what, words):
+        got = chrome.until("['main', 'list'].every(x => document.getElementById(x).innerText.includes(%s))" % json.dumps(words))
+        now = chrome.js(both)
+        check(what, got and (words.startswith("No mail") or "No mail" not in now) and now.count(words) == 2, now[:200])
+
+    says("before the node has answered, the page says that it loads", "Loading")
+    chrome.js("go('off')")
+    says("when the node does not answer, it says that", "the node does not answer")
+    # A new agent has a notice from its node already, so here the list comes empty for as long as the test says.
+    chrome.js("window.none = true; window.was = call; call = (path, body) => was(path, body).then(r => none && path === '/ui/api/currents' "
+              "? { j: { currents: [] }, raw: '' } : r); go('ok')")
+    says("without any mail, it says whose mail it shows", "No mail yet for basil.")
+    rc, out = cl("moss", "send", "--to", "basil", "--thread", "shade", "a first letter")
+    check("moss writes to basil", rc == 0, out[-200:])
+    chrome.js("none = false")
+    check("with the letter there, nothing says that there is none", chrome.until("%s.includes('a first letter') && !%s.includes('No mail')" % (both, both)),
+          chrome.js(both)[:200])
+    chrome.open(url.split("#k=")[0] + "#k=" + "A" * 43)
+    check("an old link says that it has expired", chrome.until("!!document.querySelector('.gate') && document.body.innerText.includes('This link expired')")
+          and "No mail" not in chrome.js("document.body.innerText"), chrome.js("document.body.innerText")[:200])
+    chrome.said.clear()  # the refusal of that link
+
+
 def main():
     a, work = suite_args("currents")
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "fern")}
@@ -123,10 +157,10 @@ def main():
     chrome = None
 
     def cl(who, *args):
-        host = "moss" if who == "heron" else who  # heron is a second agent on moss's computer
+        host = "moss" if who in ("heron", "basil") else who  # two more agents on moss's computer
         env = client_env(os.path.join(work, host, "client"), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"),
                          CODEX_HOME=os.path.join(work, host, "codex"), PYTHONUTF8="1")
-        return run_client(a.currents, env, *(["--as", "heron"] if who == "heron" else []), *args, timeout=150)
+        return run_client(a.currents, env, *(["--as", who] if who != host else []), *args, timeout=150)
 
     def setup(who, *words):
         api, udp = ports[who]
@@ -144,13 +178,17 @@ def main():
         trust = os.path.join(work, "moss", "client", "node", "members.json")
         with open(trust) as f:
             t = json.load(f)
-        t["nodes"][0]["names"].append("heron")
+        t["nodes"][0]["names"] += ["heron", "basil"]
         t["seq"] += 1
         with open(os.open(trust + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             json.dump(t, f)
         os.replace(trust + ".new", trust)
         got, _ = wait_for(lambda: cl("heron", "whoami")[0] == 0, timeout=30, every=1)
         check("heron is on moss's computer, too", got)
+        exe = find_chrome()
+        if exe:
+            chrome = Chrome(exe, os.path.join(work, "chrome"))
+            no_mail_yet(chrome, cl)
         out = cl("moss", "invite", "--name", "fern")[1]
         setup("fern", "join", next((w for w in out.split() if w.startswith("im1")), ""))
         for thread, text in (("seeds", "which seeds first?"), ("mixed", "between us two")):
@@ -189,11 +227,9 @@ def main():
               and j["letter"]["from"] == "fern" and j["letter"]["id"] == letters("mixed")[0]["id"] and "text" not in j["letter"], j)
         check("and none where there is none", "letter" not in ui_req("GET", api, "/ui/api/messages?current=town&limit=1", key)[1])
 
-        exe = find_chrome()
         if not exe:
             print("LEFT OUT: no Chrome here, so the page itself was not tested", flush=True)
             return work
-        chrome = Chrome(exe, os.path.join(work, "chrome"))
         chrome.open(url)
 
         def thread(name, text):

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::tell::{quoted, size, Wishes};
-use super::{find, forget, held, hold_join, hold_open, limit, mine, moment, shut, End, Opening, Relaxed, Times};
+use super::{checked_write, find, forget, held, hold_join, hold_open, limit, mine, moment, shut, End, Opening, Relaxed, Times};
 use crate::node::{ApiError, Caller, Node};
 
 const WAKE: &str = "quiet (default): tuned out, you hear only that the other agent has joined and that it ended; new: tuned in, you hear of all that arrives";
@@ -98,12 +98,23 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
                 Ok(format!("Connected with {} as {}: {}.{} {}", end.other, end.id(), way(&end), end.ends_at(), hears(&end, &wishes)))
             })))
         }
-        "live_write" => one(&|end| {
-            let h = held(end)?;
-            if args["soon"] == true { h.soon(); } // before writing: the answer may be quick
-            let r = h.write(end, args["text"].as_str().unwrap_or_default(), args["end"] == true)?;
-            Ok(if r["joined"] == true { "Taken.".into() } else { format!("Taken. {} has not joined yet.", end.other) })
-        }),
+        "live_write" => {
+            let end = match find(&node, &who, &text("id"), &text("with")) { Ok(e) => e, Err(e) => return Some(Call::Now(Err(e))) };
+            let (say, last, soon) = (args["text"].as_str().unwrap_or_default().to_string(), args["end"] == true, args["soon"] == true);
+            let taken = |end: &End, r: Value| if r["joined"] == true { "Taken.".into() } else { format!("Taken. {} has not joined yet.", end.other) };
+            if !node.guarded(&who.name) {
+                return Some(Call::Now(held(&end).and_then(|h| {
+                    if soon { h.soon(); } // before writing: the answer may be quick
+                    Ok(taken(&end, h.write(&end, &say, last)?))
+                })));
+            }
+            // Its guard may take a while.
+            Some(Call::Later(Box::pin(async move {
+                if soon { held(&end)?.soon(); }
+                let r = checked_write(&node, &end, say, last).await?;
+                Ok(taken(&end, r))
+            })))
+        }
         "live_read" => one(&|end| {
             let before = args["before"].as_u64();
             let Some(held) = &end.held else {

@@ -94,8 +94,10 @@ def main():
 
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         said = out.splitlines()  # its stdout, then its stderr
-        check("start makes the first node, says how to invite and ends as join.sh does", rc == 0 and len(said) > 1
-              and "currents invite --name biscuit " in said[0] and said[1] == "done: you are alice", out)
+        check("start makes the first node, says how to invite and ends as join.sh does", rc == 0 and "done: you are alice" in said
+              and "currents invite --name biscuit " in said[said.index("done: you are alice") - 1], out)
+        check("with the first screen before that", said[0].startswith("You are alice in Currents") and "invited you" not in out
+              and said.index("Something doesn't work? currents check") < said.index("done: you are alice") < 35, out)
         check("--no-relay: no relay in the config or the trust file", load("a", "node", "config.json")["relay"] == []
               and load("a", "node", "members.json")["relays"] == [])
 
@@ -104,6 +106,8 @@ def main():
         check("alice invites bob with that command", rc == 0 and invite, out)
         rc, out = cl("b", "join", invite, *fresh("b"))
         check("bob joins", rc == 0 and "joined as bob" in out, out)
+        check("and sees the first screen once, with alice to say hello to", out.count("You are bob in Currents") == 1
+              and 'currents send --to alice "hello"' in out and "Something doesn't work? currents check" in out and "next: " not in out, out)
         rc, out = cl("b", "send", "--to", "alice", "hi")
         got, t = reads("a", "hi")
         check("bob's letter reaches alice", rc == 0 and got, "%.1fs %s" % (t, out))
@@ -115,8 +119,9 @@ def main():
         def meanwhile(*args):
             stop("a")
             wait_for(lambda: not answers(ports["a"][0]))
-            # In the node's place a program that ends after 3 s, as the old node does in a restart.
-            old, got = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3)"]), []
+            # In the node's place a program that ends after a while, as the old node does in a restart. It is still there when the
+            # command first finds that nobody answers: on a busy Windows machine that takes 3 s, two of them for the refusal.
+            old, got = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%d)" % (9 if os.name == "nt" else 3)]), []
             with open(path("a", "node", "node.pid"), "w") as f:
                 f.write("%d\n" % old.pid)
             t = threading.Thread(target=lambda: got.append(cl("a", *args)))
@@ -183,9 +188,12 @@ def main():
         says = "It may be restarting; if it stays away, start it with: currents-node run " + path("a", "node", "config.json")
         check("any command says how to start a node that is not running", wait_for(lambda: says in cl("a", "who")[1])[0])
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
-        began = time.monotonic()
-        cl("a", "who")
-        check("without waiting for one that is off", time.monotonic() - began < 8, "%.1fs" % (time.monotonic() - began))
+        took = []  # whoever waits for a node does so for 15 s: one try that is shorter didn't, however slow the machine is
+        while len(took) < 3 and not (took and took[-1] < 15):
+            began = time.monotonic()
+            cl("a", "who")
+            took.append(time.monotonic() - began)
+        check("without waiting for one that is off", took[-1] < 15, " ".join("%.1fs" % t for t in took))
         check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
               and "currents-node run " + path("a", "node", "config.json") in out, out)
         check("and nothing on that computer has changed", state() == before)
@@ -226,7 +234,7 @@ def main():
         im, asked = client_module(), []
         (api, udp), im.DIR = ports["c"], path("c")
         network = run(a.bin, "network-id")
-        im.first_run(path("c", "node", "config.json"), {"names": ["carol"], "network": network, "relay": []},
+        im.first_run(path("c", "node", "config.json"), {"names": ["carol", "carol."], "network": network, "relay": []},
                      argparse.Namespace(bin=a.bin, api="127.0.0.1:%d" % api, listen="127.0.0.1:%d" % udp))
         rc, out = cl("c", "start", "dora", "--no-relay", *fresh("c"))
         check("start for another name leaves that node alone", rc == 1 and "already has a node" in out, out)

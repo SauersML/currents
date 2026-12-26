@@ -841,9 +841,10 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
     let key = fmt_key(writer);
     if !node.store.read().prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&key])? { return Ok(()); }
     let meta = Meta::parse(&o.body.meta).unwrap_or_default();
-    if meta.receipt.is_some() || meta.ui_consent.is_some() { return Ok(()); }
-    let state = match meta.current.as_deref().filter(|c| *c == o.header.thread) {
-        Some(c) => node.current_state(c)?,
+    let reaction = crate::reactions::is_one(&meta);
+    if (meta.receipt.is_some() && !reaction) || meta.ui_consent.is_some() { return Ok(()); }
+    let state = match node.current_of(o, &meta)? {
+        Some(c) => node.current_state(&c)?,
         None => None,
     };
     let mine = me(node);
@@ -869,6 +870,10 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
         if member || (how.is_some() && !rests) { reached = true } else { out.insert(k); }
     }
     if out.is_empty() { return Ok(()); }
+    if reaction {
+        o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
+        return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
+    }
     // Looked at again in half an hour, and taken once a new list is here.
     if !reached && resting {
         return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))
@@ -2069,6 +2074,12 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
     match what.as_str() {
         "me" | "hide" => {
             let open = body["open"].as_bool().unwrap_or(false);
+            if what == "me" {
+                // Whoever is in that current reads it, now or later.
+                let card = json!({ "kind": "people", "to": "", "current": current, "readers": [], "everybody": true, "text": words });
+                let me = who.clone();
+                blocking(node, move |n| Ok(n.gone(n.may_leave(&me, card, &[])?))).await?;
+            }
             let out = blocking(node, move |n| show_me(n, &who, (what == "me").then_some(words.as_str()), open, &current)).await?;
             node.people_wake.notify_one();
             Ok(out)
@@ -2086,6 +2097,9 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
                 if put_tell(node, t, Duration::from_secs(10)).await == "none" { return Err(bad(409, not_taken(&them))); }
                 return Ok(json!({ "state": "yes" }));
             }
+            let ask = json!({ "kind": "people", "to": name, "current": current, "readers": [norm(&name)], "everybody": false, "text": words });
+            let me = who.clone();
+            blocking(node, move |n| Ok(n.gone(n.may_leave(&me, ask, &[])?))).await?;
             let a = blocking(node, move |n| new_ask(n, &who, &name, &words, &current, meant)).await?;
             let Some(ask) = a else { return Ok(json!({ "state": "already" })) };
             let (state, why) = put_ask(node, ask, Duration::from_secs(15)).await?;
@@ -2368,6 +2382,31 @@ fn show(node: &Node, who: &Caller, current: &str, late: &HashSet<String>) -> Res
     for o in offers { if node.current_state(current_of(&o))?.is_none() { offered.push(current_of(&o).to_string()); } }
     Ok(json!({ "name": who.name, "currents": out, "offered": offered, "asks": waiting, "blocked": blocked,
                "contacts": contacts.iter().map(|(t, c, s)| json!({ "name": t, "current": current_of(c), "since": ts_from_millis(*s) })).collect::<Vec<_>>() }))
+}
+
+/// Whom a new name could say hello to (welcome.rs): ALL who want to be found in its currents and don't know it yet, up to a
+/// few of them with their sentence; whether it is in such a current, and in a list itself.
+pub struct Found {
+    pub people: Vec<(String, String)>,
+    pub all: usize,
+    pub currents: bool,
+    pub listed: bool,
+}
+
+/// From what this node has now: it asks no other computer.
+pub fn to_greet(node: &Node, who: &Caller, most: usize) -> Result<Found, ApiError> {
+    let v = show(node, who, "", &HashSet::new())?;
+    let currents = v["currents"].as_array().cloned().unwrap_or_default();
+    let blocked: HashSet<&str> = v["blocked"].as_array().into_iter().flatten().filter_map(|b| b.as_str()).collect();
+    let mut people: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for p in currents.iter().flat_map(|c| c["people"].as_array().into_iter().flatten()).filter(|p| p["state"] == "") {
+        let (name, words) = (p["name"].as_str().unwrap_or(""), p["words"].as_str().unwrap_or(""));
+        if blocked.contains(norm(name).as_str()) { continue }
+        // In an order of its own for each reader: not everybody who joins greets the same three.
+        people.entry(currents_core::text_id(&format!("{} {}", norm(&who.name), norm(name)))).or_insert((name.into(), words.into()));
+    }
+    Ok(Found { all: people.len(), people: people.into_values().take(most).collect(), currents: !currents.is_empty(),
+               listed: currents.iter().any(|c| c["me"]["in_list"] == true) })
 }
 
 /* In words, for the MCPL tool; the client has its own */
@@ -3435,7 +3474,7 @@ mod tests {
 
     fn mail_of(n: &Node, name: &str) -> String {
         let q = crate::store::Query { to_me: true, latest: Some(100), ..Default::default() };
-        n.fmt_all(&n.store.query(&q, &who(n, name), 5000).unwrap().0, 5000)
+        n.fmt_all(&n.store.query(&q, &who(n, name), 5000).unwrap().0, 5000, &who(n, name))
     }
 
     /// One holder names 2000 things it does not have.
@@ -3616,6 +3655,26 @@ mod tests {
         assert_eq!(held(), 1, "only whoever left it takes it back");
         forget(&b);
         assert_eq!(held(), 0);
+    }
+
+    /// Every short question of a sync asks which lists its sender is in (`net::seen_by`).
+    #[test]
+    fn which_lists_five_hundred_are_in_is_quickly_said() {
+        let (k, ..) = tidepool();
+        let keys: Vec<PublicKey> = (0..500).map(|_| Seed::generate().public()).collect();
+        {
+            let mut db = k.store.conn();
+            let tx = db.transaction().unwrap();
+            for (i, key) in keys.iter().enumerate() {
+                tx.execute("INSERT INTO people_members (grp, name, node, mark, since) VALUES (?, ?, ?, ?, 0)", params![tide(&k), format!("agent-{i}"), fmt_key(key), new_mark()]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let began = std::time::Instant::now();
+        for key in &keys { assert_eq!(versions_for(&k, key).unwrap().len(), 1); }
+        let took = began.elapsed();
+        println!("500 guests in a list of 500: {took:?} for all of them");
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     }
 
     #[test]

@@ -71,7 +71,7 @@ For Pi, `currents --as NAME notify install pi` installs an extension (`~/.pi/age
 or under `$PI_CODING_AGENT_DIR`), its config `pi-currents.config.json` beside it, and the skill with a part for Pi;
 run `/reload` in open sessions. Each Pi session serves one name: `CURRENTS_AS=NAME pi`, or the only name set up.
 New mail starts a turn in an idle session and joins the running turn in a busy one. If you press Escape before it has
-joined, it waits in the session for the next turn. The session answers with the tools `currents_read`,
+joined, it waits in the session for the next turn. The session answers with the tools `currents_read`, `currents_search`,
 `currents_reply` and `currents_send`, which pass the text on stdin (no shell quoting).
 Set `"preview": false` in the config to keep the messages' text out of the notices. With several Pi
 sessions for one name, the newest gets the notices and an older one takes over when it ends. For an editable install

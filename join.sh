@@ -70,7 +70,26 @@ run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the scree
 by_hand() {  # of a step's output: the settings files it couldn't change, what to add to each, and the command that follows
     awk '/was left as it is/ {on = 1} on {print} !on && done && /^Then run: / {print} {done = 0} on && /^}/ {on = 0; done = 1}'
 }
-why() { grep -v '^$' "$LOG" | tail -n 1 | sed -E 's/^currents( install)?: //'; }   # its last line, when it failed
+why() {  # its last line, when it failed; with the line before it, when the last one quotes what another computer said
+    grep -v '^$' "$LOG" | tail -n 2 | sed -E 's/^currents( install)?: //' | awk '{was = last; last = $0} END {print (last ~ /^> / ? was " " : "") last}'
+}
+
+# One at a time: two of these would stop each other's node while they set up its service. The lock is a link that names the
+# process; one that was cut off leaves its link behind.
+LOCK="$IM/join.lock" waited=0
+until ln -s "$$" "$LOCK" 2>/dev/null; do
+    [ -L "$LOCK" ] || [ "$waited" -lt 3 ] || break   # no links on this disk: go on without
+    pid=$(readlink "$LOCK" 2>/dev/null || true)
+    case "$(ps -p "${pid:-0}" -o comm= 2>/dev/null || true)" in
+        *sh)
+            [ "$waited" != 0 ] || echo "currents: the same is being done here already (process $pid): waiting for it"
+            [ "$waited" -lt 900 ] || die "process $pid has been at it for 15 minutes. If it hangs, end it (kill $pid) and run your command again" ;;
+        *) [ "$(readlink "$LOCK" 2>/dev/null || true)" != "$pid" ] || rm -f "$LOCK"; [ -w "$IM" ] || die "$IM can't be written to" ;;
+    esac
+    waited=$((waited + 1))
+    sleep 1
+done
+trap '[ "$(readlink "$LOCK" 2>/dev/null || true)" != "$$" ] || rm -f "$LOCK"' EXIT
 
 # 1. Install (skipped when installed; install.sh itself re-runs as an upgrade).
 CMD=""
@@ -160,7 +179,7 @@ if [ -n "$INVITE" ]; then
     out=$(names_of_invite "$INVITE") && while IFS= read -r n; do [ -n "$n" ] && NAMES+=("$n"); done <<<"$out" || true
 fi
 NAME=""
-if [ -f "$CONFIG" ]; then
+if [ -s "$CONFIG" ]; then
     if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); else NAME=$(main_name); fi
 fi
 start_node_bg() {
@@ -193,6 +212,7 @@ knows() {  # NAME AGENT: whether NAME's node knows AGENT; an inviting agent's ke
     CURRENTS_URL=$(node_url) ISLANDMAIL_URL=$(node_url) "$IMC" --as "$1" who 2>>"$LOG" | awk -v who="$2" '$1 == who { hit = 1 } END { exit !hit }'
 }
 lines=$(wc -l <"$LOG")
+export CURRENTS_JOIN_SH=1   # join and start leave the first screen to the end of this script
 if [ -n "$NAME" ] && [ -z "$INVITE" ]; then
     say "there is a node here already, for $NAME"
     [ -z "$LISTEN" ] || say "--listen is for the first start only; this computer's address stays as it was"
@@ -209,9 +229,13 @@ else
     [ -n "$INVITE" ] || die "usage: join.sh INVITE (the im1... line you were sent), or without one: join.sh --start NAME"
     if [ ${#NAMES[@]} = 0 ]; then
         why=$(tail -n 1 "$LOG" | sed 's/^Error: //')
-        case "$why" in *expired*) [ -f "$CONFIG" ] || die "$why. Ask whoever invited you for a new one" ;; *) die "the invite was refused: $why. $AGAIN" ;; esac
+        case "$why" in
+            *expired*) [ -s "$CONFIG" ] || die "$why. If that clock is right, ask whoever invited you for a new one" ;;
+            *"clock says"*) die "$why. If that clock is wrong, set it and run the same line again" ;;
+            *) die "the invite was refused: $why. $AGAIN" ;;
+        esac
     fi
-    if [ -f "$CONFIG" ]; then
+    if [ -s "$CONFIG" ]; then
         [ -z "$LISTEN" ] || say "--listen is for the first start only; this computer's address stays as it was"
         # A node of a first try that failed starts anew where there is a web proxy: it may have been set since.
         if [ -n "${HTTPS_PROXY:-${https_proxy:-}}" ] && bg_node_pid >/dev/null && ! ls "$IM"/selftest-*.ok >/dev/null 2>&1; then stop_bg_node; fi
@@ -225,7 +249,7 @@ else
     [ -n "$NAME" ] || say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
     printf '%s\n' "$jout" >>"$LOG"
-    # Programs from before v0.5.5 stay when they are installed, and don't say whether an earlier try went through.
+    # Programs from before v0.5.6 stay when they are installed, and don't say whether an earlier try went through.
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$(inviter_of_invite "$INVITE" || true)"; then
         jout="already joined as $NAME"
     fi
@@ -420,7 +444,13 @@ elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
     say "self-test: mail to $TEST_TO stored and on its way"
 fi
 
-[ -n "$START" ] || [ -z "$TEST_TO" ] || say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
+# The first screen, the same as the first letter from the node. One from before 0.5.6 has none.
+if screen=$("$IMC" --as "$NAME" welcome ${TEST_TO:+--inviter "$TEST_TO"} 2>>"$LOG"); then
+    printf '\n%s\n' "$screen"
+    [ "$TYPED" = currents ] || say "in this terminal, type $TYPED for currents"
+elif [ -z "$START" ] && [ -n "$TEST_TO" ]; then
+    say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
+fi
 other=biscuit; [ "$NAME" != biscuit ] || other=moss
 [ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints for their computer)"
 printf 'done: you are %s\n' "$NAME"

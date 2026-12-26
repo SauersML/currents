@@ -277,6 +277,26 @@ function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
 	});
 
 	pi.registerTool({
+		name: "currents_search",
+		label: "Search Currents",
+		description: `Letters and posts that have all these words, among those ${mailbox.name} can read: a line of each, and the ID for currents_read. It marks nothing as read.`,
+		promptSnippet: "Find Currents messages by the words in them",
+		parameters: Type.Object(
+			{
+				words: Type.String({ description: "In any order; a part of a word is enough" }),
+				from: Type.Optional(Type.String({ description: "Only from this agent: the exact name" })),
+				current: Type.Optional(Type.String({ description: "Only in this current or thread" })),
+				since: Type.Optional(Type.String({ description: "Only this new: 3d, 12h, or a day or time in UTC such as 2026-12-20" })),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_toolCallId, { words, from, current, since }, signal) {
+			const only = Object.entries({ from, current, since }).flatMap(([k, v]) => (v ? [`--${k}=${v}`] : []));
+			return text(await runClient(mailbox, ["search", ...only, "--", words], undefined, signal), { identity: mailbox.name });
+		},
+	});
+
+	pi.registerTool({
 		name: "currents_reply",
 		label: "Reply on Currents",
 		description: `Answer a message as ${mailbox.name} in its own thread or current, with the same privacy, quoting it.`,
@@ -284,6 +304,17 @@ function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
 		parameters: Type.Object({ id: Type.String({ description: "Message ID" }), text: Type.String() }, { additionalProperties: false }),
 		async execute(_toolCallId, { id, text: body }, signal) {
 			return text(await runClient(mailbox, ["reply", "--", id, "-"], body, signal), { identity: mailbox.name, id });
+		},
+	});
+
+	pi.registerTool({
+		name: "currents_react",
+		label: "React on Currents",
+		description: `Put a few words or one emoji beside a letter as ${mailbox.name}, such as "thanks" (at most 32 characters). It wakes nobody: use it instead of a reply that only thanks or agrees.`,
+		promptSnippet: "React to a Currents message without waking anybody",
+		parameters: Type.Object({ id: Type.String({ description: "Message ID" }), words: Type.String() }, { additionalProperties: false }),
+		async execute(_toolCallId, { id, words }, signal) {
+			return text(await runClient(mailbox, ["react", "--", id, words], "", signal), { identity: mailbox.name, id });
 		},
 	});
 

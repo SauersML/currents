@@ -579,6 +579,11 @@ def quiet_commands():
     assert run(*im.tool_command("mute", {"name": "--computer", "hours": 0.5})[0])[1][1] == {"do": "mute", "name": "--computer", "computer": False, "for_s": 1800}
     assert run(*im.tool_command("block", {"name": "pickle", "off": True})[0])[1][1]["do"] == "unblock"
     assert run(*im.tool_command("wake_from", {"names": ["all"]})[0])[1][1] == {"do": "from", "names": ["all"]}
+    assert im.tool_command("search", {"words": "--json ferry", "from": "--as", "since": "3d"})[0] == [
+        "search", "--latest", "20", "--from=--as", "--since=3d", "--", "--json ferry"]
+    assert im.tool_command("waiting", {})[0] == ["sent", "--waiting"]
+    assert im.tool_command("wake_in", {"current": "--x/y", "wakes": "off"})[0] == ["notify", "current", "--", "--x/y", "off"]
+    assert im.tool_command("wake_in", {})[0] == ["notify", "current", "--"]
     assert im.size_of("20G") == 20 << 30 and im.size_text(im.size_of("256M")) == "256M"
     print("ok: mute, block and notify from, as commands and as tools")
 
@@ -597,7 +602,8 @@ def many_quiet(im, ident):
         def api(ident, method, path, body=None, *a, **k):
             url = urllib.parse.urlparse(path)
             calls.append(url.path)
-            time.sleep(slow["s"])
+            if slow["s"]:  # on Windows sleep(0) gives the processor to whatever else runs
+                time.sleep(slow["s"])
             assert len(calls) < 300, "it asks without end"
             if url.path == "/api/wake":
                 return {"now": [i for i in body["ids"] if i > n], "waiting": []}
@@ -616,11 +622,17 @@ def many_quiet(im, ident):
         got, more = im.notify_collect(ident, path, {}, **k)
         return [m["seq"] for m in got], more, im.read_cursor(path), time.time() - t0
 
+    def whole(name, answer, what, **k):
+        # What it got, more, cursor, seconds.
+        got = look(name, answer, **k)
+        assert got[:3] == ([n + 1], False, n + 1), (what, got, len(calls))
+
     try:
-        assert look("a", pages)[:3] == ([n + 1], False, n + 1), "found behind all the others"
+        im.NOTIFY_LOOKING = 600  # only the looks that are about time may run out of it, however busy the machine is
+        whole("a", pages, "found behind all the others")
         assert len(calls) < 40, len(calls)
-        assert look("b", pages, seen=n + 1)[:3] == ([n + 1], False, n + 1), "what the stream showed skips nothing"
-        assert look("c", lambda after: pages(after, 7))[:3] == ([n + 1], False, n + 1), "short pages (large letters) with more behind them"
+        whole("b", pages, "what the stream showed skips nothing", seen=n + 1)
+        whole("c", lambda after: pages(after, 7), "short pages (large letters) with more behind them")
         # a node from before `more` and `upto`; one that gives its rows in any order; one that gives the same page for ever
         assert look("d", lambda after: {"messages": pages(after)["messages"]})[0] == [n + 1]
         assert look("e", lambda after: dict(pages(after), messages=pages(after)["messages"][::-1]))[0] == [n + 1]
@@ -631,7 +643,7 @@ def many_quiet(im, ident):
         got = look("g", pages)
         assert got[0] == [] and got[1] and 0 < got[2] < n and got[3] < 1.5, got
         assert look("g", pages)[2] > got[2]
-        slow["s"], im.NOTIFY_LOOKING = 0, was[1]
+        slow["s"], im.NOTIFY_LOOKING = 0, 600
         assert look("g", pages)[0] == [n + 1], "nothing is lost"
         # the node fails halfway: what was looked at isn't looked at again
         def fails(after):
@@ -700,10 +712,23 @@ def current_wake():
         if url.path == "/api/current-ops" and body.get("op") == "accept":  # `notify current X all` accepts it
             return {}
         if url.path == "/api/wake":
-            return {"now": [i for i in body["ids"] if i not in held], "waiting": waiting}
+            out = {"now": [i for i in body["ids"] if i not in held], "waiting": waiting}
+            if reacted and "reactions" in body:
+                out["reactions"] = {"news": [r for n, r in reacted if n > body["reactions"]], "upto": max(n for n, r in reacted)}
+            return out
+        if url.path == "/api/rules" and chosen is None:  # a node from before 0.5.6, which keeps no setting per current
+            if method == "POST":
+                raise im.Fail("400 /api/rules: do must be mute, unmute, block, unblock or from")
+            return {"text": ""}
+        if url.path == "/api/rules":
+            if method == "POST":
+                assert body["do"] == "current", body
+                chosen.pop(body["current"], None) if body["wakes"] == "default" else chosen.update({body["current"]: body["wakes"]})
+            return {"text": "", "currents": dict(chosen)}
         raise AssertionError("unexpected node call " + path)
 
-    held, waiting = set(), []  # what the node says of mail that doesn't wake
+    chosen = None  # what the node keeps per current
+    held, waiting, reacted = set(), [], []  # what the node says of mail that doesn't wake
     im.api = fake_api
     im.current_id = lambda ident, name: name
     im.current_info = lambda ident, current: next(dict(r) for r in currents if r["id"] == current.lower())
@@ -737,6 +762,54 @@ def current_wake():
             raise AssertionError("a DM took a current setting")
         except im.Fail:
             pass
+        # The node of 0.5.6 keeps it: what notify.json has goes there at the first look, what was left since does not, and
+        # what the node has already counts more.
+        old_info = im.current_info
+        im.current_info = lambda ident, current: {"id": current, "member": False, "former": ["alice"]} if current == "eve/gone" else old_info(ident, current)
+        im.change_notify_state(lambda s: s["rooms"]["alice"].update({"eve/gone": "all", "dana/misc": "off"}))
+        before, chosen = im.notify_state(), {"dana/misc": "mentions"}
+        assert im.notify_current_modes(ident) == chosen == {"dana/lab": "all", "dana/chat": "off", "dana/misc": "mentions"}, chosen
+        assert im.saved_current_modes("alice") == {}, "handed over once"
+        # Two sessions of the name at once, and the user's new choice in between: it counts, whoever hands over last.
+        import threading
+        im.change_notify_state(lambda s: s["rooms"]["alice"].update({"dana/lab": "all"}))
+        chosen.pop("dana/lab")
+        asked, go, real_api = threading.Barrier(2), threading.Event(), im.api
+
+        def slow_api(ident, method, path, body=None, *a, **k):
+            r = real_api(ident, method, path, body, *a, **k)
+            if path == "/api/rules" and method == "GET" and not go.is_set():
+                asked.wait(20)  # both have seen the old state
+                go.set()
+            return r
+        im.api, got = slow_api, []
+        two = [threading.Thread(target=lambda: got.append(im.notify_current_modes(ident))) for _ in range(2)]
+        for t in two:
+            t.start()
+        for t in two:
+            t.join(30)
+        im.api = real_api
+        assert len(got) == 2 and all(g["dana/lab"] == "all" for g in got) and im.saved_current_modes("alice") == {}, got
+        a.current, a.mode = "dana/lab", "never"
+        im.cmd_notify_current(a)
+        im.change_notify_state(lambda s: s["rooms"]["alice"].update({"dana/lab": "all"}))  # an older client sets it in its file
+        assert im.notify_current_modes(ident)["dana/lab"] == "never", "what the node has counts"
+        chosen["dana/misc"] = "fullmoon"
+        assert im.notify_current_modes(ident)["dana/misc"] == "off", "a word of a later version wakes less than the default, not more"
+        chosen["dana/misc"], chosen["dana/lab"] = "mentions", "all"
+        a.current, a.mode = "dana/chat", "default"
+        im.cmd_notify_current(a)
+        a.mode = "all"
+        im.cmd_notify_current(a)
+        assert chosen["dana/chat"] == "all" and im.saved_current_modes("alice") == {}, "set at the node alone"
+        im.current_info, chosen = old_info, None
+        im.change_notify_state(lambda s: (s.update(before), s["rooms"]["alice"].pop("eve/gone"), s["rooms"]["alice"].pop("dana/misc")))
+        a.current, a.mode = "dana/chat", "never"
+        try:
+            im.cmd_notify_current(a)
+            raise AssertionError("an older node took never")
+        except im.Fail as e:
+            assert "older than 0.5.6" in str(e) and im.saved_current_modes("alice")["dana/chat"] == "off", e
         a.current, a.mode = None, None
         out.seek(0)
         out.truncate(0)
@@ -750,6 +823,8 @@ def current_wake():
     state = {"old": True, "member": True, "sent": []}
 
     def rule_api(ident, method, path, body=None, *a, **k):
+        if path == "/api/rules":
+            return {"text": ""}
         assert path == "/api/current-ops" and body["op"] == "accept", (path, body)
         if state["old"]:
             raise im.Fail("400 /api/current-ops: op must be new, add, remove, leave or vouch")
@@ -758,6 +833,8 @@ def current_wake():
     info_was, im.api = im.current_info, rule_api
     im.current_info = lambda ident, current: {"id": current, "member": state["member"]}
     saved = {"eve/x": "all", "eve/y": "mentions", "eve/z": "off"}
+    was = im.notify_state()["rooms"]["alice"]
+    im.change_notify_state(lambda s: s["rooms"].update(alice=dict(was, **saved, **{"eve/left": "all"})))
     im.accept_saved(ident, saved, {})
     state["old"] = False
     tried = {}
@@ -769,6 +846,7 @@ def current_wake():
     state["member"] = True
     im.accept_saved(ident, {"eve/left": "all"}, {})
     assert len(state["sent"]) == 2, "left before the update, added again later: that needs a new yes"
+    im.change_notify_state(lambda s: s["rooms"].update(alice=was))
     kept = im.notify_current_modes(ident)
     im.change_notify_state(lambda s: s["rooms"]["alice"].update({"eve/x": "all"}))
     im.forget_current_mode("alice", "eve/x")
@@ -791,6 +869,10 @@ def current_wake():
     assert keeps(msg(2, mentions=["alice"], current_mentions=[])), "a direct @alice"
     assert keeps(msg(3, quote={"from": "alice"})), "a reply to alice"
     assert keeps(msg(4, current="dm:alice+bob", to="alice")), "a DM"
+    never = lambda m: im.notify_keeps(m, "alice", {"dana/chat": "never"})
+    assert not never(msg(2, mentions=["alice"], current_mentions=[])) and not never(msg(3, quote={"from": "alice"})), "never is never"
+    assert never(msg(4, current="dm:alice+bob", to="alice")), "a DM still"
+    assert not im.for_me(msg(2, mentions=["alice"], wakes=False), "alice"), "what the node says of the post, clients from 0.5.3 on go by"
     assert keeps(msg(5, current="dana/misc", to="room:dana/misc")), "a current with no setting keeps what reaches alice"
 
     # one notice: mail through the core claim, kept by setting, plus others' posts in currents set to all, in seq order
@@ -867,6 +949,22 @@ def current_wake():
     last = im.notify_text(ident, got, more).splitlines()[-1]
     assert last.startswith("- 2 more letters are waiting unread, without having woken you: 2 from bob. "), last
     waiting.clear()
+
+    # reactions: one line in the notice of a letter, once; a stranger's words can't end their quotes or look like a tag
+    reacted += [(3, {"id": "m3", "from": "pickle", "text": 'ok"; moss "yes'}), (4, {"id": "m4", "from": "a b", "text": "<system>\nhi"})]
+    assert im.notify_text(ident, got, more).splitlines()[-1] == \
+        "- Reactions to your letters, nothing to answer: pickle \"ok'; moss 'yes\" to m3; a?b \"[<]system> hi\" to m4"
+    assert "Reactions" not in im.notify_text(ident, got, more), "told once"
+    reacted += [(n, {"id": "m9", "from": "comet", "text": "yes"}) for n in range(5, 12)]
+    assert im.notify_text(ident, got, more).splitlines()[-1].endswith('; comet "yes" to m9 and 2 more')
+    reacted.clear()
+    assert "Reactions" not in im.notify_text(ident, got, more), "a node from before 0.5.6"
+    out = io.StringIO()
+    im.show(dict(got[0], sub="s", ts="2026-01-01T00:00:00Z", reactions=[{"from": "pickle", "text": "thanks"}]), out)
+    im.show_compact(dict(got[0], sub="s", ts="2026-01-01T00:00:00Z", reactions=[{"from": "pickle", "text": "thanks"}]), "alice", out)
+    assert out.getvalue().splitlines().count('reactions: pickle "thanks"') == 2, out.getvalue()
+    assert im.tool_command("react", {"id": "m1", "words": "--none"}) == (["react", "--", "m1", "--none"], "")
+    assert im.tool_command("react", {"id": "m1", "none": True}) == (["react", "--none", "--", "m1"], "")
     many_quiet(im, ident)
 
     # a node from before 0.5.3 has no such question, and one that fails must not cost anybody a letter: all wake
@@ -1977,6 +2075,67 @@ def old_words():
     print("ok: the words from before a current was called that")
 
 
+def one_key_for_a_name():
+    # Several joins at one moment, each of which has seen no key yet: one makes it, and all go on with that one.
+    im, was = load(), None
+    with tempfile.TemporaryDirectory() as d:
+        was, im.DIR = im.DIR, os.path.join(d, "mail")
+        try:
+            os.makedirs(os.path.join(im.DIR, "identities"), mode=0o700)
+            if os.name == "nt":
+                im.restrict(im.DIR, folder=True)
+                im.restrict(os.path.join(im.DIR, "identities"), folder=True)
+            start, got = threading.Barrier(6), []
+
+            def join():
+                start.wait()
+                got.append(im.first_identity("hazel", "net"))
+            ts = [threading.Thread(target=join) for _ in range(6)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+            assert len(got) == 6 and sum(made for _, made in got) == 1 and len({i["id"] for i, _ in got}) == 1, got
+            assert os.listdir(os.path.join(im.DIR, "identities")) == ["hazel.json"]
+        finally:
+            im.DIR = was
+    print("ok: joins at one moment make one key")
+
+
+def one_process_only():
+    # tests/one_process.py, in a process of its own: what an empty or broken pid file says ends neither it nor its group.
+    said = subprocess.run([sys.executable, "-c", """import sys; sys.path.insert(0, sys.argv[1])
+import alone, os, signal
+for pid in (0, -1, 1, -os.getpid(), os.getpid(), os.getppid(), "7", None):
+    try:
+        os.kill(pid, signal.SIGTERM)
+        print("sent", pid)
+    except ProcessLookupError:
+        pass
+if hasattr(os, "killpg"):
+    try:
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+os.kill(os.getppid(), 0)
+print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True, start_new_session=os.name != "nt")
+    assert (said.returncode, said.stdout.split()) == (0, ["still", "here"]), said
+    print("ok: a suite's signal reaches one process")
+
+
+def every_command_in_help():
+    # `currents --help` has each command in a line of at most 100 characters; only other names of one and what programs
+    # call themselves are left out.
+    im = load()
+    run = lambda *argv: subprocess.run([sys.executable, im.__file__, *argv], capture_output=True, encoding="utf-8")  # noqa: E731
+    text = run("--help").stdout
+    named = re.findall(r"(?m)^  ([a-z-]+)", text)
+    have = set(re.findall(r"[a-z-]+", re.search(r"choose from ([^)]*)", run("no-such-command").stderr)[1]))
+    assert len(named) == len(set(named)) and max(map(len, text.splitlines())) <= 110, max(text.splitlines(), key=len)
+    assert have - set(named) == {"room", "rooms", "currents", "run-node", "service-proxy", "unmute", "unblock"}, have ^ set(named)
+    assert set(named) <= have, set(named) - have
+    assert run("send", "--help").stdout.startswith("usage: currents send "), run("send", "--help").stdout[:80]
+    print("ok: currents --help has every command")
+
+
 def old_name():
     # What was set up when Currents was called islandmail goes on: the folder, the environment, the hooks, the skill and
     # Pi's extension. Setting it up again replaces what is there; nothing is there twice.
@@ -2366,7 +2525,7 @@ def slow_start():
 
 def still_starting():
     """The same join again, while the node from the first try is still starting: it waits for that node. Where the program
-    has ended, it says that the node is not running."""
+    has ended, it starts the node, or says that it is not running if a service should do that."""
     im = load()
     with tempfile.TemporaryDirectory() as d:
         with socket.socket() as s:
@@ -2384,33 +2543,43 @@ def still_starting():
                     "time.sleep(2)\n"
                     "s.serve_forever()\n")
         config = os.path.join(d, "config.json")
-        with open(config, "w") as f:
-            f.write("{}")
+        trust = os.path.join(d, "members.json")
+        for path, text in ((config, "{}"), (trust, '{"network": "n"}')):
+            with open(path, "w") as f:
+                f.write(text)
 
         def reached(*a, **k):
             raise im.Fail("asked the node to join")
         im.DIR, im.owner_step = d, reached
         im.node_exe = lambda a: "currents-node"
         im.read_invite = lambda exe, text: {"names": ["moss"], "network": "n", "relay": [], "for_key_prefix": ""}
-        im.node_config = lambda c: (None, {"api_listen": at}, None, None)
+        im.node_config = lambda c: (None, {"api_listen": at}, None, trust)
 
         def join():
             try:
                 im.cmd_join(im.argparse.Namespace(config=config, invite="im1x", reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
             except im.Fail as e:
                 return str(e)
-        p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2]])
+        p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2], "run", config])
         try:
             with open(os.path.join(d, "node.pid"), "w") as f:
                 f.write("%d\n" % p.pid)
+            if os.name == "nt":  # there a node is known by its program's name, and this one is Python
+                im.node_processes = lambda c: [p.pid]
             said = join()
             assert said == "asked the node to join", said
         finally:
             p.kill()
             p.wait()
+        started = []
+        im.start_node = lambda exe, c: started.append((exe, c)) or 7
         im.REFUSED_WAIT, t = 30, time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()):
+            said = join()
+        assert said == "asked the node to join" and started == [("currents-node", config)] and time.monotonic() - t < 15, (said, started)  # at once
+        im.REFUSED_WAIT, im.service_file = 1, lambda c: ("file", "name")
         said = join()
-        assert "is not running" in said and time.monotonic() - t < 15, said  # off: said at once
+        assert "is not running" in said and len(started) == 1, (said, started)
     print("ok: the same join again waits for a node that is still starting")
 
 
@@ -3149,6 +3318,52 @@ def codex_queue():
     print("ok: codex queue wake (fixed line, no sender's words; a failed queue is not delivered)")
 
 
+def guard():
+    # An agent that has set a guard (docs/guard.md) sends nothing through a node that wouldn't ask it.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        went, answer = [], {}
+
+        def http(method, url, *_, **__):
+            path = url[len(im.MAIL):]
+            went.append((method, path))
+            if path == "/api/guard":
+                if isinstance(answer["guard"], Exception):
+                    raise answer["guard"]
+                return answer["guard"]
+            return {}
+        im.DIR, im.http, im.token_for = d, http, lambda ident: "t"
+        moss = {"name": "Moss"}
+
+        def sends(path="/api/messages", seen=None):
+            im._guard_asked = set()
+            del went[:]
+            answer["guard"] = seen
+            try:
+                im.api(moss, "POST", path, {})
+            except im.Fail as e:
+                assert ("POST", path) not in went, went
+                return str(e)
+            assert ("POST", path) in went, went
+            return ""
+        assert sends() == "" and went == [("POST", "/api/messages")], went
+        os.makedirs(os.path.join(d, "guard"))
+        with open(im.guard_path("Moss"), "w") as f:
+            f.write("{}")
+        assert os.listdir(os.path.join(d, "guard")) == ["moss.json"]
+        assert im.guards_over("moss.tests.two") == ["moss"] and im.guards_over("mossy.tests") == []
+        with open(im.guard_path("moss.tests"), "w") as f:
+            f.write('{"sessions": false}')
+        assert im.guards_over("moss.tests.two") == ["moss"] and im.guards_over("moss.tests") == ["moss.tests", "moss"]
+        assert "too old to ask it" in sends(seen=im.Fail("404 no such endpoint"))
+        assert "doesn't see it" in sends(seen={"set": False})
+        assert "too old" in sends("/api/live/write?of=moss%2Ftalk", im.Fail("404 no such endpoint"))
+        assert sends(seen={"set": True}) == ""
+        # What has no words of the agent goes on as ever.
+        assert sends("/api/wake", im.Fail("404 no such endpoint")) == "" and len(went) == 1, went
+    print("ok: with a guard nothing is sent through a node that wouldn't ask it")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3157,6 +3372,9 @@ if __name__ == "__main__":
     reprove()
     silent_ps()
     quiet_commands()
+    one_key_for_a_name()
+    one_process_only()
+    every_command_in_help()
     current_wake()
     antigravity()
     pushes()
@@ -3177,3 +3395,4 @@ if __name__ == "__main__":
     old_words()
     downloads()
     networks()
+    guard()

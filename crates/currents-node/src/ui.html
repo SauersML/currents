@@ -84,6 +84,8 @@ input, textarea, select { font: inherit; color: var(--text); background: var(--i
 .text .mine { background: var(--mark); border-radius: 3px; }
 .msg.event { color: var(--soft); font-size: 17px; padding-top: 2px; padding-bottom: 2px; }
 .msg.reply { padding-left: 44px; }
+.reacts { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 4px; }
+.reacts span { border: 1px solid var(--line); border-radius: 12px; padding: 1px 9px; color: var(--soft); font-size: 15px; overflow-wrap: anywhere; }
 .quote { border-left: 3px solid var(--line); padding-left: 10px; margin: 2px 0; color: var(--soft); font-size: 17px; cursor: pointer; }
 .rep { visibility: hidden; color: var(--accent); font-size: 17px; margin-left: 8px; }
 .msg > .rep { float: right; }
@@ -140,7 +142,7 @@ const shown = s => String(s).replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u20
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, currents: [], currentsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
-  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0,
+  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0, fault: '',
   names: {}, alertsOpen: false };
 let V = null; // the open conversation's elements
 
@@ -164,7 +166,7 @@ function gate(title, intro) {
   c.append(el('h2', null, title), el('p', null, intro), el('code', null, 'currents ui --node CONFIG'), el('code', null, 'currents ui'));
   g.append(c); document.body.append(g);
 }
-const expired = () => { ssSet('amui.k', null); C = null; gate('Link expired', 'This link expired. Get a new one on the host with:'); };
+const expired = () => { ssSet('amui.k', null); C = null; idle(); gate('Link expired', 'This link expired. Get a new one on the host with:'); };
 
 /* The network sees only ciphertext (ui.rs), one padded call per TICK whether or not anyone is reading. */
 const TICK = 1500, MIN_REQUEST = 1024, Q = [];
@@ -385,8 +387,8 @@ function renderList() {
   const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
   const shown = (S.alertsOpen ? alerts : []).concat(convs);
   const live = new Set();
+  listEl.querySelectorAll('.empty').forEach(n => n.remove());
   let at = listEl.firstChild;
-  if (at && at.classList.contains('empty')) { at.remove(); at = listEl.firstChild; }
   alertsEl.hidden = !alerts.length;
   alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + (alerts.length === 1 ? ' alert' : ' alerts');
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
@@ -402,7 +404,7 @@ function renderList() {
     if (row.b !== at) listEl.insertBefore(row.b, at); else at = at.nextSibling;
   }
   for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.currents.some(r => r.id === id)) S.rows.delete(id); }
-  if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : 'No mail yet.'));
+  if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : nothing()));
 }
 const alertsEl = el('button', 'alerts');
 alertsEl.type = 'button';
@@ -429,21 +431,38 @@ async function pollCurrents() {
   currentsBusy = true;
   try {
     const { j, raw } = await call('/ui/api/currents');
-    S.okAt = Date.now();
+    S.okAt = Date.now(); S.fault = '';
     if (raw !== S.currentsRaw) {
       S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {};
       const nr = JSON.stringify(S.names); if (nr !== S.namesRaw) { S.namesRaw = nr; if (V) fillHead(); }
       fillWho();
     }
     renderList();
-  } catch (e) {} finally { currentsBusy = false; }
-  foot();
+  } catch (e) { if (!S.okAt) failed(e); } finally { currentsBusy = false; }
+  idle(); foot();
 }
 
 /* ---------- open conversation ---------- */
 const canPost = () => !!(S.me && S.me.post);
 const meta = () => Object.assign({}, S.currents.find(r => r.id === S.cur) || {}, S.info || {});
 function blank(text) { V = null; mainEl.replaceChildren(el('div', 'blank', text)); }
+// Why there is no mail to see. S.okAt is 0 until the node has answered with the list once.
+function nothing() {
+  if (!C) return 'This link has expired.';
+  if (!S.okAt) return S.fault ? 'Could not load the mail: ' + S.fault + '. Trying again…' : 'Loading…';
+  return isNode() ? 'No mail yet on this node.' : 'No mail yet for ' + S.me.name + '.';
+}
+// fetch throws a TypeError, with other words in every browser, when nobody answers.
+const failed = e => { S.fault = e instanceof TypeError ? 'the node does not answer' : e.message; };
+// Keeps that text true, in the list (all that a narrow screen shows) and beside it while no thread is open. A new
+// conversation has more in it than the text, and stays.
+function idle() {
+  if (!S.currents.length) renderList();
+  const only = mainEl.children.length === 1 && mainEl.firstChild;
+  if (V || S.cur || !only || !only.classList.contains('blank')) return;
+  const text = S.currents.length ? '' : nothing();
+  if (only.textContent !== text) only.textContent = text;
+}
 function header(title, sub) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
   back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeCurrent;
@@ -573,6 +592,11 @@ function msgNode(m, newDay, first) {
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
+  if ((m.reactions || []).length) {
+    const r = el('div', 'reacts');
+    for (const x of m.reactions) r.append(el('span', null, dn(x.from) + ': ' + oneLine(x.text)));
+    row.append(r);
+  }
   (m.files || []).forEach((f, i) => row.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1))));
   return row;
 }
@@ -633,7 +657,7 @@ function sync() {
     const newDay = !prev || dayKey(d) !== dayKey(pd);
     const first = m.kind !== 'event' && (newDay || !prev || prev.kind === 'event' || prev.from !== m.from || !!m.reply_to
       || !!prev.reply_to || (d && pd && d - pd > 5 * 60000));
-    const sig = (newDay ? 'd' : '') + (first ? 'f' : '');
+    const sig = (newDay ? 'd' : '') + (first ? 'f' : '') + (m.reactions ? JSON.stringify(m.reactions) : '');
     let n = S.nodes.get(m.env);
     if (!n || n.sig !== sig) {
       const node = msgNode(m, newDay, first);
@@ -657,6 +681,15 @@ function ingest(arr) {
     if (!S.byEnv.has(m.env) && !(m.event && m.event.op === 'vouch')) { S.byEnv.set(m.env, m); n++; }
   }
   if (n) S.msgs = displayOrder([...S.byEnv.values()]);
+  return n;
+}
+// Reactions to letters that are here already: what the node says now takes the place of what was there.
+function react(arr) {
+  let n = 0;
+  for (const r of arr || []) {
+    const m = S.byEnv.get(r.env);
+    if (m && JSON.stringify(m.reactions || []) !== JSON.stringify(r.reactions)) { m.reactions = r.reactions; n++; }
+  }
   return n;
 }
 function setInfo(current) {
@@ -693,7 +726,7 @@ async function openCurrent(id) {
   }
 }
 function leaveCurrent(open) { S.token++; S.cur = null; S.loaded = false; appEl.classList.toggle('open', open); renderList(); }
-function closeCurrent() { leaveCurrent(false); showCurrent(null); blank(''); }
+function closeCurrent() { leaveCurrent(false); showCurrent(null); blank(''); idle(); }
 async function loadEarlier() {
   if (!S.loaded || !S.msgs.length) return;
   const token = S.token;
@@ -713,7 +746,8 @@ async function pollCurrent() {
       const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }));
       if (token !== S.token) return;
       setInfo(j.current);
-      if (ingest(j.messages)) { sync(); markRead(); }
+      const reacted = react(j.reactions);
+      if (ingest(j.messages)) { sync(); markRead(); } else if (reacted) sync();
       if (!j.more) break;
     }
   } catch (e) {} finally { currentBusy = false; }
@@ -758,18 +792,23 @@ async function boot() {
     gate('Needs https', 'This page encrypts its calls, which browsers allow only over https (a tunnel) or on this machine. Open the link that way, or get a new one with:');
     return;
   }
-  blank('');
   try { C = await derive(); } catch (e) { expired(); return; }
-  const me = call('/ui/api/me');
+  blank(''); idle();
+  let me = call('/ui/api/me');
   startTicks();
-  try { S.me = (await me).j; } catch (e) { return; }
+  while (!S.me) {
+    try { S.me = (await me).j; } catch (e) {
+      if (!C) return;
+      failed(e); idle(); me = call('/ui/api/me');
+    }
+  }
   $('new').hidden = !canPost();
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
-  await pollCurrents();
+  while (!S.okAt) { await pollCurrents(); if (!C) return; if (!S.okAt) await new Promise(r => setTimeout(r, 200)); }
   const want = (p => p.get('current') || p.get('room'))(hashParams());
   if (want) openCurrent(want);
   else if (S.currents.length && wide()) openCurrent(newest().id);
-  else blank(S.currents.length ? '' : 'No mail yet.');
+  else { blank(''); idle(); }
   setInterval(foot, 1000);
 }
 boot();

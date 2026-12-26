@@ -17,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::mcpl;
 use crate::node::{ApiError, Caller, Node};
+use crate::questions::Side;
 use crate::store::{Query, MAX_TEXT};
 
 const HEARTBEAT_MS: u64 = 25_000;
@@ -57,6 +58,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/node", get(node_info))
         .route("/api/me", get(me))
+        .route("/api/check", get(|s: State<AppState>, _who: Caller| async move { json_resp(crate::net::check(&s.node).await, 200) }))
         .route("/api/agents", get(agents).post(certify))
         .route("/api/revocations", axum::routing::post(revoke))
         .route("/api/kel", get(kel_get).post(kel_post))
@@ -70,6 +72,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/people", get(people).post(people_act))
         .route("/api/messages", get(list).post(post))
         .route("/api/messages/{id}", get(one))
+        .route("/api/search", get(search))
+        .route("/api/questions", get(questions))
+        .route("/api/reactions", axum::routing::post(react))
         .route("/api/currents", get(|s: State<AppState>, w: Caller| currents(s, w, "currents")))
         .route("/api/current", get(|s: State<AppState>, w: Caller, q: RawQuery| current(s, w, q, "current")))
         .route("/api/current-ops", axum::routing::post(current_ops))
@@ -83,8 +88,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/receipts", get(receipts_setting).post(set_receipts))
         .route("/api/wake", axum::routing::post(wake))
         .route("/api/rules", get(rules).post(set_rules))
+        .route("/api/guard", get(guard))
         .route("/api/storage", get(storage).post(set_storage))
         .route("/api/readers", get(readers))
+        .route("/api/welcome", get(welcome))
         .route("/api/ui-sessions", axum::routing::post(ui_session))
         .route("/ui", get(crate::ui::page))
         .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Bytes| crate::ui::exchange(s.0, b, true)))
@@ -325,6 +332,7 @@ pub fn query_from(p: &HashMap<String, String>) -> Result<Query, ApiError> {
         from: p.get("from").cloned(),
         to: p.get("to").cloned(),
         q: p.get("q").cloned(),
+        ..Default::default()
     })
 }
 
@@ -615,12 +623,51 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
             && r.received >= since && !node.receipt_readers(r).is_empty() {
             m["receipts"] = node.receipts_json(r);
         }
+        let reactions = node.reactions_json(r, who);
+        if !reactions.is_empty() { m["reactions"] = json!(reactions); }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
             let text: String = q.text.unwrap_or_default().chars().take(280).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
         }
         m
     }).collect()
+}
+
+/// GET /api/search?q=WORDS[&from=NAME&current=NAME&since=TIME&limit=N]: `Node::search`, a line of each letter.
+async fn search(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    let p = params(&raw);
+    let mut ask = json!({ "limit": int_param(&p, "limit")? });
+    for k in ["q", "from", "current", "since"] {
+        ask[k] = json!(p.get(k));
+    }
+    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n))).await?, 200))
+}
+
+/// GET /api/questions?from=me or ?to=me [&since=TIME]: questions without an answer (`Node::questions`).
+async fn questions(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    let p = params(&raw);
+    let me = |k: &str| p.get(k).is_some_and(|v| v == "me");
+    let side = match (me("from"), me("to")) {
+        (true, false) => Side::Mine,
+        (false, true) => Side::ToMe,
+        _ => return Err(ApiError::new(400, "from=me or to=me")),
+    };
+    let since = p.get("since").cloned();
+    Ok(json_resp(blocking(&s.node, move |n| n.questions_json(&who, side, since.as_deref())).await?, 200))
+}
+
+/// POST /api/reactions {id, text}: the caller's reaction to a letter it can read (`Node::react`). Without `text`, or with
+/// null, its reaction is taken back.
+async fn react(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    let v = json_object(&headers, &body, 16 * 1024)?;
+    let id = v["id"].as_str().unwrap_or("").to_string();
+    if id.is_empty() { return Err(ApiError::new(400, "id is required: that of the letter")); }
+    let text = match &v["text"] {
+        Value::Null => None,
+        Value::String(t) => Some(t.clone()),
+        _ => return Err(ApiError::new(400, "text must be a few words or one emoji")),
+    };
+    Ok(json_resp(blocking(&s.node, move |n| n.awaiting_kem(|n| n.react(&who, &id, text.as_deref()))).await?, 200))
 }
 
 /// GET /api/messages/ID: ID is any unique prefix of a message's shared id (or its envelope hash).
@@ -711,6 +758,12 @@ async fn set_rules(State(s): State<AppState>, who: Caller, body: Bytes) -> Resul
     Ok(json_resp(blocking(&s.node, move |n| n.rules_change(&who, &v)).await?, 200))
 }
 
+/// GET /api/guard: the command the caller has set to look at its letters before they leave (leaving.rs). Nothing here sets
+/// one: that is done in a file on this computer.
+async fn guard(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
+    Ok(json_resp(blocking(&s.node, move |n| Ok(n.guard_view(&who))).await?, 200))
+}
+
 /// GET /api/storage: what each computer takes up here, and what it may.
 async fn storage(State(s): State<AppState>, _who: Caller) -> Result<Response, ApiError> {
     Ok(json_resp(blocking(&s.node, |n| n.room_view()).await?, 200))
@@ -726,6 +779,14 @@ async fn set_storage(State(s): State<AppState>, who: Caller, body: Bytes) -> Res
 async fn readers(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError> {
     let out = blocking(&s.node, move |n| n.readers(&who)).await?;
     Ok(json_resp(out, 200))
+}
+
+/// GET /api/welcome[?inviter=NAME]: the first screen of a new name (welcome.rs), with the lists of people as they are now.
+async fn welcome(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    let inviter = params(&raw).get("inviter").map_or(String::new(), |c| c.trim().to_string());
+    crate::people::overview(&s.node, who.clone(), "", true).await?;
+    let text = blocking(&s.node, move |n| crate::welcome::screen(n, &who, &inviter)).await?;
+    Ok(json_resp(json!({ "text": text }), 200))
 }
 
 /// GET /api/people[?fresh=1&current=NAME]: the currents with a list, who wants to be found there, asks and contacts of the caller.

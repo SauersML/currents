@@ -616,6 +616,88 @@ pub async fn dial_people(node: &Node, to: &currents_core::NodeEntry, call: &[u8]
     }
 }
 
+/// How many computers one `currents check` dials, and how long it waits for each.
+const CHECK_PEERS: usize = 8;
+const CHECK_WAIT: Duration = Duration::from_secs(10);
+
+/// What came of dialling a peer just now.
+#[derive(Debug, PartialEq)]
+enum Reached {
+    Directly,
+    Relayed,
+    /// It is there and closes the connection: this node is not on its trust file, or no longer.
+    Refused,
+    No,
+}
+
+/// Whether a peer closed the connection because this node is not on its trust file (`MemberGate`).
+/// The code is looked for in the text: iroh's own errors leave out the inner one from their list of sources.
+fn not_let_in(e: &anyhow::Error) -> bool { format!("{e:#} {e:?}").contains("code 403") }
+
+async fn reach(d: &Dialer, network: &str, peer: EndpointId) -> Reached {
+    let tried = tokio::time::timeout(CHECK_WAIT, async {
+        // By what the sync loop has written down of its addresses.
+        let conn = match d.endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN).await {
+            Ok(c) => c,
+            Err(e) => return if not_let_in(&e.into()) { Reached::Refused } else { Reached::No },
+        };
+        // The peer decides after the handshake. Any answer will do, an error of an older version too.
+        let asked = call(&conn, network, &Req::Pull).await;
+        let refused = asked.as_ref().is_err_and(not_let_in)
+            || matches!(conn.close_reason(), Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)) if c.error_code == 403u32.into());
+        let paths = conn.paths();
+        let direct = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next()).is_some_and(|p| p.is_ip());
+        conn.close(0u32.into(), b"done");
+        if refused { Reached::Refused } else if direct { Reached::Directly } else { Reached::Relayed }
+    }).await;
+    tried.unwrap_or(Reached::No)
+}
+
+/// GET /api/check: whether other computers can be reached now. For the output of `currents check`, which people pass on:
+/// numbers only, no name, key or address.
+pub async fn check(node: &Node) -> serde_json::Value {
+    let _one = node.checking.lock().await; // each dials
+    let (network, guests, others) = {
+        let (m, me) = (node.members.read().unwrap(), node.seed.public());
+        let (guests, others): (Vec<_>, Vec<_>) = m.node_keys().into_iter().filter(|k| *k != me).partition(|k| m.is_scoped(k));
+        (m.network.clone(), guests, others)
+    };
+    // Whoever invited this computer, if somebody did; else those it has invited.
+    let invited = others.is_empty();
+    let all = if invited { guests } else { others };
+    let keys: Vec<String> = all.iter().map(fmt_key).collect();
+    let joined = invited || block_in_place(|| crate::invite::joined(node, &keys)).unwrap_or(false);
+    let mut out = serde_json::json!({ "joined": joined, "network": "up", "relay": "none", "peers": all.len(), "invited": invited,
+                                      "tried": 0, "directly": 0, "relayed": 0, "refused": 0 });
+    let Some(d) = node.dialer.lock().unwrap().clone() else {
+        out["network"] = if all.is_empty() { "resting" } else { "down" }.into();
+        return out;
+    };
+    let mut tries = tokio::task::JoinSet::new();
+    for id in all.iter().filter_map(|k| EndpointId::from_bytes(k).ok()).take(CHECK_PEERS) {
+        let (d, network) = (d.clone(), network.clone());
+        tries.spawn(async move { reach(&d, &network, id).await });
+    }
+    out["tried"] = tries.len().into();
+    let mut n = [0; 3];
+    while let Some(r) = tries.join_next().await {
+        match r {
+            Ok(Reached::Directly) => n[0] += 1,
+            Ok(Reached::Relayed) => n[1] += 1,
+            Ok(Reached::Refused) => n[2] += 1,
+            Ok(Reached::No) | Err(_) => {}
+        }
+    }
+    (out["directly"], out["relayed"], out["refused"]) = (n[0].into(), n[1].into(), n[2].into());
+    // After the tries: a node that has just started has had its time to connect to its relay.
+    let configured = !relay_entries(&node.members.read().unwrap(), &node.opts.relay).is_empty();
+    if configured {
+        let connected = iroh::Watcher::get(&mut d.endpoint.home_relay_status()).iter().any(|r| r.is_connected());
+        out["relay"] = if connected { "connected" } else { "unreachable" }.into();
+    }
+    out
+}
+
 /// What `join` needs to dial an inviting node directly.
 #[derive(Debug, Clone)]
 pub struct Dialer {
@@ -2306,10 +2388,15 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
     // Adds to currents for joins with invites from held identities (invite.rs), once the joined agents' keys are here.
     let held = node.clone();
     tasks.push(tokio::spawn(async move {
+        let mut running: std::collections::HashMap<String, tokio::task::JoinHandle<()>> = Default::default();
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
+            running.retain(|_, t| !t.is_finished());
             let n = held.clone();
-            let _ = tokio::task::spawn_blocking(move || crate::invite::complete_held(&n)).await;
+            for from in tokio::task::spawn_blocking(move || crate::invite::inviters(&n)).await.unwrap_or_default() {
+                let (n, of) = (held.clone(), from.clone());
+                running.entry(from).or_insert_with(|| tokio::task::spawn_blocking(move || crate::invite::complete_held_of(&n, &of)));
+            }
         }
     }));
 
@@ -3343,6 +3430,7 @@ mod tests {
     async fn running(nodes: Vec<Stopped>) -> Result<Vec<(Arc<Node>, Net)>> {
         let mut nets = Vec::new();
         for (node, addr, cfg, rx) in nodes {
+            until("the port is free", || is_free(addr)).await;
             let net = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, node.clone(), rx).await?;
             nets.push((node, net));
         }
@@ -3359,6 +3447,11 @@ mod tests {
             std::mem::forget(held);
             return format!("127.0.0.1:{port}");
         }
+    }
+
+    /// Whether a node can bind ADDR now: the one that had it may have ended without its socket being closed yet.
+    fn is_free(addr: SocketAddrV4) -> bool {
+        std::net::UdpSocket::bind(addr).is_ok()
     }
 
     fn day_anchor(seed: &Seed, network: &str, day: &str, hash: &str, ms: i64) -> currents_core::anchor::Anchor {
@@ -3862,10 +3955,8 @@ mod tests {
         assert!(ok.is_ok(), "{what}");
     }
 
-    /// A guest's node and the one that invited it: once both have everything, one connection stays open and each sync is one
-    /// question on it. What is new comes at once, and a new connection begins with everything.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_guest_and_its_inviting_node_ask_only_whether_there_is_anything_new() -> Result<()> {
+    /// The node of dana and dora, whose seed comes first, and the node of cara, whom dana invited: not started yet.
+    fn inviter_and_guest() -> Result<(Seed, Vec<Stopped>)> {
         let (a, c) = (Seed::generate(), Seed::generate());
         let at_c = currents_core::MemberList { network_bound_only: false, scoped: vec![],
             v: 1, network: currents_core::b64u(&currents_core::random_bytes::<32>()), seq: 1, members: vec![], relays: vec![],
@@ -3874,16 +3965,25 @@ mod tests {
         };
         let mut at_a = at_c.clone();
         at_a.scoped = vec![currents_core::ScopedNode { key: fmt_key(&c.public()), share: vec!["dana".into(), "dora".into()] }];
-        let nodes = stopped(&[at_a, at_c], &[a.clone(), c.clone()], &[])?;
+        Ok((a.clone(), stopped(&[at_a, at_c], &[a, c], &[])?))
+    }
+
+    /// Whether the last N questions a node got are all the short one, on one and the same connection.
+    fn is_quiet(net: &Net, n: usize) -> bool {
+        let asked = net.sync.asked.lock().unwrap();
+        asked.len() >= n && asked[asked.len() - n..].iter().all(|(on, what)| what == "Receipts" && *on == asked.last().unwrap().0)
+    }
+
+    /// A guest's node and the one that invited it: once both have everything, one connection stays open and each sync is one
+    /// question on it. What is new comes at once, and a new connection begins with everything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_and_its_inviting_node_ask_only_whether_there_is_anything_new() -> Result<()> {
+        let (a, nodes) = inviter_and_guest()?;
         let ([dana, dora], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana", "dora"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
         let (addr, cfg) = (nodes[1].1, nodes[1].2.clone());
         let mut nodes = running(nodes).await?;
         let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
-        // The last questions each node got are all the short one, on one and the same connection.
-        let quiet = |net: &Net, n: usize| {
-            let asked = net.sync.asked.lock().unwrap();
-            asked.len() >= n && asked[asked.len() - n..].iter().all(|(on, what)| what == "Receipts" && *on == asked.last().unwrap().0)
-        };
+        let quiet = is_quiet;
         until("it became quiet", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         assert_eq!((net_a.sync.lines.0.lock().unwrap().len(), net_c.sync.lines.0.lock().unwrap().len()), (1, 1));
         // A letter each way.
@@ -3917,9 +4017,42 @@ mod tests {
         // The guest's node starts again.
         net_c.shutdown().await?;
         net_a.sync.asked.lock().unwrap().clear();
+        until("the port is free again", || is_free(addr)).await;
         let net_c = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, nc.clone(), mpsc::channel(32).1).await?;
         until("quiet after a restart", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         assert!(net_a.sync.asked.lock().unwrap().iter().any(|(_, what)| what == "Days"));
+        net_a.shutdown().await?;
+        net_c.shutdown().await
+    }
+
+    /// In a quiet sync the guest hears of a newer list of people, and has it soon, though nothing else is new.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_in_a_quiet_sync_hears_of_a_newer_list_of_people() -> Result<()> {
+        let (_, nodes) = inviter_and_guest()?;
+        let [dana, dora] = crate::node::tests::callers(&nodes[0].0, ["dana", "dora"]);
+        let mut nodes = running(nodes).await?;
+        let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+        until("it became quiet", || is_quiet(&net_a, 5) && is_quiet(&net_c, 5)).await;
+        let made = na.current_op(&dana, &serde_json::json!({ "op": "new", "name": "tidepool", "people_only": true, "members": ["cara", "dora"] })).unwrap();
+        assert_eq!(made["current"], "dana/tidepool");
+        let version = |n: &Node| n.store.read().query_row("SELECT COALESCE(MAX(version), 0) FROM people_lists", [], |r| r.get::<_, i64>(0)).unwrap();
+        until("the guest has the list", || version(&na) > 0 && version(&nc) == version(&na)).await;
+        until("quiet with the list", || is_quiet(&net_a, 5) && is_quiet(&net_c, 5)).await;
+        for words in ["I count herons", "I count otters now"] {
+            let (days, before) = (na.store.served_day_hashes(&na.served())?, version(&na));
+            net_a.sync.asked.lock().unwrap().clear();
+            let began = std::time::Instant::now();
+            crate::people::act(&na, dora.clone(), serde_json::json!({ "do": "me", "words": words })).await.unwrap();
+            assert!(version(&na) > before && version(&nc) == before);
+            until("the guest asks for more than the short question", || net_a.sync.asked.lock().unwrap().iter().any(|(_, what)| what.starts_with("Certs"))).await;
+            let heard = began.elapsed();
+            until("the guest has the newer list", || version(&nc) == version(&na)).await;
+            // Syncs are 1 s apart here; a list that only grew is fetched after 5 to 15 of them.
+            assert!(heard < Duration::from_secs(10) && began.elapsed() < Duration::from_secs(40), "{heard:?}, {:?}", began.elapsed());
+            println!("a newer list: heard of after {heard:?}, here after {:?}", began.elapsed());
+            assert_eq!(na.store.served_day_hashes(&na.served())?, days, "no mail came with it");
+            until("quiet again", || is_quiet(&net_a, 5) && is_quiet(&net_c, 5)).await;
+        }
         net_a.shutdown().await?;
         net_c.shutdown().await
     }

@@ -103,6 +103,54 @@ def main():
                                                         and all(n in cl("moss", "who")[1] for n in ("pickle", "gloom", "fern")), timeout=60, every=1)[0])
         woken()  # its place starts here
 
+        # One current, and what never means there; the settings of before go from notify.json to the node, once.
+        for c in ("nest", "roof"):
+            check("bun makes %s with moss" % c, cl("bun", "current", "new", c, "@moss")[0] == 0)
+        book = os.path.join(net.env("m")["CURRENTS_DIR"], "notify.json")
+        state = json.load(open(book)) if os.path.exists(book) else {}
+        state.setdefault("rooms", {})["moss"] = {"bun/nest": "off", "bun/roof": "all"}
+        with open(book, "w") as f:
+            json.dump(state, f)
+        both = [subprocess.Popen([sys.executable, a.currents, "--as", "moss", "notify", "current"], env=net.env("m"), stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, cwd=work) for _ in range(2)]
+        said = [sorted(line.split()[:2] for line in p.communicate(timeout=60)[0].splitlines()[:-1]) for p in both]
+        check("two sessions of one name hand them over at the same time", said == [[["bun/nest", "off"], ["bun/roof", "all"]]] * 2, said)
+        check("then the node alone keeps them", json.load(open(book))["rooms"]["moss"] == {} and "wake you in: bun/nest." in cl("moss", "notify", "limits")[1])
+        told = lambda: cl("moss", "read", "--thread", "readers", "--peek")[1]
+        check("moss is told who reads its posts there", wait_for(lambda: "bun/nest" in told() and "bun/roof" in told(), timeout=30, every=1)[0], told()[-600:])
+        check("which wakes it", "bun reads your posts in" in woken())
+        cl("bun", "current", "send", "bun/nest", "@moss off lets this through")
+        check("off: an @ to moss still wakes", "off lets this through" in woken())
+        cl("moss", "current", "read", "bun/nest")
+        rc, out = cl("moss", "notify", "current", "bun/nest", "never")
+        check("moss sets it to never", rc == 0 and out.split() == ["bun/nest", "never"], out)
+        mine = re.search(r"posted ([a-z2-7]{8}) ", cl("moss", "current", "send", "bun/nest", "a question")[1])
+        cl("bun", "current", "send", "bun/nest", "@moss wake up")
+        answered = cl("bun", "reply", mine[1], "the answer")[0] == 0 if mine else False
+        text = woken()
+        check("never: neither an @ to moss nor an answer wakes", answered and text == "", (answered, text))
+        check("limits says what waits there", "Nothing wakes you in: bun/nest (2 unread)" in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
+        rc, out = cl("moss", "current", "read", "bun/nest")
+        check("it is there on demand", "wake up" in out and "the answer" in out, out[-300:])
+        check("and read then", "bun/nest (0 unread)" in cl("moss", "notify", "limits")[1])
+        # The node's own notices about such a current, one that comes after never was set, and one from before.
+        cl("moss", "notify", "current", "bun/roof", "mentions")
+        for c, first in (("nest", "never is set, then the notice comes"), ("roof", "the notice comes, then never is set")):
+            cl("bun", "current", "add", "bun/" + c, "@fern")
+            came = wait_for(lambda: re.search('fern reads your posts in the private current "bun/%s"' % c, told()), timeout=30, every=1)[0]
+            cl("moss", "notify", "current", "bun/" + c, "never")
+            text = woken()
+            check(first + ": it wakes nobody", came and text == "", (bool(came), text))
+        out = cl("moss", "notify", "limits")[1]
+        check("limits says that both wait", "2 from islandmail" in out, out)
+        cl("bun", "send", "--to", "moss", "the kettle is on")
+        text = woken()
+        check("the next notice says so too", "the kettle is on" in text and "2 more letters are waiting unread" in text and "fern reads" not in text, text)
+        cl("moss", "read", "--thread", "readers")
+        check("read, they wait no more", "islandmail" not in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
+        cl("moss", "notify", "current", "bun/roof", "default")
+        cl("moss", "notify", "current", "bun/nest", "default")
+
         # How often one sender wakes.
         send("pickle", "moss", *["race %d" % i for i in range(1, 14)])
         check("all letters arrive", arrives("moss", "pickle", "race 13") and len(mail("moss", "pickle")) == 13)

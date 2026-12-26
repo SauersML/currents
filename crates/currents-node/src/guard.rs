@@ -25,7 +25,7 @@ use currents_core::{now_millis, ts_from_millis, Agent, MemberList, Mode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::node::{ApiError, Caller, Deferred, Node, MAX_BLOB};
+use crate::node::{shown_name, ApiError, Caller, Deferred, Node, MAX_BLOB};
 use crate::store::{Row, Store, NAMING};
 
 const HOUR_MS: i64 = 3_600_000;
@@ -311,6 +311,12 @@ impl Store {
         Ok(rows.into_iter().filter(|(_, what)| covers(what, &sender, node)).map(|(agent, _)| agent).collect())
     }
 
+    /// Whether AGENT has muted this sender.
+    pub(crate) fn mutes(&self, agent: &str, sender: &str, node: &str) -> Result<bool> {
+        let sender = norm(sender);
+        Ok(rules(&self.read(), &norm(agent), now_millis())?.iter().any(|r| r.0 == "mute" && covers(&r.1, &sender, node)))
+    }
+
     pub(crate) fn set_rule(&self, agent: &str, kind: &str, what: &str, until: i64) -> Result<()> {
         self.conn().execute("INSERT OR REPLACE INTO guard_rules (agent, kind, what, until, at) VALUES (?, ?, ?, ?, ?)",
                             params![agent, kind, what, until, now_millis()])?;
@@ -324,12 +330,24 @@ impl Store {
     /// `agent` was shown these rows: they no longer count as waiting.
     pub(crate) fn held_read(&self, agent: &str, rows: &[Row]) -> Result<()> {
         let agent = norm(agent);
+        for r in rows.iter().filter(|r| r.sender_sub == currents_core::wire::NOTICE_SUB) {
+            if self.read().prepare_cached("SELECT 1 FROM notice_about WHERE id = ? AND told = 0")?.exists([r.id])? {
+                self.conn().execute("UPDATE notice_about SET told = 1 WHERE id = ?", [r.id])?;
+            }
+        }
         if !self.read().prepare_cached("SELECT 1 FROM guard_wakes WHERE agent = ? AND wakes = 0 AND told = 0")?.exists([&agent])? {
             return Ok(());
         }
         let ids = serde_json::to_string(&rows.iter().map(|r| r.id).collect::<Vec<_>>())?;
         self.conn().execute("UPDATE guard_wakes SET told = 1 WHERE agent = ? AND wakes = 0 AND told = 0
                              AND id IN (SELECT value FROM json_each(?))", params![agent, ids])?;
+        Ok(())
+    }
+
+    /// ROW is not brought to AGENT by itself, because another of its computers may have shown it: it counts as waiting, unread.
+    pub(crate) fn waits_unread(&self, agent: &str, row: &Row) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO guard_wakes (agent, id, sender, node, at, wakes, why, until, stranger) VALUES (?, ?, ?, ?, ?, 0, ?, 0, 0)",
+                            params![norm(agent), row.id, norm(&row.sender), row.writer, now_millis(), "from before this computer was yours, perhaps read elsewhere"])?;
         Ok(())
     }
 
@@ -439,6 +457,7 @@ impl Node {
         for ((r, may), since) in rows.iter().zip(taking_part).zip(since) {
             // No rule and no limit holds for the node's own notices.
             if !may || (r.writer == me && r.sender_sub == currents_core::wire::NOTICE_SUB) {
+                if may { tx.prepare_cached("UPDATE notice_about SET told = 1 WHERE id = ? AND told = 0")?.execute([r.id])?; }
                 out.push(may);
                 continue;
             }
@@ -465,6 +484,12 @@ impl Node {
         }
         tx.commit()?;
         Ok(out)
+    }
+
+    /// Whether AGENT has muted a letter's writer.
+    pub(crate) fn muted(&self, agent: &str) -> Result<impl Fn(&Row) -> bool> {
+        let rules = rules(&self.store.read(), &norm(agent), now_millis())?;
+        Ok(move |r: &Row| rules.iter().any(|(kind, what, ..)| kind == "mute" && covers(what, &norm(&r.sender), &r.writer)))
     }
 
     /// What the agent's own rules say. None: nothing, so the limits decide.
@@ -525,11 +550,33 @@ impl Node {
         }
         let wakes = self.let_wake(who, &rows)?;
         let now: Vec<i64> = rows.iter().zip(wakes).filter(|(_, w)| *w).map(|(r, _)| r.id).collect();
-        Ok(json!({ "now": now, "waiting": self.waiting_json(&who.name)? }))
+        let mut out = json!({ "now": now, "waiting": self.waiting_json(&who.name)? });
+        // What the notice says besides: reactions since the last one that did.
+        if let Some(after) = body["reactions"].as_i64().filter(|n| *n >= 0) {
+            out["reactions"] = self.reaction_news(who, after)?;
+        }
+        Ok(out)
+    }
+
+    /// `Store::waiting`, and the node's own notices about currents the agent set to never.
+    fn waiting_for(&self, agent: &str) -> Result<Vec<(String, String, String, i64)>> {
+        let mut all = self.store.waiting(agent)?;
+        let held = self.notices_held(agent)?;
+        if held > 0 { all.push((currents_core::wire::NOTICE_SENDER.into(), fmt_key(&self.me()), "about a current you set to never".into(), held)); }
+        Ok(all)
+    }
+
+    /// (how many, the line on them) of the letters that wait for `agent` without having woken it, the muted ones left out, as
+    /// the client's notices say it. For a host over MCPL.
+    pub(crate) fn waiting_line(&self, agent: &str) -> Result<Option<(i64, String)>> {
+        let all: Vec<_> = self.waiting_for(agent)?.into_iter().filter(|w| w.2 != "muted").map(|w| (shown_name(&w.0), w.1, w.2, w.3)).collect();
+        let n: i64 = all.iter().map(|w| w.3).sum();
+        Ok((n > 0).then(|| (n, format!("- {n} more letter{} waiting unread, without having woken you: {}. Why, and how to change it: the tool wake_in, \
+            without a current", if n == 1 { " is" } else { "s are" }, listed(&all)))))
     }
 
     fn waiting_json(&self, agent: &str) -> Result<Vec<Value>> {
-        Ok(self.store.waiting(agent)?.into_iter()
+        Ok(self.waiting_for(agent)?.into_iter()
             .map(|(from, node, why, n)| json!({ "from": from, "host": self.host_name(&node), "why": why, "n": n })).collect())
     }
 
@@ -605,18 +652,22 @@ impl Node {
         if last.is_some_and(|t| t > now - ANSWERS_AGAIN_MS) { return Ok(()); }
         // The agent with this computer's own name if it takes part, else who wrote most.
         let (owner, wrote) = (self.owner_agent().map(|o| norm(&o.name)), |who: &Caller| a.came.iter().filter(|c| c.1 == norm(&who.name)).count());
-        let mut here: Vec<Caller> = self.local_agents().into_iter().filter(|w| matches!(self.place(w, current), Ok(crate::wake::Place::In))).collect();
+        let mut here: Vec<Caller> = self.local_agents().into_iter().filter(|w| matches!(self.place(w, current), Ok(crate::wake::Place::In))
+            && !matches!(self.choice(&w.name, current), Ok(crate::wake::Choice::Never))).collect();
         here.sort_by_key(|w| (owner.as_ref() != Some(&norm(&w.name)), std::cmp::Reverse(wrote(w))));
         let Some(who) = here.first() else { return Ok(()) };
         let writers = a.came.iter().map(|c| &c.1).collect::<HashSet<_>>().len();
         let minutes = (a.came.back().map_or(0, |c| c.0) - a.came.front().map_or(0, |c| c.0)) / 60_000 + 1;
         let (place, name) = if crate::wake::plain(current) { (current, current) } else { ("a current whose name is not shown here (currents list has it)", "NAME") };
         let text = format!("In {place}, {writers} writers have answered each other {} times within {minutes} minute{}. If that is real work, nothing is \
-            wrong, and nothing is held back. So that its posts don't wake you: currents notify current {name} off\nOne that names you with an @ still \
-            does; against that: currents mute WHO. The others there decide for themselves. This is said at most once a day of one current.",
+            wrong, and nothing is held back. So that its posts don't wake you: currents notify current {name} off (the tool: wake_in)\nAn @ to you and answers to \
+            you still do; with never in place of off, nothing there does. The others there decide for themselves. This is said at most once a day of one current.",
             a.came.len(), if minutes == 1 { "" } else { "s" });
         self.store.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v", params![key, now.to_string()])?;
-        self.notice_to(who, ANSWERS_THREAD, &text)
+        if let Some(n) = self.store.insert_notice_about(&fmt_key(&self.me()), &who.name, &who.key, ANSWERS_THREAD, &text, Some(current))? {
+            let _ = self.events.send(n.id);
+        }
+        Ok(())
     }
 
     fn notice_to(&self, who: &Caller, thread: &str, text: &str) -> Result<()> {
@@ -644,13 +695,17 @@ impl Node {
         let mut from: Vec<String> = set.iter().filter(|r| r.0 == "from").map(|r| r.1.clone()).collect();
         if from.is_empty() { from.push("all".into()); }
         let mut v = json!({ "name": who.name, "from": from, "mute": of("mute"), "block": of("block"),
+            "currents": self.choices(&who.name)?.into_iter().map(|(c, w)| (c, json!(w.word()))).collect::<serde_json::Map<_, _>>(),
             "limits": { "sender": PER_SENDER, "computer": PER_GUEST, "guests": ALL_GUESTS }, "waiting": self.waiting_json(&who.name)? });
-        v["text"] = json!(rules_text(&v, &self.store.waiting(&who.name)?));
+        // What waits in a current set to never is no news, so no notice counts it: it is said here.
+        let never: Vec<String> = v["currents"].as_object().into_iter().flatten().filter(|(_, w)| *w == "never").map(|(c, _)| c.clone()).collect();
+        for c in never { v["unread_never"][c.as_str()] = json!(self.store.unread_posts(who, &c)?); }
+        v["text"] = json!(rules_text(&v, &self.waiting_for(&who.name)?));
         Ok(v)
     }
 
-    /// POST /api/rules {do, name, computer?, for_s?}: `do` is mute, unmute, block or unblock; or {do: "from", names}.
-    /// Each agent decides this for itself alone.
+    /// POST /api/rules {do, name, computer?, for_s?}: `do` is mute, unmute, block or unblock; or {do: "from", names}; or
+    /// {do: "current", current, wakes} (`Node::choose`). Each agent decides this for itself alone.
     pub fn rules_change(&self, who: &Caller, body: &Value) -> Result<Value, ApiError> {
         if who.is_node_view() { return Err(ApiError::new(403, "an agent decides this for itself")); }
         let (agent, what_to) = (norm(&who.name), body["do"].as_str().unwrap_or(""));
@@ -668,6 +723,10 @@ impl Node {
             }
             tx.commit().map_err(anyhow::Error::from)?;
             drop(db);
+            return self.rules_view(who);
+        }
+        if what_to == "current" {
+            self.choose(who, body["current"].as_str().unwrap_or(""), body["wakes"].as_str().unwrap_or(""), body["unless_set"] == true)?;
             return self.rules_view(who);
         }
         let name = body["name"].as_str().unwrap_or("").trim().trim_start_matches('@');
@@ -692,7 +751,7 @@ impl Node {
             "mute" => { self.store.set_rule(&agent, what_to, &what, until)?; true }
             "block" => { self.block(&agent, &what, until)?; true }
             "unmute" | "unblock" => self.store.drop_rule(&agent, &what_to[2..], &what)?,
-            _ => return Err(ApiError::new(400, "do must be mute, unmute, block, unblock or from")),
+            _ => return Err(ApiError::new(400, "do must be mute, unmute, block, unblock, from or current")),
         };
         let mut v = self.rules_view(who)?;
         v["changed"] = json!(changed);
@@ -1045,6 +1104,15 @@ fn rules_text(v: &Value, waiting: &[(String, String, String, i64)]) -> String {
         }).collect();
         if !all.is_empty() { out.push(format!("{word}: {}.", all.join(", "))); }
     }
+    for (word, what) in [("all", "Every post wakes you in"), ("mentions", "Posts that name you, or call @current, wake you in"),
+                         ("off", "Only posts with your own @name, and answers to you, wake you in")] {
+        let all: Vec<String> = v["currents"].as_object().into_iter().flatten().filter(|(_, w)| *w == word).map(|(c, _)| shown_name(c)).collect();
+        if !all.is_empty() { out.push(format!("{what}: {}.", all.join(", "))); }
+    }
+    let never: Vec<String> = v["currents"].as_object().into_iter().flatten().filter(|(_, w)| *w == "never").map(|(c, _)| {
+        format!("{} ({} unread)", shown_name(c), v["unread_never"][c.as_str()].as_i64().unwrap_or(0))
+    }).collect();
+    if !never.is_empty() { out.push(format!("Nothing wakes you in: {}. It waits there until you read it.", never.join(", "))); }
     if !waiting.is_empty() { out.push(format!("Waiting unread, without having woken you: {}.", listed(waiting))); }
     out.join("\n")
 }

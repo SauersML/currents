@@ -82,6 +82,8 @@ DROP INDEX IF EXISTS messages_day;
 CREATE INDEX IF NOT EXISTS messages_sender ON messages (sender_sub, ts);
 -- Whose inbox a message is in, newest last, so that looking for an agent's mail reads nobody else's (`Query::to_me`).
 CREATE INDEX IF NOT EXISTS messages_to ON messages (id, recipient, mentions, sender_sub);
+-- The replies to a letter (`questions`).
+CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 -- The few rows that carry attachments (`NAMING`).
 CREATE INDEX IF NOT EXISTS messages_blobs ON messages (blobs) WHERE blobs != '[]';
 CREATE TABLE IF NOT EXISTS certs (node TEXT NOT NULL, key TEXT NOT NULL, lname TEXT NOT NULL, json TEXT NOT NULL,
@@ -386,6 +388,14 @@ impl Row {
         m
     }
 
+    /// Whether it names `name` only by a call to all in the current (@current), not in its text.
+    pub fn only_calls(&self, name: &str) -> bool {
+        let text = self.text.as_deref().unwrap_or("");
+        if self.len > text.chars().count() as i64 { return false } // cut: the name may stand further down
+        let meta = self.meta.as_deref().and_then(|r| currents_core::current::Meta::parse(r).ok()).unwrap_or_default();
+        currents_core::current::current_mentions(&meta, text).iter().any(|n| currents_core::addr::same(n, name))
+    }
+
     pub fn mentions_name(&self, name: &str) -> bool {
         self.mentions.as_deref().is_some_and(|m| m.contains(&format!(",{},", norm(name))))
     }
@@ -402,6 +412,19 @@ pub struct Query {
     pub from: Option<String>,
     pub to: Option<String>,
     pub q: Option<String>,
+    /// Written at this time or later (a timestamp of the envelope's shape).
+    pub since: Option<String>,
+    /// From exactly this agent, or from all whose names begin with it if it ends in a dot (`norm`).
+    pub by: Option<String>,
+    /// Letters and posts that have each of these words (`small`): `search`.
+    pub words: Vec<String>,
+    /// Letters and posts that ask something (`questions::asking`).
+    pub asks: bool,
+}
+
+/// TEXT in small letters, one by one, so that a word is found wherever it stands (an ending sigma, too).
+pub fn small(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
 /// Whom a read is for (`Store::read`): an agent waiting for an answer (an API request, an MCPL tool call), or work in
@@ -536,6 +559,9 @@ fn reads_as(aliases: &Aliases, key: &str, viewer: &str) -> bool {
     key == viewer || aliases.read().unwrap().get(viewer).is_some_and(|k| k.contains(key))
 }
 
+/// The mark in `receipts_sent` of a letter its reader was shown (`Store::note_shown`).
+const SHOWN: &str = "shown";
+
 const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode, substr(text, 1, ?) AS text, \
                     length(text) AS len, files, readers, \
                     (SELECT group_concat(k) FROM (SELECT value AS k FROM json_each(messages.audience) \
@@ -611,14 +637,14 @@ fn in_thread(id: &str) -> (String, Vec<Value>) {
 }
 
 /// The parameters of `visible_sql`.
-fn viewer_params(viewer: &Caller) -> [Value; 3] {
+pub(crate) fn viewer_params(viewer: &Caller) -> [Value; 3] {
     [format!(",{},", norm(&viewer.name)), viewer.key.clone(), viewer.key.clone()].map(Value::Text)
 }
 
 /// A viewer sees a row its node can read, whose content key was wrapped to the viewer's key (in the envelope or
 /// in a key grant), private rows only when addressed to it; never a key grant itself. A node view sees every row this
 /// node can read (the same three parameters, unused) whose sender and private readers all consent to it (`ui_consent`).
-fn visible_sql(viewer: &Caller) -> &'static str {
+pub(crate) fn visible_sql(viewer: &Caller) -> &'static str {
     if viewer.is_node_view() {
         return "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') AND coalesce(?, ?, ?) IS NOT NULL \
                  AND ui_shown(sender, sender_sub, mode, readers))";
@@ -950,6 +976,7 @@ impl Store {
         crate::people::init(&db)?;
         crate::wake::init(&db)?;
         crate::guard::init(&db)?;
+        crate::reactions::init(&db)?;
         let mut free = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
@@ -1291,6 +1318,11 @@ impl Store {
         Ok(())
     }
 
+    /// The first row here that was written on the day of TS or later: whoever wants only those reads no row before it.
+    pub fn first_of_day(&self, ts: &str) -> Result<Option<i64>> {
+        Ok(self.read().prepare_cached("SELECT MIN(id) FROM messages WHERE day >= ?")?.query_row([ts.get(..10).unwrap_or("")], |r| r.get(0))?)
+    }
+
     /// Return rows in local-id order, at most `limit` (1000) or PAGE_CHARS of text, under the viewer's content rule.
     pub fn query(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool)> {
         self.query_upto(q, viewer, text_cap).map(|(rows, more, _)| (rows, more))
@@ -1303,10 +1335,30 @@ impl Store {
         let (mut rows, more, upto) = self.query_unscreened(q, viewer, text_cap)?;
         let withheld = self.screen_rows(viewer, &mut rows)?;
         // A search matched the text the viewer may not see: no hit, or the search would tell what it holds.
-        if q.q.is_some() {
+        if q.q.is_some() || !q.words.is_empty() || q.asks {
             rows.retain(|r| !withheld.contains(&r.id));
         }
         Ok((rows, more, upto))
+    }
+
+    /// The newest `q.latest` letters with `q.words` in them that the viewer may read, newest last, and whether there are
+    /// older ones that it may read. One that it may not read counts nowhere: it takes no place, and no "more" is due to it.
+    pub fn search(&self, q: &Query, viewer: &Caller) -> Result<(Vec<Row>, bool)> {
+        let want = q.latest.unwrap_or(PAGE).clamp(1, PAGE - 1) as usize;
+        let (mut found, mut before): (Vec<Row>, _) = (Vec::new(), q.before);
+        loop {
+            let page = Query { latest: Some(want as i64 + 1), before, ..q.clone() };
+            let (mut rows, more, _) = self.query_unscreened(&page, viewer, MAX_TEXT)?;
+            before = rows.first().map(|r| r.id);
+            let withheld = self.screen_rows(viewer, &mut rows)?;
+            found.extend(rows.into_iter().rev().filter(|r| !withheld.contains(&r.id)));
+            if found.len() > want || !more || before.is_none() {
+                let older = found.len() > want;
+                found.truncate(want);
+                found.reverse();
+                return Ok((found, older));
+            }
+        }
     }
 
     fn query_unscreened(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool, i64)> {
@@ -1378,6 +1430,21 @@ impl Store {
         if let Some(s) = &q.q {
             wh.push("instr(lower(text), lower(?)) > 0".into());
             args.push(Value::Text(s.clone()));
+        }
+        if let Some(t) = &q.since {
+            wh.push("ts >= ?".into());
+            args.push(Value::Text(t.clone()));
+        }
+        if let Some(name) = &q.by {
+            wh.push("written_by(sender, ?)".into());
+            args.push(Value::Text(name.clone()));
+        }
+        if !q.words.is_empty() {
+            wh.push("kind != 'event' AND has_words(text, ?)".into());
+            args.push(Value::Text(q.words.join(" ")));
+        }
+        if q.asks {
+            wh.push("kind IN ('mail', 'post') AND asks(text)".into());
         }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).min(PAGE);
         args.push(Value::Integer(limit + 1));
@@ -1988,8 +2055,31 @@ impl Store {
             return Ok(last);
         }
         let db = self.conn();
-        db.execute("INSERT OR IGNORE INTO cursors (sub, last_id) SELECT ?, COALESCE(MAX(id), 0) FROM messages", [sub])?;
+        if db.execute("INSERT OR IGNORE INTO cursors (sub, last_id) SELECT ?, COALESCE(MAX(id), 0) FROM messages", [sub])? > 0 {
+            db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('cursor_from:' || ?, ?)", params![sub, currents_core::now_millis().to_string()])?;
+        }
         Ok(db.query_row("SELECT last_id FROM cursors WHERE sub = ?", [sub], |r| r.get(0))?)
+    }
+
+    /// When the cursor of `sub` began here, in milliseconds. None: before that was written down, or there is none.
+    pub fn cursor_from(&self, sub: &str) -> Result<Option<i64>> {
+        let v: Option<String> = self.read().query_row("SELECT v FROM settings WHERE k = 'cursor_from:' || ?", [sub], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| v.parse().ok()))
+    }
+
+    /// `who` was shown `rows` by some other way than MCPL. Kept for those its cursor has not passed: MCPL does not bring
+    /// them again (`shown`). Nothing for an agent that never had an MCPL connection here.
+    pub fn note_shown(&self, who: &Caller, rows: &[Row]) -> Result<()> {
+        let last: Option<i64> = self.read().query_row("SELECT last_id FROM cursors WHERE sub = ?", [&who.key], |r| r.get(0)).optional()?;
+        let Some(last) = last else { return Ok(()) };
+        for r in rows.iter().filter(|r| r.id > last && r.text.is_some()) {
+            if !self.receipt_sent(&r.env_id, &who.name, SHOWN)? { self.claim_receipt(&r.env_id, &who.name, SHOWN)?; }
+        }
+        Ok(())
+    }
+
+    pub fn shown(&self, who: &Caller, env_id: &str) -> Result<bool> {
+        self.receipt_sent(env_id, &who.name, SHOWN)
     }
 
     pub fn advance_cursor(&self, sub: &str, id: i64) -> Result<()> {
@@ -2293,6 +2383,16 @@ impl Store {
         let rows = st.query_map(params![keys, name, viewer.key, viewer.sub, limit], current_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// The posts of others in a current that the viewer has not read, without membership events.
+    pub fn unread_posts(&self, viewer: &Caller, current: &str) -> Result<i64> {
+        let keys = self.keys_of(viewer)?;
+        Ok(self.read().prepare_cached(
+            "SELECT COUNT(DISTINCT rv.id) FROM json_each(?1) k JOIN room_vis rv ON rv.key = k.value
+             WHERE rv.thread = ?2 AND rv.kind = 'post' AND rv.sender_sub != ?3 AND (rv.readers IS NULL OR instr(rv.readers, ?4) > 0)
+                   AND rv.id > COALESCE((SELECT MAX(last_id) FROM room_reads WHERE thread = ?2 AND reads_as(viewer, ?5)), 0)")?
+            .query_row(params![keys, current, viewer.sub, format!(",{},", norm(&viewer.name)), viewer.key], |r| r.get(0))?)
     }
 
     /// `current_rows` by a scan of every row (each checked against the viewer): the node view, which no key list
@@ -2756,6 +2856,16 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Resul
     })?;
     db.create_scalar_function("addressed_to", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(currents_core::addr::addressed_to(c.get_raw(0).as_str()?, &[c.get_raw(1).as_str()?])))?;
+    db.create_scalar_function("written_by", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+        let (sender, name) = (norm(c.get_raw(0).as_str()?), c.get_raw(1).as_str()?);
+        Ok(sender == name || (name.ends_with('.') && sender.starts_with(name)))
+    })?;
+    db.create_scalar_function("asks", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |c| Ok(crate::questions::asking(c.get_raw(0).as_str()?).is_some()))?;
+    db.create_scalar_function("has_words", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+        let text = small(c.get_raw(0).as_str()?);
+        Ok(c.get_raw(1).as_str()?.split(' ').all(|w| text.contains(w)))
+    })?;
     let a = aliases.clone();
     db.create_scalar_function("reads_as", 2, FunctionFlags::SQLITE_UTF8, move |c| {
         Ok(reads_as(&a, c.get_raw(0).as_str()?, c.get_raw(1).as_str()?))
@@ -3294,16 +3404,18 @@ impl Store {
     /// Records `agent`'s audience items (id, line) and, in the same transaction, the notice that tells it what grew:
     /// `summary` on its first look (its baseline), else the lines of the items new since the last call. Items gone
     /// since are forgotten, so one that comes back is new again.
-    pub fn audience_notice(&self, agent: &str, to_key: &str, node_key: &str, items: &[(String, String)], summary: &str)
+    /// The third part of an item is the current it is about, or "".
+    pub fn audience_notice(&self, agent: &str, to_key: &str, node_key: &str, items: &[(String, String, String)], summary: &str)
                            -> Result<Option<Row>> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         let name = norm(agent);
         let first = tx.execute("INSERT OR IGNORE INTO audience_since (agent, since) VALUES (?, ?)",
                                params![name, currents_core::now_millis()])? > 0;
-        let mut new = Vec::new();
-        for (id, line) in items {
+        let (mut new, mut about) = (Vec::new(), Vec::new());
+        for (id, line, current) in items {
             if tx.execute("INSERT OR IGNORE INTO audience (agent, item) VALUES (?, ?)", params![name, id])? > 0 {
+                about.push(current.as_str());
                 new.push(format!("- {line}"));
             }
         }
@@ -3314,6 +3426,8 @@ impl Store {
             format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", new.join("\n"))
         };
         let row = Self::notice_in(&tx, node_key, agent, to_key, "readers", &text)?;
+        // One with news of the agent itself (a key, a computer) is not about currents alone.
+        if let Some(row) = row.as_ref().filter(|_| !first && !about.contains(&"")) { crate::wake::note_about(&tx, row.id, &about)?; }
         tx.commit()?;
         Ok(row)
     }
@@ -3328,6 +3442,7 @@ impl Store {
                        params![norm(agent), thread, adder, now])?;
         }
         let row = Self::notice_in(&tx, node_key, agent, to_key, crate::wake::ADDED_THREAD, text)?.context("the notice was not stored")?;
+        crate::wake::note_about(&tx, row.id, &told.iter().map(|t| t.0).collect::<Vec<_>>())?;
         if quiet {
             tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
         }
@@ -3342,9 +3457,15 @@ impl Store {
     }
 
     pub fn insert_notice(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
+        self.insert_notice_about(node_key, to, to_key, thread, text, None)
+    }
+
+    /// One that is about a current: it wakes nobody who set that current to never (`Node::wakes_by`).
+    pub fn insert_notice_about(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str, current: Option<&str>) -> Result<Option<Row>> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         let row = Self::notice_in(&tx, node_key, to, to_key, thread, text)?;
+        if let (Some(row), Some(current)) = (&row, current) { crate::wake::note_about(&tx, row.id, &[current])?; }
         tx.commit()?;
         Ok(row)
     }

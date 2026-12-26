@@ -126,7 +126,8 @@ make_venv() {
         [ "$os $py" != "Darwin /usr/bin/python3" ] || xcode-select -p >/dev/null 2>&1 || py=""
         [ -n "$py" ] || need_python "Currents needs Python, and there is none here"
         "$py" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"
-        if [ ! -x "$venv/bin/python" ]; then
+        # One that was cut off while it was made has a python and no pip, and one that uv made never had it.
+        if ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
             "$py" -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
         fi
         "$venv/bin/python" -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package

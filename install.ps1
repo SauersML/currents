@@ -31,19 +31,64 @@ function Quiet([string]$exe, [string[]]$rest) {
     $LASTEXITCODE
 }
 
-# A release file, into $tmp.
-function Get-ReleaseFile([string]$f) {
-    if ($From) {
-        if (-not (Test-Path (Join-Path $From $f))) { Die "$From has no $f" }
-        Copy-Item (Join-Path $From $f) (Join-Path $tmp $f)
-    } else {
-        Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 "https://github.com/$Repo/releases/download/$Tag/$f" -OutFile (Join-Path $tmp $f)
+# A download that goes on by itself, until Wait-Download asks for it. WebClient, because every PowerShell has it.
+[Net.ServicePointManager]::DefaultConnectionLimit = 16   # Windows PowerShell's .NET would make all but two wait
+function Start-Download([string]$url, [string]$to) {
+    $client = New-Object Net.WebClient
+    @{ Url = $url; To = $to; Client = $client; Task = $client.DownloadFileTaskAsync([Uri]$url, $to) }
+}
+$Began = [Diagnostics.Stopwatch]::StartNew()
+$SaidAt = 0
+# True when the file has arrived, false when there is none at that address. After ten seconds it says what it waits for.
+function Wait-Download($d, [string]$what) {
+    for ($try = 1; ; $try++) {
+        $why = $null
+        try {
+            while (-not $d.Task.Wait(200)) {
+                $s = [int]$Began.Elapsed.TotalSeconds
+                if ($s -ge 300 -and $try -lt 3) { $try = 3; $d.Client.CancelAsync() }
+                if ($s -ge 10 -and $s -ge $script:SaidAt + 10) {
+                    $script:SaidAt = $s
+                    $mb = $(if (Test-Path $d.To) { ", {0:n1} MB so far" -f ((Get-Item $d.To).Length / 1e6) })
+                    Write-Host "  still downloading $what after $s seconds$mb"
+                }
+            }
+            return $true
+        } catch { $why = $_.Exception }
+        while ($why.InnerException -and -not ($why -is [Net.WebException] -and $why.Response)) { $why = $why.InnerException }
+        if (Test-Path $d.To) { Remove-Item -Force $d.To }
+        if ($why -is [Net.WebException] -and $why.Response -and [int]$why.Response.StatusCode -eq 404) { return $false }
+        if ($try -eq 3) { Die "could not download $($d.Url): $($why.Message). Does github.com open in a browser here? Nothing was changed" }
+        Start-Sleep -Seconds 1
+        $d = Start-Download $d.Url $d.To
     }
+}
+# A release file on its way into $tmp. With -From it is copied at once.
+function Start-ReleaseFile([string]$f) {
+    if ($From) {
+        if (Test-Path (Join-Path $From $f)) { Copy-Item (Join-Path $From $f) (Join-Path $tmp $f) }
+    } else { Start-Download "https://github.com/$Repo/releases/download/$Tag/$f" (Join-Path $tmp $f) }
+}
+function Wait-ReleaseFile($d, [string]$f) {
+    if ($From) { Test-Path (Join-Path $tmp $f) } else { Wait-Download $d $f }
+}
+function Get-ReleaseFile([string]$f) {
+    if (-not (Wait-ReleaseFile (Start-ReleaseFile $f) $f)) { Die "$(if ($From) { $From } else { $Tag }) has no $f" }
 }
 
 $WhatFor = ""  # added to what is said when there's no Python or package for it
 function No-Package {
     Die "could not get the Python package 'cryptography' from pypi.org: $LastLine. ${WhatFor}Behind a company proxy: set `$env:HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (`$env:PIP_INDEX_URL, for uv `$env:UV_INDEX_URL)"
+}
+# The Python here: a command and its first words, or nothing. python.exe may be the Microsoft Store stub, which runs nothing: try each.
+function Find-Python {
+    foreach ($cand in @(@("py", "-3"), @("python"), @("python3"))) {
+        if (-not (Get-Command $cand[0] -ErrorAction SilentlyContinue)) { continue }
+        if ((Quiet $cand[0] (@($cand | Select-Object -Skip 1) + @("-c", "import sys; sys.exit(sys.version_info < (3, 9))"))) -eq 0) { return $cand }
+    }
+}
+function No-Python {
+    Die "Currents needs Python 3.9 or newer, and there is none here. ${WhatFor}This installs it without admin rights: winget install --scope user Python.Python.3.12   (or take it from https://www.python.org). Then open a new PowerShell and run the same line again"
 }
 # A Python environment in $venv with what pip is told in $what (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
@@ -53,21 +98,196 @@ function New-Venv([string]$venv, [string[]]$what) {
         if (-not (Test-Path $vpy) -and (Quiet uv @("venv", "-q", $venv)) -ne 0) { Die "uv venv $venv failed: $LastLine. $WhatFor" }
         if ((Quiet uv (@("pip", "install", "-q", "--python", $vpy, "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
     } else {
-        # One that was cut off while it was made has a python and no pip, and one that uv made never had it.
+        # One that was cut off while it was made has a python and no pip, and one from uv or from the files below never had it.
         if (-not (Test-Path $vpy) -or (Quiet $vpy @("-m", "pip", "--version")) -ne 0) {
-            # python.exe may be the Microsoft Store stub, which runs nothing: try each candidate.
-            $made = $false
-            foreach ($cand in @(@("py", "-3"), @("python"), @("python3"))) {
-                if (-not (Get-Command $cand[0] -ErrorAction SilentlyContinue)) { continue }
-                $pargs = @($cand | Select-Object -Skip 1)
-                if ((Quiet $cand[0] ($pargs + @("-c", "import sys; sys.exit(sys.version_info < (3, 9))"))) -ne 0) { continue }
-                if ((Quiet $cand[0] ($pargs + @("-m", "venv", $venv))) -eq 0) { $made = $true; break }
-            }
-            if (-not $made) { Die "Currents needs Python 3.9 or newer, and there is none here. ${WhatFor}This installs it without admin rights: winget install --scope user Python.Python.3.12   (or take it from https://www.python.org). Then open a new PowerShell and run the same line again" }
+            $python = @(Find-Python)
+            if (-not $python -or (Quiet $python[0] (@($python | Select-Object -Skip 1) + @("-m", "venv", $venv))) -ne 0) { No-Python }
         }
         if ((Quiet $vpy (@("-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip"), "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
     }
 }
+# A program that runs beside this script; its exit code comes from Wait-Beside. Its words go to files in $tmp.
+function Start-Beside([string]$exe, [string[]]$rest, [string]$name) {
+    $p = Start-Process -FilePath $exe -ArgumentList (($rest | ForEach-Object { '"' + $_ + '"' }) -join " ") -NoNewWindow -PassThru `
+        -RedirectStandardOutput (Join-Path $tmp "$name.out") -RedirectStandardError (Join-Path $tmp "$name.err")
+    $null = $p.Handle   # else it forgets the exit code
+    $p
+}
+function Wait-Beside($p) { $p.WaitForExit(); $p.ExitCode }
+
+# The packages' own files, fetched without pip.
+$GetPackages = @'
+"""The client's Python packages, straight from the files of the Python package index, without pip.
+
+    python get_packages.py list              the address of each file that this Python needs, a line each
+    python get_packages.py unpack FROM TO    those files, downloaded into the folder FROM, checked and unpacked into TO
+    python get_packages.py fetch TO          both: downloads them itself, for Windows
+    python get_packages.py there             whether this Python has these versions already
+
+Exit code 3: there is no file here for this Python or system, so pip or uv has to find one. install.sh and install.ps1 carry a
+copy of this file; .github/pin_requirements.py writes FILES from clients/requirements.txt. Each line there is a file's name and
+its BLAKE2b-256, which is also its address, so that what is unpacked is exactly the file that was written down here.
+pycparser is left out: cffi needs it for reading C, which the client doesn't do.
+"""
+import hashlib
+import io
+import os
+import platform
+import re
+import sys
+import sysconfig
+import zipfile
+
+FILES = """
+cffi-2.0.0-cp39-cp39-macosx_10_13_x86_64.whl c0cc08ed5a43f2996a16b462f64a7055c6e962803534924b9b2f1371d8c00b7b
+cffi-2.0.0-cp39-cp39-macosx_11_0_arm64.whl 3dde38d9726324e127f727b4ecc376bc85e505bfe61ef130eaf3f290c6847dd4
+cffi-2.0.0-cp39-cp39-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 1512a7a79bd0df4c3bff744b2d7e52cc1b68d5e7e427b384252c42366dc1ecbc
+cffi-2.0.0-cp39-cp39-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 1f74cc4096ce66f5939042ae094e2e96f53426a979864aa1f96a621ad128be27
+cffi-2.0.0-cp39-cp39-win_amd64.whl 548fa1e836f82d8e32a97e6b29cc8f641779181ac7363734f12df27db803ebda
+cffi-2.1.1-cp310-cp310-macosx_10_15_x86_64.whl b6d22cde336b375f55c76ca670f0be3978cc048e31e24f3b4d7ce8473150a388
+cffi-2.1.1-cp310-cp310-macosx_11_0_arm64.whl 941a4b2f7c92293ba05cbd4a9a1b28faaf0326272d9488e6354657571c48a7aa
+cffi-2.1.1-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.whl a3b90f2e58b2cefa33255bff36935d42b13180fe559bba82596540eb404bde7d
+cffi-2.1.1-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 757760bebf6f818bec84210ac5b6979ce4eeadce6fbbaabc9c7ab23e506d1ce5
+cffi-2.1.1-cp310-cp310-win_amd64.whl ba0b644a2ec1a4eaba49c2939410bb1eb1d25b09d6d0582f5d2f95c537043725
+cffi-2.1.1-cp311-cp311-macosx_10_15_x86_64.whl 70d216d99a0c4948febc0ebd133a13b2f688ff7f8cb04da971e1128872ce0c03
+cffi-2.1.1-cp311-cp311-macosx_11_0_arm64.whl cd9531b535a9f0220ae9f357de4a08d57ce89cb417653c2fd9f075f50822a388
+cffi-2.1.1-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.whl ad66c19feabb28485b6e0bbaaafa90837a1ef5d302e90f2178bd33f17a49879b
+cffi-2.1.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl f7a44399daaf8f7dfee9d7c3327fdb0426ee041cc63edc358b93911ceb2bfc7a
+cffi-2.1.1-cp311-cp311-win_amd64.whl 73c077ba02423c2f7d7091143c45cd49e0e6575c4c1967394bb542bd923a9b74
+cffi-2.1.1-cp311-cp311-win_arm64.whl 7c479f1f85f9672ceda4984dc6c4f8824e8558992a2972c3d3c81fb8eb28d4ba
+cffi-2.1.1-cp312-cp312-macosx_10_15_x86_64.whl 106943965eccfdead3b9220015fd1320e117be8c6ed01a62ffab76eeb752f5d5
+cffi-2.1.1-cp312-cp312-macosx_11_0_arm64.whl 547d16e5a096677b5e313ca80cd5e5170efa3ea44624a82bb111925522da64b1
+cffi-2.1.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 44def98430906df1545ffde0d543dd124a7a439bc2cd32b36b9c53f805df7333
+cffi-2.1.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl b1dbdceb9dd5b231e1da801793f8acc9f3c52a7e1afe40bb1aae37e02b0faad5
+cffi-2.1.1-cp312-cp312-win_amd64.whl d979615cc094e2fb508cade7de88d3b4f6c4ec2bab695c97bce9153dc65aadf5
+cffi-2.1.1-cp312-cp312-win_arm64.whl 70c6d0ea84713fe46b243a436a18fcd47d639732747e21635c8a27191b06dc30
+cffi-2.1.1-cp313-cp313-macosx_10_15_x86_64.whl a7462e5fdde8555706dd98139a910ca11be02809f3f605ce956f655d0214e100
+cffi-2.1.1-cp313-cp313-macosx_11_0_arm64.whl 55414c7042f317b9217502988f0873af87e16ad606dc20f84e546e3e6ce9764c
+cffi-2.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 376f3b5ce4c3b2192d250f04908f2bfd91ef34552ec8f7716a5d4abdb8d67bb2
+cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 959586342356ff5953b3fb06f7ef7c5bee212d45e770abc7218d451b9148313c
+cffi-2.1.1-cp313-cp313-win_amd64.whl 60a68b149b2c3f2e11aaa1618ef64500b45f50f22c57a977a4dff1aff1f91042
+cffi-2.1.1-cp313-cp313-win_arm64.whl 019a11f687cb39d6a3504060d5242f04f48c735afb4d3d533958a20594890cb2
+cffi-2.1.1-cp314-cp314-macosx_10_15_x86_64.whl d999c4b0c17cacdc9c3b8f280026286a9826d6a208c0f047591a3c3ce99b91fd
+cffi-2.1.1-cp314-cp314-macosx_11_0_arm64.whl b3a99db617d05d7367c1ad0ab00b3aa6e6f9281edd689b4ee9ea0e5a84e89c97
+cffi-2.1.1-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 67b8b42132ca113dc567d37684437b46ca1dafc885902b02a110a02d5b511857
+cffi-2.1.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl e9024e7d553a7ac4b4238b38b3c1b80d486e9d4436f8d2acbf87a0997fe3f402
+cffi-2.1.1-cp314-cp314-win_amd64.whl a7061c3e01e3ba14c39f6d10bfbac52753b7e22259e38088e5cfe1d704918690
+cffi-2.1.1-cp314-cp314-win_arm64.whl 875bda4e39efe18eeb89cf580ea9cfc66b6a7c3eadb808fc0cc1d3a295cb5a5d
+cffi-2.1.1-cp315-cp315-macosx_10_15_x86_64.whl 1b8aaf668013284634733f02d683458a0728739c7d6ddb5e14cb0c20832266fe
+cffi-2.1.1-cp315-cp315-macosx_11_0_arm64.whl 0c752f5207ff6d1a613133b23a5203cc0c2a628313b5eb3974d7956ae3c57950
+cffi-2.1.1-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.whl e2319e1313b0a6e30e91b3b3d3fff51ae99c857c07738e3afcce1f7334e1b7ab
+cffi-2.1.1-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 441629e6d01b388bef055ecd6ca8244b3f4d336bd09e92d5d892187b9601084e
+cffi-2.1.1-cp315-cp315-win_amd64.whl e0315158704cc474ab65c1647932e88be78dc0873f47130e253be38bcaf13d01
+cffi-2.1.1-cp315-cp315-win_arm64.whl cc4bb3a2da8570c704ffc0f9762cdc3ec0f02c8573798e0b5cf7f11c82bbb70f
+cryptography-48.0.1-cp311-abi3-macosx_10_9_universal2.whl 1bbcee4137cbbe105652c0ee4252792b78fc8e7afa4b8e61d9d5dc05a7f45731
+cryptography-48.0.1-cp39-abi3-macosx_10_9_universal2.whl ca6c00fa2a95997164c8b2072ce327c23d4ab20809ccc323ea5fab91e53a4bba
+cryptography-51.0.1-cp311-abi3-macosx_11_0_arm64.whl 497f8e4e67c45d820ac683a7c99e0542f2f2a30cc7431f1233bda41669edbd29
+cryptography-51.0.1-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl a7736be5b6f06254e4fbd438a809033da3b59d32211dad3a59b2f7745e7b9fe3
+cryptography-51.0.1-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 58f5f32332f6ed7c4938c234a69c8a67bb6392fc9923374a7ebc05a405f96d4b
+cryptography-51.0.1-cp311-abi3-win_amd64.whl 1883bf4889a36372945397435ab22b9129de03c8c3c6ae5f511fdb160e97797f
+cryptography-51.0.1-cp311-abi3-win_arm64.whl cefd4eb773148aec8a4e7e862561cc48782bdc9885f28b70315c6ed49e532f9c
+cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl 4b6c1f3569f24c197a442a5e3618ff9e2c9bef198fe394072fb4e82fff829087
+cryptography-51.0.1-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 4c9b5ac655631c6df557636755bae5b162516e177bd3248aca2e24d304e729e1
+cryptography-51.0.1-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl c3a6019a2bc65b9d8cf6aea36a6556a4230ccebca8d0e7203e290779ae63ab0d
+cryptography-51.0.1-cp39-abi3-win_amd64.whl cec645e5c33ea2d06740f297fb44a351cf9b8d1bc8d633bff45c66716ee7b149
+typing_extensions-4.16.0-py3-none-any.whl 49d3b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80
+"""
+
+
+def fits(tag):
+    """How well a file with this TAG (python-abi-platform) suits this Python; 0: not at all."""
+    python, abi, system = tag.split("-")
+    here = sys.version_info[1]
+    if tag == "py3-none-any":
+        return 1
+    if abi not in ("abi3", "cp3%d" % here) or not python[3:].isdigit() or int(python[3:]) > here or abi != "abi3" and python != abi:
+        return 0
+    machine = platform.machine().lower()
+    m = re.search(r"(macosx|manylinux)_(\d+)_(\d+)_(\w+)$", system)
+    if not m:
+        return int(python[3:]) if system.replace("_", "-") == sysconfig.get_platform() else 0
+    kind, at_least, arch = m.group(1), (int(m.group(2)), int(m.group(3))), m.group(4)
+    if kind == "macosx":
+        now = platform.mac_ver()[0] if sys.platform == "darwin" else ""
+        now = "11.0" if now == "10.16" else now   # what a Python built for older systems is told on every newer one
+    else:
+        name, now = platform.libc_ver() if sys.platform == "linux" else ("", "")
+        now = now if name == "glibc" else ""
+    have = tuple(int(n) for n in re.findall(r"\d+", now)[:2])
+    # The files for both kinds of Mac are the older version, which is here for Intel alone (clients/requirements.txt).
+    return int(python[3:]) if have and have >= at_least and machine == arch.replace("universal2", "x86_64") and sys.maxsize > 2 ** 32 else 0
+
+
+def needed():
+    """[(file name, BLAKE2b-256)] for this Python, or None when a package has no file for it."""
+    if sys.implementation.name != "cpython" or sysconfig.get_config_var("Py_GIL_DISABLED"):
+        return None
+    best = {}
+    for line in FILES.split("\n"):
+        if not line:
+            continue
+        name, digest = line.split()
+        package, version, tag = name[:-len(".whl")].split("-", 2)
+        how = fits(tag)
+        if how > best.get(package, (0,))[0]:
+            best[package] = (how, name, digest)
+    want = ["cryptography", "cffi"] + (["typing_extensions"] if sys.version_info < (3, 11) else [])
+    return [best[p][1:] for p in want] if all(p in best for p in want) else None
+
+
+def address(name, digest):
+    return "https://files.pythonhosted.org/packages/%s/%s/%s/%s" % (digest[:2], digest[2:4], digest[4:], name)
+
+
+def unpack(name, digest, data, to):
+    if hashlib.blake2b(data, digest_size=32).hexdigest() != digest:
+        sys.exit("%s is not the file it should be" % name)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        z.extractall(to)
+
+
+def fetch(files, to):
+    import concurrent.futures
+    import urllib.request
+
+    def get(file):
+        with urllib.request.urlopen(address(*file), timeout=20) as r:
+            return r.read()
+    with concurrent.futures.ThreadPoolExecutor(len(files)) as pool:
+        for file, data in zip(files, pool.map(get, files)):
+            unpack(*file, data, to)
+
+
+def there(files):
+    from importlib import metadata
+    try:
+        import cryptography.hazmat.bindings._rust  # noqa: F401 - whether it loads
+        return all(metadata.version(name.split("-")[0]) == name.split("-")[1] for name, _ in files)
+    except (ImportError, metadata.PackageNotFoundError):
+        return False
+
+
+def main(what, *folders):
+    files = needed()
+    if files is None:
+        return 3
+    if what == "list":
+        print("\n".join(address(*f) for f in files))
+    elif what == "unpack":
+        for name, digest in files:
+            with open(os.path.join(folders[0], name), "rb") as f:
+                unpack(name, digest, f.read(), folders[1])
+    elif what == "fetch":
+        fetch(files, folders[0])
+    elif what == "there":
+        return 0 if there(files) else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:]))
+
+'@
 
 # What the check needs: exactly these files of the Python package index, by their SHA-256.
 $Requirements = @'
@@ -533,11 +753,13 @@ if __name__ == "__main__":
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("currents-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
+$coming = @{}
 try {
     if ($From) {
         Write-Host "Installing currents (x86_64-windows) from $From"
     } else {
         if (-not $Tag) {
+            Write-Host "currents: looking for the newest release"
             # The latest release's tag: where its page redirects. Invoke-WebRequest keeps that address in another place in
             # each PowerShell.
             $latest = "https://github.com/$Repo/releases/latest"
@@ -567,8 +789,47 @@ try {
         Write-Host "Installing currents $Tag (x86_64-windows)"
     }
 
+    # Everything downloads at once, and meanwhile Python gets ready.
+    $packed = "currents-node-x86_64-windows.exe.xz"   # a fourth to download; releases before v0.5.9 have only the program as it is
+    foreach ($f in "SHA256SUMS", $packed, "currents.py", "requirements.txt", "pi-currents.ts", "opencode-currents.js", "release.sigstore.json") {
+        $coming[$f] = Start-ReleaseFile $f
+    }
+
+    $script = Join-Path $tmp "check_release.py"
+    [IO.File]::WriteAllText($script, $CheckRelease)
+    $packages = Join-Path $tmp "get_packages.py"
+    [IO.File]::WriteAllText($packages, $GetPackages)
+    $needed = Join-Path $tmp "requirements-check.txt"
+    [IO.File]::WriteAllText($needed, $Requirements)
+    $WhatFor = $(if ($From -and -not $Tag -and -not (Test-Path (Join-Path $From "release.sigstore.json"))) { "Nothing was changed. " } else { "It is for checking the signature; nothing was changed. " })
+    # With the client's own environment where there is one, else with one that goes away again, or with the packages' own files.
+    $venv = Join-Path $Share "venv"
+    $checker = @((Join-Path $venv "Scripts\python.exe"), "-I", "-B")
+    $how = "own"
+    $fetching = $null
+    if (-not (Test-Path $checker[0]) -or (Quiet $checker[0] @("-I", "-B", "-c", "import cryptography, sys; sys.exit(int(cryptography.__version__.split('.')[0]) < 42)")) -ne 0) {
+        $how = "venv"
+        if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+            $python = @(Find-Python)
+            if (-not $python) { No-Python }
+            # Whoever has an index of their own for Python packages gets them from there.
+            $ownIndex = $env:PIP_INDEX_URL -or $env:PIP_NO_INDEX -or $env:PIP_CONFIG_FILE -or
+                @("$env:APPDATA\pip\pip.ini", "$HOME\pip\pip.ini", "$env:ProgramData\pip\pip.ini" | Where-Object { (Test-Path $_) -and (Select-String -Quiet '^\s*(index-url|no-index)\s*=' $_) })
+            if (-not $ownIndex) { $fetching = Start-Beside $python[0] (@($python | Select-Object -Skip 1) + @("-I", "-B", $packages, "fetch", (Join-Path $tmp "packages"))) "packages" }
+        }
+        if ($fetching -and (Wait-Beside $fetching) -eq 0) {
+            $how = "packages"
+            $with = Join-Path $tmp "with_packages.py"
+            [IO.File]::WriteAllText($with, "import runpy, sys`nsys.path.insert(0, sys.argv[1])`nsys.argv = sys.argv[2:]`nrunpy.run_path(sys.argv[0], run_name='__main__')`n")
+            $checker = @($python) + @("-I", "-B", $with, (Join-Path $tmp "packages"))
+        } else {
+            New-Venv (Join-Path $tmp "venv") @("-r", $needed)
+            $checker = @((Join-Path $tmp "venv\Scripts\python.exe"), "-I", "-B")
+        }
+    }
+
     # Every file against SHA256SUMS: finds a broken download.
-    Get-ReleaseFile "SHA256SUMS"
+    if (-not (Wait-ReleaseFile $coming["SHA256SUMS"] "SHA256SUMS")) { Die "$(if ($From) { $From } else { $Tag }) has no SHA256SUMS" }
     $sums = @{}
     foreach ($line in Get-Content (Join-Path $tmp "SHA256SUMS")) {
         $parts = $line -split '\s+\*?', 2
@@ -580,53 +841,42 @@ try {
     $NodeAsset = "$was-node-x86_64-windows.exe"  # Windows on Arm runs it under x64 emulation
     $pi = "pi-$was.ts"  # Pi's extension and OpenCode's plugin, in the releases that ship them
     $opencode = "opencode-$was.js"
-    $Files = @($NodeAsset, "$was.py", "requirements.txt")
+    $Files = @($(if (Wait-ReleaseFile $coming[$packed] "the program") { $packed } else { $NodeAsset }), "$was.py", "requirements.txt")
     foreach ($f in $pi, $opencode) { if ($sums.ContainsKey($f)) { $Files += $f } }
-    foreach ($f in $Files) {
-        Get-ReleaseFile $f
+    function Test-Sum([string]$f) {
         if (-not $sums.ContainsKey($f)) { Die "SHA256SUMS has no line for $f" }
         # Not Get-FileHash: a Windows PowerShell that a program from PowerShell 7 started doesn't find it.
         $got = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes((Join-Path $tmp $f)))).Replace("-", "").ToLower()
         if ($got -ne $sums[$f]) { Die "checksum mismatch for ${f}: refusing to install" }
     }
+    foreach ($f in $Files) {
+        if (-not $coming.ContainsKey($f)) { Get-ReleaseFile $f } elseif (-not (Wait-ReleaseFile $coming[$f] $f)) { Get-ReleaseFile $f }
+        Test-Sum $f
+    }
     Write-Host "  checksums match SHA256SUMS"
 
-    # Then their signature: finds files that somebody else put there. Until it is right, nothing outside $tmp is touched.
-    $bundle = Join-Path $tmp "release.sigstore.json"
-    if (-not $From) {
-        try {
-            Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 "https://github.com/$Repo/releases/download/$Tag/release.sigstore.json" -OutFile $bundle
-        } catch {
-            # Not there (404): the check says what that means, for a release from before there was one, or for a newer one.
-            $code = $(if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 })
-            if (Test-Path $bundle) { Remove-Item -Force $bundle }
-            if ($code -ne 404) { Die "could not download the signature of ${Tag}: try again later. Nothing was changed. ($($_.Exception.Message))" }
-        }
-    } elseif (Test-Path (Join-Path $From "release.sigstore.json")) {
-        Copy-Item (Join-Path $From "release.sigstore.json") $bundle
-    }
-    if ($From -and -not (Test-Path $bundle) -and -not $Tag) {
+    # Then their signature: finds files that somebody else put there. Until it is right, nothing outside $tmp is touched, and
+    # nothing of the release runs. Without a signature (404) the check says what that means: a release from before there was one, or a newer one.
+    $signed = Wait-ReleaseFile $coming["release.sigstore.json"] "the signature"
+    if ($From -and -not $signed -and -not $Tag) {
         Write-Host "  not checked who built them: $From has no release.sigstore.json"
     } else {
-        # With the client's own environment where there is one, else with one that goes away again.
-        $script = Join-Path $tmp "check_release.py"
-        [IO.File]::WriteAllText($script, $CheckRelease)
-        $checker = Join-Path $Share "venv\Scripts\python.exe"
-        if (-not (Test-Path $checker) -or (Quiet $checker @("-I", "-B", "-c", "import cryptography, sys; sys.exit(int(cryptography.__version__.split('.')[0]) < 42)")) -ne 0) {
-            $WhatFor = "It is for checking the signature; nothing was changed. "
-            $needed = Join-Path $tmp "requirements-check.txt"
-            [IO.File]::WriteAllText($needed, $Requirements)
-            New-Venv (Join-Path $tmp "venv") @("-r", $needed)
-            $checker = Join-Path $tmp "venv\Scripts\python.exe"
-            $WhatFor = ""
-        }
-        $ask = @("-I", "-B", $script, "--repo", $Repo)
+        $ask = @($checker | Select-Object -Skip 1) + @($script, "--repo", $Repo)
         if ($Tag) { $ask += @("--tag", $Tag) }
         $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-        try { $said = (& $checker @ask $tmp SHA256SUMS @Files 2>$null | Out-String).Trim(); $right = $LASTEXITCODE -eq 0 } finally { $ErrorActionPreference = $eap }
+        try { $said = (& $checker[0] @ask $tmp SHA256SUMS @Files 2>$null | Out-String).Trim(); $right = $LASTEXITCODE -eq 0 } finally { $ErrorActionPreference = $eap }
         if (-not $said) { $right = $false; $said = "the check of its signature did not run" }
         if (-not $right) { Die "$(if ($Tag) { $Tag } else { $From }) is not installed: $said. Nothing was changed" }
         Write-Host "  $said"
+    }
+    $WhatFor = ""
+
+    # The packed program, now that it is known to be the right one. What comes out has its line in SHA256SUMS, too.
+    if ($Files[0] -eq $packed) {
+        $unxz = Join-Path $tmp "unxz.py"
+        [IO.File]::WriteAllText($unxz, "import lzma, shutil, sys`nwith lzma.open(sys.argv[1]) as packed, open(sys.argv[2], 'wb') as out:`n    shutil.copyfileobj(packed, out, 1 << 20)`n")
+        if ((Quiet $checker[0] (@($checker | Select-Object -Skip 1) + @($unxz, (Join-Path $tmp $packed), (Join-Path $tmp $NodeAsset)))) -ne 0) { Get-ReleaseFile $NodeAsset }
+        Test-Sum $NodeAsset
     }
 
     New-Item -ItemType Directory -Force -Path $BinDir, $Share | Out-Null
@@ -658,8 +908,23 @@ try {
     $oldClient = Join-Path $Share "islandmail.py"
     if (Test-Path $oldClient) { Copy-Item (Join-Path $tmp "$was.py") $oldClient -Force }
 
-    # The client's private Python environment.
-    New-Venv (Join-Path $Share "venv") @("-r", (Join-Path $Share "requirements.txt"))
+    # The client's private Python environment. The packages' own files need no pip in it, which takes several seconds.
+    $same = [IO.File]::ReadAllText((Join-Path $tmp "requirements.txt")).Replace("`r", "").Trim() -eq $Requirements.Replace("`r", "").Trim()
+    $done = $false
+    if ($same -and $how -eq "packages") {
+        $lib = Join-Path $venv "Lib\site-packages"
+        if ((Quiet $python[0] (@($python | Select-Object -Skip 1) + @("-m", "venv", "--without-pip", $venv))) -eq 0 -and (Test-Path $lib)) {
+            Get-ChildItem -LiteralPath (Join-Path $tmp "packages") | ForEach-Object {
+                $to = Join-Path $lib $_.Name
+                if (Test-Path -LiteralPath $to) { Remove-Item -Recurse -Force -LiteralPath $to }
+                Move-Item -LiteralPath $_.FullName -Destination $to
+            }
+            $done = (Quiet (Join-Path $venv "Scripts\python.exe") @("-I", $packages, "there")) -eq 0
+        }
+    } elseif ($same -and $how -eq "own") {
+        $done = (Quiet (Join-Path $venv "Scripts\python.exe") @("-I", "-B", $packages, "there")) -eq 0
+    }
+    if (-not $done) { New-Venv $venv @("-r", (Join-Path $Share "requirements.txt")) }
 
     # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
     $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
@@ -675,7 +940,7 @@ try {
 
     & $node --version
     if ($LASTEXITCODE -ne 0) { Die "the installed currents-node does not run" }
-    if ((Quiet (Join-Path $BinDir "currents.cmd") @("--help")) -ne 0) { Die "the installed currents client does not run" }
+    $help = Start-Beside (Join-Path $venv "Scripts\python.exe") @((Join-Path $Share "currents.py"), "--help") "help"   # beside the next, which can take a second
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if (-not (($userPath -split ';') -contains $BinDir)) {
@@ -683,6 +948,7 @@ try {
         Write-Host "added $BinDir to your user PATH (new terminals)"
     }
     if (-not (($env:Path -split ';') -contains $BinDir)) { $env:Path = "$BinDir;$env:Path" }
+    if ((Wait-Beside $help) -ne 0) { Die "the installed currents client does not run" }
 
     Write-Host ""
     $nodes = @(Get-Process -Name currents-node, islandmail-node -ErrorAction SilentlyContinue)
@@ -714,5 +980,6 @@ try {
         Write-Host "  currents start NAME     without one: you're the first, and NAME is your agent's name"
     }
 } finally {
+    foreach ($d in $coming.Values) { if ($d.Client) { $d.Client.CancelAsync() } }   # what still downloads when something else failed
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

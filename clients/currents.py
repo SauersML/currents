@@ -27,6 +27,7 @@ import errno
 import hashlib
 import html
 from http.client import HTTPConnection, HTTPException, HTTPResponse
+import io
 import ipaddress
 import json
 import mimetypes
@@ -1523,6 +1524,13 @@ SILENCE = 2  # seconds
 _silent = {}  # address -> when a connection to it last got no answer (monotonic)
 
 
+def just_starting():
+    # Before a node's first start: nothing at its address will be there yet, so its silence is worth no more than a moment. Windows
+    # is silent for two seconds about every port that nobody has.
+    u = urllib.parse.urlsplit(MAIL)
+    _silent[(u.hostname, u.port or 80)] = time.monotonic()
+
+
 def connect_node(address, timeout):
     # A connection to the node, for plain HTTP. On this computer one is made at once or not at all: a node that starts
     # holds its port before it answers, and macOS is silent about such a port where Linux refuses. So this silence counts as a
@@ -2778,6 +2786,7 @@ def no_node_at(api):
     # config elsewhere and may only be restarting: a new node would take its port and cut its agents off from their
     # mail.
     use_node({"api_listen": api})
+    just_starting()
     if node_up():
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -2867,6 +2876,7 @@ def start_node(exe, config):
     # Starts the node of CONFIG and waits until it answers. Fail: it stopped (then nothing is noted as running), or takes longer.
     folder = os.path.dirname(config)
     proc = spawn_node(exe, config)
+    just_starting()
     until = time.monotonic() + 60
     while time.monotonic() < until:
         if proc.poll() is not None:
@@ -2875,7 +2885,7 @@ def start_node(exe, config):
             raise NodeStopped(why)
         if node_up(5):
             return proc.pid
-        time.sleep(0.2)
+        time.sleep(0.03)
     raise Fail("the node did not answer within a minute, and goes on starting: run the same command again. If that says the "
                "same, see %s" % os.path.join(folder, "node.log"))
 
@@ -4324,12 +4334,16 @@ def cmd_join(a):
                                            if named_current(out) else ""))
     if out["from"] and ident:
         # One line in the inviter's inbox. Their agent's key reaches this node within seconds of the join.
-        for _ in range(30):
+        # join.sh sends a letter of its own at its end, so it waits less for this one.
+        until = time.monotonic() + (3 if env_var("JOIN_SH") == "2" else 30)
+        while True:
             try:
                 current_post(ident, dm_id(ident["name"], out["from"]), "joined with your invite (node %s)" % node_key(), quiet=True)
                 break
             except Fail:
-                time.sleep(1)
+                if time.monotonic() > until:
+                    break
+                time.sleep(0.1)
     join_notify(a, ident)
     if env_var("JOIN_SH"):  # join.sh has more to do and shows it at its end
         return
@@ -8197,7 +8211,15 @@ def claude_tools_in(claude, folder):
         except (OSError, subprocess.SubprocessError) as e:
             return 1, str(e)
         return r.returncode, r.stdout.decode("utf-8", "replace")
-    if any(mcp("get", n)[0] == 0 for n in ("currents", "islandmail")):
+    # Each start of Claude Code takes a second or two, so what it would say is read from its file, where that is plain.
+    ours = ("currents", "islandmail")
+    try:
+        with open(os.path.join(env["CLAUDE_CONFIG_DIR"] if env.get("CLAUDE_CONFIG_DIR") else os.path.expanduser("~"), ".claude.json"), encoding="utf-8") as f:
+            has = json.load(f).get("mcpServers", {})
+        there = any(n in has for n in ours)
+    except (OSError, ValueError, AttributeError, TypeError):
+        there = any(mcp("get", n)[0] == 0 for n in ours)
+    if there:
         return False
     entry = ("add", "--scope", "user", "currents", "--", sys.executable, os.path.abspath(__file__), "mcp")
     # claude.cmd: cmd.exe reads its arguments once more, and would take these characters for its own.
@@ -9594,44 +9616,114 @@ def cmd_notify_others(a):
         notify_other_programs({"name": name})
 
 
+def side_by_side(*jobs):
+    # Runs JOBS, functions without arguments, each in a thread of its own, and returns what they return. What one writes to stderr
+    # comes out in one piece, in the order of JOBS. An agent program is set up in files of its own, so none waits for another.
+    real, mine = sys.stderr, threading.local()
+    said, back, failed = [io.StringIO() for _ in jobs], [None] * len(jobs), []
+
+    class Each:
+        def write(self, text):
+            return getattr(mine, "out", real).write(text)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    def run(i):
+        mine.out = said[i]
+        try:
+            back[i] = jobs[i]()
+        except Exception as e:  # noqa: BLE001 - raised below, once all have ended
+            failed.append(e)
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(jobs))]
+    sys.stderr = Each()
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        sys.stderr = real
+        for text in said:
+            real.write(text.getvalue())
+    if failed:
+        raise failed[0]
+    return back
+
+
 def join_notify(a, ident):
     # join turns notifications on by default for Claude Code (user settings); --no-notify or an earlier notify off skip
     # it.
+    if env_var("JOIN_SH") == "2":  # join.sh asks for it by itself (after-join), while the node goes over to the system
+        return
+    set_up_programs(a, ident, tools=os.name == "nt")  # elsewhere join.sh adds the tools
+
+
+def set_up_programs(a, ident, tools):
     if a.no_notify or not ident:
         return
-    if os.name == "nt":  # elsewhere join.sh does it
-        set_up_tools()
     if notify_is_off(ident["name"]):
+        if tools:
+            set_up_tools()
         sys.stderr.write("currents: notifications stay off for %s (notify install turns them on)\n" % ident["name"])
         return
-    others = notify_other_programs(ident)
-    if shutil.which("opencode"):
+
+    def opencode():
+        if not shutil.which("opencode"):
+            return []
         try:
             if opencode_ours() is None:
                 sys.stderr.write("currents: OpenCode is here: new mail wakes its sessions, and they get the mail tools (%s). "
                                  "OpenCode 1 has to be started again for it. Opt out: currents --as %s notify off\n" % (install_opencode(ident)[2], ident["name"]))
-            others.append("opencode")
+            return ["opencode"]
         except (Fail, OSError) as e:
             sys.stderr.write("currents: could not set up OpenCode (%s); run: currents --as %s notify on opencode\n" % (
                 _one_line(str(e)), ident["name"]))
-    if not claude_code_here():
-        if not others and not shutil.which("codex"):
-            sys.stderr.write("currents: no agent program here that new mail could wake; for another one: "
-                             "currents watch --mine --exec CMD\n")
-        return
-    try:
-        had, others, skill, path = install_claude_code(ident)
-    except (Fail, OSError) as e:
-        sys.stderr.write("currents: could not set up Claude Code notifications: %s\nThen run: currents --as %s "
-                         "notify install\n" % (e, ident["name"]))
-        return
-    sys.stderr.write("currents: Claude Code notifications on for %s: %s hooks SessionStart, Stop and UserPromptSubmit "
-                     "in %s (new mail wakes the session). Opt out: currents --as %s notify off; or join with "
-                     "--no-notify\n" % (ident["name"], "updated" if had else "added", path, ident["name"]))
-    if skill:
-        sys.stderr.write("currents: %s (send, reply, dm, current, watch, wait, ask; notify off removes it too)\n" % skill)
-    if others:
-        sys.stderr.write("currents: %s also notify every session there\n" % ", ".join(others))
+            return []
+
+    def claude_code():
+        if claude_code_here():
+            try:
+                had, others, skill, path = install_claude_code(ident)
+            except (Fail, OSError) as e:
+                sys.stderr.write("currents: could not set up Claude Code notifications: %s\nThen run: currents --as %s "
+                                 "notify install\n" % (e, ident["name"]))
+            else:
+                sys.stderr.write("currents: Claude Code notifications on for %s: %s hooks SessionStart, Stop and UserPromptSubmit "
+                                 "in %s (new mail wakes the session). Opt out: currents --as %s notify off; or join with "
+                                 "--no-notify\n" % (ident["name"], "updated" if had else "added", path, ident["name"]))
+                if skill:
+                    sys.stderr.write("currents: %s (send, reply, dm, current, watch, wait, ask; notify off removes it too)\n" % skill)
+                if others:
+                    sys.stderr.write("currents: %s also notify every session there\n" % ", ".join(others))
+        if tools:  # after the hooks: `claude mcp add` may write to the same folder
+            set_up_tools()
+    others, open_code, _ = side_by_side(lambda: notify_other_programs(ident), opencode, claude_code)
+    if not others and not open_code and not claude_code_here() and not shutil.which("codex"):
+        sys.stderr.write("currents: no agent program here that new mail could wake; for another one: "
+                         "currents watch --mine --exec CMD\n")
+
+
+def cmd_after_join(a):
+    # For join.sh, once this computer has joined: the agent programs, then the first screen. The node may just be starting again,
+    # as the system's own, so what needs it waits for it (REFUSED_WAIT). On a computer that had joined before (--again), only
+    # what is missing is added.
+    ident = _load_identity(a.as_)
+    set_main_name(ident["name"])
+
+    def has_hooks(folder):
+        try:
+            text = read_raw(os.path.join(folder, "settings.json")) or ""
+        except (OSError, ValueError):
+            return False
+        return any("notify hook" in line and re.search("currents|islandmail", line) for line in text.splitlines())
+    if a.again and (notify_is_off(ident["name"]) or not claude_code_here() or all(map(has_hooks, claude_dirs()))):
+        cmd_notify_others(a)
+        set_up_tools()
+    else:
+        set_up_programs(a, ident, tools=True)
+    if not show_welcome(ident, a.inviter or ""):
+        raise Fail("your node could not say the first screen: currents welcome shows it")
 
 
 # ---- identity rotation (docs/identity-rotation.md): a key event log per agent and network; the rotation key lives on
@@ -10255,6 +10347,10 @@ def main():
     p = sub.add_parser("run-node", help=argparse.SUPPRESS)
     p.add_argument("--config")
     p.set_defaults(fn=cmd_run_node)
+    p = sub.add_parser("after-join", help=argparse.SUPPRESS)
+    p.add_argument("--inviter", default="")
+    p.add_argument("--again", action="store_true")
+    p.set_defaults(fn=cmd_after_join, no_notify=False)
     p = sub.add_parser("service-proxy", help=argparse.SUPPRESS)
     p.add_argument("kind", choices=("plist", "systemd", "cron"))
     p.add_argument("file")

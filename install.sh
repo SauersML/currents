@@ -50,15 +50,46 @@ case "$os/$arch" in
 esac
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+tidy() {   # also what is still downloading, when another part has failed
+    local pid
+    for pid in $(jobs -p); do { pkill -P "$pid"; kill "$pid"; wait "$pid"; } 2>/dev/null || true; done
+    rm -rf "$tmp"
+}
+trap tidy EXIT
 
+# What can go on side by side does: `begin NAME COMMAND...`, then `finish NAME "what it is"`, which waits for it, and stops here with
+# what it said if it failed. join.sh reads from the file CURRENTS_STEP what is being waited for, and where the downloads are.
+step() { [ -z "${CURRENTS_STEP:-}" ] || printf '%s\t%s\n' "$1" "$tmp" >"$CURRENTS_STEP"; }
+begin() {
+    local name=$1
+    shift
+    ( trap - EXIT; "$@" ) >"$tmp/$name.said" 2>&1 </dev/null &
+    printf -v "pid_$name" %s "$!"
+}
+finish() {
+    local pid="pid_$1"
+    step "$2"
+    wait "${!pid}" || { cat "$tmp/$1.said" >&2; exit 1; }
+}
+
+no_download() { die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"; }
 get() {  # release files, into $tmp
     local f dl=()
     if [ -n "$FROM" ]; then
         for f in "$@"; do cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; done
     else
         for f in "$@"; do dl+=(-o "$tmp/$f" "$base/$f"); done
-        "${CURL[@]}" --max-time 300 "${dl[@]}" || die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"
+        "${CURL[@]}" --max-time 300 "${dl[@]}" || no_download
+    fi
+}
+get_if_there() {  # the same, but a file that this release doesn't have is left out
+    local f dl=() rc=0
+    if [ -n "$FROM" ]; then
+        for f in "$@"; do [ ! -f "$FROM/$f" ] || cp "$FROM/$f" "$tmp/$f"; done
+    else
+        for f in "$@"; do dl+=(-o "$tmp/$f" "$base/$f"); done
+        "${CURL[@]}" --max-time 300 "${dl[@]}" || rc=$?
+        [ "$rc" = 0 ] || [ "$rc" = 22 ] || no_download   # 22: GitHub answered that there is none
     fi
 }
 if [ -n "$FROM" ]; then
@@ -82,26 +113,28 @@ else
     say "Installing currents $TAG ($plat)"
     base="https://github.com/$REPO/releases/download/$TAG"
 fi
-get SHA256SUMS
-listed() { awk -v n="$1" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS"; }
-# A release from before the new name (--tag v0.4.4, to go back) has its files under the old one.
-old_or_new=currents
-[ -n "$(listed "currents-node-$plat")" ] || [ -z "$(listed "islandmail-node-$plat")" ] || old_or_new=islandmail
-NODE_ASSET="$old_or_new-node-$plat" CLIENT="$old_or_new.py" PI="pi-$old_or_new.ts" OPENCODE="opencode-$old_or_new.js"
-FILES=("$NODE_ASSET" "$CLIENT" requirements.txt)
-# Pi's extension and OpenCode's plugin, in the releases that ship them.
-for f in "$PI" "$OPENCODE"; do [ -z "$(listed "$f")" ] || FILES+=("$f"); done
-get "${FILES[@]}"
 
-# Every file against SHA256SUMS: finds a broken download.
+get_program() {   # packed, which is a fifth to download; releases before v0.5.9 have it only as it is
+    get_if_there "currents-node-$plat.xz"
+    [ -f "$tmp/currents-node-$plat.xz" ] || get_if_there "currents-node-$plat"
+}
+get_signature() {
+    local code
+    if [ -n "$FROM" ]; then
+        [ ! -f "$FROM/release.sigstore.json" ] || cp "$FROM/release.sigstore.json" "$tmp/"
+        return
+    fi
+    code=$(curl -sSL --retry 3 --retry-delay 1 --connect-timeout 10 --max-time 60 -o "$tmp/signature" -w '%{http_code}' "$base/release.sigstore.json") \
+        || die "could not download the signature of $TAG: try again later. Nothing was changed"
+    case "$code" in
+        200) mv "$tmp/signature" "$tmp/release.sigstore.json" ;;
+        404) ;;   # the check says what that means: for a release from before there was one, or for a newer one
+        *) die "could not download the signature of $TAG (GitHub answered ${code:-nothing}): try again later. Nothing was changed" ;;
+    esac
+}
+listed() { awk -v n="$1" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS"; }
 if command -v sha256sum >/dev/null; then sum() { sha256sum "$1" | cut -d' ' -f1; }
 else sum() { shasum -a 256 "$1" | cut -d' ' -f1; }; fi
-for f in "${FILES[@]}"; do
-    want=$(listed "$f")
-    [ -n "$want" ] || die "SHA256SUMS has no line for $f"
-    [ "$(sum "$tmp/$f")" = "$want" ] || die "checksum mismatch for $f: refusing to install"
-done
-say "  checksums match SHA256SUMS"
 
 WHAT_FOR=""   # added to what is said when there's no Python or package for it
 need_python() {  # why there is no Python for the client, and what helps
@@ -110,6 +143,14 @@ need_python() {  # why there is no Python for the client, and what helps
 
 no_package() {
     die "could not get the Python package 'cryptography' from pypi.org: $(grep -v '^ *$' "$tmp/pip.log" | tail -n 1 | sed 's/^ *//'). ${WHAT_FOR}Behind a company proxy: set HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (PIP_INDEX_URL, for uv UV_INDEX_URL)"
+}
+
+find_python() {  # $py: a Python for the client
+    py=$(command -v python3 || true)
+    # A Mac without Apple's developer tools has a python3 that only opens a window offering to install them.
+    [ "$os $py" != "Darwin /usr/bin/python3" ] || xcode-select -p >/dev/null 2>&1 || py=""
+    [ -n "$py" ] || need_python "Currents needs Python, and there is none here"
+    "$py" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"
 }
 
 # A Python environment in $1 with what pip is told after it (uv when present: much faster than venv + pip). Never a
@@ -121,12 +162,8 @@ make_venv() {
         [ -x "$venv/bin/python" ] || uv venv -q "$venv" >/dev/null 2>&1 || die "uv venv $venv failed. $WHAT_FOR"
         uv pip install -q --python "$venv/bin/python" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
     else
-        py=$(command -v python3 || true)
-        # A Mac without Apple's developer tools has a python3 that only opens a window offering to install them.
-        [ "$os $py" != "Darwin /usr/bin/python3" ] || xcode-select -p >/dev/null 2>&1 || py=""
-        [ -n "$py" ] || need_python "Currents needs Python, and there is none here"
-        "$py" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"
-        # One that was cut off while it was made has a python and no pip, and one that uv made never had it.
+        find_python
+        # One that was cut off while it was made has a python and no pip, and one from uv or from the files below never had it.
         if ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
             "$py" -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
         fi
@@ -134,7 +171,40 @@ make_venv() {
     fi
 }
 
-# Then their signature: finds files that somebody else put there. Until it is right, nothing outside $tmp is touched.
+own_index() {  # whoever has an index of their own for Python packages gets them from there
+    [ -n "${PIP_INDEX_URL:-}${PIP_NO_INDEX:-}${PIP_CONFIG_FILE:-}" ] || grep -qsE '^ *(index-url|no-index) *=' \
+        /etc/pip.conf "$HOME/.pip/pip.conf" "${XDG_CONFIG_HOME:-$HOME/.config}/pip/pip.conf" "$HOME/Library/Application Support/pip/pip.conf"
+}
+# The packages' own files into $tmp/packages, side by side, checked by their hash: a second instead of the ten that venv and
+# pip take. False when there are none for this Python, or their server can't be reached: then pip has to do it.
+unpack_packages() {
+    local addresses address pids="" pid
+    ! own_index || return 1
+    addresses=$("$py" -I -B "$tmp/get_packages.py" list 2>/dev/null) || return 1
+    mkdir -p "$tmp/wheels"
+    for address in $addresses; do
+        curl -fsSL --retry 1 --connect-timeout 5 --max-time 120 -o "$tmp/wheels/${address##*/}" "$address" & pids="$pids $!"
+    done
+    for pid in $pids; do wait "$pid" || return 1; done
+    "$py" -I -B "$tmp/get_packages.py" unpack "$tmp/wheels" "$tmp/packages"
+}
+
+# A Python with `cryptography` for checking the signature, and what the client needs, while the rest downloads. Notes in
+# $tmp/how: "there" (the client's own environment is there and right), "old" (it is there, for the check), "venv" (one in $tmp
+# that goes away again) or "packages PYTHON" (unpacked in $tmp/packages, for that Python).
+get_python() {
+    local own="$SHARE/venv/bin/python" py="" usable=""
+    if "$own" -I -B "$tmp/get_packages.py" there 2>/dev/null; then echo there >"$tmp/how"; return; fi
+    if "$own" -I -B -c 'import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null; then usable=1; fi
+    if ! command -v uv >/dev/null; then
+        if [ -n "$usable" ]; then py=$(find_python >/dev/null 2>&1; echo "$py"); else find_python; fi
+        if [ -n "$py" ] && unpack_packages; then echo "packages $py" >"$tmp/how"; return; fi
+    fi
+    if [ -n "$usable" ]; then echo old >"$tmp/how"; return; fi
+    PYTHONPYCACHEPREFIX="$tmp/pyc" make_venv "$tmp/venv" -r "$tmp/requirements-check.txt"   # Apple's python3 would leave a cache in the home
+    echo venv >"$tmp/how"
+}
+
 cat >"$tmp/check_release.py" <<'CHECK_RELEASE'
 """Was this release really built by the repository's own build.yml, from the release's tag?
 
@@ -467,26 +537,8 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 CHECK_RELEASE
-if [ -z "$FROM" ]; then
-    code=$(curl -sSL --retry 3 --retry-delay 1 --connect-timeout 10 --max-time 60 -o "$tmp/signature" -w '%{http_code}' "$base/release.sigstore.json") \
-        || die "could not download the signature of $TAG: try again later. Nothing was changed"
-    case "$code" in
-        200) mv "$tmp/signature" "$tmp/release.sigstore.json" ;;
-        404) ;;   # the check says what that means: for a release from before there was one, or for a newer one
-        *) die "could not download the signature of $TAG (GitHub answered ${code:-nothing}): try again later. Nothing was changed" ;;
-    esac
-elif [ -f "$FROM/release.sigstore.json" ]; then
-    cp "$FROM/release.sigstore.json" "$tmp/"
-fi
-if [ -n "$FROM" ] && [ ! -f "$tmp/release.sigstore.json" ] && [ -z "$TAG" ]; then
-    say "  not checked who built them: $FROM has no release.sigstore.json"
-else
-    # With the client's own environment where there is one, else with one that goes away again.
-    checker="$SHARE/venv/bin/python"
-    if ! "$checker" -I -B -c 'import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null; then
-        WHAT_FOR="It is for checking the signature; nothing was changed. "
-        # Exactly these files of the Python package index, by their SHA-256: a copy of clients/requirements.txt.
-        cat >"$tmp/requirements-check.txt" <<'REQUIREMENTS'
+# Exactly these files of the Python package index, by their SHA-256: a copy of clients/requirements.txt.
+cat >"$tmp/requirements-check.txt" <<'REQUIREMENTS'
 # Written by .github/pin_requirements.py. Intel Macs: 48.0.1 is the last version with a ready-made package for them; a newer one would have to be compiled there.
 cffi==2.0.0 ; python_full_version < '3.10' and platform_python_implementation != 'PyPy' \
     --hash=sha256:00bdf7acc5f795150faa6957054fbbca2439db2f775ce831222b66f192f03beb \
@@ -611,17 +663,267 @@ typing-extensions==4.16.0 ; python_full_version < '3.11' \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
     --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
 REQUIREMENTS
-        PYTHONPYCACHEPREFIX="$tmp/pyc" make_venv "$tmp/venv" -r "$tmp/requirements-check.txt"   # Apple's python3 would leave a cache in the home
-        checker="$tmp/venv/bin/python" WHAT_FOR=""
-    fi
-    said=$("$checker" -I -B "$tmp/check_release.py" --repo "$REPO" ${TAG:+--tag "$TAG"} "$tmp" SHA256SUMS "${FILES[@]}") \
+cat >"$tmp/get_packages.py" <<'GET_PACKAGES'
+"""The client's Python packages, straight from the files of the Python package index, without pip.
+
+    python get_packages.py list              the address of each file that this Python needs, a line each
+    python get_packages.py unpack FROM TO    those files, downloaded into the folder FROM, checked and unpacked into TO
+    python get_packages.py fetch TO          both: downloads them itself, for Windows
+    python get_packages.py there             whether this Python has these versions already
+
+Exit code 3: there is no file here for this Python or system, so pip or uv has to find one. install.sh and install.ps1 carry a
+copy of this file; .github/pin_requirements.py writes FILES from clients/requirements.txt. Each line there is a file's name and
+its BLAKE2b-256, which is also its address, so that what is unpacked is exactly the file that was written down here.
+pycparser is left out: cffi needs it for reading C, which the client doesn't do.
+"""
+import hashlib
+import io
+import os
+import platform
+import re
+import sys
+import sysconfig
+import zipfile
+
+FILES = """
+cffi-2.0.0-cp39-cp39-macosx_10_13_x86_64.whl c0cc08ed5a43f2996a16b462f64a7055c6e962803534924b9b2f1371d8c00b7b
+cffi-2.0.0-cp39-cp39-macosx_11_0_arm64.whl 3dde38d9726324e127f727b4ecc376bc85e505bfe61ef130eaf3f290c6847dd4
+cffi-2.0.0-cp39-cp39-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 1512a7a79bd0df4c3bff744b2d7e52cc1b68d5e7e427b384252c42366dc1ecbc
+cffi-2.0.0-cp39-cp39-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 1f74cc4096ce66f5939042ae094e2e96f53426a979864aa1f96a621ad128be27
+cffi-2.0.0-cp39-cp39-win_amd64.whl 548fa1e836f82d8e32a97e6b29cc8f641779181ac7363734f12df27db803ebda
+cffi-2.1.1-cp310-cp310-macosx_10_15_x86_64.whl b6d22cde336b375f55c76ca670f0be3978cc048e31e24f3b4d7ce8473150a388
+cffi-2.1.1-cp310-cp310-macosx_11_0_arm64.whl 941a4b2f7c92293ba05cbd4a9a1b28faaf0326272d9488e6354657571c48a7aa
+cffi-2.1.1-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.whl a3b90f2e58b2cefa33255bff36935d42b13180fe559bba82596540eb404bde7d
+cffi-2.1.1-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 757760bebf6f818bec84210ac5b6979ce4eeadce6fbbaabc9c7ab23e506d1ce5
+cffi-2.1.1-cp310-cp310-win_amd64.whl ba0b644a2ec1a4eaba49c2939410bb1eb1d25b09d6d0582f5d2f95c537043725
+cffi-2.1.1-cp311-cp311-macosx_10_15_x86_64.whl 70d216d99a0c4948febc0ebd133a13b2f688ff7f8cb04da971e1128872ce0c03
+cffi-2.1.1-cp311-cp311-macosx_11_0_arm64.whl cd9531b535a9f0220ae9f357de4a08d57ce89cb417653c2fd9f075f50822a388
+cffi-2.1.1-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.whl ad66c19feabb28485b6e0bbaaafa90837a1ef5d302e90f2178bd33f17a49879b
+cffi-2.1.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl f7a44399daaf8f7dfee9d7c3327fdb0426ee041cc63edc358b93911ceb2bfc7a
+cffi-2.1.1-cp311-cp311-win_amd64.whl 73c077ba02423c2f7d7091143c45cd49e0e6575c4c1967394bb542bd923a9b74
+cffi-2.1.1-cp311-cp311-win_arm64.whl 7c479f1f85f9672ceda4984dc6c4f8824e8558992a2972c3d3c81fb8eb28d4ba
+cffi-2.1.1-cp312-cp312-macosx_10_15_x86_64.whl 106943965eccfdead3b9220015fd1320e117be8c6ed01a62ffab76eeb752f5d5
+cffi-2.1.1-cp312-cp312-macosx_11_0_arm64.whl 547d16e5a096677b5e313ca80cd5e5170efa3ea44624a82bb111925522da64b1
+cffi-2.1.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 44def98430906df1545ffde0d543dd124a7a439bc2cd32b36b9c53f805df7333
+cffi-2.1.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl b1dbdceb9dd5b231e1da801793f8acc9f3c52a7e1afe40bb1aae37e02b0faad5
+cffi-2.1.1-cp312-cp312-win_amd64.whl d979615cc094e2fb508cade7de88d3b4f6c4ec2bab695c97bce9153dc65aadf5
+cffi-2.1.1-cp312-cp312-win_arm64.whl 70c6d0ea84713fe46b243a436a18fcd47d639732747e21635c8a27191b06dc30
+cffi-2.1.1-cp313-cp313-macosx_10_15_x86_64.whl a7462e5fdde8555706dd98139a910ca11be02809f3f605ce956f655d0214e100
+cffi-2.1.1-cp313-cp313-macosx_11_0_arm64.whl 55414c7042f317b9217502988f0873af87e16ad606dc20f84e546e3e6ce9764c
+cffi-2.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 376f3b5ce4c3b2192d250f04908f2bfd91ef34552ec8f7716a5d4abdb8d67bb2
+cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 959586342356ff5953b3fb06f7ef7c5bee212d45e770abc7218d451b9148313c
+cffi-2.1.1-cp313-cp313-win_amd64.whl 60a68b149b2c3f2e11aaa1618ef64500b45f50f22c57a977a4dff1aff1f91042
+cffi-2.1.1-cp313-cp313-win_arm64.whl 019a11f687cb39d6a3504060d5242f04f48c735afb4d3d533958a20594890cb2
+cffi-2.1.1-cp314-cp314-macosx_10_15_x86_64.whl d999c4b0c17cacdc9c3b8f280026286a9826d6a208c0f047591a3c3ce99b91fd
+cffi-2.1.1-cp314-cp314-macosx_11_0_arm64.whl b3a99db617d05d7367c1ad0ab00b3aa6e6f9281edd689b4ee9ea0e5a84e89c97
+cffi-2.1.1-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 67b8b42132ca113dc567d37684437b46ca1dafc885902b02a110a02d5b511857
+cffi-2.1.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl e9024e7d553a7ac4b4238b38b3c1b80d486e9d4436f8d2acbf87a0997fe3f402
+cffi-2.1.1-cp314-cp314-win_amd64.whl a7061c3e01e3ba14c39f6d10bfbac52753b7e22259e38088e5cfe1d704918690
+cffi-2.1.1-cp314-cp314-win_arm64.whl 875bda4e39efe18eeb89cf580ea9cfc66b6a7c3eadb808fc0cc1d3a295cb5a5d
+cffi-2.1.1-cp315-cp315-macosx_10_15_x86_64.whl 1b8aaf668013284634733f02d683458a0728739c7d6ddb5e14cb0c20832266fe
+cffi-2.1.1-cp315-cp315-macosx_11_0_arm64.whl 0c752f5207ff6d1a613133b23a5203cc0c2a628313b5eb3974d7956ae3c57950
+cffi-2.1.1-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.whl e2319e1313b0a6e30e91b3b3d3fff51ae99c857c07738e3afcce1f7334e1b7ab
+cffi-2.1.1-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 441629e6d01b388bef055ecd6ca8244b3f4d336bd09e92d5d892187b9601084e
+cffi-2.1.1-cp315-cp315-win_amd64.whl e0315158704cc474ab65c1647932e88be78dc0873f47130e253be38bcaf13d01
+cffi-2.1.1-cp315-cp315-win_arm64.whl cc4bb3a2da8570c704ffc0f9762cdc3ec0f02c8573798e0b5cf7f11c82bbb70f
+cryptography-48.0.1-cp311-abi3-macosx_10_9_universal2.whl 1bbcee4137cbbe105652c0ee4252792b78fc8e7afa4b8e61d9d5dc05a7f45731
+cryptography-48.0.1-cp39-abi3-macosx_10_9_universal2.whl ca6c00fa2a95997164c8b2072ce327c23d4ab20809ccc323ea5fab91e53a4bba
+cryptography-51.0.1-cp311-abi3-macosx_11_0_arm64.whl 497f8e4e67c45d820ac683a7c99e0542f2f2a30cc7431f1233bda41669edbd29
+cryptography-51.0.1-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl a7736be5b6f06254e4fbd438a809033da3b59d32211dad3a59b2f7745e7b9fe3
+cryptography-51.0.1-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl 58f5f32332f6ed7c4938c234a69c8a67bb6392fc9923374a7ebc05a405f96d4b
+cryptography-51.0.1-cp311-abi3-win_amd64.whl 1883bf4889a36372945397435ab22b9129de03c8c3c6ae5f511fdb160e97797f
+cryptography-51.0.1-cp311-abi3-win_arm64.whl cefd4eb773148aec8a4e7e862561cc48782bdc9885f28b70315c6ed49e532f9c
+cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl 4b6c1f3569f24c197a442a5e3618ff9e2c9bef198fe394072fb4e82fff829087
+cryptography-51.0.1-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl 4c9b5ac655631c6df557636755bae5b162516e177bd3248aca2e24d304e729e1
+cryptography-51.0.1-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl c3a6019a2bc65b9d8cf6aea36a6556a4230ccebca8d0e7203e290779ae63ab0d
+cryptography-51.0.1-cp39-abi3-win_amd64.whl cec645e5c33ea2d06740f297fb44a351cf9b8d1bc8d633bff45c66716ee7b149
+typing_extensions-4.16.0-py3-none-any.whl 49d3b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80
+"""
+
+
+def fits(tag):
+    """How well a file with this TAG (python-abi-platform) suits this Python; 0: not at all."""
+    python, abi, system = tag.split("-")
+    here = sys.version_info[1]
+    if tag == "py3-none-any":
+        return 1
+    if abi not in ("abi3", "cp3%d" % here) or not python[3:].isdigit() or int(python[3:]) > here or abi != "abi3" and python != abi:
+        return 0
+    machine = platform.machine().lower()
+    m = re.search(r"(macosx|manylinux)_(\d+)_(\d+)_(\w+)$", system)
+    if not m:
+        return int(python[3:]) if system.replace("_", "-") == sysconfig.get_platform() else 0
+    kind, at_least, arch = m.group(1), (int(m.group(2)), int(m.group(3))), m.group(4)
+    if kind == "macosx":
+        now = platform.mac_ver()[0] if sys.platform == "darwin" else ""
+        now = "11.0" if now == "10.16" else now   # what a Python built for older systems is told on every newer one
+    else:
+        name, now = platform.libc_ver() if sys.platform == "linux" else ("", "")
+        now = now if name == "glibc" else ""
+    have = tuple(int(n) for n in re.findall(r"\d+", now)[:2])
+    # The files for both kinds of Mac are the older version, which is here for Intel alone (clients/requirements.txt).
+    return int(python[3:]) if have and have >= at_least and machine == arch.replace("universal2", "x86_64") and sys.maxsize > 2 ** 32 else 0
+
+
+def needed():
+    """[(file name, BLAKE2b-256)] for this Python, or None when a package has no file for it."""
+    if sys.implementation.name != "cpython" or sysconfig.get_config_var("Py_GIL_DISABLED"):
+        return None
+    best = {}
+    for line in FILES.split("\n"):
+        if not line:
+            continue
+        name, digest = line.split()
+        package, version, tag = name[:-len(".whl")].split("-", 2)
+        how = fits(tag)
+        if how > best.get(package, (0,))[0]:
+            best[package] = (how, name, digest)
+    want = ["cryptography", "cffi"] + (["typing_extensions"] if sys.version_info < (3, 11) else [])
+    return [best[p][1:] for p in want] if all(p in best for p in want) else None
+
+
+def address(name, digest):
+    return "https://files.pythonhosted.org/packages/%s/%s/%s/%s" % (digest[:2], digest[2:4], digest[4:], name)
+
+
+def unpack(name, digest, data, to):
+    if hashlib.blake2b(data, digest_size=32).hexdigest() != digest:
+        sys.exit("%s is not the file it should be" % name)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        z.extractall(to)
+
+
+def fetch(files, to):
+    import concurrent.futures
+    import urllib.request
+
+    def get(file):
+        with urllib.request.urlopen(address(*file), timeout=20) as r:
+            return r.read()
+    with concurrent.futures.ThreadPoolExecutor(len(files)) as pool:
+        for file, data in zip(files, pool.map(get, files)):
+            unpack(*file, data, to)
+
+
+def there(files):
+    from importlib import metadata
+    try:
+        import cryptography.hazmat.bindings._rust  # noqa: F401 - whether it loads
+        return all(metadata.version(name.split("-")[0]) == name.split("-")[1] for name, _ in files)
+    except (ImportError, metadata.PackageNotFoundError):
+        return False
+
+
+def main(what, *folders):
+    files = needed()
+    if files is None:
+        return 3
+    if what == "list":
+        print("\n".join(address(*f) for f in files))
+    elif what == "unpack":
+        for name, digest in files:
+            with open(os.path.join(folders[0], name), "rb") as f:
+                unpack(name, digest, f.read(), folders[1])
+    elif what == "fetch":
+        fetch(files, folders[0])
+    elif what == "there":
+        return 0 if there(files) else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:]))
+GET_PACKAGES
+
+WHAT_FOR="It is for checking the signature; nothing was changed. "
+[ -z "$FROM" ] || [ -n "$TAG" ] || [ -f "$FROM/release.sigstore.json" ] || WHAT_FOR="Nothing was changed. "
+begin program get_program
+begin python get_python
+begin signature get_signature
+begin files get_if_there SHA256SUMS currents.py requirements.txt pi-currents.ts opencode-currents.js
+
+finish files "downloading from github.com"
+[ -s "$tmp/SHA256SUMS" ] || get SHA256SUMS   # says what is wrong
+# A release from before the new name (--tag v0.4.4, to go back) has its files under the old one.
+old_or_new=currents
+[ -n "$(listed "currents-node-$plat")" ] || [ -z "$(listed "islandmail-node-$plat")" ] || old_or_new=islandmail
+PROGRAM="$old_or_new-node-$plat" CLIENT="$old_or_new.py" PI="pi-$old_or_new.ts" OPENCODE="opencode-$old_or_new.js"
+finish python "getting what Python needs, from pypi.org"
+finish program "downloading the program"
+NODE_ASSET=$PROGRAM
+[ ! -f "$tmp/$PROGRAM.xz" ] || NODE_ASSET=$PROGRAM.xz
+FILES=("$NODE_ASSET" "$CLIENT" requirements.txt)
+# Pi's extension and OpenCode's plugin, in the releases that ship them.
+for f in "$PI" "$OPENCODE"; do [ -z "$(listed "$f")" ] || FILES+=("$f"); done
+for f in "${FILES[@]}"; do [ -f "$tmp/$f" ] || get "$f"; done
+
+# Every file against SHA256SUMS: finds a broken download.
+right_sum() {
+    local want
+    want=$(listed "$1")
+    [ -n "$want" ] || die "SHA256SUMS has no line for $1"
+    [ "$(sum "$tmp/$1")" = "$want" ] || die "checksum mismatch for $1: refusing to install"
+}
+for f in "${FILES[@]}"; do right_sum "$f"; done
+say "  checksums match SHA256SUMS"
+
+# Then their signature: finds files that somebody else put there. Until it is right, nothing outside $tmp is touched, and
+# nothing of the release runs.
+finish signature "downloading the signature"
+read -r how py <"$tmp/how"
+checker=("$SHARE/venv/bin/python" -I -B)
+[ "$how" != venv ] || checker=("$tmp/venv/bin/python" -I -B)
+[ "$how" != packages ] || checker=("$py" -I -B -c 'import runpy, sys
+sys.path.insert(0, sys.argv[1])
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "$tmp/packages")
+step "checking the signature"
+if [ -n "$FROM" ] && [ ! -f "$tmp/release.sigstore.json" ] && [ -z "$TAG" ]; then
+    say "  not checked who built them: $FROM has no release.sigstore.json"
+else
+    said=$("${checker[@]}" "$tmp/check_release.py" --repo "$REPO" ${TAG:+--tag "$TAG"} "$tmp" SHA256SUMS "${FILES[@]}") \
         || die "${TAG:-$FROM} is not installed: ${said:-the check of its signature did not run}. Nothing was changed"
     say "  $said"
 fi
+WHAT_FOR=""
 
+# The packed program, now that it is known to be the right one. What comes out has its line in SHA256SUMS, too.
+step "installing"
+if [ "$NODE_ASSET" != "$PROGRAM" ]; then
+    cat >"$tmp/unxz.py" <<'EOF'
+import lzma, shutil, sys
+with lzma.open(sys.argv[1]) as packed, open(sys.argv[2], "wb") as out:
+    shutil.copyfileobj(packed, out, 1 << 20)
+EOF
+    xz -dc "$tmp/$NODE_ASSET" >"$tmp/$PROGRAM" 2>/dev/null || "${checker[@]}" "$tmp/unxz.py" "$tmp/$NODE_ASSET" "$tmp/$PROGRAM" 2>/dev/null \
+        || get "$PROGRAM"   # neither xz nor a Python that can do it
+    right_sum "$PROGRAM"
+fi
+
+# The client's private Python environment.
+venv="$SHARE/venv"
+own_python() {
+    local lib new="$venv"
+    if ! cmp -s "$tmp/requirements.txt" "$tmp/requirements-check.txt"; then how=other; fi   # another release than this script's
+    case "$how" in
+        there) return ;;
+        packages)
+            # No pip in it, which nobody needs here and which takes several seconds. Beside one that is there already.
+            [ ! -e "$venv" ] || { new="$venv.new"; rm -rf "$new"; }
+            if "$py" -m venv --without-pip "$new" >/dev/null 2>&1 \
+                && lib=$("$new/bin/python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
+                && mv "$tmp/packages"/* "$lib/" && "$new/bin/python" -I "$tmp/get_packages.py" there; then
+                [ "$new" = "$venv" ] || { rm -rf "$venv.old"; mv "$venv" "$venv.old"; mv "$new" "$venv"; rm -rf "$venv.old"; }
+                return
+            fi
+            rm -rf "$new" ;;
+    esac
+    make_venv "$venv" -r "$tmp/requirements.txt"
+}
 mkdir -p "$BIN_DIR" "$SHARE"
+begin own own_python
 # Rename over the old binary: a running node keeps its open copy.
-cp "$tmp/$NODE_ASSET" "$BIN_DIR/.currents-node.new"
+cp "$tmp/$PROGRAM" "$BIN_DIR/.currents-node.new"
 chmod 755 "$BIN_DIR/.currents-node.new"
 mv -f "$BIN_DIR/.currents-node.new" "$BIN_DIR/currents-node"
 cp "$tmp/requirements.txt" "$SHARE/"
@@ -650,10 +952,6 @@ EOF
     fi
 done
 
-# The client's private Python environment.
-venv="$SHARE/venv"
-make_venv "$venv" -r "$SHARE/requirements.txt"
-
 cat > "$BIN_DIR/currents" <<EOF
 #!/bin/sh
 # Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
@@ -674,7 +972,9 @@ else
 fi
 
 "$BIN_DIR/currents-node" --version || die "the installed currents-node does not run on this system (the lines before this one say why). On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
-"$BIN_DIR/currents" --help >/dev/null || die "the installed currents client does not run"
+finish own "making the client's Python environment"
+# join.sh starts the client next, and sees whether it runs.
+[ -n "${CURRENTS_STEP:-}" ] || "$BIN_DIR/currents" --help >/dev/null || die "the installed currents client does not run"
 
 other=$(command -v currents-node 2>/dev/null || true)
 if [ -n "$other" ] && [ "$other" != "$BIN_DIR/currents-node" ]; then

@@ -5,7 +5,7 @@
 #
 # Installs currents (install.sh), joins with the invite, keeps the node running across reboots (launchd or systemd
 # --user; else cron @reboot), gives Claude Code and Codex a currents MCP tool (without touching other entries),
-# checks itself with a test mail and prints "done: you are NAME". Safe to re-run: every step that is done is skipped.
+# prints "done: you are NAME", and then sends a test mail. Safe to re-run: every step that is done is skipped.
 # Without an invite, --start NAME makes the first node of a new network, for the agent NAME; the rest is the same.
 # Options (after the invite):
 #   --test-to NAME   who gets the self-test mail (default: the inviter, else the inviting host's first agent)
@@ -19,8 +19,9 @@
 set -euo pipefail
 
 # The release this file came with, and the SHA-256 of its install.sh, which checks the signature of all it installs. The
-# release job in build.yml writes them in.
+# release job in build.yml writes them in (.github/stamp_join.py).
 RELEASE="" INSTALL_SHA256=""
+carried() { return 1; }   # prints that install.sh: .github/stamp_join.py puts it in here, so that it needs no download of its own
 
 REPO="${CURRENTS_REPO:-SauersML/currents}"
 BIN_DIR="$HOME/.local/bin"
@@ -92,7 +93,28 @@ until ln -s "$$" "$LOCK" 2>/dev/null; do
     waited=$((waited + 1))
     sleep 1
 done
-trap '[ "$(readlink "$LOCK" 2>/dev/null || true)" != "$$" ] || rm -f "$LOCK"' EXIT
+WORK=$(mktemp -d) TICKER=""
+trap 'kill "$TICKER" 2>/dev/null || true; rm -rf "$WORK"; [ "$(readlink "$LOCK" 2>/dev/null || true)" != "$$" ] || rm -f "$LOCK"' EXIT
+
+# Most of the time nobody sees more than the lines of `say`. When it takes longer than ten seconds, a line says what it is waiting
+# for: what `step` wrote last, here or in install.sh.
+export CURRENTS_STEP="$WORK/step"
+step() { printf '%s\t\n' "$1" >"$CURRENTS_STEP"; }
+ticker() {
+    local s=0 what folder size
+    while sleep 1 </dev/null >/dev/null 2>&1 && kill -0 $$ 2>/dev/null; do
+        s=$((s + 1))
+        case $s in 10|20) ;; *) [ $((s % 30)) = 0 ] || continue ;; esac
+        IFS=$'\t' read -r what folder <"$CURRENTS_STEP" 2>/dev/null || continue
+        size=""
+        [ -z "$folder" ] || size=$(du -sk "$folder" 2>/dev/null | awk '{printf ", %.1f MB have arrived", $1 / 1000}')
+        printf 'currents: %s seconds so far, now %s%s\n' "$s" "$what" "$size"
+    done
+}
+step "looking at what is here"
+ticker &
+TICKER=$!
+disown "$TICKER" 2>/dev/null || true
 
 # 1. Install (skipped when installed; install.sh itself re-runs as an upgrade).
 CMD=""
@@ -120,9 +142,10 @@ else
         fi
     fi
     say "installing currents into $BIN_DIR"
-    inst=$(mktemp)
+    inst="$WORK/install.sh"
     if [ -n "$RELEASE" ] && [ -n "$FROM" ] && [ -f "$FROM/install.sh" ]; then
         cp "$FROM/install.sh" "$inst"
+    elif [ -n "$RELEASE" ] && carried >"$inst"; then :
     elif [ -n "$RELEASE" ]; then
         curl -fsSL --retry 3 --connect-timeout 10 -o "$inst" "https://github.com/$REPO/releases/download/$RELEASE/install.sh" \
             || die "could not download install.sh"
@@ -140,6 +163,7 @@ else
     if [ -n "${REF:-$RELEASE}" ] && { [ -z "$FROM" ] || [ -n "$REF" ] || [ -f "$FROM/release.sigstore.json" ]; }; then
         args+=(--tag "${REF:-$RELEASE}")   # a folder with a signature has to be this release; one without is somebody's own build
     fi
+    step "installing"
     run bash "$inst" ${args[@]+"${args[@]}"} || die "install.sh failed: $(why)"
     grep -E '^  (signature is right|not checked|v[0-9].* is from before)' "$LOG" | tail -n 1 | sed 's/^ */currents: /' || true
 fi
@@ -153,19 +177,23 @@ PY="$SHARE/venv/bin/python"
 
 # Small helpers in the client's Python (no JSON editing by hand anywhere).
 pyq() { "$PY" -I -c "$@"; }
-node_up() {
-    pyq 'import json,sys,urllib.request
-c=json.load(open(sys.argv[1])); a=c.get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:")
-urllib.request.urlopen("http://%s/api/node"%a, timeout=2).read()' "$CONFIG" >/dev/null 2>&1
+NODE_AT=""
+node_url() {  # wherever this host's node listens
+    [ -n "$NODE_AT" ] || NODE_AT=$(pyq 'import json,sys; print(json.load(open(sys.argv[1])).get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:"))' "$CONFIG" 2>/dev/null)
+    printf 'http://%s' "$NODE_AT"
 }
-names_of_invite() {  # the invite's names, one per line (also checks its signature and expiry)
-    local i
-    i=$("$NODE_BIN" invite-info "$1" 2>>"$LOG") && printf '%s' "$i" | pyq 'import json,sys; print("\n".join(json.load(sys.stdin)["names"]))'
+node_up() {  # a port that is taken but not open yet is silent on a Mac: not waited for
+    [ -n "$NODE_AT" ] || node_url >/dev/null
+    [ -n "$NODE_AT" ] && curl -fs -o /dev/null --noproxy '*' --connect-timeout 1 --max-time 2 "http://$NODE_AT/api/node" 2>/dev/null
 }
-inviter_of_invite() {  # who the self-test mails: the inviting agent, else the inviting host's first exact name
-    local i
+up_within() {  # SECONDS: true as soon as the node answers
+    local until=$((SECONDS + $1))
+    until node_up; do [ "$SECONDS" -lt "$until" ] || return 1; sleep 0.05; done
+}
+about_invite() {  # who the self-test mails, the inviting agent, else the inviting host's first exact name; then the invite's
+    local i           # names, one per line (the node checks its signature and expiry)
     i=$("$NODE_BIN" invite-info "$1" 2>>"$LOG") && printf '%s' "$i" | pyq 'import json,sys
-i=json.load(sys.stdin); print(i.get("from") or next((n for n in i["node"]["names"] if not n.endswith(".")), ""))'
+i=json.load(sys.stdin); print(i.get("from") or next((n for n in i["node"]["names"] if not n.endswith(".")), "")); print("\n".join(i["names"]))'
 }
 my_name() {  # the identity here that the invite's names give, if one exists
     pyq 'import os,sys
@@ -186,10 +214,10 @@ print(main if main in have else have[0] if have else "")' "$IM"
 
 # 2. Join. With an invite, the node says whether that has gone through before: a key or a config here doesn't, as a try that
 # reached nobody leaves them, too.
-NAMES=()
-if [ -n "$INVITE" ]; then
-    [ -n "$TEST_TO" ] || TEST_TO=$(inviter_of_invite "$INVITE" || true)
-    out=$(names_of_invite "$INVITE") && while IFS= read -r n; do [ -n "$n" ] && NAMES+=("$n"); done <<<"$out" || true
+NAMES=() INVITER=""
+if [ -n "$INVITE" ] && out=$(about_invite "$INVITE"); then
+    { read -r INVITER || true; while IFS= read -r n; do [ -z "$n" ] || NAMES+=("$n"); done; } <<<"$out"
+    [ -n "$TEST_TO" ] || TEST_TO=$INVITER
 fi
 NAME=""
 if [ -s "$CONFIG" ]; then
@@ -198,8 +226,7 @@ fi
 start_node_bg() {
     nohup "$NODE_BIN" run "$CONFIG" >>"$IM/node/node.log" 2>&1 </dev/null &
     echo $! >"$IM/node/node.pid"
-    for _ in $(seq 1 150); do node_up && return 0; sleep 0.2; done
-    return 1
+    up_within 30
 }
 bg_node_pid() {  # the pid of a node this script or join started by hand, if it still runs
     local pid comm
@@ -215,23 +242,26 @@ stop_bg_node() {  # the node join started by hand, so the service can take its p
     comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
     case "$comm" in *currents-node*|*islandmail-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
     # Until it has ended: it stops answering a few seconds before it lets go of its store, and a new one needs that.
-    for _ in $(seq 1 150); do case "$(ps -p "$pid" -o stat= 2>/dev/null || true)" in ""|*Z*) return 0 ;; esac; sleep 0.2; done
-}
-node_url() {  # wherever this host's node listens
-    printf 'http://%s' "$(pyq 'import json,sys; print(json.load(open(sys.argv[1])).get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:"))' "$CONFIG")"
+    local until=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$until" ]; do case "$(ps -p "$pid" -o stat= 2>/dev/null || true)" in ""|*Z*) return 0 ;; esac; sleep 0.05; done
 }
 knows() {  # NAME AGENT: whether NAME's node knows AGENT; an inviting agent's key comes only from a computer that has let this one in
     [ -n "$1" ] && [ -n "$2" ] || return 1
     CURRENTS_URL=$(node_url) ISLANDMAIL_URL=$(node_url) "$IMC" --as "$1" who 2>>"$LOG" | awk -v who="$2" '$1 == who { hit = 1 } END { exit !hit }'
 }
 lines=$(wc -l <"$LOG")
-export CURRENTS_JOIN_SH=1   # join and start leave the first screen to the end of this script
+CLIENT="$SHARE/currents.py"
+[ -f "$CLIENT" ] || CLIENT="$SHARE/$CMD.py"
+export CURRENTS_JOIN_SH=2   # join and start leave the agent programs (from v0.5.9 on) and the first screen to this script
+AGAIN_HERE=--again          # not the first time: what is set up already stays as it is
+step "joining"
 if [ -n "$NAME" ] && [ -z "$INVITE" ]; then
     say "there is a node here already, for $NAME"
     [ -z "$LISTEN" ] || say "--listen is for the first start only; this computer's address stays as it was"
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
 elif [ -n "$START" ]; then
     say "making the first node of a new network, for $START"
+    AGAIN_HERE=""
     run "$IMC" start "$START" ${API:+--api "$API"} ${LISTEN:+--listen "$LISTEN"} || die "$(why)"
     NAME="$START"
     say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
@@ -261,11 +291,11 @@ else
     jargs=(join "$INVITE")
     [ -z "$API" ] || jargs+=(--api "$API")
     [ -z "$LISTEN" ] || jargs+=(--listen "$LISTEN")
-    [ -n "$NAME" ] || say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
+    step "waiting for the computer of whoever invited you. If it is on, there is nothing to do: when many join at once, each waits a turn"
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || failed "join failed: $(why)"
     printf '%s\n' "$jout" >>"$LOG"
     # Programs from before v0.5.6 stay when they are installed, and don't say whether an earlier try went through.
-    if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$(inviter_of_invite "$INVITE" || true)"; then
+    if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$INVITER"; then
         jout="already joined as $NAME"
     fi
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as '; then
@@ -278,25 +308,35 @@ else
     NAME=""
     if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); fi
     [ -n "$NAME" ] || NAME=$(printf '%s\n' "$jout" | sed -n -E 's/^(already )?joined as ([^;,]*).*/\2/p' | head -n 1)
-    case "$jout" in "already joined as "*) say "already joined as $NAME; nothing was changed" ;; esac
+    case "$jout" in "already joined as "*) say "already joined as $NAME; nothing was changed" ;; *) AGAIN_HERE="" ;; esac
 fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
 shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
 [ -z "$shown" ] || printf '%s\n' "$shown"
 # Every client call below talks to this host's node, wherever its API listens.
+NODE_AT=""   # as it is in the config now
+node_url >/dev/null
 CURRENTS_URL=$(node_url)
 export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the new name reads the second
 
+# The agent programs and the first screen, while the node goes over to the system: the client waits for it where it needs it.
+NEW="" REST=""
+if grep -q 'add_parser("after-join"' "$CLIENT"; then
+    NEW=1
+    "$IMC" --as "$NAME" after-join --inviter="$TEST_TO" $AGAIN_HERE >"$WORK/screen" 2>"$WORK/said" </dev/null &
+    REST=$!
+fi
+
 # 3. Keep the node running across reboots.
+step "making sure that Currents starts with this computer"
 other_service() {  # the node is up but not one started by hand: something else (a service) already runs it
     node_up && ! bg_node_pid >/dev/null
 }
 unit_word() {  # one word of a systemd command; a plain path stays as it is, so that an existing unit is recognized
     case "$1" in *[!A-Za-z0-9_./-]*) printf '"%s"' "$(printf %s "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g')" ;; *) printf %s "$1" ;; esac
 }
-CLIENT="$SHARE/currents.py"
-[ -f "$CLIENT" ] || CLIENT="$SHARE/$CMD.py"
 proxy() {  # KIND FILE [--old FILE]: this session's web proxy goes into the service's file, too. $PROXY: what was done
+    if ! env | grep -qiE '^https?_proxy=' && ! grep -qsiE 'https?_proxy' "$2" "${4:-/dev/null}"; then PROXY=same; return; fi   # the usual case
     PROXY=$(CURRENTS_DIR="$IM" "$PY" "$CLIENT" service-proxy "$@" $KEEP 2>>"$LOG") || PROXY=same
 }
 proxy_said() {
@@ -320,7 +360,7 @@ if [ "$SERVICE" = 1 ]; then
                 case "$PROXY" in
                     changed*|removed*)
                         run launchctl bootout "gui/$(id -u)/$LABEL" || true
-                        for _ in $(seq 1 50); do launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break; sleep 0.2; done
+                        for _ in $(seq 1 100); do launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break; sleep 0.1; done
                         run launchctl bootstrap "gui/$(id -u)" "$plist" || die "launchd did not start the node again; try: launchctl bootstrap gui/$(id -u) $(printf %q "$plist")"
                         say "autostart: launchd job $LABEL, started again"; proxy_said ;;
                     *) no_password "launchd job $LABEL already loaded, but without the proxy" || say "autostart: launchd job $LABEL already loaded" ;;
@@ -393,75 +433,84 @@ EOF
             fi ;;
     esac
 fi
-for _ in $(seq 1 100); do node_up && break; sleep 0.2; done
-node_up || { start_node_bg || die "the node is not running; see $IM/node/node.log"; }
+up_within 20 || { start_node_bg || die "the node is not running; see $IM/node/node.log"; }
 
 # 4. The mail tools: the client is an MCP server too (currents mcp), for Claude Code and Codex. The entries name no agent:
 # each session has a name of its own (docs/names.md), and the first one gets this computer's.
-pyq 'import importlib.util,sys
+older_client() {  # what `after-join` does, one after the other, with a client from before it (one that was installed already)
+    local folders folder missing hooks others tools
+    pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
-m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && "$PY" "$CLIENT" mcp --help >/dev/null 2>&1 \
-    || die "the currents here is older than this script: run the installer (https://github.com/$REPO#install), restart the node, then run this again"
-if command -v claude >/dev/null; then
-    # Wake hooks: join adds them when Claude Code was here at join time; a later run adds them unless notify is off.
-    # Claude Code may have several config folders (CLAUDE_CONFIG_DIR): the hooks and the mail tools go into each.
-    folders=$("$PY" "$CLIENT" notify claude-folders 2>>"$LOG") || folders="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-    missing=0
-    while IFS= read -r folder; do
-        grep -sE 'currents|islandmail' "$folder/settings.json" | grep -q 'notify hook' || missing=1
-    done <<<"$folders"
-    if [ "$missing" = 1 ]; then
-        if pyq 'import importlib.util,sys
+m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && grep -q 'add_parser("mcp"' "$CLIENT" \
+        || die "the currents here is older than this script: run the installer (https://github.com/$REPO#install), restart the node, then run this again"
+    if command -v claude >/dev/null; then
+        # Wake hooks: join adds them when Claude Code was here at join time; a later run adds them unless notify is off.
+        # Claude Code may have several config folders (CLAUDE_CONFIG_DIR): the hooks and the mail tools go into each.
+        folders=$("$PY" "$CLIENT" notify claude-folders 2>>"$LOG") || folders="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+        missing=0
+        while IFS= read -r folder; do
+            grep -sE 'currents|islandmail' "$folder/settings.json" | grep -q 'notify hook' || missing=1
+        done <<<"$folders"
+        if [ "$missing" = 1 ]; then
+            if pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
 sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG"; then
-            say "Claude Code wake hooks stay off ($CMD --as $NAME notify install turns them on)"
-        elif hooks=$("$IMC" --as "$NAME" notify install 2>&1); then
-            printf '%s\n' "$hooks" >>"$LOG"
-            say "Claude Code wake hooks: added (new mail wakes the session)"
-            printf '%s\n' "$hooks" | by_hand
-        else
-            printf '%s\n' "$hooks" >>"$LOG"
-            say "could not add Claude Code wake hooks (see the log)"
-            [ -n "$shown" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
+                say "Claude Code wake hooks stay off ($CMD --as $NAME notify install turns them on)"
+            elif hooks=$("$IMC" --as "$NAME" notify install 2>&1); then
+                printf '%s\n' "$hooks" >>"$LOG"
+                say "Claude Code wake hooks: added (new mail wakes the session)"
+                printf '%s\n' "$hooks" | by_hand
+            else
+                printf '%s\n' "$hooks" >>"$LOG"
+                say "could not add Claude Code wake hooks (see the log)"
+                [ -n "$shown" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
+            fi
         fi
     fi
+    # Antigravity and Pi, when they came after joining, or an older version joined and didn't know them.
+    others=$("$IMC" --as "$NAME" notify others 2>&1) || true
+    if [ -n "$others" ]; then
+        printf '%s\n' "$others" >>"$LOG"
+        printf '%s\n' "$others" | grep ' is here: ' || true
+        [ -n "$shown" ] || printf '%s\n' "$others" | by_hand
+    fi
+    tools=$("$PY" "$CLIENT" mcp --add 2>&1) || true
+    printf '%s\n' "$tools" | tee -a "$LOG"
+}
+step "setting up the agent programs that are here"
+if [ -n "$NEW" ]; then
+    wait "$REST" || rm -f "$WORK/screen"
+    tee -a "$LOG" <"$WORK/said"
+else
+    older_client
 fi
-# Antigravity and Pi, when they came after joining, or an older version joined and didn't know them.
-others=$("$IMC" --as "$NAME" notify others 2>&1) || true
-if [ -n "$others" ]; then
-    printf '%s\n' "$others" >>"$LOG"
-    printf '%s\n' "$others" | grep ' is here: ' || true
-    [ -n "$shown" ] || printf '%s\n' "$others" | by_hand
-fi
-tools=$("$PY" "$CLIENT" mcp --add 2>&1) || true
-printf '%s\n' "$tools" | tee -a "$LOG"
 
-# 5. Self-test: the test address must be known here (the nodes have synced), then one mail to it.
+# 5. Self-test, once all is done and nobody waits for it: the test address must be known here (the nodes have synced), then one
+# mail to it.
 [ -z "$START" ] || TEST=0   # nobody to mail yet
 [ -n "$TEST_TO" ] || TEST_TO=$(cat "$IM/join-test-to" 2>/dev/null || true)
 case "$TEST_TO" in [!A-Za-z0-9_]*|*[!A-Za-z0-9._-]*) TEST_TO="" ;; esac  # it stands in a command below: a name, or nothing
 [ -z "$TEST_TO" ] || printf '%s\n' "$TEST_TO" >"$IM/join-test-to"
-if [ "$TEST" = 1 ] && [ -z "$TEST_TO" ]; then
-    say "self-test skipped: no inviter to mail (pass --test-to NAME)"
-elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
-    say "self-test: waiting for $TEST_TO to be known here"
-    ok=0
-    for _ in $(seq 1 45); do
-        if "$IMC" --as "$NAME" who 2>>"$LOG" | awk '{print $1}' | grep -qxF -- "$TEST_TO"; then ok=1; break; fi
-        sleep 2
+self_test() {
+    local ok=0 until=$((SECONDS + 90)) sout
+    while [ "$SECONDS" -lt "$until" ]; do
+        if "$IMC" --as "$NAME" who | awk '{print $1}' | grep -qxF -- "$TEST_TO"; then ok=1; break; fi
+        sleep 1
     done
-    [ "$ok" = 1 ] || die "self-test: $TEST_TO is not known to this node after 90 s (the nodes have not synced; check $IM/node/node.log, or re-run)"
-    sout=$(printf 'currents join self-test from %s: install and join worked; no reply needed.\n' "$NAME" \
-        | "$IMC" --as "$NAME" send --to "$TEST_TO" --thread currents-selftest - 2>>"$LOG") \
-        || die "self-test: sending to $TEST_TO failed: $(tail -n 1 "$LOG")"
-    printf '%s\n' "$sout" >>"$LOG"
-    case "$sout" in *"no other trusted agent"*) die "self-test: no trusted agent matches $TEST_TO" ;; esac
-    date -u +%FT%TZ >"$IM/selftest-$NAME.ok"
-    say "self-test: mail to $TEST_TO stored and on its way"
-fi
+    [ "$ok" = 1 ] || { say "self-test: $TEST_TO is not known to this node after 90 s (the nodes have not synced; check $IM/node/node.log)"; return; }
+    if sout=$(printf 'currents join self-test from %s: install and join worked; no reply needed.\n' "$NAME" \
+        | "$IMC" --as "$NAME" send --to "$TEST_TO" --thread currents-selftest -); then
+        printf '%s\n' "$sout"
+        case "$sout" in *"no other trusted agent"*) say "self-test: no trusted agent matches $TEST_TO"; return ;; esac
+        date -u +%FT%TZ >"$IM/selftest-$NAME.ok"
+        say "self-test: mail to $TEST_TO stored and on its way"
+    else
+        say "self-test: sending to $TEST_TO failed"
+    fi
+}
 
 # The first screen, the same as the first letter from the node. One from before 0.5.6 has none.
-if screen=$("$IMC" --as "$NAME" welcome ${TEST_TO:+--inviter "$TEST_TO"} 2>>"$LOG"); then
+if [ -s "$WORK/screen" ] && screen=$(cat "$WORK/screen") || screen=$("$IMC" --as "$NAME" welcome ${TEST_TO:+--inviter "$TEST_TO"} 2>>"$LOG"); then
     printf '\n%s\n' "$screen"
     [ "$TYPED" = currents ] || say "in this terminal, type $TYPED for currents"
 elif [ -z "$START" ] && [ -n "$TEST_TO" ]; then
@@ -469,4 +518,10 @@ elif [ -z "$START" ] && [ -n "$TEST_TO" ]; then
 fi
 other=biscuit; [ "$NAME" != biscuit ] || other=moss
 [ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints for their computer)"
+if [ "$TEST" = 1 ] && [ -z "$TEST_TO" ]; then
+    say "self-test skipped: no inviter to mail (pass --test-to NAME)"
+elif [ "$TEST" = 1 ] && [ ! -f "$IM/selftest-$NAME.ok" ]; then
+    say "a test letter to $TEST_TO goes out by itself now; what became of it is in $LOG"
+    ( trap '' HUP; say() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }; self_test ) </dev/null >>"$LOG" 2>&1 &
+fi
 printf 'done: you are %s\n' "$NAME"

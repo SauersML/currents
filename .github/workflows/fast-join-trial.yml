@@ -7,14 +7,14 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: fast-join-trial
+  group: fast-join-trial-2
   cancel-in-progress: true
 jobs:
   time:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel, windows-latest]
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15-intel, windows-latest]
         uv: [uv, no-uv]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -35,14 +35,13 @@ jobs:
         run: |
           command -v uv python3 python claude codex systemctl crontab; python3 --version; ls -la /usr/bin/python3 || true
           systemctl --user is-system-running || true
-      - name: The release as it is
+      - name: This branch's installers
         shell: bash
         run: |
           python=$(command -v python3 || command -v python)
-          "$python" tests/join_time.py --tag v0.5.8 ${{ matrix.uv == 'no-uv' && '--no-uv' || '' }}
-      - name: How small the program gets
-        if: matrix.uv == 'uv' && runner.os != 'Windows'
+          "$python" .github/bench_files.py
+          "$python" tests/join_time.py --files bench ${{ matrix.uv == 'no-uv' && '--no-uv' || '' }}
+      - name: Log
+        if: always()
         shell: bash
-        run: |
-          cp ~/.local/bin/currents-node n; ls -l n; gzip -9 -c n | wc -c; xz -9e -c n | wc -c || true
-          strip n && ls -l n; gzip -9 -c n | wc -c; xz -9e -c n | wc -c || true
+        run: sleep 5; grep -v '^+' ~/.currents/join.log | sed -E 's/im1[A-Za-z0-9]+/im1.../g' | tail -40; ls -la ~/.currents ~/.local/share/currents

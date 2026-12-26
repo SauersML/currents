@@ -138,7 +138,7 @@ def main():
     code, took, lines = join(invite, a.files and os.path.abspath(a.files), RELEASES + ("download/" + a.tag if a.tag else "latest/download"), a.no_uv)
     out("---- on the screen")
     for at, kind, line in lines:
-        if kind == "screen" and line:
+        if kind == "screen" and re.match("currents|done|  |You are|Installing", line):
             out("%6.2f  %s" % (at, line[:160]))
     out("---- what took %.2f s or longer: seconds, from when, what began it" % a.gap)
     for (at, kind, line), nxt in zip(lines, lines[1:] + [(took, "", "")]):

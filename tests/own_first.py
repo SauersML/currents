@@ -128,6 +128,13 @@ def main():
             check("one that the system starts is left to it", rc == 1 and "started this" not in out and not im.proc_start(pid("new")), out)
             os.unlink(unit)
 
+        end("moss")
+        end("new")
+        rc, out = go("new", "read")
+        check("where nobody can be reached, read says that, and not that there is no mail", rc == 0 and "No other computer could be reached" in out
+              and "Nothing new" not in out, out)
+        rc, out = go("moss", "restart")
+
         # Several at once, a mail tool, and one that was stopped on purpose.
         with concurrent.futures.ThreadPoolExecutor(4) as many:
             said = [o for _, o in many.map(lambda _: go("new", "who"), range(4))]

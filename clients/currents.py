@@ -1888,12 +1888,42 @@ def woken_file(config):
     return os.path.join(os.path.dirname(config), "woken")
 
 
-def settle(ident):
-    # After its start the node looks for the others first: else `read` would find nothing new, and a letter would still be here when
-    # the sandbox ends the node again.
-    global _woke
-    _woke = "settled"
+FETCH_WAIT = 20  # seconds after a start of the node, for what waits at other computers
+_behind = ""  # why mail may be missing here although the node runs
+
+
+def sync_now(ident, secs):
+    # The node fetches what waits at other computers and lets them fetch what waits here, for SECS at most: how many there are, how many it
+    # reached. None: it is older than 0.5.10 and can't.
     try:
+        return http("POST", MAIL + "/api/sync", {"secs": secs}, {"Authorization": "Bearer " + token_for(ident)}, timeout=secs + 15)
+    except Fail as e:
+        if str(e).startswith(("404 ", "405 ")):
+            return None
+        raise
+
+
+def goes_on_late():
+    # Whether the node stood still until a moment ago, with its computer or its sandbox: what came meanwhile isn't here yet.
+    return _woke == "" and bool(REFUSED_WAIT) and node_info().get("stood_still") is True
+
+
+def settle(ident):
+    # After its start the node looks for the others first: else `read` would find nothing new.
+    global _woke, _behind
+    _woke, _behind = "settled", ""
+    if REFUSED_WAIT:
+        sys.stderr.write("currents: fetching what waits at other computers, %d seconds at most\n" % FETCH_WAIT)
+        sys.stderr.flush()
+    try:
+        refused = check_refused()
+        got = None if refused else sync_now(ident, FETCH_WAIT)
+        if refused:
+            _behind = "the web proxy of this network refuses the relays. Who can change that: currents check"
+        elif got and got["peers"] and not got["fetched"]:
+            _behind = "none answered within %d seconds. What is in the way: currents check" % FETCH_WAIT
+        if refused or got:
+            return
         net = look(ident, "/api/check")
         if net["directly"] + net["relayed"]:
             time.sleep(3)  # for the first exchange of letters
@@ -2154,7 +2184,7 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
 
     def ask():  # the token anew each time: after a refusal the node proves its key again before it gets one
         h = {"Authorization": "Bearer " + token_for(ident), **(headers or {})}
-        if _woke == "started":
+        if _woke == "started" or goes_on_late():
             settle(ident)
         return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
     for attempt in (0, 1):
@@ -6041,8 +6071,12 @@ def read_new(ident, as_json=False):
     if more:
         print("There is more: currents read", file=out)
     if as_json:
+        if _behind:
+            print("No other computer could be reached, so there may be mail for you that isn't here yet: %s" % _behind, file=out)
         return True
-    if not found and not more:
+    if _behind:
+        print("No other computer could be reached, so there may be mail for you that isn't here yet: %s" % _behind)
+    elif not found and not more:
         print("Nothing new to you. The last letters to you: currents read --to-me. Your currents: currents list" if rows else none_here(ident, None))
     if others:
         named = [k for k in others if is_plain(k) and not k.startswith("mail:")]
@@ -6092,7 +6126,9 @@ def cmd_read(a):
     else:
         for m in msgs:
             show(m, me=ident["name"])
-        if not msgs and for_a_person():
+        if _behind:
+            print("No other computer could be reached, so there may be mail for you that isn't here yet: %s" % _behind)
+        elif not msgs and for_a_person():
             print(none_here(ident, a))
         if not a.peek:
             left = mark_shown(ident, msgs)

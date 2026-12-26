@@ -185,6 +185,9 @@ def since_056(a):
         rc, out = paste(g, inv); check("gus's old line says so, and to ask for a new invite", rc != 0 and "has removed this computer" in out and "Ask them for a new invite" in out and "joined as" not in out, out); note(out)
         rc, out = paste(g, invite(a, "gus")); check("a new invite lets gus in again", is_in(g, rc, out), out); letters(a, g, "gus again")
         g.stop()
+        if WIN:   # every home here is of one Windows account, which has one entry for the start at login: alice's by now
+            rc, out = g.cur("forget", "gus", "--yes"); check("currents forget while the login starts a node: refused, with the command that helps", rc != 0 and "currents autostart off" in out and "nothing was changed" in out, out)
+            rc, out = g.cur("autostart", "off"); check("  that command works", rc == 0, out)
         if WIN: time.sleep(60)   # 0.5.7 says nothing yet of a node that was stopped a moment ago
         rc, out = g.cur("forget", "gus"); check("currents forget gus: what would go", rc == 0 and "this would go: " in out, out); note(out)
         rc, out = g.cur("forget", "gus", "--yes"); aside = [n for n in os.listdir(g.p(".currents", "node")) if n.startswith("unused-")]

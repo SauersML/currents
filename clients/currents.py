@@ -77,7 +77,8 @@ try:
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 except ImportError:
-    sys.exit("Install the client dependency with: python3 -m pip install cryptography")
+    sys.exit("currents: this file alone lacks the Python package cryptography. The installer brings all it needs, without a build: "
+             "https://github.com/SauersML/currents#install (or for this file alone: python3 -m pip install cryptography)")
 
 
 def ed25519_public(seed):

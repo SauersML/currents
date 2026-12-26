@@ -21,9 +21,9 @@ fn stores_opened_at_once_in_a_new_process_all_open() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("first-open-{}", std::process::id()));
-    for i in 0..30 {
-        let dir = dir.join(i.to_string());
-        std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    // The first process makes the stores. The others find them, so their threads come to the library at nearly the same moment.
+    for i in 0..200 {
         let out = std::process::Command::new(std::env::current_exe().unwrap()).env(DIR, &dir).output().unwrap();
         assert!(out.status.success(), "process {i}: {}", String::from_utf8_lossy(&out.stdout));
     }

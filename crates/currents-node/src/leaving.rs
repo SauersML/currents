@@ -786,18 +786,15 @@ mod tests {
         assert_eq!(found, known.map(|(f, w, n)| (f.to_string(), w, n)));
     }
 
-    /// A yes that still holds for a letter doesn't let it out once one of the guards can't be asked any more.
+    /// A yes that still holds for a letter doesn't let it out once there is a further guard that can't be asked.
     #[test]
     fn a_broken_guard_stands_before_a_yes_of_before() {
         let (mac, _, dir) = with_folder();
         let [tests] = callers(&mac, ["h.eve.tests"]);
         set(&dir, "h.eve", "exit 0");
-        set(&dir, "h.eve.tests", "exit 0");
         let ask = || mac.may_leave(&tests, json!({ "kind": "letter", "text": "a shell" }), &[]);
         assert!(ask().unwrap().unwrap().fresh && !ask().unwrap().unwrap().fresh);
-        let path = dir.join("guard/h.eve.json");
-        std::fs::remove_file(&path).unwrap();
-        crate::private_fs::write(&path, b"{ half").unwrap();
+        crate::private_fs::write(&dir.join("guard/h.eve.tests.json"), b"{ half").unwrap();
         assert!(why(ask()).contains("couldn't be asked"), "{}", why(ask()));
     }
 
@@ -865,6 +862,19 @@ mod tests {
         assert!(parts.len() > 1 && files == 45, "{} parts, {files} files", parts.len());
         let all: String = parts.iter().map(|v| v["text"].as_str().unwrap()).collect::<Vec<_>>().join("\n");
         assert!((0..9).all(|i| all.contains(&format!("shells {i}"))), "{all}");
+    }
+
+    /// A letter takes its place with the guard, not with the session it is from.
+    #[test]
+    fn a_letter_of_a_session_waits_for_room_with_its_guard() {
+        let (mac, _, dir) = with_folder();
+        let [tests] = callers(&mac, ["h.eve.tests"]);
+        set(&dir, "h.eve", "exit 0");
+        let ask = || mac.may_leave(&tests, json!({ "kind": "letter", "text": "a shell" }), &[]);
+        let held: Vec<_> = (0..AT_ONCE).map(|_| mac.guard_asked.turn(vec!["h.eve".into()]).ok().unwrap()).collect();
+        assert_eq!(ask().err().map(|e| e.status), Some(429));
+        drop(held);
+        assert!(ask().is_ok());
     }
 
     /// Another member's program may have said more beside a post than this version knows. That goes to a new member as well.

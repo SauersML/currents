@@ -440,6 +440,7 @@ class World:
         self.hosts = [Host(self, i, d) for i, d in enumerate(story["hosts"])]
         self.home = {n: h for h in self.hosts for n in h.agents}
         self.letters, self.currents_made, self.member, self.rules, self.moves = {}, {}, {}, [], []
+        self.keys = {}
         self.reactions, self.seen, self.calms, self.guards, self.quiet, self.links = {}, [], [], [], [], []
         self.round, self.plant, self.wakes, self.shaken = 0, story.get("plant"), {}, []
         self.began, self.missing_agents = time.time(), set()
@@ -924,6 +925,7 @@ class World:
 
     def do_rotate(self, s):
         # A new key for this agent: its log is begun, and then goes on to the next key.
+        self.note_keys()
         h, next_ = self.home[s["who"]], [self.home[s["who"]].file("next-%d-%d" % (s["id"], i)) for i in range(2)]
         for words in (("incept", "--next-out", next_[0], "--no-witnesses", "--bin", h.exe()), ("rotate", "--rotation-key", next_[0], "--next-out", next_[1], "--no-witnesses", "--bin", h.exe())):
             rc, out = self.command(s["who"], "identity", *words)
@@ -1151,6 +1153,12 @@ class World:
             self.fall("the test itself", "%s's store can't be read: %s" % (h.name, p.stderr[-300:]))
         return [json.loads(line) for line in p.stdout.splitlines()] if not p.returncode else []
 
+    def note_keys(self):
+        # Every key an agent ever had: a store forgets the old one after a rotation.
+        for h in self.hosts:
+            for name, key, node in self.store(h, "SELECT lname, key, node FROM certs") if h.joined else ():
+                self.keys.setdefault(self.im._addr(name), set()).update({key, node} if len(self.home) == len(self.hosts) else {key})
+
     def judge_stores(self):
         """Posts of private currents in the stores themselves, whatever the API shows: whose keys one was sealed to, and on
         which computers it is open. With story["gone"], who is taken out: from the answer "done" on, no post is for them."""
@@ -1158,13 +1166,12 @@ class World:
         posts = [l for l in self.letters.values() if l["out"] == "yes" and l["env"] and "/" in (l["current"] or "")]
         if not posts:
             return
-        rows, keys = {}, {}
+        self.note_keys()
+        rows, keys = {}, self.keys
         for h in self.hosts:
             if not h.joined:
                 continue
             rows[h.i] = {e: (bool(text or ck), json.loads(to or "[]")) for e, text, ck, to in self.store(h, "SELECT env_id, text, ck, audience FROM messages")}
-            for name, key, node in self.store(h, "SELECT lname, key, node FROM certs"):
-                keys.setdefault(self.im._addr(name), set()).update({key, node} if len(self.home) == len(self.hosts) else {key})
         before, after = 0, set()
         for l in posts:
             sealed_to = rows.get(l["host"], {}).get(l["env"], (False, []))[1]

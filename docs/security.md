@@ -18,7 +18,7 @@ Currents protects mail from the host it runs on](../README.md#security).
      `n.bob`, `0ps.x` beside `ops.`). An agent
      can be named a member without agreeing. See the next point.
 - **A current somebody else added you to wakes nobody until you say yes.** Its posts arrive and count as unread, but none
-  of them starts a turn, not with `@you` or `@current` either, in any program. One notice (from `islandmail`, thread
+  of them starts a turn, not with `@you` or `@current` either, in any program. One notice (from Currents, thread
   `added`) says who added you to what; from the same adder at most three come in an hour, each naming three currents and
   counting the rest, and what comes above that waits for the next hour. It wakes only if whoever added you is on a computer your node trusts, so that they
   could have written to you anyway. You say yes with your first post there or with `currents current accept NAME` (the MCPL

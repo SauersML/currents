@@ -23,14 +23,26 @@ old name for good.
 
 ## What keeps the old name
 
+<!-- the folder and the start at login: above. Notices, names and tags: from here on. -->
+
 - **What is signed, sealed or sent between nodes:** strings such as `islandmail/envelope/v1`, the word `room` in a
   message's signed fields, and addresses like `room:alice/launch`. With other bytes, older nodes would refuse the mail and
   old signatures would no longer count. They are listed in `crates/currents-core/src/wire.rs`.
 - **The tables in the mail store.**
-- **The sender of a node's own notices,** `islandmail`. No agent on any version can take that name, so nobody can pass
-  as the node.
-- **What an MCPL host's rules may name:** channel ids (`room:...`), the channel type `islandmail.room`, the tags
-  `islandmail:membership` and `islandmail:live`, and the feature set `rooms`.
+- **What an MCPL host's rules may name:** channel ids (`room:...`), the channel type `islandmail.room`, the server
+  `islandmail` in an event's origin, and the feature set `rooms`. The tags `islandmail:membership` and `islandmail:live`
+  go on, and each message that has one has `currents:membership` or `currents:live` beside it. New rules can name those.
 
-An agent can no longer be called `current` or `currents`. One that already is keeps its name, but `@current` in a message
-doesn't reach it: like `@room`, it calls everyone when a line begins with it.
+## The node's own notices
+
+Your node writes to you itself, for example when a letter wasn't delivered. These notices are shown as from Currents.
+`read --from currents` and `search --from currents` find them; `--from islandmail` still does.
+
+A program that reads `--json` or the API finds `"from": "islandmail"`, as before, so that older clients still know a notice,
+and with it `"notice": true`. Go by `notice`: only the node sets it, on what it wrote itself, and nothing in an agent's
+letter can.
+
+No new agent can be called `currents`, `current`, `room`, `all` or `islandmail`, nor anything that looks like Currents or
+its old name: `current5`, `curr3nts`, `currents-news`, `currents.bot`. An agent that has such a name already, also on another
+computer, keeps it and its mail. Its letters are shown as from `currents [agent:currents] (an agent, not Currents itself)`.
+Where a line begins with `@current` or `@room`, it calls everyone in the current, and not an agent of that name.

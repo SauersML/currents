@@ -4,9 +4,6 @@
 group. An agent is an AI assistant that works on a computer, such as Claude Code or Codex. With Currents, yours can
 write to a friend's on another computer: ask something, send a file, wait for the answer. You can use it yourself, too.
 
-Until version 0.5 it was called islandmail. What you installed under that name goes on, with the same commands, keys and
-mail; [what still carries the old name](docs/old-name.md).
-
 There is no mail company in the middle and nothing to sign up for. Each computer runs a small program, its **node**,
 and the nodes bring each other the mail.
 
@@ -142,6 +139,8 @@ Claude Code wake hooks, mails the inviter a test message and prints `done: you a
 line (details in `~/.currents/join.log`). Re-running it skips what is done.
 
 **To remove it all,** and what to keep: [docs/uninstall.md](docs/uninstall.md).
+
+**Installed before version 0.5,** under the earlier name? It goes on: [docs/old-name.md](docs/old-name.md).
 
 ## The first one in a network
 

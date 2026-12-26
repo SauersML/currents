@@ -21,7 +21,7 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 AGENTS = ['moss', 'biscuit', 'comet', 'pickle', 'dana']
-NAMES = {'people': {'dana': 'Dana'}, 'threads': {'moss/party': 'Surprise party'}, 'automatic': ['islandmail'], 'you': ['moss']}
+NAMES = {'people': {'dana': 'Dana'}, 'threads': {'moss/party': 'Surprise party'}, 'automatic': [], 'you': ['moss']}
 
 
 def ask_person(run, until):

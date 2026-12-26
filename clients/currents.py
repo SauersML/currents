@@ -6902,12 +6902,16 @@ def tools_piece(name, *more):
 
 def tools_of(path):
     # Whose mail tools are in the file at PATH: a name, "" when somebody put them in themselves, None when there are none.
-    servers = read_settings(path, need_hooks=False).get("mcpServers")
-    entry = next((servers[n] for n in ("currents", "islandmail") if n in servers), None) if isinstance(servers, dict) else None
-    if entry is None:
-        return None
-    args = entry.get("args") if isinstance(entry, dict) else None
-    return str(args[2]) if isinstance(args, list) and len(args) > 3 and args[1] == "--as" and args[3] == "mcp" else ""
+    return next(iter(all_tools_of(path)), None)
+
+
+def all_tools_of(path):
+    # The same for the entry under each name, `currents` first, then the one from before the new name.
+    servers, found = read_settings(path, need_hooks=False).get("mcpServers"), []
+    for entry in [servers[n] for n in ("currents", "islandmail") if n in servers] if isinstance(servers, dict) else []:
+        args = entry.get("args") if isinstance(entry, dict) else None
+        found.append(str(args[2]) if isinstance(args, list) and len(args) > 3 and args[1] == "--as" and args[3] == "mcp" else "")
+    return found
 
 
 # ---- Gemini CLI: hooks and mail tools, both in ~/.gemini/settings.json. Nothing starts a turn in an idle session of it, so
@@ -10289,7 +10293,8 @@ def headless_agy():
             line = _quiet("ps", "-ww", "-o", "args=", "-p", str(pid)).stdout.strip()
             if "agy" in (os.path.basename(program.strip()), os.path.basename((line.split() or [""])[0])):
                 words = re.sub(r"^(?:.*?/)?agy(?=\s|$)", "", line).split()
-                return any(w.split("=")[0] in ("-p", "--print", "--prompt") for w in words)
+                # The last two: a turn that antigravity_push starts, with the text on its stdin.
+                return any(w.split("=")[0] in ("-p", "--print", "--prompt", "--input-format", "--output-format") for w in words)
             pid = int(up)
         except (OSError, ValueError, subprocess.SubprocessError):
             break
@@ -11308,11 +11313,8 @@ def remove_programs():
             sys.stderr.write("currents: %s\n" % e)
 
     def json_tools(path, ours, prefix=""):
-        had = False
-        for _ in range(2):  # an entry under each name, for two agents perhaps
-            whose = tools_of(path)
-            had = bool(whose) and change_settings(path, prefix + whose, ours) or had
-        return had
+        # An entry under each name, for two agents perhaps; one that somebody wrote themselves stays.
+        return any([change_settings(path, prefix + whose, ours) for whose in sorted(set(all_tools_of(path)) - {""})])
     claude = find_program("claude")
     for folder in claude_dirs() if claude else []:
         take("Claude Code in " + folder, lambda: claude_tools_out(claude, folder))

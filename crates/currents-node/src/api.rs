@@ -1292,6 +1292,24 @@ mod tests {
         assert_eq!((sealed(addr, &key, &click, None).await.0, opened()), (200, 1));
     }
 
+    /// A request with a date that no clock has gets the answer of a stale one, and the page goes on.
+    #[tokio::test]
+    async fn a_request_with_an_impossible_date_is_a_stale_one() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        for (i, t) in [i64::MIN, currents_core::now_millis().wrapping_add(i64::MIN), i64::MAX].into_iter().enumerate() {
+            let (_, body) = raw(addr, &crate::ui::client::seal_request(&key, t, &format!("{i:032}"), "/ui/api/me", None)).await;
+            assert_eq!(crate::ui::client::open_answer(&key, &body).unwrap().0["s"], 409, "{t}");
+        }
+        assert_eq!(sealed(addr, &key, "/ui/api/me", None).await.0, 200);
+    }
+
     /// A page key that is refused leaves no view behind.
     #[tokio::test]
     async fn a_seed_of_somebody_else_opens_no_view() {

@@ -411,6 +411,14 @@ def main():
         news("9 unread")
         al("close", "plan")
         wait_for(lambda: "no live connections" in al(), timeout=15)
+        over = news("it has ended: alice ended it")
+        check("what has ended is not shown as going on", over and "9 unread" in bo(), bo())
+        for i in range(7):
+            bo("open", "more%d" % i, "--with", "carol", "--hold")
+        out = bo("open", "more7", "--with", "carol", "--hold")
+        check("one that has ended takes a place until it is read, and is named", "at most 8 live connections" in out and "ended" in out and "alice/plan" in out, out)
+        for i in range(7):
+            bo("close", "more%d" % i)
         al("open", "plan", "--with", "bob", "--hold")
         out = bo("join", "alice/plan", "--hold")
         check("a join without a place at its own node is refused", "you already have alice/plan" in out, out)

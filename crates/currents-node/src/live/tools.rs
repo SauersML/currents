@@ -172,7 +172,11 @@ fn connections(node: &Node, who: &Caller) -> String {
             Some(h) => row += &format!(", {} unread; {}; told {} times today", size(h.unread()), h.tuned(), h.told_today()),
             None => row += &format!("; now {} a second; a program of yours holds it", size(e.sent.per_second() + e.received.per_second())),
         }
-        if let Some(t) = e.until() {
+        let ended = e.held.as_ref().and_then(|h| h.ended());
+        if let Some(why) = &ended {
+            row += &format!("; it has ended: {why}");
+        }
+        if let Some(t) = e.until().filter(|_| ended.is_none()) {
             row += &format!("; it ends at {} at the latest", moment(t));
         }
         row

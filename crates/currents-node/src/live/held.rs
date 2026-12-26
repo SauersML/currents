@@ -232,4 +232,9 @@ impl Held {
     pub(super) fn unread(&self) -> u64 {
         self.log.lock().unwrap().unread()
     }
+
+    /// Why it has ended, if it has: it stays until its agent knows and has read the rest.
+    pub(super) fn ended(&self) -> Option<String> {
+        self.log.lock().unwrap().end.as_ref().map(|(why, ..)| why.clone())
+    }
 }

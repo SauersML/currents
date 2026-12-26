@@ -353,11 +353,19 @@ impl Seat {
         // alone.
         if let Some(e) = ends.iter().find(|e| e.who.sub == end.who.sub && same(&e.who.name, &end.who.name) && e.id() == end.id()
                                               && (same(&e.other, &end.other) || held || e.held.is_some())) {
-            let unread = e.held.as_ref().map_or(0, |h| h.unread());
-            return Err(ApiError::new(409, format!("you already have {} ({unread} bytes unread); read and close it first, or take another name", end.id())));
+            let why = match &e.held {
+                Some(h) if h.ended().is_some() => format!("it has ended with {} bytes unread; read or close it first", h.unread()),
+                Some(h) => format!("your node holds it for you ({} bytes unread); close it first", h.unread()),
+                None => "a program or another session of yours uses it, and it takes one at a time".into(),
+            };
+            let other_name = if end.opened_here() { ", or take another name" } else { "" };
+            return Err(ApiError::new(409, format!("you already have {}: {why}{other_name}", end.id())));
         }
-        if ends.iter().filter(|e| e.who.sub == end.who.sub).count() >= MAX_ENDS_PER_AGENT {
-            return Err(ApiError::new(429, format!("at most {MAX_ENDS_PER_AGENT} live connections per agent")));
+        let yours: Vec<_> = ends.iter().filter(|e| e.who.sub == end.who.sub).collect();
+        if yours.len() >= MAX_ENDS_PER_AGENT {
+            let over: Vec<String> = yours.iter().filter(|e| e.held.as_ref().is_some_and(|h| h.ended().is_some())).map(|e| e.id()).collect();
+            let room = if over.is_empty() { String::new() } else { format!("; read or close those that have ended, which count until then: {}", over.join(", ")) };
+            return Err(ApiError::new(429, format!("at most {MAX_ENDS_PER_AGENT} live connections per agent{room}")));
         }
         if ends.iter().filter(|e| e.held.is_some() == held).count() >= if held { MAX_HELD } else { MAX_ENDS } {
             return Err(ApiError::new(503, "this node holds as many live connections as it can; try again later"));
@@ -1246,6 +1254,7 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     let rows: Vec<Value> = mine(&ends, &who).map(|e| (e, e.path())).map(|(e, path)| json!({
         "path": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "since": e.since,
         "sent": e.sent.bytes(), "received": e.received.bytes(), "sent_per_second": e.sent.per_second(), "received_per_second": e.received.per_second(), "unread": e.held.as_ref().map(|h| h.unread()),
+        "ended": e.held.as_ref().and_then(|h| h.ended()),
         "last": Some(e.last.load(Relaxed)).filter(|t| *t > 0), "until": e.until(),
     })).collect();
     json_resp(json!({ "connections": rows }), 200)

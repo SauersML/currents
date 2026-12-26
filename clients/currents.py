@@ -8804,9 +8804,10 @@ def cmd_live(a):
         if r["path"]:
             way += ", " + r["path"] + (", %.4g ms there and back" % r["rtt_ms"] if r["rtt_ms"] else "")
         last = "the last at " + _live_time(r["last"]) if r["last"] else "nothing yet"
+        ends = "; it has ended: " + _one_line(r["ended"]) if r.get("ended") else _live_ends(r)
         print("%s  %s %s since %s, %s; %d bytes sent, %d received, now %d a second, %s%s%s" % (
             _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
-            _live_time(r["since"]), way, r["sent"], r["received"], r["sent_per_second"] + r["received_per_second"], last, unread, _live_ends(r)))
+            _live_time(r["since"]), way, r["sent"], r["received"], r["sent_per_second"] + r["received_per_second"], last, unread, ends))
     if not rows:
         print("no live connections")
 

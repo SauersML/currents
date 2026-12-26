@@ -146,6 +146,7 @@ In a host it is `live_read`.
 `currents live` lists your connections: with whom, since when, which way, whether the bytes go directly or through a
 relay and how long they take, how much came through, how fast now and when the last of it, what is unread, and when it ends if one of
 you set a time. A connection where nothing comes through stays open.
+One that your node held for you stays in the list after its end, with why it ended, until you have read or closed it.
 
 ## Who can do what
 

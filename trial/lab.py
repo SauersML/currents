@@ -48,12 +48,78 @@ def home(name, kind="home", sub=1):
         translate(r, "hotspot" if kind == "hotspot" else "home"); lan(r, h, "192.168.%d" % sub)
     if kind == "udp443": only(r, ["-p tcp", "-p udp --dport 443"])
     if kind == "company": only(r, ["-p tcp --dport 443"])
-    if kind == "web": only(r, ["-p tcp --dport 443 -d 140.82.112.0/20"])   # github.com alone: relays are blocked
+    if kind in ("web", "proxy", "proxied"):   # web pages, but no relay; or nothing but the company's proxy
+        x = "ip netns exec %s iptables -I FORWARD 1 -o wan " % r
+        if kind == "web":
+            only(r, ["-p tcp"])
+            for a in RELAYS: sh(x + "-d %s -j REJECT" % a)
+        else: only(r, ["-p tcp -d %s --dport 3128" % PROXY])
+    if kind == "opened":   # a company that opens TLS itself, with a certificate this program doesn't know
+        only(r, ["-p tcp"])
+        for a in RELAYS: sh("ip netns exec %s iptables -t nat -I PREROUTING 1 -i l%s0 -d %s -p tcp --dport 443 -j DNAT --to %s:4443" % (r, h, a, PROXY))
+    if kind == "portal":   # a hotel before the login: every web page is the hotel's
+        only(r, ["-p tcp -d %s" % PROXY])
+        for p, q in ((443, 4443), (80, 8080)): sh("ip netns exec %s iptables -t nat -I PREROUTING 1 -i l%s0 -p tcp --dport %d -j DNAT --to %s:%d" % (r, h, p, PROXY, q))
     if kind == "bad":   # 300 ms there and back, 5 in 100 lost
         for ns, dev in ((r, "wan"), (h, "eth0")): sh("ip netns exec %s tc qdisc add dev %s root netem delay 150ms loss 2.5%%" % (ns, dev))
     if kind == "moves":  # a second way out: a hotspot, not yet used
         q = "q" + name; netns(q); public(q); translate(q, "hotspot"); lan(q, h, "172.20.%d" % sub, "wlan1", default=False); sh("ip -n %s link set wlan1 down" % h)
     return h
+def probe():
+    """Whether the routers do what they are said to: which port others see, and that nothing comes in unasked."""
+    code = """import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('', 40000)); s.settimeout(3); seen = []
+for a in sys.argv[1:]:
+    s.sendto(b'x', (a, 5000)); seen.append(s.recv(100).decode())
+print(' '.join(seen))"""
+    echo = "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('', 5000))\nwhile 1:\n d, a = s.recvfrom(99); s.sendto(('%s:%d' % a).encode(), a)"
+    netns("e1"); netns("e2"); ips = [public("e1"), public("e2")]
+    ps = [subprocess.Popen(["ip", "netns", "exec", n, "python3", "-c", echo]) for n in ("e1", "e2")]; time.sleep(1)
+    for k, sub in (("home", 201), ("hotspot", 202), ("double", 203)):
+        h = home("p" + k[:3], k, sub); a, b = sh("ip netns exec %s python3 -c \"%s\" %s" % (h, code, " ".join(ips))).split()
+        same = a.split(":")[1] == b.split(":")[1]; good = same == (k != "hotspot")
+        wan = a.split(":")[0]; other = sh("ip netns exec e1 python3 -c \"import socket; s = socket.socket(); s.settimeout(2); print(s.connect_ex(('%s', 22)))\"" % wan).strip()
+        say("probe %s: seen as %s and %s, %s; an unasked connection: %s" % (k, a, b, "as it should be" if good and other == "11" else "NOT AS IT SHOULD BE", other))
+        assert good and other == "11", (k, a, b, other)
+    for p in ps: p.kill()
+def helpers():
+    """On one machine of the internet: a web proxy, and somebody who answers TLS and web pages in others' names."""
+    netns("px"); ip = public("px")
+    sh("cd %s && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -keyout rogue.key -out rogue.pem -subj /CN=company 2>/dev/null" % W)
+    open(W + "/px.py", "w").write("""import socket, ssl, threading, http.server
+def pump(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d: break
+            b.sendall(d)
+    except OSError: pass
+    for x in (a, b):
+        try: x.shutdown(2)
+        except OSError: pass
+def proxy(c):
+    try:
+        head = b''
+        while b'\\r\\n\\r\\n' not in head: head += c.recv(4096)
+        method, to, _ = head.split(b'\\r\\n')[0].decode().split()
+        if method != 'CONNECT': c.sendall(b'HTTP/1.1 403 no\\r\\n\\r\\n'); c.close(); return
+        host, port = to.rsplit(':', 1); o = socket.create_connection((host.strip('[]'), int(port)), 15); o.settimeout(None)
+        c.sendall(b'HTTP/1.1 200 ok\\r\\n\\r\\n'); threading.Thread(target=pump, args=(c, o), daemon=True).start(); pump(o, c)
+    except (OSError, ValueError): c.close()
+def serve(port, how):
+    s = socket.create_server(('', port), backlog=100)
+    while True: threading.Thread(target=how, args=(s.accept()[0],), daemon=True).start()
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain('%s/rogue.pem', '%s/rogue.key')
+def rogue(c):
+    try: ctx.wrap_socket(c, server_side=True).close()
+    except OSError: c.close()
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(302); self.send_header('Location', 'http://login.hotel/'); self.end_headers()
+    do_HEAD = do_GET
+    def log_message(self, *a): pass
+threading.Thread(target=serve, args=(3128, proxy), daemon=True).start(); threading.Thread(target=serve, args=(4443, rogue), daemon=True).start()
+http.server.ThreadingHTTPServer(('', 8080), Page).serve_forever()
+""" % (W, W)); subprocess.Popen(["ip", "netns", "exec", "px", "python3", W + "/px.py"]); time.sleep(1); return ip
 def move(name, sub):
     h = "h" + name
     sh("ip -n {h} link set eth0 down; ip -n {h} link set wlan1 up; ip -n {h} route replace default via 172.20.{s}.1".format(h=h, s=sub))
@@ -70,7 +136,9 @@ class Person:
         return rc, re.sub(r"\b(imr?1)\w{16,}", r"\1...", out) if "invite" not in line else out, time.time() - t
     def cur(s, words, **k): return s.run("currents " + words, **k)
     def check(s):
-        rc, out, _ = s.cur("check"); j = json.loads(s.cur("check --json")[1] or "{}")
+        rc, out, _ = s.cur("check")
+        try: j = json.loads(s.cur("check --json")[1])
+        except ValueError: j = {}
         return out, {c["what"]: (c["state"], c["says"], c["do"]) for c in j.get("checks", [])}
     def install(s):
         if MODE == "real": return s.run("curl -fsSL https://github.com/SauersML/currents/releases/download/%s/install.sh | bash -s -- --tag %s" % (VERSION, VERSION))
@@ -106,7 +174,9 @@ def case(key, what, guest, host=None):
     n = len(rows) + 2; say("\n== %s: %s" % (key, what)); row = {"case": key, "what": what, "mode": MODE}; rows.append(row); a = alice; mine = []
     try:
         if host: a = Person("host" + key, home("a%d" % n, host, 100 + n)).start(); mine.append(a)
-        g = Person("g" + key, home("g%d" % n, guest, n)); mine.append(g); inv = a.invite(g.name)
+        g = Person("g" + key, home("g%d" % n, guest, n)); mine.append(g)
+        if guest == "proxied": g.env.update(HTTPS_PROXY="http://%s:3128" % PROXY, https_proxy="http://%s:3128" % PROXY)
+        inv = a.invite(g.name)
         if MODE == "real":
             rc, out, t = g.run("curl -fsSL https://github.com/SauersML/currents/releases/latest/download/join.sh | bash -s -- '%s' --no-service" % inv); joined = rc == 0 and "done: you are" in out
         else:
@@ -117,10 +187,24 @@ def case(key, what, guest, host=None):
             for x, y, k in ((g, a, "first_out"), (a, g, "first_in")):
                 s, note = letter(x, y, "hello-%s-%s" % (key, k)); row[k] = s and round(s, 1); row[k + "_note"] = note[-600:]; say(k, row[k], note[-600:])
             if guest == "moves":
-                move("g%d" % n, n); t = time.time(); say("-- now on the hotspot"); text, c = g.check(); row.update(moved_check=text); say(text)
+                move("g%d" % n, n); t = time.time(); say("-- now on the hotspot")
+                for x, y, k in ((a, g, "moved_in"), (g, a, "moved_out")):   # first the one that finds the way by itself
+                    s, note = letter(x, y, "moved-%s-%s" % (key, k), 420); row[k] = s and round(s, 1); row[k + "_note"] = note[-600:]; say(k, row[k], note[-600:])
+                row["moved_both_s"] = round(time.time() - t, 1); text, c = g.check(); row.update(moved_check=text); say(text)
+            if key == "hostmoves":
+                move("a%d" % n, 100 + n); say("-- whoever invited is on a hotspot now")
                 for x, y, k in ((g, a, "moved_out"), (a, g, "moved_in")):
                     s, note = letter(x, y, "moved-%s-%s" % (key, k), 420); row[k] = s and round(s, 1); row[k + "_note"] = note[-600:]; say(k, row[k], note[-600:])
-                row["moved_both_s"] = round(time.time() - t, 1)
+                text, c = g.check(); say(text)
+            if key == "sleeps":
+                p = int(open(g.home + "/.currents/node/node.pid").read()); os.kill(p, signal.SIGSTOP); a.cur("send --to %s 'while-you-slept'" % g.name); time.sleep(200); os.kill(p, signal.SIGCONT); t = time.time()
+                while "while-you-slept" not in g.cur("read --to-me --peek --latest 50")[1] and time.time() - t < 420: time.sleep(0.3)
+                row["woke"] = round(time.time() - t, 1); say("woke", row["woke"])
+            if key == "relayoff":
+                relay.send_signal(signal.SIGSTOP); say("-- the relay hangs"); s, note = letter(a, g, "without-relay", 60); row["relayoff_in"] = s; say("relayoff_in", s, note[-300:]); text, c = g.check(); row["relayoff_check"] = text; say(text)
+                relay.send_signal(signal.SIGCONT); t = time.time()
+                while "without-relay" not in g.cur("read --to-me --peek --latest 50")[1] and time.time() - t < 420: time.sleep(0.5)
+                row["relayback"] = round(time.time() - t, 1); say("relayback", row["relayback"])
             time.sleep(20); s, note = letter(a, g, "later-" + key); row["later_in"] = s and round(s, 1); say("later_in", s, note[-300:])
             text, c = g.check(); row.update(check2=text, others2=c.get("others")); say("-- check later\n" + text)
         for p in mine: 
@@ -138,11 +222,24 @@ if MODE == "lab":
     open(W + "/relay.toml", "w").write('enable_quic_addr_discovery = true\nhttp_bind_addr = "0.0.0.0:80"\nmetrics_bind_addr = "127.0.0.1:9090"\n[tls]\ncert_mode = "Manual"\nmanual_cert_path = "%s/cert.pem"\nmanual_key_path = "%s/key.pem"\n' % (W, W))
     relay = subprocess.Popen(["ip", "netns", "exec", "relay", os.environ["RELAY"], "--config-path", W + "/relay.toml"], stdout=open(OUT + "/relay.log", "w"), stderr=subprocess.STDOUT)
     time.sleep(3); assert relay.poll() is None, open(OUT + "/relay.log").read()
+RELAYS = ["198.51.100.20"]
+if MODE == "real":
+    import socket
+    names = ["%s-1.relay.n0.iroh.link" % x for x in ("use1", "usw1", "euc1", "aps1")] + ["%s-1.relay.n0.iroh-canary.iroh.link" % x for x in ("use1", "usw1", "euc1", "aps1")]
+    RELAYS = []
+    for n in names:
+        try: RELAYS += [x for x in socket.gethostbyname_ex(n)[2] if x not in RELAYS]
+        except OSError: say("no address:", n)
+    say("relays", RELAYS)
+PROXY = helpers(); probe()
 alice = Person("alice", home("a1", "home", 1)).start()
-for c in (("home", "home router, to a home router", "home"), ("double", "two routers one behind the other", "double"), ("hotspot", "hotspot (another port for each address)", "hotspot"),
-          ("hotspots", "hotspot, to somebody on a hotspot", "hotspot", "hotspot"), ("udp443", "UDP only to port 443", "udp443"), ("company", "only TCP 443 gets out", "company"),
-          ("companies", "only TCP 443, on both sides", "company", "company"), ("bad", "300 ms there and back, 5 percent lost", "bad"), ("moves", "from Wi-Fi to a hotspot in the middle", "moves"),
-          ("web", "relays blocked, GitHub not", "web")): case(*c)
+CASES = [("home", "home router, to a home router", "home"), ("double", "two routers one behind the other", "double"), ("hotspot", "hotspot (another port for each address)", "hotspot"),
+         ("hotspots", "hotspot, to somebody on a hotspot", "hotspot", "hotspot"), ("udp443", "UDP only to port 443", "udp443"), ("company", "only TCP 443 gets out", "company"),
+         ("companies", "only TCP 443, on both sides", "company", "company"), ("bad", "300 ms there and back, 5 percent lost", "bad"), ("moves", "from Wi-Fi to a hotspot in the middle", "moves"),
+         ("hostmoves", "whoever invited goes from Wi-Fi to a hotspot", "home", "moves"), ("sleeps", "the computer sleeps for 200 s", "home"),
+         ("web", "relays blocked, web pages not", "web"), ("proxy", "only through a web proxy, not set", "proxy"), ("proxied", "only through a web proxy, HTTPS_PROXY set", "proxied")]
+if MODE == "lab": CASES += [("opened", "a company opens TLS with its own certificate", "opened"), ("portal", "a hotel before the login", "portal"), ("relayoff", "hotspot, and the relay hangs for a while", "hotspot")]
+for c in CASES: case(*c)
 alice.stop()
 say("\n| network | joined | s | first letter out | in | way right after | way later |\n|---|---|---|---|---|---|---|")
 for r in rows: say("| %s | %s | %s | %s | %s | %s | %s |" % (r["what"], r.get("joined", r.get("error")), r.get("join_s"), r.get("first_out"), r.get("first_in"), (r.get("others1") or [0, "-"])[1], (r.get("others2") or [0, "-"])[1]))

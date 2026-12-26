@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -130,7 +131,10 @@ class Window:
         """What stands there now, line by line."""
         import pyte
         s = pyte.Screen(160, 50)
-        pyte.ByteStream(s).feed(re.sub(rb"\x1b\[[<>=?][0-9;]*[a-zA-Z]", b"", self.raw))
+        try:
+            pyte.ByteStream(s).feed(re.sub(rb"\x1b\[[<>=?][0-9;]*[a-zA-Z]", b"", self.raw))
+        except TypeError:  # it doesn't know every sequence
+            return self.shown()[-5000:]
         return "\n".join(line.rstrip() for line in s.display if line.strip())
 
     def still(self, secs=4, most=60):
@@ -219,7 +223,9 @@ class OpenCode(Program):
 
     def before(self, port):
         os.environ["PRETEND_KEY"] = "pretend"
-        if run("opencode", "--version")[1].strip().split()[-1].startswith("1."):
+        self.one = run("opencode", "--version")[1].strip().split()[-1].startswith("1.")
+        if self.one:
+            self.enter = ["--port", "4097"]
             return put(self.files[0], {"$schema": "https://opencode.ai/config.json", "model": "pretend/test", "small_model": "pretend/test", "autoupdate": False,
                                        "provider": {"pretend": {"npm": "@ai-sdk/openai-compatible", "options": {
                                            "baseURL": "http://127.0.0.1:%d/v1" % port, "apiKey": "pretend"}, "models": {"test": {"name": "Test"}}}}})
@@ -230,7 +236,17 @@ class OpenCode(Program):
     def window(self, *more):
         w = super().window(*more)
         until(lambda: "Ask anything" in w.screen(), 30)
-        time.sleep(10)  # OpenCode 1 shows that before it takes what is typed
+        time.sleep(10)
+        if self.one:  # it takes no keys in this pretend terminal, but the same window can be told what to type
+            def tell(what, body):
+                q = urllib.request.Request("http://127.0.0.1:4097/tui/" + what, json.dumps(body).encode(), {"content-type": "application/json"})
+                print("     opencode, %s: %s" % (what, urllib.request.urlopen(q, timeout=20).read()[:200]), flush=True)
+
+            def say(line):
+                tell("append-prompt", {"text": line})
+                time.sleep(1)
+                tell("submit-prompt", {})
+            w.type = say
         return w
 
     def listed(self):
@@ -364,7 +380,7 @@ def session(p):
     since = len(Model.asked)
     w.type("CALL whoami {}")
     if p.command == "pi":  # its extension has no whoami: the first letter says the name
-        m = any("currents_send" in a["tools"] for a in Model.asked[since:]) and seen(r"You are (\S+) in Currents")
+        m = any("currents_send" in a["tools"] for a in Model.asked[since:]) and seen(r"You are (\S+\.pi) in Currents")
     else:
         m = until(lambda: next((m for a in list(Model.asked)[since:] for who, text in a["turns"] if who == "tool"
                             for m in [re.search(r"You are (\S+) in Currents", text)] if m), None), 90)

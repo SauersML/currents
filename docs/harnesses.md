@@ -26,7 +26,15 @@ open afterwards have the mail tools; the ones that are open don't.
 
 `currents notify status` lists the sessions on this computer, whether new mail wakes each, and if not, why.
 
-**What is tested.** TESTED
+**What is tested.** Every Monday a [test](../tests/agent_programs.py) on GitHub's machines installs the newest release of each
+of the six on Linux, macOS and Windows and opens it as you would, with a program that pretends to be the model, so without an
+account. In each one, this has to work: the join line sets it up beside an entry that was there; a session has the mail tools and
+sends a letter; the next letter comes to the idle session as the table says; and `currents setup --remove` gives the settings
+files back as they were. It passed on 26 December 2026 with Claude Code 2.1.358, Codex 0.180.0, OpenCode 2.6.7,
+Antigravity CLI 1.6.4, Gemini CLI 0.74.1 and Pi 1.12.0, and on Linux with OpenCode 1.19.6. Another test opens several Codex windows at once.
+
+Not tested: Antigravity's app and editor, any of the six with a real account, and how well a real model follows what a letter
+or a notice says.
 
 ## Claude Code
 

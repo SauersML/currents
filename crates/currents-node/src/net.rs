@@ -58,6 +58,30 @@ const HOLD_TIME: Duration = Duration::from_secs(60);
 const COMPARED_FOR: Duration = Duration::from_secs(6 * 3600);
 /// Most ids kept in `Compared` for one peer, which names the days and the ids; a day counts as at least one.
 const COMPARED_IDS: usize = 100_000;
+/// Most day keys accepted in one `Days` answer (> 10 years of mail).
+const MAX_SYNC_DAYS: usize = 4000;
+/// Most `Ids` pages fetched from a peer in one sync session (512 * 200 = 102,400 ids; larger backlogs continue next sync).
+const MAX_ID_PAGES: usize = 512;
+/// Most `Req::Pull` hints accepted from one peer per `PULL_WINDOW`: bursts wake at once, floods fall back to periodic sync.
+const MAX_PULL_HINTS: usize = 12;
+const PULL_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+pub(crate) struct PullBudget(HashMap<[u8; 32], Vec<std::time::Instant>>);
+
+impl PullBudget {
+    pub(crate) fn allow(&mut self, peer: [u8; 32], now: std::time::Instant) -> bool {
+        let seen = self.0.entry(peer).or_default();
+        seen.retain(|t| now.saturating_duration_since(*t) < PULL_WINDOW);
+        if seen.len() >= MAX_PULL_HINTS { return false; }
+        seen.push(now);
+        true
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&[u8; 32]) -> bool) {
+        self.0.retain(|k, _| keep(k));
+    }
+}
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Req {
@@ -1020,7 +1044,10 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     let since = if let Req::CertsSince { mark } = &req { Some(mark.clone()) } else { None };
     match req {
         Req::Pull => {
-            if node.pull.lock().unwrap().insert(*peer) {
+            let mut pull = node.pull.lock().unwrap();
+            if !pull.contains(peer) && node.pull_budget.lock().unwrap().allow(*peer, std::time::Instant::now()) {
+                pull.insert(*peer);
+                drop(pull);
                 node.pull_due.notify_one();
             }
         }
@@ -1215,8 +1242,33 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Backstop for a whole sync session with one peer. Sessions run independently per peer, so a long one delays no other.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(3600);
 
+/// Most bytes accepted for each sync answer: only `Blob` needs `MAX_RESP` (~134 MiB); small control
+/// answers are bounded tightly so a misbehaving peer cannot allocate hundreds of megabytes per RPC.
+fn max_resp(req: &Req) -> usize {
+    match req {
+        Req::Pull => 16 << 10,
+        Req::Ids { .. } | Req::DayIds { .. } => 256 << 10,
+        Req::Receipts { .. } => 512 << 10,
+        Req::Days => 2 << 20,
+        Req::CertsFor { .. } => 4 << 20,
+        Req::Kel { .. } => (4 * crate::kel::SYNC_PAGE_BYTES.div_ceil(3) + (1 << 20)).max(8 << 20),
+        Req::Anchors { .. } => 16 << 20,
+        Req::Certs | Req::CertsSince { .. } => 64 << 20,
+        Req::Get { .. } => (GET_BUDGET * 2).max(64 << 20),
+        Req::Blob { .. } => MAX_RESP,
+    }
+}
+
+fn check_days(days: &BTreeMap<String, String>) -> Result<()> {
+    anyhow::ensure!(days.len() <= MAX_SYNC_DAYS, "oversize day list ({} > {MAX_SYNC_DAYS})", days.len());
+    for day in days.keys() {
+        currents_core::anchor::day_end_ms(day).with_context(|| format!("invalid day key {day:?}"))?;
+    }
+    Ok(())
+}
+
 async fn call(conn: &Connection, network: &str, req: &Req) -> Result<Resp> {
-    call_within(conn, network, req, MAX_RESP).await
+    call_within(conn, network, req, max_resp(req)).await
 }
 
 /// `call`, for an answer of at most `most` bytes: the rest of a longer one is not read.
@@ -2118,6 +2170,7 @@ impl Ctx {
             (kel, more) = (page.kel, page.kel_more);
         }
         let theirs = call(&conn, &network, &Req::Days).await?.days;
+        check_days(&theirs)?;
         // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff:
         // old mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good
         // (`Compared`).
@@ -2151,13 +2204,21 @@ impl Ctx {
         // the first part, not after every older day. Within a part it comes last, so when a writer is over its share
         // (`Node::charge`), its newest mail is what waits.
         let fetched: Result<()> = async {
-            for day in differ.into_iter().rev() {
+            let mut id_pages = 0usize;
+            'days: for day in differ.into_iter().rev() {
                 let (mut after, mut left) = (String::new(), Vec::new());
                 let known = kept.compared.get(&day).map(|c| &c.left);
                 loop {
                     let page: Vec<String> = match known {
                         Some(ids) => ids[ids.partition_point(|id| *id <= after)..].iter().take(IDS_PER_GET).cloned().collect(),
-                        None => call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids,
+                        None => {
+                            if id_pages >= MAX_ID_PAGES {
+                                remembered = false;
+                                break 'days;
+                            }
+                            id_pages += 1;
+                            call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids
+                        }
                     };
                     anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
                     for id in &page {
@@ -4990,5 +5051,98 @@ mod tests {
             full.push((node, direct.clone()));
         }
         assert_eq!(evict_stranger(&full, [254u8; 32], direct.as_deref(), key), Some(0));
+    }
+
+    /// Sync client response caps, day validation, per-peer pull hint rate limiting, and `Ids` page cap.
+    #[test]
+    fn sync_client_caps_and_pull_budget() {
+        assert!(max_resp(&Req::Pull) <= (16 << 10));
+        assert!(max_resp(&Req::Days) <= (2 << 20));
+        assert!(max_resp(&Req::Ids { day: "2026-12-26".into(), after: String::new() }) <= (256 << 10));
+        assert!(max_resp(&Req::Receipts { ack: vec![], since: None }) <= (512 << 10));
+        assert!(max_resp(&Req::Certs) < MAX_RESP);
+        assert_eq!(max_resp(&Req::Blob { id: "x".into() }), MAX_RESP);
+
+        let mut ok_days = BTreeMap::new();
+        ok_days.insert("2026-12-26".into(), "1:abc".into());
+        assert!(check_days(&ok_days).is_ok());
+
+        let mut bad_day = BTreeMap::new();
+        bad_day.insert("not-a-day".into(), "1:abc".into());
+        assert!(check_days(&bad_day).is_err());
+
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_SYNC_DAYS {
+            let day = currents_core::anchor::day_of(1_700_000_000_000 - (i as i64) * 86_400_000);
+            too_many.insert(day, "1:abc".into());
+        }
+        assert!(check_days(&too_many).is_err());
+
+        // Pull hints: bursts up to MAX_PULL_HINTS wake at once; floods within PULL_WINDOW are ignored per peer.
+        let (node, _, peer, list, _rx) = crate::node::tests::setup();
+        let req = serde_json::to_vec(&(&list.network, Req::Pull)).unwrap();
+        for i in 0..MAX_PULL_HINTS {
+            answer(&node, &peer.public(), &req).unwrap();
+            assert!(node.pull.lock().unwrap().remove(&peer.public()), "pull hint {i} should be accepted");
+        }
+        answer(&node, &peer.public(), &req).unwrap();
+        assert!(!node.pull.lock().unwrap().contains(&peer.public()), "excess pull hint should be rate-limited");
+
+        // Another peer's budget is independent, and advancing past PULL_WINDOW refills the first peer's budget.
+        let mut budget = PullBudget::default();
+        let start = std::time::Instant::now();
+        let p1 = [1u8; 32];
+        let p2 = [2u8; 32];
+        for _ in 0..MAX_PULL_HINTS { assert!(budget.allow(p1, start)); }
+        assert!(!budget.allow(p1, start + Duration::from_secs(1)));
+        assert!(budget.allow(p2, start + Duration::from_secs(1)));
+        assert!(budget.allow(p1, start + PULL_WINDOW + Duration::from_secs(1)));
+    }
+
+    /// A malicious peer returning endless valid sorted `Ids` pages stops at `MAX_ID_PAGES` instead of looping for an hour.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_stops_at_max_id_pages_against_endless_peer() -> Result<()> {
+        #[derive(Debug)]
+        struct EndlessIds { cur: Arc<AtomicU64>, peak: Arc<AtomicU64> }
+        impl ProtocolHandler for EndlessIds {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let mut resp = Resp::default();
+                    match req {
+                        Req::Days => {
+                            self.cur.store(0, Relaxed);
+                            resp.days = [("2026-12-26".to_string(), "999999:fake".into())].into();
+                        }
+                        Req::Ids { .. } => {
+                            let p = self.cur.fetch_add(1, Relaxed);
+                            self.peak.fetch_max(p + 1, Relaxed);
+                            let base = p * IDS_PER_GET as u64;
+                            resp.ids = (0..IDS_PER_GET as u64).map(|i| format!("{:064x}", base + i + 1)).collect();
+                        }
+                        Req::Get { ids } => resp.taken = Some(ids.len()),
+                        _ => {}
+                    }
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c) = (Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&a, &c], "olga");
+        let mut nodes = stopped(&[list.clone(), list], &[a, c.clone()], &[])?;
+        let (_, addr, ..) = nodes.pop().unwrap();
+        let (cur, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let peer = endpoint_builder(false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, EndlessIds { cur, peak: peak.clone() }).spawn();
+        let nodes = running(nodes).await?;
+        until("sync hits the page cap and completes a session", || nodes[0].0.synced.lock().unwrap().contains_key(&c.public())).await;
+        assert_eq!(peak.load(Relaxed), MAX_ID_PAGES as u64, "each session should stop cleanly at MAX_ID_PAGES");
+        for (_, net) in nodes { net.shutdown().await?; }
+        router.shutdown().await?;
+        Ok(())
     }
 }

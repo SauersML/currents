@@ -294,6 +294,7 @@ pub struct Node {
     pub net_fault: Mutex<Option<String>>,
     /// A peer can ask us to pull from itself, never to dial a third party.
     pub pull: Mutex<HashSet<PublicKey>>,
+    pub(crate) pull_budget: Mutex<crate::net::PullBudget>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// The names each peer takes from this node, as it said in the last sync.
@@ -456,6 +457,7 @@ impl Node {
             net_wanted: Mutex::new(None),
             net_fault: Mutex::new(None),
             pull: Mutex::new(HashSet::new()),
+            pull_budget: Mutex::default(),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
             known_as: Mutex::default(),

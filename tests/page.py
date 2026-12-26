@@ -14,7 +14,6 @@ import json
 import os
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -226,7 +225,7 @@ def files(chrome, work, letters):
     chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
 
 
-def opened(chrome, work, cl, thread):
+def opened(chrome, work, cl, thread, node):
     """What a guest sent: the page's own look fetches no large file and counts as no opening; a click does both."""
     small, large = os.path.join(work, "leaf.png"), os.path.join(work, "roots.bin")
     with open(small, "wb") as f:
@@ -235,22 +234,15 @@ def opened(chrome, work, cl, thread):
         f.write(os.urandom(2 << 20))
     rc, out = cl("fern", "send", "--to", "moss", "--thread", "roots", "--file", small, "--file", large, "two from a guest")
     check("fern sends a picture and a large file", rc == 0, out[-200:])
-    folder = os.path.join(work, "moss", "client", "node")
-    store = [os.path.join(r, f) for r, _, fs in os.walk(folder) for f in fs if f.endswith((".sqlite", ".sqlite3", ".db"))]
+    config = os.path.join(work, "moss", "client", "node", "config.json")
 
-    def held():  # the size of each that came from a guest -> whether it counts as opened
-        for path in store:
-            db = sqlite3.connect(path, timeout=10)
-            try:
-                return dict(db.execute("SELECT size > 1000000, opened FROM guard_blobs"))
-            except sqlite3.OperationalError:
-                pass
-            finally:
-                db.close()
+    def held():  # whether it is the large one -> whether it counts as opened; the store is encrypted, so the node reads it
+        p = subprocess.run([node, "query", config, "SELECT size > 1000000, opened FROM guard_blobs"], capture_output=True, text=True, timeout=60)
+        return dict(json.loads(line) for line in p.stdout.splitlines()) if p.returncode == 0 else p.stderr[-300:]
 
     thread("roots", "two from a guest")
     check("the guest's picture shows in the thread", chrome.until("[...document.querySelectorAll('#main .pic')].some(i => i.naturalWidth === 2)", 60))
-    check("shown is not opened, and the large file is not here", held() == {0: 0}, (store, held()))
+    check("shown is not opened, and the large file is not here", held() == {0: 0}, held())
     card = "[...document.querySelectorAll('#main .fcard')].find(x => x.innerText.includes(%s))"
     for name, there, want in (("leaf.png", "!!document.querySelector('.reader .full')", {0: 1}),
                               ("roots.bin", "document.querySelector('.reader .body').innerText.includes('not shown here')", {0: 1, 1: 1})):
@@ -395,7 +387,7 @@ def main():
         sends("roses at the back", "moss/beds", "private", "room:moss/beds")
 
         files(chrome, work, letters)
-        opened(chrome, work, cl, thread)
+        opened(chrome, work, cl, thread, a.bin)
 
         thread("mail:moss/beds", "about the beds")
         says("beside a current the letter is answered, too", alone, "Send")

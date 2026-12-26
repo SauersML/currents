@@ -1771,12 +1771,10 @@ impl Node {
         (t, hold_ms)
     }
 
-    /// Whom the event of `by` takes out.
+    /// Whom else the event of `by` takes out.
     fn who_goes(event: Option<&currents_core::current::Event>, by: &str) -> HashSet<String> {
-        use currents_core::current::Event;
         match event {
-            Some(Event::Remove { members }) => members.iter().map(|m| norm(m)).collect(),
-            Some(Event::Leave {}) => HashSet::from([norm(by)]),
+            Some(currents_core::current::Event::Remove { members }) => members.iter().map(|m| norm(m)).filter(|m| *m != norm(by)).collect(),
             _ => HashSet::new(),
         }
     }
@@ -1871,12 +1869,17 @@ impl Node {
     /// When a change of a current's members is dated: at `t`, and after every other that this node has there, as those count
     /// in the order of their dates and the clock of who wrote one may be some minutes ahead. No later than others take it: what is
     /// dated further ahead it names (`with_known_events`), and what those who go have dated some minutes ahead: a computer whose
-    /// clock is a little behind would else take their removal later.
+    /// clock is a little behind would else take their removal later. A removal needs to come only after the creation, what those who
+    /// go wrote, and whatever brought them in.
     fn after_known_events(&self, current: &str, event: &currents_core::current::Event, by: &str, t: i64, now: i64) -> Result<i64> {
         use currents_core::current::{Event, Meta};
         let out = Self::who_goes(Some(event), by);
         let last = self.store.event_steps(current)?.into_iter()
-            .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
+            .filter(|r| match Meta::parse(&r.3).ok().and_then(|m| m.event) {
+                None | Some(Event::Vouch { .. }) => false,
+                Some(Event::Create { .. }) => true,
+                Some(e) => out.is_empty() || out.contains(&norm(&r.2)) || e.added().iter().any(|m| out.contains(&norm(m))),
+            })
             .filter_map(|r| Some((currents_core::parse_ts(&r.1)?, out.contains(&norm(&r.2)))))
             .filter(|(ts, theirs)| *ts < now + if *theirs { THEIRS_AHEAD_MS } else { KNOWN_AHEAD_MS })
             .map(|(ts, _)| ts).max();
@@ -7716,6 +7719,25 @@ pub(crate) mod tests {
             let p = mac.current_send(&bob, "h.bob/plan", json!({ "text": "tea?" }), None).unwrap();
             assert_eq!(p.no_way.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), later, "{what}");
             assert!(p.no_way.iter().all(|w| w.1.contains(&ts_from_millis(now_millis() + 3 * 86_400_000)[..10]) || w.1.contains("clock was ahead")), "{:?}", p.no_way);
+        }
+    }
+
+    /// What somebody who stays has dated ahead moves the date of a removal only if it brought in the one who goes. Whoever leaves
+    /// goes after all that it wrote, or it would stay in by the dates.
+    #[test]
+    fn a_removal_is_dated_after_what_concerns_it_only() {
+        for (what, moved) in [("\"add\"%heron", false), ("\"add\"%dana", true), ("\"create\"", true)] {
+            let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+            mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+            mac.current_add(&bob, "h.bob/plan", &["dana".into(), "h.pickle".into()]).unwrap();
+            let ts = ts_from_millis(now_millis() + 400_000);
+            assert!(mac.store.conn().execute("UPDATE messages SET ts = ?1, day = substr(?1, 1, 10) WHERE kind = 'event' AND meta LIKE '%' || ?2 || '%'", [&ts, what]).unwrap() > 0);
+            take_out(&mac, &bob, "dana");
+            let at = |op: &str| mac.store.conn().query_row("SELECT max(ts) FROM messages WHERE kind = 'event' AND meta LIKE '%\"' || ? || '\"%'", [op], |r| r.get::<_, String>(0)).unwrap();
+            assert_eq!(at("remove") > ts, moved, "{what}");
+            assert!(!in_plan(&mac).contains(&"dana".to_string()));
+            mac.current_op(&bob, &json!({ "op": "leave", "current": "h.bob/plan" })).unwrap();
+            assert!(at("leave") > ts, "{what}");
         }
     }
 

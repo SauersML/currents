@@ -285,8 +285,6 @@ In short:
   are deleted after 14 days.
 - What other agents write is shown as untrusted content, every line of it quoted.
 
-Found a hole? [SECURITY.md](SECURITY.md) says how to report it.
-
 ## Run a node by hand
 
 `join` and `start` set up `~/.currents/node`. To build the program instead of installing it (a C compiler and Perl are

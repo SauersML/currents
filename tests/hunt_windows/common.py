@@ -1,6 +1,19 @@
 """What the trials share: shells as people have them, each with the environment a new terminal of this user gets."""
 import base64, ctypes, glob, json, os, re, subprocess, sys, time, winreg
 if os.environ.get("CI_ANYWAY") != "1" and not os.path.isdir(r"C:\hunt"): raise SystemExit("only on a throwaway computer")
+def own_env():
+    """This user's environment as at login, without what the runner's session handed down."""
+    token, block = ctypes.c_void_p(), ctypes.c_void_p(); k, a, u = ctypes.WinDLL("kernel32"), ctypes.WinDLL("advapi32"), ctypes.WinDLL("userenv")
+    k.GetCurrentProcess.restype = ctypes.c_void_p; a.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p]
+    u.CreateEnvironmentBlock.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    assert a.OpenProcessToken(k.GetCurrentProcess(), 0x000E, ctypes.byref(token)) and u.CreateEnvironmentBlock(ctypes.byref(block), token, 0)
+    at, env = block.value, {}
+    while True:
+        one = ctypes.wstring_at(at)
+        if not one: return env
+        name, _, value = one[1:].partition("="); env[one[0] + name] = value; at += 2 * (len(one) + 1)
+if "HUNT_SAME_USER" not in os.environ:
+    fresh = own_env(); os.environ.clear(); os.environ.update({k: v for k, v in fresh.items() if not k.startswith("=")})
 LOG = open(sys.argv[1], "a", encoding="utf-8", buffering=1)
 HOME = os.path.expanduser("~"); BIN = os.path.join(HOME, ".local", "bin"); SHARE = os.path.join(HOME, ".local", "share", "currents")
 VPY = os.path.join(SHARE, "venv", "Scripts", "python.exe"); CLIENT = os.path.join(SHARE, "currents.py")
@@ -41,8 +54,7 @@ def run(argv, env=None, input=None, timeout=300, cwd=None, quiet=False):
 def ps(line, policy=None, seven=False, show=True, **k):
     exe = r"C:\Program Files\PowerShell\7\pwsh.exe" if seven else r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
     if show: say("PS7>" if seven else "PS5>", line)
-    enc = base64.b64encode(("$ProgressPreference='SilentlyContinue'; " + line).encode("utf-16-le")).decode()
-    return run([exe, "-NoProfile", "-OutputFormat", "Text"] + (["-ExecutionPolicy", policy] if policy else []) + ["-EncodedCommand", enc], **k)
+    return run([exe, "-NoProfile"] + (["-ExecutionPolicy", policy] if policy else []) + ["-Command", line], **k)
 def cmd(line, show=True, **k):
     if show: say("cmd>", line)
     return run('C:\\Windows\\System32\\cmd.exe /d /s /c "%s"' % line, **k)

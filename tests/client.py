@@ -239,7 +239,8 @@ def names_from_outside(im):
         shown["a person, " + what] = said(lambda: im.show(one, me="alice"))
         shown["a person, in a current, " + what] = said(lambda: im.show_compact(one, "alice"))
     im.for_a_person = keep
-    assert "untrusted" not in shown["a person, letter"] and "From a.bob to you" in shown["a person, letter"], shown["a person, letter"]
+    assert "Untrusted mail from a.bob to you" in shown["a person, letter"], shown["a person, letter"]
+    assert all("ntrusted mail from" in shown["a person, " + w] for w in ("letter", "post", "from nowhere", "in a current, letter", "in a current, post"))
     assert "isn't known here" in shown["a person, from nowhere"], shown["a person, from nowhere"]
     for what, text in shown.items():
         own = [l for l in text.splitlines() if not l.startswith(("> ", "  | "))]

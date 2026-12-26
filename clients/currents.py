@@ -3983,7 +3983,7 @@ def move_step(name):
         os._exit(9)
 
 
-def exchange(a, b):
+def swap_names(a, b):
     # The two names change places in one step. False where this system or disk can't do that.
     import ctypes
     try:
@@ -4023,7 +4023,7 @@ def swap_folders(m, old, new):
             os.unlink(new)
         os.symlink(os.path.basename(new), new)
         move_step("linked")
-        if os.environ.get("CURRENTS_TEST_KILL_AT") != "renamed" and exchange(old, new):
+        if os.environ.get("CURRENTS_TEST_KILL_AT") != "renamed" and swap_names(old, new):
             return
         os.unlink(new)
     until = time.monotonic() + FORGET_WAIT
@@ -4271,7 +4271,7 @@ def go_back(m, exe, start=True):
     if m["folder"]:
         if os.path.isdir(m["new"]):
             keeper = stop_keeper()
-            if os.name != "nt" and os.path.islink(m["old"]) and exchange(m["old"], m["new"]):
+            if os.name != "nt" and os.path.islink(m["old"]) and swap_names(m["old"], m["new"]):
                 pass
             else:
                 unlink_folder(m["old"], m["new"])

@@ -2274,6 +2274,15 @@ def limits_allow_for_the_machine():
     print("ok: a limit allows for a slow machine, and for no fault")
 
 
+def one_function_for_each_name():
+    # Two branches that each bring a function of one name merge without a conflict, and the second one takes the first one's place.
+    import ast
+    with open(os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"), encoding="utf-8") as f:
+        names = [n.name for n in ast.parse(f.read()).body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
+    assert len(names) == len(set(names)), sorted({n for n in names if names.count(n) > 1})
+    print("ok: one function for each name")
+
+
 def every_command_in_help():
     # `currents --help` has each command in a line of at most 100 characters; only other names of one and what programs
     # call themselves are left out.
@@ -4248,6 +4257,7 @@ if __name__ == "__main__":
     a_large_current_is_announced()
     the_view_can_be_read()
     limits_allow_for_the_machine()
+    one_function_for_each_name()
     every_command_in_help()
     current_wake()
     antigravity()

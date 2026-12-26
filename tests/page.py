@@ -286,7 +286,7 @@ def main():
         def letters(thread):
             return ui_req("GET", api, "/ui/api/messages?current=%s&limit=50" % thread, key)[1].get("messages", [])
 
-        notices = letters("readers")
+        notices = wait_for(lambda: letters("readers"), timeout=60, every=1)[0] or []
         check("the view has the node's notices, marked", notices and all(m.get("notice") is True for m in notices), notices[:1])
         if chrome:
             chrome.open(cl("heron", "ui")[1].split()[0])

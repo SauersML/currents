@@ -64,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/kel", get(kel_get).post(kel_post))
         .route("/api/kel/vouches", axum::routing::post(kel_vouch))
         .route("/api/invites", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::invite)))
+        .route("/api/exchange", axum::routing::post(exchange))
         .route("/api/joins", axum::routing::post(join))
         .route("/api/invites/joined", get(joined).post(joined_seen))
         .route("/api/invites/open", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::open_invites)))
@@ -495,6 +496,13 @@ async fn owner_step(State(s): State<AppState>, headers: HeaderMap, body: Bytes,
                     step: fn(&Node, &Value) -> Result<Value, ApiError>) -> Result<Response, ApiError> {
     let v = local_json(&headers, &body)?;
     Ok(json_resp(blocking(&s.node, move |n| step(n, &v)).await?, 200))
+}
+
+// A signed file can be larger than an invite. Keep the ordinary 2 MiB axum limit.
+async fn exchange(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    loopback_host(&headers)?;
+    let v = json_object(&headers, &body, 2 << 20)?;
+    Ok(json_resp(blocking(&s.node, move |n| crate::exchange::step(n, &v)).await?, 200))
 }
 
 /// POST /api/joins {invite, ts, sig, wait_s?, turn_s?}: check the invite, present this node to the inviting node (up to

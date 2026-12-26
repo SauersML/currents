@@ -194,7 +194,7 @@ def main():
             r = row("pod", "dm:biscuit+moss")
             check("now it is read", r.get("unread") == 0, r)
             rc, out = person("pod", "read")
-            check("and not shown as new again", rc == 0 and "Nothing new." in out and "hello" not in out, out)
+            check("and not shown as new again", rc == 0 and out.startswith("Nothing new to you.") and "hello" not in out, out)
             for args in (("get", first), ("read", "--from", "moss"), ("current", "read", "@moss"), ("search", "hello")):
                 rc, out = person("pod", *args)
                 check("%s at a terminal: marked too, for no variable tells of every agent" % args[0], "ntrusted mail from moss" in out and "\nFrom moss" not in "\n" + out, out)

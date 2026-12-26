@@ -407,7 +407,8 @@ pub const READERS_THREAD: &str = "readers";
 pub const READERS_LIMIT: &str = "This is only what this node can verify (certificates, its trust file, membership events, \
     settings); it cannot see who can read this host's disk, memory or your harness transcript (its owner and anyone \
     with admin rights on it can).";
-/// How far ahead a removal is dated for what those removed have written themselves (`Node::after_known_events`).
+/// How far ahead a change of a current's members is dated for what others wrote (`Node::after_known_events`): a computer whose
+/// clock is up to five minutes behind takes it at once.
 const THEIRS_AHEAD_MS: i64 = 300_000;
 /// The longest hold ("delay_s", config "send_delay_s"): under the 10 minutes a reader allows an envelope's time to be
 /// ahead of its clock.
@@ -1711,25 +1712,42 @@ impl Node {
         use currents_core::current::{Event, Meta, AFTER, MAX_AFTER};
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
         let (Some(current), false) = (&meta.current, matches!(meta.event, None | Some(Event::Vouch { .. }))) else { return Ok(raw) };
-        // `after_known_events` dates it after all others.
+        // `after_known_events` dates it after those that are less far ahead. This is asked first, so nothing falls between the two.
         let (now, out) = (now_millis(), Self::who_goes(meta.event.as_ref(), by));
+        let who = if out.is_empty() { meta.event.iter().flat_map(|e| e.added()).map(|m| norm(m)).chain([norm(by)]).collect() } else { out.clone() };
         let far = ts_from_millis(now + currents_core::envelope::FUTURE_SKEW_MS);
         let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
-        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.into_iter()
-            .filter(|r| r.1 >= theirs && (r.1 >= far || out.contains(&norm(&r.2))))
-            .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
-            .partition(|r| out.contains(&norm(&r.2)));
+        // (whether it concerns them, id, date, writer). A removal names only what concerns those who go, so nothing else fills it.
+        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.into_iter().filter(|r| r.1 >= theirs)
+            .filter_map(|r| {
+                let e = Meta::parse(&r.3).ok()?.event.filter(|e| !matches!(e, Event::Vouch { .. }))?;
+                Some((Self::concerns(current, &e, &r.2, &who), r.0, r.1, r.2))
+            })
+            .filter(|r| r.0 || out.is_empty())
+            .partition(|r| out.contains(&norm(&r.3)));
+        // First what is dated so far ahead that only a clock of this computer can have done it: all of that has to fit. Of what
+        // others can write at any time as much as fits; if that leaves somebody in, `are_out` says so.
+        after.sort_by_key(|r| (r.2 < far, !r.0));
+        let must = after.iter().filter(|r| r.2 >= far).count();
         // Those of whoever goes count only if named. However many they are, they keep nobody in.
-        let room = MAX_AFTER.saturating_sub(after.len());
-        after.extend(own.into_iter().take(room));
-        let after: Vec<String> = after.into_iter().map(|r| r.0).collect();
-        if after.len() > MAX_AFTER {
+        let after: Vec<String> = after.into_iter().chain(own).take(MAX_AFTER).map(|r| r.1).collect();
+        if must > MAX_AFTER {
             return Err(ApiError::new(409, format!("not done: {} changes of {current} are dated days ahead, from a time when a clock was wrong, and \
-                this one could not be put after them. Make a new current with those who should be in it", after.len())));
+                this one could not be put after them. Make a new current with those who should be in it", must)));
         }
         if after.is_empty() { return self.with_known_adds(raw, by) }
         meta.ext.insert(AFTER.into(), json!(after));
         self.with_known_adds(serde_json::to_string(&meta).map_err(anyhow::Error::from)?, by)
+    }
+
+    /// Whether the change `e` by `from` bears on who of `who` is in the current: it is the creation, names one of them, or is by one.
+    fn concerns(current: &str, e: &currents_core::current::Event, from: &str, who: &HashSet<String>) -> bool {
+        use currents_core::current::{creator_of, Event};
+        who.contains(&norm(from)) || match e {
+            Event::Create { .. } => creator_of(current).is_some_and(|c| currents_core::addr::same(c, from)),
+            Event::Add { members } | Event::Remove { members } => members.iter().any(|m| who.contains(&norm(m))),
+            _ => false,
+        }
     }
 
     /// Whom the event of `by` takes out.
@@ -1773,22 +1791,18 @@ impl Node {
     }
 
     /// When a change of a current's members is dated: at `t`, and after every other that this node has there, as those count
-    /// in the order of their dates and the clock of who wrote one may be some minutes ahead. No later than others take it: what is
-    /// dated further ahead it names (`with_known_events`), and what those who go have dated some minutes ahead: a computer whose
-    /// clock is a little behind would else take their removal later. A removal comes after the creation, what those who go wrote,
-    /// and what brought them in; it settles nothing that others changed, so their clocks don't hold it up.
+    /// in the order of their dates and the clock of who wrote one may be some minutes ahead. What is dated further ahead than
+    /// `THEIRS_AHEAD_MS` it names (`with_known_events`): a computer whose clock is a little behind would else take a removal later.
+    /// A removal comes only after what concerns those who go (`concerns`).
     fn after_known_events(&self, current: &str, event: &currents_core::current::Event, by: &str, t: i64, now: i64) -> Result<i64> {
         use currents_core::current::{Event, Meta};
         let out = Self::who_goes(Some(event), by);
         let last = self.store.event_steps(current)?.into_iter()
             .filter(|r| match Meta::parse(&r.3).ok().and_then(|m| m.event) {
                 None | Some(Event::Vouch { .. }) => false,
-                Some(Event::Create { .. }) => true,
-                Some(e) => out.is_empty() || out.contains(&norm(&r.2)) || e.added().iter().any(|m| out.contains(&norm(m))),
+                Some(e) => out.is_empty() || Self::concerns(current, &e, &r.2, &out),
             })
-            .filter_map(|r| Some((currents_core::parse_ts(&r.1)?, out.contains(&norm(&r.2)))))
-            .filter(|(ts, theirs)| *ts < now + if *theirs { THEIRS_AHEAD_MS } else { currents_core::envelope::FUTURE_SKEW_MS })
-            .map(|(ts, _)| ts).max();
+            .filter_map(|r| currents_core::parse_ts(&r.1)).filter(|ts| *ts < now + THEIRS_AHEAD_MS).max();
         Ok(last.map_or(t, |last| t.max(last + 1)))
     }
 
@@ -7521,26 +7535,70 @@ pub(crate) mod tests {
         assert!(at < ts_from_millis(now_millis() + THEIRS_AHEAD_MS + 1000), "{at}");
     }
 
-    /// Pickle stays, and its clock is nine minutes ahead. The removal of dana waits for pickle's add of dana only, not for that
-    /// of heron. A node that goes by the dates alone, as those before 0.5.9 do, has the same members.
+    /// Pickle stays, and its clock is almost ten minutes ahead: it adds heron, sets the topic or adds dana again. A computer whose
+    /// clock is seconds or minutes behind takes the removal of dana at once, and dana is out there before and after it takes what
+    /// pickle did. A node that goes by the dates alone, as those before 0.5.9 do, brings back only whom pickle added.
     #[test]
-    fn a_removal_is_dated_after_what_brought_in_whoever_goes_only() {
-        use currents_core::current::{fold, Folded, Meta};
-        for (who, moved, there) in [("h.heron", false, "h.bob h.heron h.pickle"), ("dana", true, "h.bob h.pickle")] {
+    fn a_removal_does_not_wait_for_the_clock_of_a_third_member() {
+        use currents_core::current::{fold, Event, Folded, Meta};
+        for (what, there, by_date) in [("h.heron", "h.bob h.heron h.pickle", "h.bob h.heron h.pickle"), ("topic", "h.bob h.pickle", "h.bob h.pickle"),
+                                       ("dana", "h.bob h.pickle", "dana h.bob h.pickle")] {
             let (mac, _pod, _ops, bob, _dana) = plan_of_two();
             mac.current_add(&bob, "h.bob/plan", &["h.pickle".into()]).unwrap();
-            mac.current_add(&bob, "h.bob/plan", &[who.into()]).unwrap();
-            let ts = ts_from_millis(now_millis() + 9 * 60_000);
+            let event = if what == "topic" { Event::Topic { topic: "tea".into() } } else { Event::Add { members: vec![what.into()] } };
+            mac.current_send(&bob, "h.bob/plan", json!({ "text": "a change" }), Some(&event)).unwrap();
+            let now = now_millis();
+            let ts = ts_from_millis(now + 599_000);
             assert_eq!(mac.store.conn().execute("UPDATE messages SET sender = 'h.pickle', ts = ?1, day = substr(?1, 1, 10) WHERE id = \
-                (SELECT max(id) FROM messages WHERE kind = 'event' AND meta LIKE '%\"add\"%')", [&ts]).unwrap(), 1);
+                (SELECT max(id) FROM messages WHERE kind = 'event' AND (meta LIKE '%\"add\"%' OR meta LIKE '%\"topic\"%') AND meta NOT LIKE '%\"create\"%')", [&ts]).unwrap(), 1);
             take_out(&mac, &bob, "dana");
-            assert_eq!(in_plan(&mac).join(" "), there);
-            let steps: Vec<_> = mac.store.event_steps("h.bob/plan").unwrap().into_iter().map(|r| (r.0, r.1, r.2, Meta::parse(&r.3).unwrap())).collect();
-            let at = &steps.iter().find(|r| matches!(r.3.event, Some(currents_core::current::Event::Remove { .. }))).unwrap().1;
-            assert_eq!(*at > ts, moved, "{who} added at {ts}, dana removed at {at}");
-            assert!(moved || *at < ts_from_millis(now_millis() + 1000), "{at}");
-            let mut dates: Vec<Folded> = steps.iter().filter_map(|(id, ts, from, m)| Some(Folded { id, ts, from, event: m.event.as_ref()?, known: None, after: &[] })).collect();
-            assert_eq!(fold("h.bob/plan", &mut dates).members.into_keys().collect::<Vec<_>>().join(" "), there, "{who}");
+            assert_eq!(in_plan(&mac).join(" "), there, "{what}");
+            let steps: Vec<_> = mac.store.event_steps("h.bob/plan").unwrap().into_iter().map(|r| { let m = Meta::parse(&r.3).unwrap(); let after = m.after(); (r.0, r.1, r.2, m, after) }).collect();
+            let removal = steps.iter().find(|r| matches!(r.3.event, Some(Event::Remove { .. }))).unwrap();
+            assert_eq!(removal.4.len(), usize::from(what == "dana"), "{what}: it names only what concerns dana");
+            let members = |until: &str, named: bool| {
+                let mut e: Vec<Folded> = steps.iter().filter(|r| r.1.as_str() <= until).filter_map(|(id, ts, from, m, after)|
+                    Some(Folded { id, ts, from, event: m.event.as_ref()?, known: None, after: if named { after } else { &[] } })).collect();
+                fold("h.bob/plan", &mut e).members.into_keys().collect::<Vec<_>>().join(" ")
+            };
+            for behind in [2_000, 120_000] {
+                let takes = ts_from_millis(now - behind + currents_core::envelope::FUTURE_SKEW_MS);
+                assert!(removal.1 < takes && ts > takes, "{what} at {ts}, the removal at {}", removal.1);
+                for named in [true, false] { assert_eq!(members(&takes, named), "h.bob h.pickle", "{what}, before it takes that"); }
+            }
+            assert_eq!((members("9", true).as_str(), members("9", false).as_str()), (there, by_date), "{what}");
         }
+    }
+
+    /// However many changes somebody who stays has dated some minutes ahead, also ones that wait for others, they stop no removal.
+    #[test]
+    fn many_changes_dated_ahead_stop_no_removal() {
+        use currents_core::current::{Event, Meta, MAX_AFTER};
+        let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+        mac.current_add(&bob, "h.bob/plan", &["h.pickle".into()]).unwrap();
+        let ahead = ts_from_millis(now_millis() + 9 * 60_000);
+        let write = |event: &Event| {
+            mac.current_send(&bob, "h.bob/plan", json!({ "text": "a change" }), Some(event)).unwrap();
+            let db = mac.store.conn();
+            let op = if matches!(event, Event::Topic { .. }) { "tea" } else { "\"add\"" };
+            let id: i64 = db.query_row("SELECT max(id) FROM messages WHERE kind = 'event' AND meta LIKE '%' || ? || '%'", [op], |r| r.get(0)).unwrap();
+            db.execute("UPDATE messages SET sender = 'h.pickle', ts = ?1, day = substr(?1, 1, 10) WHERE id = ?2", rusqlite::params![ahead, id]).unwrap();
+            id
+        };
+        for (n, event) in [Event::Topic { topic: "tea".into() }, Event::Add { members: vec!["h.heron".into()] }].iter().enumerate() {
+            let id = write(event);
+            let many = mac.store.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, node, received, kind, meta, audience) \
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= ?2) \
+                SELECT printf('%064x', i + ?3), day, ts, sender, sender_sub, recipient, thread, mode, text, readers, '[]', node, received, kind, \
+                json_set(meta, '$.ext', json_object('after', json_array(printf('%064x', 9)))), audience FROM n, messages WHERE id = ?1",
+                rusqlite::params![id, MAX_AFTER as i64, (n as i64 + 1) * 10_000]).unwrap();
+            assert_eq!(many, MAX_AFTER + 1);
+        }
+        write(&Event::Add { members: vec!["dana".into()] });
+        take_out(&mac, &bob, "dana");
+        assert_eq!(in_plan(&mac), ["h.bob", "h.heron", "h.pickle"]);
+        let named = mac.store.event_steps("h.bob/plan").unwrap().into_iter().map(|r| Meta::parse(&r.3).unwrap())
+            .find(|m| matches!(m.event, Some(Event::Remove { .. }))).unwrap().after();
+        assert_eq!(named.len(), 1, "the add of dana");
     }
 }

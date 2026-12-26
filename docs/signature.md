@@ -16,6 +16,8 @@ published with.
 ## What it doesn't protect from
 
 - **A swapped script.** The script that checks comes from the same release. Whoever can swap it can take the check out.
+  `currents update` is better off: it checks the new installer with the check that came with the version you have, before
+  it runs.
   So check the script itself, as below, if you want to be sure.
 - **An older version shown as the newest one.** An old release has a right signature too. The line above names the
   version you get. If a newer one is already on your computer, the installer stops and says so. If you give a version

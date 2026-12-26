@@ -3798,6 +3798,70 @@ REPORT = "https://github.com/SauersML/currents/issues/new?template=it-doesnt-wor
 JOIN_AGAIN = "currents join 'im1...'"
 
 
+def cmd_update(a):
+    # The newest release, by its own installer. That is checked first, with the check that this version brought along (docs/signature.md),
+    # and then checks all it installs itself. Nothing does this unasked.
+    ours, share = version_of(VERSION), os.path.dirname(os.path.realpath(__file__))
+    newest, _, reached = ask_github()
+    if not newest:
+        raise Fail("the newest version can't be seen from here%s. What is in the way: currents check" % ("" if reached else ", as github.com can't be reached"))
+    running = None
+    config = default_config()
+    if has_config(config):
+        use_node(node_config(config)[1])
+        try:
+            running = version_of(http("GET", MAIL + "/api/node", timeout=5).get("build")) or (0, 1, 0, 0)
+        except (Fail, OSError, AttributeError):
+            pass
+    if newest <= ours:
+        print("%s is installed, the newest" % version_text(ours))
+        if running and running != ours:
+            print("but the node still runs %s: currents restart" % version_text(running))
+        return
+    if a.check:
+        print("%s is installed, and %s is out. What is new: %s\nTo update: currents update" % (
+            version_text(ours), version_text(newest), RELEASES.replace("/latest", "/tag/v" + version_text(newest))))
+        sys.exit(1)
+    if running and running < (0, 2):
+        raise Fail("the node here is of version 0.1. Read this first, nothing was changed: "
+                   "https://github.com/SauersML/currents/blob/main/docs/upgrade-before-2027-01-15.md")
+    checker, usual = os.path.join(share, "check_release.py"), os.path.join(os.path.expanduser("~"), ".local", "share")
+    if not os.path.exists(checker) or os.path.dirname(share) != os.path.realpath(usual):
+        raise Fail("this copy wasn't put here by the installer, or by one before 0.5.9. This updates it: %s" % INSTALL)
+    tag, script = "v" + version_text(newest), "install.ps1" if os.name == "nt" else "install.sh"
+    print("updating from %s to %s" % (version_text(ours), version_text(newest)), flush=True)
+    with tempfile.TemporaryDirectory(prefix="currents-update-") as tmp:
+        for name in (script, "SHA256SUMS", "release.sigstore.json"):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(RELEASES.replace("/latest", "/download/%s/%s" % (tag, name)), headers={"User-Agent": UA}), timeout=60) as r:
+                    data = r.read((8 << 20) + 1)
+            except (OSError, HTTPException) as e:
+                raise Fail("could not download %s of %s (%s). Nothing was changed" % (name, tag, _one_line(str(e))[:200]))
+            if len(data) > 8 << 20:
+                raise Fail("%s of %s is larger than it can be. Nothing was changed" % (name, tag))
+            with open(os.path.join(tmp, name), "wb") as f:
+                f.write(data)
+        r = subprocess.run([sys.executable, "-I", "-B", checker, "--repo", "SauersML/currents", "--tag", tag, tmp, "SHA256SUMS", script],
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+        if r.returncode:
+            raise Fail("%s was not installed: %s. Nothing was changed" % (tag, _one_line(r.stdout.strip() or "the check of its signature did not run")[:400]))
+        print(_one_line(r.stdout)[:400], flush=True)
+        argv = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(tmp, script), "-Tag", tag] if os.name == "nt"
+                else ["bash", os.path.join(tmp, script), "--tag", tag])
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+        if r.returncode:
+            raise Fail("the installer of %s stopped. It said:\n%s" % (tag, "\n".join("> " + _one_line(line) for line in r.stdout.strip().splitlines()[-12:])))
+    # From here on by the new version, as this is still the old one.
+    me = [sys.executable, os.path.join(share, "currents.py")]
+    if running:
+        r = subprocess.run(me + ["restart"], stdin=subprocess.DEVNULL)
+        if r.returncode:
+            raise Fail("%s is installed, but the node did not start again. Once more: currents restart" % version_text(newest))
+    print("updated from %s to %s%s" % (version_text(ours), version_text(newest), "" if running else
+                                       ". The node wasn't running, so it wasn't started" if has_config(config) else ""))
+    print("Sessions of your agents that are open now keep the old mail tools until they start anew")
+
+
 def version_of(text):
     m = re.search(r"(?:^|[ v/])(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:-rc\.?(\d{1,4}))?$", str(text or "").strip())
     return m and tuple(int(x) for x in m.group(1, 2, 3)) + (int(m.group(4)) if m.group(4) else 10 ** 6,)
@@ -3850,7 +3914,8 @@ def check_program(newest, running):
     if there != ours:
         return "wrong", "its two parts are of different versions, %s and %s" % (version_text(ours), version_text(there)), INSTALL
     if newest and ours < newest:
-        return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), INSTALL
+        here = os.path.exists(os.path.join(os.path.dirname(os.path.realpath(__file__)), "check_release.py"))
+        return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if here else INSTALL
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)), "currents restart"
     if not newest:
@@ -10126,7 +10191,8 @@ HELP = (
         ("receipts on|off", "whether others hear that you have read their letters"),
         ("ui-consent on|off", "whether your mail shows in the view of your node's owner"))),
     ("This computer", (
-        ("restart", "start its node, or start it again after an update"),
+        ("restart", "start its node, or start it again"),
+        ("update", "install the newest version and start the node with it; --check only looks"),
         ("allow NAME.", "names under one that another computer has here, or more agents to write to"),
         ("remove NAME", "put another computer out"),
         ("forget PORT", "a node here that is gone for good: what is left of it; --yes puts that aside"),
@@ -10169,6 +10235,10 @@ def main():
                                      "Changes nothing, and is safe to pass on")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("update", help="install the newest version, after a check of its signature, and start the node again with it. "
+                                      "Currents never updates by itself")
+    p.add_argument("--check", action="store_true", help="only say whether a newer one is out (then it ends with 1)")
+    p.set_defaults(fn=cmd_update)
     p = sub.add_parser("restart", help="start this computer's node, or start it again after an upgrade")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="the currents-node binary (default: the installed one)")
@@ -10624,7 +10694,7 @@ def main():
     a.program = program
     _take = a.take
     # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.
-    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart", "forget") else 15
+    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart", "update", "forget") else 15
     try:
         MAIL = checked_node_url(MAIL)
         own_node()

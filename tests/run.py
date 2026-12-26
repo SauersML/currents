@@ -22,7 +22,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
-          "start", "forget", "check", "autostart", "invite", "people", "guest", "join_many", "first_hour", "join_sh", "hub_current", "added", "late_current", "no_way", "privacy", "notify",
+          "start", "forget", "update", "check", "autostart", "invite", "people", "guest", "join_many", "first_hour", "join_sh", "hub_current", "added", "late_current", "no_way", "privacy", "notify",
           "api_guard", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live:1", "live:2",
           "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "two_homes", "sessions_in", "reactions", "leaving", "together"]
 

@@ -109,7 +109,9 @@ if [ -n "$CMD" ]; then
         split(this, t, "."); split(have, h, /[.-]/)
         for (i = 1; i <= 3; i++) if (t[i] + 0 != h[i] + 0) exit !(t[i] + 0 > h[i] + 0)
         exit !(have ~ /-/) }'; then
-        say "a newer version is out, $RELEASE. This goes on with the one that is here. To update: curl -fsSL https://github.com/$REPO/releases/latest/download/install.sh | bash && $(printf %q "$BIN_DIR/currents") restart"
+        how="curl -fsSL https://github.com/$REPO/releases/latest/download/install.sh | bash && $(printf %q "$BIN_DIR/currents") restart"
+        [ ! -f "$SHARE/check_release.py" ] || how="$(printf %q "$BIN_DIR/currents") update"   # from 0.5.9 on
+        say "a newer version is out, $RELEASE. This goes on with the one that is here. To update: $how"
     fi
 else
     CMD=currents

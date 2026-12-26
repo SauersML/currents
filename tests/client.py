@@ -30,6 +30,7 @@ def load():
     spec = importlib.util.spec_from_file_location("im", os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"))
     im = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(im)
+    im.found_proxy, im.system_proxy = im.system_proxy, lambda: None  # what this computer's settings say is nobody's business here
     return im
 
 
@@ -2125,6 +2126,7 @@ print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_out
 def the_systems_proxy():
     # The web proxy in the system's settings goes into the node's config, unless this session names one; one with a password doesn't.
     im = load()
+    im.system_proxy = im.found_proxy
     was = {n: os.environ.pop(n) for n in im.PROXIES if n in os.environ}
     kept = im.urllib.request.getproxies, im.sys, im._quiet, im.shutil
     try:

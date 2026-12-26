@@ -709,8 +709,10 @@ pub async fn check(node: &Node) -> serde_json::Value {
     if configured {
         let connected = iroh::Watcher::get(&mut d.endpoint.home_relay_status()).iter().any(|r| r.is_connected());
         out["relay"] = if connected { "connected" } else { "unreachable" }.into();
-        if connected && crate::relay_tls::by_system() { out["relay_opened"] = true.into(); }
-        if connected && node.net_way.lock().unwrap().proxied() { out["proxy"] = true.into(); }
+        // Whoever was just reached through a relay shows that one works, also before a home relay is chosen.
+        let through = connected || n[1] > 0;
+        if through && crate::relay_tls::by_system() { out["relay_opened"] = true.into(); }
+        if through && node.net_way.lock().unwrap().proxied() { out["proxy"] = true.into(); }
     }
     out
 }

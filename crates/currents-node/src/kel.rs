@@ -159,6 +159,8 @@ impl Store {
 #[derive(Clone, Debug, Default)]
 pub struct KelView {
     pub states: HashMap<String, State>,
+    /// Names that the trust file pins to a later step (`kel_sn`) of a log that is not here: no key signs for them until it is.
+    pub behind: HashSet<String>,
 }
 
 impl KelView {
@@ -166,9 +168,10 @@ impl KelView {
         self.states.get(&norm(name))
     }
 
-    /// The key that signs for `name` now, if a log speaks for it: None when the log has none (frozen, dead or
-    /// killed), Some(None) wrapped in the outer Some.
+    /// The key that signs for `name` now, if a log speaks for it: None when the log has none (frozen, dead, killed or not
+    /// here yet), Some(None) wrapped in the outer Some.
     pub fn signing_key(&self, name: &str) -> Option<Option<PublicKey>> {
+        if self.behind.contains(&norm(name)) { return Some(None) }
         self.of(name).map(|s| s.signing_key().map(|k| k.id()))
     }
 
@@ -208,6 +211,7 @@ fn agent_for(list: &MemberList, s: &State, k: PublicKey, certs: &[Cert], at_ms: 
 /// time (`allowed`) comes in, with its homes from certificates for it. Agents of names no log speaks for are unchanged.
 pub fn apply(view: &KelView, list: &MemberList, mut agents: Vec<Agent>, certs: &[Cert], at_ms: i64,
              allowed: &dyn Fn(&State) -> Vec<PublicKey>) -> Vec<Agent> {
+    agents.retain(|a| !view.behind.contains(&norm(&a.name)));
     for s in view.states.values() {
         let log_keys: HashSet<PublicKey> = s.eras.iter().map(|e| &e.key).chain(&s.void).map(|k| k.id()).collect();
         let keep = allowed(s);
@@ -251,10 +255,18 @@ impl Node {
         let mut out = KelView::default();
         for (lname, aid) in bound {
             let state = self.store.kel_log(&aid).and_then(|log| log.resolve(&aid, now));
+            let floor = list.member_by_name(&lname).filter(|m| m.aid.as_deref() == Some(&kel::fmt_aid(&aid))).and_then(|m| m.kel_sn);
             let mut s = match state {
                 Ok(s) if norm(&s.name) == lname => s,
-                Ok(_) => continue,
-                Err(e) => { tracing::debug!("key event log {}: {e:#}", kel::fmt_aid(&aid)); continue }
+                other => {
+                    if let Err(e) = other { tracing::debug!("key event log {}: {e:#}", kel::fmt_aid(&aid)); }
+                    if floor.is_some_and(|f| f > 0) {
+                        tracing::warn!("{lname}: its key event log is not here, and the trust file's kel_sn is {}: no key signs for it until \
+                                        the log comes", floor.unwrap_or(0));
+                        out.behind.insert(lname);
+                    }
+                    continue;
+                }
             };
             // A kill is the key's own word that it is dead, so it is from when that came here at the latest, whatever it says.
             for e in s.eras.iter_mut() {
@@ -265,7 +277,6 @@ impl Node {
             if list.member_by_name(&lname).is_some_and(|m| m.aid.is_none() && !s.eras.iter().any(|e| fmt_key(&e.key.id()) == m.key)) {
                 continue; // the trust file now pins the name to a key this log never had: the pin decides
             }
-            let floor = list.member_by_name(&lname).filter(|m| m.aid.as_deref() == Some(&kel::fmt_aid(&aid))).and_then(|m| m.kel_sn);
             if floor.is_some_and(|f| s.sn < f) {
                 tracing::warn!("{}: its key event log here is at sn {}, below the trust file's kel_sn {}: no key signs for it until \
                                 the log catches up", s.name, s.sn, floor.unwrap_or(0));
@@ -1525,5 +1536,34 @@ mod tests {
         let Payload::Recovery { eff, .. } = real.payload else { unreachable!() };
         let s = node.store.kel_log(&icp.aid).unwrap().resolve(&icp.aid, eff).unwrap();
         assert_eq!((s.sn, s.status, s.key.id()), (1, Status::Live, k2.public()));
+    }
+
+    /// The trust file says that the name's log is further than its first key: without that log here the key signs nothing.
+    #[test]
+    fn a_pin_with_a_later_step_of_its_log_takes_no_key_until_the_log_is_here() {
+        let (node, alice, _node_b, list, _rx) = setup();
+        let me = node.seed.public();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
+        let pin = |sn: Option<u32>| {
+            let mut l = list.clone();
+            (l.members[0].aid, l.members[0].kel_sn) = (Some(kel::fmt_aid(&icp.aid)), sn);
+            *node.members.write().unwrap() = l;
+            node.refresh();
+        };
+        let mail = |by: &Seed| envelope_at(&node.seed, &list, by, "hello", currents_core::now_ts(), "");
+        for sn in [None, Some(0)] {
+            pin(sn);
+            node.verify(&agent_token(&alice, &me)).unwrap();
+            assert!(node.ingest(mail(&alice)).unwrap().is_some());
+        }
+        pin(Some(1));
+        assert!(node.verify(&agent_token(&alice, &me)).is_err() && node.ingest(mail(&alice)).is_err());
+        node.take_kel(&icp.encode(), true).unwrap();
+        assert!(node.verify(&agent_token(&alice, &me)).is_err() && node.ingest(mail(&alice)).is_err());
+        hold(&node, "a.alice", &k1);
+        node.take_kel(&rotate(&icp, Some(&alice), &r1, &k1, &r2, Witnesses::default(), now()).encode(), true).unwrap();
+        node.verify(&agent_token(&k1, &me)).unwrap();
+        assert!(node.ingest(mail(&k1)).unwrap().is_some());
     }
 }

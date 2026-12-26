@@ -376,7 +376,8 @@ everywhere (a revocation counts against mail arriving after it, docs/day-anchors
 at once. Certify proofs for a hybrid key
 use the hybrid signature over the same statement.
 
-**Members lists.** `Member` gains optional `aid` (and `kel_sn`, the lowest `sn` this host will accept). With `aid`,
+**Members lists.** `Member` gains optional `aid` (and `kel_sn`, the lowest `sn` this host will accept: below it, or
+while a log that should be further is not here at all, no key signs for the name). With `aid`,
 the pin means "this KEL", `key` stays the inception key for older builds, and the node accepts the log's current key
 for the name (and certificates for it from trusted nodes covering the name). `MemberList` itself has `deny_unknown_fields` but `Member` does not, so older builds read the file and ignore the
 field. The `TRUST_FILE` version does not change.

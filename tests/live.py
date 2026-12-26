@@ -335,6 +335,18 @@ def main():
         check("a long text comes in pieces of whole lines", got == long and parts == 3, "%d pieces" % parts)
         r = json.loads(al("read", "plan", "--before", str(r["position"]), "--json"))
         check("and can be paged back", r["text"].startswith("row ") and r["text"] in long and r["unread"] == 0, r["text"][:40])
+        wide = "short\n" * 100 + "\u00e9" * 5000 + "\n" + "tail\n" * 50
+        al("write", "plan", "-", input=wide)
+        wait_for(lambda: "%d unread" % len(wide.encode()) in bo(), timeout=10)
+        pages = [json.loads(bo("read", "alice/plan", "--json"))]
+        while pages[-1]["unread"] and len(pages) < 10:
+            pages.append(json.loads(bo("read", "alice/plan", "--json")))
+        start, back = pages[0]["position"], ""
+        end = start + len(wide.encode())
+        while end > start and len(back) < 2 * len(wide):
+            r = json.loads(bo("read", "alice/plan", "--before", str(end), "--json"))
+            back, end = r["text"] + back, r["position"]
+        check("paging back leaves nothing out of a long line", back.endswith(wide), "%d of %d characters" % (len(back), len(wide)))
         bo("write", "alice/plan", "last words")
         bo("close", "alice/plan")
         wait_for(lambda: "bob ended it" in str(req("GET", net.api["a"], "/api/live/read?of=plan&before=1", net.token("a", "alice"))[1]), timeout=15)

@@ -3837,7 +3837,7 @@ impl Node {
             let senders: Vec<String> = r["senders"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default();
             let mut info = self.current_info(who, &current, &senders)?;
-            for k in ["n", "unread", "unread_mentions", "senders"] {
+            for k in ["n", "unread", "unread_mentions", "read_upto", "senders"] {
                 info[k] = r[k].clone();
             }
             let mentions: Vec<&str> = r["mentions"].as_str().unwrap_or("").split(',').filter(|m| !m.is_empty()).collect();

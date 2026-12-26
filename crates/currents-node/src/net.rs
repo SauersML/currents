@@ -4056,6 +4056,38 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A node alone goes by its own clock. With others, one whose clock agrees is enough, however many disagree. No other
+    /// node makes a key go that is young by this node's own clock.
+    #[test]
+    fn nobody_else_holds_old_keys_or_hurries_young_ones() {
+        let (now, day) = (currents_core::now_millis(), 86_400_000);
+        let left = |alone: bool, others: &[i64], made: i64| {
+            let (mut node, pod, ops, list) = crate::node::tests::homes();
+            let peers = [Seed::from_bytes(*pod.seed.bytes()), ops];
+            if alone {
+                let me = fmt_key(&node.me());
+                node.members.get_mut().unwrap().nodes.retain(|n| n.key == me);
+            }
+            let dir = std::env::temp_dir().join(format!("currents-days-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+            rotate(&node, &keys, &list.network, made).unwrap();
+            rotate(&node, &keys, &list.network, now).unwrap();
+            for (peer, off) in peers.iter().zip(others) { in_touch_with(&node, peer, &list.network, now, now + off); }
+            let (mut retiring, start) = (Retiring::default(), std::time::Instant::now());
+            for hours in 0..4 { retiring.look(&node, &keys, now, start + hours * RETIRE_WAIT).unwrap(); }
+            let left = keys.retained().unwrap().len();
+            std::fs::remove_dir_all(dir).unwrap();
+            left
+        };
+        let (old, young) = (now - 15 * day, now - 13 * day);
+        assert_eq!(left(true, &[], old), 1, "alone");
+        assert_eq!(left(true, &[], young), 2, "alone, a young key");
+        assert_eq!(left(false, &[], old), 2, "others that were not reached");
+        assert_eq!(left(false, &[-40 * day], old), 2, "one, and its clock is wrong");
+        assert_eq!(left(false, &[-40 * day, 0], old), 1, "one of two agrees");
+        for off in [15, 400] { assert_eq!(left(false, &[off * day, off * day], young), 2, "all others are {off} days ahead"); }
+    }
+
     /// While its only peer is off, a node opens its network anew, seldom; the peer is found once it is there.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_node_that_reaches_nobody_opens_its_network_anew() -> Result<()> {

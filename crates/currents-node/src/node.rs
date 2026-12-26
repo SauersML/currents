@@ -2415,7 +2415,9 @@ impl Node {
 
     /// Whether another node has just been asked for everything and goes by about the same time as this one: a sync with it
     /// has finished that began within the last interval of `now`, and its own six-hour key here is of this interval or the
-    /// one before. A node with no other is as good as in touch.
+    /// one before. A node with no other goes by its own clock: nothing sealed waits for it anywhere. One other whose clock
+    /// agrees is enough, so those with a wrong one hold nothing up. What another says makes no key older: which are past
+    /// retention, this node's clock alone decides.
     pub(crate) fn in_touch(&self, now: i64) -> Result<bool> {
         let rot = currents_core::node_key::ROTATION_MS;
         let others: Vec<PublicKey> = self.members.read().unwrap().node_keys().into_iter().filter(|k| *k != self.me()).collect();

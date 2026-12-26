@@ -437,16 +437,35 @@ fn went<'a>(gone: &mut BTreeMap<String, (usize, &'a str, &'a str)>, name: &str, 
     gone.insert(name.to_string(), (at, latest.0, latest.1));
 }
 
+/// Effective adds produced by `fold_adds`: for each normalized member, `effective` holds the envelope ids
+/// that transitioned it from non-member to member (in fold order), and `stay` holds every authorized,
+/// non-voided Create/Add naming it during its current stay (starting with its last effective add).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FoldAdds {
+    pub effective: BTreeMap<String, Vec<String>>,
+    pub stay: BTreeMap<String, Vec<String>>,
+}
+
+/// `fold`, together with the effective and current-stay Create/Add envelope ids for each member.
+pub fn fold_adds(id: &str, events: &mut [Folded<'_>]) -> (State, FoldAdds) {
+    fold_with(id, events, None)
+}
+
 /// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
 pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> State {
+    fold_with(id, events, until).0
+}
+
+fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> (State, FoldAdds) {
     if let Some((a, b)) = dm_pair(id) {
         let members = [(a, String::new()), (b, String::new())].into_iter().collect();
-        return State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),
-                       members, former: BTreeSet::new(), created: true };
+        return (State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),
+                        members, former: BTreeSet::new(), created: true }, FoldAdds::default());
     }
     let creator = creator_of(id).map(norm);
     let mut s = State { id: id.into(), kind: Kind::Open, creator: creator.clone(), history: History::Full,
                         topic: String::new(), members: BTreeMap::new(), former: BTreeSet::new(), created: creator.is_none() };
+    let mut adds = FoldAdds::default();
     in_order(events);
     // By name, the creator's removals of it that say what was known: where they stand, and the adds.
     let mut removals: BTreeMap<String, Vec<(usize, &BTreeSet<String>)>> = BTreeMap::new();
@@ -480,7 +499,12 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
                 s.history = *history;
                 s.topic.clone_from(topic);
                 for m in std::iter::once(&from).chain(members.iter()) {
-                    s.members.insert(norm(m), e.ts.to_string());
+                    let m = norm(m);
+                    if !s.members.contains_key(&m) {
+                        adds.effective.entry(m.clone()).or_default().push(e.id.to_string());
+                        adds.stay.insert(m.clone(), vec![e.id.to_string()]);
+                        s.members.insert(m, e.ts.to_string());
+                    }
                 }
             }
             _ if !s.created => {}
@@ -499,7 +523,12 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
                         s.former.remove(&m);
                         if !s.members.contains_key(&m) {
                             todo.extend(waiting.remove(&m).unwrap_or_default());
+                            adds.effective.entry(m.clone()).or_default().push(add.id.to_string());
+                            adds.stay.insert(m.clone(), vec![add.id.to_string()]);
                             s.members.insert(m, e.ts.to_string());
+                        } else {
+                            let list = adds.stay.entry(m).or_default();
+                            if !list.iter().any(|id| id == add.id) { list.push(add.id.to_string()); }
                         }
                     }
                 }
@@ -507,6 +536,7 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
             Event::Leave {} => {
                 went(&mut gone, &from, at, e);
                 if s.members.remove(&from).is_some() {
+                    adds.stay.remove(&from);
                     s.former.insert(from);
                 }
             }
@@ -516,6 +546,7 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
                     if m != from && s.creator.as_deref() != Some(from.as_str()) { continue }
                     went(&mut gone, &m, at, e);
                     if s.members.remove(&m).is_some() {
+                        adds.stay.remove(&m);
                         s.former.insert(m);
                     }
                 }
@@ -529,7 +560,7 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
             Event::Vouch { .. } => {}
         }
     }
-    s
+    (s, adds)
 }
 
 /// Whether NAMES still fit into the current. The limit is that of a vouch, one letter with

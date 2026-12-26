@@ -4167,14 +4167,9 @@ impl Node {
         })
     }
 
-    /// Who last named `name` (normalized) a member of `current`, in a create or add event this node can read.
+    /// Who brought `name` (normalized) into `current` in the effective create or add event for its current stay.
     fn added_by(&self, current: &str, name: &str) -> Option<String> {
-        use currents_core::current::{Event, Meta};
-        self.store.current_events(current).unwrap_or_default().into_iter()
-            .filter(|(_, _, _, raw)| matches!(Meta::parse(raw).ok().and_then(|m| m.event),
-                Some(Event::Create { members, .. }) | Some(Event::Add { members }) if members.iter().any(|m| norm(m) == name)))
-            .max_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)))
-            .map(|(_, _, from, _)| from)
+        self.effective_added_by(current, name)
     }
 
     /// `current_info` for a current the caller may see, else 404. An undiscoverable private current: only a member (or

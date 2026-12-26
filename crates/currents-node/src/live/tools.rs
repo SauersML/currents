@@ -66,9 +66,39 @@ pub enum Call {
     Later(Pin<Box<dyn Future<Output = Answer> + Send>>),
 }
 
+/// ARGS as the tool NAME describes them. What can only mean one thing, such as "true" for true, is taken as that; anything
+/// else is refused, as the agent would believe that it was done.
+fn usable(name: &str, args: &Value) -> Result<Value, ApiError> {
+    let Some(tool) = list("").into_iter().find(|t| t["name"] == name) else { return Ok(args.clone()) };
+    let mut good = json!({});
+    for (k, about) in tool["inputSchema"]["properties"].as_object().into_iter().flatten() {
+        let given = &args[k.as_str()];
+        let needed = tool["inputSchema"]["required"].as_array().is_some_and(|r| r.iter().any(|n| n == k));
+        if given.is_null() || k != "text" && given.as_str().is_some_and(|s| s.trim().is_empty()) {
+            if needed && !(k == "text" && good["end"] == true) {
+                return Err(ApiError::new(400, format!("{name} needs \"{k}\"; nothing was done")));
+            }
+            continue;
+        }
+        let one_of: Vec<&str> = about["enum"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let (taken, what) = match about["type"].as_str() {
+            Some("boolean") => (given.as_bool().or_else(|| given.as_str()?.trim().parse().ok()).map(Value::from), "true or false".into()),
+            Some("integer") => (given.as_u64().or_else(|| given.as_str()?.trim().parse().ok()).map(Value::from), "a whole number, 0 or more".into()),
+            _ if !one_of.is_empty() => (given.as_str().map(str::trim).filter(|s| one_of.contains(s)).map(Value::from), format!("one of {}", one_of.join(", "))),
+            _ => (given.as_str().map(Value::from).or_else(|| given.is_number().then(|| given.to_string().into())), "a text".into()),
+        };
+        good[k.as_str()] = taken.ok_or_else(|| ApiError::new(400, format!("\"{k}\" must be {what}; nothing was done")))?;
+    }
+    Ok(good)
+}
+
 /// The tool NAME, if it is one of these.
 pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<Call> {
-    let text = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
+    let args = &match usable(name, args) { Ok(args) => args, Err(e) => return Some(Call::Now(Err(e))) };
+    let text = |k: &str| {
+        let said = args[k].as_str().unwrap_or_default().trim();
+        if ["id", "agent", "with"].contains(&k) { said.trim_start_matches('@') } else { said }.to_string()
+    };
     let hear = |now: Option<String>| match (text("wake").as_str(), text("wake_text")) {
         (_, t) if !t.is_empty() => Some(t),
         ("new", _) => Some(String::new()),

@@ -2438,14 +2438,14 @@ def cmd_whoami(a):
         print(names_rule() + " To pick this session's name: currents name WORD")
 
 
-def typed(text):
+def typed(text, other=" A file goes with --file"):
     # The words of a letter: TEXT, or with "-" what comes on stdin.
     if text != "-":
         return text or ""
     try:
         return sys.stdin.read().removeprefix("\ufeff")  # some Windows programs begin with this mark
     except UnicodeDecodeError:
-        raise Fail("what came on stdin is not text in UTF-8, so nothing was sent. A file goes with --file") from None
+        raise Fail("what came on stdin is not text in UTF-8, so nothing was sent." + other) from None
     except AttributeError:
         raise Fail("there is no stdin to read the text from, so nothing was sent") from None
 
@@ -9732,7 +9732,9 @@ def cmd_mcp(a):
 
 
 def cmd_live_open(a):
-    agent, puts, gets = (a.with_, 1, 1) if a.with_ else (a.to, 1, 0) if a.to else (a.from_, 0, 1)
+    agent, puts, gets = next(way for way in ((a.with_, 1, 1), (a.to, 1, 0), (a.from_, 0, 1)) if way[0] is not None)
+    if not agent.strip("@ "):
+        raise Fail("name the other agent, as in --with bob")
     live_start(a, "/api/live/open?" + urllib.parse.urlencode(
         {"name": a.name, "agent": agent.lstrip("@"), "puts": puts, "gets": gets, "for": a.for_}))
 
@@ -9771,6 +9773,13 @@ def cmd_live_offer(a):
     os._exit(0 if len(closed) == len(guests) else 1)
 
 
+def open_shell(program):
+    # Whether PROGRAM is a shell that takes its commands from the other agent: no script or command is among its arguments.
+    name = os.path.splitext(os.path.basename(program[0]))[0].lower()
+    marks = ("-", "/") if name in ("cmd", "powershell", "pwsh") else ("-",)
+    return name in SHELLS and all(w.startswith(marks) for w in program[1:])
+
+
 def live_program(a):
     # The program after `--` can start here, and a shell only if that is meant.
     if a.program:
@@ -9778,8 +9787,7 @@ def live_program(a):
             raise Fail("either --hold or a program after --, not both")
         if not typed_program(a.program[0]):
             raise Fail("there is no program %s here" % a.program[0])
-        shell = os.path.splitext(os.path.basename(a.program[0]))[0].lower() in SHELLS and a.program[1:2] in ([], ["-i"], ["-l"], ["-s"])
-        if shell and not a.let_them_type and not getattr(a, "to", None):
+        if open_shell(a.program) and not a.let_them_type and not getattr(a, "to", None):
             raise Fail("a shell at your end lets the other agent run any command here as you; if this machine's owner "
                        "wants that, add --let-them-type")
     if a.again and not a.program:
@@ -9825,6 +9833,8 @@ def live_rounds(a, path):
         if not (why if a.offer else broken and a.again) or a.until and time.time() * 1000 >= a.until:
             return code
         times = 2
+        if a.offer and why == "finished":
+            continue  # who comes back at once finds it: only a guest's visit brings the next round
         # The longer it has been away, the less often it is asked.
         away = time.time() - since
         time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))
@@ -9839,7 +9849,7 @@ def _live_ends(r):
 
 
 def cmd_live_write(a):
-    text = typed(a.text)
+    text = typed(a.text, " A file or a program goes through a connection opened without --hold")
     r = api(load_identity(a.as_), "POST", "/api/live/write?" + urllib.parse.urlencode(
         {"of": a.id.lstrip("@"), "end": int(a.end)}), text.encode())
     print("taken" if r["joined"] else "taken; it waits for the other agent to join")
@@ -9919,9 +9929,11 @@ def live_pipe(a, path):
                 try:
                     out.write(data)
                     out.flush()
-                except OSError:
+                except OSError as e:
                     if not program:
-                        raise
+                        # EINVAL: what Windows says of a pipe nobody reads any more.
+                        raise Fail("what took the bytes here has stopped reading, so this end is closed" if e.errno in (errno.EPIPE, errno.EINVAL)
+                                   else "can't write what arrives (%s), so this end is closed" % e.strerror) from None
                     out = open(os.devnull, "wb")  # it has read enough
                 continue
             m = json.loads(data)

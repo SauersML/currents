@@ -313,13 +313,15 @@ its bytes) and `kel_bind (lname, aid)` (which log speaks for a name here). The k
 resolves each bound log from its objects whenever trust changes (and every minute, for recoveries reaching `eff`), so
 it follows from the same objects on every node. After one event at most two rotation candidates (two already prove
 duplicity) and as many recovery candidates as its witnesses vouched for (two each), nothing that follows an event the log does not stand on (past a fork, the side
-without the receipts), and a recovery is stored and forwarded only once a vouch from a witness its
+without the receipts), nothing after a recovery that does not stand yet, rotations at most 4 past the event the log stands on while they
+wait for receipts, and a recovery is stored and forwarded only once a vouch from a witness its
 predecessor names is here (so a stranger cannot fill the table with self-signed recoveries). A rotation or recovery is
 taken only after the event it follows, with valid K and R signatures and a reveal that meets the commitment, and a copy
 of it only for the signatures it adds that verify (P against the event it follows). A receipt or vouch is kept only
 from a witness the predecessor names, once per event, for at most two events per witness, kind and `sn`; a receipt
 only for a rotation held here. A kill is kept only when signed by the key its event set and lowering that event's
-cutoff, in the place of the one before it: one for each event, also in a full log. So nobody without a key of the log can add objects to it: the cap of 1024 objects per
+cutoff, in the place of the one before it: one for each event, also in a full log. Of kills that lower it by less than a minute, or
+from one date ahead to another, a node takes 20 an hour for one key; the others come again with a later sync. So nobody without a key of the log can add objects to it: the cap of 1024 objects per
 log is never reached by spam. Only logs whose inception this host accepts.
 
 **One log per name.** Rule 1 alone lets two logs start from the same key: whoever holds the current key can incept,

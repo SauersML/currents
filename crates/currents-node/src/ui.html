@@ -125,7 +125,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
   border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .text li.task.done { color: var(--soft); }
 .text pre code { padding: 0; background: none; white-space: pre; font-size: 14px; line-height: 1.5; }
-.text a { color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.text a { cursor: pointer; text-decoration-line: underline; color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .text .mine { background: var(--sea-wash); color: var(--sea); border-radius: 4px; padding: 0 4px; font-weight: 600; }
 .msg.event { display: block; color: var(--faint); font: italic 14px/1.5 var(--serif); padding: 3px 32px 3px 76px; }
 .msg.event > .day { margin-left: -44px; }
@@ -481,7 +481,16 @@ function goes(text, url) {
 function link(text, url) {
   const said = goes(text, url);
   if (said == null) return document.createTextNode(text);
-  const a = el('a', null, said); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a;
+  const a = el('a', null, said); a.rel = 'noopener noreferrer'; a.target = '_blank';
+  // It gets its address when it is pressed: a browser may call there as soon as the mouse is over a link that has one.
+  a.tabIndex = 0; a.setAttribute('role', 'link'); a.onpointerdown = () => { a.href = url; };
+  a.onkeydown = ev => { if (ev.key === 'Enter' && !a.hasAttribute('href')) { ev.preventDefault(); a.href = url; a.click(); } };
+  // Pressed by neither, as a screen reader does. (A click() within a click() would do nothing.)
+  a.onclick = ev => {
+    if (a.hasAttribute('href')) return;
+    ev.preventDefault(); ev.stopPropagation(); a.href = url; a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  };
+  return a;
 }
 const cut = (s, marks) => { let n = s.length; while (n && marks.includes(s[n - 1])) n--; return s.slice(0, n); };
 function inline(box, text) {

@@ -1968,14 +1968,7 @@ impl Ctx {
     async fn apply_trust(&self, trust: Resp, limit: usize) -> Result<()> {
         anyhow::ensure!(trust.certs.len() <= limit && trust.revocations.len() <= limit, "oversize certificate list");
         let node = self.node.clone();
-        tokio::task::spawn_blocking(move || {
-            for r in &trust.revocations {
-                if let Err(e) = node.take_revocation(r) { tracing::debug!("sync: refused a revocation: {e:#}"); }
-            }
-            for c in &trust.certs {
-                if let Err(e) = node.take_cert(c) { tracing::debug!("sync: refused a certificate: {e:#}"); }
-            }
-        }).await?;
+        tokio::task::spawn_blocking(move || node.take_trust(&trust.revocations, &trust.certs)).await??;
         Ok(())
     }
 
@@ -2231,8 +2224,8 @@ impl Ctx {
                     kept.lacking.missed(id, cap, std::time::Instant::now());
                     continue;
                 };
-                let data = currents_core::b64u_decode(&b64)
-                    .filter(|d| (40..=cap).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
+                let data = block_in_place(|| currents_core::b64u_decode(&b64)
+                    .filter(|d| (40..=cap).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id));
                 let _ = block_in_place(|| node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full));
                 match data {
                     Some(data) => {

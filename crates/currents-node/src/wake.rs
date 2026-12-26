@@ -141,6 +141,11 @@ impl Node {
         if dm_pair(current).is_some() {
             return Ok(Place::In);
         }
+        let at = self.states_at();
+        crate::store::Kept::get(&self.places, 10 * crate::store::KEPT, at, &format!("{} {current}", norm(&who.name)), || self.place_now(who, current))
+    }
+
+    fn place_now(&self, who: &Caller, current: &str) -> Result<Place> {
         let s = self.steps(current, &who.name)?;
         if s.own > s.left || s.before > s.left || self.accepted_at(&who.name, current)?.is_some_and(|at| at > s.left)
             || self.store.posted_since(current, &who.name, &s.left)? {
@@ -164,7 +169,7 @@ impl Node {
     fn steps(&self, current: &str, name: &str) -> Result<Steps> {
         let (here, creator, last) = (fmt_key(&self.me()), creator_of(current), self.rule_after()?);
         let mut s = Steps::default();
-        for (env, ts, from, raw, node, received, id) in self.store.event_steps(current)? {
+        for (env, ts, from, raw, node, received, id) in self.store.event_steps(current)?.iter().cloned() {
             let Some(event) = Meta::parse(&raw).ok().and_then(|m| m.event) else { continue };
             let mine = same(&from, name);
             let names = |l: &[String]| l.iter().any(|m| same(m, name));

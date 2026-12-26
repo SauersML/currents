@@ -153,6 +153,36 @@ def main():
     got = quiet(im.claude_tools_out, os.path.join(bin_, "not-there"), config)
     check("  also when it can't be started", str(got).startswith("Fail: "), got)
 
+    # A computer with one agent program: letters to the computer's name have to reach it. With two, each of these has its own.
+    im.own_prefix, im.main_name = lambda book=None: "moss.", lambda book=None: "moss"
+    im._load_identity, im.sync_skill = lambda name, create=True: {"name": name}, lambda *_, **__: None
+    im.claude_code_here = lambda: False
+    os.environ.update(CODEX_HOME=os.path.join(work, "no-codex"), PI_CODING_AGENT_DIR=os.path.join(work, "pi"))
+    names = {"agy": im.antigravity_names, "gemini": im.gemini_names,
+             "pi": lambda: [i["name"] for i in im.pi_config(im.pi_paths()[1]).get("identities", [])]}
+    im.change_notify_state(lambda state: state.pop("agents", None))
+    for program, here in names.items():
+        for others, want in (((), "moss"), (("opencode",), "moss." + {"agy": "antigravity"}.get(program, program))):
+            im.find_program = lambda name: "/x/" + name if name in (program, *others) else None
+            quiet(im.set_up_programs, "moss")
+            check("%s %s is set up as %s" % (program, "beside " + others[0] if others else "alone", want), here() == [want], here())
+            quiet(im.remove_programs)
+    im.write_private(im.book_path(), json.dumps({"main": "moss", "names": {"moss": {"session": "claude-code:" + PARENT, "own": True}}, "sessions": {
+        "claude-code:" + PARENT: {"pids": {str(os.getpid()): im.proc_start(os.getpid())}, "seen": time.time()}}}))
+    port = socket.create_server(("127.0.0.1", 0))
+    port.settimeout(0.5)
+    for program in ("gemini", "antigravity"):
+        forget_silence()
+        events[program] = ("moss", events[program][1])
+        _, rc, out = hook(program, port=port.getsockname()[1])
+        try:
+            port.accept()[0].close()
+            asked = True
+        except TimeoutError:
+            asked = False
+        check("  a session of Claude Code has that name now: %s leaves it its mail" % program, rc == 0 and out == "{}" and not asked, out)
+    port.close()
+
     # Several programs are set up at once, and a change of the trust file has the node asked anew meanwhile.
     real_info, answer = dict(im._node_info), {"node": "ed25519:x", "envelope_version": 1, "auth": ["agent-token"]}
     im.when_back, im.check_proof, im.known_nodes, im.proof_nonce = lambda ask: answer, lambda *_: None, lambda: {im.MAIL: "x"}, lambda at: "n"

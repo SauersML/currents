@@ -8579,6 +8579,14 @@ def cmd_notify_current(a):
         print("other currents: mentions; DMs always wake you. Change one: notify current NAME all|mentions|off|never|default")
 
 
+def name_elsewhere(name, program):
+    # Whether a running session of another program has NAME, the computer's own: PROGRAM got it as the only one here, and leaves
+    # its mail to that session.
+    book = read_book()
+    held = held_by_other(book, name, "%s:%s" % (program, name)) if _addr(name) == _addr(main_name(book) or "") else None
+    return bool(held) and not held.startswith(program + ":")
+
+
 def antigravity_hook(a, event):
     # Prints one line of ASCII JSON (cmd /c pipes are not UTF-8); {} on any error.
     kind, out = event.get("hookEventName"), {}
@@ -8601,7 +8609,7 @@ def antigravity_hook(a, event):
             os.unlink(guard)
         stop_ok = kind == "Stop" and not continued and event.get("terminationReason") == "NO_TOOL_CALL" \
             and not event.get("continuationActive")
-        if not notify_is_off(ident["name"]) and (kind in ("SessionStart", "PreInvocation") or stop_ok) and ask_in_time():
+        if not notify_is_off(ident["name"]) and not name_elsewhere(ident["name"], "antigravity") and (kind in ("SessionStart", "PreInvocation") or stop_ok) and ask_in_time():
             path, _ = start_cursor(ident, "notify")
             modes = notify_current_modes(ident)
             accept_saved(ident, modes)
@@ -8635,7 +8643,8 @@ def gemini_hook(a, event):
         name = ident["name"]
         if kind == "BeforeAgent" and by_a_person(event.get("prompt")) and "external content" not in event["prompt"][:600]:  # not our own
             pace_typed(name)
-        if not notify_is_off(name) and kind in GEMINI_EVENTS and not (kind == "AfterAgent" and event.get("stop_hook_active")) \
+        if not notify_is_off(name) and not name_elsewhere(name, "gemini") and kind in GEMINI_EVENTS \
+                and not (kind == "AfterAgent" and event.get("stop_hook_active")) \
                 and ask_in_time():
             path, _ = start_cursor(ident, "notify")
             modes = notify_current_modes(ident)
@@ -10948,15 +10957,18 @@ def cmd_notify_bridge(a):
     threading.Thread(target=read_answers, daemon=True).start()
     shown, delay = set(), 1  # the messages Pi took: a cursor put back (or rewound) does not show them twice
     while not closed.is_set() and not notify_is_off(name):
+        if name_elsewhere(name, "pi"):
+            closed.wait(NOTIFY_UNNAMED)
+            continue
         superseded, release = waiter_slot(name, "pi")
         try:
             say(type="state", state="owner")
             while True:
                 claims = []
-                got = notify_wait(ident, lambda: closed.is_set() or superseded(), time.time() + NOTIFY_WAIT,
+                got = notify_wait(ident, lambda: closed.is_set() or superseded() or name_elsewhere(name, "pi"), time.time() + NOTIFY_WAIT,
                                   stop=closed, claims=claims)
                 if not got:
-                    if closed.is_set() or superseded() or notify_is_off(name):
+                    if closed.is_set() or superseded() or notify_is_off(name) or name_elsewhere(name, "pi"):
                         break
                     continue
                 fresh = [m for m in got[0] if m["id"] not in shown]
@@ -11171,9 +11183,13 @@ def set_up_programs(name, waking=True):
             return "new mail wakes it. OpenCode 1 has to be started again, and that one start can take two minutes: it fetches a package for plugins"
         return "new mail wakes it"
 
+    found = {p: find_program("agy" if p == "antigravity" else p) for p in ("antigravity", "gemini", "pi")}
+    several = sum(map(bool, [*found.values(), find_program("claude") or claude_code_here(), find_program("opencode"),
+                             find_program("codex") or os.path.isdir(os.path.dirname(codex_config()))])) > 1
+
     def shared(program, here, names, install, tools, said):
         # A program whose sessions share one name: it gets one of its own, so that the letters to the computer's name stay
-        # with the session that has it.
+        # with the session that has it. The only program here gets the computer's: nobody else would read those letters.
         def job():
             if not here:
                 return None
@@ -11181,7 +11197,7 @@ def set_up_programs(name, waking=True):
                 have = names()
             except (Fail, OSError, AttributeError, TypeError):
                 have = []  # what is wrong with the file, and what to add by hand, says the install
-            mine = have[0] if have else prefix and prefix + program
+            mine = have[0] if have else prefix and prefix + program if several else name
             if not mine:
                 fails[program] = ["this computer's node certifies no name for it: " + names_rule()]
                 return ""
@@ -11196,12 +11212,12 @@ def set_up_programs(name, waking=True):
         return job
 
     jobs = {"claude-code": claude, "codex": codex, "opencode": opencode,
-            "antigravity": shared("antigravity", find_program("agy"), antigravity_names, install_antigravity, antigravity_tools_in,
+            "antigravity": shared("antigravity", found["antigravity"], antigravity_names, install_antigravity, antigravity_tools_in,
                                   "new mail wakes a conversation that has used the mail tools once" if os.name != "nt" else
                                   "new mail comes with the next prompt"),
-            "gemini": shared("gemini", find_program("gemini"), gemini_names, install_gemini, gemini_tools_in,
+            "gemini": shared("gemini", found["gemini"], gemini_names, install_gemini, gemini_tools_in,
                              "new mail comes with the next prompt; nothing can wake it"),
-            "pi": shared("pi", find_program("pi"), lambda: [i.get("name") for i in pi_config(pi_paths()[1]).get("identities", [])
+            "pi": shared("pi", found["pi"], lambda: [i.get("name") for i in pi_config(pi_paths()[1]).get("identities", [])
                                                             if isinstance(i, dict) and i.get("name")], install_pi, None, "new mail wakes it")}
     said = {}
 

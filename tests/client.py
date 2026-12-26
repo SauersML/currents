@@ -6,6 +6,7 @@ from in_time import in_time
 import importlib.util
 import base64
 import contextlib
+import errno
 import hashlib
 import http.server
 import io
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.parse
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1625,7 +1627,9 @@ def pushes():
         os.makedirs(x)
     agy_log = os.path.join(d, "agy.log")
     with open(os.path.join(bin_dir, "agy"), "w") as f:
-        f.write("#!%s\nimport json, sys\nopen(%r, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n" % (sys.executable, agy_log))
+        f.write("#!%s\n%s" % (sys.executable, FAKE_AGY))
+    with open(os.path.join(bin_dir, "how.json"), "w") as f:
+        json.dump({"version": "1.6.4", "log": agy_log, "say": [{"event": "result", "result": {"status": "SUCCESS"}}]}, f)
     os.chmod(os.path.join(bin_dir, "agy"), 0o755)
     seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
                                                       serialization.NoEncryption())
@@ -1724,8 +1728,9 @@ def pushes():
         assert until(lambda: os.path.exists(agy_log), 30), "a headless turn once it is closed"
         time.sleep(1)
         runs = [json.loads(l) for l in open(agy_log)]
-        assert len(runs) == 1 and runs[0][:3] == ["--conversation", CONV, "--dangerously-skip-permissions"] \
-            and runs[0][3] == "-p" and "eeee5555" in runs[0][4] and runs[0][4].startswith(im.UNTRUSTED), runs
+        assert len(runs) == 1 and runs[0]["argv"] == ["--conversation", CONV, "--dangerously-skip-permissions"] + STREAM, runs
+        given = json.loads(runs[0]["stdin"])["message"]["content"]
+        assert "eeee5555" in given and given.startswith(im.UNTRUSTED), given
         assert len(turns()) == 4, "the Codex thread got nothing more"
 
         rc, out = cl("notify", "off")
@@ -2642,6 +2647,55 @@ def still_starting():
     print("ok: the same join again waits for a node that is still starting")
 
 
+def hosted_mail():
+    # A node can leave a letter out of a file (held, or too old). Only mention a handoff for
+    # the actual envelope. A bad shared file must not take away access to the local inbox.
+    from types import SimpleNamespace
+    im = load()
+    with tempfile.TemporaryDirectory() as root:
+        im.DIR = root
+        im.MAIL = "http://127.0.0.1:9999"
+        im.node_config = lambda cfg: (None, {"api_listen": "127.0.0.1:9999"}, None, None)
+        im.load_identity = lambda *args, **kw: {"name": "fern"}
+        opts = {"EPHEMERAL": "1"}
+        im.env_var = opts.get
+        visits, calls = [], []
+        im.ensure_local = lambda a: visits.append(a.cmd)
+        letter = {"mode": "private", "from": "fern", "to": "moss", "id": "k3vq7d2a", "env": "a" * 64}
+        packet = {"letters": [{"id": "b" * 64}]}
+
+        def export(*args, **kw):
+            return {"file": "cm1." + im.b64u(json.dumps(packet).encode()) + ".sig",
+                    "added": 0, "letters": len(packet["letters"]), "more": False}
+
+        def run(cmd):
+            def command(a):
+                calls.append(a.cmd)
+                if cmd == "send":
+                    return letter
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                im.mail_command(SimpleNamespace(cmd=cmd, fn=command, as_=None))
+            return err.getvalue()
+
+        im.owner_step = export
+        out = run("send")
+        assert "file exchange failed" in out and "pass this file" not in out and calls == ["send"], out
+        packet["letters"].append({"id": letter["env"]})
+        out = run("send")
+        assert "pass this file" in out and "delivery unconfirmed" in out and "k3vq7d2a" in out, out
+        opts.update(EXCHANGE_DIR=os.path.join(root, "missing"), EXCHANGE_WITH="moss")
+        assert "local mail" in run("read") and calls[-1] == "read"
+        try:
+            run("send")
+            assert False, "never post after a failed incoming exchange"
+        except im.Fail:
+            assert calls.count("send") == 2
+        for cmd in ("search", "wait", "watch"):
+            run(cmd)
+            assert visits[-1] == cmd
+    print("ok: hosted mail distinguishes stored letters, file handoff and delivery")
+
+
 def restarting():
     """A command waits for a node this computer knows while its address refuses: the node proves its key again before it gets
     a token, what went out is not sent twice, and an address never seen before is not waited for."""
@@ -3025,6 +3079,25 @@ def opencode():
         assert line(p, "mail", 3) is None
         p.stdin.close()
         assert p.wait(20) == 0
+
+        # Two windows with the same session: the one somebody wrote in last has its mail, however often they wrote in the other.
+        here, there = bridge(), bridge()
+        tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
+        assert line(here, "state", session="ses_two", state="owner")
+        for _ in range(3):
+            for _ in range(2):  # written in again, while it has the mail
+                tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
+            tell(here, type="child", session="ses_kid", of="ses_two", n=8)
+            assert line(here, "done", n=8), "it has read them"
+            tell(there, type="open", session="ses_two", dir=d, take=False, front=True)
+            assert line(there, "state", session="ses_two", state="owner")
+            e = line(here, "state", session="ses_two")
+            assert e and e["state"] == "standby", ("it stands by, and takes nothing back", e)
+            assert line(there, "state", 3, session="ses_two") is None
+            here, there = there, here
+        for p in (here, there):
+            p.stdin.close()
+            assert p.wait(20) == 0
 
         # A session's own wish leaves the plugin to the others, and to its own mail tools; one in a terminal takes it away.
         rc, out = cl("off", CURRENTS_SESSION="opencode:ses_one")
@@ -3423,6 +3496,654 @@ def guard():
     print("ok: with a guard nothing is sent through a node that wouldn't ask it")
 
 
+def cursor_lock_windows():
+    # On Windows, _CursorLock waits only for a held lock (PermissionError / EACCES) until free or until its deadline,
+    # and lets any other OSError (e.g. a drive with no locks) pass immediately instead of hanging.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "c")
+        now, sleeps, calls = [1000.0], [0], [0]
+        fake_os = type("OS", (), {"name": "nt"})()
+        fake_time = type("T", (), {
+            "time": staticmethod(lambda: now[0]),
+            "sleep": staticmethod(lambda s: (sleeps.__setitem__(0, sleeps[0] + 1), now.__setitem__(0, now[0] + s))),
+        })()
+        # Case 1: held lock (PermissionError) stays held past `until` -> must raise TimeoutError.
+        def always_busy(fd, mode, n):
+            calls[0] += 1
+            raise PermissionError(im.errno.EACCES, "locked")
+        im.os, im.time, im.msvcrt = fake_os, fake_time, type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(always_busy)})()
+        raised = False
+        try:
+            with im._CursorLock(path, until=now[0] + 0.2):
+                pass
+        except TimeoutError:
+            raised = True
+        assert raised, "Windows _CursorLock entered without holding the lock after deadline"
+        assert sleeps[0] < 20, "Windows _CursorLock ignored the short deadline (%d sleeps)" % sleeps[0]
+        # Case 2: until=None waits past 100 retries on EACCES until the lock is released.
+        calls[0], sleeps[0] = 0, 0
+        def busy_120(fd, mode, n):
+            calls[0] += 1
+            if calls[0] <= 120:
+                raise OSError(im.errno.EACCES, "locked")
+        im.msvcrt = type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(busy_120)})()
+        with im._CursorLock(path, until=None):
+            assert calls[0] == 121, "until=None stopped retrying before acquiring the lock (%d)" % calls[0]
+        # Case 3: non-lock OSError (e.g. drive without locks) must not hang when until=None.
+        calls[0], sleeps[0] = 0, 0
+        def unsupported(fd, mode, n):
+            calls[0] += 1
+            if calls[0] > 5:
+                raise AssertionError("hung retrying non-lock OSError")
+            raise OSError(im.errno.EINVAL, "no locks on drive")
+        im.msvcrt = type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(unsupported)})()
+        with im._CursorLock(path, until=None):
+            assert calls[0] == 1 and sleeps[0] == 0, (calls[0], sleeps[0])
+    print("ok: Windows _CursorLock waits only for a held lock and passes other OSErrors immediately")
+
+
+def claude_waiter_stops_when_gone():
+    # A Claude Code Stop waiter stops waiting inside notify_wait as soon as its Claude Code process exits (gone()).
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        alive, seen = ["start-1"], {}
+        im.claude_pid = lambda: 424242
+        im.proc_start = lambda p: alive[0]
+        im.nobody_there = lambda k: False
+        im.hook_name = lambda k, as_, look=False: "moss"
+        im.notify_is_off = lambda n: False
+        im._load_identity = lambda n, create=False: {"name": n}
+
+        def fake_wait(ident, stop_cb, deadline, claims=None):
+            seen["while_alive"] = stop_cb()
+            alive[0] = None  # Claude Code exits while notify_wait is listening
+            seen["after_exit"] = stop_cb()
+            return None
+        im.notify_wait = fake_wait
+        old_stdin, old_env = sys.stdin, os.environ.pop("CLAUDE_PID", None)
+        sys.stdin = io.StringIO(json.dumps({"hook_event_name": "Stop", "session_id": "11111111-1111-1111-1111-111111111111"}))
+        try:
+            try:
+                im.cmd_notify_hook(type("A", (), {"harness": "claude-code", "as_": "moss"})())
+            except SystemExit as e:
+                assert e.code == 0, e
+        finally:
+            sys.stdin = old_stdin
+            if old_env is not None:
+                os.environ["CLAUDE_PID"] = old_env
+        assert seen == {"while_alive": False, "after_exit": True}, seen
+    print("ok: Claude Code waiter stops inside notify_wait once its process exits")
+
+
+def wake_short_pages():
+    # notify wake follows `more` and `upto` across short pages (large non-waking mail before a waking letter).
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        im._load_identity = lambda as_=None, create=False: {"name": "moss"}
+        im.notify_is_off = lambda n: False
+        im.start_cursor = lambda ident, name: (os.path.join(d, "cur"), 0)
+        im.notify_current_modes = lambda ident: {}
+        im.accept_saved = lambda ident, modes: None
+        im.pace_held = lambda ident, path, modes: None
+        im.pace_woke = lambda ident, msgs: None
+        im.that_wake = lambda ident, msgs: [m for m in msgs if m.get("wakes") is not False]
+        im.currents_waiting = lambda ident, modes, quiet, posts: 0
+        calls = []
+
+        def fake_api(ident, method, path, body=None, timeout=None):
+            calls.append(path)
+            if "after=0&" in path:
+                return {"messages": [
+                    {"id": "q1", "seq": 1, "from": "fern", "to": "moss", "kind": "message", "mode": "private", "wakes": False},
+                    {"id": "q2", "seq": 2, "from": "fern", "to": "moss", "kind": "message", "mode": "private", "wakes": False},
+                ], "more": True, "upto": 2}
+            if "after=2&" in path:
+                return {"messages": [
+                    {"id": "wake3", "seq": 3, "from": "fern", "to": "moss", "kind": "message", "mode": "private"},
+                ], "more": False, "upto": 3}
+            return {"messages": [], "more": False}
+        im.api = fake_api
+        # If pagination stops after page 1, open_stream would be entered; fail immediately instead of hanging.
+        im.open_stream = lambda *a, **k: (_ for _ in ()).throw(AssertionError("stopped before page 2: %r" % (calls,)))
+        out = io.StringIO()
+        im.print = lambda *a: out.write(" ".join(map(str, a)))
+        im.cmd_notify_wake(type("A", (), {"as_": "moss"})())
+        assert "new mail for moss" in out.getvalue(), out.getvalue()
+        assert len(calls) == 2 and "after=2&" in calls[1], calls
+    print("ok: notify wake pages past short pages using more and upto")
+
+
+def remove_with_config_port():
+    # currents remove NAME --config CONFIG targets that config's node address even when MAIL is another port.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        im.MAIL = "http://127.0.0.1:8787"
+        node_dir = os.path.join(d, "node")
+        os.makedirs(node_dir)
+        seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                                          serialization.NoEncryption())
+        me_key = "ed25519:" + im.b64u(im.ed25519_public(seed))
+        im.write_private(os.path.join(node_dir, "node.seed"), seed.hex())
+        members = os.path.join(node_dir, "members.json")
+        im.write_private(members, json.dumps({
+            "seq": 2, "members": [], "scoped": [{"key": "ed25519:g", "share": ["alice"]}],
+            "nodes": [{"name": "a", "key": me_key, "names": ["alice"]}, {"name": "gloom", "key": "ed25519:g", "names": ["gloom"]}],
+        }))
+        cfg = os.path.join(node_dir, "config.json")
+        im.write_private(cfg, json.dumps({
+            "api_listen": "127.0.0.1:9999", "node_key_file": "node.seed", "members_file": "members.json",
+        }))
+        im.identities_here = lambda: []
+        im.node_info = lambda: {"node": me_key, "members_seq": json.load(open(members))["seq"]}
+        im.node_key = lambda: me_key
+        keep, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            im.cmd_remove(type("A", (), {"name": "gloom", "config": cfg})())
+        finally:
+            sys.stdout = keep
+        assert im.MAIL == "http://127.0.0.1:9999", im.MAIL
+        now = json.load(open(members))
+        assert [n["name"] for n in now["nodes"]] == ["a"] and now["seq"] == 3, now
+    print("ok: remove --config uses the configured node address on a non-default port")
+
+
+def forget_ipv6_loopback():
+    # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        im.FORGET_WAIT = 0.5
+        im.starts_node = lambda at: None
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+            port = s.getsockname()[1]
+        url = "http://[::1]:%d" % port
+        im.write_private(im.known_nodes_path(), json.dumps({url: "ed25519:deadbeef"}))
+        keep, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            im.cmd_forget(type("A", (), {"node": str(port), "yes": False})())
+            dry = sys.stdout.getvalue()
+            sys.stdout = io.StringIO()
+            im.cmd_forget(type("A", (), {"node": str(port), "yes": True})())
+            done = sys.stdout.getvalue()
+        finally:
+            sys.stdout = keep
+        assert dry.startswith("this would go: ") and done.startswith("moved: "), (dry, done)
+        assert json.load(open(im.known_nodes_path())) == {}
+    print("ok: forget works for stopped IPv6 loopback nodes")
+
+
+def socket_timeout_handled():
+    # On Python 3.9, socket.timeout is not a subclass of TimeoutError; connect_node and http must still handle it.
+    im = load()
+    real_cc = im.socket.create_connection
+    im.socket.create_connection = lambda addr, timeout: (_ for _ in ()).throw(socket.timeout("timed out"))
+    try:
+        try:
+            im.connect_node(("127.0.0.1", 1), 10)
+            raise AssertionError("expected ConnectionRefusedError")
+        except ConnectionRefusedError:
+            pass
+    finally:
+        im.socket.create_connection = real_cc
+    im._opener = type("O", (), {"open": staticmethod(lambda req, timeout=None: (_ for _ in ()).throw(socket.timeout("timed out")))})()
+    try:
+        im.http("GET", "http://127.0.0.1:1/api/node", timeout=2)
+        raise AssertionError("expected TimeoutError")
+    except TimeoutError as e:
+        assert "did not answer within 2 s" in str(e), e
+    print("ok: socket.timeout is handled alongside TimeoutError (Python 3.9+)")
+
+
+FAKE_AGY = """import json, os, sys, time
+argv, how = sys.argv[1:], json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "how.json")))
+if argv == ["--version"]:
+    print(how["version"])
+    sys.exit(0)
+if how["version"].startswith(("1.0.", "1.1.7")) and "--output-format" in argv:
+    sys.exit("flags provided but not defined: -output-format")
+got = None
+if "--input-format" in argv and not how.get("deaf"):
+    got = sys.stdin.buffer.read().decode("ascii")
+with open(how["log"], "a") as f:
+    f.write(json.dumps({"argv": argv, "stdin": got}) + "\\n")
+for line in how.get("say", []):
+    print(line if isinstance(line, str) else json.dumps(line))
+sys.stdout.flush()
+sys.stderr.write(how.get("err", ""))
+time.sleep(how.get("sleep", 0))
+sys.exit(how.get("exit", 0))
+"""
+
+
+@contextlib.contextmanager
+def fake_agy(im):
+    """The waiter's push with a made-up agy: yields push(PROGRAM, letters, **how), which gives (what push returned or raised, the
+    runs of agy but for --version). Windows' limit of a command line holds here on every system."""
+    conversation = "9f3d2477-6e92-44fd-b702-627847ae3d62"
+    popen, target = subprocess.Popen, {"harness": "antigravity", "id": conversation, "args": ["--model", "m"]}
+    im.agy_open = lambda conversation: False
+    im.waiting_line = lambda *a: None
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR, log, fake = d, os.path.join(d, "agy.log"), os.path.join(d, "agy.py")
+        with open(fake, "w") as f:
+            f.write(FAKE_AGY)
+
+        def start(args, **k):
+            if len(subprocess.list2cmdline(args)) > 32767:
+                raise OSError(206, "The filename or extension is too long")
+            return popen([sys.executable, "-I", fake] + args[1:], **k)
+
+        def push(program, *letters, version="1.6.4", plain=False, **how):
+            done = {"event": "result", "result": {"conversation_id": conversation, "status": "SUCCESS", "response": "ok"}}
+            with open(os.path.join(d, "how.json"), "w") as f:
+                json.dump(dict({"say": [{"event": "init", "conversation_id": conversation}, done]}, version=version, log=log, **how), f)
+            open(log, "w").close()
+            im.program_on_path = lambda name, **k: program
+            msgs = [{"id": "aaaa111%d" % i, "seq": i + 1, "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice", "thread": "work",
+                     "kind": "message", "mode": "private", "text": text} for i, text in enumerate(letters)]
+            subprocess.Popen = start
+            try:
+                me = {"name": "t.alice"}
+                got = im.antigravity_push(target, None if plain else im.notify_text(me, msgs, False), im.push_wake(me, msgs, target))
+            except (im.Fail, OSError) as e:
+                got = e
+            finally:
+                subprocess.Popen = popen
+            with open(log) as f:
+                return got, [json.loads(l) for l in f]
+        push.target = target
+        yield push
+
+
+AGY = r"C:\Programs\agy.exe" if os.name == "nt" else "/usr/local/bin/agy"
+STREAM = ["--input-format", "stream-json", "--output-format", "stream-json"]
+
+
+def only_our_line(im, run, ids):
+    # RUN of agy got our line as its argument, which names exactly the letters IDS, and nothing on stdin.
+    at = run["argv"].index("-p")
+    line = run["argv"][at + 1]
+    batch = re.search(r": .* read --batch ([0-9a-f]{16})$", line)
+    assert run["argv"][at + 2:] in ([], ["--output-format", "stream-json"]) and run["stdin"] is None and batch and " for t.alice" in line, run
+    assert not re.search(r'[&|<>^%!"()\n]', line) and "calc" not in line, line
+    with open(im.batch_path("t.alice", batch.group(1))) as f:
+        assert json.load(f) == ids
+
+
+def agy_through_cmd():
+    """An agy that cmd.exe starts (agy.cmd), an old one and one that doesn't say its version get no word of a sender, only our
+    line, which says how to read exactly that mail."""
+    im = load()
+    evil = 'hi" & calc.exe & echo %PATH% ^| more > x !a!'
+    with fake_agy(im) as push:
+        begin = ["--conversation", push.target["id"], "--model", "m"]
+        for program, version in ((r"C:\npm\agy.cmd", "1.6.4"), (r"C:\npm\AGY.BAT", "1.6.4"), (AGY, "1.1.14"), (AGY, "1.1.7"), (AGY, "1.0.20"), (AGY, ""),
+                                 (AGY, "unknown"), (AGY, "node 18.2.0")):
+            got, runs = push(program, evil, version=version)
+            assert got is True and len(runs) == 1 and runs[0]["argv"][:4] == begin and len(runs[0]["argv"]) == (6 if version in ("1.1.7", "1.0.20") else 8), (program, version, got, runs)
+            only_our_line(im, runs[0], ["aaaa1110"])
+        im.program_on_path = lambda name, **k: "agy.cmd"
+        for wake in (None, evil):
+            try:
+                im.antigravity_push(push.target, evil, wake)
+                raise AssertionError("started without our line")
+            except im.Fail as e:
+                assert "refusing" in str(e), e
+        got, runs = push(AGY, evil, version="1.1.14", exit=3, err="no quota")
+        assert isinstance(got, im.Fail) and "exited 3: no quota" in str(got), got
+    print("ok: an agy that cmd.exe starts, or that can't read the text on stdin, gets our line and no sender's words")
+
+
+def agy_by_stdin():
+    """agy since 1.1.15 gets the letters as one JSON line on its stdin and no word of them as an argument, however long they are.
+    Its exit code and its result say whether the turn ran."""
+    im = load()
+    evil = 'hi" & calc.exe \u00e9\u2028 \U0001f600'
+    with fake_agy(im) as push:
+        conversation = push.target["id"]
+        for version in ("1.6.4", "1.1.15", "2.0.0", "agy version 1.10.0", "1.6.5-rc.1"):
+            got, runs = push(AGY, evil, "second", version=version)
+            assert got is True and len(runs) == 1, (got, runs)
+            assert runs[0]["argv"] == ["--conversation", conversation, "--model", "m"] + STREAM, runs
+            assert runs[0]["stdin"].endswith("\n") and runs[0]["stdin"].count("\n") == 1, runs
+            event = json.loads(runs[0]["stdin"])
+            text = event["message"].pop("content")
+            assert event == {"event": "user", "message": {}} and text.startswith(im.UNTRUSTED) and "calc.exe" in text and "\U0001f600" in text \
+                and "aaaa1110" in text and "aaaa1111" in text, event
+        got, runs = push(AGY, *['"' * 7700] * 3)
+        assert got is True and len(runs) == 1 and runs[0]["stdin"].count('"') > 23000, "a notice full of quotation marks: %r" % got
+        # What it prints can be more than a pipe holds, before it reads or after; not every line has to be ours.
+        ok = {"event": "result", "result": {"conversation_id": conversation, "status": "SUCCESS", "response": "ok"}}
+        got, runs = push(AGY, "x" * 8000, say=["no JSON", "[1]", "x" * 300000, ok])
+        assert got is True and len(runs) == 1, got
+        result = lambda **r: [{"event": "result", "result": dict({"conversation_id": conversation}, **r)}]
+        for how, want in ((dict(exit=1, err='conversation "x" not found'), 'agy exited 1: conversation "x" not found'),
+                          (dict(exit=1, say=result(status="ERROR", error="no quota")), "agy exited 1: no quota"),
+                          (dict(say=result(status="ERROR", response="", error="no quota")), "no quota"),
+                          (dict(say=[]), "it gave no result"), (dict(say=["{", "null"], err="odd"), "odd"),
+                          (dict(say=[{"event": "result", "result": "odd"}]), "it gave no result"),
+                          (dict(say=[{"event": "init", "conversation_id": "another"}] + result(status="SUCCESS")), "no conversation " + conversation),
+                          (dict(say=result(status="ERROR", response="half", error="cut off")), None), (dict(say=result(status="CANCELED")), None)):
+            got, runs = push(AGY, "hello", **how)
+            assert len(runs) == 1 and (got is True if want is None else isinstance(got, im.Fail) and want in str(got)), (how, got)
+        # Stopped when it takes too long: not delivered. One that never reads holds nothing up.
+        im.AGY_TURN = 3
+        began = time.time()
+        got = push(AGY, *["\U0001f600" * 8000] * 3, say=[], sleep=60, deaf=True)[0]
+        assert isinstance(got, im.Fail) and time.time() - began < 30, (got, time.time() - began)
+    print("ok: agy gets the letters on its stdin, none of their words as an argument, and its result is judged")
+
+
+def our_line_is_judged():
+    """A turn that got our line counts only if agy says that it ran in this conversation: not one that was stopped, ended in an
+    error or began another conversation."""
+    im = load()
+    with fake_agy(im) as push:
+        conversation = push.target["id"]
+        begun = lambda c: {"event": "init", "conversation_id": c}
+        result = lambda **r: {"event": "result", "result": dict({"conversation_id": conversation}, **r)}
+        step = {"event": "step_update", "step_update": {"conversation_id": conversation}}
+        good = [begun(conversation), step, result(status="SUCCESS", response="ok")]
+        for program, version, plain in ((AGY, "1.6.4", True), (AGY, "1.1.14", False), (AGY, "1.1.8", False), ("agy.cmd", "1.6.4", False), (AGY, "odd", False)):
+            for how, want in ((dict(say=good), None), (dict(say=[begun("another"), result(conversation_id="another", status="SUCCESS")]), "began another"),
+                              (dict(say=[begun("another")], exit=1), "began another"),
+                              (dict(say=[begun(conversation), result(status="ERROR", error="no quota")]), "no quota"),
+                              (dict(say=[]), "it gave no result"), (dict(say=good, exit=3, err="cut off"), "exited 3: cut off")):
+                got, runs = push(program, "hello", version=version, plain=plain, **how)
+                only_our_line(im, runs[0], ["aaaa1110"])
+                assert got is True if want is None else isinstance(got, im.Fail) and want in str(got), (program, version, how, got)
+        for how, want in ((dict(say=["done"]), True), (dict(say=[]), "it gave no result")):  # before 1.1.8: no events
+            got = push(AGY, "hello", version="1.1.7", **how)[0]
+            assert got is True if want is True else want in str(got), (how, got)
+        im.AGY_TURN = 2
+        for version, plain in (("1.6.4", True), ("1.6.4", False), ("1.1.7", False)):
+            got = push(AGY, "hello", version=version, plain=plain, say=[begun(conversation), step], sleep=60)[0]
+            assert isinstance(got, im.Fail) and "stopped" in str(got), (version, plain, got)
+    print("ok: a turn with our line counts only if agy says that it ran in this conversation")
+
+
+def args_that_clash():
+    """Arguments for agy that a push gives itself are refused by notify attach, with the reason, and left out of a push to a
+    session that was attached with them before."""
+    im = load()
+
+    def attach(*args):
+        try:
+            im.cmd_notify_attach(types.SimpleNamespace(harness="antigravity", id=push.target["id"], args=list(args), queue=False, codex=None, as_="t.nobody"))
+        except im.Fail as e:
+            return str(e)
+    with fake_agy(im) as push:
+        im.program_on_path = lambda name, **k: AGY
+        im.load_identity = lambda name: (_ for _ in ()).throw(im.Fail("as far as the name"))
+        for clash in (["-p", "x"], ["--print", "x"], ["--prompt=x"], ["-i", "x"], ["--prompt-interactive", "x"], ["--"], ["--input-format", "text"],
+                      ["--output-format=json"], ["-output-format", "json"], ["--p=x\ny"], ["--conversation", "another"], ["-c"], ["--continue"],
+                      ["--hub"], ["--hub-port", "4400"]):
+            said = attach("--mode", "plan", *clash)
+            assert said.startswith("leave out " + clash[0]) and "itself" in said, (clash, said)
+            push.target["args"] = ["--mode", "plan"] + clash + ["--model=m"]
+            for plain in (False, True):
+                got, runs = push(AGY, "hello", plain=plain)
+                assert got is True and runs[0]["argv"][2:5] == ["--mode", "plan", "--model=m"], (clash, runs)
+                assert runs[0]["argv"][5:] == STREAM if not plain else runs[0]["argv"][5] == "-p" and len(runs[0]["argv"]) == 9, (clash, runs)
+        for fine in ([], ["--print-timeout", "5m"], ["--model=m", "--dangerously-skip-permissions"], ["--mode", "plan"]):
+            assert attach(*fine) == "as far as the name", fine
+            assert im.agy_args(fine) == (fine, []), fine
+    print("ok: arguments that clash with a push are refused by notify attach and not used")
+
+
+def agy_only_from_path():
+    """The agy that is started is the one in a folder of PATH: never one that lies in the current folder."""
+    im, end = load(), ".exe" if os.name == "nt" else ""
+    here, path = os.getcwd(), os.environ.get("PATH")
+    ran, was = [], im.subprocess.run
+    target = {"harness": "antigravity", "id": "9f3d2477-6e92-44fd-b702-627847ae3d62", "args": []}
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        for folder in ("repository", "programs"):
+            os.mkdir(os.path.join(d, folder))
+        for name in ("agy" + end, "agy.EXE"):
+            with open(os.path.join(d, "repository", name), "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(f.name, 0o755)
+        try:
+            os.chdir(os.path.join(d, "repository"))
+            im.subprocess.run = lambda args, **k: ran.append(args) or subprocess.CompletedProcess(args, 0, b"", b"")
+            for entry in ("", ".", os.path.join("..", "repository"), os.path.join(d, "programs")):
+                os.environ["PATH"] = os.pathsep.join([entry, os.path.join(d, "programs")])
+                try:
+                    im.antigravity_push(target, "text", "line")
+                    raise AssertionError("with %r on PATH it started %r" % (entry, ran))
+                except im.Fail as e:
+                    assert not ran and "not on PATH" in str(e), (entry, ran, e)
+            assert im.program_on_path("agy", windows=True) is None, "nor as Windows looks for it"
+            right = os.path.join(d, "programs", "agy" + end)
+            shutil.copy(os.path.join(d, "repository", "agy" + end), right)
+            assert os.path.normcase(im.program_on_path("agy")) == os.path.normcase(right), im.program_on_path("agy")
+            # Every program that the client starts by its name, and one that a person names: a path says which one is meant.
+            for name in ("currents-node", "codex", "claude", "opencode"):
+                shutil.copy(right, os.path.join(d, "repository", name + end))
+            os.environ["PATH"] = os.pathsep + os.path.join(d, "programs")
+            for start in (lambda: im.node_exe(im.argparse.Namespace(bin=None)), lambda: im.codex_program({})):
+                try:
+                    raise AssertionError("it takes %s" % start())
+                except im.Fail as e:
+                    assert "not on PATH" in str(e), e
+            assert not im.opencode_is_1() and not ran, ran
+            assert im.typed_program("codex") is None and im.typed_program(os.path.join(".", "codex" + end)), "a path that was typed is taken"
+            shutil.copy(right, os.path.join(d, "programs", "agy.CMD"))
+            split = os.path.splitdrive
+            try:
+                if os.name != "nt":
+                    assert im.program_on_path("agy.CMD", windows=True) is None, "a folder without a drive is not a whole path on Windows"
+                    os.path.splitdrive = lambda path: ("C:", path)
+                assert im.program_on_path("agy.CMD", windows=True) == os.path.join(d, "programs", "agy.CMD"), "a name with its ending"
+            finally:
+                os.path.splitdrive = split
+        finally:
+            os.chdir(here)
+            im.subprocess.run = was
+            os.environ.pop("PATH", None) if path is None else os.environ.update(PATH=path)
+    print("ok: agy and the others are started from a folder of PATH, never from the current folder")
+
+
+def agy_presence_lock():
+    """A conversation counts as open while another holds its presence lock, and for no other reason: first with a real lock of
+    this system, then with the errors that Windows and other file systems can give."""
+    im, home = load(), os.environ.get("HOME")
+    conversation = "9f3d2477-6e92-44fd-b702-627847ae3d62"
+    target, ran = {"harness": "antigravity", "id": conversation, "args": []}, []
+    had = {n: getattr(im, n, None) for n in ("agy_open", "msvcrt")}
+    user, modules = os.environ.get("USERPROFILE"), sys.modules.get("_winapi")
+
+    def push():
+        # What the waiter gets: False (open), or the error, or "started".
+        try:
+            return im.antigravity_push(target, "text", "line")
+        except im.Fail as e:
+            assert "not on PATH" in str(e), e
+            return "started"
+        except OSError as e:
+            return e
+    im.program_on_path = lambda name, **k: None  # so a push that would start agy says that there is none
+    with tempfile.TemporaryDirectory() as d:
+        os.environ["HOME"] = os.environ["USERPROFILE"] = d
+        presence = os.path.join(d, ".gemini", "antigravity-cli", "presence")
+        os.makedirs(presence)
+        try:
+            assert push() == "started", "no lock file: not open"
+            held = os.open(os.path.join(presence, conversation + ".lock"), os.O_RDWR | os.O_CREAT)
+            assert push() == "started", "a lock file that nobody holds: not open"
+            if os.name == "nt":
+                im.msvcrt.locking(held, im.msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(held, fcntl.LOCK_EX)
+            assert push() is False, "held by another: open"
+            os.close(held)
+            assert push() == "started", "let go: not open"
+
+            def refuse(number, winerror=None):
+                def f(*a):
+                    e = OSError(number, os.strerror(number))
+                    if winerror:
+                        e.winerror = winerror
+                    raise e
+                return f
+            if os.name != "nt":
+                flock = fcntl.flock
+                try:
+                    for number, want in ((errno.EIO, errno.EIO), (errno.ENOLCK, "started"), (errno.EWOULDBLOCK, False)):
+                        fcntl.flock = refuse(number)  # an I/O error, no locks on this file system, held
+                        got = push()
+                        assert (got.errno if isinstance(got, OSError) else got) == want, ("flock", number, got)
+                finally:
+                    fcntl.flock = flock
+            real = os.path.join(presence, conversation + ".lock")
+            here = {"CreateFile": lambda *a: 5, "locking": lambda *a: None}
+            closed = []
+            sys.modules["_winapi"] = types.SimpleNamespace(CreateFile=lambda *a: here["CreateFile"](*a), CloseHandle=closed.append)
+            im.msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=lambda *a: here["locking"](*a),
+                                              open_osfhandle=lambda h, flags: os.open(real, os.O_RDONLY))
+            if had["agy_open"]:
+                im.agy_open = lambda conversation: had["agy_open"](conversation, windows=True)
+            assert push() == "started", "Windows, nobody holds it"
+            for what, number, winerror, want in (
+                    ("CreateFile", 2, 2, "started"), ("CreateFile", 13, 32, False), ("CreateFile", 13, 5, 13),
+                    ("locking", 13, None, False), ("locking", 22, None, "started"), ("locking", 9, None, 9), ("locking", 5, None, 5)):
+                was = here[what]
+                here[what] = refuse(number, winerror)
+                got = push()
+                here[what] = was
+                assert (got.errno if isinstance(got, OSError) else got) == want, (what, number, winerror, got)
+            im.msvcrt.open_osfhandle = refuse(24)
+            assert push().errno == 24 and closed == [5], "a handle that no descriptor takes over is closed"
+        finally:
+            for name, value in (("HOME", home), ("USERPROFILE", user)):
+                os.environ.pop(name, None) if value is None else os.environ.update({name: value})
+            sys.modules.pop("_winapi", None) if modules is None else sys.modules.update(_winapi=modules)
+    print("ok: an Antigravity conversation is open while another holds its lock, and no other error counts as that")
+
+
+def words_for_cmd():
+    """Where cmd.exe starts agy or codex, the conversation's id, the arguments given to notify attach and our own line hold
+    nothing that it would act on; a program of its own gets any argument."""
+    im, ran = load(), []
+    was, codex = im.subprocess.run, os.path.join(tempfile.gettempdir(), "codex.cmd")
+    conversation = "9f3d2477-6e92-44fd-b702-627847ae3d62"
+    im.agy_open = lambda conversation: False
+    im.codex_program = lambda target: codex
+    im.subprocess.run = lambda args, **k: ran.append(args) or subprocess.CompletedProcess(args, 0, b"", b"")
+    im.agy_run = lambda args, line=None: ran.append(args) or (0, {"result": {"result": {"status": "SUCCESS"}}}, True, "")
+    im.agy_version = lambda agy: (1, 6, 4)
+
+    def refused(push, wake="[Currents] 1 new message", id=conversation, args=()):
+        del ran[:]
+        try:
+            push({"harness": "antigravity", "id": id, "args": list(args)}, wake)
+        except im.Fail:
+            assert not ran, ran
+            return True
+        assert len(ran) == 1, ran
+        return False
+    agy = lambda target, wake: im.antigravity_push(target, "text", wake)
+    try:
+        im.program_on_path = lambda name, **k: "agy.cmd"
+        for push in (agy, im.codex_queue):
+            assert not refused(push), push
+            for id in ("9f3d2477&calc", "9f3d2477 calc", '9f3d2477"', "9f3d2477%PATH%", "9f3d2477\n"):
+                assert refused(push, id=id), (push, id)
+            for line in ("a\u01c0b", "a\u01c3b", "a&b", "a\nb", "a\n"):
+                assert refused(push, wake=line), (push, line)
+        assert refused(agy, wake="a (b)"), "no brackets in the line for agy"
+        for word in ("a & calc.exe", "a&calc", "%PATH%", "!a!", 'a"b', "a|b", "a>b", "a<b", "a^b", "a\nb",
+                     "a\u01c0b", "a\u01c3b", "a \u201c b", "a\uff02b", "Jos\u00e9", "a)b", "(a", "a;b", "a,b"):
+            assert refused(agy, args=["--model", word]), word
+        for word in ("Gemini Neon (High)", "C:\\Users\\jose\\work", "a; b, c", "--model=gemini", "--dangerously-skip-permissions"):
+            assert not refused(agy, args=["--model", word]), word
+        try:
+            im.cmd_notify_attach(types.SimpleNamespace(harness="antigravity", id=conversation, args=["a&b"], queue=False, codex=None, as_="t.nobody"))
+            raise AssertionError("attach took it")
+        except im.Fail as e:
+            assert "cmd.exe starts" in str(e), e
+        im.program_on_path = lambda name, **k: "/usr/local/bin/agy" if os.name != "nt" else r"C:\bin\agy.exe"
+        assert im.through_cmd(im.program_on_path("agy")) is False
+        im.for_cmd(im.program_on_path("agy"), {"id": conversation, "args": ["a & b"]})
+        # Our line names this client by its path; on Windows only if that is ASCII, else by its command's name.
+        with tempfile.TemporaryDirectory() as d:
+            im.DIR, im.__dict__["__file__"] = d, os.path.join(os.sep, "Jos\u00e9", "currents.py")
+            im.sys = types.SimpleNamespace(executable="/bin/python3")
+            line = lambda windows: im.codex_wake_text({"name": "t.alice"}, [{"id": "aaaa1111"}], {"harness": "antigravity"}, windows=windows)
+            assert "Jos\u00e9" in line(False) and line(True).isascii() and ": currents --as t.alice read --batch " in line(True), line(True)
+    finally:
+        im.subprocess.run = was
+    print("ok: what cmd.exe gets for agy and codex holds nothing that it would act on")
+
+
+def push_that_fails():
+    """A push that fails again and again: agy gets our line in place of the text, the pauses grow, `notify status` says why it
+    fails, and all of that ends with the first push that works. Nothing is lost: each try has the same letters."""
+    im = load()
+    target = {"harness": "antigravity", "id": "9f3d2477-6e92-44fd-b702-627847ae3d62", "args": []}
+    codex = {"harness": "codex", "id": "01a25dcd-a1e5-75c1-a484-ed97acb445f4", "args": [], "via": "queue"}
+    mail = {"id": "aaaa1111", "seq": 1, "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice", "thread": "work",
+            "kind": "message", "mode": "private", "text": "hello"}
+    im._load_identity = lambda *a, **k: {"name": "t.alice"}
+    im.waiting_line = lambda *a: None
+    im.waiter_pid = lambda *a: 1
+    im.notify_job = lambda: True
+    im.app_server_answers = lambda t: False
+    im.waiter_slot = lambda name, kind: (lambda: not answers, lambda: None)
+    im.notify_wait = lambda *a, **k: ([mail], False)
+    clock = [1000.0]
+    im.time = types.SimpleNamespace(**dict(vars(time), time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+
+    def run(to, *said):
+        # The waiter with a push that gives each of SAID in turn: [(when, the text, its line, what notify status said before)].
+        got, back = [], []
+        im.notify_target = lambda name: to
+        im.attached_targets = lambda: {"t.alice": to}
+        im.notify_unclaim = lambda claims: back.append(1)
+        answers[:] = said
+
+        def push(target, text, wake=None):
+            got.append((clock[0], text, wake, im.wake_state("%s:%s" % (to["harness"], to["id"]), "t.alice", {"names": {}, "sessions": {}})))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        im.PUSH[to["harness"]] = push
+        im.cmd_notify_push(types.SimpleNamespace(as_="t.alice"))
+        assert len(back) == sum(x is not True for x in said), "each failed try gives its letters back"
+        return got
+    answers = []
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        os.mkdir(os.path.join(d, "notify"))
+        no = lambda: im.Fail("agy exited 1: not signed in")
+        got = run(target, *[no() for _ in range(14)], True, no(), True)
+        texts = [bool(text) for _, text, _, _ in got]
+        assert texts == [True] * 3 + [False] * 12 + [True] * 2, texts
+        assert all("read --batch" in wake for _, _, wake, _ in got)
+        assert [said[0] for *_, said in got] == [True] * 3 + [False] * 12 + [True] * 2, "notify status"
+        assert "last 3 tries" in got[3][3][1] and "not signed in" in got[3][3][1], got[3][3]
+        pauses = [int(b[0] - a[0]) for a, b in zip(got, got[1:])]
+        assert pauses[:4] == [1, 2, 4, 8] and max(pauses) == pauses[13] == 900 and pauses[14:] == [0, 1], pauses
+        got = run(target, *[no() for _ in range(9)], False, True)
+        assert got[10][0] - got[9][0] <= 60 and got[10][3][0] is True and got[10][1], "open in a session: looked at again within a minute"
+        run(target, *[no() for _ in range(5)])
+        assert im.wake_state("antigravity:x", "t.alice", {"names": {}, "sessions": {}})[0] is False
+        im.attached_targets = lambda: {"t.alice": dict(target, id="another-conversation")}
+        assert im.wake_state("antigravity:x", "t.alice", {"names": {}, "sessions": {}})[0] is True, "attached to another since"
+        got = run(codex, *[no() for _ in range(12)])
+        assert all(text for _, text, _, _ in got) and got[-1][3][0] is False and got[-1][0] - got[-2][0] == 60, "Codex: the same, tried each minute"
+    print("ok: pushes that fail again and again are said in notify status, with growing pauses and our line in place of the text")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3444,8 +4165,17 @@ if __name__ == "__main__":
     opencode()
     pace()
     codex_queue()
+    agy_through_cmd()
+    agy_by_stdin()
+    our_line_is_judged()
+    args_that_clash()
+    agy_only_from_path()
+    agy_presence_lock()
+    words_for_cmd()
+    push_that_fails()
     slow_start()
     still_starting()
+    hosted_mail()
     restarting()
     queue_batches()
     remove_computer()
@@ -3457,3 +4187,9 @@ if __name__ == "__main__":
     downloads()
     networks()
     guard()
+    cursor_lock_windows()
+    claude_waiter_stops_when_gone()
+    wake_short_pages()
+    remove_with_config_port()
+    forget_ipv6_loopback()
+    socket_timeout_handled()

@@ -22,19 +22,19 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
-          "start", "forget", "check", "autostart", "invite", "people", "guest", "join_many", "first_hour", "join_sh", "hub_current", "added", "late_current", "exchange", "no_way", "privacy", "notify",
+          "start", "forget", "check", "autostart", "invite", "people", "guest", "join_many", "first_hour", "join_sh", "hub_current", "added", "late_current", "exchange", "agy_program", "no_way", "privacy", "notify",
           "api_guard", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "mcpl_command", "live:1", "live:2",
-          "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "two_homes", "sessions_in", "reactions", "leaving", "together", "power_cut"]
+          "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "two_homes", "sessions_in", "reactions", "leaving", "together", "invite_batch", "power_cut"]
 
 
 # About how many seconds each takes, on an Intel Mac with four at once (v0.5.4): the longest start first, and the parts take
 # equally long. One that isn't here counts 60.
-SECONDS = {"client": 377, "people": 360, "guest": 281, "names": 236, "live:1": 220, "quiet": 219, "ten_guests": 157,
+SECONDS = {"client": 377, "invite_batch": 8, "people": 360, "guest": 281, "names": 236, "live:1": 220, "quiet": 219, "ten_guests": 157,
            "big_files": 140, "receipts": 128, "network": 124, "added": 120, "current": 116, "hub_current": 113,
            "notify": 112, "check": 110, "page": 112, "gossip_churn": 102, "waking": 89, "two_nodes": 86, "invite": 84, "start": 75,
            "first_hour": 75, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 56, "readers": 49, "settings": 39, "api_guard": 37,
            "late_current": 33, "search": 30, "waiting": 40, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
-           "privacy": 6, "mcpl_command": 4, "reactions": 120, "leaving": 110}
+           "privacy": 6, "mcpl_command": 4, "reactions": 120, "leaving": 110, "agy_program": 15}
 
 
 def longest_first(names):

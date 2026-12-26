@@ -17,7 +17,7 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use currents_core::addr::{norm, same};
-use currents_core::current::{History, Kind, Meta};
+use currents_core::current::{creator_of, History, Kind, Meta};
 use currents_core::envelope::{is_id, Opened};
 use currents_core::members::Agent;
 use currents_core::now_millis;
@@ -46,6 +46,9 @@ pub fn init(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS reactions (of TEXT NOT NULL, agent TEXT NOT NULL, ts TEXT NOT NULL, env TEXT NOT NULL,
             seq INTEGER NOT NULL, received INTEGER NOT NULL, PRIMARY KEY (of, agent)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS reactions_seq ON reactions (seq);")?;
+    // 1: it did not count when it came, or its letter was not open here yet. Whether it counts is asked each time, and of too many
+    // these are looked at last. Stores from before lack the column; adding it twice fails harmlessly.
+    let _ = db.execute("ALTER TABLE reactions ADD COLUMN waits INTEGER NOT NULL DEFAULT 0", []);
     Ok(())
 }
 
@@ -61,6 +64,25 @@ pub fn clean(text: &str) -> Option<String> {
 /// Whether `meta` is a reaction's, well made or not.
 pub fn is_one(meta: &Meta) -> bool {
     meta.receipt.is_some() && meta.ext.contains_key(EXT)
+}
+
+/// The text of a reaction to letter `of`: nobody is shown it. It holds the time, or the same words a second time would pass
+/// for the first sent again.
+fn own_text(of: &str, at: &str) -> String {
+    format!("reaction to {} at {at}", currents_core::short_id(of))
+}
+
+/// Whether `meta` says it is a reaction, in whatever way.
+pub fn claims_one(meta: &Meta) -> bool {
+    meta.ext.contains_key(EXT)
+}
+
+/// The words of a reaction that is, with its `text`, all just as `react` makes one: then nothing but these words is anybody's.
+pub fn words_of<'a>(meta: &'a Meta, text: &str) -> Option<&'a str> {
+    let (r, said) = (meta.receipt.as_ref()?, meta.ext.get(EXT)?.as_object()?);
+    let (of, words) = (said.get("of")?.as_str()?, said.get("text")?.as_str()?);
+    (meta.ext.len() == 1 && said.len() == 2 && is_id(of) && r.of == NO_LETTER && r.kind == "delivered" && text == own_text(of, &r.at)
+        && clean(words).as_deref() == Some(words)).then_some(words)
 }
 
 /// The letter a reaction is about, and its words; empty words take the earlier one back.
@@ -88,12 +110,20 @@ pub fn line(reactions: &[Value]) -> String {
 
 impl Store {
     /// Keeps which row holds AGENT's reaction to letter `of`, if none later is known.
-    fn put_reaction(&self, of: &str, row: &Row) -> Result<()> {
-        self.conn().execute("INSERT INTO reactions (of, agent, ts, env, seq, received) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE
-                SET ts = excluded.ts, env = excluded.env, seq = excluded.seq, received = excluded.received
+    fn put_reaction(&self, of: &str, row: &Row, waits: bool) -> Result<()> {
+        self.conn().execute("INSERT INTO reactions (of, agent, ts, env, seq, received, waits) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE
+                SET ts = excluded.ts, env = excluded.env, seq = excluded.seq, received = excluded.received, waits = excluded.waits
                 WHERE (excluded.ts, excluded.env) > (reactions.ts, reactions.env)",
-            params![of, norm(&row.sender), row.ts, row.env_id, row.id, now_millis()])?;
+            params![of, norm(&row.sender), row.ts, row.env_id, row.id, now_millis(), waits])?;
         Ok(())
+    }
+
+    /// Whose reactions to letter `of`, and from when, did not count when they came.
+    fn reactions_waiting(&self, of: &str) -> Result<Vec<(String, String)>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT agent, ts FROM reactions WHERE of = ? AND waits = 1")?;
+        let out = st.query_map([of], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
     }
 
     /// Which of these letters somebody reacted to.
@@ -107,7 +137,7 @@ impl Store {
 
     fn reactions_to(&self, of: &str) -> Result<Vec<String>> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT env FROM reactions WHERE of = ? ORDER BY seq LIMIT ?")?;
+        let mut st = db.prepare_cached("SELECT env FROM reactions WHERE of = ? ORDER BY waits, seq LIMIT ?")?;
         let out = st.query_map(params![of, LOOKED_AT as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
@@ -155,9 +185,8 @@ impl Node {
         let at = currents_core::now_ts();
         let meta = json!({ "receipt": { "of": NO_LETTER, "kind": "delivered", "at": at },
                            "ext": { EXT: { "of": letter.env_id, "text": words } } }).to_string();
-        // Its text is shown nowhere. It holds the time, or the same words a second time would pass for the first sent again.
         let body = json!({ "to": if mode == "members" { "all" } else { letter.sender.as_str() }, "thread": RECEIPTS_THREAD, "mode": mode,
-                           "text": format!("reaction to {short} at {at}"), "meta": meta, "delay_s": self.opts.send_delay_s });
+                           "text": own_text(&letter.env_id, &at), "meta": meta, "delay_s": self.opts.send_delay_s });
         self.post_to(who, &body, Some(&|| Ok(self.reaction_readers(who, &letter)?.0))).inspect_err(|_| self.unrate(&who.sub, "reaction"))?;
         Ok(json!({ "id": short, "from": letter.sender, "text": words, "changed": true, "open": mode == "members" }))
     }
@@ -192,56 +221,93 @@ impl Node {
         Ok((crate::node::capped_keys(keys)?, "private"))
     }
 
-    /// Keeps the reaction that `row` holds. One to a letter that isn't here yet, or not open yet, waits for it: who may react is asked again
-    /// when the letter is shown.
+    /// Keeps the reaction that `row` holds. In a current it can come before its letter, or before the events that say who was a
+    /// member; so whether it counts is asked again each time the letter is shown.
     pub(crate) fn take_reaction(&self, row: &Row, meta: &Meta) {
         let Some((of, _)) = said(meta) else { return };
         let done = (|| -> Result<()> {
             if self.rate(&norm(&row.sender), "reactions from one agent", TAKEN_PER_HOUR).is_err() { return Ok(()); }
-            if let Some(letter) = self.store.row_of(&of)?.filter(|l| l.text.is_some()) {
-                if !self.may_react(&letter, &row.sender)? { return Ok(()); }
-                // Nor from somebody who has left the private current since.
-                if let Some(s) = posted_in(&letter).map(|c| self.current_state(&c)).transpose()?.flatten() {
-                    if s.private() && (s.created || s.kind == Kind::Dm) && !s.is_member(&row.sender) { return Ok(()); }
-                }
-            }
-            self.store.put_reaction(&of, row)
+            let letter = self.store.row_of(&of)?.filter(|l| l.text.is_some());
+            let counts = letter.as_ref().map(|l| self.count(l, &[(row.sender.as_str(), row.ts.as_str())])).transpose()?.is_some_and(|c| c[0]);
+            if !counts && letter.is_some_and(|l| posted_in(&l).is_none()) { return Ok(()); }
+            self.store.put_reaction(&of, row, !counts)
         })();
         if let Err(e) = done { tracing::warn!("reaction {}: {e:#}", currents_core::short_id(&row.env_id)); }
     }
 
-    /// Whether `name` can read `letter`, as far as this node knows, and did not write it.
-    fn may_react(&self, letter: &Row, name: &str) -> Result<bool> {
-        if !(letter.kind == "mail" || letter.kind == "post") || same(&letter.sender, name) { return Ok(false); }
-        if self.sealed_for(&self.agents(), letter).contains(&norm(name)) { return Ok(true); }
-        // Who joined later has its key from a grant that this node may not have seen, or is only vouched for there.
-        Ok(match posted_in(letter) {
-            Some(c) => self.current_state(&c)?.is_some_and(|s| s.is_member(name)),
-            None => false,
-        })
+    /// The letter `of` has just opened here: notes which of the reactions that came before it count.
+    pub(crate) fn settle_reactions(&self, of: &str) {
+        let done = (|| -> Result<()> {
+            let waiting = self.store.reactions_waiting(of)?;
+            if waiting.is_empty() { return Ok(()); }
+            let Some(letter) = self.store.row_of(of)?.filter(|l| l.text.is_some()) else { return Ok(()) };
+            let by: Vec<(&str, &str)> = waiting.iter().map(|(n, ts)| (n.as_str(), ts.as_str())).collect();
+            let counts = self.count(&letter, &by)?;
+            let db = self.store.conn();
+            for ((name, ts), _) in by.iter().zip(counts).filter(|(_, c)| *c) {
+                db.execute("UPDATE reactions SET waits = 0 WHERE of = ? AND agent = ? AND ts = ?", params![of, name, ts])?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = done { tracing::warn!("reactions to {}: {e:#}", currents_core::short_id(of)); }
     }
 
-    /// The reaction in row `env` as `who` may see it beside `letter`.
-    fn shown_reaction(&self, letter: &Row, env: &str, who: &Caller) -> Result<Option<(Row, String)>> {
+    /// Of reactions to `letter`, each by (name, at that time): whether it counts. Its writer can read the letter, as far as this
+    /// node knows, and did not write it. In a private current it was a member, and had not left at that time by the events that
+    /// are here now, in whatever order they came.
+    fn count(&self, letter: &Row, by: &[(&str, &str)]) -> Result<Vec<bool>> {
+        if !(letter.kind == "mail" || letter.kind == "post") { return Ok(vec![false; by.len()]); }
+        let had = self.sealed_for(&self.agents(), letter);
+        let current = posted_in(letter);
+        let times: Vec<&str> = std::iter::once(letter.ts.as_str()).chain(by.iter().map(|b| b.1)).collect();
+        let states = current.as_deref().map(|c| self.current_states(c, &times)).transpose()?.flatten();
+        // A private letter of a current that is made by an event: without that event nobody's membership is known.
+        let unknown = letter.mode == "private" && current.as_deref().is_some_and(|c| creator_of(c).is_some())
+            && !states.as_ref().is_some_and(|(s, _)| s.created);
+        Ok(by.iter().enumerate().map(|(i, (name, ts))| {
+            if same(&letter.sender, name) || unknown { return false; }
+            let sealed = had.contains(&norm(name));
+            let Some((now, then)) = &states else { return sealed };
+            match now.kind {
+                Kind::Open => sealed || now.is_member(name),
+                Kind::Dm => now.is_member(name),
+                Kind::Private => {
+                    // Its clock may be behind the one that dated its add: only who has left is out.
+                    if !(now.is_member(name) || now.former.contains(&norm(name))) || then[i + 1].former.contains(&norm(name)) { return false; }
+                    // Who joined later has its key from a grant that this node may not have seen, or is only vouched for there.
+                    sealed || then[0].is_member(name) || (now.history == History::Full && *ts >= letter.ts.as_str())
+                }
+            }
+        }).collect())
+    }
+
+    /// The reaction in row `env` and its words, if they are for `who` to see beside `letter`.
+    fn reaction_for(&self, letter: &Row, env: &str, who: &Caller) -> Result<Option<(Row, String)>> {
         let Some(mut r) = self.store.row_of(env)? else { return Ok(None) };
         let Some((_, text)) = said(&meta_of(&r)).filter(|(of, t)| *of == letter.env_id && !t.is_empty()) else { return Ok(None) };
         // Its kind is shown to nobody by itself; whose keys it is sealed to decides as for a letter. The words are looked at
         // under the viewer's content rule, too.
         r.kind = "mail".into();
-        if !self.store.visible(&r, who) || (who.is_node_view() && !self.store.ui_shown(&r)) || !self.may_react(letter, &r.sender)? { return Ok(None); }
-        if self.store.rule_matches(who, &text) { return Ok(None); }
+        if !self.store.visible(&r, who) || (who.is_node_view() && !self.store.ui_shown(&r)) || self.store.rule_matches(who, &text) { return Ok(None); }
         Ok(Some((r, text)))
+    }
+
+    /// The reactions in the rows `envs` as `who` may see them beside `letter`.
+    fn shown_reactions(&self, letter: &Row, envs: &[String], who: &Caller) -> Result<Vec<(Row, String)>> {
+        let mut all = vec![];
+        for env in envs { all.extend(self.reaction_for(letter, env, who)?); }
+        if all.is_empty() { return Ok(all); }
+        let counts = self.count(letter, &all.iter().map(|(r, _)| (r.sender.as_str(), r.ts.as_str())).collect::<Vec<_>>())?;
+        Ok(all.into_iter().zip(counts).filter(|(_, c)| *c).map(|(r, _)| r).collect())
     }
 
     /// Everybody's reactions to `letter` that `who` may see: [{from, text, at}], oldest first.
     pub fn reactions_json(&self, letter: &Row, who: &Caller) -> Vec<Value> {
         let all = || -> Result<Vec<Value>> {
-            let mut out = vec![];
-            for env in self.store.reactions_to(&letter.env_id)? {
-                if out.len() == SHOWN { break; }
-                if let Some((r, text)) = self.shown_reaction(letter, &env, who)? { out.push(json!({ "from": r.sender, "text": text, "at": r.ts })); }
-            }
-            Ok(out)
+            let mut shown = self.shown_reactions(letter, &self.store.reactions_to(&letter.env_id)?, who)?;
+            shown.truncate(SHOWN);
+            shown.sort_by_key(|(r, _)| r.id);
+            Ok(shown.into_iter().map(|(r, text)| json!({ "from": r.sender, "text": text, "at": r.ts })).collect())
         };
         all().unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); vec![] })
     }
@@ -250,7 +316,7 @@ impl Node {
     fn reaction_of(&self, letter: &Row, who: &Caller) -> Result<Option<String>> {
         let env: Option<String> = self.store.read().query_row("SELECT env FROM reactions WHERE of = ? AND agent = ?",
             params![letter.env_id, norm(&who.name)], |r| r.get(0)).optional()?;
-        Ok(env.map(|e| self.shown_reaction(letter, &e, who)).transpose()?.flatten().map(|(_, text)| text))
+        Ok(env.map(|e| self.shown_reactions(letter, &[e], who)).transpose()?.and_then(|mut r| r.pop()).map(|(_, text)| text))
     }
 
     /// Reactions to the agent's own letters after row `after`, for the next notice, which they never cause: without those of
@@ -260,7 +326,7 @@ impl Node {
         for (of, env, seq) in self.store.reactions_after(after, now_millis() - NEWS_MS)? {
             upto = upto.max(seq);
             let Some(letter) = self.store.row_of(&of)?.filter(|l| l.sender_sub == who.sub && same(&l.sender, &who.name)) else { continue };
-            let Some((r, text)) = self.shown_reaction(&letter, &env, who)? else { continue };
+            let Some((r, text)) = self.shown_reactions(&letter, &[env], who)?.pop() else { continue };
             if self.store.mutes(&who.name, &r.sender, &r.writer)? { continue; }
             out.push(json!({ "id": currents_core::short_id(&of), "from": r.sender, "text": text, "at": r.ts }));
         }
@@ -526,5 +592,91 @@ mod tests {
             .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
         for raw in n.mac.store.envelopes(&ids).unwrap() { let _ = n.pod.ingest(serde_json::from_str(&raw).unwrap()).unwrap(); }
         assert_eq!(beside(&n.pod, &n.dana, &env), ["h.heron: two"]);
+    }
+
+    /// A letter, a reaction from before its writer was put out and one from after it, the making of the current and the
+    /// removal: in whatever order a third computer gets them, it shows the first reaction and not the other.
+    #[test]
+    fn it_counts_from_who_was_a_member_then_in_whatever_order_all_comes() {
+        let (mac, pod, ops, moss) = sealed_net();
+        let carol = Seed::generate();
+        hold(&ops, "ops.carol", &carol);
+        ops.certify_identities();
+        let nodes = [&mac, &pod, &ops];
+        for a in nodes {
+            for b in nodes {
+                for c in a.store.certs_at(None, i64::MAX).unwrap() { b.take_cert(&c).unwrap(); }
+                for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
+            }
+        }
+        let seed = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
+        let dana = pod.verify(&token(&seed, "dana", &pod)).unwrap();
+        let ids = |n: &Node| -> Vec<String> {
+            n.store.read().prepare("SELECT env_id FROM messages WHERE day != 'local' ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap()
+                .collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let envs = |n: &Node, ids: &[String]| -> Vec<currents_core::envelope::Envelope> {
+            n.store.envelopes(ids).unwrap().iter().map(|e| serde_json::from_str(e).unwrap()).collect()
+        };
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+        mac.new_current(&moss, "plan", &["dana".into(), "ops.carol".into()], "", false).unwrap();
+        let made = envs(&mac, &ids(&mac));
+        let letters: Vec<String> = ["one", "two"].iter().map(|t| {
+            wait();
+            mac.current_send(&moss, "h.bob/plan", json!({ "text": t }), None).unwrap().row.env_id
+        }).collect();
+        sync(&mac, &pod);
+        let mut had = ids(&pod);
+        let mut reacts = |of: &str| {
+            wait();
+            pod.react(&dana, of, Some("thanks")).unwrap();
+            let new: Vec<String> = ids(&pod).into_iter().filter(|i| !had.contains(i)).collect();
+            had.extend(new.clone());
+            wait();
+            new
+        };
+        let mut reactions = reacts(&letters[0]);
+        let before = ids(&mac);
+        mac.current_op(&moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+        let removal = envs(&mac, &ids(&mac).into_iter().filter(|i| !before.contains(i)).collect::<Vec<_>>());
+        reactions.extend(reacts(&letters[1]));
+        assert!(!made.is_empty() && !removal.is_empty() && reactions.len() == 2);
+        let parts = [made, envs(&mac, &letters), envs(&pod, &reactions), removal];
+        for n in 0..256usize {
+            let order = [n % 4, n / 4 % 4, n / 16 % 4, n / 64];
+            if (0..4).any(|i| !order.contains(&i)) { continue; }
+            let path = std::env::temp_dir().join(format!("currents-reactions-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            let opts = crate::node::Opts { identities: std::sync::RwLock::new(ops.held()), ..Default::default() };
+            let list = ops.members.read().unwrap().clone();
+            let third = Node::new(Store::open(&path).unwrap(), list, ops.seed.clone(), opts, tokio::sync::mpsc::channel(32).0);
+            for c in ops.store.certs_at(None, i64::MAX).unwrap() { third.take_cert(&c).unwrap(); }
+            for i in order { for e in &parts[i] { third.ingest(e.clone()).unwrap(); } }
+            let carol = third.verify(&token(&carol, "ops.carol", &third)).unwrap();
+            assert_eq!(beside(&third, &carol, &letters[0]), ["dana: thanks"], "said as a member; {order:?}");
+            assert!(beside(&third, &carol, &letters[1]).is_empty(), "said after the removal; {order:?}");
+        }
+        for e in &parts[2] { mac.ingest(e.clone()).unwrap(); }
+        assert_eq!((beside(&mac, &moss, &letters[0]).len(), beside(&mac, &moss, &letters[1]).len()), (1, 0));
+    }
+
+    /// Where who joins later does not get what was said before, it does not react to it either.
+    #[test]
+    fn who_joined_later_reacts_to_what_it_can_read() {
+        for (history, want) in [(History::Full, 1), (History::SinceJoin, 0)] {
+            let n = net();
+            let event = currents_core::current::Event::Create { private: true, history, topic: String::new(), members: vec!["h.heron".into()] };
+            n.mac.current_send(&n.moss, "h.bob/plan", json!({ "text": "a current" }), Some(&event)).unwrap();
+            let env = n.mac.current_send(&n.moss, "h.bob/plan", json!({ "text": "hello" }), None).unwrap().row.env_id;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            n.mac.current_op(&n.moss, &json!({ "op": "add", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+            sync(&n.mac, &n.pod);
+            let meta = json!({ "receipt": { "of": NO_LETTER, "kind": "delivered", "at": currents_core::now_ts() },
+                               "ext": { "reaction": { "of": env, "text": "me too" } } }).to_string();
+            let keys = [&n.moss, &n.heron, &n.dana].into_iter().map(|c| currents_core::keys::parse_key(&c.key).unwrap()).chain([n.mac.me(), n.pod.me()]);
+            let body = json!({ "to": "h.bob", "thread": RECEIPTS_THREAD, "text": "to it", "meta": meta });
+            n.pod.post_to(&n.dana, &body, Some(&|| crate::node::capped_keys(keys.clone()))).unwrap();
+            sync(&n.pod, &n.mac);
+            assert_eq!(beside(&n.mac, &n.moss, &env).len(), want, "{history:?}");
+        }
     }
 }

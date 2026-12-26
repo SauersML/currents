@@ -50,7 +50,15 @@ case "$os/$arch" in
 esac
 
 tmp=$(mktemp -d)
+case "$tmp" in /*) ;; *) tmp="$PWD/$tmp" ;; esac
 trap 'rm -rf "$tmp"' EXIT
+
+# Python, pip and uv take modules and settings from the current folder, which may be anybody's repository: all is done in
+# $tmp. Of the variables for them only those stay that say how to reach a package index, not those that change what is installed.
+case "$FROM" in ""|/*) ;; *) FROM="$PWD/$FROM" ;; esac
+cd "$tmp"
+unset PYTHONPATH PYTHONHOME PIP_REQUIREMENT PIP_CONSTRAINT PIP_EDITABLE PIP_TARGET PIP_PREFIX PIP_ROOT PIP_USER PIP_PYTHON \
+    UV_WORKING_DIR UV_WORKING_DIRECTORY UV_PROJECT UV_CONSTRAINT UV_OVERRIDE UV_BUILD_CONSTRAINT UV_EXCLUDE UV_NO_VERIFY_HASHES
 
 get() {  # release files, into $tmp
     local f dl=()
@@ -69,6 +77,7 @@ else
         TAG=$("${CURL[@]}" -I --max-time 20 -o /dev/null -w '%{url_effective}' "$latest" || true)
         TAG=${TAG##*/}
         case "$TAG" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later, or give its version with --tag" ;; esac
+        [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the newest release is said to be $TAG, which is not a finished one. Nothing was changed. If you want it, run this again and give its version with --tag"
         # Somebody who can choose what is shown as the newest release could pass off an old one, with its right signature.
         have=$("$BIN_DIR/currents-node" --version 2>/dev/null || "$BIN_DIR/islandmail-node" --version 2>/dev/null || true)
         have=${have##* }
@@ -115,22 +124,29 @@ no_package() {
 # A Python environment in $1 with what pip is told after it (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
 make_venv() {
-    local venv="$1" py
+    local venv="$1" py f conf hashes=()
     shift
     if command -v uv >/dev/null; then
-        [ -x "$venv/bin/python" ] || uv venv -q "$venv" >/dev/null 2>&1 || die "uv venv $venv failed. $WHAT_FOR"
-        uv pip install -q --python "$venv/bin/python" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
+        # The user's or the system's settings for uv, by name: else it looks for others in every folder above this one, too.
+        conf=(--no-config)
+        for f in /etc/uv/uv.toml "${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv.toml" "${UV_CONFIG_FILE:-}"; do
+            [ -n "${UV_NO_CONFIG:-}" ] || [ ! -f "$f" ] || conf=(--config-file "$f")
+        done
+        # Whatever those say. Releases before v0.5.3 have no hashes in their list.
+        ! grep -qs -e --hash= "${2:-}" || hashes=(--require-hashes)
+        [ -x "$venv/bin/python" ] || uv venv -q "${conf[@]}" --python "${UV_PYTHON:-~=3.9}" "$venv" >/dev/null 2>&1 || die "uv venv $venv failed. $WHAT_FOR"
+        uv pip install -q "${conf[@]}" --python "$venv/bin/python" --only-binary cryptography ${hashes[@]+"${hashes[@]}"} "$@" 2>"$tmp/pip.log" || no_package
     else
         py=$(command -v python3 || true)
         # A Mac without Apple's developer tools has a python3 that only opens a window offering to install them.
         [ "$os $py" != "Darwin /usr/bin/python3" ] || xcode-select -p >/dev/null 2>&1 || py=""
         [ -n "$py" ] || need_python "Currents needs Python, and there is none here"
-        "$py" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"
+        "$py" -I -B -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"
         # One that was cut off while it was made has a python and no pip, and one that uv made never had it.
-        if ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
-            "$py" -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
+        if ! "$venv/bin/python" -I -B -m pip --version >/dev/null 2>&1; then
+            "$py" -I -B -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
         fi
-        "$venv/bin/python" -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
+        "$venv/bin/python" -I -B -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
     fi
 }
 
@@ -138,7 +154,7 @@ make_venv() {
 cat >"$tmp/check_release.py" <<'CHECK_RELEASE'
 """Was this release really built by the repository's own build.yml, from the release's tag?
 
-    python check_release.py --repo OWNER/NAME [--tag TAG] DIR FILE...
+    python -I check_release.py --repo OWNER/NAME [--tag TAG] DIR FILE...
 
 DIR holds the release's files and release.sigstore.json, the signature that build.yml publishes with them (a Sigstore
 bundle of GitHub's build attestation). Prints one line: who built it, or why not. Exit code 0 only if every FILE is right.
@@ -657,7 +673,7 @@ make_venv "$venv" -r "$SHARE/requirements.txt"
 cat > "$BIN_DIR/currents" <<EOF
 #!/bin/sh
 # Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
-PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" "$SHARE/currents.py" "\$@"
+PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I "$SHARE/currents.py" "\$@"
 EOF
 chmod 755 "$BIN_DIR/currents"
 

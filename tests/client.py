@@ -3417,6 +3417,209 @@ def guard():
     print("ok: with a guard nothing is sent through a node that wouldn't ask it")
 
 
+def cursor_lock_windows():
+    # On Windows, _CursorLock waits only for a held lock (PermissionError / EACCES) until free or until its deadline,
+    # and lets any other OSError (e.g. a drive with no locks) pass immediately instead of hanging.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "c")
+        now, sleeps, calls = [1000.0], [0], [0]
+        fake_os = type("OS", (), {"name": "nt"})()
+        fake_time = type("T", (), {
+            "time": staticmethod(lambda: now[0]),
+            "sleep": staticmethod(lambda s: (sleeps.__setitem__(0, sleeps[0] + 1), now.__setitem__(0, now[0] + s))),
+        })()
+        # Case 1: held lock (PermissionError) stays held past `until` -> must raise TimeoutError.
+        def always_busy(fd, mode, n):
+            calls[0] += 1
+            raise PermissionError(im.errno.EACCES, "locked")
+        im.os, im.time, im.msvcrt = fake_os, fake_time, type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(always_busy)})()
+        raised = False
+        try:
+            with im._CursorLock(path, until=now[0] + 0.2):
+                pass
+        except TimeoutError:
+            raised = True
+        assert raised, "Windows _CursorLock entered without holding the lock after deadline"
+        assert sleeps[0] < 20, "Windows _CursorLock ignored the short deadline (%d sleeps)" % sleeps[0]
+        # Case 2: until=None waits past 100 retries on EACCES until the lock is released.
+        calls[0], sleeps[0] = 0, 0
+        def busy_120(fd, mode, n):
+            calls[0] += 1
+            if calls[0] <= 120:
+                raise OSError(im.errno.EACCES, "locked")
+        im.msvcrt = type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(busy_120)})()
+        with im._CursorLock(path, until=None):
+            assert calls[0] == 121, "until=None stopped retrying before acquiring the lock (%d)" % calls[0]
+        # Case 3: non-lock OSError (e.g. drive without locks) must not hang when until=None.
+        calls[0], sleeps[0] = 0, 0
+        def unsupported(fd, mode, n):
+            calls[0] += 1
+            if calls[0] > 5:
+                raise AssertionError("hung retrying non-lock OSError")
+            raise OSError(im.errno.EINVAL, "no locks on drive")
+        im.msvcrt = type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(unsupported)})()
+        with im._CursorLock(path, until=None):
+            assert calls[0] == 1 and sleeps[0] == 0, (calls[0], sleeps[0])
+    print("ok: Windows _CursorLock waits only for a held lock and passes other OSErrors immediately")
+
+
+def claude_waiter_stops_when_gone():
+    # A Claude Code Stop waiter stops waiting inside notify_wait as soon as its Claude Code process exits (gone()).
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        alive, seen = ["start-1"], {}
+        im.claude_pid = lambda: 424242
+        im.proc_start = lambda p: alive[0]
+        im.nobody_there = lambda k: False
+        im.hook_name = lambda k, as_, look=False: "moss"
+        im.notify_is_off = lambda n: False
+        im._load_identity = lambda n, create=False: {"name": n}
+
+        def fake_wait(ident, stop_cb, deadline, claims=None):
+            seen["while_alive"] = stop_cb()
+            alive[0] = None  # Claude Code exits while notify_wait is listening
+            seen["after_exit"] = stop_cb()
+            return None
+        im.notify_wait = fake_wait
+        old_stdin, old_env = sys.stdin, os.environ.pop("CLAUDE_PID", None)
+        sys.stdin = io.StringIO(json.dumps({"hook_event_name": "Stop", "session_id": "11111111-1111-1111-1111-111111111111"}))
+        try:
+            try:
+                im.cmd_notify_hook(type("A", (), {"harness": "claude-code", "as_": "moss"})())
+            except SystemExit as e:
+                assert e.code == 0, e
+        finally:
+            sys.stdin = old_stdin
+            if old_env is not None:
+                os.environ["CLAUDE_PID"] = old_env
+        assert seen == {"while_alive": False, "after_exit": True}, seen
+    print("ok: Claude Code waiter stops inside notify_wait once its process exits")
+
+
+def wake_short_pages():
+    # notify wake follows `more` and `upto` across short pages (large non-waking mail before a waking letter).
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        im._load_identity = lambda as_=None, create=False: {"name": "moss"}
+        im.notify_is_off = lambda n: False
+        im.start_cursor = lambda ident, name: (os.path.join(d, "cur"), 0)
+        im.notify_current_modes = lambda ident: {}
+        im.accept_saved = lambda ident, modes: None
+        im.pace_held = lambda ident, path, modes: None
+        im.pace_woke = lambda ident, msgs: None
+        im.that_wake = lambda ident, msgs: [m for m in msgs if m.get("wakes") is not False]
+        im.currents_waiting = lambda ident, modes, quiet, posts: 0
+        calls = []
+
+        def fake_api(ident, method, path, body=None, timeout=None):
+            calls.append(path)
+            if "after=0&" in path:
+                return {"messages": [
+                    {"id": "q1", "seq": 1, "from": "fern", "to": "moss", "kind": "message", "mode": "private", "wakes": False},
+                    {"id": "q2", "seq": 2, "from": "fern", "to": "moss", "kind": "message", "mode": "private", "wakes": False},
+                ], "more": True, "upto": 2}
+            if "after=2&" in path:
+                return {"messages": [
+                    {"id": "wake3", "seq": 3, "from": "fern", "to": "moss", "kind": "message", "mode": "private"},
+                ], "more": False, "upto": 3}
+            return {"messages": [], "more": False}
+        im.api = fake_api
+        # If pagination stops after page 1, open_stream would be entered; fail immediately instead of hanging.
+        im.open_stream = lambda *a, **k: (_ for _ in ()).throw(AssertionError("stopped before page 2: %r" % (calls,)))
+        out = io.StringIO()
+        im.print = lambda *a: out.write(" ".join(map(str, a)))
+        im.cmd_notify_wake(type("A", (), {"as_": "moss"})())
+        assert "new mail for moss" in out.getvalue(), out.getvalue()
+        assert len(calls) == 2 and "after=2&" in calls[1], calls
+    print("ok: notify wake pages past short pages using more and upto")
+
+
+def remove_with_config_port():
+    # currents remove NAME --config CONFIG targets that config's node address even when MAIL is another port.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        im.MAIL = "http://127.0.0.1:8787"
+        node_dir = os.path.join(d, "node")
+        os.makedirs(node_dir)
+        seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                                          serialization.NoEncryption())
+        me_key = "ed25519:" + im.b64u(im.ed25519_public(seed))
+        im.write_private(os.path.join(node_dir, "node.seed"), seed.hex())
+        members = os.path.join(node_dir, "members.json")
+        im.write_private(members, json.dumps({
+            "seq": 2, "members": [], "scoped": [{"key": "ed25519:g", "share": ["alice"]}],
+            "nodes": [{"name": "a", "key": me_key, "names": ["alice"]}, {"name": "gloom", "key": "ed25519:g", "names": ["gloom"]}],
+        }))
+        cfg = os.path.join(node_dir, "config.json")
+        im.write_private(cfg, json.dumps({
+            "api_listen": "127.0.0.1:9999", "node_key_file": "node.seed", "members_file": "members.json",
+        }))
+        im.identities_here = lambda: []
+        im.node_info = lambda: {"node": me_key, "members_seq": json.load(open(members))["seq"]}
+        im.node_key = lambda: me_key
+        keep, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            im.cmd_remove(type("A", (), {"name": "gloom", "config": cfg})())
+        finally:
+            sys.stdout = keep
+        assert im.MAIL == "http://127.0.0.1:9999", im.MAIL
+        now = json.load(open(members))
+        assert [n["name"] for n in now["nodes"]] == ["a"] and now["seq"] == 3, now
+    print("ok: remove --config uses the configured node address on a non-default port")
+
+
+def forget_ipv6_loopback():
+    # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        im.FORGET_WAIT = 0.5
+        im.starts_node = lambda at: None
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+            port = s.getsockname()[1]
+        url = "http://[::1]:%d" % port
+        im.write_private(im.known_nodes_path(), json.dumps({url: "ed25519:deadbeef"}))
+        keep, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            im.cmd_forget(type("A", (), {"node": str(port), "yes": False})())
+            dry = sys.stdout.getvalue()
+            sys.stdout = io.StringIO()
+            im.cmd_forget(type("A", (), {"node": str(port), "yes": True})())
+            done = sys.stdout.getvalue()
+        finally:
+            sys.stdout = keep
+        assert dry.startswith("this would go: ") and done.startswith("moved: "), (dry, done)
+        assert json.load(open(im.known_nodes_path())) == {}
+    print("ok: forget works for stopped IPv6 loopback nodes")
+
+
+def socket_timeout_handled():
+    # On Python 3.9, socket.timeout is not a subclass of TimeoutError; connect_node and http must still handle it.
+    im = load()
+    real_cc = im.socket.create_connection
+    im.socket.create_connection = lambda addr, timeout: (_ for _ in ()).throw(socket.timeout("timed out"))
+    try:
+        try:
+            im.connect_node(("127.0.0.1", 1), 10)
+            raise AssertionError("expected ConnectionRefusedError")
+        except ConnectionRefusedError:
+            pass
+    finally:
+        im.socket.create_connection = real_cc
+    im._opener = type("O", (), {"open": staticmethod(lambda req, timeout=None: (_ for _ in ()).throw(socket.timeout("timed out")))})()
+    try:
+        im.http("GET", "http://127.0.0.1:1/api/node", timeout=2)
+        raise AssertionError("expected TimeoutError")
+    except TimeoutError as e:
+        assert "did not answer within 2 s" in str(e), e
+    print("ok: socket.timeout is handled alongside TimeoutError (Python 3.9+)")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3451,3 +3654,9 @@ if __name__ == "__main__":
     downloads()
     networks()
     guard()
+    cursor_lock_windows()
+    claude_waiter_stops_when_gone()
+    wake_short_pages()
+    remove_with_config_port()
+    forget_ipv6_loopback()
+    socket_timeout_handled()

@@ -1384,6 +1384,8 @@ def cmd_remove(a):
     # Puts another computer out: its names leave the currents that agents here made, then its entry leaves the trust file.
     # In this order, so that the creator's vouch no longer names it when the trust file stops doing so.
     want = _addr(a.name).lstrip("@")
+    if a.config:
+        use_node(node_config(a.config)[1])
     t = _trust_file(a.config)
     if not t:
         raise Fail("this node's trust file is not in the usual place (%s); name the node's config with --config" % default_config())
@@ -1532,7 +1534,7 @@ def connect_node(address, timeout):
         limit = min(timeout, 0.3 if time.monotonic() - _silent.get(address, float("-inf")) < 3 else SILENCE)
     try:
         s = socket.create_connection(address, limit)
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
         if limit == timeout:
             raise
         _silent[address] = time.monotonic()
@@ -1665,7 +1667,7 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
         at = urllib.parse.urlsplit(url).netloc
         refused = isinstance(e.reason, ConnectionRefusedError)
         raise (Refused if refused else Fail)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
-    except TimeoutError as e:
+    except (TimeoutError, socket.timeout) as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
         raise TimeoutError("%s did not answer within %d s" % (urllib.parse.urlsplit(url).netloc, timeout)) from e
 
@@ -3687,7 +3689,8 @@ def cmd_forget(a):
         raise Fail("%s is a server, not a node of this computer; nothing was changed" % at)
     # Whatever takes the connection there, also one that hangs or that is another's: then nothing here is touched.
     def in_use():
-        with socket.socket() as s:
+        family = socket.AF_INET6 if ":" in (where.hostname or "") else socket.AF_INET
+        with socket.socket(family) as s:
             s.settimeout(5)
             try:
                 if s.connect_ex((where.hostname, where.port or 80)) not in (errno.ECONNREFUSED, getattr(errno, "WSAECONNREFUSED", errno.ECONNREFUSED)):
@@ -3695,7 +3698,7 @@ def cmd_forget(a):
             except OSError:
                 return True
         if os.name == "nt":  # one that hangs refuses, too, once more connections wait than it has room for: so can the port be had?
-            with socket.socket() as s:
+            with socket.socket(family) as s:
                 try:
                     s.bind((where.hostname, where.port or 80))
                 except OSError:
@@ -3853,7 +3856,7 @@ def check_node():
         if own or known:
             return ("wrong", "it isn't running" + by_hand, again), None
         return fresh, None
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
         return ("wrong", "it runs but doesn't answer" + by_hand, again), None
     except (Fail, OSError, ValueError, AttributeError):
         return ("wrong", "another program answers in its place, or not the node this computer knows. End that program, then", again), None
@@ -4011,7 +4014,7 @@ def cmd_check(a):
             ident = check_identity(a.as_, book, key)
             if ident:
                 look(ident, "/api/me")
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):
             rows["node"] = "wrong", "it runs but doesn't answer", "currents restart"
         except (Fail, OSError, ValueError, KeyError):
             rows["node"] = "wrong", "it runs, but doesn't take this computer's key", "currents whoami"
@@ -5094,7 +5097,7 @@ def follow(ident, after, handle):
             if e.code < 500 and e.code not in (408, 429):
                 raise error
             sys.stderr.write("watch: HTTP %d, retrying\n" % e.code)
-        except (urllib.error.URLError, TimeoutError, ConnectionError, HTTPException) as e:
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, HTTPException) as e:
             sys.stderr.write("watch: %s, retrying\n" % type(e).__name__)
         time.sleep(delay)
         delay = min(delay * 2, 60)
@@ -6653,11 +6656,17 @@ class _CursorLock:
         self.f = open(self.path, "a+")
         try:
             if os.name == "nt":
-                for _ in range(max(100, int(20 * ((self.until or 0) - time.time())))):
+                while True:
                     try:
+                        self.f.seek(0)
                         msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
                         break
-                    except OSError:
+                    except OSError as e:
+                        if not isinstance(e, PermissionError) and e.errno != errno.EACCES:
+                            raise
+                        if self.until is not None and time.time() >= self.until:
+                            self.f.close()
+                            raise TimeoutError("%s is held by another program" % self.path) from None
                         time.sleep(0.05)
             else:
                 import fcntl
@@ -7507,9 +7516,13 @@ def cmd_notify_wake(a):
                     continue
                 direct, more = [], True
                 while more and not direct:  # what wakes nobody may fill pages before what does
-                    got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
+                    page = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10)
+                    got = page.get("messages") or []
                     direct = that_wake(ident, [m for m in got if m.get("from") != name and notify_keeps(m, name, modes)])
-                    after, more = max([after] + [m["seq"] for m in got]), len(got) >= 50
+                    upto = page.get("upto")
+                    end = max([after] + [m["seq"] for m in got] + ([upto] if type(upto) is int else []))
+                    more = bool(page.get("more", len(got) >= 50)) and end > after
+                    after = end
                 posts = {}
                 chatter, first = 0 if direct else currents_waiting(ident, modes, quiet, posts), time.time()
                 while chatter and time.time() - first < NOTIFY_QUIET_MAX:  # as the other waiters: once the current is quiet
@@ -9422,7 +9435,7 @@ def cmd_notify_hook(a):
                         break
                     ident, claims = _load_identity(name, create=False), []  # not load_identity: its join check may print
                     # A session that takes another name meanwhile goes on under that one.
-                    got = notify_wait(ident, lambda: superseded() or hook_name(key, a.as_, look=True) != name,
+                    got = notify_wait(ident, lambda: gone() or hook_name(key, a.as_, look=True) != name,
                                       min(deadline, time.time() + NOTIFY_LOOK), claims=claims)
                     if got:  # not before: mail that waits already would end each hook at once
                         time.sleep(max(0, began + NOTIFY_LEAST - time.time()))

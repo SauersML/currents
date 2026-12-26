@@ -140,20 +140,20 @@ class Model(BaseHTTPRequestHandler):
             return self.out({"totalTokens": 10})
         if path.endswith("/messages"):
             self.note("messages", q)
-            return self.messages(q, call, say, new)
+            return self.say_messages(q, call, say, new)
         if path.endswith("/responses"):
             self.note("responses", q)
-            return self.responses(call, say, new)
+            return self.say_responses(call, say, new)
         if path.endswith("/chat/completions"):
             self.note("chat", q)
-            return self.chat(q, call, say, new)
+            return self.say_chat(q, call, say, new)
         if path.endswith((":generateContent", ":streamGenerateContent")):
             self.note("google", q)
-            return self.google(q, path, call, say)
+            return self.say_google(q, path, call, say)
         self.note("other", q)
         self.out({})
 
-    def messages(self, q, call, say, new):
+    def say_messages(self, q, call, say, new):
         block = {"type": "tool_use", "id": "toolu_" + new[:24], "name": call[0], "input": call[1]} if call else {"type": "text", "text": say}
         stop, use = "tool_use" if call else "end_turn", {"input_tokens": 1, "output_tokens": 1}
         whole = {"id": "msg_" + new, "type": "message", "role": "assistant", "model": q.get("model") or "pretend", "content": [block],
@@ -168,7 +168,7 @@ class Model(BaseHTTPRequestHandler):
                  ("message_stop", {})]
         self.events(*((n, dict(d, type=n)) for n, d in parts))
 
-    def responses(self, call, say, new):
+    def say_responses(self, call, say, new):
         item = {"type": "function_call", "id": "fc_" + new, "call_id": "call_" + new, "name": call[0], "arguments": json.dumps(call[1])} if call else \
             {"type": "message", "id": "msg_" + new, "role": "assistant", "content": [{"type": "output_text", "text": say}]}
         use = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
@@ -176,7 +176,7 @@ class Model(BaseHTTPRequestHandler):
                  ("response.completed", {"response": {"id": "resp_" + new, "usage": use}})]
         self.events(*((n, dict(d, type=n)) for n, d in parts))
 
-    def chat(self, q, call, say, new):
+    def say_chat(self, q, call, say, new):
         msg = {"role": "assistant", "content": None if call else say}
         if call:
             msg["tool_calls"] = [{"index": 0, "id": "call_" + new[:20], "type": "function",
@@ -189,7 +189,7 @@ class Model(BaseHTTPRequestHandler):
         self.events((None, dict(piece, choices=[{"index": 0, "delta": msg, "finish_reason": None}])),
                     (None, dict(piece, choices=[{"index": 0, "delta": {}, "finish_reason": end}], usage=use)), (None, "[DONE]"))
 
-    def google(self, q, path, call, say):
+    def say_google(self, q, path, call, say):
         part = {"functionCall": {"name": call[0], "args": call[1]}} if call else {"text": say}
         whole = {"candidates": [{"index": 0, "content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
                  "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}, "modelVersion": "pretend"}

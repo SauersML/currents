@@ -281,8 +281,6 @@ else
     case "$jout" in "already joined as "*) say "already joined as $NAME; nothing was changed" ;; esac
 fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
-shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
-[ -z "$shown" ] || printf '%s\n' "$shown"
 # Every client call below talks to this host's node, wherever its API listens.
 CURRENTS_URL=$(node_url)
 export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the new name reads the second
@@ -396,45 +394,15 @@ fi
 for _ in $(seq 1 100); do node_up && break; sleep 0.2; done
 node_up || { start_node_bg || die "the node is not running; see $IM/node/node.log"; }
 
-# 4. The mail tools: the client is an MCP server too (currents mcp), for Claude Code and Codex. The entries name no agent:
-# each session has a name of its own (docs/names.md), and the first one gets this computer's.
+# 4. The agent programs: `currents setup` gives each one found here the mail tools, and lets new mail wake it. The entries
+# name no agent where sessions have names of their own (docs/names.md); the first one gets this computer's.
 pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
-m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && "$PY" "$CLIENT" mcp --help >/dev/null 2>&1 \
+m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && "$PY" "$CLIENT" setup --help >/dev/null 2>&1 \
     || die "the currents here is older than this script: run the installer (https://github.com/$REPO#install), restart the node, then run this again"
-if command -v claude >/dev/null; then
-    # Wake hooks: join adds them when Claude Code was here at join time; a later run adds them unless notify is off.
-    # Claude Code may have several config folders (CLAUDE_CONFIG_DIR): the hooks and the mail tools go into each.
-    folders=$("$PY" "$CLIENT" notify claude-folders 2>>"$LOG") || folders="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-    missing=0
-    while IFS= read -r folder; do
-        grep -sE 'currents|islandmail' "$folder/settings.json" | grep -q 'notify hook' || missing=1
-    done <<<"$folders"
-    if [ "$missing" = 1 ]; then
-        if pyq 'import importlib.util,sys
-s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
-sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG"; then
-            say "Claude Code wake hooks stay off ($CMD --as $NAME notify install turns them on)"
-        elif hooks=$("$IMC" --as "$NAME" notify install 2>&1); then
-            printf '%s\n' "$hooks" >>"$LOG"
-            say "Claude Code wake hooks: added (new mail wakes the session)"
-            printf '%s\n' "$hooks" | by_hand
-        else
-            printf '%s\n' "$hooks" >>"$LOG"
-            say "could not add Claude Code wake hooks (see the log)"
-            [ -n "$shown" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
-        fi
-    fi
-fi
-# Antigravity and Pi, when they came after joining, or an older version joined and didn't know them.
-others=$("$IMC" --as "$NAME" notify others 2>&1) || true
-if [ -n "$others" ]; then
-    printf '%s\n' "$others" >>"$LOG"
-    printf '%s\n' "$others" | grep ' is here: ' || true
-    [ -n "$shown" ] || printf '%s\n' "$others" | by_hand
-fi
-tools=$("$PY" "$CLIENT" mcp --add 2>&1) || true
-printf '%s\n' "$tools" | tee -a "$LOG"
+from=$(($(wc -l <"$LOG") + 1))
+"$IMC" --as "$NAME" setup 2>>"$LOG" | tee -a "$LOG" || true
+tail -n "+$from" "$LOG" | by_hand
 
 # 5. Self-test: the test address must be known here (the nodes have synced), then one mail to it.
 [ -z "$START" ] || TEST=0   # nobody to mail yet

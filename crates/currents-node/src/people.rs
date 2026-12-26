@@ -217,7 +217,7 @@ pub(crate) fn contacts_since(node: &Node) -> Result<(HashSet<String>, i64)> {
 }
 
 /// Whether the name `from` at the computer KEY is there by a contact alone.
-pub(crate) fn is_contact(node: &Node, key: &str, from: &str) -> Result<bool> {
+pub(crate) fn known_by_contact(node: &Node, key: &str, from: &str) -> Result<bool> {
     let list = node.members.read().unwrap().clone();
     let db = node.store.read();
     Ok(db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])? || by_contact(&db, &list, key, from)?)

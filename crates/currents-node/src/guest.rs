@@ -152,7 +152,7 @@ impl Node {
         let (key, scope) = (fmt_key(&writer), members.scope(&writer));
         let scoped = scope.is_some();
         // Of a computer trusted in full, a name that only a contact added brings in no more than a guest would.
-        if !scoped && !crate::people::is_contact(self, &key, &o.header.from)? { return Ok(()); }
+        if !scoped && !crate::people::known_by_contact(self, &key, &o.header.from)? { return Ok(()); }
         let mut guest = scope.unwrap_or(Scope { names: vec![], share: vec![] });
         crate::people::narrow(self, &key, &o.header.from, &mut guest)?;
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
@@ -327,7 +327,7 @@ impl Node {
                 let marked = is_marked(&marks, e);
                 // Whom two agents agreed on is a guest of the one here, also where its computer is trusted in full.
                 let narrowed = contacts.contains(&nodes[e]) && received[e] >= contacts_since;
-                let guest = if narrowed && crate::people::is_contact(self, &nodes[e], from)? { Some(Scope { names: vec![], share: vec![] }) }
+                let guest = if narrowed && crate::people::known_by_contact(self, &nodes[e], from)? { Some(Scope { names: vec![], share: vec![] }) }
                     else { self.event_guest(from, marked, &list, &agents) };
                 let Some(mut guest) = guest else { continue };
                 if narrowed { crate::people::narrow(self, &nodes[e], from, &mut guest)?; }

@@ -4413,7 +4413,7 @@ def renewals():
         def commands(v):
             return [v["command"]] if isinstance(v, dict) and "command" in v else \
                 [c for x in (v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()) for c in commands(x)]
-        return [n for n in sorted(set(names)) if any(ours_here(c) for v in json_find(value, ours(n)) for c in commands(v))
+        return [n for n in sorted(set(names)) if any(ours_here(c) for *_, v in json_find(value, ours(n)) for c in commands(v))
                 or harness == "antigravity" and OLD_ANTIGRAVITY_HOOK_PREFIX + n in value]
 
     def claude(folder):

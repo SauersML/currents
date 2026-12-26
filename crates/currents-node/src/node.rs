@@ -2374,7 +2374,9 @@ impl Node {
         extra.hide = screened.hide;
         if screened.gone { files = "[]".into(); }
         let text = (!screened.gone).then_some(o.body.text.as_str());
-        self.store.fill_opened(&env.id, Read { header: h, v, ck: &o.ck }, readers.as_deref(), text, &files, &extra)
+        self.store.fill_opened(&env.id, Read { header: h, v, ck: &o.ck }, readers.as_deref(), text, &files, &extra)?;
+        self.settle_reactions(&env.id);
+        Ok(())
     }
 
     /// What sync serves peers (`store::Served`): with relay_days, envelopes past it only if this node wrote them.
@@ -2513,6 +2515,7 @@ impl Node {
             let _ = self.store.seen(&h.from, &v.sender_sub, env.ts_ms());
         }
         self.take_bookkeeping(&row, &meta, &env.node);
+        self.settle_reactions(&env.id);
         self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
         let row = Arc::new(row);
         let _ = self.events.send(row.id);

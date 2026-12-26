@@ -140,6 +140,30 @@ def program_that_does_not_run(net):
     check("an invite that is none is still called so", rc == 1 and "Copy the whole invite" in out, out)
 
 
+def ctrl_c(net):
+    """While the program still loads, and while the node is started again."""
+    if os.name == "nt":
+        return
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # a job in the background may have it left out, and what it starts would, too
+    slow = "import time\nclass Slow:\n    def find_spec(self, name, *_):\n        if name == 'uuid': print('loading', flush=True); time.sleep(20)\nsys.meta_path.insert(0, Slow())"
+    p = subprocess.Popen([sys.executable, "-c", "import sys, runpy\n%s\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')" % slow, net.currents, "whoami"],
+                         env=net.env("a"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p.stdout.readline()
+    p.send_signal(signal.SIGINT)
+    said = p.communicate(timeout=30)[1]
+    check("Ctrl-C while it loads: no Python error", p.returncode in (130, -signal.SIGINT) and not said, "%s %s" % (p.returncode, said[-300:]))
+    rc, out = patched(net, "a", "import time\nwas = time.sleep\ndef stop(*_): raise KeyboardInterrupt\ntime.sleep = stop", "wait", "--timeout", "5")
+    check("Ctrl-C later says nothing", rc in (3, 130) and "Traceback" not in out, "%s %s" % (rc, out))
+    config, empty = os.path.join(net.work, "a.json"), os.path.join(net.work, "empty")
+    os.makedirs(empty)
+    rc, out = net.client("a", "restart", "--config", config, PATH=empty + ":/bin:/usr/bin")
+    check("a restart that finds no program to start stops nothing", rc == 1 and "not on PATH" in out and net.client("a", "whoami")[0] == 0, out)
+    rc, out = patched(net, "a", "was = os.kill\ndef stop(*a): was(*a); raise KeyboardInterrupt\nos.kill = stop", "restart", "--config", config, "--bin", net.nodes["a"].bin)
+    check("Ctrl-C in a restart: that the node may be off, and what starts it", rc == 130 and "restart --config " in out, "%s %s" % (rc, out))
+    net.nodes["a"].stop()
+    net.start("a")
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -153,6 +177,7 @@ def main():
         in_a_sandbox(net)
         another_program_there(net, a.bin)
         program_that_does_not_run(net)
+        ctrl_c(net)
     finally:
         net.stop()
     report(work)

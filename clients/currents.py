@@ -30,6 +30,13 @@ if __name__ == "__main__" and os.environ.get("PYTHONPATH"):
     except OSError:  # the current folder is gone
         pass
 
+if __name__ == "__main__":
+    # Ctrl-C while the rest is loaded ends this as it ends any program, without a Python error; main takes over from there.
+    import signal
+    _ours = signal.getsignal(signal.SIGINT) is signal.default_int_handler  # not where nohup or a script's & leaves it out
+    if _ours:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+
 import argparse
 import base64
 import contextlib
@@ -4221,6 +4228,14 @@ def cmd_restart(a):
         held = re.search(r"(\d+)", _quiet("systemctl", "--user", "show", "-p", "MainPID", "--value", service).stdout)
         by = lambda: _quiet("systemctl", "--user", "restart", service).returncode == 0
 
+    kept = login_file(config)[1] if os.name == "nt" else {}
+
+    def program():
+        exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
+        run_exe(exe, "--version")
+        return exe
+    exe = None if by else program()  # while the node still runs: one that can't be started again isn't stopped
+
     def stop(which):
         for p in which:
             signal_node(p, before[p], signal.SIGTERM)
@@ -4247,8 +4262,7 @@ def cmd_restart(a):
         if not gone(15):
             raise Fail("the node did not stop; try this again in a minute")
         store_free(config, 15)  # if it isn't, the new node says who has it
-        kept = login_file(config)[1] if os.name == "nt" else {}
-        exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
+        exe = exe or program()
         started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
     while not (gone(0) and node_up(5)):
@@ -12952,6 +12966,9 @@ def main():
             sys.stderr.write("currents: what works on this computer and what doesn't, with what helps: currents check\n")
         sys.exit(1)
     except KeyboardInterrupt:
+        if a.cmd == "restart":
+            sys.stderr.write("currents: cut off, and the node may be stopped now. This starts it: %s\n" % as_typed(
+                "currents", "restart", *(["--config", a.config] if a.config else [])))
         sys.exit(130)
 
 
@@ -12971,6 +12988,12 @@ def reader_gone():
 
 if __name__ == "__main__":
     try:
+        if _ours:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
         main()
+    except KeyboardInterrupt:
+        sys.exit(130)
     finally:
+        if _ours:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
         reader_gone()

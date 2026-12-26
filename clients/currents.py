@@ -64,7 +64,7 @@ def home_folder():
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.expanduser(env_var("DIR") or home_folder())
 UA = "currents.py/2"
-VERSION = "0.5.7"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.8"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -3694,6 +3694,12 @@ def cmd_forget(a):
                     return True
             except OSError:
                 return True
+        if os.name == "nt":  # one that hangs refuses, too, once more connections wait than it has room for: so can the port be had?
+            with socket.socket() as s:
+                try:
+                    s.bind((where.hostname, where.port or 80))
+                except OSError:
+                    return True
         return mine and bool(node_processes(config))
     # One that was stopped a moment ago may still be closing. One that answers isn't.
     until = time.monotonic() + FORGET_WAIT

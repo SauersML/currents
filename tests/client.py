@@ -2,6 +2,7 @@
 """currents.py with no node: PASETO vectors, identity files, send notes, the node proof, show() framing, watch
 reconnects. Run: python3 tests/client.py"""
 import alone  # noqa: F401 - first: a home folder of its own
+from in_time import in_time
 import importlib.util
 import base64
 import contextlib
@@ -1072,12 +1073,12 @@ def current_wake():
     threading.Timer(0.5, lambda: im.waiter_slot("alice", "quick")).start()
     t0 = time.time()
     assert im.notify_wait(ident, sup, time.time() + 60) is None
-    assert time.time() - t0 < 3, "a replaced waiter ended after %.1f s" % (time.time() - t0)
+    assert in_time(time.time() - t0, 3, wrong=50), "a replaced waiter ended after %.1f s" % (time.time() - t0)
     stop = threading.Event()
     threading.Timer(0.5, stop.set).start()
     t0 = time.time()
     assert im.notify_wait(ident, lambda: False, time.time() + 60, stop=stop) is None
-    assert time.time() - t0 < 3, "a stopped waiter (stream) ended after %.1f s" % (time.time() - t0)
+    assert in_time(time.time() - t0, 3, wrong=50), "a stopped waiter (stream) ended after %.1f s" % (time.time() - t0)
 
     def down(ident, after, timeout):
         raise ConnectionRefusedError("node down")
@@ -1882,7 +1883,7 @@ def pi():
         except subprocess.TimeoutExpired:
             rc = None
         took = time.time() - start
-        assert rc == 0 and took < 2 and not os.path.exists(slot), (rc, took)
+        assert rc == 0 and in_time(took, 2, wrong=5) and not os.path.exists(slot), (rc, took)
         a = bridge()
         assert line(a) == {"type": "state", "state": "owner"}
 
@@ -1981,7 +1982,7 @@ def downloads():
         page = f.read()
     with open(os.path.join(src, "node.rs"), encoding="utf-8") as f:
         assert 'const SAVED_AS: &str = "%s";' % im.SAVED_AS in f.read()
-    assert "const SAVED_AS = '%s';" % im.SAVED_AS in page and re.findall(r"\.download = ([^;]*);", page) == ["savedName(stem, name)"]
+    assert "const SAVED_AS = '%s';" % im.SAVED_AS in page and re.findall(r"\.download = ([^;]*);", page) == ["savedName(g.stem || 'file', g.name || 'file')"]
     node = shutil.which("node")
     if node:
         js = page[page.index("const SAVED_AS"):page.index("function fileNode")]
@@ -2119,6 +2120,19 @@ os.kill(os.getppid(), 0)
 print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True, start_new_session=os.name != "nt")
     assert (said.returncode, said.stdout.split()) == (0, ["still", "here"]), said
     print("ok: a suite's signal reaches one process")
+
+
+def limits_allow_for_the_machine():
+    # A machine where a client starts in 2 s: 5 s may become 11 s, but never what a fault would take.
+    import in_time as limits
+    start, limits.client_start = limits.client_start, lambda: 2.0
+    try:
+        got = [in_time(4, 5, wrong=18), in_time(9, 5, wrong=18), in_time(12, 5, wrong=18), in_time(9, 5, wrong=8), limits.within(8, starts=2)]
+    finally:
+        limits.client_start = start
+    assert got == [True, True, False, False, 20.0], got
+    assert 0 < limits.client_start() < 120
+    print("ok: a limit allows for a slow machine, and for no fault")
 
 
 def every_command_in_help():
@@ -2674,7 +2688,7 @@ def restarting():
             held.bind(("127.0.0.1", port))
             im.REFUSED_WAIT = 0
             said, took = fails()
-            assert "cannot reach" in said and "may be restarting" in said and took < 5, (said, took)
+            assert "cannot reach" in said and "may be restarting" in said and in_time(took, 5, wrong=15), (said, took)
         # Silence as on macOS, on every system: a command waits and sends once, and a hook's requests in a row are soon over.
         create, opens = socket.create_connection, time.monotonic() + 3
 
@@ -2689,7 +2703,7 @@ def restarting():
         try:
             socket.create_connection, im.REFUSED_WAIT = silence, 30
             assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == n + 1, posts
-            assert time.monotonic() - opens < 3
+            assert in_time(time.monotonic() - opens, 3, wrong=20)
             im.REFUSED_WAIT, opens, t = 0, time.monotonic() + 60, time.monotonic()
             for _ in range(5):
                 assert "no answer to a connection" in fails()[0]
@@ -3374,6 +3388,7 @@ if __name__ == "__main__":
     quiet_commands()
     one_key_for_a_name()
     one_process_only()
+    limits_allow_for_the_machine()
     every_command_in_help()
     current_wake()
     antigravity()

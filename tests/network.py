@@ -172,7 +172,7 @@ def main():
         events = []
         reader = threading.Thread(target=stream_until_closed, args=(api["mac"], token, events), daemon=True)
         reader.start()
-        wait_for(lambda: events, timeout=5)
+        wait_for(lambda: events, timeout=30)
         check("idle stream open", events and events[0][1] == 200, str(events[:1]))
         # Edit just after one of the mac's dials to the ghost has given up: the next one is then under way, hung, and
         # the reload must not wait for it. "Promptly" is an order of events, not a time: the stream ends before that

@@ -200,6 +200,8 @@ def main():
         check("version, clock and disk", rows["program"]["state"] == rows["clock"]["state"] == "good" and im.VERSION in rows["program"]["says"], str(rows))
 
         # A join that is refused leaves a node behind, and perhaps a key: that is not joined.
+        # Another invite stays open meanwhile: without any, moss's node closes its network, and nobody would be there to refuse.
+        invite("clover")
         spent = invite("biscuit")
         rc, out = cl("a", "invite", "revoke", "biscuit")
         check("the invite is cancelled", rc == 0, out)
@@ -207,6 +209,7 @@ def main():
         check("the join is refused, and the error names check before its last line", rc == 1 and "helps: currents check" in out
               and "currents check" not in out.splitlines()[-1], out)
         said("not joined, only set up", "b", "joined", "nobody let it in", im.JOIN_AGAIN)
+        check("the other invite is cancelled, too", cl("a", "invite", "revoke", "clover")[0] == 0)
         cl("b", "whoami")
         check("a key was made there", os.path.exists(path("b", "mail", "identities", "biscuit.json")))
         said("not joined, only a key", "b", "joined", "nobody let it in", im.JOIN_AGAIN)

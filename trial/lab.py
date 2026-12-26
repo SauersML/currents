@@ -251,6 +251,7 @@ if MODE == "real":
         try: RELAYS += [x for x in socket.gethostbyname_ex(n)[2] if x not in RELAYS]
         except OSError: say("no address:", n)
     say("relays", RELAYS)
+if MODE == "lab":
     # A second relay, farther away, for what happens when one is off.
     netns("relay2"); at2 = public("relay2"); sh("ip netns exec relay2 tc qdisc add dev wan root netem delay 60ms")
     sh("cd %s && openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key2.pem -out req2.pem -subj /CN=relay2 2>/dev/null && printf 'subjectAltName=IP:%s\nbasicConstraints=CA:FALSE\n' > ext2 && "

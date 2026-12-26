@@ -96,6 +96,6 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then "$py" tests/signed_install.py --strange dist "$TAG" --pwsh || rc=$?; fi
           exit "$rc"
       # With a stand-in agy.exe, agy.cmd and codex.cmd, and locks that another process holds. The tag's own build has run it, too.
-      - name: The signed client wakes agy and codex on Windows
+      - name: What agy and codex get on Windows
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: python tests/agy_program.py --currents dist/currents.py

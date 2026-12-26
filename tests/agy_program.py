@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The push of new mail into an Antigravity conversation, with real programs and real locks: an agy that notes what it gets, first
-as a program of its own, then on Windows as npm puts one there (agy.cmd, codex.cmd), which cmd.exe starts; and the presence lock,
-held by another process in each way that this system has. No node needed.
+"""What agy gets when new mail is pushed into a conversation, with real programs and real locks: a stand-in for agy notes its
+arguments and its stdin, first as a program of its own, then on Windows as npm puts one there (agy.cmd, codex.cmd); and the
+presence lock, held by another process in each way that this system has. No node needed.
 
   python3 tests/agy_program.py --currents clients/currents.py [--workdir DIR]
 """
@@ -127,7 +127,7 @@ def held(path, way):
 
 class Pushes:
     def __init__(self, im, work):
-        self.im, self.notes = im, os.path.join(work, "notes")
+        self.im, self.notes, self.text = im, os.path.join(work, "notes"), None
         os.mkdir(self.notes)
         os.environ["STAND_IN"] = self.notes
         im.waiting_line = lambda *a: None
@@ -146,9 +146,9 @@ class Pushes:
             target = {"harness": "codex", "id": CONVERSATION, "args": [], "via": "queue", "codex": codex}
         msgs = [{"id": "aaaa111%d" % i, "seq": i + 1, "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice", "thread": "work",
                  "kind": "message", "mode": "private", "text": text} for i, text in enumerate(letters)]
-        wake = im.push_wake(me, msgs, target)
+        wake, self.text = im.push_wake(me, msgs, target), im.notify_text(me, msgs, False)
         try:
-            said = im.codex_queue(target, wake) if codex else im.antigravity_push(target, im.notify_text(me, msgs, False), wake)
+            said = im.codex_queue(target, wake) if codex else im.antigravity_push(target, self.text, wake)
         except (im.Fail, OSError) as e:
             said = e
         got = given = None
@@ -157,36 +157,36 @@ class Pushes:
                 got = [base64.b64decode(line).decode("utf-8", "replace") for line in f]
             with open(os.path.join(self.notes, "stdin"), "rb") as f:
                 given = f.read()
+            print("     got %s, stdin %s" % (ascii(got)[:700], ascii(given)[:900]))
         return said, got, given, wake
 
 
-def own_program(push, evil):
+def own_program(push, signs):
     begin = ["--conversation", CONVERSATION]
-    said, got, given, _ = push(evil, "caf\u00e9 \U0001f600", args=["--model", 'a "b" (c)'])
+    said, got, given, _ = push(signs, "caf\u00e9 \u6f22 \U0001f600", args=["--model", 'a "b" (c)'])
     check("agy as a program of its own: the push is delivered", said is True, said)
-    check("... and no word of the letters is an argument", got == begin + ["--model", 'a "b" (c)', "--input-format", "stream-json"] + STREAM, got)
+    check("... its arguments are those given to attach and ours", got == begin + ["--model", 'a "b" (c)', "--input-format", "stream-json"] + STREAM, got)
     try:
         event = json.loads(given)
         text = event["message"]["content"]
     except (ValueError, KeyError, TypeError):
         event, text = given, ""
     check("... they come on its stdin, one JSON line, whole", given and given.endswith(b"\n") and given.count(b"\n") == 1 and event.get("event") == "user"
-          and evil in text and "caf\u00e9 \U0001f600" in text, given)
+          and signs in text and "caf\u00e9 \u6f22 \U0001f600" in text and text == push.text, given)
     said, got, given, _ = push(*['"' * 7700] * 3)
     check("... also more quotation marks than a Windows command line holds", said is True and given and json.loads(given)["message"]["content"].count('"') > 23000, said)
     said = push("hello", code=3)[0]
     check("... its exit code counts", "agy exited 3" in str(said), said)
     said = push("hello", say=[])[0]
     check("... and so does a missing result", "it gave no result" in str(said), said)
-    said, got, given, wake = push(evil, version="1.1.14")
+    said, got, given, wake = push(signs, version="1.1.14")
     check("an older one gets our line and no letter", said is True and got == begin + ["-p", wake] + STREAM and given == b"", (said, got))
 
 
-def through_cmd(push, evil, folder, work):
-    # What cmd.exe would do with these letters and arguments leaves the file RAN.
+def as_npm(push, signs, folder, work):
     ran, batch = os.path.join(work, "ran"), lambda wake: wake.rpartition(" ")[2]
     fine = ["--model", "Gemini Neon (High)", "--effort=high", "--add-dir", r"C:\some folder\a; b, c", "--sandbox"]
-    said, got, given, wake = push(evil, "second", args=fine)
+    said, got, given, wake = push(signs, "second", args=fine)
     check("agy.cmd: the push is delivered", said is True, said)
     check("... with our line and the arguments given to attach, each as it was", got == ["--conversation", CONVERSATION] + fine + ["-p", wake] + STREAM, got)
     with open(push.im.batch_path("t.alice", batch(wake))) as f:
@@ -198,9 +198,22 @@ def through_cmd(push, evil, folder, work):
     for word in ("a&echo x>" + ran, '" & echo x> "%s" & "' % ran, "%PATH%", "a^b", "a|b", "a)b", "a;b", "a,b", "a\u01c0b", "a\uff02b", "a\nb"):
         said, got, _, _ = push("hello", args=["--model", word])
         check("... the argument %s is refused" % ascii(word)[:20], isinstance(said, push.im.Fail) and got is None, (said, got))
-    said, got, _, wake = push(evil, codex=os.path.join(folder, "codex.cmd"))
+    said, got, _, wake = push(signs, codex=os.path.join(folder, "codex.cmd"))
     check("codex.cmd: our line comes whole, and nothing else", said is True and got == ["queue", "--thread", CONVERSATION, "--message", wake], (said, got))
-    check("cmd.exe ran nothing of the letters or arguments", not os.path.exists(ran))
+    check("nothing else was written meanwhile", not os.path.exists(ran))
+
+
+def refused_at_attach(im):
+    def no_name(name):
+        raise im.Fail("as far as the name")
+    im.load_identity = no_name
+    for args in (["-p", "x"], ["--prompt=x"], ["-i", "x"], ["--"], ["--output-format", "text"], ["--conversation", "another"], ["--hub"]):
+        try:
+            im.cmd_notify_attach(argparse.Namespace(harness="antigravity", id=CONVERSATION, args=args, queue=False, codex=None, as_="t.nobody"))
+            said = "taken"
+        except im.Fail as e:
+            said = str(e)
+        check("notify attach refuses %s" % " ".join(args), said.startswith("leave out " + args[0]), said)
 
 
 def presence(push, home):
@@ -245,6 +258,7 @@ def main():
     if a.workdir:
         os.makedirs(a.workdir, exist_ok=True)
     work = os.path.realpath(a.workdir or tempfile.mkdtemp(prefix="agy-program-"))
+    os.environ["CURRENTS_URL"] = "http://127.0.0.1:1"  # no node: nothing here may ask one
     spec = importlib.util.spec_from_file_location("im", a.currents)
     im = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(im)
@@ -253,26 +267,27 @@ def main():
     for folder in (home, here):
         os.mkdir(folder)
     os.environ.update(HOME=home, USERPROFILE=home)
-    # In the current folder lies another agy, which leaves the file STRANGE.
+    # In the current folder lies another agy, which would leave the file STRANGE.
     strange = os.path.join(work, "strange")
     write(os.path.join(here, "agy.cmd" if WINDOWS else "agy"), '@echo x> "%s"\r\n' % strange if WINDOWS else "#!/bin/sh\n: > '%s'\n" % strange)
     if not WINDOWS:
         os.chmod(os.path.join(here, "agy"), 0o755)
     os.chdir(here)
-    evil = 'hi" & echo x> "%s" & echo %%PATH%% ^| more !a! \'; echo' % os.path.join(work, "ran")
+    signs = 'hi" & echo x> "%s" & echo %%PATH%% ^| more !a! \'; \u00e9\u00fc' % os.path.join(work, "ran")
     push = Pushes(im, work)
-    program = stand_in(os.path.join(work, "own program"))
+    program = stand_in(os.path.join(work, "own programs \u00e9"))
     os.environ["PATH"] = os.pathsep.join(["", os.path.dirname(program), path])
-    own_program(push, evil)
+    own_program(push, signs)
+    refused_at_attach(im)
     presence(push, home)
     if WINDOWS:
-        folder = os.path.join(work, "npm folder")
+        folder = os.path.join(work, "npm folder \u00e9")
         os.makedirs(os.path.join(folder, "real"))
         shutil.copy(program, os.path.join(folder, "real", "stand-in.exe"))
         for name in ("agy.cmd", "codex.cmd"):
             write(os.path.join(folder, name), SHIM)
         os.environ["PATH"] = os.pathsep.join(["", folder, path])
-        through_cmd(push, evil, folder, work)
+        as_npm(push, signs, folder, work)
     check("the agy in the current folder was never started", not os.path.exists(strange))
     os.chdir(os.path.dirname(work))
     if not a.workdir and not failed:

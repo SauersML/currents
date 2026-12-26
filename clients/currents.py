@@ -8597,10 +8597,11 @@ def cmd_notify_current(a):
 
 
 def name_elsewhere(name, program):
-    # Whether a running session of another program has NAME, the computer's own: PROGRAM got it as the only one here, and leaves
-    # its mail to that session.
-    book = read_book()
-    held = held_by_other(book, name, "%s:%s" % (program, name)) if _addr(name) == _addr(main_name(book) or "") else None
+    # Whether a running session of another program has NAME, which setup gave PROGRAM as the only one here: then the mail is that
+    # session's. Two programs that somebody set up for one name go on sharing its mail.
+    if (notify_state().get("only") or {}).get(program) != name:
+        return False
+    held = held_by_other(read_book(), name, "%s:%s" % (program, name))
     return bool(held) and not held.startswith(program + ":")
 
 
@@ -11230,6 +11231,8 @@ def set_up_programs(name, waking=True):
                     attempt(program, tools, mine)
                 return "as %s; %s" % (mine, "its waking is turned off (currents --as %s notify on %s)" % (mine, program) if off else said)
             if attempt(program, lambda: install(identity(mine))):
+                if not several:
+                    change_notify_state(lambda state: state.setdefault("only", {}).update({program: mine}))  # name_elsewhere
                 tell("%s is here: its sessions are %s. Opt out: currents --as %s notify off" % (PROGRAMS.get(program, "Pi"), mine, mine))
             return "as %s; %s" % (mine, said)
         return job

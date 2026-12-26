@@ -3125,6 +3125,45 @@ mod tests {
         Ok(())
     }
 
+    /// A join waits for its turn, and meanwhile its invite is cancelled: what counts is the invite when the turn comes. And
+    /// whoever was put out does not come back with the reply that let it in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_that_waited_is_judged_when_its_turn_comes() -> Result<()> {
+        let a = Arc::new(invites::node_on(currents_core::random_bytes(), &["alice"]));
+        let ep = local_endpoint(Some(&a.seed)).await?;
+        let proto = JoinProto::new(a.clone());
+        let router = Router::builder(ep.clone()).accept(JOIN_ALPN, proto.clone()).spawn();
+        let to = entry(&a.seed, &ep);
+        async fn ask(j: Arc<Node>, to: NodeEntry, reply: String) -> serde_json::Value {
+            match dial_join(&j, &to, &reply, Duration::from_secs(5), Duration::from_secs(40)).await { Outcome::Answered(v) => v, _ => panic!("no answer") }
+        }
+
+        let (moss, reply) = newcomer(&a, "moss").await?;
+        let turn = proto.turn.clone().acquire_owned().await?;
+        let waits = tokio::spawn(ask(moss, to.clone(), reply));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while proto.waiting.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await?;
+        a.store.conn().execute("UPDATE join_invites SET revoked_ms = ?1, exp = ?1", [currents_core::now_millis()])?;
+        drop(turn);
+        let v = waits.await?;
+        assert!(v["ok"] != true && v["error"].is_string(), "{v}");
+        assert_eq!(a.members.read().unwrap().nodes.len(), 1);
+
+        let (fern, reply) = newcomer(&a, "fern").await?;
+        assert_eq!(ask(fern.clone(), to.clone(), reply.clone()).await["ok"], true);
+        assert_eq!(a.members.read().unwrap().nodes.len(), 2);
+        tokio::task::block_in_place(|| crate::invite::edit_trust(&a, |list, me, _| {
+            list.nodes.retain(|n| n.key == me);
+            list.scoped.clear();
+            Ok(())
+        })).map_err(|e| anyhow::anyhow!(e.message))?;
+        ask(fern, to, reply).await;
+        assert_eq!(a.members.read().unwrap().nodes.len(), 1, "an old reply lets nobody in again");
+        router.shutdown().await?;
+        Ok(())
+    }
+
     /// Strangers with new keys hold every place they can get and say nothing. Somebody who asks something still gets an answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn silent_strangers_keep_nobody_from_the_people_protocol() -> Result<()> {

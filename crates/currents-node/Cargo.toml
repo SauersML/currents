@@ -20,6 +20,8 @@ hyper-util = { version = "0.1", features = ["tokio", "service"] }
 futures = "0.3"
 iroh = { version = "1", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier"] }
 iroh-gossip = { version = "=0.102.0", default-features = false, features = ["net"] }
+# One connection of `currents check` to a relay; same version as iroh's.
+iroh-relay = { version = "1", default-features = false, features = ["tls-aws-lc-rs"] }
 # The TLS handshake data type (negotiated key exchange group) of iroh's QUIC connections; same version as iroh's.
 noq-proto = { version = "1.4", default-features = false, features = ["rustls"] }
 # aws-lc-rs: the hybrid X25519MLKEM768 key exchange (ring has no ML-KEM).

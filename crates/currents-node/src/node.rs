@@ -1814,6 +1814,35 @@ impl Node {
             isn't known here: {}. What helps: 0.5.9 or later there, or a new current without {who}", older.join(", ")) }))
     }
 
+    /// Who of `names` is in a current only by a change that other computers don't take yet, as it is dated too far ahead, and why.
+    fn get_it_later(&self, current: &str, names: &[String]) -> Result<Vec<(String, String)>, ApiError> {
+        use currents_core::current::{fold_until, Folded, Meta};
+        let steps = self.store.event_steps(current)?;
+        let taken = ts_from_millis(now_millis() + currents_core::envelope::FUTURE_SKEW_MS);
+        let mut later: Vec<&str> = steps.iter().map(|r| r.1.as_str()).filter(|ts| *ts > taken.as_str()).collect();
+        if later.is_empty() { return Ok(vec![]) }
+        later.sort();
+        later.dedup();
+        // One date for each change is enough to look at; a clock that ran far ahead for long leaves no more than these.
+        later.truncate(100);
+        let metas: Vec<_> = steps.iter().filter_map(|r| Some((r, Meta::parse(&r.3).ok()?))).collect();
+        let mut events: Vec<Folded> = metas.iter().filter_map(|(r, m)| Some(Folded { id: &r.0, ts: &r.1, from: &r.2, event: m.event.as_ref()?, known: None, after: &[] })).collect();
+        let (me, agents) = (self.me(), self.agents());
+        let mut away: Vec<&String> = names.iter().filter(|n| currents_core::members::named(&agents, n).any(|a| !(a.homes.is_empty() || a.homes.contains(&me)))).collect();
+        let mut out = Vec::new();
+        for until in std::iter::once(taken.as_str()).chain(later) {
+            let state = fold_until(current, &mut events, Some(until));
+            let there = |n: &str| state.created && state.is_member(n);
+            if until != taken {
+                let from = currents_core::parse_ts(until).map_or(until.to_string(), |t| ts_from_millis(t - currents_core::envelope::FUTURE_SKEW_MS));
+                out.extend(away.iter().filter(|n| there(n)).map(|n| (n.to_string(), format!("others get this current with {n} in it only from {from} on, \
+                    because this computer's clock was ahead when that was written. What helps: make a new current"))));
+            }
+            away.retain(|n| !there(n));
+        }
+        Ok(out)
+    }
+
     /// The fields of a creator's removal in a private current, and of whoever leaves one, with the adds and topics that this node
     /// has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
     fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
@@ -2009,6 +2038,10 @@ impl Node {
             }
         }
         posted.reaches = self.current_reaches(current, who);
+        for (name, why) in self.get_it_later(current, &posted.reaches)? {
+            posted.no_way.retain(|(n, _)| *n != name);
+            posted.no_way.push((name, why));
+        }
         Ok(posted)
     }
 
@@ -7635,6 +7668,21 @@ pub(crate) mod tests {
             let r = mac.current_op(&bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
             assert_eq!(r["older"], if says { json!(["dana.lab"]) } else { Value::Null }, "{ahead}: {r}");
             assert_eq!(r["note"].as_str().is_some_and(|n| n.contains("dana can still count as a member") && n.contains("What helps")), says, "{r}");
+        }
+    }
+
+    /// The clock was days ahead when a current was made, or when somebody was added: whoever posts there is told who gets it only
+    /// later, and from when. Nobody is named whose computer has it.
+    #[test]
+    fn a_post_says_who_gets_a_current_only_later() {
+        for (what, later) in [("nothing", vec![]), ("create", vec!["dana", "dana.lab"]), ("add", vec!["dana.lab"])] {
+            let (mac, _pod, bob, _id) = letter_beside();
+            mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+            mac.store.conn().execute("UPDATE messages SET ts = ?1, day = substr(?1, 1, 10) WHERE kind = 'event' AND (meta LIKE '%\"' || ?2 || '\"%' OR (?2 = 'create' AND meta LIKE '%\"add\"%'))",
+                                     [&ts_from_millis(now_millis() + 3 * 86_400_000), what]).unwrap();
+            let p = mac.current_send(&bob, "h.bob/plan", json!({ "text": "tea?" }), None).unwrap();
+            assert_eq!(p.no_way.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), later, "{what}");
+            assert!(p.no_way.iter().all(|w| w.1.contains(&ts_from_millis(now_millis() + 3 * 86_400_000)[..10]) || w.1.contains("clock was ahead")), "{:?}", p.no_way);
         }
     }
 

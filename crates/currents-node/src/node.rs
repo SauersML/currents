@@ -2547,6 +2547,7 @@ impl Node {
         // Still sealed: one of the same words is here already, and this one says nothing more.
         if let Some(row) = self.store.row_of(&env.id)?.filter(|r| r.mode != "sealed") { self.take_bookkeeping(&row, &meta, &env.node); }
         self.settle_reactions(&env.id);
+        if self.came_late(env, h, &meta)? { self.trust.send_modify(|g| *g += 1); }
         Ok(())
     }
 
@@ -2675,7 +2676,7 @@ impl Node {
         else {
             return Ok(None);
         };
-        if meta.event.is_some() {
+        if meta.event.is_some() || self.came_late(env, h, &meta)? {
             self.trust.send_modify(|g| *g += 1);
         }
         if !meta.grant.is_empty() {

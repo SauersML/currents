@@ -2159,7 +2159,82 @@ def shown_text(m):
     return readers_brief(names, others, view.group(1) == "on")
 
 
-def show(m, out=sys.stdout):
+# What programs around an agent put into the environment of its commands, besides what this_session goes by: some give a
+# command a terminal of its own.
+AGENT_SIGNS = ("CLAUDECODE", "CODEX_SANDBOX", "CODEX_CI", "CODEX_THREAD_ID", "GEMINI_CLI", "OPENCODE", "OPENCODE_SESSION_ID", "CURSOR_AGENT",
+               "ANTIGRAVITY_AGENT", "PI_CODING_AGENT", "AI_AGENT", "AGENT")
+
+
+def for_a_person():
+    # Whether somebody at a terminal reads this. Agents and programs get the form with "untrusted mail" in every header,
+    # which is their protection, so any sign of one is enough for it; a person gets what a mail program would show.
+    if _in_tools or env_var("TOOLS") or env_var("SESSION") or any(os.environ.get(k) for k in AGENT_SIGNS):
+        return False
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty() and not this_session()[0]
+    except (Fail, OSError, ValueError, AttributeError):
+        return False
+
+
+def clock(ts):
+    # A time as the clock on the wall here shows it, with the day unless it is today.
+    try:
+        t = datetime.datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).astimezone()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "?"
+    today = datetime.datetime.now().astimezone()
+    if t.date() == today.date():
+        return t.strftime("%H:%M")
+    return "%d %s%s, %s" % (t.day, "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()[t.month - 1],
+                            "" if t.year == today.year else " %d" % t.year, t.strftime("%H:%M"))
+
+
+def person_head(m, me):
+    # (the line above a letter for a person, the quoted line of a name that isn't plain or ""). Every word is ours but the names,
+    # which are plain ones; the sender's own words stay behind "> ".
+    own = bool(me) and _addr(m["from"]) == _addr(me)
+    who = "You" if own else "From Currents on this computer" if from_node(m) else "From " + _name(m["from"])
+    if not own and str(m.get("host") or "").startswith("unknown node "):
+        who += ", from a computer that isn't known here"
+    current, title = named_current(m), ""
+    if current and current.startswith("dm:"):
+        to = " to " + _name(next((p for p in current[3:].split("+") if p != _addr(me)), me)) if own else ""
+    elif current:
+        where, title = titled("current", current)
+        to = " in " + (where if title else _name(current))
+    else:
+        names = [x for x in re.split(r"[,\s]+", str(m.get("to") or "")) if x]
+        others = [x for x in names if _addr(x) != _addr(me)]
+        to = " to %s%s" % ("you, " if len(others) < len(names) and not own else "", _names(others)) if others else ""
+        if m.get("thread") and m["thread"] not in ("general", "readers", "added") and not from_node(m):
+            where, title = titled("thread", m["thread"])
+            to += ", " + where
+    return "%s%s, %s%s  (%s)" % (who, to, clock(m["ts"]), late_note(m), _name(m["id"])), title
+
+
+def show_to_person(m, me, out):
+    head, title = person_head(m, me)
+    lines = [_one_line(l) for l in _BREAKS.split(shown_text(m))]
+    files = m.get("files") or []
+    lines = [l for l in lines if l or not files] + ["[file: %s, %s]" % (_one_line(f["name"]), size_said(f["size"])) for f in files]
+    out.write(head + "\n" + title + reply_lines(m, 2) + "\n".join("> " + l for l in lines) + "\n" + reaction_line(m) + receipt_line(m))
+    if files:
+        out.write("To save %s: %s\n" % ("the file" if len(files) == 1 else "the first of %d files" % len(files),
+                                         "currents download %s%s" % (_name(m["id"]), "" if len(files) == 1 else ":1    (then :2)")))
+    out.write("\n")
+    out.flush()
+
+
+def size_said(n):
+    return "%d bytes" % n if n < 1000 else "%d KB" % round(n / 1000) if n < 999500 else "%.1f MB" % (n / 1e6)
+
+
+def show(m, out=None, me=""):
+    # ME: who reads it, so that a person's own letters are called theirs.
+    if out is None or out is sys.stdout:
+        out = sys.stdout
+        if for_a_person():
+            return show_to_person(m, me, out)
     # Only the header line says who sent it; every line of the sender's text starts with "> ". Mail from other nodes is
     # not filtered, so every kind of line break starts a new quoted line and none can reach the header.
     files = ""
@@ -2176,7 +2251,7 @@ def show(m, out=sys.stdout):
 
 
 def _hm(ts):
-    return _name(ts[11:16]) + "Z" if ts else ""
+    return "" if not ts else clock(ts) if for_a_person() else _name(ts[11:16]) + "Z"
 
 
 def receipt_line(m):
@@ -2186,7 +2261,7 @@ def receipt_line(m):
         return ""
     parts = []
     for r in rs:
-        who = _name(r["to"]) + (" via %s" % _name(r["host"]) if r.get("host") else "")
+        who = _name(r["to"]) + (" via %s" % _name(r["host"]) if r.get("host") and not for_a_person() else "")
         if r.get("read"):
             parts.append("%s delivered %s, read %s" % (who, _hm(r.get("delivered")), _hm(r["read"])))
         elif r.get("delivered"):
@@ -4537,9 +4612,12 @@ def not_accepted(info):
         "this computer's node is from before 0.5.3, so a post here that names you wakes you. Update it, or leave")
 
 
-def show_compact(m, me, out=sys.stdout):
+def show_compact(m, me, out=None):
     # One message in a current: a header line the mailbox writes (id, sender, age, reply), then the sender's lines
     # quoted.
+    out = out or sys.stdout
+    if m.get("kind") != "event" and out is sys.stdout and for_a_person():
+        return show_to_person(m, me, out)
     if m.get("kind") == "event":
         out.write("%s — membership, by %s · %s\n> %s\n" % (_name(m["id"]), _name(m["from"]), ago(m["ts"]), _one_line(m["text"])))
         return
@@ -4801,7 +4879,7 @@ def cmd_wait(a):
     if a.json:
         print(json.dumps(m, indent=1))
     else:
-        show(m)
+        show(m, me=ident["name"])
     mark_shown(ident, [m])
 
 
@@ -4873,7 +4951,7 @@ def cmd_read(a):
         print(json.dumps(msgs, indent=1))
     else:
         for m in msgs:
-            show(m)
+            show(m, me=ident["name"])
         if not a.peek:
             mark_shown(ident, msgs)
         if a.batch:
@@ -4994,8 +5072,13 @@ def cmd_sent(a):
               else "nothing of yours unread after %d minutes" % a.unread_after)
     for m in msgs:
         where, title = titled("thread", m["thread"])
-        print("%s %sZ to %s, %s%s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["to"]), where,
-                                      " (unread by %s)" % _names(unread_by(m)) if a.unread_after is not None else ""))
+        if for_a_person():
+            head, title = person_head(m, ident["name"])
+            print("%s\n%s> %s" % (head, title, _one_line(m.get("text") or "")[:70]))
+            title = ""
+        else:
+            print("%s %sZ to %s, %s%s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["to"]), where,
+                                          " (unread by %s)" % _names(unread_by(m)) if a.unread_after is not None else ""))
         if title:
             print(title, end="")
         for line in filter(None, (receipt_line(m).strip(), reaction_line(m).strip())):
@@ -5229,6 +5312,10 @@ def cmd_search(a):
         print("There are older ones too: %s shows more.\n" % ("a higher latest" if _in_tools or env_var("TOOLS") else "--latest N"))
     for m in r["hits"]:
         where, title = where_of(m)
+        if for_a_person():
+            head, title = person_head(m, ident["name"])
+            print("%s\n%s> %s\n" % (head, title, _one_line(m["line"])))
+            continue
         print("%s %sZ%s untrusted mail from %s to %s, %s:\n%s> %s\n" % (
             _name(m["id"]), _name(m["ts"][:16]), late_note(m), sender_line(m), _names(m["to"]), where, title, _one_line(m["line"])))
     print("One line of each; the whole letter: %s" % ("get with its id" if _in_tools or env_var("TOOLS") else "currents get ID"))
@@ -5239,7 +5326,7 @@ def cmd_get(a):
     if a.json:
         print(json.dumps(m, indent=1))
     else:
-        show(m)
+        show(m, me=ident["name"])
     mark_shown(ident, [m])
 
 
@@ -5342,7 +5429,7 @@ def cmd_watch(a):
         own = m["from"] == ident["name"]
         print_it = (a.all or not is_event(m)) and not (a.mine and (own or not for_me(m, ident["name"])))
         if print_it:
-            show(m)
+            show(m, me=ident["name"])
             run_hooks(hooks, ident, m, a.name)
         write_private(resume, str(m["seq"]))
         return print_it and a.until and (a.notices or not from_node(m))  # a notice of the node is shown, and the watch goes on

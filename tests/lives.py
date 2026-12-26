@@ -624,6 +624,7 @@ class World:
         if status in (200, 201):
             l.update(out="yes", env=r["message"]["env"], reaches={self.im._addr(n) for n in r.get("reaches") or []}, waits=bool(r.get("not_let_in") or r.get("no_way")))
             l["thread"] = r["message"]["thread"]
+            l["besides"] = json.dumps({k: v for k, v in r.items() if k not in ("message", "reaches", "sealed", "repeated")})  # such as who can't have it yet
         elif status == 0 or status and (status < 500 or status == 503):
             l["out"] = "no"
         self.say("  #%d: %s %s" % (l["id"], l["out"], json.dumps(r)[:200] if status not in (200, 201) else "reaches " + ", ".join(sorted(l["reaches"])) + (" (waits)" if l["waits"] else "")))
@@ -974,6 +975,10 @@ class World:
                 return self.say("  %s knows #%d after %.0f s" % (s["who"], s["current"], time.time() - t))
             time.sleep(.5)
         self.say("  %s does not know #%d after %d s: %s" % (s["who"], s["current"], s["secs"], json.dumps(got)[:300]))
+        told = ["#%d" % l["id"] for l in self.letters.values() if c and l["current"] == c["id"] and l["who"] != s["who"] and l["out"] == "yes"
+                and s["who"] in (l["reaches"] or ()) and s["who"] not in l.get("besides", "")]
+        if told:
+            self.say("  UNTRUE: %s, it was said, %s %s, with no word that it comes later" % (", ".join(told), "reach" if len(told) > 1 else "reaches", s["who"]))
 
     def do_cut(self, s):
         if self.shim:

@@ -11,7 +11,8 @@ release on either side; what a creator's older release does is only told, as it 
 
 Whom a post is for is read in the stores: it was sealed to none of fig's keys, and it isn't open on fig's computer though it
 is on the others'. The post from before the removal has to be open for fig, or the look into the stores shows nothing. A current that was made while the clock was far ahead
-comes to the others only when its date is near: that is said for itself, and time goes on until dana can post in it."""
+comes to the others only when its date is near: that is counted for itself, and is wrong only if moss was told that a post
+reaches dana. Time then goes on until dana can post in it."""
 import argparse
 import itertools
 import os
@@ -77,25 +78,28 @@ def main():
             ", then " + {"again": "removed again", "fig": "a new key for fig", "moss": "a new key for moss"}[c["then"]] if c.get("then") else "",
             "".join(", the %s's node is %s" % (k, c[k]) for k in ("creator", "member") if c.get(k)))
     cases = [c for c in cases if a.only in name(c)]
-    failed = dead = 0
+    count = dict.fromkeys(("sealed", "else", "late", "untrue"), 0)
     try:
         for c, r in zip(cases, lives.pool_of(a, [dict(story(**dict(c, ahead=times[c["ahead"]])), plant="case-%d" % i) for i, c in enumerate(cases)], root)):
-            wrong = [t for k, t in r["falls"] if k not in ("a writer isn't told", "out of order", "lists that don't agree")]
-            said = [line[7:].strip()[:150] for line in r["told"] if " remove: " in line]
-            told_only = bool(c.get("creator"))
-            failed += bool(wrong) and not told_only
-            print("%s %s: the removal answers %s; %s" % (
-                "PASS" if not wrong else "told" if told_only else "FAIL", name(c), said, "; ".join(wrong)[:700] or "nothing more is sealed to fig"), flush=True)
-            knows = [line[7:].strip()[:330] for line in r["told"] if " know" in line and " #" in line and " after " in line]
-            unknown = bool(knows) and "does not know" in knows[0]
-            dead += unknown and not told_only
-            print("     %s: %s" % ("dana can't write there" if unknown else "dana is in it", "; then: ".join(knows)), flush=True)
+            falls = [(k, t) for k, t in r["falls"] if k not in ("a writer isn't told", "out of order", "lists that don't agree")]
+            leaks = [t for k, t in falls if k in ("one too many reads it", "said no, and it went out")]
+            wrong = [t for k, t in falls if t not in leaks]
+            told = [line[7:].strip() for line in r["told"]]
+            late, untrue = [t for t in told if " does not know #" in t], [t for t in told if t.startswith("UNTRUE: ")]
+            old = bool(c.get("creator"))  # an older release can't be changed any more
+            for n, found in (("sealed", leaks), ("else", wrong), ("late", late), ("untrue", untrue)):
+                count[n] += bool(found) and not old
+            print("%s %s: the removal answers %s; %s" % ("told" if old else "FAIL" if leaks or wrong else "PASS", name(c), [t[:150] for t in told if " remove: " in t],
+                                                         "; ".join((["SEALED TO FIG"] if leaks else []) + leaks + wrong)[:700] or "nothing more is sealed to fig"), flush=True)
+            if late:
+                print("     %s: the current reached dana late (%s)%s" % ("told" if old or not untrue else "FAIL", late[0][:200], "; " + untrue[0][:200] if untrue else ""), flush=True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
         if a.workdir:
             os.makedirs(a.workdir, exist_ok=True)
-    print("%d stories, %d wrong, %d in which the current doesn't come to dana" % (len(cases), failed, dead))
-    sys.exit(1 if failed or dead else 0)
+    print("%d stories. After a 200 sealed to the one removed: %d. Something else wrong: %d. The current reached a member late: %d, and the writer was told that it reaches them: %d" % (
+        len(cases), count["sealed"], count["else"], count["late"], count["untrue"]))
+    sys.exit(1 if count["sealed"] or count["else"] or count["untrue"] else 0)
 
 
 if __name__ == "__main__":

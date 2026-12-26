@@ -878,7 +878,8 @@ mod tests {
         assert_eq!(beside(r#" { "room": "moss/reef" }  "#), "");
         let keys = json!({ "grant": [{ "env": "a".repeat(64), "ck": currents_core::b64u(&[7u8; 32]) }], "room": "moss/reef" }).to_string();
         assert_eq!(beside(&keys), "\n[the keys of 1 earlier posts]");
-        assert_eq!(beside(r#"{"room":"moss/reef","mentions":["a \" b"]}"#), "\n{\"mentions\":[\"a \\\" b\"]}");
+        assert_eq!(beside(r#"{"room":"moss/reef","ext":{"a":"b \" \\"}}"#), r#"
+{"ext":{"a":"b \" \\"}}"#);
     }
 
     /// The command takes nine seconds. Meanwhile others write, their names are looked after, and letters come in.

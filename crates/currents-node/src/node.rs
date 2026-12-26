@@ -1842,6 +1842,12 @@ impl Node {
     /// What somebody writes in the browser view. An answer to a private letter goes to those who were in it, its sender and
     /// whom it was to, and is private too: that others read the thread changes nothing. `open` with one is refused.
     pub fn page_answer(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool) -> Result<Posted, ApiError> {
+        self.page_answer_with(who, current, text, reply_to, open, &[])
+    }
+
+    /// `page_answer` with files attached: ids from POST /ui/api/files (or /api/files).
+    pub fn page_answer_with(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool, files: &[String])
+        -> Result<Posted, ApiError> {
         let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
         // A post in a private current is private as well, but its answer belongs there (as in `channel_answer`).
         // A letter that only has the name of a DM or a current is shown beside it (`shown_in`), and answered there.
@@ -1855,7 +1861,7 @@ impl Node {
             }
         };
         let Some(o) = letter else {
-            return self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id), "open": open }), None);
+            return self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id), "open": open, "files": files }), None);
         };
         if open {
             return Err(ApiError::new(400, "a reply to private mail must be private too"));
@@ -1870,7 +1876,7 @@ impl Node {
         to.sort();
         to.dedup();
         if to.is_empty() { to.push(me); }
-        self.post(who, &json!({ "to": to.join(","), "thread": o.thread, "text": text, "reply_to": o.env_id }))
+        self.post(who, &json!({ "to": to.join(","), "thread": o.thread, "text": text, "reply_to": o.env_id, "files": files }))
     }
 
     /// POST /api/current-ops {op, ...}: new {name, members, topic, open}, add/remove {current, members}, leave

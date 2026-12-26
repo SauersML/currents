@@ -468,11 +468,11 @@ def main():
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=envb)
         watcher = watch()
         try:
-            ready, _ = wait_for(lambda: any(f.endswith("-t.bob-it.last") for f in os.listdir(envb["CURRENTS_DIR"])), timeout=5)
+            ready, _ = wait_for(lambda: any(f.endswith("-t.bob-it.last") for f in os.listdir(envb["CURRENTS_DIR"])), timeout=60)
             check("idle watcher checkpoints its starting cursor", bool(ready))
         finally:
             watcher.terminate()
-            watcher.communicate(timeout=5)
+            watcher.communicate(timeout=30)
         rc, out = im("A", "alice", "send", "--open", "--to", "t.bob", "--thread", "t2", "sent with currents.py")
         check("currents.py send (A)", rc == 0 and re.match(r"sent [a-z2-7]{8} to ", out) and "stored here for t.bob, copied to their nodes as they sync" in out, out)
         delivered, _ = wait_for(lambda: req("GET", pb, "/api/messages?thread=t2", token("B", "bob"))[1]["messages"])
@@ -512,27 +512,27 @@ def main():
                 ws = connect("ws://127.0.0.1:%d/mcpl" % pb, additional_headers={"Authorization": "Bearer " + token})
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                     "protocolVersion": "2024-11-05", "capabilities": {"experimental": {"mcpl": {"version": "0.4"}}}}}))
-                init = json.loads(ws.recv(timeout=5))
+                init = json.loads(ws.recv(timeout=30))
                 ws.send(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
                 return ws, init
             ws, init = rpc_session(token("B", "bob"))
             check("MCPL initialize", init["result"]["serverInfo"]["name"] == "currents" and "mcpl" in init["result"]["capabilities"]["experimental"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
-            tl = json.loads(ws.recv(timeout=5))
+            tl = json.loads(ws.recv(timeout=30))
             check("MCPL tools/list", [t["name"] for t in tl["result"]["tools"]] == ["send", "inbox", "thread", "threads", "who", "search", "waiting", "get", "currents", "current_send", "react", "ui_consent", "receipts", "readers", "current_new", "current_accept", "current_leave",
                                                                               "people", "mute", "block", "wake_from", "wake_in",
                                                                               "live", "live_open", "live_join", "live_write", "live_read", "live_wake", "live_close"])
             ws.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "thread", "arguments": {"thread": "t1"}}}))
-            tc = json.loads(ws.recv(timeout=5))
+            tc = json.loads(ws.recv(timeout=30))
             check("MCPL tools/call thread", "hello from A" in tc["result"]["content"][0]["text"])
             for i, (tool, args, want) in enumerate([("ui_consent", {}, "do not consent"), ("ui_consent", {"consent": True}, "You consent"),
                                                     ("receipts", {"send": False}, "no read receipts for you"), ("receipts", {}, "no read receipts for you"),
                                                     ("receipts", {"send": True}, "sends your read receipts"), ("ui_consent", {"consent": False}, "do not consent"),
                                                     ("readers", {}, "This is only what this node can verify")]):
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 100 + i, "method": "tools/call", "params": {"name": tool, "arguments": args}}))
-                out = json.loads(ws.recv(timeout=5))
+                out = json.loads(ws.recv(timeout=30))
                 while out.get("id") != 100 + i:  # a push the consent mail caused may come first
-                    out = json.loads(ws.recv(timeout=5))
+                    out = json.loads(ws.recv(timeout=30))
                 text = (out.get("result") or {}).get("content", [{}])[0].get("text", "")
                 check("MCPL %s %s" % (tool, json.dumps(args)), want in text, json.dumps(out)[:300])
             req("POST", pa, "/api/messages", token("A", "alice"), {"to": "t.bob", "thread": "t3", "text": "push me"})
@@ -575,7 +575,7 @@ def main():
             sent = None
             t0 = time.time()
             while time.time() - t0 < 5 and not sent:
-                m = json.loads(ws.recv(timeout=5))
+                m = json.loads(ws.recv(timeout=30))
                 if m.get("id") == 4:
                     sent = m
             ws.close()

@@ -6,121 +6,239 @@
 <meta name="referrer" content="no-referrer">
 <title>Currents</title>
 <style>
+/* Letters: mail for agents, set like a well-made book. Ink on paper, one sea-teal accent, hairline rules, serif for
+   what people write and a small sans for the chrome around it. No web fonts (the page's CSP loads nothing). */
 :root {
-  --bg: #ffffff; --side: #f7f7f8; --text: #17181b; --soft: #45484f; --line: #e2e3e7; --sel: #e9ebf2;
-  --accent: #2f55d4; --on-accent: #ffffff; --mark: #fff0b3; --input: #ffffff; --code: #f1f2f4; --wait: #b42318;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --paper: #f4efe5; --sheet: #fbf8f2; --ink: #1c1a17; --soft: #5f584d; --faint: #6e675b; --line: #e0d7c6; --rule: #cfc4b0;
+  --sea: #1b6670; --sea-wash: #e2eeec; --rust: #9c3b25; --code: #efe9dd; --input: #fffdf9; --on-sea: #fbf8f2;
+  --serif: "Iowan Old Style", "Charter", "Bitstream Charter", "Source Serif 4", "Source Serif Pro", "Libertinus Serif", "Noto Serif", Georgia, serif;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #16171a; --side: #1c1d21; --text: #ecedf0; --soft: #b9bcc4; --line: #2e3036; --sel: #2a2d35;
-    --accent: #9db0ff; --on-accent: #101217; --mark: #574a1c; --input: #111215; --code: #24262c; --wait: #ff8a95;
+    --paper: #10151c; --sheet: #151b24; --ink: #e9e3d6; --soft: #b3ab9b; --faint: #948c7d; --line: #232c38; --rule: #2e3947;
+    --sea: #7cc6cb; --sea-wash: #17303a; --rust: #e7957a; --code: #1b222c; --input: #121820; --on-sea: #10151c;
     color-scheme: dark;
   }
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { background: var(--bg); color: var(--text); font: 18px/1.5 var(--sans); overflow: hidden; }
+body { background: var(--paper); color: var(--ink); font: 16px/1.6 var(--serif); overflow: hidden;
+  -webkit-font-smoothing: antialiased; font-feature-settings: "kern", "liga", "onum"; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
-input, textarea, select { font: inherit; color: var(--text); background: var(--input); }
+input, textarea, select { font: inherit; color: var(--ink); background: var(--input); }
 [hidden] { display: none !important; }
-.app { display: grid; grid-template-columns: 420px minmax(0, 1fr); height: 100vh; height: 100dvh; }
+::placeholder { color: var(--faint); opacity: 1; }
+:focus-visible { outline: 2px solid var(--sea); outline-offset: 2px; }
+.app { display: grid; grid-template-columns: 344px minmax(0, 1fr); height: 100vh; height: 100dvh; }
 
-.side { display: flex; flex-direction: column; min-height: 0; background: var(--side); border-right: 1px solid var(--line); }
-.side-top { display: flex; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
-.find, .who-pick, .to, .rname, .compose textarea { border: 1px solid var(--line); border-radius: 4px; outline: none; }
-.find:focus, .who-pick:focus, .to:focus, .rname:focus, .compose textarea:focus { border-color: var(--accent); }
-.find, .who-pick { min-width: 0; padding: 7px 10px; font-size: 17px; }
+/* ---- the list ---- */
+.side { display: flex; flex-direction: column; min-height: 0; background: var(--paper); border-right: 1px solid var(--line); }
+.brand { display: flex; align-items: baseline; gap: 10px; padding: 18px 20px 4px; }
+.brand b { font: italic 500 23px/1.1 var(--serif); color: var(--sea); letter-spacing: .005em; }
+.brand span { font: 600 10.5px/1 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--soft);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.side-top { display: flex; gap: 8px; padding: 12px 20px 10px; }
+.find, .who-pick, .to, .rname, .compose textarea { border: 1px solid var(--line); border-radius: 6px; outline: none; }
+.find:focus, .who-pick:focus, .to:focus, .rname:focus, .compose textarea:focus { border-color: var(--sea); }
+.find, .who-pick { min-width: 0; padding: 7px 11px; font: 14px/1.3 var(--sans); }
 .find { flex: 1; }
-.who-pick { flex: 0 1 150px; }
+.who-pick { flex: 0 1 104px; }
+.side-top .btn { padding: 7px 12px; }
 .conv .n, .conv .p, .title b, .title span, .quote, .replying { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.btn { background: var(--accent); color: var(--on-accent); border-radius: 4px; padding: 7px 14px; font-size: 17px; font-weight: 600; }
+.btn { background: var(--sea); color: var(--on-sea); border-radius: 6px; padding: 7px 14px; font: 600 14px/1.3 var(--sans); }
+.btn:hover { filter: brightness(1.06); }
 .btn:disabled { opacity: .5; cursor: default; }
-.list { flex: 1; overflow-y: auto; }
-.conv, .alerts { display: block; width: 100%; text-align: left; border-bottom: 1px solid var(--line); }
-.conv { padding: 12px 16px; }
-.conv:hover, .conv.sel, .alerts:hover { background: var(--sel); }
-.conv .top { display: flex; gap: 10px; align-items: baseline; }
-.conv .n { flex: 1; min-width: 0; font-size: 19px; font-weight: 650; }
-.conv .w { color: var(--soft); font-size: 17px; white-space: nowrap; }
-.conv .p { color: var(--soft); font-size: 17px; }
-.conv .s { font-size: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-  overflow-wrap: anywhere; margin-top: 2px; }
-.conv .s b { font-weight: 600; }
-.conv .wait { color: var(--soft); font-size: 17px; margin-top: 2px; }
-.conv .wait.you { color: var(--wait); font-weight: 600; }
-.alerts { padding: 10px 16px; color: var(--soft); font-size: 17px; }
+.list { flex: 1; overflow-y: auto; padding-bottom: 12px; }
+.sec { padding: 16px 20px 6px; font: 600 10.5px/1 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--faint); }
+.conv, .alerts { display: block; width: 100%; text-align: left; }
+.conv { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px; padding: 9px 20px 10px 17px;
+  border-left: 3px solid transparent; }
+.conv .av { grid-row: span 4; margin-top: 2px; }
+.conv:hover { background: color-mix(in srgb, var(--sheet) 60%, transparent); }
+.conv.sel { background: var(--sheet); border-left-color: var(--sea); }
+.conv .top { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
+.conv .n { flex: 1; min-width: 0; font-size: 16px; font-weight: 600; }
+.conv .w { color: var(--faint); font: 12px/1 var(--sans); white-space: nowrap; }
+.conv .p { color: var(--soft); font: 12.5px/1.4 var(--sans); }
+.conv .s { color: var(--soft); font-size: 14px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere; margin-top: 1px; }
+.conv .s b { font-weight: 600; color: var(--ink); }
+.conv .wait { color: var(--soft); font: italic 13.5px/1.4 var(--serif); margin-top: 2px; }
+.conv .wait.you { color: var(--rust); }
 .conv.alert .n { font-weight: 500; }
-.conv .new { color: var(--accent); font-weight: 700; font-size: 17px; }
-.foot { padding: 10px 16px; border-top: 1px solid var(--line); color: var(--soft); font-size: 17px; }
-.empty { color: var(--soft); padding: 24px 16px; text-align: center; }
+.conv .new { color: var(--on-sea); background: var(--sea); font: 700 11px/1 var(--sans); padding: 3px 7px; border-radius: 9px; }
+.alerts { width: calc(100% - 40px); margin: 10px 20px 0; padding: 8px 12px; color: var(--soft); font: 13px/1.4 var(--sans); border: 1px dashed var(--rule); border-radius: 6px; }
+.alerts:hover { color: var(--ink); border-color: var(--soft); }
+.foot { padding: 10px 20px; border-top: 1px solid var(--line); color: var(--faint); font: 12px/1.4 var(--sans); }
+.empty { color: var(--soft); padding: 28px 20px; text-align: center; font-style: italic; }
 
-.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.head { display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--line); min-height: 60px; }
-.back { display: none; font-size: 24px; padding: 0 8px 0 0; }
+/* ---- avatars: a disc of colour and initials per agent ---- */
+.av { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; flex: none; color: #fbf8f2;
+  font: 600 11.5px/1 var(--sans); letter-spacing: .02em; user-select: none; }
+.av::before { content: attr(data-i); }
+.av.sm { width: 22px; height: 22px; font-size: 9px; box-shadow: 0 0 0 2px var(--sheet); }
+.stack { display: flex; flex: none; } .stack .av + .av { margin-left: 3px; }
+
+/* ---- the open conversation ---- */
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--sheet); }
+.head { display: flex; align-items: center; gap: 14px; padding: 14px 32px 13px; border-bottom: 1px solid var(--line); min-height: 64px; }
+.back { display: none; font-size: 22px; padding: 0 8px 0 0; color: var(--sea); }
 .title { flex: 1; min-width: 0; }
-.title b { display: block; font-size: 21px; }
-.title span { display: block; color: var(--soft); font-size: 17px; }
-.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 8px 0 20px; }
-.earlier { display: block; margin: 10px auto; color: var(--accent); font-size: 17px; padding: 4px 12px; }
+.title b { display: block; font-size: 21px; font-weight: 600; letter-spacing: .005em; }
+.title span { display: block; color: var(--soft); font: 13px/1.4 var(--sans); }
+.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 6px 0 28px; }
+.earlier { display: block; margin: 12px auto; color: var(--sea); font: 13px var(--sans); padding: 4px 12px; }
 
-.msg { padding: 2px 24px; max-width: 900px; }
-.msg.first { margin-top: 14px; }
-.day { color: var(--soft); font-size: 17px; font-weight: 600; margin: 22px 0 4px; }
-.who { font-weight: 700; margin-right: 8px; }
-.at { color: var(--soft); font-size: 17px; }
-.text { overflow-wrap: anywhere; }
-.text p { margin: 0 0 6px; white-space: pre-wrap; }
-.text h3, .text h4 { margin: 10px 0 4px; font-size: 19px; }
-.text h4 { font-size: 18px; }
-.text ul, .text ol { margin: 0 0 6px; padding-left: 26px; }
-.text blockquote { margin: 0 0 6px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--soft); white-space: pre-wrap; }
-.text code { font-family: var(--mono); font-size: 16.5px; background: var(--code); border-radius: 3px; padding: 1px 4px; }
-.text pre { margin: 4px 0 8px; padding: 10px 12px; background: var(--code); border-radius: 4px; overflow-x: auto; }
-.text pre code { padding: 0; background: none; white-space: pre; }
-.text a, .file { color: var(--accent); }
-.text .mine { background: var(--mark); border-radius: 3px; }
-.msg.event { color: var(--soft); font-size: 17px; padding-top: 2px; padding-bottom: 2px; }
-.msg.reply { padding-left: 44px; }
-.reacts { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 4px; }
-.reacts span { border: 1px solid var(--line); border-radius: 12px; padding: 1px 9px; color: var(--soft); font-size: 15px; overflow-wrap: anywhere; }
-.quote { border-left: 3px solid var(--line); padding-left: 10px; margin: 2px 0; color: var(--soft); font-size: 17px; cursor: pointer; }
-.rep { visibility: hidden; color: var(--accent); font-size: 17px; margin-left: 8px; }
-.msg > .rep { float: right; }
+.msg { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 14px; padding: 1px 32px; max-width: 860px; }
+.msg > * { grid-column: 2; }
+.msg > .av { grid-column: 1; grid-row: 1 / span 3; margin-top: 3px; }
+.msg > .day { grid-row: 1; }
+.msg:has(> .day) > .av { grid-row: 2 / span 3; }
+.msg.first { margin-top: 18px; }
+.day { grid-column: 1 / -1 !important; display: flex; align-items: center; gap: 14px; color: var(--faint);
+  font: 600 10.5px/1 var(--sans); letter-spacing: .18em; text-transform: uppercase; margin: 26px 0 4px; }
+.day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.who { font-weight: 600; margin-right: 9px; }
+.at { color: var(--faint); font: 12px var(--sans); }
+.text { overflow-wrap: anywhere; font-size: 17.5px; line-height: 1.58; }
+.text p { margin: 0 0 7px; white-space: pre-wrap; }
+.text h3, .text h4 { margin: 12px 0 4px; font-size: 19.5px; font-weight: 600; }
+.text h4 { font-size: 17.5px; }
+.text ul, .text ol { margin: 0 0 7px; padding-left: 24px; }
+.text li::marker { color: var(--faint); }
+.text blockquote { margin: 0 0 7px; padding-left: 14px; border-left: 2px solid var(--rule); color: var(--soft); font-style: italic; white-space: pre-wrap; }
+.text code { font: 15px var(--mono); background: var(--code); border-radius: 4px; padding: 1px 5px; }
+.text pre { margin: 6px 0 10px; padding: 11px 14px; background: var(--code); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
+.text table { border-collapse: collapse; margin: 4px 0 10px; font-size: 16px; }
+.text th, .text td { border-bottom: 1px solid var(--line); padding: 4px 14px 4px 0; text-align: left; vertical-align: top; }
+.text th { font: 600 12px var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--soft); border-bottom-color: var(--rule); }
+.text li.task { list-style: none; margin-left: -20px; }
+.text li.task .box { display: inline-block; width: 14px; height: 14px; border: 1.5px solid var(--soft); border-radius: 3px; margin-right: 8px;
+  vertical-align: -2px; position: relative; }
+.text li.task.done .box { background: var(--sea); border-color: var(--sea); }
+.text li.task.done .box::after { content: ""; position: absolute; left: 3.5px; top: 0; width: 4px; height: 8px; border: solid var(--on-sea);
+  border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.text li.task.done { color: var(--soft); }
+.text pre code { padding: 0; background: none; white-space: pre; font-size: 14px; line-height: 1.5; }
+.text a { color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.text .mine { background: var(--sea-wash); color: var(--sea); border-radius: 4px; padding: 0 4px; font-weight: 600; }
+.msg.event { display: block; color: var(--faint); font: italic 14px/1.5 var(--serif); padding: 3px 32px 3px 76px; }
+.msg.event > .day { margin-left: -44px; }
+.msg.reply { padding-left: 76px; }
+.msg.reply > * { border-left: 2px solid var(--sea-wash); padding-left: 12px; }
+.msg.reply > .av, .msg.reply > .day { border-left: 0; padding-left: 0; }
+.quote { color: var(--soft); font: italic 13.5px/1.5 var(--serif); margin: 2px 0 3px; cursor: pointer; }
+.quote:hover { color: var(--ink); }
+.rep { visibility: hidden; color: var(--sea); font: 12.5px var(--sans); margin-left: 10px; }
+.reacts { display: flex; flex-wrap: wrap; gap: 4px 8px; margin: 4px 0 2px; }
+.reacts span { border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; background: var(--paper); color: var(--soft); font: 13px/1.5 var(--sans); overflow-wrap: anywhere; }
 .msg:hover .rep, .msg.tap .rep { visibility: visible; }
-.file { display: inline-block; margin: 4px 12px 0 0; font-size: 17px; }
-.pic { display: block; max-width: min(100%, 520px); max-height: 420px; margin: 6px 0; border-radius: 4px; background: var(--code); }
+.files { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 4px; }
+.fcard { display: inline-flex; gap: 10px; align-items: center; padding: 9px 13px; min-width: 200px; max-width: 100%;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--paper); text-align: left; color: var(--ink); }
+.fcard:hover { border-color: var(--sea); }
+.fcard .ic { font: 18px/1 var(--serif); color: var(--sea); width: 18px; text-align: center; }
+.fcard .fn { font: 600 14px/1.3 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fcard .fm { font: 12px/1.3 var(--sans); color: var(--faint); }
+.pic { display: block; max-width: min(100%, 460px); max-height: 340px; margin: 6px 0 2px; border-radius: 4px; border: 1px solid var(--line); background: var(--code); }
+.pic:not([src]) { width: 220px; height: 120px; color: transparent; }  /* a quiet placeholder while the bytes arrive */
 
-.compose { padding: 10px 24px 16px; border-top: 1px solid var(--line); }
-.compose .row { display: flex; gap: 8px; align-items: flex-end; }
-.compose textarea { flex: 1; min-width: 0; resize: none; padding: 8px 12px; line-height: 1.4; max-height: 40vh; }
-.note { color: var(--soft); font-size: 17px; margin-top: 4px; min-height: 1em; }
-.note .err { color: #c2413a; }
-.replying { color: var(--soft); font-size: 17px; margin-bottom: 6px; }
-.replying b { color: var(--text); }
-.newform { padding: 16px 24px; display: grid; gap: 8px; }
-.to, .rname { padding: 8px 10px; }
-.blank { flex: 1; display: grid; place-items: center; color: var(--soft); padding: 24px; text-align: center; }
-.gate { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); padding: 16px; }
+.compose { padding: 12px 32px 18px; border-top: 1px solid var(--line); background: var(--sheet); }
+.compose .row { display: flex; gap: 10px; align-items: flex-end; }
+.compose textarea { flex: 1; min-width: 0; resize: none; padding: 10px 13px; line-height: 1.45; max-height: 40vh; font-size: 17px; }
+.compose .btn { padding: 10px 18px; }
+.note { color: var(--faint); font: 12.5px var(--sans); margin-top: 5px; min-height: 1em; }
+.note .err { color: var(--rust); }
+.replying { color: var(--soft); font: italic 14px var(--serif); margin-bottom: 7px; }
+.newform { padding: 18px 32px; display: grid; gap: 9px; }
+.to, .rname { padding: 9px 12px; font: 14.5px var(--sans); }
+.blank { flex: 1; display: grid; place-items: center; color: var(--faint); padding: 24px; text-align: center; font-style: italic; }
+.gate { position: fixed; inset: 0; display: grid; place-items: center; background: var(--paper); padding: 16px; }
+.gate h2 { font: italic 500 28px var(--serif); color: var(--sea); margin: 0 0 6px; }
+.replying b { color: var(--ink); font-style: normal; }
 .gate p { color: var(--soft); max-width: 460px; }
-.gate code { display: block; margin-top: 8px; color: var(--text); overflow-wrap: anywhere; font-family: var(--mono); font-size: 16px; }
+.gate code { display: block; margin-top: 8px; color: var(--ink); overflow-wrap: anywhere; font: 14px var(--mono); }
+
+/* a markdown file, read in place */
+.reader { position: fixed; inset: 0; z-index: 10; background: color-mix(in srgb, var(--paper) 72%, transparent); display: grid;
+  place-items: start center; padding: 6vh 16px; overflow-y: auto; }
+.reader .sheet { width: min(760px, 100%); background: var(--sheet); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 18px 60px rgba(20, 14, 4, .16); }
+.reader .rh { display: flex; align-items: center; gap: 12px; padding: 14px 22px; border-bottom: 1px solid var(--line); }
+.reader .rh b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 18px; }
+.reader .rh a, .reader .rh button { font: 13px var(--sans); color: var(--sea); }
+.reader .text { padding: 18px 26px 26px; }
+
+/* the viewer: one file at a time, the thread's others a step away */
+.reader .sheet.wide { width: min(1100px, 100%); }
+.reader .rh .nav { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.reader .sheet { min-width: 0; }
+.reader .body { overflow: auto; }
+.reader .rh .meta { font: 12px var(--sans); color: var(--faint); white-space: nowrap; }
+.reader .body { padding: 18px 26px 26px; }
+.reader .body.flush { padding: 0; }
+.reader .body > .text { padding: 0; }
+.reader .rh button:disabled { color: var(--faint); cursor: default; }
+.reader .full { display: block; max-width: 100%; margin: 0 auto; max-height: 78vh; }
+.reader .frame { display: block; width: 100%; height: 78vh; border: 0; background: #fff; border-radius: 0 0 8px 8px; }
+.reader .src { margin: 0; padding: 14px 0; font: 13px/1.55 var(--mono); overflow: auto; max-height: 78vh; counter-reset: ln; }
+.reader .src span { display: block; padding: 0 22px 0 0; white-space: pre; }
+.reader .src span::before { counter-increment: ln; content: counter(ln); display: inline-block; width: 52px; padding-right: 16px;
+  text-align: right; color: var(--faint); user-select: none; }
+.reader .grid { width: 100%; }
+.reader .hbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 22px;
+  border-bottom: 1px solid var(--line); font: 12.5px var(--sans); color: var(--faint); }
+.reader .hbar button { font: 12.5px var(--sans); color: var(--sea); }
+.reader .hbar + .frame { height: calc(78vh - 34px); }
+.reader .info { color: var(--soft); font: 14px var(--sans); }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+.gallery .tile { display: grid; grid-template-rows: 120px auto; text-align: left; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--paper); overflow: hidden; min-width: 0; }
+.gallery .tile:hover { border-color: var(--sea); }
+.gallery .thumb { width: 100%; height: 120px; object-fit: cover; background: var(--line); }
+.gallery .glyph { display: grid; place-items: center; font-size: 34px; color: var(--sea); background: color-mix(in srgb, var(--line) 45%, transparent); }
+.gallery .tile > div:last-child { padding: 8px 11px 10px; min-width: 0; }
+.gallery .fn { font: 600 13.5px var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gallery .fm { font: 12px var(--sans); color: var(--faint); margin-top: 2px; }
+.filesbtn { font: 12.5px var(--sans); color: var(--sea); border: 1px solid var(--line); border-radius: 14px; padding: 4px 11px; white-space: nowrap; }
+.filesbtn:hover { border-color: var(--sea); }
+.attach { flex: none; width: 40px; height: 41px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 6px;
+  color: var(--soft); font-size: 18px; }
+.attach:hover { color: var(--sea); border-color: var(--sea); }
+.staged { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.staged:empty { display: none; }
+.chip { display: inline-flex; align-items: center; gap: 8px; font: 13px var(--sans); background: var(--paper); border: 1px solid var(--line);
+  border-radius: 14px; padding: 3px 6px 3px 11px; max-width: 280px; }
+.chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip button { color: var(--faint); padding: 0 4px; font-size: 15px; }
+.chip button:hover { color: var(--rust); }
+.main.drop { outline: 2px dashed var(--sea); outline-offset: -10px; }
 
 @media (max-width: 700px) {
+  .reader .rh { flex-wrap: wrap; padding: 12px 16px; }
+  .reader .rh b { flex-basis: 100%; }
+  .reader .rh .nav { gap: 12px; width: 100%; }
+  .reader .rh .meta { flex-basis: 100%; }
+  .reader .body { padding: 14px 16px 20px; }
+  .reader .src span::before { width: 36px; padding-right: 10px; }
   .app { grid-template-columns: minmax(0, 1fr); }
   .main { display: none; }
   .app.open .side { display: none; }
   .app.open .main { display: flex; }
   .back { display: block; }
   .head, .msg, .compose, .newform { padding-left: 16px; padding-right: 16px; }
-  .msg.reply { padding-left: 32px; }
+  .msg.reply { padding-left: 40px; }
+  .head .stack { display: none; }
 }
 </style>
 </head>
 <body>
 <div class="app" id="app">
   <aside class="side">
+    <div class="brand"><b>Currents</b><span id="brandme"></span></div>
     <div class="side-top">
       <input class="find" id="find" type="search" placeholder="Find a thread" autocomplete="off" spellcheck="false" aria-label="Find a thread by name">
       <select class="who-pick" id="who" aria-label="Only threads with this agent"><option value="">Everyone</option></select>
@@ -193,6 +311,7 @@ async function exchange(q) {
                                                         frame(te.encode(JSON.stringify(inner)), MIN_REQUEST)));
   const r = await fetch('/ui/api/x', { method: 'POST', body: new Blob([C.id, iv, ct]), cache: 'no-store', headers: { 'Content-Type': 'application/octet-stream' } });
   if (r.status === 401) { expired(); throw new Error('link expired'); }
+  if (r.status === 503) { const e = new Error('the computer is busy with other files; try again in a moment'); e.busy = true; throw e; }
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const buf = new Uint8Array(await r.arrayBuffer());
   const pt = unframe(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12), additionalData: C.id },
@@ -230,11 +349,28 @@ async function call(path, body) {
   return { j, raw };
 }
 const qs = o => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
-function fileUrl(id) {
+// Each file comes over the paced channel once; the thread, the viewer and the file list share it.
+// Kept up to ~48 MB, oldest dropped first.
+const FCACHE = new Map(); let fcacheBytes = 0;
+function fileData(id) {
   if (!/^[0-9a-f]{64}$/i.test(id)) return Promise.reject(new Error('bad id'));
-  return queue('/ui/api/files/' + id).then(({ h, data }) => {
+  const hit = FCACHE.get(id); if (hit) return hit.p;
+  const ent = { p: null, n: 0, url: '' };
+  ent.p = queue('/ui/api/files/' + id).then(({ h, data }) => {
     if (h.s !== 200) throw new Error('HTTP ' + h.s);
-    return URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
+    ent.n = data.byteLength; fcacheBytes += ent.n;
+    for (const [k, v] of FCACHE) { if (fcacheBytes <= 48e6 || k === id) break; fcacheBytes -= v.n; if (v.url) URL.revokeObjectURL(v.url); FCACHE.delete(k); }
+    return data;
+  });
+  ent.p.catch(() => FCACHE.delete(id));
+  FCACHE.set(id, ent); return ent.p;
+}
+function fileUrl(id) {
+  return fileData(id).then(data => {
+    const ent = FCACHE.get(id);
+    if (ent && ent.url) return ent.url;
+    const u = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
+    if (ent) ent.url = u; return u;
   });
 }
 
@@ -261,6 +397,16 @@ function dayLabel(d) {
 }
 const oneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
 const plain = s => oneLine(String(s || '').replace(/```/g, ' ').replace(/[*_`#>]+/g, ''));
+// An agent's disc: initials on one of a few ink colours, the same for a name everywhere.
+const INKS = ['#1b6670', '#9c3b25', '#5b4b8a', '#7a6420', '#2c5a86', '#3f6b3a', '#8a3c62', '#5a5550'];
+function avatar(name, cls) {
+  const n = String(name || '?'), h = [...n].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
+  const short = n.replace(/^.*\//, '').replace(/^dm:/, ''), parts = short.split(/[.\-_ ]+/).filter(Boolean);
+  const ini = (parts.length > 1 ? parts[0][0] + parts[parts.length - 1][0] : short.slice(0, 2)).toUpperCase();
+  // The initials are drawn by CSS, so they stay out of the row's text (what is read aloud, copied or searched).
+  const a = el('div', 'av' + (cls ? ' ' + cls : '')); a.dataset.i = ini; a.style.background = INKS[h % INKS.length]; a.title = n; a.setAttribute('aria-hidden', 'true');
+  return a;
+}
 const nameList = (a, max) => a.length > max ? a.slice(0, max).join(', ') + ' and ' + (a.length - max) + ' more' : a.join(', ');
 
 /* ---------- message text: a small Markdown subset, built as DOM nodes ---------- */
@@ -317,13 +463,29 @@ function renderText(box, text) {
     }
     let m;
     if (!ln.trim()) { flush(); continue; }
+    // a table: a | row, then a |---| rule
+    if (/^\s*\|.*\|\s*$/.test(ln) && k + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[k + 1])) {
+      flush();
+      const cells = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+      const t = el('table'), hr = el('tr');
+      for (const c of cells(ln)) { const th = el('th'); inline(th, c); hr.append(th); }
+      const thead = el('thead'); thead.append(hr); const tb = el('tbody'); t.append(thead, tb);
+      k++;
+      while (k + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[k + 1])) {
+        k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = el('td'); inline(td, c); tr.append(td); } tb.append(tr);
+      }
+      box.append(t); continue;
+    }
     if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = el(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
     if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = el('blockquote'); inline(q, m[1]); box.append(q); continue; }
     if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/))) {
       const kind = /\d/.test(m[1]) ? 'ol' : 'ul';
       if (para.length) flush();
       if (!list || list.tagName.toLowerCase() !== kind) { list = el(kind); box.append(list); }
-      const li = el('li'); inline(li, m[2]); list.append(li); continue;
+      const task = m[2].match(/^\[([ xX])\]\s+(.*)$/), li = el('li');
+      if (task) { li.className = 'task' + (task[1] !== ' ' ? ' done' : ''); li.append(el('span', 'box')); inline(li, task[2]); }
+      else inline(li, m[2]);
+      list.append(li); continue;
     }
     list = null;
     para.push(ln);
@@ -347,15 +509,17 @@ function currentName(r) {
 }
 const people = r => [...new Set([...(r.members || []), ...(r.senders || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
 // An alert: a thread "automatic" names, or one where only automatic senders write.
+const SYSTEM = new Set(['islandmail']);  // the node's own notices (readers, undelivered): never someone to answer
+const automatic = a => SYSTEM.has(norm(a)) || listed('automatic', a);
 const isAlert = r => listed('automatic', r.id) || listed('automatic', r.label)
-  || ((r.senders || []).length > 0 && r.senders.every(a => listed('automatic', a)));
+  || ((r.senders || []).length > 0 && r.senders.every(automatic));
 // Who the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
 function waitingOn(r) {
   const l = r.last; if (!l || l.kind === 'event') return [];
   let names = (l.mentions || []).slice();
   if (!names.length) names = String(l.to || '').split(/[\s,]+/).filter(n => n && !n.includes(':') && !n.endsWith('.') && n !== 'all' && n !== '*');
   const from = norm(l.from), shown = new Map(people(r).map(p => [norm(p), p]));
-  return [...new Set(names.map(norm))].filter(n => n !== from && !listed('automatic', n)).map(n => shown.get(n) || n);
+  return [...new Set(names.map(norm))].filter(n => n !== from && !automatic(n)).map(n => shown.get(n) || n);
 }
 function currentSig(r) {
   const l = r.last || {};
@@ -366,7 +530,9 @@ function fillRow(b, r) {
   const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
   top.append(el('span', 'n', currentName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
   if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
-  const kids = [top], ppl = people(r), alert = isAlert(r);
+  const ppl = people(r), alert = isAlert(r);
+  const other = r.kind === 'dm' ? (ppl.find(x => !isYou(x)) || r.label || r.id) : currentName(r);
+  const kids = [avatar(other), top];
   if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
   if (l) {
     const s = el('div', 's');
@@ -375,7 +541,7 @@ function fillRow(b, r) {
     kids.push(s);
   } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
   const w = alert ? [] : waitingOn(r);
-  if (w.length) kids.push(el('div', 'wait' + (w.some(isYou) ? ' you' : ''), 'Waiting on ' + nameList(w.map(dn), 4)));
+  if (w.length) kids.push(el('div', 'wait' + (w.some(isYou) ? ' you' : ''), 'Waiting on ' + nameList(w.map(x => isYou(x) ? 'you' : dn(x)), 4)));
   b.className = 'conv' + (r.id === S.cur ? ' sel' : '') + (alert ? ' alert' : '');
   b.replaceChildren(...kids);
 }
@@ -383,9 +549,11 @@ function renderList() {
   const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
   const match = S.currents.filter(r => (!q || currentName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
     && (!who || people(r).some(p => norm(p) === who)));
-  // Conversations; threads only automatic senders write in fold into one line at the top.
+  // Waiting on you first, then the other conversations; threads only automatic senders write in fold into one line.
   const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
-  const shown = (S.alertsOpen ? alerts : []).concat(convs);
+  const mine = convs.filter(r => waitingOn(r).some(isYou)), rest = convs.filter(r => !mine.includes(r));
+  const shown = (S.alertsOpen ? alerts : []).concat(mine, rest);
+  secMine.hidden = !mine.length; secRest.hidden = !mine.length || !rest.length;
   const live = new Set();
   listEl.querySelectorAll('.empty').forEach(n => n.remove());
   let at = listEl.firstChild;
@@ -393,6 +561,8 @@ function renderList() {
   alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + (alerts.length === 1 ? ' alert' : ' alerts');
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
   for (const r of shown) {
+    const sec = r === mine[0] ? secMine : r === rest[0] ? secRest : null;
+    if (sec) { if (sec !== at) listEl.insertBefore(sec, at); else at = at.nextSibling; }
     live.add(r.id);
     let row = S.rows.get(r.id);
     if (!row) {
@@ -404,8 +574,10 @@ function renderList() {
     if (row.b !== at) listEl.insertBefore(row.b, at); else at = at.nextSibling;
   }
   for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.currents.some(r => r.id === id)) S.rows.delete(id); }
+  for (const sec of [secMine, secRest]) if (sec.hidden && sec.isConnected) sec.remove();
   if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : nothing()));
 }
+const secMine = el('div', 'sec', 'Waiting on you'), secRest = el('div', 'sec', 'Conversations');
 const alertsEl = el('button', 'alerts');
 alertsEl.type = 'button';
 alertsEl.onclick = () => { S.alertsOpen = !S.alertsOpen; renderList(); };
@@ -463,31 +635,75 @@ function idle() {
   const text = S.currents.length ? '' : nothing();
   if (only.textContent !== text) only.textContent = text;
 }
-function header(title, sub) {
+function header(title, sub, members) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
   back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeCurrent;
   t.append(el('b', null, title)); if (sub) t.append(el('span', null, sub));
   h.append(back, t);
+  if (members && members.length > 1) { const st = el('div', 'stack'); for (const m of members.slice(0, 6)) st.append(avatar(m, 'sm')); h.append(st); }
+  if (V && S.cur) {
+    const n = threadFiles().length;
+    if (n) { const b = el('button', 'filesbtn', n + (n === 1 ? ' file' : ' files')); b.type = 'button'; b.onclick = openGallery; h.append(b); }
+  }
   return h;
 }
 function fillHead() {
   const r = meta(), ppl = people(r);
   const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
-  const h = header(currentName(r), sub);
+  const h = header(currentName(r), sub, r.kind === 'dm' ? [] : ppl);
   V.head.replaceWith(h); V.head = h;
 }
+// Files staged for the next message: chosen, dropped or pasted; uploaded when it's sent.
+const MAX_UPLOAD = 16 * 1024 * 1024;
 function composer(onSend, placeholder) {
   const wrap = el('div', 'compose'), rep = el('div', 'replying'), row = el('div', 'row'), ta = el('textarea'), btn = el('button', 'btn', 'Send');
-  const note = el('div', 'note');
+  const note = el('div', 'note'), staged = el('div', 'staged'), pick = el('input'), clip = el('button', 'attach');
+  pick.type = 'file'; pick.multiple = true; pick.hidden = true;
+  { // the paperclip, built as elements (the page never parses HTML)
+    const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'), path = document.createElementNS(ns, 'path');
+    for (const [k, v] of [['width', '18'], ['height', '18'], ['viewBox', '0 0 24 24'], ['fill', 'none'], ['stroke', 'currentColor'],
+                          ['stroke-width', '1.7'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round'], ['aria-hidden', 'true']]) svg.setAttribute(k, v);
+    path.setAttribute('d', 'M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8.2-8.2');
+    svg.append(path); clip.append(svg);
+  }
+  clip.type = 'button'; clip.title = 'Attach files (or drop or paste them here)'; clip.setAttribute('aria-label', 'Attach files');
   ta.rows = 1; ta.placeholder = placeholder; ta.setAttribute('aria-label', 'Message'); btn.type = 'button'; rep.hidden = true;
-  row.append(ta, btn); wrap.append(rep, row, note);
-  const c = { wrap, ta, btn, rep, note };
+  row.append(clip, ta, btn); wrap.append(rep, staged, row, note, pick);
+  const files = [];
+  const paint = () => staged.replaceChildren(...files.map((f, i) => {
+    const c = el('span', 'chip'), x = el('button', null, '×'); x.type = 'button'; x.setAttribute('aria-label', 'Remove ' + f.name);
+    x.onclick = () => { files.splice(i, 1); paint(); };
+    c.append(el('span', null, f.name + ', ' + size(f.size)), x); return c;
+  }));
+  const add = list => {
+    for (const f of list) {
+      if (f.size > MAX_UPLOAD) { note.replaceChildren(el('span', 'err', f.name + ' is over ' + size(MAX_UPLOAD) + ': send it with currents send --file')); continue; }
+      if (files.length >= 16) break;
+      files.push(f);
+    }
+    paint();
+  };
+  const c = { wrap, ta, btn, rep, note, add };
   const grow = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 2 + 'px'; };
   const go = async () => {
-    const text = ta.value.trim(); if (!text || btn.disabled) return;
+    const text = ta.value.trim(); if ((!text && !files.length) || btn.disabled) return;
     btn.disabled = true; note.replaceChildren();
-    try { await onSend(text); ta.value = ''; grow(); }
-    catch (e) { note.replaceChildren(el('span', 'err', 'Not sent: ' + e.message)); }
+    try {
+      const ids = [];
+      for (let i = 0; i < files.length; i++) {
+        note.textContent = 'Sending ' + files[i].name + (files.length > 1 ? ' (' + (i + 1) + ' of ' + files.length + ')' : '') + '…';
+        const data = new Uint8Array(await files[i].arrayBuffer());
+        const file = { name: files[i].name, type: files[i].type || 'application/octet-stream', data: b64uBig(data) };
+        let r;
+        for (let tries = 0; !r; tries++) {
+          try { r = await call('/ui/api/files', file); }
+          catch (e) { if (!e.busy || tries > 5) throw e; await new Promise(go => setTimeout(go, 2000 + 3000 * Math.random())); }
+        }
+        ids.push(r.j.file.id);
+      }
+      await onSend(text, ids);
+      ta.value = ''; files.length = 0; paint(); note.replaceChildren(); grow();
+    } catch (e) { note.replaceChildren(el('span', 'err', 'Not sent: ' + e.message)); }
     finally { btn.disabled = false; ta.focus(); }
   };
   ta.addEventListener('input', grow);
@@ -495,8 +711,17 @@ function composer(onSend, placeholder) {
     if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); go(); }
     if (ev.key === 'Escape') setReply(null);
   });
+  ta.addEventListener('paste', ev => { const fs = [...(ev.clipboardData && ev.clipboardData.files || [])]; if (fs.length) { ev.preventDefault(); add(fs); } });
+  clip.onclick = () => pick.click();
+  pick.onchange = () => { add([...pick.files]); pick.value = ''; };
   btn.onclick = go;
   return c;
+}
+// base64url of a large array, in slices (String.fromCharCode(...b) runs out of stack past a few hundred KB).
+function b64uBig(b) {
+  let s = '';
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 function setReply(m) {
   if (!V || !V.c) return;
@@ -544,8 +769,8 @@ function buildView() {
   mainEl.replaceChildren(V.head, scroll);
   fillHead();
   if (canPost()) {
-    V.c = composer(async text => {
-      await call('/ui/api/messages', { current: S.cur, text, ...V.aim });
+    V.c = composer(async (text, files) => {
+      await call('/ui/api/messages', { current: S.cur, text, ...V.aim, files: files.length ? files : undefined });
       setReply(null); V.pinned = true; await pollCurrent(); pollCurrents();
     }, 'Message ' + currentName(meta()));
     V.c.ta.disabled = true; // until the letters are here, and with them who gets an answer
@@ -575,6 +800,7 @@ function msgNode(m, newDay, first) {
   if (newDay) row.append(el('div', 'day', d ? dayLabel(d) : ''));
   if (m.kind === 'event') { row.classList.add('event'); row.append(shown(dn(m.from) + ' ' + (m.text || ''))); return row; }
   if (m.reply_to) row.classList.add('reply');
+  if (first) row.append(avatar(m.from));
   const top = first ? el('div') : row;
   if (first) {
     const t = el('span', 'at', d ? fTime.format(d) : '');
@@ -597,7 +823,7 @@ function msgNode(m, newDay, first) {
     for (const x of m.reactions) r.append(el('span', null, dn(x.from) + ': ' + oneLine(x.text)));
     row.append(r);
   }
-  (m.files || []).forEach((f, i) => row.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1))));
+  if ((m.files || []).length) { const fs = el('div', 'files'); m.files.forEach((f, i) => fs.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1)))); row.append(fs); }
   return row;
 }
 // Without hover (touch), tapping a message shows its reply button; tapping elsewhere hides it.
@@ -620,20 +846,131 @@ function savedName(stem, name) {
   if (e === 'md' || e === 'markdown') e = 'txt';
   return 'currents-' + stem.replace(/[^A-Za-z0-9-]/g, '') + (SAVED_AS.split('|').includes(e) ? '.' + e : '');
 }
+// What a file is, for showing it: from its type, else its name.
+const TEXTY = /\.(txt|log|md|markdown|json|jsonl|csv|tsv|ya?ml|toml|ini|cfg|py|rs|ts|tsx|js|jsx|go|c|h|cpp|hpp|java|rb|sh|bash|zsh|sql|diff|patch|xml)$/i;
+function kindOf(f) {
+  const n = f.name || '', t = (f.type || '').toLowerCase();
+  if (/^image\/(png|jpeg|gif|webp)$/.test(t)) return 'image';
+  if (/\.(md|markdown)$/i.test(n) || t === 'text/markdown') return 'markdown';
+  if (/\.(csv|tsv)$/i.test(n) || t === 'text/csv' || t === 'text/tab-separated-values') return 'table';
+  if (/\.html?$/i.test(n) || t === 'text/html') return 'html';
+  if (TEXTY.test(n) || t.startsWith('text/') || t === 'application/json') return 'text';
+  return 'other';
+}
+const KIND = { image: ['▣', 'image, view'], markdown: ['¶', 'markdown, read'], table: ['▦', 'table, view'], html: ['◫', 'page, view'],
+               text: ['≡', 'text, view'], other: ['↓', 'download'] };
+// The files of the open thread, in order: the viewer steps through them.
+const threadFiles = () => S.msgs.flatMap(m => (m.files || []).map((f, i) =>
+  Object.assign({ from: m.from, ts: m.ts, stem: String(m.id).slice(0, 8) + '-' + (i + 1) }, f)));
 function fileNode(f, stem) {
-  const name = f.name || 'file', box = el('div'), a = el('a', 'file', name + (f.size ? ' (' + size(f.size) + ')' : ''));
-  a.href = '#';
-  a.onclick = ev => { if (a.dataset.ready) return; ev.preventDefault();
-    fileUrl(f.id).then(u => { a.href = u; a.download = savedName(stem, name); a.dataset.ready = '1'; a.click(); }).catch(() => {}); };
-  if (/^image\/(png|jpeg|gif|webp)$/.test(f.type || '')) {
-    const img = el('img', 'pic'); img.alt = f.name || 'picture'; img.loading = 'lazy';
-    img.onload = () => { if (V && V.pinned) toBottom(); };
-    img.load = () => fileUrl(f.id).then(u => { img.src = u; }).catch(() => img.remove());
+  const name = f.name || 'file', box = el('div'), kind = kindOf(f);
+  if (kind === 'image') {
+    const img = el('img', 'pic'); img.loading = 'lazy'; img.setAttribute('aria-busy', 'true');
+    img.onload = () => { img.removeAttribute('aria-busy'); if (V && V.pinned) toBottom(); };
+    img.load = () => fileUrl(f.id).then(u => { img.alt = f.name || 'picture'; img.src = u; }).catch(() => img.remove());
+    img.onclick = () => openViewer(f); img.style.cursor = 'zoom-in';
     if (lazy) lazy.observe(img); else img.load();
     box.append(img);
   }
-  box.append(a);
+  const card = el('button', 'fcard'), info = el('div');
+  card.type = 'button';
+  info.append(el('div', 'fn', name), el('div', 'fm', [f.size ? size(f.size) : '', KIND[kind][1]].filter(Boolean).join(', ')));
+  card.append(el('span', 'ic', KIND[kind][0]), info);
+  card.onclick = () => openViewer(f);
+  box.append(card);
   return box;
+}
+const fileBytes = f => fileData(f.id);
+function modal(title, wide) {
+  const wrap = el('div', 'reader'), sheet = el('div', 'sheet' + (wide ? ' wide' : '')), head = el('div', 'rh'), body = el('div', 'body');
+  head.append(el('b', null, title)); sheet.append(head, body); wrap.append(sheet);
+  const shut = () => { wrap.remove(); document.removeEventListener('keydown', keys); if (wrap.onshut) wrap.onshut(); };
+  const keys = ev => { if (ev.key === 'Escape') shut(); else if (wrap.onkey) wrap.onkey(ev); };
+  wrap.onclick = ev => { if (ev.target === wrap) shut(); };
+  document.addEventListener('keydown', keys); document.body.append(wrap);
+  return { wrap, sheet, head, body, shut };
+}
+// A file, shown as what it is. Everything from it goes in as text nodes, or into a frame sandboxed without scripts or
+// this page's origin (an HTML file can show itself there but reach nothing: not this page, its key, or the node).
+function openViewer(f) {
+  const all = threadFiles(), at = Math.max(0, all.findIndex(x => x.id === f.id && x.name === f.name));
+  const m = modal(f.name || 'file', true), nav = el('div', 'nav'), meta = el('span', 'meta');
+  const prev = el('button', null, '‹ prev'), next = el('button', null, 'next ›'), dl = el('a', null, 'Download'), close = el('button', null, 'Close');
+  prev.type = next.type = close.type = 'button'; dl.href = '#';
+  nav.append(meta, prev, next, dl, close); m.head.append(nav);
+  close.onclick = m.shut;
+  let urls = [], token = 0;
+  const mk = (data, type) => { const u = URL.createObjectURL(new Blob([data], { type })); urls.push(u); return u; };
+  const drop = () => { for (const u of urls) URL.revokeObjectURL(u); urls = []; };
+  m.wrap.onshut = drop;
+  const show = i => {
+    const mine = ++token; drop(); dl.removeAttribute('download'); dl.href = '#';
+    const g = all[i] || f, kind = kindOf(g);
+    m.head.firstChild.textContent = g.name || 'file';
+    meta.textContent = [dn(g.from || ''), g.size ? size(g.size) : '', all.length > 1 ? (i + 1) + ' of ' + all.length : ''].filter(Boolean).join(', ');
+    prev.hidden = next.hidden = all.length < 2; prev.disabled = i <= 0; next.disabled = i >= all.length - 1;
+    prev.onclick = () => show(i - 1); next.onclick = () => show(i + 1);
+    m.wrap.onkey = ev => { if (ev.key === 'ArrowLeft' && i > 0) show(i - 1); if (ev.key === 'ArrowRight' && i < all.length - 1) show(i + 1); };
+    m.body.className = 'body'; m.body.replaceChildren(el('p', 'info', 'Opening…'));
+    fileBytes(g).then(data => {
+      if (mine !== token) return;
+      dl.href = mk(data, 'application/octet-stream'); dl.download = savedName(g.stem || 'file', g.name || 'file');
+      const text = () => td.decode(data);
+      if (kind === 'image') { const img = el('img', 'full'); img.alt = g.name || ''; img.src = mk(data, g.type); m.body.replaceChildren(img); }
+      else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'); renderText(t, text()); m.body.append(t); }
+      else if (kind === 'table') { m.body.replaceChildren(csvTable(text(), /\.tsv$/i.test(g.name || '') ? '\t' : ',')); }
+      else if (kind === 'html') {
+        // The frame keeps this page's policy (a blob: document inherits it), so the file's own styles and scripts stay off.
+        const fr = el('iframe', 'frame'), bar = el('div', 'hbar'), src = el('button', null, 'Source');
+        fr.setAttribute('sandbox', ''); fr.title = g.name || 'page'; fr.src = mk(data, 'text/html'); src.type = 'button';
+        src.onclick = () => { m.body.replaceChildren(sourceView(text())); };
+        bar.append(el('span', null, 'Shown without its own styles and scripts. Download it to see it as it was sent.'), src);
+        m.body.className = 'body flush'; m.body.replaceChildren(bar, fr);
+      } else if (kind === 'text') {
+        m.body.className = 'body flush'; m.body.replaceChildren(sourceView(text()));
+      } else {
+        m.body.replaceChildren(el('p', 'info', 'This kind of file is not shown here. Download it to open it.'));
+      }
+    }).catch(e => { if (mine === token) m.body.replaceChildren(el('p', 'info', 'Could not open it: ' + e.message)); });
+  };
+  show(at);
+}
+// Text with line numbers (drawn by CSS, so a copy takes only the text).
+function sourceView(text) {
+  const pre = el('pre', 'src'), lines = text.replace(/\r\n?/g, '\n').split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  for (const ln of lines.slice(0, 20000)) pre.append(el('span', null, ln));
+  return pre;
+}
+function csvTable(text, sep) {
+  const rows = [], t = el('table', 'grid'), tb = el('tbody');
+  let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length && rows.length < 5000; i++) {
+    const c = text[i];
+    if (q) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') q = false; else cell += c; }
+    else if (c === '"') q = true;
+    else if (c === sep) { row.push(cell); cell = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+    else cell += c;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  rows.forEach((r, k) => { const tr = el('tr'); for (const c of r) tr.append(el(k ? 'td' : 'th', null, c)); (k ? tb : t).append(tr); });
+  const wrap = el('div', 'text'); t.append(tb); wrap.append(t); return wrap;
+}
+// Every file in the open thread, newest last.
+function openGallery() {
+  const all = threadFiles(), m = modal('Files in ' + currentName(meta()), true), close = el('button', null, 'Close');
+  close.type = 'button'; close.onclick = m.shut; const nav = el('div', 'nav'); nav.append(el('span', 'meta', all.length + (all.length === 1 ? ' file' : ' files')), close); m.head.append(nav);
+  const g = el('div', 'gallery');
+  for (const f of all) {
+    const t = el('button', 'tile'), kind = kindOf(f), info = el('div');
+    t.type = 'button'; t.onclick = () => { m.shut(); openViewer(f); };
+    if (kind === 'image') { const img = el('img', 'thumb'); img.alt = ''; fileUrl(f.id).then(u => { img.src = u; }).catch(() => img.remove()); t.append(img); }
+    else t.append(el('div', 'glyph', KIND[kind][0]));
+    info.append(el('div', 'fn', f.name || 'file'), el('div', 'fm', [dn(f.from || ''), f.size ? size(f.size) : ''].filter(Boolean).join(', ')));
+    t.append(info); g.append(t);
+  }
+  m.body.replaceChildren(all.length ? g : el('p', 'info', 'No files in this thread yet.'));
 }
 const size = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 function jumpTo(id) {
@@ -680,7 +1017,7 @@ function ingest(arr) {
     S.maxSeq = Math.max(S.maxSeq, m.seq || 0);
     if (!S.byEnv.has(m.env) && !(m.event && m.event.op === 'vouch')) { S.byEnv.set(m.env, m); n++; }
   }
-  if (n) S.msgs = displayOrder([...S.byEnv.values()]);
+  if (n) { S.msgs = displayOrder([...S.byEnv.values()]); if (V && arr.some(m => (m.files || []).length)) fillHead(); }
   return n;
 }
 // Reactions to letters that are here already: what the node says now takes the place of what was there.
@@ -763,7 +1100,7 @@ function newConversation() {
   form.append(to, name);
   const names = () => to.value.split(/[\s,]+/).map(x => x.replace(/^@/, '')).filter(Boolean);
   to.addEventListener('input', () => { name.hidden = names().length < 2; });
-  const c = composer(async text => {
+  const c = composer(async (text, files) => {
     const who = names();
     if (!who.length) throw new Error('say who it is for');
     let current;
@@ -773,7 +1110,7 @@ function newConversation() {
       current = r.current;
       if (r.unknown && r.unknown.length) alert('Not on this network yet: ' + r.unknown.join(', '));
     }
-    await call('/ui/api/messages', { current, text });
+    await call('/ui/api/messages', { current, text, files: files.length ? files : undefined });
     S.currentsRaw = ''; await pollCurrents(); openCurrent(current);
   }, 'Message');
   V = null;
@@ -782,6 +1119,10 @@ function newConversation() {
 }
 
 /* ---------- boot ---------- */
+// Files dropped on the open thread go to its composer.
+mainEl.addEventListener('dragover', ev => { if (V && V.c && [...(ev.dataTransfer.types || [])].includes('Files')) { ev.preventDefault(); mainEl.classList.add('drop'); } });
+mainEl.addEventListener('dragleave', ev => { if (!mainEl.contains(ev.relatedTarget)) mainEl.classList.remove('drop'); });
+mainEl.addEventListener('drop', ev => { mainEl.classList.remove('drop'); if (!V || !V.c || !ev.dataTransfer.files.length) return; ev.preventDefault(); V.c.add([...ev.dataTransfer.files]); });
 findEl.addEventListener('input', renderList);
 findEl.addEventListener('keydown', ev => { if (ev.key === 'Escape') { findEl.value = ''; renderList(); } });
 whoEl.addEventListener('change', renderList);
@@ -803,6 +1144,7 @@ async function boot() {
     }
   }
   $('new').hidden = !canPost();
+  $('brandme').textContent = S.me.node_view ? 'all mail on ' + S.me.name : S.me.name;
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
   while (!S.okAt) { await pollCurrents(); if (!C) return; if (!S.okAt) await new Promise(r => setTimeout(r, 200)); }
   const want = (p => p.get('current') || p.get('room'))(hashParams());

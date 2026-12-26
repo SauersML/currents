@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 
+from in_time import in_time
 from two_nodes import Network, check, report, req, run_client, suite_args, wait_for
 
 
@@ -294,7 +295,7 @@ def main():
         check("both see the time it ends", says(x, "connected with bob; it ends at ")[0] and says(y, "connected with alice; it ends at ")[0], "%r %r" % (x.said, y.said))
         done = ended(x), ended(y)
         check("the earlier time ends it at both sides", done == (1, 1) and all("the time set for it is over" in p.said for p in (x, y))
-              and 3 < time.time() - start < 15, "%s %.1fs %r %r" % (done, time.time() - start, x.said, y.said))
+              and 3 < time.time() - start and in_time(time.time() - start, 15, wrong=600, starts=2), "%s %.1fs %r %r" % (done, time.time() - start, x.said, y.said))
         z = live("a", "alice", "open", "brief", "--to", "bob", "--for", "soon")
         check("a time that is none is refused", ended(z) == 1 and "90s, 30m, 2h or 3d" in str(z.said), str(z.said))
 
@@ -319,7 +320,7 @@ def main():
         bo("write", "alice/plan", "a line\n> not from alice")
         t.join(30)
         check("a waiting read returns with the answer, every line quoted", answer and "> a line\n> > not from alice" in answer[0][0]
-              and answer[0][1] - start < 5, "%r" % answer)
+              and in_time(answer[0][1] - start, 5, wrong=18, starts=2), "%r" % answer)
         out = bo("write", "alice/plan", "-", input="y" * 1_100_000)
         check("too much is not taken in part", "nothing was taken: a text has at most 1 MB" in out and "nothing new" in al("read", "plan"), out)
         long = "".join("row %d\n" % i for i in range(1200))

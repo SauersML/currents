@@ -64,7 +64,7 @@ def home_folder():
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.expanduser(env_var("DIR") or home_folder())
 UA = "currents.py/2"
-VERSION = "0.5.7"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.8"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -3620,6 +3620,31 @@ def starts_node(at):
     return None
 
 
+FORGET_WAIT = 15  # seconds for a node that was just stopped to let go of its port and its files
+
+
+def put_aside(folder, names, old):
+    # Moves NAMES from FOLDER to OLD, all of them or none. Windows moves nothing that is open, and lets go of a node's files a little
+    # after it has ended.
+    until, moved = time.monotonic() + FORGET_WAIT, []
+    for name in names:
+        while True:
+            try:
+                os.replace(os.path.join(folder, name), os.path.join(old, name))
+                moved.append(name)
+                break
+            except OSError as e:
+                if isinstance(e, PermissionError) and time.monotonic() < until:
+                    time.sleep(0.2)
+                    continue
+                for back in reversed(moved):
+                    _while_open_elsewhere(os.replace, os.path.join(old, back), os.path.join(folder, back))
+                os.rmdir(old)
+                raise Fail("%s can't be moved yet, as a program still has it open, so nothing was changed. If you have just stopped the node, run "
+                           "this again in a minute" % os.path.join(folder, name) if isinstance(e, PermissionError) else
+                           "%s could not be moved (%s), so nothing was changed" % (os.path.join(folder, name), e)) from None
+
+
 def cmd_forget(a):
     # A node that is gone for good: its address leaves nodes.json, so that a new one can take it. Nothing is deleted: what was
     # its goes into a folder unused-*.
@@ -3661,14 +3686,33 @@ def cmd_forget(a):
     if where.scheme != "http":
         raise Fail("%s is a server, not a node of this computer; nothing was changed" % at)
     # Whatever takes the connection there, also one that hangs or that is another's: then nothing here is touched.
-    with socket.socket() as s:
-        s.settimeout(5)
+    def in_use():
+        with socket.socket() as s:
+            s.settimeout(5)
+            try:
+                if s.connect_ex((where.hostname, where.port or 80)) not in (errno.ECONNREFUSED, getattr(errno, "WSAECONNREFUSED", errno.ECONNREFUSED)):
+                    return True
+            except OSError:
+                return True
+        if os.name == "nt":  # one that hangs refuses, too, once more connections wait than it has room for: so can the port be had?
+            with socket.socket() as s:
+                try:
+                    s.bind((where.hostname, where.port or 80))
+                except OSError:
+                    return True
+        return mine and bool(node_processes(config))
+    # One that was stopped a moment ago may still be closing. One that answers isn't.
+    until = time.monotonic() + FORGET_WAIT
+    while in_use():
         try:
-            taken = s.connect_ex((where.hostname, where.port or 80)) not in (errno.ECONNREFUSED, getattr(errno, "WSAECONNREFUSED", errno.ECONNREFUSED))
-        except OSError:
-            taken = True
-    if taken or mine and node_processes(config):
-        raise Fail("a program still answers at %s, or takes connections there, so nothing was changed. If it is that node, stop it first" % at)
+            http("GET", url + "/api/node", timeout=5)
+            answers = True
+        except (Fail, OSError):
+            answers = False
+        if answers or time.monotonic() > until:
+            raise Fail("a program still answers at %s, or takes connections there, so nothing was changed. If it is that node, stop it first; "
+                       "if you have just stopped it, run this again in a minute" % at)
+        time.sleep(0.3)
     by = (service_file(config) if mine else None) or starts_node(at)
     if not by and mine and os.name == "nt":
         found = []
@@ -3695,12 +3739,13 @@ def cmd_forget(a):
         print("to do it: currents forget %s --yes" % shlex.quote(want))
         return
     with setting_up(config) if mine else contextlib.nullcontext():
+        if mine and not store_free(config, FORGET_WAIT):
+            raise Fail("the node's mail is still in use, so nothing was changed. If you have just stopped the node, run this again in a minute")
         old = tempfile.mkdtemp(prefix="unused-", dir=folder)
+        put_aside(folder, things[::-1], old)  # the mail first: it is what stays open longest
         known = known_nodes()
         if url in known:
             write_private(os.path.join(old, "nodes.json"), json.dumps({url: known.pop(url)}, indent=1))
-        for name in things:
-            _while_open_elsewhere(os.replace, os.path.join(folder, name), os.path.join(old, name))
         write_private(known_nodes_path(), json.dumps(known, indent=1))
     print(say)
     print("they are now in %s; nothing was deleted" % old)

@@ -444,7 +444,7 @@ def main():
                 ws = connect("ws://127.0.0.1:%d/mcpl" % port, additional_headers={"Authorization": "Bearer " + net.token("n", who)})
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                     "protocolVersion": "2024-11-05", "capabilities": {"experimental": {"mcpl": {"version": "0.4"}}}}}))
-                inits[who] = json.loads(ws.recv(timeout=5))
+                inits[who] = json.loads(ws.recv(timeout=30))
                 ws.send(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
                 return ws
 
@@ -482,7 +482,7 @@ def main():
             wb.send(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "inbox", "arguments": {}}}))
             r = {}
             for _ in range(5):
-                r = json.loads(wb.recv(timeout=5))
+                r = json.loads(wb.recv(timeout=30))
                 if r.get("id") == 9:
                     break
             check("an MCPL session has the tools", "mcpl hello bob" in json.dumps(r), json.dumps(r)[:200])

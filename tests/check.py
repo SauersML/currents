@@ -253,14 +253,22 @@ def main():
         well("it is well again", "a")
         got, t = wait_for(lambda: not look("b")[1], timeout=60, every=2)
         check("and so is the other", got, "%.1fs" % t)
-        old = pid("a")
+
+        def since(p):
+            return p, im.proc_start(p)
+
+        def anew(was):  # another process, though the system may have given it the same number: Windows did
+            now = since(pid("a"))
+            return bool(now[1]) and now != was and im.proc_start(was[0]) != was[1]
+        old = since(pid("a"))
         rc, out = cl("a", "restart")
-        check("restart replaces one that runs", rc == 0 and pid("a") not in (0, old) and not im.proc_start(old), out)
+        check("restart replaces one that runs", rc == 0 and anew(old), out)
         # A pid file that names no process, or another program's.
         note, bystander = path("a", "mail", "node", "node.pid"), subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
         for text in ("0", "-1", "", "x", "1", str(bystander.pid)):
             for running in (True, False):
                 old = pid("a")
+                was = since(old)
                 if not running:
                     stop("a")
                 with open(note, "w") as f:
@@ -276,7 +284,7 @@ def main():
                         f.write("%d\n" % old)
                 else:
                     check(says + "it runs anew, and nothing else was signalled", rc == 0 and hit == ({old} if running else set())
-                          and pid("a") not in (0, old) and not im.proc_start(old), "%s %s" % (hit, out))
+                          and anew(was), "%s %s %s, then %s" % (hit, out, was, since(pid("a"))))
         check("the other program still runs", bystander.poll() is None)
         bystander.kill()
         bystander.wait()

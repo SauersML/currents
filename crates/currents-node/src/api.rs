@@ -95,7 +95,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/welcome", get(welcome))
         .route("/api/ui-sessions", axum::routing::post(ui_session))
         .route("/ui", get(crate::ui::page))
-        .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Bytes| crate::ui::exchange(s.0, b, true)))
+        .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Body| crate::ui::exchange(s.0, b, true)))
         .route("/api/names", get(names))
         .route("/api/stream", get(stream))
         .route(
@@ -121,7 +121,7 @@ pub fn ui_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(crate::ui::page))
         .route("/ui", get(crate::ui::page))
-        .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Bytes| crate::ui::exchange(s.0, b, false)))
+        .route("/ui/api/x", axum::routing::post(|s: State<AppState>, b: Body| crate::ui::exchange(s.0, b, false)))
         .fallback(|| async { ApiError::new(404, "no such endpoint") })
         .with_state(state)
 }
@@ -1176,11 +1176,59 @@ mod tests {
         }
         // ui_listen reaches the read-only routes only, whatever the key may do.
         for (path, b) in [("/ui/api/read", Some(json!({"current": "r", "seq": 1}))), ("/ui/api/currents/new", Some(json!({"name": "x"}))), ("/ui/api/rooms/new", Some(json!({"name": "x"}))),
-                          ("/ui/api/messages", Some(json!({"current": "r", "text": "hi"}))), ("/api/node", None), ("/ui", None)] {
+                          ("/ui/api/messages", Some(json!({"current": "r", "text": "hi"}))), ("/ui/api/files", Some(json!({"name": "x", "data": "eA"}))),
+                          ("/api/node", None), ("/ui", None)] {
             let (_, a) = raw(addr, &seal_request(&key, now(), &rid(), path, b)).await;
             let s = open_answer(&key, &a).unwrap().0["s"].as_u64().unwrap();
             assert!(s == 404 || s == 405, "{path}: {s}");
         }
+    }
+
+    /// One sealed call through /ui/api/x: the inner status and the answer's bytes.
+    async fn sealed(addr: std::net::SocketAddr, key: &str, path: &str, body: Option<Value>) -> (u64, Vec<u8>) {
+        use crate::ui::client::{open_answer, seal_request};
+        let rid = currents_core::b64u(&currents_core::random_bytes::<16>());
+        let (st, a) = raw(addr, &seal_request(key, currents_core::now_millis(), &rid, path, body)).await;
+        assert_eq!(st, 200, "{path}");
+        let (head, data) = open_answer(key, &a).expect("opens under the view key");
+        (head["s"].as_u64().unwrap(), data)
+    }
+
+    #[tokio::test]
+    async fn a_view_that_posts_uploads_a_file_and_sends_it() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(),
+                           exp_ms: i64::MAX };
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who.clone(), true);
+        let (view, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        // 3 MB: past axum's default body limit once in base64 and sealed, so this also covers the larger limit.
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let up = json!({ "name": "../sheet.png", "type": "image/png", "data": currents_core::b64u(&bytes) });
+        let (s, a) = sealed(addr, &key, "/ui/api/files", Some(up.clone())).await;
+        assert_eq!(s, 201, "{}", String::from_utf8_lossy(&a));
+        let f: Value = serde_json::from_slice(&a).unwrap();
+        let id = f["file"]["id"].as_str().unwrap().to_string();
+        assert!(!f["file"]["name"].as_str().unwrap().contains('/'), "the name is cleaned: {f}");
+        let (s, back) = sealed(addr, &key, &format!("/ui/api/files/{id}"), None).await;
+        assert!(s == 200 && back == bytes, "the same bytes come back");
+        // A message may be only files; it may not be nothing.
+        let (s, a) = sealed(addr, &key, "/ui/api/messages", Some(json!({ "current": "notes", "text": "", "files": [id], "open": true }))).await;
+        assert!(s < 300, "{s}: {}", String::from_utf8_lossy(&a));
+        for b in [json!({ "current": "notes", "text": " " }), json!({ "current": "notes", "text": "", "files": [] }),
+                  json!({ "current": "notes", "text": "hi", "files": "x" }), json!({ "current": "notes", "text": "hi", "files": [1] })] {
+            assert_eq!(sealed(addr, &key, "/ui/api/messages", Some(b.clone())).await.0, 400, "{b}");
+        }
+        for b in [json!({ "name": "x", "data": "" }), json!({ "name": "x", "data": "not base64!" }), json!({ "name": "x" })] {
+            assert_eq!(sealed(addr, &key, "/ui/api/files", Some(b.clone())).await.0, 400, "{b}");
+        }
+        // A view that only reads cannot upload.
+        let (s, _) = sealed(addr, &view, "/ui/api/files", Some(up)).await;
+        assert!(s == 403 || s == 404 || s == 405, "a read-only view: {s}");
     }
 
     /// POST /ui/api/x with `body`: the status and the answer's bytes.

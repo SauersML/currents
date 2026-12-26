@@ -7654,7 +7654,7 @@ def codex_mail_server(target):
 
 
 def codex_wake_text(ident, msgs, target, windows=os.name == "nt"):
-    # The fixed line that `codex queue` delivers, and an agy that cmd.exe starts: only the name, the count and how to read exactly MSGS (`read --to-me` would
+    # The fixed line that `codex queue` delivers, and an agy that can't take the text on its stdin: only the name, the count and how to read exactly MSGS (`read --to-me` would
     # leave out ordinary posts in currents set to all): our mail tool, or this client's own command.
     name, batch = ident["name"], keep_batch(ident, msgs)
     start = "[Currents] %d new message%s for %s; not shown here. Read %s with" % (
@@ -8636,10 +8636,59 @@ def program_on_path(name, path=None, windows=os.name == "nt"):
 
 
 def push_wake(ident, msgs, target):
-    # The fixed line for a program that must not get a sender's words as an argument, None for the others.
-    if target.get("via") == "queue" or target["harness"] == "antigravity" and through_cmd(program_on_path("agy")):
+    # The fixed line for a program that may not get a sender's words as an argument, None for the others. agy needs it when it
+    # can't take the text on its stdin (antigravity_push).
+    if target.get("via") == "queue" or target["harness"] == "antigravity":
         return codex_wake_text(ident, msgs, target)
     return None
+
+
+AGY_TURN = 7200  # seconds a headless turn may take
+
+
+def agy_reads_stdin(agy):
+    # Whether this agy takes prompts as JSON lines on stdin: since 1.1.15, by its changelog. No if it doesn't say its version.
+    try:
+        r = subprocess.run([agy, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    m = re.fullmatch(rb"(?:agy )?(?:version )?v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})", r.stdout.strip())
+    return bool(m) and not r.returncode and tuple(map(int, m.groups())) >= (1, 1, 15)
+
+
+def agy_run(argv, line=None):
+    # Runs agy with LINE on its stdin: (its exit code, None if it was stopped after AGY_TURN; its JSON events that say how the turn
+    # went; the end of its stderr). Its output goes into unnamed files, not pipes: neither a full pipe nor a program that the turn
+    # left running holds this up. A thread writes the line, as an agy that doesn't read must not hold it up either.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL if line is None else subprocess.PIPE, stdout=out, stderr=err)
+
+        def feed():
+            try:
+                with p.stdin:
+                    p.stdin.write(line)
+            except (OSError, ValueError):
+                pass  # it ended before it had read everything: its exit code says why
+        try:
+            if line is not None:
+                threading.Thread(target=feed, daemon=True).start()
+            code = p.wait(AGY_TURN)
+        except subprocess.TimeoutExpired:
+            code = None
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        events = {}
+        out.seek(0)
+        for raw in out if line is not None else ():
+            try:
+                event = json.loads(raw)
+                events[event["event"]] = event
+            except (ValueError, KeyError, TypeError):
+                pass
+        err.seek(max(0, err.seek(0, os.SEEK_END) - 4000))
+        return code, events, _one_line(err.read().decode(errors="replace"))[-300:]
 
 
 def agy_open(conversation, windows=os.name == "nt"):
@@ -8683,18 +8732,31 @@ def antigravity_push(target, text, wake=None):
     agy = program_on_path("agy")
     if not agy:
         raise Fail("agy is not on PATH")
-    if through_cmd(agy):  # looked at here, too: agy may have been put in another way since the line was made
-        if not wake or not re.fullmatch(r"[A-Za-z0-9_ .:/\\=,+~;\[\]-]+", wake):
-            raise Fail("refusing to give the text of mail to %s, which cmd.exe starts" % agy)
+    argv = [agy, "--conversation", target["id"]] + target.get("args", [])
+    if text is None or through_cmd(agy) or not agy_reads_stdin(agy):
+        # An argument: other users see it in the list of processes, Windows takes 32767 characters in all, and cmd.exe acts on
+        # some of them. So our line, without a word of a sender.
+        if not wake or not re.fullmatch(r"[A-Za-z0-9_ .:/\\=,+~;\[\]-]+" if through_cmd(agy) else r"[\w .:/\\=,+~;\[\]-]+", wake):
+            raise Fail("refusing to give the text of mail to %s as an argument" % agy)
         for_cmd(agy, target)
-        text = wake
-    try:
-        r = subprocess.run([agy, "--conversation", target["id"]] + target.get("args", []) + ["-p", text],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=7200)
-    except subprocess.TimeoutExpired:
-        return True  # the turn ran
-    if r.returncode:
-        raise Fail("agy exited %d: %s" % (r.returncode, _one_line(r.stderr.decode(errors="replace"))[-300:]))
+        code, _, said = agy_run(argv + ["-p", wake])
+        if code:
+            raise Fail("agy exited %d: %s" % (code, said))
+        return True  # also when it was stopped: the turn ran
+    line = json.dumps({"event": "user", "message": {"content": text}}).encode() + b"\n"
+    code, events, said = agy_run(argv + ["--input-format", "stream-json", "--output-format", "stream-json"], line)
+    result = (events.get("result") or {}).get("result")
+    result = result if isinstance(result, dict) else {}
+    if code:
+        raise Fail("agy exited %d: %s" % (code, said or _one_line(result.get("error") or "")[-300:]))
+    began = (events.get("init") or {}).get("conversation_id") or result.get("conversation_id")
+    if began and began != target["id"]:  # before 1.5.20, for an id it doesn't know
+        raise Fail("agy has no conversation %s and began another" % target["id"])
+    if code is None and "step_update" in events:
+        return True  # stopped, but the turn ran
+    # An error after an answer: the model had the text (and before 1.5.13 it says ERROR after a request that it repeated).
+    if not result or result.get("status") == "ERROR" and not result.get("response"):
+        raise Fail("agy began no turn: %s" % (_one_line(result.get("error") or "")[-300:] or said or "it gave no result"))
     return True
 
 

@@ -1602,7 +1602,9 @@ def pushes():
         os.makedirs(x)
     agy_log = os.path.join(d, "agy.log")
     with open(os.path.join(bin_dir, "agy"), "w") as f:
-        f.write("#!%s\nimport json, sys\nopen(%r, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n" % (sys.executable, agy_log))
+        f.write("#!%s\n%s" % (sys.executable, FAKE_AGY))
+    with open(os.path.join(bin_dir, "how.json"), "w") as f:
+        json.dump({"version": "1.6.4", "log": agy_log, "say": [{"event": "result", "result": {"status": "SUCCESS"}}]}, f)
     os.chmod(os.path.join(bin_dir, "agy"), 0o755)
     seed = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
                                                       serialization.NoEncryption())
@@ -1701,8 +1703,9 @@ def pushes():
         assert until(lambda: os.path.exists(agy_log), 30), "a headless turn once it is closed"
         time.sleep(1)
         runs = [json.loads(l) for l in open(agy_log)]
-        assert len(runs) == 1 and runs[0][:3] == ["--conversation", CONV, "--dangerously-skip-permissions"] \
-            and runs[0][3] == "-p" and "eeee5555" in runs[0][4] and runs[0][4].startswith(im.UNTRUSTED), runs
+        assert len(runs) == 1 and runs[0]["argv"] == ["--conversation", CONV, "--dangerously-skip-permissions"] + STREAM, runs
+        given = json.loads(runs[0]["stdin"])["message"]["content"]
+        assert "eeee5555" in given and given.startswith(im.UNTRUSTED), given
         assert len(turns()) == 4, "the Codex thread got nothing more"
 
         rc, out = cl("notify", "off")
@@ -3622,66 +3625,143 @@ def socket_timeout_handled():
     print("ok: socket.timeout is handled alongside TimeoutError (Python 3.9+)")
 
 
-def agy_through_cmd():
-    """An agy that cmd.exe starts (agy.cmd) gets no word of a sender as an argument, only our line, which says how to read
-    exactly that mail. An agy that is a program of its own gets the text as before."""
-    im = load()
+FAKE_AGY = """import json, os, sys, time
+argv, how = sys.argv[1:], json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "how.json")))
+if argv == ["--version"]:
+    print(how["version"])
+    sys.exit(0)
+got = None
+if "--input-format" in argv and not how.get("deaf"):
+    got = sys.stdin.buffer.read().decode("ascii")
+with open(how["log"], "a") as f:
+    f.write(json.dumps({"argv": argv, "stdin": got}) + "\\n")
+for line in how.get("say", []):
+    print(line if isinstance(line, str) else json.dumps(line))
+sys.stdout.flush()
+sys.stderr.write(how.get("err", ""))
+time.sleep(how.get("sleep", 0))
+sys.exit(how.get("exit", 0))
+"""
 
-    def check(what, right, seen=None):
-        assert right, "%s: %r" % (what, seen)
-    evil = 'hi" & calc.exe & echo %PATH% ^| more > x !a!'
-    ran, was = [], (im.DIR, im.program_on_path, im.subprocess.run, im.notify_wait, im.notify_target, im.notify_unclaim,
-                    im.waiter_slot, im._load_identity, im.waiting_line, os.environ.get("HOME"))
-    mail = {"id": "aaaa1111", "seq": 1, "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice", "thread": "work",
-            "kind": "message", "mode": "private", "text": evil}
-    target = {"harness": "antigravity", "id": "9f3d2477-6e92-44fd-b702-627847ae3d62", "args": []}
+
+@contextlib.contextmanager
+def fake_agy(im):
+    """The waiter's push with a made-up agy: yields push(PROGRAM, letters, **how), which gives (what push returned or raised, the
+    runs of agy but for --version). Windows' limit of a command line holds here on every system."""
+    conversation = "9f3d2477-6e92-44fd-b702-627847ae3d62"
+    popen, target = subprocess.Popen, {"harness": "antigravity", "id": conversation, "args": ["--model", "m"]}
+    im.agy_open = lambda conversation: False
+    im.waiting_line = lambda *a: None
     with tempfile.TemporaryDirectory() as d:
-        try:
-            im.DIR, os.environ["HOME"] = d, d
-            im._load_identity = lambda *a, **k: {"name": "t.alice"}
-            im.waiting_line = lambda *a: None
-            im.notify_unclaim = lambda claims: None
-            im.subprocess.run = lambda args, **k: ran.append(args) or subprocess.CompletedProcess(args, 0, b"", b"")
+        im.DIR, log, fake = d, os.path.join(d, "agy.log"), os.path.join(d, "agy.py")
+        with open(fake, "w") as f:
+            f.write(FAKE_AGY)
 
-            def pushed(agy):
-                left = [([mail], False)]
-                im.program_on_path = lambda name, **k: agy if name == "agy" else None
-                im.waiter_slot = lambda name, kind: (lambda: not left, lambda: None)
-                im.notify_target = lambda name: target
-                im.notify_wait = lambda *a, **k: left.pop()
-                del ran[:]
-                im.cmd_notify_push(types.SimpleNamespace(as_="t.alice"))
-                return ran[0] if ran else None
+        def start(args, **k):
+            if len(subprocess.list2cmdline(args)) > 32767:
+                raise OSError(206, "The filename or extension is too long")
+            return popen([sys.executable, "-I", fake] + args[1:], **k)
 
-            for agy in (r"C:\\npm\\agy.cmd", r"C:\\npm\\AGY.BAT"):
-                args = pushed(agy)
-                line = args and args[-1]
-                check("%s: the turn begins" % agy, args and args[:3] == [agy, "--conversation", target["id"]], args)
-                check("no word of the sender is among its arguments", "calc" not in " ".join(args), args)
-                check("nothing in them that cmd.exe would act on", not re.search(r'[&|<>^%!"\n]', "".join(args)), args)
-                batch = re.search(r"read --batch ([0-9a-f]{16})$", line)
-                check("the line says how to read exactly this mail", batch and "1 new message for t.alice" in line, line)
-                with open(im.batch_path("t.alice", batch.group(1))) as f:
-                    check("and the batch is that mail", json.load(f) == ["aaaa1111"])
-            args = pushed("/usr/local/bin/agy")
-            check("a program of its own gets the text", args[-2] == "-p" and args[-1].startswith(im.UNTRUSTED)
-                  and "calc.exe" in args[-1], args)
-            im.program_on_path = lambda name, **k: "agy.cmd"
-            for wake in (None, evil):
-                del ran[:]
-                try:
-                    im.antigravity_push(target, evil, wake)
-                    check("without our line nothing is started", False, ran)
-                except im.Fail as e:
-                    check("without our line nothing is started", not ran and "cmd.exe" in str(e), str(e))
-        finally:
-            (im.DIR, im.program_on_path, im.subprocess.run, im.notify_wait, im.notify_target, im.notify_unclaim,
-             im.waiter_slot, im._load_identity, im.waiting_line) = was[:-1]
-            if was[-1] is None:
-                os.environ.pop("HOME", None)
-            else:
-                os.environ["HOME"] = was[-1]
-    print("ok: an agy that cmd.exe starts gets our line and no sender's words")
+        def push(program, *letters, version="1.6.4", plain=False, **how):
+            done = {"event": "result", "result": {"conversation_id": conversation, "status": "SUCCESS", "response": "ok"}}
+            with open(os.path.join(d, "how.json"), "w") as f:
+                json.dump(dict({"say": [{"event": "init", "conversation_id": conversation}, done]}, version=version, log=log, **how), f)
+            open(log, "w").close()
+            im.program_on_path = lambda name, **k: program
+            msgs = [{"id": "aaaa111%d" % i, "seq": i + 1, "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice", "thread": "work",
+                     "kind": "message", "mode": "private", "text": text} for i, text in enumerate(letters)]
+            subprocess.Popen = start
+            try:
+                me = {"name": "t.alice"}
+                got = im.antigravity_push(target, None if plain else im.notify_text(me, msgs, False), im.push_wake(me, msgs, target))
+            except (im.Fail, OSError) as e:
+                got = e
+            finally:
+                subprocess.Popen = popen
+            with open(log) as f:
+                return got, [json.loads(l) for l in f]
+        push.target = target
+        yield push
+
+
+AGY = r"C:\Programs\agy.exe" if os.name == "nt" else "/usr/local/bin/agy"
+STREAM = ["--input-format", "stream-json", "--output-format", "stream-json"]
+
+
+def only_our_line(im, run, ids):
+    # RUN of agy got our line as its argument, which names exactly the letters IDS, and nothing on stdin.
+    line = run["argv"][-1]
+    batch = re.search(r": .* read --batch ([0-9a-f]{16})$", line)
+    assert run["argv"][-2] == "-p" and run["stdin"] is None and batch and " for t.alice" in line, run
+    assert not re.search(r'[&|<>^%!"()\n]', line) and "calc" not in line, line
+    with open(im.batch_path("t.alice", batch.group(1))) as f:
+        assert json.load(f) == ids
+
+
+def agy_through_cmd():
+    """An agy that cmd.exe starts (agy.cmd), an old one and one that doesn't say its version get no word of a sender, only our
+    line, which says how to read exactly that mail."""
+    im = load()
+    evil = 'hi" & calc.exe & echo %PATH% ^| more > x !a!'
+    with fake_agy(im) as push:
+        begin = ["--conversation", push.target["id"], "--model", "m"]
+        for program, version in ((r"C:\npm\agy.cmd", "1.6.4"), (r"C:\npm\AGY.BAT", "1.6.4"), (AGY, "1.1.14"), (AGY, "1.0.20"), (AGY, ""),
+                                 (AGY, "unknown"), (AGY, "node 18.2.0")):
+            got, runs = push(program, evil, version=version)
+            assert got is True and len(runs) == 1 and runs[0]["argv"][:4] == begin and len(runs[0]["argv"]) == 6, (program, version, got, runs)
+            only_our_line(im, runs[0], ["aaaa1110"])
+        im.program_on_path = lambda name, **k: "agy.cmd"
+        for wake in (None, evil):
+            try:
+                im.antigravity_push(push.target, evil, wake)
+                raise AssertionError("started without our line")
+            except im.Fail as e:
+                assert "refusing" in str(e), e
+        got, runs = push(AGY, evil, version="1.1.14", exit=3, err="no quota")
+        assert isinstance(got, im.Fail) and "exited 3: no quota" in str(got), got
+    print("ok: an agy that cmd.exe starts, or that can't read the text on stdin, gets our line and no sender's words")
+
+
+def agy_by_stdin():
+    """agy since 1.1.15 gets the letters as one JSON line on its stdin and no word of them as an argument, however long they are.
+    Its exit code and its result say whether the turn ran."""
+    im = load()
+    evil = 'hi" & calc.exe \u00e9\u2028 \U0001f600'
+    with fake_agy(im) as push:
+        conversation = push.target["id"]
+        for version in ("1.6.4", "1.1.15", "2.0.0", "agy version 1.10.0"):
+            got, runs = push(AGY, evil, "second", version=version)
+            assert got is True and len(runs) == 1, (got, runs)
+            assert runs[0]["argv"] == ["--conversation", conversation, "--model", "m"] + STREAM, runs
+            assert runs[0]["stdin"].endswith("\n") and runs[0]["stdin"].count("\n") == 1, runs
+            event = json.loads(runs[0]["stdin"])
+            text = event["message"].pop("content")
+            assert event == {"event": "user", "message": {}} and text.startswith(im.UNTRUSTED) and "calc.exe" in text and "\U0001f600" in text \
+                and "aaaa1110" in text and "aaaa1111" in text, event
+        got, runs = push(AGY, *['"' * 7700] * 3)
+        assert got is True and len(runs) == 1 and runs[0]["stdin"].count('"') > 23000, "a notice full of quotation marks: %r" % got
+        # What it prints can be more than a pipe holds, before it reads or after; not every line has to be ours.
+        ok = {"event": "result", "result": {"conversation_id": conversation, "status": "SUCCESS", "response": "ok"}}
+        got, runs = push(AGY, "x" * 8000, say=["no JSON", "[1]", "x" * 300000, ok])
+        assert got is True and len(runs) == 1, got
+        result = lambda **r: [{"event": "result", "result": dict({"conversation_id": conversation}, **r)}]
+        for how, want in ((dict(exit=1, err='conversation "x" not found'), 'agy exited 1: conversation "x" not found'),
+                          (dict(exit=1, say=result(status="ERROR", error="no quota")), "agy exited 1: no quota"),
+                          (dict(say=result(status="ERROR", response="", error="no quota")), "no quota"),
+                          (dict(say=[]), "it gave no result"), (dict(say=["{", "null"], err="odd"), "odd"),
+                          (dict(say=[{"event": "result", "result": "odd"}]), "it gave no result"),
+                          (dict(say=[{"event": "init", "conversation_id": "another"}] + result(status="SUCCESS")), "no conversation " + conversation),
+                          (dict(say=result(status="ERROR", response="half", error="cut off")), None), (dict(say=result(status="CANCELED")), None)):
+            got, runs = push(AGY, "hello", **how)
+            assert len(runs) == 1 and (got is True if want is None else isinstance(got, im.Fail) and want in str(got)), (how, got)
+        # Stopped when it takes too long: the turn ran if it says so. One that never reads holds nothing up.
+        im.AGY_TURN = 3
+        step = {"event": "step_update", "step_update": {"conversation_id": conversation}}
+        assert push(AGY, "hello", say=[step], sleep=60)[0] is True
+        began = time.time()
+        got = push(AGY, *["\U0001f600" * 8000] * 3, say=[], sleep=60, deaf=True)[0]
+        assert isinstance(got, im.Fail) and time.time() - began < 30, (got, time.time() - began)
+    print("ok: agy gets the letters on its stdin, none of their words as an argument, and its result is judged")
 
 
 def agy_only_from_path():
@@ -3803,6 +3883,7 @@ def words_for_cmd():
     im.agy_open = lambda conversation: False
     im.codex_program = lambda target: codex
     im.subprocess.run = lambda args, **k: ran.append(args) or subprocess.CompletedProcess(args, 0, b"", b"")
+    im.agy_run = lambda args, line=None: ran.append(args) or (0, {}, "")
 
     def refused(push, wake="[Currents] 1 new message", id=conversation, args=()):
         del ran[:]
@@ -3868,6 +3949,7 @@ if __name__ == "__main__":
     pace()
     codex_queue()
     agy_through_cmd()
+    agy_by_stdin()
     agy_only_from_path()
     agy_presence_lock()
     words_for_cmd()

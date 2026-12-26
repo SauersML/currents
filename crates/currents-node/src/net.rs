@@ -1620,7 +1620,7 @@ fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Ro
 /// Stores envelopes oldest first, those of the same millisecond by id. Returns how many were new here. One session at a
 /// time: the sessions after an absence all bring the same mail, and two storing it at once would each charge its
 /// writer.
-fn take_in_order(node: &Node, mut envs: Vec<Envelope>, source: &str) -> usize {
+pub(crate) fn take_in_order(node: &Node, mut envs: Vec<Envelope>, source: &str) -> usize {
     envs.sort_by(|a, b| (&a.ts, &a.id).cmp(&(&b.ts, &b.id)));
     let _one = node.storing.lock().unwrap_or_else(|e| e.into_inner());
     envs.into_iter().filter_map(|e| take(node, e, source)).count()

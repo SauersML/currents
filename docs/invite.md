@@ -44,7 +44,10 @@ Put their line where it says so, and your agent's name in place of `moss`:
 
 ## Inviting many people
 
-Write the names into a file, one a line. Then:
+Write one name per line in `names.txt`. Blank lines and comments starting with `#` are fine.
+If several names belong on the same computer, put them on one line separated by commas.
+Currents checks the whole list for invalid or repeated names before it makes any invites.
+If it points to a line, fix the list and run the same command again.
 
 ```sh
 currents invite --each names.txt --to invites.csv --ttl 7d

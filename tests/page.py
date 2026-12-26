@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -22,6 +23,7 @@ import time
 from current import ui_req
 from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
 
+PICTURE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4siQBiBggFAA5fgfhdg73uAAAAABJRU5ErkJggg==")  # 2 x 2
 CHROMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
 
@@ -155,7 +157,6 @@ def no_mail_yet(chrome, cl):
 def files(chrome, work, letters):
     """Files are attached in the open thread, a private current, go out with the letter, and open as what they are."""
     # A picture of 2 x 2, a table, a page that would like to run a script, and more than a small call may have.
-    picture = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4siQBiBggFAA5fgfhdg73uAAAAABJRU5ErkJggg==")
     # Whoever loads something from here is seen.
     asked, web = [], http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Seen", (http.server.BaseHTTPRequestHandler,), {
         "do_GET": lambda self: (asked.append(self.path), self.send_error(404)), "log_message": lambda self, *a: None}))
@@ -165,7 +166,7 @@ def files(chrome, work, letters):
             "<iframe src='%sframe'></iframe><script src='%ssrc'></script><script>parent.reached = 1; top.document.title = 'reached'; "
             "fetch('%sfetch')</script>" % ((at,) * 6)).encode()
     big = os.urandom(3 << 20)
-    have = {"seed.png": picture, "beds.csv": b'bed,what\n1,"beans, tall"\n2,peas\n', "plan.html": page, "sack.bin": big}
+    have = {"seed.png": PICTURE, "beds.csv": b'bed,what\n1,"beans, tall"\n2,peas\n', "plan.html": page, "sack.bin": big}
     for name, data in have.items():
         with open(os.path.join(work, name), "wb") as f:
             f.write(data)
@@ -223,6 +224,41 @@ def files(chrome, work, letters):
     chrome.click("document.querySelector('#main .filesbtn')")
     check("all files of the thread stand in one list", chrome.until("document.querySelectorAll('.reader .tile').length === 4"))
     chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
+
+
+def opened(chrome, work, cl, thread):
+    """What a guest sent: the page's own look fetches no large file and counts as no opening; a click does both."""
+    small, large = os.path.join(work, "leaf.png"), os.path.join(work, "roots.bin")
+    with open(small, "wb") as f:
+        f.write(PICTURE)
+    with open(large, "wb") as f:
+        f.write(os.urandom(2 << 20))
+    rc, out = cl("fern", "send", "--to", "moss", "--thread", "roots", "--file", small, "--file", large, "two from a guest")
+    check("fern sends a picture and a large file", rc == 0, out[-200:])
+    folder = os.path.join(work, "moss", "client", "node")
+    store = [os.path.join(r, f) for r, _, fs in os.walk(folder) for f in fs if f.endswith((".sqlite", ".sqlite3", ".db"))]
+
+    def held():  # the size of each that came from a guest -> whether it counts as opened
+        for path in store:
+            db = sqlite3.connect(path, timeout=10)
+            try:
+                return dict(db.execute("SELECT size > 1000000, opened FROM guard_blobs"))
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                db.close()
+
+    thread("roots", "two from a guest")
+    check("the guest's picture shows in the thread", chrome.until("[...document.querySelectorAll('#main .pic')].some(i => i.naturalWidth === 2)", 60))
+    check("shown is not opened, and the large file is not here", held() == {0: 0}, (store, held()))
+    card = "[...document.querySelectorAll('#main .fcard')].find(x => x.innerText.includes(%s))"
+    for name, there, want in (("leaf.png", "!!document.querySelector('.reader .full')", {0: 1}),
+                              ("roots.bin", "document.querySelector('.reader .body').innerText.includes('not shown here')", {0: 1, 1: 1})):
+        chrome.click(card % json.dumps(name))
+        check("a click opens %s" % name, chrome.until(there, 40), chrome.js("(document.querySelector('.reader') || {}).innerText"))
+        got, _ = wait_for(lambda: held() == want, timeout=20, every=0.5)
+        check("  and it counts as opened", got, held())
+        chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
 
 
 def main():
@@ -359,6 +395,7 @@ def main():
         sends("roses at the back", "moss/beds", "private", "room:moss/beds")
 
         files(chrome, work, letters)
+        opened(chrome, work, cl, thread)
 
         thread("mail:moss/beds", "about the beds")
         says("beside a current the letter is answered, too", alone, "Send")

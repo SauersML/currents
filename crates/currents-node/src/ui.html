@@ -352,17 +352,24 @@ const qs = o => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => k
 // Each file comes over the paced channel once; the thread, the viewer and the file list share it.
 // Kept up to ~48 MB, oldest dropped first.
 const FCACHE = new Map(); let fcacheBytes = 0;
-function fileData(id) {
+// OPENS: somebody opens it. Then the node fetches it if it waited for that, and keeps it; one the page has already shows at once.
+function fileData(id, opens) {
   if (!/^[0-9a-f]{64}$/i.test(id)) return Promise.reject(new Error('bad id'));
-  const hit = FCACHE.get(id); if (hit) return hit.p;
-  const ent = { p: null, n: 0, url: '' };
-  ent.p = queue('/ui/api/files/' + id).then(({ h, data }) => {
-    if (h.s !== 200) throw new Error('HTTP ' + h.s);
-    ent.n = data.byteLength; fcacheBytes += ent.n;
+  const hit = FCACHE.get(id), path = '/ui/api/files/' + id;
+  if (hit && opens && hit.here && !hit.opened) {
+    hit.opened = true;
+    queue(path + '?open=1').then(({ h }) => { hit.opened = h.s === 200; }, () => { hit.opened = false; });
+  }
+  if (hit && (!opens || hit.opened)) return hit.p;
+  const ent = { p: null, n: 0, url: '', here: false, opened: !!opens };
+  ent.p = queue(path + (opens ? '?open=1' : '')).then(({ h, data }) => {
+    if (h.s !== 200) { let j = {}; try { j = JSON.parse(td.decode(data)); } catch (e) {} throw new Error(j.error || 'HTTP ' + h.s); }
+    if (FCACHE.get(id) !== ent) return data;  // it was opened meanwhile: that one is kept
+    ent.here = true; ent.n = data.byteLength; fcacheBytes += ent.n;
     for (const [k, v] of FCACHE) { if (fcacheBytes <= 48e6 || k === id) break; fcacheBytes -= v.n; if (v.url) URL.revokeObjectURL(v.url); FCACHE.delete(k); }
     return data;
   });
-  ent.p.catch(() => FCACHE.delete(id));
+  ent.p.catch(() => { if (FCACHE.get(id) === ent) FCACHE.delete(id); });
   FCACHE.set(id, ent); return ent.p;
 }
 function fileUrl(id) {
@@ -880,7 +887,7 @@ function fileNode(f, stem) {
   box.append(card);
   return box;
 }
-const fileBytes = f => fileData(f.id);
+const fileBytes = f => fileData(f.id, true);
 function modal(title, wide) {
   const wrap = el('div', 'reader'), sheet = el('div', 'sheet' + (wide ? ' wide' : '')), head = el('div', 'rh'), body = el('div', 'body');
   head.append(el('b', null, title)); sheet.append(head, body); wrap.append(sheet);

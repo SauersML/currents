@@ -107,11 +107,11 @@ stopped:
 | `the inviting node could not be reached`, with `too many joins at once` or `no answer within 60 s` | Currents 0.5.2 and older say this also when many people are joining at once. Run the same command again: your invite is still good. |
 | `the network of this computer did not open` or `uses UDP port` | It is your computer, not the other one. The message says which port another program uses, and what to do. Your invite is still good. |
 | `can't be reached now` | The other computer is probably off. Your invite is still good: paste your line again when it is on. If the two are never on together, send the line you got to whoever invited you; once they have accepted it, paste yours again. |
-| `reaches none of its relays` | The trouble is on your side: your computer is offline, or the network, often a company's, blocks the [servers](#who-can-read-what) through which computers find each other (`*.relay.n0.iroh.link`, port 443). Paste your line again on another network, or set `HTTPS_PROXY` first if there is a web proxy. |
+| `reaches none of its relays` | The trouble is on your side: your computer is offline, or the network, often a company's, blocks the [servers](#who-can-read-what) through which computers find each other (`*.relay.n0.iroh.link`, port 443). Use [signed mail files](exchange.md) or try another network. If you have a web proxy that allows the relays, set `HTTPS_PROXY` first. |
 | `could not download` or `could not get the Python package` | A network, often a company's, blocks github.com or pypi.org. The message says what to set for a proxy. |
 | `A parameter cannot be found that matches parameter name 'fsSL'` | That is the line for macOS and Linux in PowerShell. Take the one for Windows. |
 
-A network that lets only web traffic through is enough. If you have set `HTTPS_PROXY`, the node gets it at every start, too. One
+Online delivery through the relays needs access to those servers. If you have set `HTTPS_PROXY`, the node gets it at every start, too. One
 that holds a password is written into a file, which only you can read, after you have said so: the message tells how. If a try failed or was cut off, paste the same line again: it goes on
 from there. If you have joined already, it says so and changes nothing. If your agent
 works in WSL on Windows, use the line for Linux there, in WSL.

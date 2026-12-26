@@ -872,9 +872,15 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             }
         }
         match list.nodes.iter_mut().find(|n| n.key == inv.node.key) {
-            Some(n) => *n = inv.node.clone(),
+            Some(n) => {
+                let had = std::mem::replace(n, inv.node.clone());
+                // Whom agents here have agreed to write to stays.
+                for them in crate::people::agreed(db, &had.key)? { if had.covers(&them) && !n.covers(&them) { n.names.push(them); } }
+            }
             None => list.nodes.push(inv.node.clone()),
         }
+        // Trusted in full, like any computer whose invite is used.
+        list.scoped.retain(|s| s.key != inv.node.key);
         crate::people::invited(db, list, &inv.node.key, &inv.node.names, &names)?;
         if let Some(h) = &host {
             let others = invited_others(db, &[]).map_err(anyhow::Error::from)?;
@@ -1097,22 +1103,41 @@ const MAX_SEEN: usize = 10_000;
 /// them, and of more than MAX_SEEN new ones in a minute the longest unseen are forgotten: nobody is refused because of
 /// how many others there are. What stands before the first ':' is the kind of a key, and each kind is kept by itself.
 pub(crate) fn allow(key: &str, max: usize) -> bool {
-    static SEEN: Mutex<std::collections::BTreeMap<String, Seen>> = Mutex::new(std::collections::BTreeMap::new());
-    let now = now_millis();
-    let mut kinds = SEEN.lock().unwrap();
-    let kind = key.split(':').next().unwrap_or_default();
-    if !kinds.contains_key(kind) { kinds.insert(kind.into(), Seen::default()); }
-    let m = kinds.get_mut(kind).expect("just put there");
-    if m.now.len() >= MAX_SEEN || !(0..60_000).contains(&(now - m.since)) {
-        m.before = std::mem::take(&mut m.now);
-        m.since = now;
+    TRIES.lock().unwrap().allow(key, max)
+}
+
+static TRIES: Mutex<Tries> = Mutex::new(Tries(std::collections::BTreeMap::new()));
+
+/// There are about five kinds. Past MAX_KINDS, and for keys that name none, one more holds all the rest, so what this
+/// remembers has an end whatever the keys are.
+const MAX_KINDS: usize = 16;
+
+struct Tries(std::collections::BTreeMap<String, Seen>);
+
+impl Tries {
+    fn allow(&mut self, key: &str, max: usize) -> bool {
+        let now = now_millis();
+        let mut kind = key.split_once(':').map_or("", |(kind, _)| kind);
+        if !self.0.contains_key(kind) && self.0.len() >= MAX_KINDS { kind = ""; }
+        let m = self.0.entry(kind.into()).or_default();
+        if m.now.len() >= MAX_SEEN || !(0..60_000).contains(&(now - m.since)) {
+            m.before = std::mem::take(&mut m.now);
+            m.since = now;
+        }
+        let before = m.before.remove(key);
+        let v = m.now.entry(key.to_string()).or_insert_with(|| before.unwrap_or_default());
+        v.retain(|&t| t > now - 60_000);
+        if v.len() >= max { return false; }
+        v.push(now);
+        true
     }
-    let before = m.before.remove(key);
-    let v = m.now.entry(key.to_string()).or_insert_with(|| before.unwrap_or_default());
-    v.retain(|&t| t > now - 60_000);
-    if v.len() >= max { return false; }
-    v.push(now);
-    true
+
+    /// Whether PEER may try to join. The limit for all of them together comes first: whom it refuses is not remembered, so
+    /// many keys can't make the tries of another one forgotten. A reply carrying the nonce of an invite still OPEN here is
+    /// not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute.
+    fn join(&mut self, peer: &str, open: bool) -> bool {
+        (open || self.allow("join:all", 30)) && self.allow(peer, 5)
+    }
 }
 
 pub const MAX_JOIN_REQUEST: usize = 1024;
@@ -1134,9 +1159,8 @@ pub fn open_invite(node: &Node, peer: &[u8; 32], req: &[u8]) -> Option<[u8; 16]>
 pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
     let open = open_invite(node, peer, req).is_some();
     let peer = fmt_key(peer);
-    // Keys cost nothing, so the overall limit is the one that binds; a reply carrying the nonce of an invite still open
-    // here is not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute.
-    let out = if !allow(&peer, 5) || (!open && !allow("join:all", 30)) {
+    // Keys cost nothing, so the overall limit is the one that binds.
+    let out = if !TRIES.lock().unwrap().join(&peer, open) {
         json!({ "error": "too many join attempts; try again in a minute" })
     } else {
         match std::str::from_utf8(req).map_err(|_| ApiError::new(400, "not text")).and_then(|r| admit(node, r, Some(&peer))) {
@@ -1358,17 +1382,21 @@ pub(crate) mod tests {
         assert_eq!(names(&h), ["hugo"]);
         let contact = joins("iris", false, &|| { a.store.conn().execute("UPDATE join_invites SET exact = NULL WHERE name = 'iris'", []).unwrap(); }).0;
         a.store.conn().execute("INSERT INTO people_nodes (node) VALUES (?)", [fmt_key(&contact.seed.public())]).unwrap();
+        // A name that a contact added on an invited computer is for the one contact as well.
+        let bobs = fmt_key(&b.seed.public());
+        edit_trust(&a, |list, _, _| { list.nodes.iter_mut().find(|n| n.key == bobs).unwrap().names.push("plum".into()); Ok(()) }).unwrap();
+        a.store.conn().execute("INSERT INTO people_added (node, what, entry) VALUES (?, 'name', 'plum')", [&bobs]).unwrap();
 
         let step = |what: &str| {
             let v = widen(&a, &signed(&a, "widen", what, json!({ "do": what }))).unwrap();
             v["guests"].as_array().unwrap().iter().map(|g| format!("{} {}", g["name"].as_str().unwrap(), g["state"].as_str().unwrap())).collect::<Vec<_>>()
         };
-        let said = ["bob already", "erin exact", "fern no", "gus no", "hugo can"];
+        let said = ["bob already", "plum exact", "erin exact", "fern no", "gus no", "hugo can"];
         assert_eq!(step("list"), said);
         assert_eq!(names(&h), ["hugo"], "the list changes nothing");
         assert_eq!(step("allow"), said);
         assert_eq!((names(&h), names(&e), names(&contact)), (vec!["hugo".to_string(), "hugo.".into()], vec!["erin".to_string()], vec!["iris".to_string()]));
-        assert_eq!(step("list")[4], "hugo already");
+        assert_eq!(step("list")[5], "hugo already");
     }
 
     #[test]
@@ -1458,6 +1486,32 @@ pub(crate) mod tests {
         println!("2000 tries of new keys: {few:?} with none before them, {many:?} with 12000");
         assert_eq!(one(8), 2, "five in a minute");
         assert!(many < few * 10 + std::time::Duration::from_millis(50), "{few:?}, then {many:?}");
+    }
+
+    /// The tries of one computer stay counted while any number of others try, and whoever has an open invite gets in then.
+    #[test]
+    fn many_strangers_make_no_try_to_join_forgotten() {
+        let mut tries = Tries(Default::default());
+        let key = |i: usize| fmt_key(&std::array::from_fn(|b| (i >> (8 * (b % 4))) as u8));
+        let first = key(1);
+        assert_eq!((0..8).filter(|_| tries.join(&first, true)).count(), 5);
+        let let_try = (2..2 * MAX_SEEN + 10).filter(|i| tries.join(&key(*i), false)).count();
+        assert_eq!(let_try, 30);
+        assert!(!tries.join(&first, true), "its five tries are still known");
+        assert!(tries.join(&key(0), true), "an open invite gets its tries");
+        let kept: usize = tries.0.values().map(|s| s.now.len() + s.before.len()).sum();
+        assert!(kept < 40, "{kept} keys kept");
+    }
+
+    /// However the keys look, few kinds of them are kept, and each key still counts.
+    #[test]
+    fn counting_tries_keeps_few_kinds_of_keys() {
+        let mut tries = Tries(Default::default());
+        let one = |t: &mut Tries, key: &str| (0..8).filter(|_| t.allow(key, 5)).count();
+        for i in 0..1000 {
+            assert_eq!((one(&mut tries, &format!("kind{i}:key")), one(&mut tries, &format!("bare{i}"))), (5, 5), "{i}");
+        }
+        assert!(tries.0.len() <= MAX_KINDS + 1, "{} kinds", tries.0.len());
     }
 
     /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with
@@ -1927,5 +1981,28 @@ pub(crate) mod tests {
         let s2 = make("dave", "");
         assert_eq!(read_invite(&s2, now).unwrap().relay, vec!["n0".to_string(), "https://relay.example.org".into()]);
         println!("invite {} chars with a current, {plain} without; reply {} chars", s.len(), rs.len());
+    }
+
+    /// Joining by the invite of a computer that is known here by a contact: it is trusted like any that invites, and the
+    /// contact stays.
+    #[test]
+    fn joining_where_a_contact_is_leaves_the_contact() {
+        let (a, j) = (node_on([3u8; 32], &["alice"]), node_on([3u8; 32], &["carol"]));
+        let inv = make(&a, "carol.x", "");
+        let key = fmt_key(&a.seed.public());
+        edit_trust(&j, |list, _, db| {
+            list.nodes.push(NodeEntry { name: "bob".into(), key: key.clone(), addrs: vec![], names: vec!["bob".into()] });
+            list.scoped.push(currents_core::ScopedNode { key: key.clone(), share: vec!["carol".into()] });
+            db.execute("INSERT INTO people_nodes (node) VALUES (?)", [&key]).map_err(anyhow::Error::from)?;
+            db.execute("INSERT INTO people_contacts (node, them, me, grp, how, since, mark, seen) VALUES (?, 'bob', 'carol', '', 'yes', 0, '', 0)", [&key]).map_err(anyhow::Error::from)?;
+            Ok(())
+        }).unwrap();
+        join(&j, &inv).unwrap();
+        let list = j.members.read().unwrap().clone();
+        let names = &list.nodes.iter().find(|n| n.key == key).unwrap().names;
+        assert!(names.contains(&"alice".to_string()) && names.contains(&"bob".to_string()), "{names:?}");
+        assert!(!list.is_scoped(&a.seed.public()), "like any computer whose invite was used");
+        let added = crate::people::added(&j.store.read(), &key, "name").unwrap();
+        assert_eq!(added, std::collections::HashSet::from(["bob".to_string()]), "still between the two");
     }
 }

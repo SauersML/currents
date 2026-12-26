@@ -64,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/kel", get(kel_get).post(kel_post))
         .route("/api/kel/vouches", axum::routing::post(kel_vouch))
         .route("/api/invites", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::invite)))
+        .route("/api/exchange", axum::routing::post(exchange))
         .route("/api/joins", axum::routing::post(join))
         .route("/api/invites/joined", get(joined).post(joined_seen))
         .route("/api/invites/open", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::open_invites)))
@@ -499,6 +500,13 @@ async fn owner_step(State(s): State<AppState>, headers: HeaderMap, body: Bytes,
                     step: fn(&Node, &Value) -> Result<Value, ApiError>) -> Result<Response, ApiError> {
     let v = local_json(&headers, &body)?;
     Ok(json_resp(blocking(&s.node, move |n| step(n, &v)).await?, 200))
+}
+
+// A signed file can be larger than an invite. Keep the ordinary 2 MiB axum limit.
+async fn exchange(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    loopback_host(&headers)?;
+    let v = json_object(&headers, &body, 2 << 20)?;
+    Ok(json_resp(blocking(&s.node, move |n| crate::exchange::step(n, &v)).await?, 200))
 }
 
 /// POST /api/joins {invite, ts, sig, wait_s?, turn_s?}: check the invite, present this node to the inviting node (up to
@@ -1255,8 +1263,9 @@ mod tests {
     async fn a_file_opened_in_the_page_is_fetched_and_counts_as_opened() {
         let (node, alice, b, _, _rx) = crate::node::tests::setup();
         let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
-        let id = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
-        node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [id] })).unwrap();
+        let up = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
+        let id = node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [up] })).unwrap().row
+            .to_message()["files"][0]["id"].as_str().unwrap().to_string(); // sealed anew for its letter
         let sealed_file = node.store.get_blob(&id).unwrap().unwrap();
         let guest = currents_core::keys::fmt_key(&b.public());
         {   // as if a guest had sent it and nobody had opened it yet
@@ -1290,6 +1299,24 @@ mod tests {
         let opened = || node.store.conn().query_row("SELECT opened FROM guard_blobs WHERE id = ?", [&id], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!((sealed(addr, &key, &look, None).await.0, opened()), (200, 0));
         assert_eq!((sealed(addr, &key, &click, None).await.0, opened()), (200, 1));
+    }
+
+    /// A request with a date that no clock has gets the answer of a stale one, and the page goes on.
+    #[tokio::test]
+    async fn a_request_with_an_impossible_date_is_a_stale_one() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        for (i, t) in [i64::MIN, currents_core::now_millis().wrapping_add(i64::MIN), i64::MAX].into_iter().enumerate() {
+            let (_, body) = raw(addr, &crate::ui::client::seal_request(&key, t, &format!("{i:032}"), "/ui/api/me", None)).await;
+            assert_eq!(crate::ui::client::open_answer(&key, &body).unwrap().0["s"], 409, "{t}");
+        }
+        assert_eq!(sealed(addr, &key, "/ui/api/me", None).await.0, 200);
     }
 
     /// A page key that is refused leaves no view behind.

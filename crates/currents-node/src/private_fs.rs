@@ -78,12 +78,13 @@ fn ace_end(s: &str) -> Option<usize> {
 
 /// Check an SDDL string (owner and DACL). Err names the owner, who can always change the list, or the first trustee that
 /// an allow entry grants access to, if that is another than `user` (a SID string), SYSTEM or the administrators. A missing
-/// (NULL) DACL grants everyone.
+/// (NULL) DACL grants everyone. `nobody`: a SID that no account has, as in a file from an earlier installation; it counts as
+/// the user's.
 #[cfg(any(windows, test))]
-pub fn sddl_private(sddl: &str, user: &str) -> std::result::Result<(), String> {
+pub fn sddl_private(sddl: &str, user: &str, nobody: Option<&str>) -> std::result::Result<(), String> {
     let owner = sddl_owner(sddl);
     // The built-in administrator and those of a domain are administrators: they can take any file.
-    if let Some(o) = owner.as_deref().filter(|o| *o != user && !PRIVILEGED.contains(o) && !["LA", "DA", "EA", "DD"].contains(o)) {
+    if let Some(o) = owner.as_deref().filter(|o| *o != user && Some(*o) != nobody && !PRIVILEGED.contains(o) && !["LA", "DA", "EA", "DD"].contains(o)) {
         return Err(o.to_string());
     }
     let Some(at) = sddl.find("D:") else { return Err("everyone (no access list)".into()) };
@@ -281,11 +282,9 @@ mod imp {
     }
 
     pub fn check_file(file: &File, path: &Path) -> Result<()> {
-        let (mut sddl, user) = (sddl_of(file)?, user_sid()?);
-        if let Some(o) = sddl_owner(&sddl).filter(|o| *o != user && o.starts_with("S-1-5-21-") && nobody_has(o)) {
-            sddl = sddl.replace(&o, &user);
-        }
-        if let Err(who) = sddl_private(&sddl, &user) {
+        let (sddl, user) = (sddl_of(file)?, user_sid()?);
+        let nobody = sddl_owner(&sddl).filter(|o| *o != user && o.starts_with("S-1-5-21-") && nobody_has(o));
+        if let Err(who) = sddl_private(&sddl, &user, nobody.as_deref()) {
             let own = if sddl_owner(&sddl).as_ref() == Some(&who) { format!("takeown /F \"{}\", then ", path.display()) } else { String::new() };
             anyhow::bail!("{} must be private but {who} can access it; allow only your user \
                 ({own}icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:F\")", path.display(), path.display());
@@ -391,34 +390,38 @@ mod tests {
 
     #[test]
     fn sddl_allows_only_the_user_owner_system_and_administrators() {
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001G:S-1-5-21-1-2-3-513D:P(A;;FA;;;S-1-5-21-1-2-3-1001)", ME), Ok(()));
-        assert_eq!(sddl_private("O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-1-2-3-1001)", ME), Ok(()));
-        assert_eq!(sddl_private("O:BAD:P(A;OICIIO;GA;;;CO)(D;;FA;;;WD)", ME), Ok(()));
-        assert_eq!(sddl_private("O:DDD:P", ME), Ok(()));
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:P(A;;FR;;;WD)", ME), Err("WD".into()));
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:AI(A;ID;0x1200a9;;;BU)", ME), Err("BU".into()));
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:P(A;;FA;;;S-1-5-21-1-2-3-1002)", ME), Err("S-1-5-21-1-2-3-1002".into()));
-        assert!(sddl_private("O:S-1-5-21-1-2-3-1001D:NO_ACCESS_CONTROL", ME).is_err());
-        assert!(sddl_private("O:S-1-5-21-1-2-3-1001", ME).is_err());
-        assert_eq!(sddl_private("O:BAD:P(A;;FA;;;LA)", "S-1-5-21-1-2-3-500"), Ok(()));
-        assert_eq!(sddl_private("O:BAD:P(A;;FA;;;LA)", ME), Err("LA".into()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001G:S-1-5-21-1-2-3-513D:P(A;;FA;;;S-1-5-21-1-2-3-1001)", ME, None), Ok(()));
+        assert_eq!(sddl_private("O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-1-2-3-1001)", ME, None), Ok(()));
+        assert_eq!(sddl_private("O:BAD:P(A;OICIIO;GA;;;CO)(D;;FA;;;WD)", ME, None), Ok(()));
+        assert_eq!(sddl_private("O:DDD:P", ME, None), Ok(()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:P(A;;FR;;;WD)", ME, None), Err("WD".into()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:AI(A;ID;0x1200a9;;;BU)", ME, None), Err("BU".into()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:P(A;;FA;;;S-1-5-21-1-2-3-1002)", ME, None), Err("S-1-5-21-1-2-3-1002".into()));
+        assert!(sddl_private("O:S-1-5-21-1-2-3-1001D:NO_ACCESS_CONTROL", ME, None).is_err());
+        assert!(sddl_private("O:S-1-5-21-1-2-3-1001", ME, None).is_err());
+        assert_eq!(sddl_private("O:BAD:P(A;;FA;;;LA)", "S-1-5-21-1-2-3-500", None), Ok(()));
+        assert_eq!(sddl_private("O:BAD:P(A;;FA;;;LA)", ME, None), Err("LA".into()));
     }
 
     #[test]
     fn sddl_reads_the_whole_list_and_who_the_file_belongs_to() {
         // The owner of a file can always change who may read it.
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1002D:P(A;;FA;;;S-1-5-21-1-2-3-1001)", ME), Err("S-1-5-21-1-2-3-1002".into()));
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1002D:P(A;;FA;;;S-1-5-21-1-2-3-1002)(A;;FA;;;S-1-5-21-1-2-3-1001)", ME),
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1002D:P(A;;FA;;;S-1-5-21-1-2-3-1001)", ME, None), Err("S-1-5-21-1-2-3-1002".into()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1002D:P(A;;FA;;;S-1-5-21-1-2-3-1002)(A;;FA;;;S-1-5-21-1-2-3-1001)", ME, None),
                    Err("S-1-5-21-1-2-3-1002".into()));
         for owner in ["SY", "BA", "LA", "DA", "S-1-5-18", "S-1-5-32-544", ME] {
-            assert_eq!(sddl_private(&format!("O:{owner}D:P(A;;FA;;;{ME})"), ME), Ok(()), "{owner}");
+            assert_eq!(sddl_private(&format!("O:{owner}D:P(A;;FA;;;{ME})"), ME, None), Ok(()), "{owner}");
         }
+        // A SID that nobody has counts as the user's, and no other that begins or ends like it.
+        let old = "S-1-5-21-1-2-3-100";
+        assert_eq!(sddl_private(&format!("O:{old}D:P(A;;FA;;;{old})(A;;FA;;;{ME})"), ME, Some(old)), Ok(()));
+        assert_eq!(sddl_private(&format!("O:{old}D:P(A;;FA;;;{ME})(A;;FR;;;{old}2)"), ME, Some(old)), Err(format!("{old}2")));
         // An entry with a condition has brackets of its own, and text in quotes.
         let mine = "(XA;;FA;;;S-1-5-21-1-2-3-1001;(Exists WIN://SYSAPPID))";
-        assert_eq!(sddl_private(&format!("O:BAD:P{mine}"), ME), Ok(()));
-        assert_eq!(sddl_private(&format!("O:BAD:P{mine}(A;;FR;;;WD)"), ME), Err("WD".into()));
-        assert_eq!(sddl_private("O:BAD:P(XA;;FA;;;SY;(@User.Title == \"a) b(\"))(A;;FR;;;BU)", ME), Err("BU".into()));
-        assert!(sddl_private("O:BAD:P(A;;FA;;;SY)x(A;;FR;;;WD)", ME).is_err());
+        assert_eq!(sddl_private(&format!("O:BAD:P{mine}"), ME, None), Ok(()));
+        assert_eq!(sddl_private(&format!("O:BAD:P{mine}(A;;FR;;;WD)"), ME, None), Err("WD".into()));
+        assert_eq!(sddl_private("O:BAD:P(XA;;FA;;;SY;(@User.Title == \"a) b(\"))(A;;FR;;;BU)", ME, None), Err("BU".into()));
+        assert!(sddl_private("O:BAD:P(A;;FA;;;SY)x(A;;FR;;;WD)", ME, None).is_err());
     }
 
     #[test]

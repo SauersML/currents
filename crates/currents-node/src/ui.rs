@@ -218,9 +218,8 @@ async fn take_body(s: &AppState, body: Body, full: bool) -> Result<(Vec<u8>, Opt
         if n > UI_EXCHANGE_BODY { return Err(ApiError::new(413, "the request is too large")); }
         if refused.is_some() { continue; }
         if n > SMALL && permit.is_none() {
-            // Fewer than 16 bytes so far: then this chunk alone is over SMALL, and it holds the id.
-            let id = if out.len() >= 16 { &out[..16] } else { &chunk[..16] };
-            if !full || !s.ui.knows(id) { refused = Some(expired()); } else {
+            let id: Vec<u8> = out.iter().chain(&chunk).take(16).copied().collect();
+            if !full || !s.ui.knows(&id) { refused = Some(expired()); } else {
                 permit = s.ui.large.clone().try_acquire_owned().ok();
                 if permit.is_none() {
                     refused = Some(ApiError::new(503, "this computer is taking other files from its pages just now; try again in some seconds"));
@@ -598,6 +597,29 @@ mod tests {
         for no in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "createContextualFragment", "DOMParser", "srcdoc", "eval(", "new Function",
                    "setAttribute('on", " style=\"", " onclick=\"", " onload=\"", "javascript:"] {
             assert!(!page.contains(no), "{no}");
+        }
+    }
+
+    /// A large request is known by its first 16 bytes, however they are cut into pieces on the way.
+    #[tokio::test]
+    async fn a_large_request_is_known_by_its_id_however_it_is_cut() {
+        use super::{take_body, AppState, Body, Bytes, Caller, SMALL};
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let s = AppState { node: std::sync::Arc::new(node), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
+        let (key, _) = s.ui.open(who, true);
+        let id = derive(&currents_core::b64u_decode(&key).unwrap()).0;
+        let whole = [&id[..], &vec![7u8; SMALL + 100]].concat();
+        for cut in [0, 1, 8, 15, 16, 17, 100] {
+            let send = |b: &[u8]| {
+                let parts: Vec<Result<Bytes, std::io::Error>> = vec![Ok(Bytes::copy_from_slice(&b[..cut])), Ok(Bytes::copy_from_slice(&b[cut..]))];
+                Body::from_stream(futures::stream::iter(parts))
+            };
+            let got = take_body(&s, send(&whole), true).await;
+            assert!(got.is_ok_and(|(b, permit)| b == whole && permit.is_some()), "cut after {cut}");
+            let mut other = whole.clone();
+            other[0] ^= 1;
+            assert_eq!(take_body(&s, send(&other), true).await.map(|_| ()).unwrap_err().status, 401, "cut after {cut}");
         }
     }
 

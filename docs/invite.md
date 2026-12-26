@@ -90,7 +90,7 @@ What v0.5.6 needs there, measured shortly before it on Linux with all computers 
 | 200, all in one current | 34 KB a second | 3.5 MB a second | 0.2 GB |
 | 500, 200 of them in one current | 84 KB a second | 3.5 MB a second | 0.25 to 0.34 GB |
 
-So one computer that is always on serves 200 people comfortably; 500 worked in this test. All of them joined, 50 at the same
+So in this test one computer that was always on served 200 people, and 500 too. All of them joined, 50 at the same
 moment within 14 seconds. Memory on macOS and Windows was not measured.
 
 What costs is a letter to a large current: the inviting computer sends about 13 MB for one letter to 50 members and about

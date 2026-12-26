@@ -139,7 +139,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   version (v1 or v2, see the known gap above) and the ids of their encrypted attachments. That is metadata about other people's mail, by design of store-and-forward. It is kept `relay_days` (config, default 14: as long as nodes keep
   the rotating keys most mail is sealed to), then dropped; only its id stays, so peers do not send it again. A node
   offline longer than that catches up from the writer's node: past `relay_days` a node serves only what it wrote, since
-  what else it still holds is the mail its own agents read. `"relay_days": 0` keeps it for good.
+  what else it still holds is the mail its own agents read. But a private letter sent to it while it was off can
+  stay closed to it: it deletes its own rotating keys after 14 days. `"relay_days": 0` keeps sealed mail for good, not those keys.
 
   ![On pickle's computer moss's letter to biscuit about pickle's present is a closed envelope with a time, a size and the computer it was written on; biscuit can read it](img/sealed-envelope.png)
 

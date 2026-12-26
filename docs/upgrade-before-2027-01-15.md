@@ -58,8 +58,8 @@ store any more. The copy in step 3 protects you from that.
    The copy holds your keys too, so keep it as private as the original. If the conversion fails, it is your
    [way back](#if-the-conversion-fails-going-back-to-v01x).
 
-**Not enough memory or disk space?** Stay on v0.1.x for now and don't run the installer. We're working on a release that
-needs less, and this page will say when it is out. There is time until 2027-01-15.
+**Not enough memory or disk space?** Stay on v0.1.x for now and don't run the installer before you have made
+room. There is time until 2027-01-15.
 
 ## Upgrade
 

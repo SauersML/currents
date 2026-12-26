@@ -103,6 +103,8 @@ CREATE TABLE IF NOT EXISTS grants (env_id TEXT NOT NULL, key TEXT NOT NULL, ck T
 -- (`Node::granted`); only then are they in `grants`. `keys`: a JSON array.
 CREATE TABLE IF NOT EXISTS grants_due (env_id TEXT NOT NULL, grant_env TEXT NOT NULL, ck TEXT NOT NULL, thread TEXT NOT NULL,
   keys TEXT NOT NULL, PRIMARY KEY (env_id, grant_env)) WITHOUT ROWID;
+-- What this node wrote with a date ahead of its clock and sent at once: a change of a current's members (`Node::post`).
+CREATE TABLE IF NOT EXISTS sent_ahead (env_id TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS room_reads (viewer TEXT NOT NULL, thread TEXT NOT NULL, last_id INTEGER NOT NULL,
   PRIMARY KEY (viewer, thread));
 CREATE TABLE IF NOT EXISTS pending_blobs (id TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -680,7 +682,8 @@ pub(crate) fn visible_sql(viewer: &Caller) -> &'static str {
 /// them, whether or not this node can read them; newer ones by every node. `cutoff_ms` 0: everything (relay_days 0).
 ///
 /// Mail this node writes with a hold ("delay_s") is dated later than now; until then it is not served at all, nor
-/// counted in the day hashes peers compare, so no peer learns of it before its time.
+/// counted in the day hashes peers compare, so no peer learns of it before its time. What is dated later for another reason
+/// and was sent at once is served at once (`sent_ahead`).
 ///
 /// A scoped peer (`MemberList::scoped`) is served only rows it wrote or that were sealed to it (`SCOPE_SQL`), and its
 /// day hashes count only those, so it and this node agree on what it should hold.
@@ -704,7 +707,7 @@ const SCOPE_SQL: &str = "(?5 IS NULL OR node = json_extract(?5, '$.node')
 impl Served {
     /// Whether a `replicated` row is served; ?1 to ?5 are `params`' own, a query's start at ?6.
     fn sql() -> String {
-        format!("(node = ?1 OR ts >= ?2 OR received >= ?3) AND NOT (node = ?1 AND ts > ?4) AND {SCOPE_SQL}")
+        format!("(node = ?1 OR ts >= ?2 OR received >= ?3) AND NOT (node = ?1 AND ts > ?4 AND env_id NOT IN (SELECT env_id FROM sent_ahead)) AND {SCOPE_SQL}")
     }
 
     fn params<const N: usize>(&self, rest: [Value; N]) -> impl rusqlite::Params {
@@ -1630,7 +1633,7 @@ impl Store {
             }
         }
         // Today and later (served only): by the day index, those days' rows alone.
-        let mut st = tx.prepare("SELECT day, env_id FROM replicated WHERE day >= ?3 AND NOT (ts > ?2 AND node = ?1)
+        let mut st = tx.prepare("SELECT day, env_id FROM replicated WHERE day >= ?3 AND NOT (ts > ?2 AND node = ?1 AND env_id NOT IN (SELECT env_id FROM sent_ahead))
                                  UNION SELECT day, env_id FROM pruned WHERE day >= ?3 ORDER BY day, env_id")?;
         let mut live = BTreeMap::<String, currents_core::anchor::DayHasher>::new();
         let mut rows = st.query(params![me, now, today])?;
@@ -1658,7 +1661,7 @@ impl Store {
         }
         // Dropped envelopes (`pruned`) count as held: the hash matches peers that keep them, and no peer resends them.
         let mut st = db.prepare("SELECT day, env_id FROM replicated
-                                 WHERE NOT (ts > ?2 AND node = ?1)
+                                 WHERE NOT (ts > ?2 AND node = ?1 AND env_id NOT IN (SELECT env_id FROM sent_ahead))
                                  UNION SELECT day, env_id FROM pruned ORDER BY day, env_id")?;
         // Unserved, ?2 sorts after every ts: no row is left out.
         let (me, now) = served.map_or((String::new(), "~".into()), |s| (s.me.clone(), currents_core::ts_from_millis(s.now_ms)));
@@ -2702,6 +2705,12 @@ impl Store {
     /// out.
     pub fn undropped(&self) -> u64 {
         self.undropped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Written down before the envelope is stored: it is dated ahead and goes out at once.
+    pub fn note_sent_ahead(&self, env_id: &str) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO sent_ahead (env_id) VALUES (?)", [env_id])?;
+        Ok(())
     }
 
     /// The keys that a checked grant lets read an envelope.

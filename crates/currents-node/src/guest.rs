@@ -375,9 +375,10 @@ impl Node {
                 *names = kept;
             }
         }
-        let known: Vec<_> = metas.iter().map(|(.., m)| m.known_adds()).collect();
+        let known: Vec<_> = metas.iter().map(|(.., m)| (m.known_adds(), m.after())).collect();
         let mut events: Vec<current::Folded> = metas.iter().zip(&known)
-            .filter_map(|((id, ts, from, m), known)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event, known: known.as_ref() })).collect();
+            .filter_map(|((id, ts, from, m), (known, after))| m.event.as_ref()
+                .map(|event| current::Folded { id, ts, from, event, known: known.as_ref(), after })).collect();
         let mut state = current::fold(id, &mut events);
         let mut then: Vec<_> = then.iter().map(|t| current::fold_until(id, &mut events, Some(*t))).collect();
         for name in &later { for s in std::iter::once(&mut state).chain(&mut then) { s.members.remove(name); } }

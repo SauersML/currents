@@ -1389,7 +1389,7 @@ impl Node {
             Some(Value::String(m)) => m.clone(),
             Some(Value::Null) | None => build_meta(body, &text, &thread, &who.name, |current| {
                 self.current_state(current).ok().flatten().map(|s| s.members.keys().cloned().collect()).unwrap_or_default()
-            }).and_then(|raw| self.with_known_adds(raw, &who.name))?,
+            }).and_then(|raw| self.with_known_events(raw, &who.name))?,
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the current's fields")),
         };
         let meta = currents_core::current::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
@@ -1580,7 +1580,9 @@ impl Node {
         // One reading of the clock: a second one, a millisecond later under load, made the hold of an undelayed post
         // negative, so it was never sent to gossip (and `as u64` would have made it all but endless).
         let now = now_millis();
-        let t = {
+        // Who was taken out or has left is out at once: that waits for nothing written before, and says nothing of it.
+        let out = matches!(meta.event, Some(currents_core::current::Event::Remove { .. } | currents_core::current::Event::Leave {}));
+        let t = if out { now } else {
             let mut last = self.last_written.lock().unwrap();
             // What a clock that was ahead left here counts no further than a hold can reach.
             *last = (now + hold_ms).max((*last).min(now + MAX_SEND_DELAY_S as i64 * 1000));
@@ -1592,6 +1594,7 @@ impl Node {
             (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, t, now)?,
             _ => t,
         };
+        let ahead = hold_ms == 0 && t > now;
         // Every attachment goes out sealed afresh: its blob id is new on the wire and links no two messages.
         let mut file_ids = Vec::new();
         let mut files = Vec::new();
@@ -1650,6 +1653,7 @@ impl Node {
             hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide, ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
+        if ahead { self.store.note_sent_ahead(&env.id)?; }
         let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now_millis(), &extra)? {
             Some(row) => row,
             None => {
@@ -1695,6 +1699,35 @@ impl Node {
         Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits, no_way }))
     }
 
+    /// The fields of a change of a current's members, with what this node knows of it that the dates can't say
+    /// (`current::fold`).
+    fn with_known_events(&self, raw: String, by: &str) -> Result<String, ApiError> {
+        use currents_core::current::{Event, Meta, AFTER, MAX_AFTER};
+        let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
+        let (Some(current), false) = (&meta.current, matches!(meta.event, None | Some(Event::Vouch { .. }))) else { return Ok(raw) };
+        // `after_known_events` dates it after all others.
+        let far = ts_from_millis(now_millis() + currents_core::envelope::FUTURE_SKEW_MS);
+        let after: Vec<String> = self.store.event_steps(current)?.into_iter()
+            .filter(|r| r.1 >= far && !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. }))).map(|r| r.0).collect();
+        if after.len() > MAX_AFTER {
+            return Err(ApiError::new(409, format!("not done: {} changes of {current} are dated days ahead, from a time when a clock was wrong, and \
+                this one could not be put after them. Make a new current with those who should be in it", after.len())));
+        }
+        if after.is_empty() { return self.with_known_adds(raw, by) }
+        meta.ext.insert(AFTER.into(), json!(after));
+        self.with_known_adds(serde_json::to_string(&meta).map_err(anyhow::Error::from)?, by)
+    }
+
+    /// Whether those of `names` whom a change by `who` took out of a current are out of it here, where that is asked before
+    /// each post. An error names those who are not, so that nobody takes them for gone.
+    fn are_out(&self, current: &str, names: &[String]) -> Result<(), ApiError> {
+        let Some(state) = self.current_state(current)? else { return Ok(()) };
+        let still: Vec<&str> = names.iter().filter(|n| state.is_member(n)).map(String::as_str).collect();
+        if still.is_empty() { return Ok(()) }
+        Err(ApiError::new(409, format!("not done: {} still in {current} and can read what is posted there. To go on without them, \
+            make a new current", if still.len() == 1 { format!("{} is", still[0]) } else { format!("{} are", still.join(", ")) })))
+    }
+
     /// The fields of a creator's removal in a private current, with the adds that this node has of those it removes
     /// (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
     fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
@@ -1716,7 +1749,8 @@ impl Node {
     }
 
     /// When a change of a current's members is dated: at `t`, and after every other that this node has there, as those count
-    /// in the order of their dates and the clock of who wrote one may be some minutes ahead. No later than others take it.
+    /// in the order of their dates and the clock of who wrote one may be some minutes ahead. No later than others take it: what is
+    /// dated further ahead it names (`with_known_events`).
     fn after_known_events(&self, current: &str, t: i64, now: i64) -> Result<i64> {
         use currents_core::current::{Event, Meta};
         let last = self.store.event_steps(current)?.into_iter()
@@ -1971,11 +2005,16 @@ impl Node {
                 if !creator && !open && members.iter().any(|m| !currents_core::addr::same(m, &who.name)) {
                     return Err(ApiError::new(403, "only the creator removes others; use leave"));
                 }
-                self.current_send(who, current, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members }))
-                    .map(|_| json!({}))
+                self.current_send(who, current, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members: members.clone() }))?;
+                self.are_out(current, &members)?;
+                Ok(json!({}))
             }
             "leave" if crate::people::decline(self, who, current)? => Ok(json!({ "people_only": true })),
-            "leave" => self.current_send(who, current, json!({ "text": "left the current" }), Some(&Event::Leave {})).map(|_| json!({})),
+            "leave" => {
+                self.current_send(who, current, json!({ "text": "left the current" }), Some(&Event::Leave {}))?;
+                self.are_out(current, std::slice::from_ref(&who.name))?;
+                Ok(json!({}))
+            }
             "vouch" => {
                 if !currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
                     return Err(ApiError::new(403, "only the current's creator vouches for its members"));
@@ -7383,5 +7422,43 @@ pub(crate) mod tests {
         assert_eq!(offer(&mac, &pod, ""), 0);
         assert!(reads(&pod, "dana", &later) && !reads(&pod, "dana.lab", &later));
         assert!(pod.store.grants_due(&later).unwrap().is_empty());
+    }
+
+    /// The creator's clock was ahead when it made the current, or when it added somebody, and is right again; its node was
+    /// started again since or not. Whom it takes out then is out, here and wherever the change comes, and nothing more is
+    /// sealed to that one.
+    #[test]
+    fn a_removal_counts_though_the_clock_was_ahead_before_it() {
+        for ahead in [120_000, 1_200_000, 15 * 86_400_000i64] {
+            for restart in [false, true] {
+                let (mut mac, pod, _ops, bob, _dana) = plan_of_two();
+                mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+                // What a node writes with such a clock, as its own store has it afterwards.
+                let ts = ts_from_millis(now_millis() + ahead);
+                mac.store.conn().execute("UPDATE messages SET ts = ?, day = substr(?, 1, 10) WHERE kind = 'event'", [&ts, &ts]).unwrap();
+                if restart {
+                    let path = std::path::PathBuf::from(mac.store.conn().path().unwrap());
+                    let (seed, list, held) = (mac.seed.clone(), mac.members.read().unwrap().clone(), mac.held());
+                    drop(mac);
+                    mac = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+                }
+                take_out(&mac, &bob, "dana");
+                assert_eq!(in_plan(&mac), ["h.bob", "h.heron"], "{ahead} ms ahead, restart: {restart}");
+                let dana = fmt_key(&pod.held().into_iter().find(|h| h.0 == "dana").unwrap().1.public());
+                let next = mac.current_send(&bob, "h.bob/plan", json!({ "text": "without dana" }), None).unwrap();
+                assert!(!next.row.wrapped_to.contains(&dana), "{ahead} ms ahead, restart: {restart}");
+                // Added again, it is in, and out again after one more removal.
+                mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+                assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron"]);
+                take_out(&mac, &bob, "dana");
+                assert_eq!(in_plan(&mac), ["h.bob", "h.heron"]);
+                // A sync gets every removal now, whatever its date.
+                let out: Vec<String> = mac.store.conn().prepare("SELECT env_id FROM messages WHERE kind = 'event' AND meta LIKE '%\"remove\"%'").unwrap()
+                    .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+                let served: Vec<String> = [0, 1].iter().flat_map(|d| mac.store.ids_for_day(&ts_from_millis(now_millis() + d * 86_400_000)[..10], "", 1000, &mac.served()).unwrap()).collect();
+                assert!(out.len() == 2 && out.iter().all(|id| served.contains(id)), "{ahead} ms ahead, restart: {restart}");
+                assert_eq!(mac.store.served_day_hashes(&mac.served()).unwrap(), mac.store.day_hashes_scan(Some(&mac.served())).unwrap());
+            }
+        }
     }
 }

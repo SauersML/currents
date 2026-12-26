@@ -643,6 +643,7 @@ mod tests {
         let ((gone, files), (there, _)) = (post("a far shell", json!([f])), post("a near shell", json!([])));
         // The letter has it under an id of its own.
         assert_eq!(mac.store.conn().execute("DELETE FROM blobs WHERE id = ?", [files[0]["id"].as_str().unwrap()]).unwrap(), 1);
+        std::fs::remove_file(dir.join("asked")).unwrap(); // it has what was in the attachments, too
         set(&dir, "h.eve", PEARL);
         let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
         assert!(note.contains("1 earlier post was not passed on"), "{note}");
@@ -852,8 +853,8 @@ mod tests {
     fn a_long_history_is_shown_in_parts() {
         let (mac, [_, eve, _], dir) = with_folder();
         let (reef, _) = mac.new_current(&eve, "reef", &["dana".into()], "", false).unwrap();
+        let files: Vec<Value> = (0..5).map(|k| mac.upload(&eve, &format!("{k}.txt"), "text/plain", b"a shell").unwrap()["id"].clone()).collect();
         for i in 0..11 {
-            let files: Vec<Value> = (0..5).map(|k| mac.upload(&eve, &format!("{i}-{k}.txt"), "text/plain", b"a shell").unwrap()["id"].clone()).collect();
             mac.current_send(&eve, &reef, json!({ "text": format!("shells {i}"), "files": files }), None).unwrap();
         }
         set(&dir, "h.eve", r#"printf '%s\n' "$L" >> asked; for p in $(printf %s "$L" | grep -o '"path":"[^"]*"' | cut -d'"' -f4); do cat "$p" > /dev/null || exit 1; sleep 0.2; done"#);
@@ -875,7 +876,7 @@ mod tests {
         }
         assert_eq!(beside(""), "");
         assert_eq!(beside(r#" { "room": "moss/reef" }  "#), "");
-        let keys = json!({ "grant": [{ "env": "x", "ck": "y" }], "room": "moss/reef" }).to_string();
+        let keys = json!({ "grant": [{ "env": "a".repeat(64), "ck": currents_core::b64u(&[7u8; 32]) }], "room": "moss/reef" }).to_string();
         assert_eq!(beside(&keys), "\n[the keys of 1 earlier posts]");
         assert_eq!(beside(r#"{"room":"moss/reef","mentions":["a \" b"]}"#), "\n{\"mentions\":[\"a \\\" b\"]}");
     }

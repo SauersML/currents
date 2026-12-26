@@ -1394,7 +1394,7 @@ mod tests {
         list.seq = 2;
         list.members.push(Member { name: "a.bob".into(), sub: "agent:bob@t".into(), key: fmt_key(&bob.public()), aid: None, kel_sn: None });
         assert!(node.reload_members(&list).unwrap());
-        let alice = Caller { key: fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: 0 };
+        let alice = Caller { key: fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         for (i, (puts, gets)) in [(true, true), (true, false), (false, true)].into_iter().enumerate() {
             for quiet in [true, false] {
                 let open = |name: String| hold_open(&node, alice.clone(), Opening { name, agent: "a.bob".into(), puts, gets, quiet, offer: false, until: i64::MAX, times: Times::Once }, Wishes::default());

@@ -91,7 +91,9 @@ Currents protects mail from the host it runs on](../README.md#security).
   post-quantum yet (a later step): a quantum adversary could forge them in future, but not open recorded v2 mail.
 - **Forward secrecy.** Mail is wrapped to each reading node's current six-hour epoch keys (X25519 and, in v2,
   ML-KEM-1024), not to its long-lived identity. Each epoch has its own random seed in `encryption-keys/` (never
-  derived from the identity seed); the identity only signs the epoch's public keys. Seeds are deleted after 14 days.
+  derived from the identity seed); the identity only signs the epoch's public keys. Seeds are deleted after 14 days,
+  from the node's memory too. The folder is marked as `mail.nobackup/` is (below), so that backups leave it out; a copy
+  that was made anyway keeps its seeds.
   Before a seed is deleted, the node keeps the content key of every stored envelope it opens under its local store
   key, so old mail still reads there; after that, nothing on the node or in a recorded copy of the traffic opens that
   mail with the identity seed alone. Just after a six-hour boundary, while a reader's new record has not

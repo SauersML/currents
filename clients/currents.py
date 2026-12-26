@@ -4877,6 +4877,10 @@ def cmd_wait(a):
             return for_me(m, me)
         return bool(orig and m.get("reply_to") == orig["id"]) or (
             a.mention and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
+    if for_a_person():
+        print("Waiting for %s, %s at most. Ctrl-C stops it." % (
+            "the answer to %s" % _name(orig["id"]) if orig and not a.mention else "a letter that names you" if a.mention else "the next letter to you",
+            "%d minutes" % (a.timeout // 60) if a.timeout >= 120 else "%d seconds" % a.timeout), file=sys.stderr, flush=True)
     m = wait_mail(ident, after, a.timeout, match)
     if notices:
         sys.stderr.write("currents: meanwhile this computer's node wrote to you, too (%d): currents read --from %s\n" % (len(notices), NOTICE_SENDER))
@@ -4935,6 +4939,14 @@ def mark_read(ident, current, seq):
         pass  # the letters were shown; only the count stays
 
 
+def none_here(ident, a):
+    # What a person reads in place of nothing at all.
+    if any(getattr(a, k) is not None for k in ("thread", "from_", "to", "q", "after", "before")):
+        return "No letters like that. All those to you: currents read --to-me"
+    return ("No letters to you yet. When one comes: currents wait\nWhat became of those you sent: currents sent. To write one: "
+            "currents send --to NAME 'hello', and currents who lists the names")
+
+
 def cmd_read(a):
     ident = load_identity(a.as_, using=None if a.peek or getattr(a, "batch", None) else "read")  # a batch is named only to the thread it woke
     if getattr(a, "batch", None) is not None:
@@ -4959,6 +4971,8 @@ def cmd_read(a):
     else:
         for m in msgs:
             show(m, me=ident["name"])
+        if not msgs and for_a_person():
+            print(none_here(ident, a))
         if not a.peek:
             mark_shown(ident, msgs)
         if a.batch:

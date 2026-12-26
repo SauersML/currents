@@ -74,6 +74,8 @@ const CLOSE_WAIT: Duration = Duration::from_secs(10);
 const STOP_WAIT: Duration = Duration::from_secs(2);
 /// Bytes a program may send before the other agent has joined.
 const EARLY: usize = 1 << 20;
+/// What a message counts besides its bytes: an empty one takes room too.
+const MESSAGE: usize = 64;
 /// The longest `read` waits for something new, under clients' usual 30 s HTTP timeouts.
 const MAX_READ_WAIT: u64 = 25;
 /// An open connection that nobody has joined is over after this. A joined one has no end of its own.
@@ -875,8 +877,11 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
             l = &mut joined => match l { Ok(l) => break l, Err(_) => ("the join was cut short".to_string(), ENDED) },
             m = program.stream.next(), if bytes < EARLY => match m {
                 None | Some(Message::Close(_)) => return,
-                Some(Message::Binary(b)) => { bytes += b.len(); early.push(Message::Binary(b)); continue }
-                Some(Message::Text(t)) => { early.push(Message::Text(t)); continue }
+                Some(m @ (Message::Binary(_) | Message::Text(_))) => {
+                    bytes += MESSAGE + match &m { Message::Binary(b) => b.len(), Message::Text(t) => t.len(), _ => 0 };
+                    early.push(m);
+                    continue
+                }
                 Some(_) => continue,
             },
             _ = seat.end.stop.notified() => (format!("{} closed it before {} joined", seat.end.who.name, seat.end.other), ENDED),
@@ -1417,6 +1422,32 @@ mod tests {
         assert!(node.reload_members(&MemberList { seq: 3, ..alone }).unwrap());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!((over(&a), over(&b)), (json!("not_accepted"), json!("not_accepted")));
+    }
+
+    /// What a program sends before the other agent joins is kept up to a limit, whatever kind of message it comes in.
+    #[tokio::test]
+    async fn what_waits_for_the_join_has_a_limit_for_every_kind_of_message() {
+        let (node, alice, _, mut list, _rx) = crate::node::tests::setup();
+        let node = Arc::new(node);
+        list.seq = 2;
+        list.members.push(Member { name: "a.bob".into(), sub: "agent:bob@t".into(), key: fmt_key(&Seed::generate().public()), aid: None, kel_sn: None });
+        assert!(node.reload_members(&list).unwrap());
+        let who = Caller { key: fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: 0 };
+        let kinds = [("bytes", Message::Binary(vec![b'x'; 1 << 16].into())), ("text", Message::Text("x".repeat(1 << 16).into())),
+                     ("empty", Message::Text("".into()))];
+        for (name, m) in kinds {
+            let ask = Opening { name: name.into(), agent: "a.bob".into(), puts: true, gets: true, quiet: true, offer: false, until: i64::MAX, times: Times::Once };
+            let (seat, joined) = opened(&node, who.clone(), ask, None).await.ok().unwrap();
+            let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = taken.clone();
+            let stream = futures::stream::repeat(m).take(100_000).inspect(move |_| { count.fetch_add(1, Relaxed); }).chain(futures::stream::pending());
+            let program = Program { sink: Box::pin(futures::sink::drain().sink_map_err(|_| ())), stream: Box::pin(stream), raw: true };
+            let waits = tokio::spawn(wait(program, seat, joined));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            waits.abort();
+            let n = taken.load(Relaxed);
+            assert!(n > 10 && n < 20_000, "{name}: {n} taken");
+        }
     }
 
     async fn endpoint(key: &Seed) -> Result<Endpoint> {

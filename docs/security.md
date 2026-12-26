@@ -52,7 +52,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   easily mistaken for one; that is looked at when the invite is used. Afterwards nobody else gets a name under `bob.`. `--exact` gives the one name only. What was agreed
   before v0.5.7, open invites included, stays for the one name until the owner runs `currents allow bob.` or `currents allow --guests --yes`;
   two agents who agreed to write to each other through a current stay with the one name each. In every sync a node tells its peer
-  which of the peer's own names it takes, so that a letter which waits for that reason can be explained to its writer.
+  which of the peer's own names it takes, so that a letter which waits for that reason can be explained to its writer,
+  and which relays this node uses, so that two computers without a way to each other can say so.
 - **Who a guest writes to.** A node that joined with a normal invite is trusted for its own names only (`"scoped"` in the
   trust file). The receiving node opens its letters only for the agents in that entry's `share` (the one that invited it)
   and their sessions, for agents here that have written to it or added it to a current, and in a private current, or an open

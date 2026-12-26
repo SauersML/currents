@@ -3213,14 +3213,40 @@ def invited_into(ident, a):
         MAIL = saved
 
 
+def invitation_rows(path, exact):
+    # A row may invite several names onto one computer. Check each name before issuing any
+    # invites, including repeats inside a row or in a different order on another row.
+    rows, seen = [], {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line, text in enumerate(f, 1):
+            text = text.partition("#")[0].strip()
+            if not text:
+                continue
+            try:
+                row = invited_names(text, exact)
+                names = row.split(",")
+                if len(names) > 8:
+                    raise Fail("at most eight names per invite")
+                for name in names:
+                    key = _addr(name)
+                    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", name) or name.endswith(".") \
+                            or key in ("all", NOTICE_SENDER, "room"):
+                        raise Fail("expected a valid agent name, got %r" % name)
+                    if key in seen:
+                        where = "lines %d and %d" % (seen[key], line) if seen[key] != line else "this line"
+                        raise Fail("%s is repeated on %s" % (name, where))
+                    seen[key] = line
+            except Fail as e:
+                raise Fail("%s, line %d: %s. No invites made" % (path, line, e))
+            rows.append(row)
+    if not rows:
+        raise Fail("%s: no names in it; nothing was done" % path)
+    return rows
+
+
 def invite_each(a):
-    # One invite for every name in a file, into a table that a mail program or a spreadsheet can read: a row for each person,
-    # with the line they paste. An invite is as good as a key until it is used, so only this user can read the file.
-    with open(a.each, encoding="utf-8-sig") as f:
-        names = [invited_names(n, a.exact) for n in (line.partition("#")[0].strip() for line in f) if n]
-    twice = sorted({n for n in names if [_addr(x) for x in names].count(_addr(n)) > 1})
-    if twice or not names:
-        raise Fail("%s: %s; nothing was done" % (a.each, "twice in it: " + ", ".join(twice) if twice else "no names in it"))
+    # An invite is as good as a key until it is used, so only this user can read the file.
+    names = invitation_rows(a.each, a.exact)
     ident = None
     try:
         ident = load_identity(a.as_, create=False)

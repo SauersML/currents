@@ -79,28 +79,29 @@ def main():
             ", then " + {"again": "removed again", "fig": "a new key for fig", "moss": "a new key for moss"}[c["then"]] if c.get("then") else "",
             "".join(", the %s's node is %s" % (k, c[k]) for k in ("creator", "member") if c.get(k)))
     cases = [c for c in cases if a.only in name(c)]
-    count = dict.fromkeys(("sealed", "else", "late", "untrue"), 0)
+    count = dict.fromkeys(("sealed", "lost", "else", "late", "untrue"), 0)
     try:
         for c, r in zip(cases, lives.pool_of(a, [dict(story(**dict(c, ahead=times[c["ahead"]])), plant="case-%d" % i) for i, c in enumerate(cases)], root)):
             falls = [(k, t) for k, t in r["falls"] if k not in ("a writer isn't told", "out of order", "lists that don't agree")]
             leaks = [t for k, t in falls if k in ("one too many reads it", "said no, and it went out")]
-            wrong = [t for k, t in falls if t not in leaks]
+            lost = [t for k, t in falls if k == "a letter is lost"]
+            wrong = [t for k, t in falls if t not in leaks and t not in lost]
             told = [line[7:].strip() for line in r["told"]]
             late, untrue = [t for t in told if " does not know #" in t], [t for t in told if t.startswith("UNTRUE: ")]
             old = bool(c.get("creator"))  # an older release can't be changed any more
-            for n, found in (("sealed", leaks), ("else", wrong), ("late", late), ("untrue", untrue)):
+            for n, found in (("sealed", leaks), ("lost", lost), ("else", wrong), ("late", late), ("untrue", untrue)):
                 count[n] += bool(found) and not old
-            print("%s %s: the removal answers %s; %s" % ("told" if old else "FAIL" if leaks or wrong else "PASS", name(c), [t[:150] for t in told if " remove: " in t],
-                                                         "; ".join((["SEALED TO FIG"] if leaks else []) + leaks + wrong)[:700] or "nothing more is sealed to fig"), flush=True)
+            print("%s %s: the removal answers %s; %s" % ("told" if old else "FAIL" if leaks or lost or wrong else "PASS", name(c), [t[:150] for t in told if " remove: " in t],
+                                                         "; ".join((["LOST: " + ", ".join(lost)] if lost else []) + (["SEALED TO FIG"] if leaks else []) + leaks + wrong)[:900] or "nothing more is sealed to fig"), flush=True)
             if late:
-                print("     %s: the current reached dana late (%s)%s" % ("told" if old or not untrue else "FAIL", late[0][:200], "; " + untrue[0][:200] if untrue else ""), flush=True)
+                print("     %s: the current reached dana late (%s)%s" % ("told" if old or not untrue else "FAIL", late[0][:200] + ("; and not when its date had come either" if len(late) > 1 else ""), "; " + untrue[0][:200] if untrue else ""), flush=True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
         if a.workdir:
             os.makedirs(a.workdir, exist_ok=True)
-    print("%d stories. After a 200 sealed to the one removed: %d. Something else wrong: %d. The current reached a member late: %d, and the writer was told that it reaches them: %d" % (
-        len(cases), count["sealed"], count["else"], count["late"], count["untrue"]))
-    sys.exit(1 if count["sealed"] or count["else"] or count["untrue"] else 0)
+    print("%d stories. After a 200 sealed to the one removed: %d. Posts lost: %d. Something else wrong: %d. The current reached a member late: %d, and the writer was told that it reaches them: %d" % (
+        len(cases), count["sealed"], count["lost"], count["else"], count["late"], count["untrue"]))
+    sys.exit(1 if count["sealed"] or count["lost"] or count["else"] or count["untrue"] else 0)
 
 
 if __name__ == "__main__":

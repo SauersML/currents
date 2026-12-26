@@ -214,12 +214,12 @@ def main():
         check("the invite is cancelled", rc == 0, out)
         time.sleep(15)  # moss is alone now: its node still answers for a while, or a slow computer would hear nothing
         rc, out = cl("b", "join", spent, *fresh("b"))
-        check("the join is refused, and the error names check before its last line", rc == 1 and "helps: currents check" in out
-              and "currents check" not in out.splitlines()[-1], out)
+        check("the join is refused: the reason, then where to look", rc == 1 and "was revoked" in out
+              and "helps: currents check" in out.partition("was revoked")[2], out)
         said("not joined, only set up", "b", "joined", "nobody let it in", im.JOIN_AGAIN)
-        cl("b", "whoami")
-        check("a key was made there", os.path.exists(path("b", "mail", "identities", "biscuit.json")))
-        said("not joined, only a key", "b", "joined", "nobody let it in", im.JOIN_AGAIN)
+        rc, out = cl("b", "whoami")
+        check("no key is made there, as it would look like having joined", rc == 1 and "nobody has let this computer in" in out
+              and not os.path.exists(path("b", "mail", "identities", "biscuit.json")), out)
         used = invite("biscuit")
         rc, out = cl("b", "join", used, "--bin", node)
         check("what it named, with a good invite, helps", rc == 0 and "joined as biscuit" in out, out)

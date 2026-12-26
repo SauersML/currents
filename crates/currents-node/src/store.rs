@@ -269,6 +269,27 @@ pub struct Row {
     pub late: bool,
 }
 
+/// That AGENT (normalized) has a letter ("delivered") or saw it ("read").
+pub struct Receipt {
+    pub of: String,
+    pub agent: String,
+    pub kind: &'static str,
+    pub node: String,
+    pub at: String,
+    pub to: ReceiptTo,
+}
+
+/// Where a receipt goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReceiptTo {
+    /// It counts here: it came from its node, or the letter's sender is at home here.
+    Here,
+    /// Held for its node, which fetches it in sync, once.
+    Fetched,
+    /// Its node isn't known to read receipts yet: it waits, up to a week, for that node to say so in sync.
+    Unknown,
+}
+
 /// What a node that opened an envelope knows of it.
 #[derive(Clone, Copy)]
 pub struct Read<'a> {
@@ -288,6 +309,8 @@ pub struct Extra {
     pub fresh: bool,
     /// Keys it is sealed to whose agents here do not see it (`guard`, block).
     pub hide: Vec<String>,
+    /// When its sender is told who doesn't have it (`Node::check_alarms`), in milliseconds.
+    pub alarm: Option<i64>,
 }
 
 impl Extra {
@@ -300,7 +323,7 @@ impl Extra {
                    else if meta.current.is_some() { "post" } else { "mail" };
         let mentions = (!meta.mentions.is_empty())
             .then(|| format!(",{},", meta.mentions.iter().map(|m| norm(m)).collect::<Vec<_>>().join(",")));
-        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), fresh: false, hide: vec![] }
+        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), ..Default::default() }
     }
 }
 
@@ -1060,6 +1083,30 @@ impl Store {
         db
     }
 
+    /// Writes notes, all that F writes in one step: that a letter was shown, that a token was used. It doesn't wait
+    /// for the disk. The notes are there after this program ends in whatever way, and they are on the disk with the next
+    /// letter, or when the system writes them out by itself; a power cut before that takes them. So this is for nothing
+    /// that somebody was told is kept: no letter, no key, no trust.
+    pub(crate) fn note<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        struct Waits<'a>(std::sync::MutexGuard<'a, Connection>);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                // It fails only within a transaction, and that is over. A letter must never go without it.
+                self.0.execute_batch("PRAGMA synchronous=FULL").expect("the store waits for the disk again");
+            }
+        }
+        let mut db = Waits(self.conn());
+        #[cfg(test)]
+        let before = self.counts.commits();
+        db.0.execute_batch("PRAGMA synchronous=NORMAL")?;
+        let tx = db.0.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        #[cfg(test)]
+        self.counts.noted(before);
+        Ok(out)
+    }
+
     /// A data directory belongs to one node and network. Keep the last accepted local revision across restarts.
     pub fn bind_roster(&self, key: &currents_core::keys::PublicKey, list: &currents_core::MemberList) -> Result<()> {
         let mut db = self.conn();
@@ -1200,6 +1247,9 @@ impl Store {
             return Ok(None);
         }
         put_envelope(&tx, &json)?;
+        if let Some(due) = extra.alarm {
+            tx.execute("INSERT OR IGNORE INTO alarms (env_id, due) VALUES (?, ?)", params![env.id, due])?;
+        }
         tx.commit()?;
         if replay {
             return Ok(None);
@@ -1790,16 +1840,16 @@ impl Store {
 
     /// Records an agent token's jti as used. Ok(false): it was used before (a replay). Rows are kept until the token
     /// expires (plus the clock skew), so the check survives a restart; expired rows are dropped as new ones come in.
+    /// Every request does this, so it is a note: what a power cut can take away here, `Node::verify` refuses by its age.
     pub fn use_token(&self, name: &str, jti: &str, exp_ms: i64, now_ms: i64) -> Result<bool> {
-        let db = self.conn();
-        let fresh = db.execute(
-            "INSERT OR IGNORE INTO used_tokens (name, jti, exp) VALUES (?, ?, ?)",
-            params![norm(name), jti, exp_ms + currents_core::agent_token::SKEW_S * 1000],
-        )? == 1;
-        if fresh && db.last_insert_rowid() % 256 == 0 {
-            db.execute("DELETE FROM used_tokens WHERE exp < ?", params![now_ms])?;
-        }
-        Ok(fresh)
+        self.note(|db| {
+            let fresh = db.prepare_cached("INSERT OR IGNORE INTO used_tokens (name, jti, exp) VALUES (?, ?, ?)")?
+                .execute(params![norm(name), jti, exp_ms + currents_core::agent_token::SKEW_S * 1000])? == 1;
+            if fresh && db.last_insert_rowid() % 256 == 0 {
+                db.execute("DELETE FROM used_tokens WHERE exp < ?", params![now_ms])?;
+            }
+            Ok(fresh)
+        })
     }
 
     pub fn seen(&self, name: &str, sub: &str, at_ms: i64) -> Result<()> {
@@ -2081,24 +2131,29 @@ impl Store {
     pub fn note_shown(&self, who: &Caller, rows: &[Row]) -> Result<()> {
         let last: Option<i64> = self.read().query_row("SELECT last_id FROM cursors WHERE sub = ?", [&who.key], |r| r.get(0)).optional()?;
         let Some(last) = last else { return Ok(()) };
+        let mut new = Vec::new();
         for r in rows.iter().filter(|r| r.id > last && r.text.is_some()) {
-            if !self.receipt_sent(&r.env_id, &who.name, SHOWN)? { self.claim_receipt(&r.env_id, &who.name, SHOWN)?; }
+            if !self.receipt_sent(&r.env_id, &who.name, SHOWN)? { new.push(&r.env_id); }
         }
-        Ok(())
+        if new.is_empty() { return Ok(()); }
+        self.note(|db| {
+            let mut put = db.prepare_cached("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)")?;
+            for of in new { put.execute(params![of, norm(&who.name), SHOWN])?; }
+            Ok(())
+        })
     }
 
     pub fn shown(&self, who: &Caller, env_id: &str) -> Result<bool> {
         self.receipt_sent(env_id, &who.name, SHOWN)
     }
 
+    /// A note: without it a letter is brought once more, never less.
     pub fn advance_cursor(&self, sub: &str, id: i64) -> Result<()> {
-        let db = self.conn();
-        db.execute(
-            "INSERT INTO cursors (sub, last_id) VALUES (?, ?) ON CONFLICT(sub) DO UPDATE SET \
-             last_id = MAX(last_id, excluded.last_id)",
+        self.note(|db| Ok(db.execute(
+            "INSERT INTO cursors (sub, last_id) VALUES (?1, ?2) ON CONFLICT(sub) DO UPDATE SET last_id = excluded.last_id
+             WHERE excluded.last_id > last_id",
             params![sub, id],
-        )?;
-        Ok(())
+        ).map(|_| ())?))
     }
 
     /* Live connections that last over breaks */
@@ -2511,10 +2566,8 @@ impl Store {
     }
 
     pub fn mark_read(&self, viewer: &Caller, thread: &str, id: i64) -> Result<()> {
-        let db = self.conn();
-        db.execute("INSERT INTO room_reads (viewer, thread, last_id) VALUES (?, ?, ?) ON CONFLICT(viewer, thread) \
-                    DO UPDATE SET last_id = MAX(last_id, excluded.last_id)", params![viewer.key, thread, id])?;
-        Ok(())
+        self.note(|db| Ok(db.execute("INSERT INTO room_reads (viewer, thread, last_id) VALUES (?, ?, ?) ON CONFLICT(viewer, thread)
+            DO UPDATE SET last_id = excluded.last_id WHERE excluded.last_id > last_id", params![viewer.key, thread, id]).map(|_| ())?))
     }
 
     /// Visible rows whose shared id starts with `prefix` (or whose envelope hash is `prefix`), at most `limit`.
@@ -3304,16 +3357,58 @@ impl Store {
     }
 
     /// Keeps the first time of each kind of receipt per (message, agent, writing node).
-    pub fn record_receipt(&self, of: &str, agent: &str, node: &str, kind: &str, at: &str) -> Result<()> {
-        let db = self.conn();
-        let (delivered, read) = if kind == "read" { (None, Some(at)) } else { (Some(at), None) };
-        db.execute("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE \
-                    SET delivered = coalesce(receipts.delivered, excluded.delivered), read = coalesce(receipts.read, excluded.read)",
-                   params![of, norm(agent), node, delivered, read])?;
-        db.execute("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen",
-                   params![node, currents_core::now_millis()])?;
-        db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)", params![node, currents_core::now_millis()])?;
-        Ok(())
+    pub fn record_receipt(&self, of: &str, agent: &str, node: &str, kind: &'static str, at: &str) -> Result<()> {
+        self.keep_receipts(&[Receipt { of: of.into(), agent: norm(agent), kind, node: node.into(), at: at.into(), to: ReceiptTo::Here }])
+    }
+
+    /// Keeps all these receipts in one step, on the disk when this returns: the node that held one drops it once it is told
+    /// so, and a letter that came is not looked at a second time. Those that are kept already cost no write. Whoever reads a
+    /// hundred letters again and again owes the same two hundred each time.
+    pub fn keep_receipts(&self, all: &[Receipt]) -> Result<()> {
+        let new = {
+            let db = self.read();
+            let mut here = db.prepare_cached("SELECT 1 FROM receipts r JOIN receipt_nodes USING (node) JOIN receipt_nodes_first USING (node)
+                WHERE r.of = ?1 AND r.agent = ?2 AND r.node = ?3 AND CASE ?4 WHEN 'read' THEN r.read ELSE r.delivered END IS NOT NULL")?;
+            let mut held = db.prepare_cached("SELECT 1 FROM receipts_out WHERE of = ? AND agent = ? AND node = ? AND kind = ?")?;
+            let mut waits = db.prepare_cached("SELECT 1 FROM receipts_waiting WHERE of = ? AND agent = ? AND node = ? AND kind = ?")?;
+            let mut new = Vec::new();
+            for r in all {
+                let there = match r.to { ReceiptTo::Here => &mut here, ReceiptTo::Fetched => &mut held, ReceiptTo::Unknown => &mut waits };
+                if !there.exists(params![r.of, r.agent, r.node, r.kind])? { new.push(r); }
+            }
+            new
+        };
+        if new.is_empty() { return Ok(()); }
+        let now = currents_core::now_millis();
+        let mut db = self.conn();
+        let db = db.transaction()?;
+        {
+            if new.iter().any(|r| r.to == ReceiptTo::Unknown) {
+                db.execute("DELETE FROM receipts_waiting WHERE since < ?", [now - 7 * 86_400_000])?;
+            }
+            for r in new {
+                match r.to {
+                    ReceiptTo::Here => {
+                        let (delivered, read) = if r.kind == "read" { (None, Some(&r.at)) } else { (Some(&r.at), None) };
+                        db.prepare_cached("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE
+                            SET delivered = coalesce(receipts.delivered, excluded.delivered), read = coalesce(receipts.read, excluded.read)")?
+                            .execute(params![r.of, r.agent, r.node, delivered, read])?;
+                        db.prepare_cached("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen")?
+                            .execute(params![r.node, now])?;
+                        db.prepare_cached("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)")?.execute(params![r.node, now])?;
+                    }
+                    ReceiptTo::Fetched => {
+                        db.prepare_cached("INSERT OR IGNORE INTO receipts_out (of, agent, kind, node, at, since) VALUES (?, ?, ?, ?, ?, ?)")?
+                            .execute(params![r.of, r.agent, r.kind, r.node, r.at, now])?;
+                    }
+                    ReceiptTo::Unknown => {
+                        db.prepare_cached("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)")?
+                            .execute(params![r.of, r.agent, r.kind, r.node, now])?;
+                    }
+                }
+            }
+        }
+        Ok(db.commit()?)
     }
 
     /// Every receipt for a message.
@@ -3336,17 +3431,6 @@ impl Store {
         Ok(rows)
     }
 
-    /// A receipt owed for mail from a node not yet known to read receipts: it waits (up to a week) for that node to
-    /// say so in sync.
-    pub fn wait_receipt(&self, of: &str, agent: &str, kind: &str, node: &str) -> Result<()> {
-        let db = self.conn();
-        let now = currents_core::now_millis();
-        db.execute("DELETE FROM receipts_waiting WHERE since < ?", [now - 7 * 86_400_000])?;
-        db.execute("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)",
-                   params![of, norm(agent), kind, node, now])?;
-        Ok(())
-    }
-
     /// Each node that sends receipts, with when it first said so (ms).
     pub fn receipt_nodes_first(&self) -> Result<HashMap<String, i64>> {
         let db = self.read();
@@ -3360,14 +3444,6 @@ impl Store {
         let mut st = db.prepare("SELECT node FROM receipt_nodes")?;
         let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
-    }
-
-    /// Holds a receipt for `node` (once: one it fetched is not held again).
-    pub fn hold_receipt(&self, of: &str, agent: &str, kind: &str, node: &str, at: &str) -> Result<()> {
-        let db = self.conn();
-        db.execute("INSERT OR IGNORE INTO receipts_out (of, agent, kind, node, at, since) VALUES (?, ?, ?, ?, ?, ?)",
-                   params![of, norm(agent), kind, node, at, currents_core::now_millis()])?;
-        Ok(())
     }
 
     /// Marks the receipts `node` fetched (message, agent, kind) and returns the next it has not: (message, agent,
@@ -3399,12 +3475,6 @@ impl Store {
         let mut st = db.prepare("SELECT substr(k, 18) FROM settings WHERE k LIKE 'fetches_receipts:%'")?;
         let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
-    }
-
-    pub fn add_alarm(&self, env_id: &str, due_ms: i64) -> Result<()> {
-        let db = self.conn();
-        db.execute("INSERT OR IGNORE INTO alarms (env_id, due) VALUES (?, ?)", params![env_id, due_ms])?;
-        Ok(())
     }
 
     /// Alarms due by `now_ms`, which are removed: each is checked once.
@@ -3938,6 +4008,28 @@ mod tests {
         let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
         assert!(left < 1 << 20, "{} MiB left in the WAL", left >> 20);
         drop(readers);
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
+    }
+
+    /// After a note, whether it could be written or not, a letter waits for the disk as before.
+    #[test]
+    fn a_note_does_not_wait_for_the_disk_and_a_letter_does() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        let level = || s.conn().query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(level(), 2);
+        let (work, ()) = s.counts.of(|| s.note(|db| {
+            assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?, 1);
+            Ok(db.execute_batch("INSERT INTO settings VALUES ('a', '1'); INSERT INTO settings VALUES ('b', '1')")?)
+        }).unwrap());
+        assert_eq!((work.flushes, level()), (0, 2));
+        assert!(s.note(|db| Ok(db.execute_batch("INSERT INTO settings VALUES ('c', '1'); INSERT INTO settings VALUES ('a', '1')")?)).is_err());
+        assert!(s.has_setting("b")? && !s.has_setting("c")?);
+        let (work, done) = s.counts.of(|| s.set_mark("d"));
+        done?;
+        assert_eq!((work.flushes, level()), (1, 2));
         drop(s);
         std::fs::remove_dir_all(path.parent().unwrap())?;
         Ok(())

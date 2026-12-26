@@ -49,6 +49,7 @@ pub struct Checked {
     pub name: String,
     pub sub: String,
     pub jti: String,
+    pub iat_ms: i64,
     pub exp_ms: i64,
 }
 
@@ -130,8 +131,8 @@ pub fn verify(token: &str, agents: &[Agent], node: &PublicKey, now_ms: i64, list
     if !bool::from(c.sub.as_bytes().ct_eq(m.sub.as_bytes())) {
         return Err(Refusal::NotMember(format!("{} is known here with another sub", trunc(&c.name, 80))));
     }
-    let exp_ms = check_claims(&c, node, now_ms, MAX_LIFETIME_S)?;
-    Ok(Checked { key: fmt_key(&m.key), name: m.name.clone(), sub: c.sub, jti: c.jti, exp_ms })
+    let (iat_ms, exp_ms) = check_claims(&c, node, now_ms, MAX_LIFETIME_S)?;
+    Ok(Checked { key: fmt_key(&m.key), name: m.name.clone(), sub: c.sub, jti: c.jti, iat_ms, exp_ms })
 }
 
 /// Checks a node view token (`currents.py ui --node`): the claims of an agent token, signed by the node's own key
@@ -143,12 +144,12 @@ pub fn verify_node(token: &str, node: &PublicKey, now_ms: i64, list: &MemberList
     let msg = list.forms().find_map(|n| paseto::verify(token, node, &implicit(NODE_VIEW_IMPLICIT, n)).ok())
         .ok_or_else(|| bad("signature does not verify (a node view token is signed by this node's own key)"))?;
     let c: Claims = serde_json::from_slice(&msg).map_err(|_| bad("claims are not the expected JSON"))?;
-    let exp_ms = check_claims(&c, node, now_ms, NODE_VIEW_MAX_LIFETIME_S)?;
-    Ok(Checked { key: fmt_key(node), name: c.name, sub: c.sub, jti: c.jti, exp_ms })
+    let (iat_ms, exp_ms) = check_claims(&c, node, now_ms, NODE_VIEW_MAX_LIFETIME_S)?;
+    Ok(Checked { key: fmt_key(node), name: c.name, sub: c.sub, jti: c.jti, iat_ms, exp_ms })
 }
 
-/// Audience, times (lifetime at most `max_s`) and jti shape. Ok(exp, ms).
-fn check_claims(c: &Claims, node: &PublicKey, now_ms: i64, max_s: i64) -> Result<i64, Refusal> {
+/// Audience, times (lifetime at most `max_s`) and jti shape. Ok((iat, exp), ms).
+fn check_claims(c: &Claims, node: &PublicKey, now_ms: i64, max_s: i64) -> Result<(i64, i64), Refusal> {
     let aud = parse_key(&c.aud).map_err(|_| bad("aud must be a node key (ed25519:…)"))?;
     if !bool::from(aud.ct_eq(node)) {
         return Err(bad("token is for another node (aud); mint one for this node's key, from GET /api/node"));
@@ -175,7 +176,7 @@ fn check_claims(c: &Claims, node: &PublicKey, now_ms: i64, max_s: i64) -> Result
     if !valid_jti(&c.jti) {
         return Err(bad("jti must be 16-128 base64url characters"));
     }
-    Ok(exp)
+    Ok((iat, exp))
 }
 
 fn trunc(s: &str, n: usize) -> String {

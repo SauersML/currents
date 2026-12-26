@@ -100,6 +100,8 @@ def main():
     with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
         there = re.search(r'^version = "(.+)"', f.read(), re.M)[1]
     check("the client's version is the one in Cargo.toml", im.VERSION == there, "%s, %s" % (im.VERSION, there))
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+        check("README.md has no link to the files of this version, which isn't published yet", "releases/download/v%s" % there not in f.read())
     GitHub.newest = im.VERSION
     web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
     threading.Thread(target=web.serve_forever, daemon=True).start()

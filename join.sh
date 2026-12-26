@@ -101,10 +101,11 @@ trap 'kill "$TICKER" 2>/dev/null || true; rm -rf "$WORK"; [ "$(readlink "$LOCK" 
 export CURRENTS_STEP="$WORK/step"
 step() { printf '%s\t\n' "$1" >"$CURRENTS_STEP"; }
 ticker() {
-    local s=0 what folder size
+    local s next=10 what folder size
     while sleep 1 </dev/null >/dev/null 2>&1 && kill -0 $$ 2>/dev/null; do
-        s=$((s + 1))
-        case $s in 10|20) ;; *) [ $((s % 30)) = 0 ] || continue ;; esac
+        s=$SECONDS   # the clock's, as a round takes longer than its second on a busy computer
+        [ "$s" -ge "$next" ] || continue
+        next=$((s < 20 ? 20 : (s / 30 + 1) * 30))
         IFS=$'\t' read -r what folder <"$CURRENTS_STEP" 2>/dev/null || continue
         size=""
         [ -z "$folder" ] || size=$(du -sk "$folder" 2>/dev/null | awk '{printf ", %.1f MB have arrived", $1 / 1000}')

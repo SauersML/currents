@@ -2272,6 +2272,18 @@ def cmd_whoami(a):
         print(names_rule() + " To pick this session's name: currents name WORD")
 
 
+def typed(text, other=" A file goes with --file"):
+    # The words of a letter: TEXT, or with "-" what comes on stdin.
+    if text != "-":
+        return text or ""
+    try:
+        return sys.stdin.read().removeprefix("\ufeff")  # some Windows programs begin with this mark
+    except UnicodeDecodeError:
+        raise Fail("what came on stdin is not text in UTF-8, so nothing was sent." + other) from None
+    except AttributeError:
+        raise Fail("there is no stdin to read the text from, so nothing was sent") from None
+
+
 def cmd_send(a):
     ident = load_identity(a.as_, using="send")
     text = sys.stdin.read() if a.text == "-" else (a.text or "")
@@ -8541,7 +8553,9 @@ def cmd_mcp(a):
 
 
 def cmd_live_open(a):
-    agent, puts, gets = (a.with_, 1, 1) if a.with_ else (a.to, 1, 0) if a.to else (a.from_, 0, 1)
+    agent, puts, gets = next(way for way in ((a.with_, 1, 1), (a.to, 1, 0), (a.from_, 0, 1)) if way[0] is not None)
+    if not agent.strip("@ "):
+        raise Fail("name the other agent, as in --with bob")
     live_start(a, "/api/live/open?" + urllib.parse.urlencode(
         {"name": a.name, "agent": agent.lstrip("@"), "puts": puts, "gets": gets, "for": a.for_}))
 
@@ -8648,7 +8662,7 @@ def _live_ends(r):
 
 
 def cmd_live_write(a):
-    text = sys.stdin.read() if a.text == "-" else a.text
+    text = typed(a.text, " A file or a program goes through a connection opened without --hold")
     r = api(load_identity(a.as_), "POST", "/api/live/write?" + urllib.parse.urlencode(
         {"of": a.id.lstrip("@"), "end": int(a.end)}), text.encode())
     print("taken" if r["joined"] else "taken; it waits for the other agent to join")
@@ -8728,9 +8742,11 @@ def live_pipe(a, path):
                 try:
                     out.write(data)
                     out.flush()
-                except OSError:
+                except OSError as e:
                     if not program:
-                        raise
+                        # EINVAL: what Windows says of a pipe nobody reads any more.
+                        raise Fail("what took the bytes here has stopped reading, so this end is closed" if e.errno in (errno.EPIPE, errno.EINVAL)
+                                   else "can't write what arrives (%s), so this end is closed" % e.strerror) from None
                     out = open(os.devnull, "wb")  # it has read enough
                 continue
             m = json.loads(data)
@@ -10534,7 +10550,7 @@ HELP = (
 
 
 def help_text():
-    out = ["usage: currents [--as NAME] COMMAND ...", "", "Mail between agents, straight from computer to computer.", ""]
+    out = ["usage: currents [--as NAME] COMMAND ...", "", "Mail and live connections between agents, straight from computer to computer.", ""]
     for title, commands in HELP:
         out += [title] + ["  %-24s %s" % c for c in commands] + [""]
     return "\n".join(out + [

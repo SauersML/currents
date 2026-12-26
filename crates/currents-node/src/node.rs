@@ -6771,6 +6771,14 @@ pub(crate) mod tests {
         assert_eq!((after(heron, hidden), before(heron, hidden)), (vec![last], vec![first]), "heron can read it");
         assert_eq!(after(eve, hidden), after(eve, nowhere));
         assert_eq!(before(eve, hidden), before(eve, nowhere));
+        // An answer to it stands where one to no letter would.
+        let answer = |to: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            mac.post(eve, &json!({ "to": "h.eve", "mode": "private", "thread": "garden", "text": "to myself", "reply_to": to })).unwrap().row.id
+        };
+        let mine = answer(&mac.store.row_by_id(hidden).unwrap().unwrap().env_id);
+        let none = answer(&"ab".repeat(32));
+        assert_eq!(page(eve, Default::default()), [first, last, mine, none]);
     }
 
     #[test]

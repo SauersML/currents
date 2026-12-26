@@ -27,7 +27,7 @@ use anyhow::{ensure, Result};
 use currents_core::addr::{norm, same};
 use currents_core::cert::entry_covers;
 use currents_core::current::{self, creator_of, Event, Kind, Meta};
-use currents_core::envelope::{Mode, Opened, FUTURE_SKEW_MS};
+use currents_core::envelope::{Mode, Opened};
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::members::{self, Agent, Scope};
 use currents_core::{short_id, Envelope, MemberList};
@@ -311,8 +311,8 @@ impl Node {
     }
 
     /// Writes down which names in an event that comes here now are not for the guest that has the name by now. Rows are counted in
-    /// the order they came, and one from another computer of ours may come late. It is for the guest if it is sealed to a key of
-    /// its agent, where that is known and the event is private, and else if it was written since the guest has the name.
+    /// the order they came, and one from another computer of ours may come late. A private event is for the guest whose computer it
+    /// is sealed to. An open one goes to all of ours, and is for the guest if it was written since the guest has the name.
     pub(crate) fn mark_earlier(&self, env: &Envelope, o: &Opened, list: &MemberList) -> Result<()> {
         if list.scoped.is_empty() { return Ok(()) }
         let Some(event) = Meta::parse(&o.body.meta).ok().and_then(|m| m.event) else { return Ok(()) };
@@ -324,13 +324,9 @@ impl Node {
                 let (row, at) = self.guest_since_at(&scope.names, &key, list, &[])?;
                 if row == 0 { meant = true; break }
                 later = true;
-                // From before the time was written down: that of the row.
-                let at = if at > 0 { at } else { self.store.received_at(row)? };
-                let agents = self.agents();
-                let theirs: Vec<String> = members::named(&agents, n).filter(|a| a.homes.contains(&key)).map(|a| fmt_key(&a.key)).collect();
-                meant |= if theirs.is_empty() || o.header.mode != Mode::Private { env.ts_ms() >= at } else {
-                    // The clock of another computer may be behind.
-                    env.ts_ms() + FUTURE_SKEW_MS >= at && o.header.audience.iter().any(|k| theirs.iter().any(|t| t.trim_end_matches('=') == k.trim_end_matches('=')))
+                meant |= if o.header.mode == Mode::Private { o.header.audience.iter().any(|k| parse_key(k).is_ok_and(|k| k == key)) } else {
+                    // From before the time was written down: that of the row.
+                    env.ts_ms() >= if at > 0 { at } else { self.store.received_at(row)? }
                 };
             }
             if later && !meant { self.store.claim_receipt(&env.id, n, EARLIER)?; }
@@ -1907,54 +1903,68 @@ mod vouched_tests {
         }
     }
 
-    /// An add of dana's that comes from another computer of ours only once somebody else has the name: it is for the one whose key
-    /// it was sealed to.
+    /// An add of dana's that comes from another computer of ours only once somebody else has the name: it is for the one whose
+    /// computer it was sealed to, whether or not an agent of the new one is known here yet.
     #[test]
     fn an_add_that_comes_late_is_for_whom_it_was_written() {
-        let n = net();
-        let at = |ms: u64| { std::thread::sleep(std::time::Duration::from_millis(ms)); now_millis() };
-        let add = |to: &str, by: i64| {
+        for known in [true, false] {
+            let n = net();
+            let at = |ms: u64| { std::thread::sleep(std::time::Duration::from_millis(ms)); now_millis() };
             let heron = n.mac.held().into_iter().find(|(name, _)| name == "h.heron").unwrap().1;
-            craft_at(&n, &n.mac.seed, &heron, "h.heron", "agent:h.heron", "all", "h.bob/plan",
-                     r#"{"room":"h.bob/plan","event":{"op":"add","members":["dana"]}}"#, "added", &[&n.bob.key, to], by, &[])
-        };
-        n.mac.new_current(&n.bob, "plan", &["h.heron".into()], "", false).unwrap();
-        let before = at(5);
-        let first = add(&n.dana.key, before);
-        at(5);
-        remove_dana(&n);
-        let (_pod, dana, _) = another_dana(&n);
-        let inside = || n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana");
-        n.mac.ingest(first).unwrap().unwrap();
-        assert!(!inside(), "the first dana was added");
-        n.mac.ingest(add(&n.dana.key, at(5))).unwrap().unwrap();
-        assert!(!inside(), "whoever wrote it had not heard of the change");
-        n.mac.ingest(add(&dana.key, at(5))).unwrap().unwrap();
-        assert!(inside(), "this one was added");
+            let add = |to: &[&str], by: i64| craft_at(&n, &n.mac.seed, &heron, "h.heron", "agent:h.heron", "all", "h.bob/plan",
+                r#"{"room":"h.bob/plan","event":{"op":"add","members":["dana"]}}"#, "added", &[&[n.bob.key.as_str()][..], to].concat(), by, &[]);
+            n.mac.new_current(&n.bob, "plan", &["h.heron".into()], "", false).unwrap();
+            let old = [n.dana.key.clone(), fmt_key(&n.pod.me())];
+            let old: Vec<&str> = old.iter().map(String::as_str).collect();
+            let first = add(&old, at(5));
+            at(5);
+            remove_dana(&n);
+            let new = if known { fmt_key(&another_dana(&n).0.me()) } else {
+                let key = fmt_key(&Seed::generate().public());
+                let mut list = n.mac.members.read().unwrap().clone();
+                list.nodes.push(currents_core::NodeEntry { name: "pod2".into(), key: key.clone(), addrs: vec![], names: vec!["dana".into()] });
+                list.scoped.push(currents_core::ScopedNode { key: key.clone(), share: vec!["h.bob".into()] });
+                list.seq += 1;
+                n.mac.reload_members(&list).unwrap();
+                key
+            };
+            let inside = || n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana");
+            n.mac.ingest(first).unwrap().unwrap();
+            assert!(!inside(), "the first dana was added, {known}");
+            n.mac.ingest(add(&old, at(5))).unwrap().unwrap();
+            assert!(!inside(), "whoever wrote it had not heard of the change, {known}");
+            n.mac.ingest(add(&[&new], at(5))).unwrap().unwrap();
+            assert!(inside(), "this one was added, {known}");
+        }
     }
 
-    /// The same as long as no agent of the new computer is known here: then the time says it.
+    /// An open current is sealed to everybody of ours, so there the time says for whom an add was written.
     #[test]
-    fn an_add_from_before_the_name_changed_hands_is_not_for_the_new_holder() {
-        let n = net();
-        n.mac.new_current(&n.bob, "plan", &["h.heron".into()], "", false).unwrap();
-        let heron = n.mac.held().into_iter().find(|(name, _)| name == "h.heron").unwrap().1;
-        let add = || craft(&n, &n.mac.seed, &heron, "h.heron", "agent:h.heron", "all", "h.bob/plan",
-                           r#"{"room":"h.bob/plan","event":{"op":"add","members":["dana"]}}"#, "added", &[&n.bob.key]);
-        let first = add();
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    fn an_add_to_an_open_current_that_comes_late_goes_by_its_time() {
+        let (n, ops) = net_and_ops();
+        let wren = Seed::generate();
+        hold(&ops, "ops.wren", &wren);
+        ops.certify_identities();
+        for c in ops.store.certs_at(None, i64::MAX).unwrap() { let _ = n.mac.take_cert(&c); }
+        for c in n.mac.store.certs_at(None, i64::MAX).unwrap() { let _ = ops.take_cert(&c); }
+        for (a, b) in [(&n.mac, &ops), (&ops, &n.mac)] { for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); } }
+        let wren = ops.verify(&token(&wren, "ops.wren", &ops)).unwrap();
+        n.mac.new_current(&n.bob, "tea", &["ops.wren".into()], "", true).unwrap();
+        sync(&n.mac, &ops);
+        let add = || {
+            ops.current_send(&wren, "h.bob/tea", json!({ "text": "added" }), Some(&Event::Add { members: vec!["dana".into()] })).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        add();
         remove_dana(&n);
-        let mut list = n.mac.members.read().unwrap().clone();
-        let key = fmt_key(&Seed::generate().public());
-        list.nodes.push(currents_core::NodeEntry { name: "pod2".into(), key: key.clone(), addrs: vec![], names: vec!["dana".into()] });
-        list.scoped.push(currents_core::ScopedNode { key, share: vec!["h.bob".into()] });
-        list.seq += 1;
-        n.mac.reload_members(&list).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let inside = || n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana");
-        n.mac.ingest(first).unwrap().unwrap();
+        another_dana(&n);
+        let inside = || n.mac.current_state("h.bob/tea").unwrap().unwrap().is_member("dana");
+        sync(&ops, &n.mac);
+        assert_eq!(n.mac.store.event_steps("h.bob/tea").unwrap().iter().filter(|r| r.2 == "ops.wren").count(), 1);
         assert!(!inside());
-        n.mac.ingest(add()).unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        add();
+        sync(&ops, &n.mac);
         assert!(inside());
     }
 

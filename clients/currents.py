@@ -6653,11 +6653,15 @@ class _CursorLock:
         self.f = open(self.path, "a+")
         try:
             if os.name == "nt":
-                for _ in range(max(100, int(20 * ((self.until or 0) - time.time())))):
+                while True:
                     try:
+                        self.f.seek(0)
                         msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
                         break
                     except OSError:
+                        if self.until is not None and time.time() >= self.until:
+                            self.f.close()
+                            raise TimeoutError("%s is held by another program" % self.path) from None
                         time.sleep(0.05)
             else:
                 import fcntl

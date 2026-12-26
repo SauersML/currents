@@ -3398,6 +3398,42 @@ def guard():
     print("ok: with a guard nothing is sent through a node that wouldn't ask it")
 
 
+def cursor_lock_windows():
+    # On Windows, _CursorLock waits until the lock is free (or raises TimeoutError after `until`), never entering unlocked.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "c")
+        now, sleeps, calls = [1000.0], [0], [0]
+        fake_os = type("OS", (), {"name": "nt"})()
+        fake_time = type("T", (), {
+            "time": staticmethod(lambda: now[0]),
+            "sleep": staticmethod(lambda s: (sleeps.__setitem__(0, sleeps[0] + 1), now.__setitem__(0, now[0] + s))),
+        })()
+        # Case 1: lock stays held past `until` -> must raise TimeoutError (and close the file).
+        def always_busy(fd, mode, n):
+            calls[0] += 1
+            raise OSError("locked")
+        im.os, im.time, im.msvcrt = fake_os, fake_time, type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(always_busy)})()
+        raised = False
+        try:
+            with im._CursorLock(path, until=now[0] + 0.2):
+                pass
+        except TimeoutError:
+            raised = True
+        assert raised, "Windows _CursorLock entered without holding the lock after deadline"
+        assert sleeps[0] < 20, "Windows _CursorLock ignored the short deadline (%d sleeps)" % sleeps[0]
+        # Case 2: until=None waits past 100 retries until the lock is released.
+        calls[0], sleeps[0] = 0, 0
+        def busy_120(fd, mode, n):
+            calls[0] += 1
+            if calls[0] <= 120:
+                raise OSError("locked")
+        im.msvcrt = type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(busy_120)})()
+        with im._CursorLock(path, until=None):
+            assert calls[0] == 121, "until=None stopped retrying before acquiring the lock (%d)" % calls[0]
+    print("ok: Windows _CursorLock raises TimeoutError past until and waits until free when until is None")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3432,3 +3468,4 @@ if __name__ == "__main__":
     downloads()
     networks()
     guard()
+    cursor_lock_windows()

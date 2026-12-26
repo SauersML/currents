@@ -3525,6 +3525,32 @@ def remove_with_config_port():
     print("ok: remove --config uses the configured node address on a non-default port")
 
 
+def forget_ipv6_loopback():
+    # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        im.FORGET_WAIT = 0.5
+        im.starts_node = lambda at: None
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+            port = s.getsockname()[1]
+        url = "http://[::1]:%d" % port
+        im.write_private(im.known_nodes_path(), json.dumps({url: "ed25519:deadbeef"}))
+        keep, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            im.cmd_forget(type("A", (), {"node": str(port), "yes": False})())
+            dry = sys.stdout.getvalue()
+            sys.stdout = io.StringIO()
+            im.cmd_forget(type("A", (), {"node": str(port), "yes": True})())
+            done = sys.stdout.getvalue()
+        finally:
+            sys.stdout = keep
+        assert dry.startswith("this would go: ") and done.startswith("moved: "), (dry, done)
+        assert json.load(open(im.known_nodes_path())) == {}
+    print("ok: forget works for stopped IPv6 loopback nodes")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3562,3 +3588,4 @@ if __name__ == "__main__":
     claude_waiter_stops_when_gone()
     wake_short_pages()
     remove_with_config_port()
+    forget_ipv6_loopback()

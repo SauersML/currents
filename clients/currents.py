@@ -3689,7 +3689,8 @@ def cmd_forget(a):
         raise Fail("%s is a server, not a node of this computer; nothing was changed" % at)
     # Whatever takes the connection there, also one that hangs or that is another's: then nothing here is touched.
     def in_use():
-        with socket.socket() as s:
+        family = socket.AF_INET6 if ":" in (where.hostname or "") else socket.AF_INET
+        with socket.socket(family) as s:
             s.settimeout(5)
             try:
                 if s.connect_ex((where.hostname, where.port or 80)) not in (errno.ECONNREFUSED, getattr(errno, "WSAECONNREFUSED", errno.ECONNREFUSED)):
@@ -3697,7 +3698,7 @@ def cmd_forget(a):
             except OSError:
                 return True
         if os.name == "nt":  # one that hangs refuses, too, once more connections wait than it has room for: so can the port be had?
-            with socket.socket() as s:
+            with socket.socket(family) as s:
                 try:
                     s.bind((where.hostname, where.port or 80))
                 except OSError:

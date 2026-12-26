@@ -2036,7 +2036,11 @@ impl Node {
             }
             let older = if v1_only.is_empty() { String::new() }
                         else { format!(" (on an older node, fewer: {})", v1_only.join(", ")) };
-            note = if full { format!("; they can read its {} earlier messages{older}", keys.len()) }
+            // The keys are also those of the membership changes, which nobody posted.
+            let events: HashSet<String> = self.store.current_event_ids(current)?.into_iter().collect();
+            let posts = keys.iter().filter(|k| k["env"].as_str().is_some_and(|e| !events.contains(e))).count();
+            note = if full && posts == 0 { "; nothing was posted there before".into() }
+                   else if full { format!("; they can read its {posts} earlier message{}{older}", if posts == 1 { "" } else { "s" }) }
                    else { "; they see only messages from now on".into() };
             note += &kept_back.unwrap_or_default();
         }

@@ -2558,6 +2558,14 @@ impl Store {
         self.content_keys("mode = 'members' AND kind = 'event' AND text IS NOT NULL", [thread])
     }
 
+    /// The ids of the membership events of a current that are here.
+    pub fn current_event_ids(&self, thread: &str) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id FROM messages WHERE thread = ? AND kind = 'event'")?;
+        let ids = st.query_map([thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
     fn content_keys(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<(String, String)>> {
         let db = self.read();
         let mut st = db.prepare(&format!(

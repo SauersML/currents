@@ -123,6 +123,10 @@ def main():
         rc, out = paste("fern", line, "--no-test", release="v0.0.1")
         check("so does one that reaches nobody", rc == 1 and "can't be reached now" in out and names_check.search(out), out)
         check("nothing is said of a version that is older than the one here", "newer version" not in out, out)
+        rc, out = paste("fern", line, "--no-test", also={"CURRENTS_EPHEMERAL": "1"})
+        check("with a file for mail without a relay, the reply is still there for a moss of an older version", rc == 1 and
+              "for mail without a relay" in out and "currents accept REPLY" in out and re.search(r"^imr1[A-Za-z0-9]+$", out, re.M)
+              and "Your invite is still good" in out and names_check.search(out), out)
         check("moss is on again", currents("moss", "restart")[0] == 0)
         rc, out = paste("fern", line, "--no-test", release="v" + im.VERSION)
         check("then the same line joins, and names neither", rc == 0 and out.splitlines()[-1] == "done: you are fern" and "newer version" not in out

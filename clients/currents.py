@@ -3232,14 +3232,40 @@ def invited_into(ident, a):
         MAIL = saved
 
 
+def invitation_rows(path, exact):
+    # A row may invite several names onto one computer. Check each name before issuing any
+    # invites, including repeats inside a row or in a different order on another row.
+    rows, seen = [], {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line, text in enumerate(f, 1):
+            text = text.partition("#")[0].strip()
+            if not text:
+                continue
+            try:
+                row = invited_names(text, exact)
+                names = row.split(",")
+                if len(names) > 8:
+                    raise Fail("at most eight names per invite")
+                for name in names:
+                    key = _addr(name)
+                    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", name) or name.endswith(".") \
+                            or key in ("all", NOTICE_SENDER, "room"):
+                        raise Fail("expected a valid agent name, got %r" % name)
+                    if key in seen:
+                        where = "lines %d and %d" % (seen[key], line) if seen[key] != line else "this line"
+                        raise Fail("%s is repeated on %s" % (name, where))
+                    seen[key] = line
+            except Fail as e:
+                raise Fail("%s, line %d: %s. No invites made" % (path, line, e))
+            rows.append(row)
+    if not rows:
+        raise Fail("%s: no names in it; nothing was done" % path)
+    return rows
+
+
 def invite_each(a):
-    # One invite for every name in a file, into a table that a mail program or a spreadsheet can read: a row for each person,
-    # with the line they paste. An invite is as good as a key until it is used, so only this user can read the file.
-    with open(a.each, encoding="utf-8-sig") as f:
-        names = [invited_names(n, a.exact) for n in (line.partition("#")[0].strip() for line in f) if n]
-    twice = sorted({n for n in names if [_addr(x) for x in names].count(_addr(n)) > 1})
-    if twice or not names:
-        raise Fail("%s: %s; nothing was done" % (a.each, "twice in it: " + ", ".join(twice) if twice else "no names in it"))
+    # An invite is as good as a key until it is used, so only this user can read the file.
+    names = invitation_rows(a.each, a.exact)
     ident = None
     try:
         ident = load_identity(a.as_, create=False)
@@ -4318,7 +4344,7 @@ def ensure_local(a):
         return
     _, cfg, _, _ = node_config(config)
     at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
-    if (env_var("URL") and MAIL != at) or not _is_loopback(urllib.parse.urlsplit(at).hostname):
+    if (env_var("URL") and MAIL.replace("//localhost:", "//127.0.0.1:") != at) or not _is_loopback(urllib.parse.urlsplit(at).hostname):
         return
     use_node(cfg)
     if not node_up(2):
@@ -4338,7 +4364,10 @@ def read_mail_file(path):
         data = f.read(1_400_001)
     if len(data) > 1_400_000:
         raise Fail("mail file too large")
-    text = data.decode("ascii").strip()
+    try:
+        text = data.decode("utf-8-sig").strip()  # an editor on Windows may have put a mark in front
+    except UnicodeDecodeError:
+        text = ""
     reply = ""
     if text.startswith("imr1"):
         reply, _, text = text.partition("\n")
@@ -4350,12 +4379,17 @@ def read_mail_file(path):
     return reply, text
 
 
-def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file=""):
+def unread_mail_file(peer, why):
+    sys.stderr.write("currents: the file from %s in the shared folder can't be used (%s). Ask them to write it anew: "
+                     "currents exchange NAME --folder DIR\n" % (peer, why))
+
+
+def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file="", expected=None):
     # Only an explicitly chosen shared directory is read automatically. By default write to
     # this client's private outbox and read just the file the person handed us.
     _, cfg, _, _ = node_config(config)
     at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
-    if MAIL != at or not _is_loopback(urllib.parse.urlsplit(at).hostname):
+    if MAIL.replace("//localhost:", "//127.0.0.1:") != at or not _is_loopback(urllib.parse.urlsplit(at).hostname):
         raise Fail("file exchange needs this computer's local node and its matching config")
     shared = bool(folder)
     folder = os.path.abspath(folder or os.path.join(DIR, "outbox"))
@@ -4369,16 +4403,46 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
             _, file = read_mail_file(mail_file(folder, peer, local))
         except FileNotFoundError:
             pass
-    arg = json.dumps([local, peer, file])
-    try:
-        result = owner_step("exchange", config, arg, {"exchange": arg}, path="exchange")
-    except Fail as e:
-        if str(e).startswith("404 "):
-            raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
-        raise
-    if reply:
-        path = os.path.join(folder, "join-" + os.path.basename(path))
-    write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
+        except (Fail, OSError) as e:
+            unread_mail_file(peer, e)
+
+    def step(file):
+        arg = json.dumps([local, peer, file])
+        try:
+            return owner_step("exchange", config, arg, {"exchange": arg}, path="exchange")
+        except Fail as e:
+            if str(e).startswith("404 "):
+                raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
+            raise
+
+    # Serialize the snapshot and replacement together. Otherwise a slower, older
+    # snapshot can replace a newer one when two commands write the same outbox.
+    with _CursorLock(mail_file(DIR, local, peer), time.time() + 65):
+        try:
+            result = step(file)
+        except Fail as e:
+            # A file that lies in the shared folder and is no good doesn't keep ours from being written.
+            if not (shared and file and not incoming and str(e).startswith("400 ")):
+                raise
+            result = step("")  # fails in the same way if it wasn't the file, and says the true reason
+            unread_mail_file(peer, e)
+        if result.get("refused"):
+            sys.stderr.write("currents: %d %s in the file from %s not taken in; the node's log says why\n"
+                             % (result["refused"], "letter" if result["refused"] == 1 else "letters", peer))
+        if expected:
+            # Inspect only our own node's response. A file of previous letters can be valid
+            # without carrying the letter we just posted (for example, one held until later).
+            try:
+                version, data, _ = result["file"].split(".")
+                packet = json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
+                included = version == "cm1" and any(letter["id"] == expected for letter in packet["letters"])
+            except (ValueError, TypeError, KeyError, AttributeError):
+                raise Fail("could not check the outgoing mail file")
+            if not included:
+                raise Fail("the outgoing file does not include this letter")
+        if reply:
+            path = os.path.join(folder, "join-" + os.path.basename(path))
+        write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
     if result["more"]:
         sys.stderr.write("currents: only the newest letters fit in this file (32 letters or 1 MiB)\n")
     return path, result["added"], result["letters"]
@@ -4409,14 +4473,20 @@ def file_on_join(ident, peer, config, reply):
 def mail_command(a):
     # In a shared directory each side only replaces its own file. A new turn can start from
     # scratch. Never retry a send following an error preparing the outgoing file.
-    if a.cmd not in ("read", "who", "send", "dm", "reply", "get", "sent", "whoami", "exchange", "accept", "invite"):
+    if a.cmd not in ("read", "who", "send", "dm", "reply", "get", "sent", "whoami", "exchange", "accept", "invite",
+                     "search", "watch", "wait", "download", "react", "list", "current"):
         return a.fn(a)
     folder, peer = env_var("EXCHANGE_DIR"), env_var("EXCHANGE_WITH")
     auto = folder and peer and a.cmd in ("read", "who", "send", "dm", "reply", "get")
     if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or auto or ephemeral():
         ensure_local(a)
     if auto:
-        exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
+        try:
+            exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
+        except (Fail, ValueError, OSError) as e:
+            if a.cmd not in ("read", "who", "get"):
+                raise
+            sys.stderr.write("currents: file exchange failed (%s). Showing local mail only.\n" % _one_line(str(e)))
     posted = a.fn(a)
     if not (a.cmd in ("send", "dm", "reply") and posted):
         return
@@ -4430,8 +4500,9 @@ def mail_command(a):
         sys.stderr.write("currents: letters with attachments need a live connection and stay out of mail files\n")
         return
     try:
-        path, _, _ = exchange(local, to, folder=folder if auto else None)
-        sys.stderr.write("currents: %s %s\n" % ("updated the shared file" if auto else "pass this file privately to %s:" % to, path))
+        path, _, _ = exchange(local, to, folder=folder if auto else None, expected=posted["env"])
+        action = "updated the shared file" if auto else "pass this file privately to %s:" % to
+        sys.stderr.write("currents: letter %s ready, delivery unconfirmed. %s %s\n" % (posted["id"], action, path))
     except (Fail, ValueError, OSError) as e:
         retry = as_typed("currents", "exchange", to, *(["--folder", folder] if auto else []))
         sys.stderr.write("currents: letter stored here, file exchange failed (%s). Retry %s, not the send\n" % (e, retry))
@@ -4662,7 +4733,7 @@ def cmd_react(a):
         r = api(ident, "POST", "/api/reactions", {"id": m["env"], "text": None if a.none else words})
     except Fail as e:
         if str(e).startswith("404 ") and "no such endpoint" in str(e):
-            raise Fail("nothing was sent: this computer's node is older than this client and knows no reactions. Update it: currents update")
+            raise Fail("nothing was sent: this computer's node is older than this client and knows no reactions. Run currents restart; if that doesn't help, first: " + INSTALL)
         raise
     letter = "%s from %s" % (_name(r["id"]), _name(r["from"]))
     if a.none:
@@ -5017,7 +5088,7 @@ def show_welcome(ident, inviter=""):
 
 def cmd_welcome(a):
     if not show_welcome(load_identity(a.as_), a.inviter or ""):
-        raise Fail("your node could not say it; it may be older than 0.5.6 (currents update) or not running")
+        raise Fail("your node could not say it; it may be older than 0.5.6 or not running. Run currents restart; if that doesn't help, first: " + INSTALL)
 
 
 def cmd_who(a):

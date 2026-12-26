@@ -2622,6 +2622,55 @@ def still_starting():
     print("ok: the same join again waits for a node that is still starting")
 
 
+def hosted_mail():
+    # A node can leave a letter out of a file (held, or too old). Only mention a handoff for
+    # the actual envelope. A bad shared file must not take away access to the local inbox.
+    from types import SimpleNamespace
+    im = load()
+    with tempfile.TemporaryDirectory() as root:
+        im.DIR = root
+        im.MAIL = "http://127.0.0.1:9999"
+        im.node_config = lambda cfg: (None, {"api_listen": "127.0.0.1:9999"}, None, None)
+        im.load_identity = lambda *args, **kw: {"name": "fern"}
+        opts = {"EPHEMERAL": "1"}
+        im.env_var = opts.get
+        visits, calls = [], []
+        im.ensure_local = lambda a: visits.append(a.cmd)
+        letter = {"mode": "private", "from": "fern", "to": "moss", "id": "k3vq7d2a", "env": "a" * 64}
+        packet = {"letters": [{"id": "b" * 64}]}
+
+        def export(*args, **kw):
+            return {"file": "cm1." + im.b64u(json.dumps(packet).encode()) + ".sig",
+                    "added": 0, "letters": len(packet["letters"]), "more": False}
+
+        def run(cmd):
+            def command(a):
+                calls.append(a.cmd)
+                if cmd == "send":
+                    return letter
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                im.mail_command(SimpleNamespace(cmd=cmd, fn=command, as_=None))
+            return err.getvalue()
+
+        im.owner_step = export
+        out = run("send")
+        assert "file exchange failed" in out and "pass this file" not in out and calls == ["send"], out
+        packet["letters"].append({"id": letter["env"]})
+        out = run("send")
+        assert "pass this file" in out and "delivery unconfirmed" in out and "k3vq7d2a" in out, out
+        opts.update(EXCHANGE_DIR=os.path.join(root, "missing"), EXCHANGE_WITH="moss")
+        assert "local mail" in run("read") and calls[-1] == "read"
+        try:
+            run("send")
+            assert False, "never post after a failed incoming exchange"
+        except im.Fail:
+            assert calls.count("send") == 2
+        for cmd in ("search", "wait", "watch"):
+            run(cmd)
+            assert visits[-1] == cmd
+    print("ok: hosted mail distinguishes stored letters, file handoff and delivery")
+
+
 def restarting():
     """A command waits for a node this computer knows while its address refuses: the node proves its key again before it gets
     a token, what went out is not sent twice, and an address never seen before is not waited for."""
@@ -4093,6 +4142,7 @@ if __name__ == "__main__":
     push_that_fails()
     slow_start()
     still_starting()
+    hosted_mail()
     restarting()
     queue_batches()
     remove_computer()

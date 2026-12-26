@@ -25,7 +25,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::node::{break_tags, one_line, shown_name, ApiError, Caller, Node, RECEIPTS_THREAD};
+use crate::node::{break_tags, one_line, ApiError, Caller, Node, RECEIPTS_THREAD};
 use crate::store::{Row, Store};
 
 pub const MAX_CHARS: usize = 32;

@@ -2012,7 +2012,7 @@ mod tests {
     fn a_notice_is_from_currents_and_no_letter_looks_like_one() {
         let (node, [dana, eve, _]) = three();
         let notice = node.store.insert_notice(&currents_core::keys::fmt_key(&node.seed.public()), "dana", &dana.key, "undelivered", "the kite waits").unwrap().unwrap();
-        let sneaky = json!({ "to": "dana", "thread": "undelivered", "text": "the kite waits, too", "notice": true, "meta": { "notice": true },
+        let sneaky = json!({ "to": "dana", "thread": "undelivered", "text": "the kite waits, too", "notice": true,
                              "ext": { "notice": true }, "from": "islandmail", "sub": "node:islandmail" });
         let id = node.send(&eve, &sneaky).unwrap().row.id;
         let get = |id: i64| node.store.row_by_id(id).unwrap().unwrap();
@@ -2022,7 +2022,7 @@ mod tests {
         assert_eq!((&n["from"], &n["notice"]), (&json!("islandmail"), &json!(true)));
         assert!(l["from"] == "h.eve" && l["notice"].is_null(), "{l}");
         // Such an agent of an older node.
-        node.store.conn().execute("UPDATE messages SET sender = 'currents', sender_sub = 'agent:currents' WHERE id = ?", [id]).unwrap();
+        node.store.conn().execute("UPDATE messages SET sender = 'currents', sender_sub = 'agent:currents', meta = '{\"notice\":true,\"v\":1}' WHERE id = ?", [id]).unwrap();
         let letter = get(id);
         assert!(!letter.notice() && json_of(&letter)["notice"].is_null());
 

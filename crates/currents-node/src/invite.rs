@@ -1284,7 +1284,7 @@ pub(crate) mod tests {
             let made = invite(&a, &signed(&a, "invite", &format!("{name}||alice|0|"), json!({ "name": name, "from": "alice" }))).unwrap_err();
             assert!(made.status == 400 && made.message.contains("Nobody was invited"), "{name}: {}", made.message);
         }
-        invite(&a, &signed(&a, "invite", "currant.x||alice|0|", json!({ "name": "currant.x", "from": "alice" }))).unwrap();
+        invite(&a, &signed(&a, "invite", "rooms||alice|0|", json!({ "name": "rooms", "from": "alice" }))).unwrap();
 
         // The store of an older node has such an agent's certificate: it is there after the update, and signs in.
         let b = node_on([3u8; 32], &["currents"]);

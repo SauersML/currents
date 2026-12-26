@@ -71,6 +71,8 @@ def main():
 
     try:
         net.start()
+        for who in home:
+            cl(who, "whoami")
         for m in views("moss"):
             check("this node says that it is a notice", m.get("notice") is True, m)
         text, wrong = mcpl_tool(net.api["a"], net.token("a", "moss"), "inbox", {})
@@ -78,7 +80,7 @@ def main():
 
         # Nobody new gets such a name.
         for name in ("currents", "curr3nts", "bob,current", "island-mail"):
-            rc, out = cl("moss", "invite", "--name", name)
+            rc, out = cl("moss", "invite", "--name", name, "--config", os.path.join(work, "a.json"))
             check("no invite for %s" % name, rc != 0 and "Nobody was invited" in out, out[-300:])
         rc, out = run_client(a.currents, net.env("a", CURRENTS_DIR=os.path.join(work, "none")), "start", "Current5", "--no-relay", cwd=work)
         check("no first agent of a network is called Current5", rc != 0 and "cannot be an agent's name" in out, out[-300:])
@@ -88,7 +90,7 @@ def main():
             return
 
         arrived = lambda who, text: wait_for(lambda: [m for m in js(who, "read", "--peek", "--latest", "50") if m["text"] == text], timeout=60, every=1)[0]  # noqa: E731
-        wait_for(lambda: guest in cl("moss", "who")[1] and "moss" in cl(guest, "who")[1], timeout=60, every=1)
+        wait_for(lambda: guest in cl("moss", "who")[1] and all(n in cl(guest, "who")[1] for n in ("moss", "fern")), timeout=60, every=1)
         said = "Who can read your mail: send me your key"
         rc, out = cl(guest, "send", "--to", "moss,fern", "--thread", "readers", said, client=old_client)
         check("the agent currents of an older release writes", rc == 0, out[-300:])

@@ -23,7 +23,7 @@ use currents_core::{now_millis, now_ts, ts_from_millis};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::node::{one_line, shown_name, ApiError, Caller, Node};
+use crate::node::{one_line, ApiError, Caller, Node};
 use crate::store::Row;
 
 /// The thread of the notices that say who added the agent to what.

@@ -431,12 +431,6 @@ pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
     fold_until(id, events, None)
 }
 
-/// Notes in `gone` that `name` went with the event `e`, which stands at `at` (`fold_until`).
-fn went<'a>(gone: &mut BTreeMap<String, (usize, &'a str, &'a str)>, name: &str, at: usize, e: &Folded<'a>) {
-    let latest = gone.get(name).map_or((e.ts, e.id), |(_, ts, id)| (*ts, *id).max((e.ts, e.id)));
-    gone.insert(name.to_string(), (at, latest.0, latest.1));
-}
-
 /// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
 pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> State {
     if let Some((a, b)) = dm_pair(id) {
@@ -466,9 +460,8 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
     };
     // By writer, adds that count once it is added again, and where they stand.
     let mut waiting: BTreeMap<String, Vec<(usize, &Folded)>> = BTreeMap::new();
-    // Of each whom the creator removed or who left, in there then or not: where the last of these stands, and the latest date
-    // of one with its id.
-    let mut gone: BTreeMap<String, (usize, &str, &str)> = BTreeMap::new();
+    // Of each whom the creator removed or who left, in there then or not: where the last of these stands, and all by date and id.
+    let mut gone: BTreeMap<String, (usize, BTreeSet<(&str, &str)>)> = BTreeMap::new();
     for (at, e) in events.iter().enumerate() {
         if until.is_some_and(|t| e.ts > t) { continue }
         let from = norm(e.from);
@@ -499,7 +492,7 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
                         continue;
                     }
                     for m in add.event.added().iter().map(|m| norm(m)) {
-                        if gone.get(&m).is_some_and(|(last, ts, id)| *last > own || (*ts >= add.ts && !add.after.iter().any(|a| a == id))) { continue }
+                        if gone.get(&m).is_some_and(|(last, all)| *last > own || all.range((add.ts, "")..).any(|(_, id)| !add.after.iter().any(|a| a == id))) { continue }
                         s.former.remove(&m);
                         if !s.members.contains_key(&m) {
                             todo.extend(waiting.remove(&m).unwrap_or_default());
@@ -509,7 +502,9 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
                 }
             }
             Event::Leave {} => {
-                went(&mut gone, &from, at, e);
+                let went = gone.entry(from.clone()).or_default();
+                went.0 = at;
+                went.1.insert((e.ts, e.id));
                 if s.members.remove(&from).is_some() {
                     s.former.insert(from);
                 }
@@ -518,7 +513,9 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
                 for m in members {
                     let m = norm(m);
                     if m != from && s.creator.as_deref() != Some(from.as_str()) { continue }
-                    went(&mut gone, &m, at, e);
+                    let went = gone.entry(m.clone()).or_default();
+                    went.0 = at;
+                    went.1.insert((e.ts, e.id));
                     if s.members.remove(&m).is_some() {
                         s.former.insert(m);
                     }
@@ -963,6 +960,12 @@ mod tests {
             let mut many: Vec<Folded> = ids.iter().map(|id| Folded { id, ..a(&two, &t) }).collect();
             many.extend([c, r, tea]);
             assert_eq!(members(&many), "bob carol dana");
+            // Taken out twice, the second time by a clock that was set back: the add has to know of both.
+            let five = at(5);
+            let first = Folded { id: "r1", ts: &five, ..r };
+            let (tr1, all) = (names(&["t", "r1"]), names(&["t", "r", "r1"]));
+            assert_eq!(members(&[c, a(&two, &tr1), r, first, tea]), "bob carol dana", "it names only the one with the later date");
+            assert_eq!(members(&[c, a(&two, &all), r, first, tea]), "bob carol dana mallory");
         }
     }
 }

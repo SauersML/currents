@@ -38,7 +38,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .side { display: flex; flex-direction: column; min-height: 0; background: var(--paper); border-right: 1px solid var(--line); }
 .brand { display: flex; align-items: baseline; gap: 10px; padding: 18px 20px 4px; }
 .brand b { font: italic 500 23px/1.1 var(--serif); color: var(--sea); letter-spacing: .005em; }
-.brand span { font: 600 10.5px/1 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--soft);
+.brand span { font: 13.5px/1.2 var(--sans); color: var(--soft);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .side-top { display: flex; gap: 8px; padding: 12px 20px 10px; }
 .find, .who-pick, .to, .rname, .compose textarea { border: 1px solid var(--line); border-radius: 6px; outline: none; }
@@ -56,7 +56,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .conv, .alerts { display: block; width: 100%; text-align: left; }
 .conv { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px; padding: 9px 20px 10px 17px;
   border-left: 3px solid transparent; }
-.conv .av { grid-row: span 4; margin-top: 2px; }
+.conv .av { grid-row: span 5; margin-top: 2px; }
 .conv:hover { background: color-mix(in srgb, var(--sheet) 60%, transparent); }
 .conv.sel { background: var(--sheet); border-left-color: var(--sea); }
 .conv .top { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
@@ -67,6 +67,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
   overflow: hidden; overflow-wrap: anywhere; margin-top: 1px; }
 .conv .s b { font-weight: 600; color: var(--ink); }
 .conv .wait { color: var(--soft); font: italic 13.5px/1.4 var(--serif); margin-top: 2px; }
+.conv .draft { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conv .wait.you { color: var(--rust); }
 .conv.alert .n { font-weight: 500; }
 .conv .new { color: var(--on-sea); background: var(--sea); font: 700 11px/1 var(--sans); padding: 3px 7px; border-radius: 9px; }
@@ -260,8 +261,8 @@ const shown = s => String(s).replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u20
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, currents: [], currentsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
-  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0, fault: '',
-  names: {}, alertsOpen: false };
+  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, readAt: '', okAt: 0, fault: '',
+  names: {}, alike: new Set(), alertsOpen: false };
 let V = null; // the open conversation's elements
 
 /* ---------- key and requests ---------- */
@@ -508,7 +509,18 @@ const lookup = (o, k) => (o && typeof o === 'object' && typeof o[k] === 'string'
 const listed = (k, a) => Array.isArray(S.names[k]) && S.names[k].some(x => norm(x) === norm(a));
 const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || a;
 const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
-function currentName(r) {
+// A current that the viewer's own agent made stands without the agent's name, unless another thread would read the same.
+const reads = s => oneLine(shown(s)).toLowerCase();
+function ownName(r) {
+  const own = !isNode() && S.me ? norm(S.me.name) + '/' : '', id = r.id || '';
+  return own && id.toLowerCase().startsWith(own) && id.length > own.length && fullName(r) === (r.label || id) ? id.slice(own.length) : null;
+}
+function findAlike() {
+  const seen = new Set(); S.alike = new Set();
+  for (const r of S.currents) { const n = reads(ownName(r) || fullName(r)); (seen.has(n) ? S.alike : seen).add(n); }
+}
+function currentName(r) { const own = ownName(r); return own && !S.alike.has(reads(own)) ? own : fullName(r); }
+function fullName(r) {
   const t = lookup(S.names.threads, r.id) || lookup(S.names.threads, r.label);
   if (t) return t;
   if (r.kind === 'dm' && isNode() && (r.members || []).length === 2) return r.members.map(dn).join(' and ');
@@ -531,14 +543,15 @@ function waitingOn(r) {
 function currentSig(r) {
   const l = r.last || {};
   return [currentName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, people(r).join(','), r.id === S.cur, shortWhen(l.ts),
-          S.namesRaw].join('\u0001');
+          S.namesRaw, r.id !== S.cur && unsent(r.id)].join('\u0001');
 }
 function fillRow(b, r) {
   const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
-  top.append(el('span', 'n', currentName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
+  const name = el('span', 'n', currentName(r)); name.title = shown(fullName(r));
+  top.append(name, el('span', 'w', l ? shortWhen(l.ts) : ''));
   if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
   const ppl = people(r), alert = isAlert(r);
-  const other = r.kind === 'dm' ? (ppl.find(x => !isYou(x)) || r.label || r.id) : currentName(r);
+  const other = r.kind === 'dm' ? (ppl.find(x => !isYou(x)) || r.label || r.id) : fullName(r);
   const kids = [avatar(other), top];
   if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
   if (l) {
@@ -549,12 +562,14 @@ function fillRow(b, r) {
   } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
   const w = alert ? [] : waitingOn(r);
   if (w.length) kids.push(el('div', 'wait' + (w.some(isYou) ? ' you' : ''), 'Waiting on ' + nameList(w.map(x => isYou(x) ? 'you' : dn(x)), 4)));
+  const mine = r.id !== S.cur && unsent(r.id);
+  if (mine) kids.push(el('div', 'wait draft', 'Not sent yet: ' + mine.slice(0, 80)));
   b.className = 'conv' + (r.id === S.cur ? ' sel' : '') + (alert ? ' alert' : '');
   b.replaceChildren(...kids);
 }
 function renderList() {
   const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
-  const match = S.currents.filter(r => (!q || currentName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+  const match = S.currents.filter(r => (!q || fullName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
     && (!who || people(r).some(p => norm(p) === who)));
   // Waiting on you first, then the other conversations; threads only automatic senders write in fold into one line.
   const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
@@ -614,6 +629,7 @@ async function pollCurrents() {
     if (raw !== S.currentsRaw) {
       S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {};
       const nr = JSON.stringify(S.names); if (nr !== S.namesRaw) { S.namesRaw = nr; if (V) fillHead(); }
+      findAlike(); if (V && currentName(meta()) !== V.name) { fillHead(); aim(); }
       fillWho();
     }
     renderList();
@@ -642,10 +658,15 @@ function idle() {
   const text = S.currents.length ? '' : nothing();
   if (only.textContent !== text) only.textContent = text;
 }
-function header(title, sub, members) {
+function header(title, sub, members, full) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
   back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeCurrent;
-  t.append(el('b', null, title)); if (sub) t.append(el('span', null, sub));
+  const b = el('b', null, title); t.append(b);
+  if (full) {
+    b.title = shown(full);  // and whoever copies the short name gets the whole one
+    b.addEventListener('copy', ev => { if (String(getSelection()).trim() === b.textContent) { ev.preventDefault(); ev.clipboardData.setData('text/plain', b.title); } });
+  }
+  if (sub) t.append(el('span', null, sub));
   h.append(back, t);
   if (members && members.length > 1) { const st = el('div', 'stack'); for (const m of members.slice(0, 6)) st.append(avatar(m, 'sm')); h.append(st); }
   if (V && S.cur) {
@@ -657,12 +678,20 @@ function header(title, sub, members) {
 function fillHead() {
   const r = meta(), ppl = people(r);
   const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
-  const h = header(currentName(r), sub, r.kind === 'dm' ? [] : ppl);
+  const h = header(V.name = currentName(r), sub, r.kind === 'dm' ? [] : ppl, fullName(r));
   V.head.replaceWith(h); V.head = h;
 }
 // Files staged for the next message: chosen, dropped or pasted; uploaded when it's sent.
 const MAX_UPLOAD = 16 * 1024 * 1024;
-function composer(onSend, placeholder) {
+// What is written and not sent yet stays: the field of each thread with its files, and its text in this tab over a reload.
+const DRAFTS = new Map();
+const draftKey = id => 'amui.d ' + S.me.name + ' ' + id;
+function kept(id) { try { return JSON.parse(sessionStorage.getItem(draftKey(id))) || {}; } catch (e) { return {}; } }
+function unsent(id) {
+  const c = DRAFTS.get(id), text = c ? c.ta.value : kept(id).text || '';
+  return oneLine(text) || (c && c.files.length ? nameList(c.files.map(f => f.name), 3) : '');
+}
+function composer(onSend, placeholder, id) {
   const wrap = el('div', 'compose'), rep = el('div', 'replying'), row = el('div', 'row'), ta = el('textarea'), btn = el('button', 'btn', 'Send');
   const note = el('div', 'note'), staged = el('div', 'staged'), pick = el('input'), clip = el('button', 'attach');
   pick.type = 'file'; pick.multiple = true; pick.hidden = true;
@@ -678,9 +707,9 @@ function composer(onSend, placeholder) {
   row.append(clip, ta, btn); wrap.append(rep, staged, row, note, pick);
   const files = [];
   const paint = () => staged.replaceChildren(...files.map((f, i) => {
-    const c = el('span', 'chip'), x = el('button', null, '×'); x.type = 'button'; x.setAttribute('aria-label', 'Remove ' + f.name);
-    x.onclick = () => { files.splice(i, 1); paint(); };
-    c.append(el('span', null, f.name + ', ' + size(f.size)), x); return c;
+    const chip = el('span', 'chip'), x = el('button', null, '×'); x.type = 'button'; x.setAttribute('aria-label', 'Remove ' + f.name);
+    x.disabled = c.busy; x.onclick = () => { files.splice(i, 1); paint(); };
+    chip.append(el('span', null, f.name + ', ' + size(f.size)), x); return chip;
   }));
   const add = list => {
     for (const f of list) {
@@ -690,17 +719,20 @@ function composer(onSend, placeholder) {
     }
     paint();
   };
-  const c = { wrap, ta, btn, rep, note, add };
   const grow = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 2 + 'px'; };
+  const c = { wrap, ta, btn, rep, note, add, files, grow, busy: false, replyTo: null, aim: null };
+  c.keep = () => { if (id) ssSet(draftKey(id), ta.value.trim() ? JSON.stringify({ text: ta.value, re: c.aim && c.aim.reply_to }) : null); };
   const go = async () => {
-    const text = ta.value.trim(); if ((!text && !files.length) || btn.disabled) return;
-    btn.disabled = true; note.replaceChildren();
+    // What is sent, and to whom, is what stands here now, whatever is opened, typed or added while it is on its way.
+    const raw = ta.value, text = raw.trim(), out = files.slice(), to = c.aim;
+    if ((!text && !out.length) || c.busy || ta.disabled) return;
+    c.busy = btn.disabled = true; note.replaceChildren(); paint();
     try {
       const ids = [];
-      for (let i = 0; i < files.length; i++) {
-        note.textContent = 'Sending ' + files[i].name + (files.length > 1 ? ' (' + (i + 1) + ' of ' + files.length + ')' : '') + '…';
-        const data = new Uint8Array(await files[i].arrayBuffer());
-        const file = { name: files[i].name, type: files[i].type || 'application/octet-stream', data: b64uBig(data) };
+      for (let i = 0; i < out.length; i++) {
+        note.textContent = 'Sending ' + out[i].name + (out.length > 1 ? ' (' + (i + 1) + ' of ' + out.length + ')' : '') + '…';
+        const data = new Uint8Array(await out[i].arrayBuffer());
+        const file = { name: out[i].name, type: out[i].type || 'application/octet-stream', data: b64uBig(data) };
         let r;
         for (let tries = 0; !r; tries++) {
           try { r = await call('/ui/api/files', file); }
@@ -708,12 +740,17 @@ function composer(onSend, placeholder) {
         }
         ids.push(r.j.file.id);
       }
-      await onSend(text, ids);
-      ta.value = ''; files.length = 0; paint(); note.replaceChildren(); grow();
+      await onSend(text, ids, to);
+      if (ta.value.startsWith(raw)) ta.value = ta.value.slice(raw.length).replace(/^\n+/, '');
+      files.splice(0, files.length, ...files.filter(f => !out.includes(f)));
+      c.replyTo = null; note.replaceChildren(); grow(); if (V && V.c === c) aim(true); c.keep();
     } catch (e) { note.replaceChildren(el('span', 'err', 'Not sent: ' + e.message)); }
-    finally { btn.disabled = false; ta.focus(); }
+    finally {
+      c.busy = btn.disabled = false; paint(); renderList();
+      if (ta.isConnected && [document.body, btn].includes(document.activeElement)) ta.focus();
+    }
   };
-  ta.addEventListener('input', grow);
+  ta.addEventListener('input', () => { grow(); c.keep(); });
   ta.addEventListener('keydown', ev => {
     if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); go(); }
     if (ev.key === 'Escape') setReply(null);
@@ -732,7 +769,7 @@ function b64uBig(b) {
 }
 function setReply(m) {
   if (!V || !V.c) return;
-  S.replyTo = m ? m.id : null; aim(true);
+  V.c.replyTo = m ? m.id : null; aim(true); V.c.keep();
   if (m) V.c.ta.focus();
 }
 // Who gets what is typed here, said above the field and on the button. A letter is no post: its answer goes to those who
@@ -748,14 +785,14 @@ function others(m) {
   return nameList([...new Set(all.length ? all : [m.from])].map(dn), 6) + (to.some(group) ? ' and everybody else who got it' : '');
 }
 function aim(chosen) {
-  if (!V || !V.c || !S.loaded || (!chosen && V.c.ta.value.trim())) return;
+  if (!V || !V.c || !S.loaded || (!chosen && V.c.aim && V.c.ta.value.trim())) return;
   const c = V.c, open = meta().kind === 'open', name = currentName(meta());
-  const picked = S.replyTo && S.msgs.find(m => m.id === S.replyTo);
+  const picked = c.replyTo && S.msgs.find(m => m.id === c.replyTo);
   // Of kind letters: those that only have the name of a DM or a current, and stand beside it. Nothing is posted there.
   const letters = meta().kind === 'letters' || (open && !S.cur.includes('/')) ? S.msgs.concat(S.letter || []).filter(letter) : [];
   const m = picked || letters.filter(x => !fromNode(x)).reduce((a, b) => (a && a.seq > b.seq ? a : b), null);
   const alone = m && letter(m), all = open && !alone, dead = m ? alone && fromNode(m) : letters.length > 0;
-  V.aim = { reply_to: m ? m.id : undefined, open: all };
+  c.aim = { reply_to: m ? m.id : undefined, open: all };
   c.rep.replaceChildren();
   if (dead) c.rep.append(el('b', null, 'A notice of this node: nobody reads an answer to it'));
   else if (alone) c.rep.append(el('b', null, 'Answer ' + others(m)), ' (nobody else gets it)');
@@ -776,12 +813,20 @@ function buildView() {
   mainEl.replaceChildren(V.head, scroll);
   fillHead();
   if (canPost()) {
-    V.c = composer(async (text, files) => {
-      await call('/ui/api/messages', { current: S.cur, text, ...V.aim, files: files.length ? files : undefined });
-      setReply(null); V.pinned = true; await pollCurrent(); pollCurrents();
-    }, 'Message ' + currentName(meta()));
-    V.c.ta.disabled = true; // until the letters are here, and with them who gets an answer
-    mainEl.append(V.c.wrap);
+    const id = S.cur, old = DRAFTS.get(id);
+    V.c = old || composer(async (text, files, to) => {
+      await call('/ui/api/messages', { current: id, text, ...to, files: files.length ? files : undefined });
+      if (S.cur === id && V) { V.pinned = true; await pollCurrent(); }
+      pollCurrents();
+    }, 'Message ' + currentName(meta()), id);
+    for (const [k, c] of DRAFTS) if (!c.busy && !c.files.length && !c.ta.value.trim()) DRAFTS.delete(k);
+    DRAFTS.set(id, V.c); mainEl.append(V.c.wrap);
+    if (!old) {
+      V.c.ta.disabled = true; // until the letters are here, and with them who gets an answer
+      const was = kept(id);
+      if (was.text) { V.c.ta.value = was.text; V.c.replyTo = was.re || null; }
+    }
+    V.c.grow();
   }
 }
 
@@ -1055,7 +1100,7 @@ async function openCurrent(id) {
   if (!id) return;
   const token = ++S.token;
   Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false,
-                     loaded: false, replyTo: null, letter: null });
+                     loaded: false, letter: null });
   showCurrent(id);
   appEl.classList.add('open'); renderList(); buildView();
   V.msgs.append(el('div', 'blank', 'Loading…'));
@@ -1151,7 +1196,7 @@ async function boot() {
     }
   }
   $('new').hidden = !canPost();
-  $('brandme').textContent = S.me.node_view ? 'all mail on ' + S.me.name : S.me.name;
+  $('brandme').textContent = $('brandme').title = document.title = shown((S.me.node_view ? 'All mail on ' : 'Mail of ') + S.me.name);
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
   while (!S.okAt) { await pollCurrents(); if (!C) return; if (!S.okAt) await new Promise(r => setTimeout(r, 200)); }
   const want = (p => p.get('current') || p.get('room'))(hashParams());

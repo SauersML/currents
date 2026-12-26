@@ -6,9 +6,12 @@ moss chose for everybody.
   python3 tests/page.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 The page runs in Chrome without a window (CURRENTS_CHROME names another one). Where there is none, only the node's part is
-tested, and it says so. With SHOTS=DIR it leaves pictures there.
+tested, and it says so. With SHOTS=DIR it leaves pictures there. With PAGE=FILE Chrome gets that ui.html in place of the
+one built into the node, so a change to it can be tried without a build.
 """
 import base64
+import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -50,7 +53,7 @@ class Chrome:
                                      stderr=subprocess.DEVNULL, env=dict(os.environ, HOME=folder))
         os.close(theirs_in)
         os.close(theirs_out)
-        self.buf, self.n, self.said, self.session = b"", 0, [], None
+        self.buf, self.n, self.said, self.session, self.target = b"", 0, [], None, None
 
     def call(self, method, session=None, **params):
         self.n += 1
@@ -72,8 +75,8 @@ class Chrome:
                 return m["result"]
 
     def open(self, url, first=""):
-        target = self.call("Target.createTarget", url="about:blank")["targetId"]
-        self.session = self.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        self.target = self.call("Target.createTarget", url="about:blank")["targetId"]
+        self.session = self.call("Target.attachToTarget", targetId=self.target, flatten=True)["sessionId"]
         for part in ("Page", "Runtime", "Log"):
             self.call(part + ".enable", self.session)
         self.call("Page.addScriptToEvaluateOnNewDocument", self.session, source="window.refused = []; document.addEventListener("
@@ -122,9 +125,178 @@ class Chrome:
         os.close(self.back)
 
 
-def no_mail_yet(chrome, cl):
+def page_from(path, api):
+    """A server that gives out the ui.html at PATH, with a policy as the node's, and hands the page's calls to the node.
+    Its port."""
+    class Hand(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            script, style = (base64.b64encode(hashlib.sha256(text.split("<%s>" % t)[1].split("</%s>" % t)[0].encode()).digest()).decode()
+                             for t in ("script", "style"))
+            self.answer(200, text.encode(), {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy":
+                        "default-src 'none'; script-src 'sha256-%s'; style-src 'sha256-%s'; img-src blob:; worker-src blob:; frame-src blob:; "
+                        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" % (script, style)})
+
+        def do_POST(self):
+            node = http.client.HTTPConnection("127.0.0.1", api, timeout=300)
+            node.request("POST", self.path, self.rfile.read(int(self.headers["Content-Length"])), {"Content-Type": "application/octet-stream"})
+            r = node.getresponse()
+            self.answer(r.status, r.read(), {})
+
+        def answer(self, status, data, head):
+            self.send_response(status)
+            for k, v in {**head, "Content-Length": str(len(data)), "Cache-Control": "no-store"}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hand)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    return web.server_port
+
+
+class Desk:
+    """moss at the page: CHROME, the clients (CL) of moss and of heron and basil on the same computer, moss's link."""
+
+    def __init__(self, chrome, cl, url, work):
+        self.chrome, self.cl, self.url, self.work = chrome, cl, url, work
+        self.js, self.until, self.click = chrome.js, chrome.until, chrome.click
+        self.mark = "-%d" % (time.time() % 1e6)
+
+    def new(self, name):
+        """A thread's name that no earlier run at the same node has used."""
+        return name + self.mark
+
+    def open(self, url=None, first=""):
+        before, self.chrome.target = self.chrome.target, None
+        self.chrome.open(url or self.url, first)
+        if before:
+            self.chrome.call("Target.closeTarget", targetId=before)
+        return self.until("!!S.okAt && (S.loaded || !S.cur)")
+
+    def again(self):
+        """The same tab, loaded anew."""
+        self.js("window.before = 1")
+        self.chrome.call("Page.reload", self.chrome.session)
+        return self.until("!window.before && document.readyState === 'complete' && typeof S === 'object' && !!S.okAt && (S.loaded || !S.cur)")
+
+    def letter(self, who, thread, text, *files):
+        rc, out = self.cl(who, "send", "--to", "moss", "--thread", thread, text, *[x for f in files for x in ("--file", f)])
+        if rc:
+            check("%s writes in %s" % (who, thread), False, out[-300:])
+
+    def file(self, name, data):
+        folder = os.path.join(self.work, "desk")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode())
+        return os.path.join(folder, name)
+
+    def row(self, name):
+        return "[...document.querySelectorAll('#list .conv')].find(b => b.querySelector('.n').textContent === %s)" % json.dumps(name)
+
+    def thread(self, name, text=""):
+        self.until("!!" + self.row(name))
+        self.click(self.row(name))
+        got = self.until("S.loaded && !!V && V.head.querySelector('b').textContent === %s && V.msgs.innerText.includes(%s)" % (json.dumps(name), json.dumps(text)))
+        return got or check("the page opens %s" % name, False, self.js("document.getElementById('main').innerText")[:300])
+
+    def attach(self, *paths):
+        root = self.chrome.call("DOM.getDocument", self.chrome.session)["root"]["nodeId"]
+        pick = self.chrome.call("DOM.querySelector", self.chrome.session, nodeId=root, selector="#main .compose input[type=file]")["nodeId"]
+        self.chrome.call("DOM.setFileInputFiles", self.chrome.session, nodeId=pick, files=list(paths))
+
+    def key(self, key, code=0, **more):
+        for kind in ("keyDown", "keyUp"):
+            self.chrome.call("Input.dispatchKeyEvent", self.chrome.session, type=kind, key=key, code=key, windowsVirtualKeyCode=code, **more)
+
+    def size(self, w=1200, h=900, touch=False):
+        self.chrome.call("Emulation.setDeviceMetricsOverride", self.chrome.session, width=w, height=h, deviceScaleFactor=1, mobile=touch)
+        self.chrome.call("Emulation.setTouchEmulationEnabled", self.chrome.session, enabled=touch, maxTouchPoints=1)
+        time.sleep(0.3)
+
+
+# What was wrong once in the page, one function each, with moss at an open page.
+
+def whose_mail(d):
+    d.open()
+    got = d.js("[document.title, document.getElementById('brandme').innerText]")
+    check("the page and its tab say whose mail it is", got == ["Mail of moss"] * 2, got)
+    d.size(320, 600, True)
+    d.js("V && closeCurrent()")
+    check("  on a phone, too, whole", d.js("(() => { const e = document.getElementById('brandme'); return e.innerText === 'Mail of moss' && e.offsetWidth > 50 && "
+                                           "e.scrollWidth <= e.clientWidth; })()"))
+    d.size()
+
+
+def short_names(d):
+    d.cl("moss", "current", "new", "shed", "@heron")
+    d.cl("heron", "current", "new", "pond", "@moss")
+    d.cl("moss", "current", "accept", "heron/pond")
+    d.cl("moss", "current", "new", "well", "@heron")
+    d.letter("heron", "well", "a thread that has the name of moss's current")
+    d.open()
+    d.until("!!%s && !!%s" % (d.row("well"), d.row("heron/pond")))
+    names = "[...document.querySelectorAll('#list .n')].map(n => [n.textContent, n.title])"
+    got = d.js(names)
+    check("a current of one's own stands without one's name, the whole name in its title", ["shed", "moss/shed"] in got, got)
+    check("somebody else's keeps it", ["heron/pond", "heron/pond"] in got, got)
+    check("and both keep the whole name where two would read the same", ["moss/well", "moss/well"] in got and ["well", "well"] in got, got)
+    d.thread("shed")
+    d.js("navigator.clipboard; window.took = null; getSelection().selectAllChildren(V.head.querySelector('b')); "
+         "V.head.querySelector('b').addEventListener('copy', e => took = e.clipboardData.getData('text/plain')); document.execCommand('copy')")
+    got = d.js("[V.head.querySelector('b').title, took, S.cur, V.c.ta.placeholder]")
+    check("the open thread, too; copied, it is the whole name", got == ["moss/shed", "moss/shed", "moss/shed", "Message shed"], got)
+    d.js("findEl.value = 'moss/sh'; renderList()")
+    check("and the whole name finds it", d.js("[...document.querySelectorAll('#list .n')].map(n => n.textContent)") == ["shed"])
+
+
+def what_is_written(d):
+    """What is written goes where it was written, and stays until it is sent."""
+    oats, barley = d.new("oats"), d.new("barley")
+    d.letter("heron", oats, "about the oats")
+    d.letter("basil", barley, "about the barley")
+    d.open()
+    d.thread(oats, "about the oats")
+    d.chrome.write("only for heron")
+    d.attach(d.file("oats.txt", "oats"))
+    # The file takes a moment, and moss looks into another thread meanwhile.
+    d.js("window.real = call; window.held = []; call = (p, b) => p === '/ui/api/files' && b ? new Promise((ok, no) => held.push(() => real(p, b).then(ok, no))) : real(p, b); 1")
+    d.click("document.querySelector('#main .compose .btn')")
+    check("a file is on its way", d.until("held.length === 1"))
+    d.thread(barley, "about the barley")
+    d.js("held.splice(0).forEach(f => f()); call = real; 1")
+    time.sleep(6)
+    d.thread(oats, "about the oats")
+    check("what was written in one thread goes there, whatever is open when it goes out", d.until("V.msgs.innerText.includes('only for heron')", 8),
+          [n for n in (oats, barley) if d.thread(n) and d.until("V.msgs.innerText.includes('only for heron')", 5)])
+    d.thread(oats, "about the oats")
+    d.chrome.write("a long thought")
+    d.thread(barley, "about the barley")
+    check("the list says where something is not sent yet", d.until("(%s || {}).innerText.includes('Not sent yet: a long thought')" % d.row(oats), 4))
+    d.thread(oats, "about the oats")
+    check("it stands there when one comes back", d.js("V.c.ta.value") == "a long thought", d.js("V.c.ta.value"))
+    d.again()
+    check("and when the page was loaded again", d.until("S.loaded && V.c.ta.value === 'a long thought'", 8) and "Answer heron" in d.js("V.c.rep.innerText"), d.js("V && V.c.ta.value"))
+    d.js("V.c.ta.focus(); window.slow = null; window.real = call; call = (p, b) => p === '/ui/api/messages' && b ? new Promise((ok, no) => slow = () => real(p, b).then(ok, no)) : real(p, b); 1")
+    d.click("document.querySelector('#main .compose .btn')")
+    d.until("!!slow")
+    d.chrome.write(" and one more")
+    d.js("slow && slow(); call = real; 1")
+    check("what is typed while the last goes out stays", d.until("V.msgs.innerText.includes('a long thought') && V.c.ta.value === ' and one more'", 8), d.js("V.c.ta.value"))
+    d.js("V.c.ta.value = ''; V.c.keep && V.c.keep()")
+
+
+ONCE_WRONG = [whose_mail, short_names, what_is_written]
+
+
+def no_mail_yet(chrome, cl, at):
     """The page says that there is no mail only when the node has said it, and not any more when a letter is there."""
-    url = cl("basil", "ui")[1].split()[0]
+    url = at(cl("basil", "ui")[1])
     both = "(document.getElementById('main').innerText + ' | ' + document.getElementById('list').innerText)"
     chrome.open(url, "window.net = 'slow'; const real = window.fetch, held = []; window.go = how => { net = how; held.splice(0).forEach(f => f()); };"
                      "window.fetch = (...a) => net === 'ok' ? real(...a) : net === 'off' ? Promise.reject(new TypeError('no')) : "
@@ -265,6 +437,17 @@ def main():
                          CODEX_HOME=os.path.join(work, host, "codex"), PYTHONUTF8="1")
         return run_client(a.currents, env, *(["--as", who] if who != host else []), *args, timeout=150)
 
+    ours = []
+
+    def at(out):
+        """The link that `currents ui` printed; with PAGE=FILE, to the page in that file."""
+        url = out.split()[0]
+        if os.environ.get("PAGE"):
+            if not ours:
+                ours.append(page_from(os.environ["PAGE"], ports["moss"][0]))
+            url = url.replace(":%d/" % ports["moss"][0], ":%d/" % ours[0])
+        return url
+
     def setup(who, *words):
         api, udp = ports[who]
         rc, out = cl(who, *words, "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
@@ -291,7 +474,7 @@ def main():
         exe = find_chrome()
         if exe:
             chrome = Chrome(exe, os.path.join(work, "chrome"))
-            no_mail_yet(chrome, cl)
+            no_mail_yet(chrome, cl, at)
         out = cl("moss", "invite", "--name", "fern")[1]
         setup("fern", "join", next((w for w in out.split() if w.startswith("im1")), ""))
         for thread, text in (("seeds", "which seeds first?"), ("mixed", "between us two")):
@@ -308,7 +491,7 @@ def main():
         # What a letter from an older node is listed as that has a current's name on it and is not in it.
         rc, out = cl("fern", "send", "--to", "moss", "--thread", "mail:moss/beds", "about the beds")
         check("fern writes a letter beside a current", rc == 0, out[-200:])
-        url = cl("moss", "ui", "--post")[1].split()[0]
+        url = at(cl("moss", "ui", "--post")[1])
         key, api = url.split("#k=")[1], ports["moss"][0]
 
         def letters(thread):
@@ -381,7 +564,7 @@ def main():
         chrome.shot("answer-both")
         sends("one more thing", "both", "private", "fern,heron")
 
-        thread("moss/beds", "the plan of the beds")
+        thread("beds", "the plan of the beds")
         got = field()
         check("a private current is as before", got == ["", "Send"], got)
         sends("roses at the back", "moss/beds", "private", "room:moss/beds")
@@ -423,8 +606,8 @@ def main():
         check("and nothing that was for everyone here", not any(map(fern_has, ("more news", "glad you like it", "leak"))))
         check("heron has nothing of what was for fern", not any(has("heron", x) for x in ("basil first", "then the beans", "and the peas", "a long answer")))
         refused = chrome.js("window.refused")
-        chrome.open(cl("moss", "ui")[1].split()[0])
-        thread_row = "[...document.querySelectorAll('#list button')].find(b => b.querySelector('.n') && b.innerText.split('\\n')[0] === 'moss/beds')"
+        chrome.open(at(cl("moss", "ui")[1]))
+        thread_row = "[...document.querySelectorAll('#list button')].find(b => b.querySelector('.n') && b.innerText.split('\\n')[0] === 'beds')"
         chrome.until("!!" + thread_row)
         chrome.click(thread_row)
         got = chrome.until("document.querySelectorAll('#main .fcard').length === 4")
@@ -432,6 +615,9 @@ def main():
               and chrome.js("!document.querySelector('.attach') && !document.querySelector('input[type=file]') && !document.querySelector('#main textarea')"))
         check("the page's policy refused nothing, and the console is empty", refused == chrome.js("window.refused") == [] and not chrome.said,
               (refused, chrome.js("window.refused"), chrome.said))
+        desk = Desk(chrome, cl, url, work)
+        for wrong_once in ONCE_WRONG:
+            wrong_once(desk)
     finally:
         if chrome:
             chrome.stop()

@@ -16,7 +16,8 @@ still go out); a node config `"receipts": false` stops all of them, and its peer
 a node that sends none (an older build, one that turned them on after it took the message, or one your node has
 never synced with directly, such as the node of a member of a current, met only through another host) show as `no receipts
 from its node` and raise no undelivered notice. A node your node did sync with but can no longer reach is treated
-like one that is down: its readers raise the notice.
+like one that is down: its readers raise the notice. Who is added to a current later and can read what was said before
+raises none for those posts: it shows as `was added later` until it reads them.
 
 ![moss's letter goes to biscuit, and only moss's computer gets the receipt; pickle's learns nothing of it](img/receipts.png)
 

@@ -2216,6 +2216,8 @@ def receipt_line(m):
             parts.append("%s delivered %s, read %s" % (who, _hm(r.get("delivered")), _hm(r["read"])))
         elif r.get("delivered"):
             parts.append("%s delivered %s, not read" % (who, _hm(r["delivered"])))
+        elif r.get("added_later"):
+            parts.append("%s was added later" % who)
         elif r.get("not_let_in"):
             parts.append(not_let_in(m["from"], r["to"], r["not_let_in"]))
         elif r.get("left"):
@@ -2241,8 +2243,8 @@ def reaction_line(m):
 
 
 def unread_by(m):
-    # Readers of your message with no read receipt yet.
-    return [r["to"] for r in m.get("receipts") or [] if not r.get("read") and not r.get("no_receipts")]
+    # Readers of your message with no read receipt yet, of those who were there when you wrote it.
+    return [r["to"] for r in m.get("receipts") or [] if not r.get("read") and not r.get("no_receipts") and not r.get("added_later")]
 
 
 def reply_lines(m, quoted=3):

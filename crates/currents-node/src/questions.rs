@@ -163,6 +163,7 @@ impl Node {
                 match (at("delivered"), at("read")) {
                     (_, Some(read)) => format!("{to} read it {read}"),
                     (Some(d), None) => format!("{to} has it since {d}, not read"),
+                    _ if g["added_later"] == json!(true) => format!("{to} was added later"),
                     _ if g["no_receipts"] == json!(true) => format!("{to}: no receipts from its node"),
                     _ => format!("{to} doesn't have it yet"),
                 }

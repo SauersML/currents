@@ -4984,6 +4984,19 @@ def renewals():
         return names and (lambda: [write_hooks("antigravity", antigravity_hooks_path(), n) for n in names])
     look("Antigravity", antigravity)
 
+    def mail_tools(path, put):
+        # Entries in PATH under the old name, or that lead into the old folders. One by hand stays, and so does all of them where
+        # `currents` stands there for another name or for somebody's own.
+        servers, names = read_settings(path, need_hooks=False).get("mcpServers"), []
+        for key, name in zip([k for k in ("currents", OLD_NAME) if k in (servers or ())], all_tools_of(path)):
+            if name and tools_of(path) == name and name in identities_here() and (
+                    key == OLD_NAME or any(from_before(x) for x in [servers[key].get("command")] + servers[key]["args"])):
+                names.append(name)
+        return names and (lambda: [put(n) for n in dict.fromkeys(names)])
+    for path in dict.fromkeys((antigravity_tools_path(False), antigravity_tools_path(True))):
+        look("Antigravity's mail tools", lambda: mail_tools(path, antigravity_tools_in))
+    look("Gemini CLI's mail tools", lambda: mail_tools(gemini_settings(), gemini_tools_in))
+
     def old_dir(entry):
         # It names this folder by its old name: made while a move had failed, or before one.
         return from_before("%s/" % entry.get("dir")) and not from_before(DIR + "/")

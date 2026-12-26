@@ -280,6 +280,9 @@ class Home:
         self.put(".codex/config.toml", 'model = "o5"\n\n[mcp_servers.islandmail]\ncommand = %s\nargs = [%s, "--as", "moss"]\nstartup_timeout_sec = 40\n\n'
                  '[mcp_servers.islandmail.tools.send]\napproval_mode = "approve"\n\n[mcp_servers.birds]\ncommand = "birds"\n' % (json.dumps(py), json.dumps(mcp)))
         self.put(".gemini/config/hooks.json", json.dumps({"mine": {"Stop": []}, "islandmail-moss": {"enabled": True, "Stop": [{"type": "command", "command": hook + " --harness antigravity"}]}}))
+        tools = {"mcpServers": {"birds": {"command": "birds"}, "islandmail": {"command": py, "args": [me, "--as", "moss", "mcp"]}}}
+        self.put(".gemini/config/mcp_config.json", json.dumps(tools))
+        self.put(".gemini/settings.json", json.dumps(dict(tools, theme="moss")))
         self.put(".pi/agent/extensions/pi-islandmail.ts", "// islandmail: written by islandmail.py notify install pi, and rewritten or removed by notify install/off.\n")
         self.put(".pi/agent/extensions/pi-islandmail.config.json", json.dumps({"preview": False, "identities": [{"name": "moss", "python": py, "client": me,
                  "url": "http://127.0.0.1:%d" % self.api, "dir": self.old}]}))
@@ -418,6 +421,10 @@ class Home:
              and "[mcp_servers.birds]" in t and '"--as", "moss", "mcp"]' in t, "codex")
         g = json.loads(self.get(".gemini/config/hooks.json"))
         must(sorted(g) == ["currents-moss", "mine"], "antigravity")
+        for f in (".gemini/config/mcp_config.json", ".gemini/settings.json"):
+            g = json.loads(self.get(f))
+            must(sorted(g["mcpServers"]) == ["birds", "currents"] and g["mcpServers"]["currents"]["args"][:4] == [self.a.currents, "--as", "moss", "mcp"]
+                 and g.get("theme") == ("moss" if "settings" in f else None), f)
         must(sorted(os.listdir(os.path.join(self.dir, ".pi", "agent", "extensions"))) == ["pi-currents.config.json", "pi-currents.ts"], "pi")
         p = json.loads(self.get(".pi/agent/extensions/pi-currents.config.json"))
         must(p["preview"] is False and p["identities"][0]["dir"] == self.new, "pi config")
@@ -740,6 +747,24 @@ def letters_meanwhile(h):
         h.whole("%s: and all the rest" % what, folder=h.old if ends else None)
 
 
+def tools_by_hand(h):
+    # Mail tools that somebody put in by hand, and those beside a `currents` entry of another name, stay as they are.
+    h.fresh()
+    path, theirs = ".gemini/settings.json", {"command": "mine", "args": ["--fast"]}
+    other = {"command": "python", "args": [h.a.currents, "--as", "moss.tea", "mcp"]}
+    old = json.loads(h.get(path))["mcpServers"]["islandmail"]
+    for what, servers in (("by hand", {"islandmail": theirs}), ("by hand under the new name", {"currents": theirs, "islandmail": old}),
+                          ("of another name", {"currents": other, "islandmail": old})):
+        text = json.dumps({"mcpServers": servers})
+        h.put(path, text)
+        rc, out = h.cl("restart")
+        check("mail tools %s stay as they are" % what, rc == 0 and h.get(path) == text and "Gemini" not in out, out)
+        check("mail tools %s: check doesn't ask for them for ever" % what, h.old_line() is None, h.old_line())
+    h.put(path, "{ not json")
+    rc, out = h.cl("restart")
+    check("a settings file that can't be read stays, and the rest is done", rc == 0 and h.get(path) == "{ not json", out)
+
+
 def two_at_once(h):
     h.fresh()
     ps = [subprocess.Popen([sys.executable, h.a.currents, "restart"], env=h.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True) for _ in range(3)]
@@ -780,6 +805,7 @@ def main():
             own_service(h)
         other_ways(h)
         letters_meanwhile(h)
+        tools_by_hand(h)
         two_at_once(h)
     finally:
         for h in homes:

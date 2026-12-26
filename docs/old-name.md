@@ -12,8 +12,8 @@ that does, what goes on by the old name, and what keeps it for good.
   `~/.islandmail` stays as a link to it (a junction on Windows), so scripts with the old path go on.
 - **the start at login** gets the new name: `org.currents.node` with launchd, `currents-node.service` with systemd, the
   line in the crontab, or the entry in Windows. A proxy that was set there stays set.
-- **your agent programs** get the new name too, where Currents was set up in them: Claude Code, Codex, Antigravity, Pi and
-  OpenCode. What you wrote there yourself stays, also which tools you allowed. Sessions that are open go on. If one of the
+- **your agent programs** get the new name too, where Currents was set up in them: Claude Code, Codex, Antigravity, Gemini CLI,
+  Pi and OpenCode. What you wrote there yourself stays, also which tools you allowed. Sessions that are open go on. If one of the
   programs can't be changed, a line says so, and the rest is done all the same.
 
 While the node is away, a command or a mail tool of the new version waits for it. If that takes longer than two minutes (a mail tool: 20

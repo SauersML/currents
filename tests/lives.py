@@ -1249,6 +1249,43 @@ class World:
             if most > 700:
                 self.fall("memory grows", "the node of %s took %d MB" % (h.name, most))
 
+    def try_weather(self):
+        # What is said to happen to a computer really happens to it.
+        a, b = self.hosts[:2]
+
+        def come(n, secs):
+            s = {"id": n, "via": "api"}
+            l = self.write(s, a.name, {b.name}, self.text(s))
+            ok, t = self.tn.wait_for(lambda: l["text"] in {m["text"] for m in self.mailbox(b.name) or []}, timeout=secs)
+            self.say("  #%d came: %s, %.1f s, dated %s" % (n, bool(ok), t, next((m["ts"] for m in self.mailbox(a.name) or [] if m["text"] == l["text"]), None)))
+            return bool(ok), l
+
+        def must(what, ok):
+            if not ok:
+                self.fall("the test itself", what)
+        must("a letter comes", come(1, 20)[0])
+        cut = {"do": "cut", "host": 0, "other": 1}
+        if self.shim:
+            self.do_cut(cut)
+            must("nothing comes while the network is cut", not come(2, 8)[0])
+            self.over(cut)
+            must("it comes afterwards", self.tn.wait_for(lambda: not self.not_there(), timeout=60)[0])
+            for i, d in enumerate(("slow", "double")):
+                self.do_cut(dict(cut, do=d))
+                must("a letter comes on a network that is " + d, come(3 + i, 60)[0])
+                self.over(dict(cut, do=d))
+            self.do_full({"host": 0})
+            must("nothing is written on a full disk", come(5, 5)[1]["out"] != "yes")
+            rc, _ = self.command(a.name, "check")
+            self.over({"do": "full", "host": 0})
+            must("a letter comes when there is room again", come(6, 30)[0])
+        if self.story.get("clocks"):
+            self.do_clock({"host": 0, "ms": -7_200_000})
+            come(7, 20)
+            now = time.strftime("%Y-%m-%dT%H", time.gmtime(time.time() - 7200))
+            must("a letter is dated by its writer's clock", any(m["text"].startswith("w007x") and m["ts"].startswith(now) for m in self.mailbox(a.name) or []))
+            self.over({"do": "clock", "host": 0})
+
     def close(self):
         for w in self.wakes.values():
             w.end()
@@ -1328,7 +1365,7 @@ class Waker:
         if not self.good:
             return
         if w.plant == "wake lost" and self.said:
-            self.said = self.said[1:]
+            self.said = [t for t in self.said if not self.lines(t)]
         elif self.missing():
             self.said.append(self.hook("UserPromptSubmit", 60)[1])  # what was held back comes with the next word typed
         for what, who in self.missing():
@@ -1360,6 +1397,8 @@ def live(story, a, work):
                 with open(os.path.join(work, "broken.py"), "w") as f:
                     f.write("import no_such_thing\n")
                 w.command(w.hosts[0].name, "who")
+            elif story.get("weather"):
+                w.try_weather()
             else:
                 w.play()
                 w.judge(a.patience)
@@ -1539,6 +1578,9 @@ def main():
         if a.prove:
             stories = [dict(example(), clocks=clocks)] + [dict(example(), clocks=clocks, plant=p) for p in PLANTS]
             a.patience = min(a.patience, 25)
+            weather = one(dict(example(), clocks=clocks, weather=True), a, root)
+            failed += bool(weather["falls"])
+            say("%s a cut, slow, double network and a full disk%s, a clock that is off%s: %s" % ("FAIL" if weather["falls"] else "PASS", "" if a.shim else " (not here)", "" if clocks else " (not here)", weather["falls"] or "as they should be"))
             for s, r in zip(stories, pool_of(a, stories, root)):
                 want = {PLANTS[s["plant"]]} if s.get("plant") else set()
                 ok = want <= kinds(r) and (want or not kinds(r))

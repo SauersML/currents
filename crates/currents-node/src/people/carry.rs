@@ -294,10 +294,12 @@ pub fn take(node: &Node, from: &str, ts: i64, c: Carried) -> Result<(), ApiError
             return Err(bad(if later { 503 } else { 403 }, "the letter was not taken"));
         }
     }
-    for (id, data) in &c.blobs {
+    for (id, data) in c.blobs.iter().take(crate::node::MAX_FILES) {
         // Only what a letter here names, and lacks.
         if !node.store.read().prepare_cached("SELECT 1 FROM pending_blobs WHERE id = ?")?.exists([id])? { continue; }
         let Some(data) = currents_core::b64u_decode(data).filter(|d| (40..=SMALL_BLOB).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id) else { continue };
+        // As in a sync: not over the size its letter says, nor the room there is, nor one that waits until somebody opens it.
+        if data.len() > node.store.blob_cap(id)? || !node.fetch_now(id, data.len())? { continue; }
         // Over the writer's share: a sync brings it later.
         if node.charge_blob(id, data.len() as f64).is_ok() { node.store.put_blob(id, &data, now_millis())?; }
     }

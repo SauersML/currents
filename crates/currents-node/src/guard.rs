@@ -1005,6 +1005,7 @@ impl Node {
     pub(crate) fn fetch_now(&self, id: &str, cap: usize) -> Result<bool> {
         let opened = self.store.read().prepare_cached("SELECT 1 FROM guard_ask WHERE id = ? AND wanted = ?")?.exists(params![id, OPENED])?;
         if opened { return Ok(self.free_disk().is_none_or(|f| f > LAST_DISK + cap as u64)); }
+        if self.store.on_demand(id)? { return Ok(false); }
         let Some(writer) = self.store.blob_writer(id)? else { return Ok(true) };
         let known: Option<i64> = self.store.read().query_row("SELECT CAST(f.value->>'size' AS INTEGER) FROM messages m INDEXED BY messages_blobs, json_each(m.files) f
                 WHERE m.blobs != '[]' AND f.value->>'id' = ? LIMIT 1",

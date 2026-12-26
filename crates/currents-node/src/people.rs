@@ -3257,6 +3257,32 @@ mod tests {
         assert!(carry::owed(&b, -1).unwrap().is_empty());
     }
 
+    /// An attachment that others kept for this computer is taken as from a sync: only while there is room for it, and one that
+    /// waits until somebody opens it goes on waiting.
+    #[test]
+    fn an_attachment_left_with_others_keeps_to_the_room_there_is() {
+        let (_, p, b, _) = agree_apart();
+        let writer = who(&b, "biscuit");
+        let file = b.upload(&writer, "tide.txt", "text/plain", &[7; 5000]).unwrap()["id"].as_str().unwrap().to_string();
+        let sent = b.post(&writer, &json!({ "to": "pickle", "text": "a table", "mode": "private", "files": [file] })).unwrap().row;
+        let packed = || carry::pack(&b, &sent.env_id).unwrap().unwrap().0;
+        let now = now_millis();
+        carry::take(&p, &me(&b), now, Carried { blobs: vec![], ..packed() }).unwrap();
+        let id = packed().blobs[0].0.clone();
+        let there = |c: Carried| { carry::take(&p, &me(&b), now, c).unwrap(); p.store.holds_blob(&id).unwrap() };
+        let most = |bytes: Option<i64>| p.store.conn().execute("INSERT INTO guard_room (node, most) VALUES (?1, ?2) ON CONFLICT DO UPDATE SET most = ?2",
+                                                               rusqlite::params![me(&b), bytes]).unwrap();
+        most(Some(4000));
+        let full = there(Carried { letter: None, ..packed() });
+        most(None);
+        if full { p.store.conn().execute("DELETE FROM blobs", []).unwrap(); }
+        p.store.conn().execute("INSERT OR IGNORE INTO pending_blobs (id) VALUES (?)", [&id]).unwrap();
+        p.store.conn().execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?1, ?2, NULL, 0) ON CONFLICT DO UPDATE SET wanted = 0", [&id, &me(&b)]).unwrap();
+        let waiting = there(Carried { letter: None, ..packed() });
+        assert_eq!((full, waiting), (false, false), "over its room, and before somebody opens it");
+        assert!(p.store.want_blob(&id, true).unwrap() && there(Carried { letter: None, ..packed() }), "somebody opens it");
+    }
+
     #[test]
     fn a_block_deletes_what_came_from_the_contact_and_nobody_opened() {
         let (_, p, b, g) = agree_apart();

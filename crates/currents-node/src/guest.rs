@@ -540,8 +540,18 @@ impl Node {
         Ok((kept, later))
     }
 
+    /// Whom somebody at a computer of ours made a member of a current, or vouched for there.
+    fn named_by_ours(&self, id: &str, list: &MemberList) -> Result<HashSet<String>> {
+        let ours = self.trusted_writer(list);
+        Ok(self.counted_events(id, list)?.0.iter().filter(|r| ours(&r.4)).filter_map(|r| Meta::parse(&r.3).ok()?.event).flat_map(|e| match e {
+            Event::Vouch { members } => members.iter().map(|v| norm(&v.name)).collect::<Vec<_>>(),
+            e => e.added().iter().map(|n| norm(n)).collect(),
+        }).collect())
+    }
+
     /// The keys whose ML-KEM records the guest's node `peer` has use for, with those of their home nodes: this node's,
-    /// its own agents', those of the agents it may know or write to, and of everybody in a current with one of its agents.
+    /// its own agents', those of the agents it may know or write to, and of everybody in a current with one of its agents: another
+    /// guest's once it has taken part there, or somebody of ours has brought it in.
     pub(crate) fn keys_for(&self, peer: &PublicKey, guest: &Scope) -> Result<HashSet<PublicKey>> {
         let at = (*self.trust.borrow(), self.store.last_id()?);
         if let Some((_, keys)) = self.guests.lock().unwrap().keys.get(peer).filter(|(then, _)| *then == at) {
@@ -558,7 +568,13 @@ impl Node {
             let Some(s) = self.current_state(&current)? else { continue };
             if !s.members.keys().any(|m| guest.names.iter().any(|e| entry_covers(e, m))) { continue }
             let vouched = self.current_vouched(&current, &list)?;
-            for a in agents.iter().chain(&vouched).filter(|a| s.is_member(&a.name)) { add(a); }
+            let (ours, others): (Vec<_>, Vec<_>) = agents.iter().filter(|a| s.is_member(&a.name)).partition(|a| self.is_ours(a, &list));
+            for a in ours.into_iter().chain(vouched.iter().filter(|a| s.is_member(&a.name))) { add(a); }
+            // Another guest that only a guest named there: whether there is one of that name is not said by its keys.
+            let named = if others.is_empty() { HashSet::new() } else { self.named_by_ours(&current, &list)? };
+            for a in others {
+                if named.contains(&norm(&a.name)) || self.store.took_part(&current, &a.sub, |node| parse_key(node).is_ok_and(|k| a.homes.contains(&k)))? { add(a); }
+            }
         }
         self.guests.lock().unwrap().keys.insert(*peer, (at, keys.clone()));
         Ok(keys)
@@ -1506,6 +1522,35 @@ mod vouched_tests {
         assert!(n.letter() && !member(), "a yes after the add");
         add();
         assert!(member(), "a new add");
+    }
+
+    /// Whoever names somebody in a current learns nothing of it here: another guest's keys go to a guest once that one takes part
+    /// itself, or somebody of ours has it in a current with the guest.
+    #[test]
+    fn a_guest_gets_no_keys_of_another_guest_that_it_named_itself() {
+        let (n, ops) = net_and_ops();
+        let eve = eve(&n, &ops, "h.bob");
+        let given = |to: &Node| n.mac.keys_for(&to.me(), &n.mac.members.read().unwrap().scope(&to.me()).unwrap()).unwrap();
+        let hers = |keys: &HashSet<PublicKey>| (keys.contains(&eve.public()), keys.contains(&ops.me()));
+        n.mac.new_current(&n.bob, "plan", &["dana".into()], "", false).unwrap();
+        assert_eq!(hers(&given(&n.pod)), (false, false));
+        n.pod.new_current(&n.dana, "x", &["h.bob".into(), "ops.eve".into(), "ops.nobody".into()], "", false).unwrap();
+        sync(&n.pod, &n.mac);
+        n.mac.ingest(craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.bob/plan",
+                           r#"{"room":"h.bob/plan","event":{"op":"add","members":["ops.eve"]}}"#, "added", &[&n.bob.key])).unwrap();
+        for c in ["dana/x", "h.bob/plan"] { assert!(n.mac.current_state(c).unwrap().unwrap().is_member("ops.eve"), "{c}"); }
+        assert_eq!(hers(&given(&n.pod)), (false, false), "it was named by the guest alone");
+        let dana = n.dana.key.trim_end_matches('=');
+        assert!(given(&ops).iter().any(|k| fmt_key(k).trim_end_matches('=') == dana), "who made the current is known to those in it");
+        // It writes there itself.
+        n.mac.ingest(craft(&n, &ops.seed, &eve, "ops.eve", "agent:ops.eve", "all", "dana/x", r#"{"room":"dana/x"}"#, "hello", &[&n.bob.key])).unwrap();
+        assert_eq!(hers(&given(&n.pod)), (true, true));
+        // Or somebody here has it in a current with the guest.
+        let (n, ops) = net_and_ops();
+        let eve = self::eve(&n, &ops, "h.bob");
+        n.mac.new_current(&n.bob, "tea", &["dana".into(), "ops.eve".into()], "", false).unwrap();
+        let keys = n.mac.keys_for(&n.pod.me(), &n.mac.members.read().unwrap().scope(&n.pod.me()).unwrap()).unwrap();
+        assert!(keys.contains(&eve.public()) && keys.contains(&ops.me()));
     }
 
     #[test]

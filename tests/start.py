@@ -196,7 +196,7 @@ def main():
             took.append(time.monotonic() - began)
         check("without waiting for one that is off", took[-1] < 15, " ".join("%.1fs" % t for t in took))
         check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
-              and "currents-node run " + path("a", "node", "config.json") in out, out)
+              and ("start it with: currents restart" if os.name == "nt" else "currents-node run " + path("a", "node", "config.json")) in out, out)
         check("and nothing on that computer has changed", state() == before)
 
         stop("b")

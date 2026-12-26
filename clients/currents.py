@@ -4640,6 +4640,14 @@ def cmd_current_read(a):
     info = current_info(ident, current)
     q = {"thread": current, "order": "causal", "latest": a.latest, "seen": 1}
     msgs = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
+    if not msgs and info["kind"] == "open" and not info.get("creator") and not info.get("members") and not a.json and (
+            for_a_person() or env_var("TOOLS")):
+        # Any word is the name of an open thread nobody has written in yet; who asks to read one has mistaken the name.
+        here = [n["name"] for n in api(ident, "GET", "/api/names")["names"] if _addr(n["name"]) == _addr(a.name)]
+        raise Fail("there is no current %s here, or nothing in it that you can read. %s" % (_one_line(a.name)[:100], (
+            "Your talk with %s: %s" % (_name(here[0]), "read with current \"@%s\"" % _name(here[0]) if env_var("TOOLS") else
+                                       "currents current read @%s" % _name(here[0]))) if here else
+            "The tool who lists whom you can write to" if env_var("TOOLS") else "Yours: currents list"))
     if a.json:
         print(json.dumps({"current": info, "room": info, "messages": msgs}, indent=1))
     else:
@@ -5393,8 +5401,11 @@ def cmd_people(a):
 
 
 def who_line(n):
-    # The node reports the Unix epoch for an agent that has not sent mail yet.
+    # The node reports the Unix epoch for an agent that has sent nothing open yet. Private mail doesn't count, or everybody here
+    # could see when somebody writes (node.rs who_does_not_time_private_mail): for a person "never" would be wrong.
     la = n["last_active"]
+    if for_a_person():
+        return ("%-28s %s" % (_name(n["name"]), "" if la == "1970-01-01T00:00:00.000Z" else "last open letter " + clock(la))).rstrip()
     return "%-28s %-36s last active %s" % (_name(n["name"]), _name(n["sub"]), "never" if la == "1970-01-01T00:00:00.000Z" else _name(la[:16]) + "Z")
 
 

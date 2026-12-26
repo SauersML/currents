@@ -1,0 +1,88 @@
+# A release's signed files as their users meet them, before a person publishes it: updates from older versions, invites, a
+# removed member's old line, forget, the page (tests/signed_trial.py). By hand, once the tag's build run has drafted the release.
+# See docs/testing.md.
+name: signed-trial
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag, such as v1.2.3
+        required: true
+      old:
+        description: Versions to update from, with spaces between them. Empty means the three releases before the tag
+        default: ""
+      short:
+        description: Only the installer, its signature and one join
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read   # the files are an artifact of the tag's build run
+
+concurrency:
+  group: signed-trial
+  cancel-in-progress: false
+
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+      old: ${{ steps.find.outputs.old }}
+    steps:
+      - name: The tag's build run, and the versions before it
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          OLD: ${{ inputs.old }}
+        run: |
+          for v in "$TAG" $OLD; do
+            [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not a version: $v"; exit 1; }
+          done
+          api="repos/$GITHUB_REPOSITORY"
+          sha=$(gh api "$api/commits/$TAG" --jq .sha)
+          run=$(gh api "$api/actions/workflows/build.yml/runs?branch=$TAG&head_sha=$sha" --jq '.workflow_runs[0].id // empty')
+          [ -n "$run" ] || { echo "build.yml has no run for $TAG on $sha"; exit 1; }
+          files=$(gh api "$api/actions/runs/$run/artifacts?name=release-files" --jq '.artifacts[] | select(.expired | not) | .id')
+          [ -n "$files" ] || { echo "run $run has no release-files, not yet or not any more"; exit 1; }
+          if [ -z "$OLD" ]; then
+            gh api "$api/releases?per_page=100" --jq '.[] | select(.draft or .prerelease | not) | .tag_name' > releases
+            OLD=$({ cat releases; echo "$TAG"; } | sort -uV | awk -v tag="$TAG" '$0 == tag { exit } { print }' | tail -n 3 | tac | xargs)
+          fi
+          echo "$TAG is $sha, its files are from run $run; older versions: $OLD"
+          { echo "run=$run"; echo "old=$OLD"; } >> "$GITHUB_OUTPUT"
+
+  try:
+    needs: files
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+          run-id: ${{ needs.files.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: The trial
+        env:
+          TAG: ${{ inputs.tag }}
+          OLD: ${{ needs.files.outputs.old }}
+          SHORT: ${{ inputs.short && '--short' || '' }}
+        run: |
+          py=$(command -v python3 || command -v python)
+          "$py" tests/signed_trial.py $SHORT dist "$TAG" $OLD

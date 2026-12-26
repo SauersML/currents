@@ -1,0 +1,45 @@
+# The tests, and how to start each
+
+| What | When | Where |
+|---|---|---|
+| Rust tests, and every suite of `tests/run.py` on real nodes | every pull request, every night, every tag | `build.yml` |
+| The signed trial: a release's files before it is published | by hand, before publishing | `signed-trial.yml` |
+| The network lab: joining from the networks people have | Mondays, and by hand | `network-lab.yml` |
+| A published release through its installers | when it is published | `install-release.yml` |
+| Another agent's tool server in a Connectome host | by hand | `friend.yml` |
+
+On your own computer: see [Tests in the README](../README.md#tests). The signed trial and the lab run on GitHub's computers only, as
+they install into the home they are in and change the network.
+
+## The signed trial
+
+Push the tag, wait until its build run has drafted the release, then:
+
+```sh
+gh workflow run signed-trial.yml -f tag=TAG
+```
+
+It takes the signed files from that run, the same bytes as in the draft, and uses them on Linux (both processors), macOS (both) and
+Windows as people would: an update from each older version, by the steps of the release notes; invites, joining, the same line pasted
+again while the inviting computer is off and on; somebody who is removed and takes the old line; `currents forget`; a file through the
+page; names, private and open words. About 17 minutes, two of them Macs. It publishes nothing.
+
+- `-f old="TAG TAG"`: the versions to update from, at most five, the newest first. Without it, the three releases before the tag.
+- `-f short=true`: only the installer, its signature and one join.
+
+## The network lab
+
+```sh
+gh workflow run network-lab.yml
+gh workflow run network-lab.yml -f cases="hotspot opened"
+```
+
+On one Linux machine it makes homes, each behind a router of its own, hotspots, companies and a hotel, and two relays. It first proves
+that the routers do what such routers do. Then somebody joins from each network, and letters go both ways. A case fails when it doesn't
+come out as [networks.md](networks.md) says, by the codes there. The names of the cases are in `CASES` in `tests/network_lab.py`; a
+change to that page belongs there too. The run's summary has a table, its artifact the logs.
+
+The node in it is built from the branch you start it on, with one change: it trusts the certificate of the lab's relay.
+
+`-f public_relays=true` runs three cases through iroh's public relays instead. They belong to somebody else, so only when a change to
+how relays are used needs it.

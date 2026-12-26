@@ -1,0 +1,74 @@
+# Joining from the networks people have: two routers, hotspots, only port 443, a web proxy, a company's certificate and more,
+# made with network namespaces on one machine, with a relay of its own (tests/network_lab.py). Once a week, and by hand.
+# See docs/testing.md.
+name: network-lab
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: Only these cases, with spaces between them. Empty means all
+        default: ""
+      public_relays:
+        description: Three cases through iroh's public relays instead, which belong to somebody else. Rarely
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: network-lab
+  cancel-in-progress: false
+
+jobs:
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The lab's relay, and a node that trusts it
+        env:
+          LAB_CA_DIR: ${{ runner.temp }}/ca
+        run: |
+          mkdir "$LAB_CA_DIR"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=lab \
+            -keyout "$LAB_CA_DIR/ca.key" -out "$LAB_CA_DIR/ca.pem"
+          openssl x509 -in "$LAB_CA_DIR/ca.pem" -outform der -out "$LAB_CA_DIR/ca.der"
+          # Only in this build: the lab's certificate counts as one of those built in, as the public relays' do.
+          f=crates/currents-node/src/relay_tls.rs
+          sed -i 's|CaTlsConfig::embedded()|&.with_extra_roots([CertificateDer::from_slice(include_bytes!(env!("LAB_CA")))])|' "$f"
+          grep -q with_extra_roots "$f"
+          LAB_CA="$LAB_CA_DIR/ca.der" cargo build --locked -p currents-node
+          version=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "iroh-relay") | .version')
+          cargo install iroh-relay --version "$version" --features server --locked --root "$RUNNER_TEMP/relay"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq socat
+          sudo modprobe sch_netem || { sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem; }
+      - name: The lab
+        env:
+          LAB_CA_DIR: ${{ runner.temp }}/ca
+          PUBLIC: ${{ inputs.public_relays && '--public' || '' }}
+          CASES: ${{ inputs.cases }}
+        run: |
+          rc=0
+          sudo env GITHUB_ACTIONS=true LAB_CA_DIR="$LAB_CA_DIR" RELAY="$RUNNER_TEMP/relay/bin/iroh-relay" \
+            "$RUNNER_TEMP/venv/bin/python" tests/network_lab.py $PUBLIC "$RUNNER_TEMP/out" $CASES || rc=$?
+          sudo chmod -R a+rX "$RUNNER_TEMP/out"
+          cat "$RUNNER_TEMP/out/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: network-lab
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
+          retention-days: 14

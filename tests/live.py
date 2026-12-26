@@ -24,7 +24,7 @@ import threading
 import time
 
 from in_time import in_time
-from two_nodes import Network, check, report, req, run_client, suite_args, wait_for
+from two_nodes import Network, check, client_module, report, req, run_client, suite_args, wait_for
 
 
 def free(port):
@@ -336,6 +336,11 @@ def main():
               and 3 < time.time() - start and in_time(time.time() - start, 15, wrong=600, starts=2), "%s %.1fs %r %r" % (done, time.time() - start, x.said, y.said))
         z = live("a", "alice", "open", "brief", "--to", "bob", "--for", "soon")
         code, out = net.client("a", "live", "open", "nobody", "--with", "", "--hold")
+        im = client_module()
+        shells = [w.split() for w in ("bash", "bash -i", "bash --norc", "PowerShell.EXE -NoLogo", "pwsh -NoLogo -NoProfile", "cmd /k", "cmd.exe /q")]
+        others = [w.split() for w in ("bash /a/script.sh", "sh -c date", "bash -x script", "cmd /c dir", "powershell -File a.ps1", "python3 -i", "cat")]
+        check("a shell is one also with options", [im.open_shell(w) for w in shells + others] == [True] * len(shells) + [False] * len(others),
+              str([w for w in shells + others if im.open_shell(w) != (w in shells)]))
         check("no name for the other agent is said plainly", code == 1 and "name the other agent" in out and "Traceback" not in out, out[-300:])
         check("a time that is none is refused", ended(z) == 1 and "90s, 30m, 2h or 3d" in str(z.said), str(z.said))
 

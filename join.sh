@@ -334,6 +334,8 @@ else
         "already joined as "*) say "already joined as $NAME; nothing was changed" ;;
         *) ! grep -q 'add_parser("after-join"' "$CLIENT" || TELL=$TELLING ;;   # an older client has told them already
     esac
+    left=$(tail -n "+$((lines + 1))" "$LOG" | sed -n 's/^currents: \(this computer had a network of its own.*\)/\1/p')
+    [ -z "$left" ] || say "$left"
 fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
 # Every client call below talks to this host's node, wherever its API listens.

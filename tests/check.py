@@ -369,7 +369,7 @@ def main():
             by_hand = pid("a")
             rc, out = cl("a", "restart", **under)
             check("with a service, the service runs it, and the one started by hand is gone", rc == 0 and im.proc_start(service())
-                  and not im.proc_start(by_hand) and pid("a") == by_hand, out)
+                  and not im.proc_start(by_hand) and pid("a") == service() != by_hand, out)
             first = service()
             rc, out = cl("a", "restart", **under)
             check("again: the service alone is asked", rc == 0 and service() != first and im.proc_start(service()) and not im.proc_start(first), out)

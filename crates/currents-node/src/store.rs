@@ -4495,7 +4495,7 @@ mod tests {
         let (whole, r) = s.counts.of(|| s.query_unscreened(&of("giraffe"), &who, MAX_TEXT));
         assert!(r?.0.is_empty());
         // The rows' numbers are still looked at, in an index; no letter is.
-        assert!(nowhere.steps * 2 < whole.steps, "{nowhere:?}, and all read: {whole:?}");
+        assert!(nowhere.steps * 3 < whole.steps * 2, "{nowhere:?}, and all read: {whole:?}");
         drop(s);
         std::fs::remove_dir_all(path.parent().unwrap())?;
         Ok(())

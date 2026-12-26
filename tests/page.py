@@ -688,8 +688,24 @@ def as_in_safari(d):
     check("after a file is closed the focus is on what opened it", got == [True, "fcard"], got)
 
 
+def a_no_is_heard(d):
+    """Where nothing can be marked as read (ui_listen answers 404), the page asks once; where the node was away, again."""
+    d.letter("heron", d.new("read"), "the kettle is on")
+    d.open()
+    d.js("V && closeCurrent(); S.readAt = ''; window.marks = 0; window.busy = false; window.real = call; call = (p, b, l) => p !== '/ui/api/read' ? real(p, b, l) : "
+         "(marks++, busy ? Promise.reject(Object.assign(new Error('busy'), { status: 503 })) : real('/ui/api/nothing', b, l)); 1")
+    d.thread(d.new("read"), "the kettle")
+    d.until("marks > 0")
+    time.sleep(8)
+    got = d.js("marks")
+    check("a thread that can't be marked as read is asked about once", got == 1, got)
+    d.js("busy = true; V && closeCurrent(); S.readAt = ''; 1")
+    d.thread(d.new("read"), "the kettle")
+    check("one the node was too busy for is tried again", d.until("marks >= 3", 15), d.js("marks"))
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari]
+              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, a_no_is_heard]
 
 
 def no_mail_yet(chrome, cl, at):

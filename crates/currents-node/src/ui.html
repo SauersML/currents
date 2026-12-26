@@ -390,7 +390,7 @@ async function call(path, body, line) {
   const raw = td.decode(data);
   let j = {}; try { j = JSON.parse(raw); } catch (e) {}
   if (h.s === 401) { expired(); throw new Error('link expired'); }
-  if (h.s < 200 || h.s >= 300) throw new Error(j.error || ('HTTP ' + h.s));
+  if (h.s < 200 || h.s >= 300) throw Object.assign(new Error(j.error || ('HTTP ' + h.s)), { status: h.s });
   return { j, raw };
 }
 const qs = o => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
@@ -1204,7 +1204,7 @@ async function markRead() {
     await call('/ui/api/read', { current: S.cur, seq: S.maxSeq });
     const r = S.currents.find(x => x.id === id); if (r) r.unread = 0;
     renderList();
-  } catch (e) { if (S.readAt === at) S.readAt = ''; }
+  } catch (e) { if (S.readAt === at && !(e.status < 429)) S.readAt = ''; }  // a no stays a no: ui_listen marks nothing as read
 }
 async function openCurrent(id, step) {
   if (!id) return;

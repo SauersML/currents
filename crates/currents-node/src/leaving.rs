@@ -725,25 +725,65 @@ mod tests {
             assert!(ask.contains(&name) != quiet.contains(&name), "{name}");
         }
 
-        // The places that write to another node. live.rs: the ask and the answers when somebody joins, and what a held end puts in
-        // (`checked_write`) or a program does (`no_raw_live`). net.rs: ids, days and keys to ask by, sealed letters, the calls of
-        // people.rs (its `What`: a card and an ask have words), the reply to an invite, and gossip of sealed letters and certificates.
-        for (file, text, what, times) in [
-            ("live.rs", include_str!("live.rs"), "write_head(&mut", 8),
-            ("live.rs", include_str!("live.rs"), "write_all(", 3),
-            ("live.rs", include_str!("live.rs"), ".broadcast(", 0),
-            ("live.rs", include_str!("live.rs"), "open_bi()", 1),
-            ("live.rs", include_str!("live.rs"), "open_uni()", 0),
-            ("live.rs", include_str!("live.rs"), "send_datagram", 0),
-            ("net.rs", include_str!("net.rs"), "write_head(&mut", 0),
-            ("net.rs", include_str!("net.rs"), "write_all(", 5),
-            ("net.rs", include_str!("net.rs"), ".broadcast(", 1),
-            ("net.rs", include_str!("net.rs"), "open_bi()", 3),
-            ("net.rs", include_str!("net.rs"), "open_uni()", 0),
-            ("net.rs", include_str!("net.rs"), "send_datagram", 0),
-        ] {
-            assert_eq!(code(text).matches(what).count(), times, "{file}: {what}");
+        // The page of `currents ui`, whose calls come through /ui/api/x: a post, and a current.
+        let page = ["/ui/api/messages", "/ui/api/currents/new", "/ui/api/rooms/new"];
+        let mut page: Vec<&str> = page.into_iter().chain(["/ui/api/ping", "/ui/api/me", "/ui/api/currents", "/ui/api/rooms", "/ui/api/files", "/ui/api/files/{id}", "/ui/api/read"]).collect();
+        let ui = include_str!("ui.rs").split("mod tests {").next().unwrap();
+        let mut routes: Vec<&str> = ui.split(".route(").skip(1).map(|r| r.split('"').nth(1).unwrap()).collect();
+        for l in [&mut page, &mut routes] { l.sort(); l.dedup(); }
+        assert_eq!(routes, page);
+
+        // Every place in the node's code that may write to another computer, or to a file or program here. live.rs: the ask and the
+        // answers when somebody joins, and what a held end puts in (`checked_write`) or a program does (`no_raw_live`). net.rs: ids,
+        // days and keys to ask by, sealed letters, the calls of people.rs (its `What`: a card and an ask have words), the reply to
+        // an invite, and gossip of sealed letters and certificates. The others write here.
+        let known = [
+            ("config.rs", ".write(", 1),
+            ("config.rs", "write_all(", 1),
+            ("invite.rs", ".write(", 1),
+            ("invite.rs", "write_all(", 1),
+            ("leaving.rs", "Command::new(", 1),
+            ("leaving.rs", "write_all(", 1),
+            ("live.rs", ".connect(", 1),
+            ("live.rs", ".write(", 1),
+            ("live.rs", "open_bi()", 1),
+            ("live.rs", "write_all(", 3),
+            ("live.rs", "write_head(&mut", 8),
+            ("live/held.rs", ".write(", 1),
+            ("live/tools.rs", ".write(", 1),
+            ("main.rs", "TcpStream::connect", 1),
+            ("net.rs", ".broadcast(", 1),
+            ("net.rs", ".connect(", 5),
+            ("net.rs", ".write(", 5),
+            ("net.rs", "open_bi()", 3),
+            ("net.rs", "write_all(", 5),
+            ("node.rs", ".write(", 4),
+            ("port.rs", "Command::new(", 3),
+            ("port.rs", "TcpStream::connect", 1),
+            ("port.rs", "write_all(", 1),
+            ("private_fs.rs", ".write(", 1),
+            ("private_fs.rs", "write_all(", 1),
+            ("restart.rs", "Command::new(", 1),
+            ("store.rs", ".write(", 7),
+            ("store.rs", "Command::new(", 1),
+        ];
+        let (src, mut found, mut folders) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), Vec::new(), vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")]);
+        let what: std::collections::BTreeSet<&str> = known.iter().map(|k| k.1).chain([".write_chunk", "open_uni()", "send_datagram"]).collect();
+        while let Some(d) = folders.pop() {
+            for p in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                if p.is_dir() { folders.push(p); continue }
+                if p.extension().is_none_or(|e| e != "rs") { continue }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let code = text.split("mod tests {").next().unwrap();
+                let name = p.strip_prefix(&src).unwrap().to_str().unwrap().to_string();
+                for w in &what {
+                    let n = code.matches(w).count();
+                    if n > 0 { found.push((name.clone(), *w, n)); }
+                }
+            }
         }
+        found.sort();
+        assert_eq!(found, known.map(|(f, w, n)| (f.to_string(), w, n)));
     }
 
     /// A yes that still holds for a letter doesn't let it out once one of the guards can't be asked any more.

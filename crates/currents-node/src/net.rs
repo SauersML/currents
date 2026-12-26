@@ -3862,10 +3862,11 @@ mod tests {
     /// somebody's again, the peers are asked for all.
     #[test]
     fn key_records_of_nobody_known_make_room() {
-        let (mac, pod, ..) = crate::node::tests::sealed_net();
+        let (mac, pod, ops, _) = crate::node::tests::sealed_net();
+        let dana = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
         let fill = |from: i64, to: i64| mac.store.conn().execute("WITH RECURSIVE c(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM c WHERE i < ?2)
-            INSERT INTO identity_kems SELECT 'ed25519:x' || i, json_object('key', 'ed25519:x' || i, 'mlkem', 'x', 'sig', 'x') FROM c", [from, to]).unwrap();
-        let strangers = || -> i64 { mac.store.conn().query_row("SELECT count(*) FROM identity_kems WHERE key LIKE 'ed25519:x%'", [], |r| r.get(0)).unwrap() };
+            INSERT INTO identity_kems SELECT 'nobody' || i, json_object('key', 'nobody' || i, 'mlkem', 'x', 'sig', 'x') FROM c", [from, to]).unwrap();
+        let strangers = || -> i64 { mac.store.conn().query_row("SELECT count(*) FROM identity_kems WHERE key LIKE 'nobody%'", [], |r| r.get(0)).unwrap() };
         let mut keys = None;
         for _ in 0..3 { trust_from(&pod, &mac, &mut keys); }
         let newcomer = |name: &str| {
@@ -3877,12 +3878,17 @@ mod tests {
             mac.store.identity_kem(&s.public(), &list, None).unwrap().is_some()
         };
         fill(1, 100);
-        assert!(newcomer("fern") && strangers() == 100, "a few stay");
+        assert!(newcomer("fern"));
+        assert_eq!(strangers(), 100, "a few stay");
         keys.as_mut().unwrap().unknown = None;
         assert!(matches!(ask_trust(&mac, &mut keys.clone()).0, Req::CertsSince { .. }));
         fill(101, 100_000);
+        let known: Vec<String> = mac.kem_records(None).into_iter().map(|r| r.key).collect();
+        assert!([pod.me(), ops.me(), dana.public()].iter().all(|k| known.contains(&fmt_key(k))));
         assert!(newcomer("moss"), "there is room for a member's");
         assert_eq!(strangers(), 0);
+        let still: Vec<String> = mac.kem_records(None).into_iter().map(|r| r.key).collect();
+        assert!(known.iter().all(|k| still.contains(k)), "of whoever is known, none goes");
         assert!(matches!(ask_trust(&mac, &mut keys).0, Req::Certs));
         assert!(newcomer("fig"));
     }

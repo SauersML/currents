@@ -3289,12 +3289,14 @@ mod tests {
     /// What only a grant of an older version would let a contact's computer read is not left for it before that grant was looked at.
     #[test]
     fn nothing_is_left_for_whom_only_an_old_grant_names() {
-        let (_, p, mut b, _) = agree_apart();
+        let (k, p, mut b, _) = agree_apart();
+        for r in k.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
         let writer = who(&b, "biscuit");
         let send = |to: &str| b.post(&writer, &json!({ "to": to, "text": "psst", "mode": "private" })).unwrap().row.env_id;
         let (own, other) = (send("pickle"), send("moss"));
         let ck = b64u(&b.store.content_key(&other).unwrap().unwrap());
-        b.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', 'x')", [&other, &me(&p), &ck]).unwrap();
+        let thread = b.store.row_of(&other).unwrap().unwrap().thread;
+        b.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', ?)", [&other, &me(&p), &ck, &thread]).unwrap();
         b.store.conn().execute_batch("DELETE FROM settings WHERE k = 'grants_sorted';
             CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k = 'grants_sorted' BEGIN SELECT RAISE(ABORT, 'no room'); END").unwrap();
         let path = std::path::PathBuf::from(b.store.conn().path().unwrap());
@@ -3319,11 +3321,13 @@ mod tests {
         let c = carry::pack(&b, &sent.env_id).unwrap().unwrap().0;
         let (id, now) = (c.blobs[0].0.clone(), now_millis());
         carry::take(&p, &me(&b), now, Carried { blobs: vec![], letter: c.letter, keys: c.keys, ..Default::default() }).unwrap();
-        let left = || (0..100).map_while(|_| p.charge_blob(&id, crate::node::MAX_BLOB as f64).ok()).collect::<Vec<_>>().len();
-        let whole = left();
+        let charged = || crate::node::tests::bytes_charged(&p, &b.me());
+        let (before, size) = (charged(), currents_core::b64u_decode(&c.blobs[0].1).unwrap().len() as f64);
         carry::take(&p, &me(&b), now, Carried { blobs: c.blobs, ..Default::default() }).unwrap();
         assert!(p.store.holds_blob(&id).unwrap());
-        assert_eq!(left(), whole - 1);
+        // What was charged before fades meanwhile, by a little.
+        let more = charged() - before;
+        assert!(size > 5000.0 && more <= size && more > size - 100.0, "{more} of {size}");
     }
 
     #[test]

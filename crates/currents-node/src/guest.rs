@@ -46,6 +46,8 @@ const BY_GUEST: &str = "by_guest";
 const UNINVITED: &str = "uninvited";
 /// The same in an event from before there were marks: it counts for this node's own agents only.
 const UNINVITED_HERE: &str = "uninvited_here";
+/// The mark of a name in an event by somebody with whom it had ended its contact then: the event doesn't bring it in.
+const ENDED: &str = "ended";
 
 /// What this node keeps in memory about its guests.
 #[derive(Default)]
@@ -147,11 +149,15 @@ impl Node {
     /// Keeps a letter that a guest's node wrote to the readers here it may write to. Refused if none is left.
     pub(crate) fn keep_to_invited(&self, env: &Envelope, o: &mut Opened, members: &MemberList) -> Result<()> {
         let writer = parse_key(&env.node)?;
-        let Some(mut guest) = members.scope(&writer) else { return Ok(()) };
-        crate::people::narrow(self, &env.node, &o.header.from, &mut guest)?;
+        let (key, scope) = (fmt_key(&writer), members.scope(&writer));
+        let scoped = scope.is_some();
+        // Of a computer trusted in full, a name that only a contact added brings in no more than a guest would.
+        if !scoped && !crate::people::is_contact(self, &key, &o.header.from)? { return Ok(()); }
+        let mut guest = scope.unwrap_or(Scope { names: vec![], share: vec![] });
+        crate::people::narrow(self, &key, &o.header.from, &mut guest)?;
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
         self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))?;
-        self.keep_to(&guest, false, env, o, &meta)
+        if scoped { self.keep_to(&guest, false, env, o, &meta) } else { Ok(()) }
     }
 
     /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
@@ -229,6 +235,12 @@ impl Node {
         Ok(())
     }
 
+    /// Writes down which names in an event by somebody have `ended` their contact with that one.
+    pub(crate) fn mark_ended(&self, id: &str, event: &Event, ended: impl Fn(&str) -> bool) -> Result<()> {
+        for n in event.added().iter().filter(|n| ended(n)) { self.store.claim_receipt(id, n, ENDED)?; }
+        Ok(())
+    }
+
     /// The guest that `from`, the writer of a membership event, is. `marked`: a guest or somebody only vouched for wrote
     /// the event (`BY_GUEST`), whoever is in the trust file now.
     fn event_guest(&self, from: &str, marked: bool, list: &MemberList, agents: &[Agent]) -> Option<Scope> {
@@ -287,22 +299,37 @@ impl Node {
         }
         let mut nodes = HashMap::new();
         let mut metas: Vec<(String, String, String, Meta)> = Vec::new();
-        for (e, ts, from, raw, node, ..) in rows {
+        let mut received = HashMap::new();
+        for (e, ts, from, raw, node, at, _) in rows {
             let Ok(m) = Meta::parse(&raw) else { continue };
             nodes.insert(e.clone(), node);
+            received.insert(e.clone(), at);
             metas.push((e, ts, from, m));
         }
         let mut marks = self.store.event_marks(id, &[BY_GUEST, UNINVITED, UNINVITED_HERE])?;
         let creator = creator_of(id);
         let mut by_guest = false;
-        if !list.scoped.is_empty() || !marks.is_empty() {
+        let ended = self.store.event_marks(id, &[ENDED])?;
+        if !ended.is_empty() {
+            for (e, _, _, m) in &mut metas {
+                let Some(Event::Create { members: names, .. } | Event::Add { members: names }) = &mut m.event else { continue };
+                names.retain(|n| !ended.contains_key(&(e.clone(), norm(n))));
+            }
+        }
+        let (contacts, contacts_since) = crate::people::contacts_since(self)?;
+        if !list.scoped.is_empty() || !marks.is_empty() || !contacts.is_empty() {
             let agents = self.agents();
             let is_marked = |marks: &HashMap<(String, String), String>, e: &str| marks.contains_key(&(e.to_string(), String::new()));
             let (mut guests, mut new) = (HashMap::new(), false);
             for (e, _, from, m) in &metas {
                 if !matches!(m.event, Some(Event::Create { .. } | Event::Add { .. })) { continue }
                 let marked = is_marked(&marks, e);
-                let Some(guest) = self.event_guest(from, marked, &list, &agents) else { continue };
+                // Whom two agents agreed on is a guest of the one here, also where its computer is trusted in full.
+                let narrowed = contacts.contains(&nodes[e]) && received[e] >= contacts_since;
+                let guest = if narrowed && crate::people::is_contact(self, &nodes[e], from)? { Some(Scope { names: vec![], share: vec![] }) }
+                    else { self.event_guest(from, marked, &list, &agents) };
+                let Some(mut guest) = guest else { continue };
+                if narrowed { crate::people::narrow(self, &nodes[e], from, &mut guest)?; }
                 if !marked {
                     let node = parse_key(&nodes[e])?;
                     // From before the update: whoever has written to the guest by now stays in.

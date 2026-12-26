@@ -1484,17 +1484,30 @@ def check_known(ident, names):
     # Somebody who joined a moment ago: their key comes with the next sync, a few seconds later.
     coming = [n for n in names if _addr(n) in let_in and _addr(n) not in map(_addr, known)]
     if coming:
-        sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(coming), KEY_WAIT))
+        wait = min(3, KEY_WAIT) if ephemeral() else KEY_WAIT
+        sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(coming), wait))
         sys.stderr.flush()
-        until = time.monotonic() + KEY_WAIT
+        until = time.monotonic() + wait
         while time.monotonic() < until and not all(_addr(n) in map(_addr, known) for n in coming):
             time.sleep(0.5)
             known = look()
     for n in names:
         if _addr(n) not in map(_addr, known):
             if _addr(n) in let_in:
+                if ephemeral() and not _in_tools and len(names) == 1:
+                    # An earlier client may already have exchanged the invite and reply,
+                    # before the two computers had a way to carry the keys as well.
+                    try:
+                        path, _, _ = exchange(ident["name"], n)
+                    except (Fail, OSError, ValueError):
+                        pass
+                    else:
+                        raise Fail("nothing was sent. %s's key is missing. After accepting your reply, they can run "
+                                   "currents exchange %s FILE with this private file: %s. Run currents exchange %s FILE "
+                                   "with theirs, then send again" % (n, ident["name"], path, n))
                 raise Fail("%s is let in but hasn't been here yet, so there is no key to seal a letter for them, and nothing "
-                           "was sent. Try again when %s shows them" % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
+                           "was sent. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
+                           % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
             raise Fail("nobody named %s is known here, so nothing was sent.%s %s lists everybody you can write to" % (
                 n, to_be_asked(ident, [n]) or did_you_mean(n, known), "The tool who" if _in_tools or env_var("TOOLS") else "currents who"))
 
@@ -2275,6 +2288,7 @@ def cmd_send(a):
     print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
         IT_IS_OPEN if mode == "members" else ""), flush=True)
     sealed_note(r)
+    return m
 
 
 def sealing_time(files):
@@ -3904,6 +3918,8 @@ def check_joined(info, net, ident, book):
         return "unknown", "whether the other computer let this one in can't be seen with a node older than this command", None
     if net["joined"] or net["directly"] + net["relayed"]:
         return "good", "yes", None
+    if net["relay"] == "unreachable" and ephemeral():
+        return "unknown", "no contact yet. If the reply was accepted, exchange keys by file", "currents exchange NAME"
     return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. Your invite is still good "
             "until it expires. When that computer is on", JOIN_AGAIN)
 
@@ -3923,6 +3939,8 @@ def check_reach(info, net, web):
     if net["refused"]:
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":
+        if ephemeral():
+            return "wrong", "the relays are unreachable. Exchange keys and private text by file", "currents exchange NAME"
         return "wrong", ("your own network blocks the way: web pages can be reached, the relay can't. Try another one, such as your phone's"
                          if web else "this computer has no way to the internet. Connect it") + ", then look again", "currents check"
     says = ("your network is fine, but " if net["relay"] == "connected" else "") + (
@@ -4239,14 +4257,16 @@ def cmd_join(a):
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now, and that is no sign that it is off: "
                              "%s. Your invite is still good. On another network, run the same command again. Behind a web proxy, "
                              "end the node here (process %s), set HTTPS_PROXY to the proxy, start the node with: %s   and run the "
-                             "same command again. Only if the two computers can reach each other directly, send them the line below "
-                             "instead; they run: currents accept REPLY\n"
+                             "same command again. To set up trust for a direct connection or file exchange, send them the line below "
+                             "and have them run: currents accept REPLY\n"
                              % (no_relay_said(), started_pid(config) or "currents-node", as_typed("currents-node", "run", config)))
         else:
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                              "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\". Whether it's "
                              "their computer or your network: currents check\n" % (why, names, url, who))
         print(out["reply"])
+        if ident and out["from"] and (ephemeral() or out["unreachable"] == "this computer reaches none of its relays"):
+            file_on_join(ident, out["from"], config, out["reply"])
         join_notify(a, ident)
         return
     if out.get("people_only"):
@@ -4283,8 +4303,142 @@ def other_network(ident, network):
                    "key here too, join with --reuse-identity" % (ident["name"], ", ".join(nets), ident["name"]))
 
 
+def ephemeral():
+    # Hosted Claude sessions can end every background process between turns.
+    return env_var("EPHEMERAL", "1" if os.path.isfile("/root/.ccr/README.md") else "0") == "1"
+
+
+def ensure_local(a):
+    # Only a node this client launched. No stop, no replacement, no starting a service or a remote URL.
+    config = os.path.abspath(getattr(a, "config", None) or default_config())
+    if not has_config(config) or not started_pid(config):
+        return
+    _, cfg, _, _ = node_config(config)
+    at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
+    if (env_var("URL") and MAIL != at) or not _is_loopback(urllib.parse.urlsplit(at).hostname):
+        return
+    use_node(cfg)
+    if not node_up(2):
+        with setting_up(config):
+            bring_up(config, a)
+
+
+def mail_file(folder, local, peer):
+    # A separator outside the alphabet of names makes every ordered pair distinct.
+    return os.path.join(folder, "mail-" + safe_name(_addr(local)) + "+" + safe_name(_addr(peer)) + ".currents")
+
+
+def read_mail_file(path):
+    with os.fdopen(os.open(path, _IDENT_OPEN), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Fail("expected a regular mail file")
+        data = f.read(1_400_001)
+    if len(data) > 1_400_000:
+        raise Fail("mail file too large")
+    text = data.decode("ascii").strip()
+    reply = ""
+    if text.startswith("imr1"):
+        reply, _, text = text.partition("\n")
+        reply = reply.strip()
+        if not re.fullmatch(r"imr1[A-Za-z0-9]{1,4096}", reply):
+            raise Fail("invalid reply in mail file")
+    if not text.startswith("cm1."):
+        raise Fail("expected a Currents mail file beginning with cm1.")
+    return reply, text
+
+
+def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file=""):
+    # Only an explicitly chosen shared directory is read automatically. By default write to
+    # this client's private outbox and read just the file the person handed us.
+    _, cfg, _, _ = node_config(config)
+    at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
+    if MAIL != at or not _is_loopback(urllib.parse.urlsplit(at).hostname):
+        raise Fail("file exchange needs this computer's local node and its matching config")
+    shared = bool(folder)
+    folder = os.path.abspath(folder or os.path.join(DIR, "outbox"))
+    path = mail_file(folder, local, peer)
+    if shared and not os.path.isdir(folder):
+        raise Fail("no shared mail directory at %s" % folder)
+    if incoming:
+        _, file = read_mail_file(incoming)
+    elif shared:
+        try:
+            _, file = read_mail_file(mail_file(folder, peer, local))
+        except FileNotFoundError:
+            pass
+    arg = json.dumps([local, peer, file])
+    try:
+        result = owner_step("exchange", config, arg, {"exchange": arg}, path="exchange")
+    except Fail as e:
+        if str(e).startswith("404 "):
+            raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
+        raise
+    if reply:
+        path = os.path.join(folder, "join-" + os.path.basename(path))
+    write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
+    if result["more"]:
+        sys.stderr.write("currents: only the newest letters fit in this file (32 letters or 1 MiB)\n")
+    return path, result["added"], result["letters"]
+
+
+def cmd_exchange(a):
+    if a.config:
+        use_node(node_config(a.config)[1])
+    local = load_identity(a.as_, create=False)["name"]
+    path, added, count = exchange(local, a.peer, a.config, a.file, a.folder)
+    print("%d new %s here. Read with currents read --to-me" % (added, "letter" if added == 1 else "letters"))
+    print("For %s, public keys and %d sealed %s in %s" % (a.peer, count, "letter" if count == 1 else "letters", path))
+    if not a.folder:
+        print("Pass that file privately. They run: currents exchange %s FILE" % local)
+
+
+def file_on_join(ident, peer, config, reply):
+    try:
+        path, _, _ = exchange(ident["name"], peer, config, reply=reply)
+    except (Fail, ValueError, OSError) as e:
+        sys.stderr.write("currents: could not write a mail file (%s). Try currents exchange %s\n" % (e, peer))
+        return
+    sys.stderr.write("currents: for mail without a relay, pass just this file privately: %s. "
+                     "It includes the reply. They run currents accept --file FILE. "
+                     "With the file they give you back, run currents exchange %s FILE\n" % (path, peer))
+
+
+def mail_command(a):
+    # In a shared directory each side only replaces its own file. A new turn can start from
+    # scratch. Never retry a send following an error preparing the outgoing file.
+    if a.cmd not in ("read", "who", "send", "dm", "reply", "get", "sent", "whoami", "exchange", "accept", "invite"):
+        return a.fn(a)
+    folder, peer = env_var("EXCHANGE_DIR"), env_var("EXCHANGE_WITH")
+    auto = folder and peer and a.cmd in ("read", "who", "send", "dm", "reply", "get")
+    if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or auto or ephemeral():
+        ensure_local(a)
+    if auto:
+        exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
+    posted = a.fn(a)
+    if not (a.cmd in ("send", "dm", "reply") and posted):
+        return
+    local, to = posted["from"], posted["to"]
+    if posted["mode"] != "private" or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,47}", to) or to.endswith(".") \
+            or _addr(to) in ("all", _addr(local)) or (auto and _addr(to) != _addr(peer)):
+        return
+    if not (auto or ephemeral() or os.path.isfile(mail_file(os.path.join(DIR, "outbox"), local, to))):
+        return
+    if posted.get("files"):
+        sys.stderr.write("currents: letters with attachments need a live connection and stay out of mail files\n")
+        return
+    try:
+        path, _, _ = exchange(local, to, folder=folder if auto else None)
+        sys.stderr.write("currents: %s %s\n" % ("updated the shared file" if auto else "pass this file privately to %s:" % to, path))
+    except (Fail, ValueError, OSError) as e:
+        retry = as_typed("currents", "exchange", to, *(["--folder", folder] if auto else []))
+        sys.stderr.write("currents: letter stored here, file exchange failed (%s). Retry %s, not the send\n" % (e, retry))
+
+
 def cmd_accept(a):
-    out = owner_step("accept", a.config, a.reply.strip(), {"reply": a.reply.strip()})
+    reply, file = read_mail_file(a.reply) if a.file else (a.reply.strip(), "")
+    if not reply:
+        raise Fail("no invite reply in this file. For mail after joining: currents exchange NAME FILE")
+    out = owner_step("accept", a.config, reply, {"reply": reply})
     name = out["name"]
     print("this node now trusts node %s (%s) for %s%s; trust file seq %d"
           % (_name(out["node"]["name"]), _name(out["node"]["key"]),
@@ -4294,6 +4448,17 @@ def cmd_accept(a):
         print("%s's other sessions (%s.anything) are not let in, because %s" % (_name(n), _name(n), _one_line(why)))
     if named_current(out):
         print("this node adds them to %s once their agent's key arrives" % invited_current(named_current(out)))
+    if file:
+        # Only the ordinary signed, one-use admission above can grant trust. Names for the
+        # exchange come from that invitation, never from an unverified packet or a filename.
+        local = out.get("from") or load_identity(a.as_, create=False)["name"]
+        peer = name.split(",")[0]
+        try:
+            path, _, _ = exchange(local, peer, a.config, file=file)
+        except (Fail, ValueError, OSError) as e:
+            raise Fail("reply accepted, key exchange failed (%s). Ask for a fresh mail file from %s" % (e, peer))
+        print("You can now write with currents send --to %s TEXT. Pass %s back privately after writing. "
+              "They run currents exchange %s FILE" % (peer, path, local))
 
 
 def complete_joins(ident):
@@ -4322,7 +4487,8 @@ def message(ident, mid):
     # Any unique prefix of a message's id (or its full envelope hash).
     mid = mid.strip().lower()
     if not re.fullmatch(r"[a-z2-7]{1,52}|[0-9a-f]{64}", mid):
-        raise Fail("a message id is letters a-z and digits 2-7 (any unique prefix of it), e.g. %s" % "k3vq7d2a")
+        raise Fail("a message id is letters a-z and digits 2-7 (any unique prefix of it), e.g. k3vq7d2a. "
+                   "Copy the ID from currents read --to-me")
     return api(ident, "GET", "/api/messages/" + mid)["message"]
 
 
@@ -4445,7 +4611,7 @@ def cmd_currents(a):
 def cmd_dm(a):
     ident = load_identity(a.as_)
     text = sys.stdin.read() if a.text == "-" else a.text
-    current_post(ident, dm_id(ident["name"], a.name), text, a.file)
+    return current_post(ident, dm_id(ident["name"], a.name), text, a.file)
 
 
 def cmd_reply(a):
@@ -4456,12 +4622,10 @@ def cmd_reply(a):
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
             raise Fail("that is your own message; --dm answers its author")
-        current_post(ident, dm_id(ident["name"], m["from"]), text, a.file, reply_to=m["env"])
-        return
+        return current_post(ident, dm_id(ident["name"], m["from"]), text, a.file, reply_to=m["env"])
     # Only a post in a current answers in its current: plain mail can name any thread, a current's or a DM's included.
     if named_current(m):
-        current_post(ident, m["thread"], text, a.file, reply_to=m["env"], everybody=a.open)
-        return
+        return current_post(ident, m["thread"], text, a.file, reply_to=m["env"], everybody=a.open)
     if a.open and m["mode"] != "members":
         raise Fail("nothing was sent: %s is a private letter, and its answer is private too" % a.id)
     # Plain mail: back to the sender and the other recipients, in its thread and mode.
@@ -4482,6 +4646,7 @@ def cmd_reply(a):
     if team:
         print("of all it names, only its sender gets this: update this computer's node" if team == "alone" else
               "of all it names, those who got the letter get this")
+    return r
 
 
 def cmd_react(a):
@@ -7672,8 +7837,8 @@ def codex_mail_server(target):
     return found[0] if found else "currents" if target.get("by_itself") else None
 
 
-def codex_wake_text(ident, msgs, target):
-    # The fixed line that `codex queue` delivers, and an agy that cmd.exe starts: only the name, the count and how to read exactly MSGS (`read --to-me` would
+def codex_wake_text(ident, msgs, target, windows=os.name == "nt"):
+    # The fixed line that `codex queue` delivers, and an agy that can't take the text on its stdin: only the name, the count and how to read exactly MSGS (`read --to-me` would
     # leave out ordinary posts in currents set to all): our mail tool, or this client's own command.
     name, batch = ident["name"], keep_batch(ident, msgs)
     start = "[Currents] %d new message%s for %s; not shown here. Read %s with" % (
@@ -7683,8 +7848,9 @@ def codex_wake_text(ident, msgs, target):
         write_private(batch_path(name, batch) + ".tool", "")
         return "%s the tool read of the MCP server %s, batch %s" % (start, server, batch)
     run = "%s %s --as %s" % (sys.executable, os.path.abspath(__file__), name)
-    # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through.
-    if not re.fullmatch(r"[\w.:/\\=,+~-]+ [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run):
+    # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through. On Windows
+    # ASCII only: a program there may get other letters turned into the nearest ones of its code page, | and " among them.
+    if not re.fullmatch(r"[\w.:/\\=,+~-]+ [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run, re.ASCII if windows else 0):
         run = "currents --as %s" % name
     return "%s: %s read --batch %s" % (start, run, batch)
 
@@ -7712,8 +7878,9 @@ def codex_queue(target, wake):
     # The wake line into the thread with `codex queue` (Codex delivers it when the thread can take a turn). Only argv:
     # no shell. The line holds no sender's text (codex_wake_text), so a codex.cmd shim's cmd.exe finds nothing to run.
     codex = codex_program(target)
-    if not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake):
+    if not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake, re.ASCII if through_cmd(codex) else 0):
         raise Fail("refusing a wake line with shell characters")
+    for_cmd(codex, target)
     try:
         r = subprocess.run([codex, "queue", "--thread", target["id"], "--message", wake], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120,
@@ -8625,6 +8792,21 @@ def through_cmd(program):
     return program.endswith((".cmd", ".bat")) or os.name == "nt" and bool(program) and not program.endswith(".exe")
 
 
+def for_cmd(program, target):
+    # Refuses a TARGET whose id or arguments cmd.exe would act on, if it starts PROGRAM. They are this person's own words, from
+    # `notify attach`, but nothing in them is meant for cmd.exe. ASCII only, as in codex_wake_text. Brackets, ; and , end a word or a
+    # block of a batch file unless they stand in quotation marks, which Python puts around a word with a space.
+    if not through_cmd(program):
+        return
+    if not re.fullmatch(r"[0-9A-Za-z._-]{1,80}", str(target["id"])):
+        raise Fail("%r is not a thread or conversation id" % target["id"])
+    for word in target.get("args") or []:
+        if not isinstance(word, str) or not re.fullmatch(r"[ #$'()*+,./0-9:;=?@A-Z\[\\\]_`a-z{}~-]*", word) or (
+                " " not in word and re.search(r"[(),;]", word)):
+            raise Fail("cmd.exe starts %s, so the argument %s can't be used: only ASCII letters and digits, none of & | < > ^ %% ! or a "
+                       "quotation mark, and ( ) , ; only in one with a space" % (program, ascii(word)))
+
+
 def program_on_path(name, path=None, windows=os.name == "nt"):
     # The program NAME in the folders of PATH and nowhere else. shutil.which looks in the current folder first on Windows, whatever
     # PATH it is given, and an empty or relative entry means that folder everywhere: the waiter runs in whatever folder it was
@@ -8638,7 +8820,7 @@ def program_on_path(name, path=None, windows=os.name == "nt"):
             continue
         for end in ends:
             found = os.path.join(folder, name + end)
-            if os.path.isfile(found) and os.access(found, os.X_OK):
+            if os.path.exists(found) and not os.path.isdir(found) and os.access(found, os.X_OK):
                 return found
     return None
 
@@ -8648,51 +8830,155 @@ def typed_program(name):
     return shutil.which(name) if os.path.dirname(name) else program_on_path(name)
 
 
+def agy_args(args):
+    # The arguments given to `notify attach` without those that clash with a push, and those: it gives agy the prompt, the format
+    # and the conversation itself. Refused by attach; a session attached before goes on without them.
+    keep, clash, args = [], [], list(args or [])
+    while args:
+        word = args.pop(0)
+        m = re.fullmatch(r"--?(?:(p|print|prompt|i|prompt-interactive|input-format|output-format|conversation|resume|r)|c|continue)(=.*)?", word, re.S)
+        if m or word == "--":
+            clash.append(word)
+            if m and m.group(1) and not m.group(2):
+                clash += args[:1]  # its value
+                args = args[1:]
+        else:
+            keep.append(word)
+    return keep, clash
+
+
 def push_wake(ident, msgs, target):
-    # The fixed line for a program that must not get a sender's words as an argument, None for the others.
-    if target.get("via") == "queue" or target["harness"] == "antigravity" and through_cmd(program_on_path("agy")):
+    # The fixed line for a program that may not get a sender's words as an argument, None for the others. agy needs it when it
+    # can't take the text on its stdin (antigravity_push).
+    if target.get("via") == "queue" or target["harness"] == "antigravity":
         return codex_wake_text(ident, msgs, target)
     return None
 
 
-def antigravity_push(target, text, wake=None):
-    # A headless turn in the conversation, unless a session has it open (agy holds presence/ID.lock then): that
-    # session's hooks show the mail at its next step, and this waits.
+AGY_TURN = 7200  # seconds a headless turn may take
+
+
+def agy_version(agy):
+    # (1, 6, 4), or None if it doesn't say.
     try:
-        fd = os.open(os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", target["id"] + ".lock")),
-                     os.O_RDONLY)
-    except FileNotFoundError:
-        fd = None
-    except PermissionError:
-        if os.name != "nt":
-            raise
-        return False  # opened by a session that shares it with nobody
-    if fd is not None:
+        r = subprocess.run([agy, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.fullmatch(rb"(?:agy )?(?:version )?v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:[-+][0-9A-Za-z.+-]*)?", r.stdout.strip())
+    return tuple(map(int, m.groups())) if m and not r.returncode else None
+
+
+def agy_run(argv, line=None):
+    # Runs agy with LINE on its stdin: (its exit code, None if it was stopped after AGY_TURN; its JSON events that say how the turn
+    # went; whether it printed anything; the end of its stderr). Its output goes into unnamed files, not pipes: neither a full pipe nor a program that the turn
+    # left running holds this up. A thread writes the line, as an agy that doesn't read must not hold it up either.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL if line is None else subprocess.PIPE, stdout=out, stderr=err)
+
+        def feed():
+            try:
+                with p.stdin:
+                    p.stdin.write(line)
+            except (OSError, ValueError):
+                pass  # it ended before it had read everything: its exit code says why
         try:
-            if os.name == "nt":
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            return False
+            if line is not None:
+                threading.Thread(target=feed, daemon=True).start()
+            code = p.wait(AGY_TURN)
+        except subprocess.TimeoutExpired:
+            code = None
         finally:
-            os.close(fd)
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        events = {}
+        out.seek(0)
+        for raw in out:
+            try:
+                event = json.loads(raw)
+                events[event["event"]] = event
+            except (ValueError, KeyError, TypeError):
+                pass
+        err.seek(max(0, err.seek(0, os.SEEK_END) - 4000))
+        return code, events, out.tell() > 0, _one_line(err.read().decode(errors="replace"))[-300:]
+
+
+def agy_open(conversation, windows=os.name == "nt"):
+    # Whether a session has the conversation open: agy holds presence/ID.lock then. Only a lock that another holds says so. Where
+    # the file system has no locks, agy has none either; any other error is raised, so that it is seen and tried again.
+    path = os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", conversation + ".lock"))
+    try:
+        if windows:  # os.open would not tell "in use" from "not allowed", and would keep agy from deleting the file meanwhile
+            import _winapi
+            handle = _winapi.CreateFile(path, 0x80000000, 7, 0, 3, 0, 0)  # read; share all; existing
+            try:
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+            except OSError:
+                _winapi.CloseHandle(handle)
+                raise
+        else:
+            fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except PermissionError as e:
+        if getattr(e, "winerror", None) == 32:  # a sharing violation: opened by a session that shares it with nobody
+            return True
+        raise
+    try:
+        if windows:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return True
+        if e.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", None)):
+            raise
+    finally:
+        os.close(fd)
+    return False
+
+
+def antigravity_push(target, text, wake=None):
+    # A headless turn in the conversation, unless a session has it open: that session's hooks show the mail at its next
+    # step, and this waits.
+    if agy_open(target["id"]):
+        return False
     agy = program_on_path("agy")
     if not agy:
         raise Fail("agy is not on PATH")
-    if through_cmd(agy):  # looked at here, too: agy may have been put in another way since the line was made
-        if not wake or not re.fullmatch(r"[\w .:/\\=,()+~;\[\]-]+", wake):
-            raise Fail("refusing to give the text of mail to %s, which cmd.exe starts" % agy)
-        text = wake
-    try:
-        r = subprocess.run([agy, "--conversation", target["id"]] + target.get("args", []) + ["-p", text],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=7200)
-    except subprocess.TimeoutExpired:
-        return True  # the turn ran
-    if r.returncode:
-        raise Fail("agy exited %d: %s" % (r.returncode, _one_line(r.stderr.decode(errors="replace"))[-300:]))
+    args = agy_args(target.get("args"))[0]
+    argv, line, version = [agy, "--conversation", target["id"]] + args, None, agy_version(agy)
+    says = ["--output-format", "stream-json"]  # its events say how the turn went: since 1.1.8, by its changelog
+    if text is not None and not through_cmd(agy) and version and version >= (1, 1, 15):
+        argv += ["--input-format", "stream-json"] + says
+        line = json.dumps({"event": "user", "message": {"content": text}}).encode() + b"\n"
+    else:
+        # An argument: other users see it in the list of processes, Windows takes 32767 characters in all, and cmd.exe acts on
+        # some of them. So our line, without a word of a sender.
+        if not wake or not re.fullmatch(r"[A-Za-z0-9_ .:/\\=,+~;\[\]-]+" if through_cmd(agy) else r"[\w .:/\\=,+~;\[\]-]+", wake):
+            raise Fail("refusing to give the text of mail to %s as an argument" % agy)
+        for_cmd(agy, dict(target, args=args))
+        if version and version < (1, 1, 8):
+            says = []
+        argv += ["-p", wake] + says
+    code, events, printed, said = agy_run(argv, line)
+    result = (events.get("result") or {}).get("result")
+    result = result if isinstance(result, dict) else {}
+    began = (events.get("init") or {}).get("conversation_id") or result.get("conversation_id")
+    if began and began != target["id"]:  # before 1.5.20, for an id it doesn't know
+        raise Fail("agy has no conversation %s and began another" % target["id"])
+    if code is None:
+        raise Fail("agy was stopped, as its turn had not ended after %d minutes" % (AGY_TURN // 60))
+    why = _one_line(result.get("error") or "")[-300:]
+    if code:
+        raise Fail("agy exited %d: %s" % (code, said or why))
+    # An error after an answer: the model had the text (and before 1.5.13 it says ERROR after a request that it repeated).
+    # An agy without events has at least to have answered something.
+    if (not result or result.get("status") == "ERROR" and not result.get("response")) if says else not printed:
+        raise Fail("agy began no turn: %s" % (why or said or "it gave no result"))
     return True
 
 
@@ -8721,6 +9007,10 @@ def cmd_notify_attach(a):
             raise Fail("--codex goes with --queue")
         a.codex = os.path.expanduser(a.codex)
         codex_program({"codex": a.codex})
+    if a.harness == "antigravity":
+        if agy_args(a.args)[1]:
+            raise Fail("leave out %s: each push gives agy the prompt, the format and the conversation itself" % " ".join(agy_args(a.args)[1]))
+        for_cmd(program_on_path("agy"), {"id": a.id, "args": a.args})  # said now, not only in notify.log
     ident = load_identity(a.as_)
     name = ident["name"]
     target = {"harness": a.harness, "id": a.id, "args": a.args}
@@ -9051,6 +9341,8 @@ def wake_state(key, name, book):
             return False, "its waiter isn't running", again
         if t.get("harness") == "codex" and t.get("via") != "queue" and not app_server_answers(t):
             return False, "the Codex app-server isn't running; mail waits until it is", start_app_server(t)
+        if push_trouble(name, t):
+            return False, push_trouble(name, t), ""
         return True, "" if notify_job() else "until this computer restarts", ""
     if program == "codex":
         return False, "nothing is set up to wake this thread", "currents --as %s notify on codex %s" % (name, sid)
@@ -9122,11 +9414,40 @@ def start_app_server(target):
     return home + "codex app-server daemon start"
 
 
+PUSH_TRIES = 3  # after so many failed pushes in a row `notify status` says so, and agy gets our line in place of the text
+PUSH_PAUSE = 900  # the longest pause between two tries to start agy while they fail
+
+
+def push_failing(name, target=None, tries=0, why=""):
+    # Writes down for `notify status` that the pushes to NAME's TARGET fail; without a TARGET, that they don't.
+    path = os.path.join(DIR, "notify", "failing-%s.json" % safe_name(name))
+    try:
+        if target:
+            write_private(path, json.dumps({"id": target["id"], "tries": tries, "why": _one_line(why)[:400]}))
+        elif os.path.exists(path):
+            os.unlink(path)
+    except OSError as e:
+        notify_log("%s: %s" % (name, e))
+
+
+def push_trouble(name, target):
+    # Why the pushes to NAME's TARGET fail, "" if they don't.
+    try:
+        with open(os.path.join(DIR, "notify", "failing-%s.json" % safe_name(name)), encoding="utf-8") as f:
+            said = json.load(f)
+        if said["id"] == target.get("id"):
+            return "the last %d tries to give it mail failed, and it is tried again now and then: %s" % (said["tries"], said["why"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ""
+
+
 def cmd_notify_push(a):
     ident = _load_identity(a.as_, create=False)
     name = ident["name"]
     superseded, release = waiter_slot(name, "push")
-    delay, held = 1, None
+    delay, held, failed, plain = 1, None, 0, False
+    push_failing(name)
     try:
         while notify_target(name) and not superseded() and not notify_is_off(name):
             claims = []
@@ -9140,7 +9461,11 @@ def cmd_notify_push(a):
             try:
                 # The batch is written before the wake goes out; if it can't be, nothing is sent and the mail goes back.
                 wake = push_wake(ident, got[0], target)
-                if PUSH[target["harness"]](target, notify_text(ident, *got), wake):
+                done = PUSH[target["harness"]](target, None if plain else notify_text(ident, *got), wake)
+                if failed:
+                    failed, plain, delay = 0, False, 1
+                    push_failing(name)
+                if done:
                     delay = 1
                     continue
                 first = got[0][0]["seq"]
@@ -9151,11 +9476,15 @@ def cmd_notify_push(a):
                                                "is running" if waiter_pid(name, "wake") else "is not running"))
             except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
                 notify_log("%s: push to %s %s: %s" % (name, target["harness"], target["id"], e))
+                failed += 1
+                if failed >= PUSH_TRIES:
+                    plain = target["harness"] == "antigravity"
+                    push_failing(name, target, failed, str(e))
             notify_unclaim(claims)
             until = time.time() + delay
             while time.time() < until and notify_target(name) and not superseded():
                 time.sleep(1)
-            delay = min(delay * 2, 60)
+            delay = min(delay * 2, PUSH_PAUSE if failed and target["harness"] == "antigravity" else 60)
     finally:
         release()
 
@@ -10129,6 +10458,7 @@ HELP = (
         ("forget PORT", "a node here that is gone for good: what is left of it; --yes puts that aside"),
         ("storage", "what other computers take up here, and how much they may"),
         ("nodekey", "its key, for an invite that only it can use"),
+        ("exchange NAME [FILE]", "pass keys and sealed letters between trusted computers without a relay"),
         ("accept REPLY", "the answer to your invite, if it couldn't come by itself"),
         ("autostart", "Windows: start the node at login"),
         ("identity", "change an agent's key and keep its name"),
@@ -10166,6 +10496,14 @@ def main():
                                      "Changes nothing, and is safe to pass on")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("exchange", description="Exchange signed key records and recent one-to-one sealed text letters with a trusted peer. "
+                                               "Both computers need the updated node and client. Files show names and public keys.")
+    p.add_argument("peer", metavar="NAME")
+    p.add_argument("file", nargs="?", metavar="FILE", help="the mail file they gave you")
+    p.add_argument("--folder", help="read their file and replace yours in this shared directory")
+    p.add_argument("--config", help="the local node config")
+    p.add_argument("--bin", help="node executable if stopped")
+    p.set_defaults(fn=cmd_exchange)
     p = sub.add_parser("restart", help="start this computer's node, or start it again after an upgrade")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="the currents-node binary (default: the installed one)")
@@ -10202,7 +10540,7 @@ def main():
     p.add_argument("--bin", help="first join: the currents-node binary (default: on PATH)")
     p.add_argument("--api", default="127.0.0.1:8787", help="first join: the node's loopback API address")
     p.add_argument("--listen", metavar="HOST:PORT", help="first join: a UDP address peers can dial directly")
-    p.add_argument("--wait", type=int, default=60, help="seconds to reach the inviting node before printing a reply instead")
+    p.add_argument("--wait", type=int, default=8 if ephemeral() else 60, help="seconds to reach the inviting node before printing a reply instead")
     p.add_argument("--no-notify", action="store_true", help="leave the settings of Claude Code and Codex alone")
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
@@ -10263,7 +10601,8 @@ def main():
     p.add_argument("--bin", help="fresh host: the currents-node binary (default: on PATH)")
     p.set_defaults(fn=cmd_nodekey)
     p = sub.add_parser("accept", help="trust the node that answered your invite, for the invited name only")
-    p.add_argument("reply")
+    p.add_argument("reply", metavar="REPLY_OR_FILE")
+    p.add_argument("--file", action="store_true", help="accept the reply in a join file and exchange public keys")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_accept)
 
@@ -10625,7 +10964,7 @@ def main():
     try:
         MAIL = checked_node_url(MAIL)
         own_node()
-        a.fn(a)
+        mail_command(a)
     except (Fail, OSError, ValueError) as e:
         if a.cmd in ("join", "start"):  # before the error: join.sh shows the last line
             sys.stderr.write("currents: that did not work; what does here and what doesn't, with what helps: currents check\n")

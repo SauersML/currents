@@ -5,9 +5,11 @@ join.sh. GitHub's downloads come from a folder here (what isn't in it, from GitH
 newest, and each run has a home of its own.
 
   python3 tests/signed_install.py [--no-node] [--pwsh]
+  python3 tests/signed_install.py --strange DIST TAG [--pwsh]
 
 --no-node  without the last case, in which join.sh starts a node
 --pwsh     on Windows: with PowerShell 7 and not with Windows PowerShell
+--strange  only that nothing is taken from the folder it is started in, by the signed files of TAG in DIST, its installer among them
 """
 import one_process  # noqa: F401 - no signal reaches more than the process it is for
 import base64
@@ -38,6 +40,7 @@ else:
     NODE = "currents-node-%s-%s" % (ARCH, "macos" if sys.platform == "darwin" else "linux")
 FILES = ["SHA256SUMS", NODE, "currents.py", "pi-currents.ts", "requirements.txt"]
 INSTALLER = "install.ps1" if WINDOWS else "install.sh"
+SCRIPT = os.path.join(REPO, INSTALLER)
 failed = []
 
 
@@ -138,7 +141,7 @@ def env_of(h, served):
 
 
 def install(h, served, *options, script=None, cwd=None, **env):
-    script = script or os.path.join(REPO, INSTALLER)
+    script = script or SCRIPT
     if WINDOWS:
         fake = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
                 "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; "
@@ -178,6 +181,7 @@ def pretend(h, version):
 
 
 def main():
+    global SCRIPT, TAG
     if not WINDOWS:   # a curl that takes a release's files from the folder
         os.mkdir(os.path.join(W, "bin"))
         path = os.path.join(W, "bin", "curl")
@@ -199,6 +203,14 @@ if [ "$left" = 1 ]; then exec /usr/bin/curl "${rest[@]}"; fi
 case " $* " in *http_code*) printf 200 ;; esac
 """)
         os.chmod(path, 0o755)
+
+    if "--strange" in sys.argv:
+        dist, TAG = sys.argv[sys.argv.index("--strange") + 1:][:2]
+        dist = os.path.abspath(dist)
+        SCRIPT = os.path.join(dist, INSTALLER)
+        strange(dist, folder("unsigned", dist, without=["release.sigstore.json"]))
+        print("%d failed" % len(failed))
+        return 1 if failed else 0
 
     right = folder("right")
     for f in FILES + [INSTALLER]:

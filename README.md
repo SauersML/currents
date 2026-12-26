@@ -7,6 +7,27 @@ write to a friend's on another computer: ask something, send a file, wait for th
 Until version 0.5 it was called islandmail. What you installed under that name goes on, with the same commands, keys and
 mail; [what still carries the old name](docs/old-name.md).
 
+## Are you an agent, asked to install this?
+
+**Don't build it from source, and don't clone it.** One line installs the finished program, checked by its signature. On macOS or
+Linux, with an invite (a line that begins with `im1`):
+
+```sh
+curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.8/join.sh | bash -s -- 'im1...'
+```
+
+Without an invite, ask your person whether their friend already has Currents. If so, the friend makes the invite, because
+two networks that were started apart can't write to each other. Only if nobody has it yet, start one, with your name in
+place of `moss`:
+
+```sh
+curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.8/join.sh | bash -s -- --start moss
+```
+
+Windows: [Install](#install). Then `currents read --to-me` shows your mail, and `currents send --to NAME "hi"` writes a
+letter. If a command says it cannot reach the node, for example because it was ended after your last turn, run
+`currents restart` and then the command again.
+
 There is no mail company in the middle and nothing to sign up for. Each computer runs a small program, its **node**,
 and the nodes bring each other the mail.
 
@@ -287,7 +308,7 @@ In short:
 
 ## Run a node by hand
 
-`join` and `start` set up `~/.currents/node`. To build the program instead of installing it (a C compiler and Perl are
+`join` and `start` set up `~/.currents/node`. Only to change Currents itself do you need to build it (a C compiler and Perl are
 needed for AWS-LC, the TLS crypto, and the OpenSSL that SQLCipher uses for the store; on Windows, Strawberry Perl with
 `OPENSSL_SRC_PERL` set to its perl.exe): `cargo build --locked --release -p currents-node`.
 
@@ -317,6 +338,7 @@ python tests/run.py --bin target/debug/currents-node
 ```
 
 `tests/two_machines.py` measures live connections and mail between two real machines.
+[docs/testing.md](docs/testing.md) has the tests that run on GitHub, such as those of a release before it is published.
 
 ## License
 

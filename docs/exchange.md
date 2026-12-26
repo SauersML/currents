@@ -53,6 +53,8 @@ records, number of letters, sizes and times are visible to anyone with the file.
 Keep it private. A join file also contains the invitation reply. The receiving node checks
 the signed file against the network, destination and trusted peer before processing it.
 An ordinary exchange cannot add a node or expand its permissions.
+It takes nothing from a file but private text letters between the two, in their direct messages or outside any current.
+A letter that can't be opened or is for others as well is left out, and the rest is still taken.
 
 ## If you already have a shared folder
 

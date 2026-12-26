@@ -1696,4 +1696,29 @@ mod tests {
         assert!(!certified(&next));
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// Where an agent's first key is pinned, a file brings the certificate for its later one, as a sync does.
+    #[test]
+    fn a_file_follows_a_pinned_agents_rotation() {
+        let (mac, pod, _ops, _list) = homes();
+        let (dana, bob) = (Seed::generate(), Seed::generate());
+        hold(&pod, "dana", &dana);
+        hold(&mac, "h.bob", &bob);
+        for n in [&pod, &mac] { n.certify_identities(); }
+        mac.members.write().unwrap().members.push(currents_core::members::Member { name: "dana".into(), key: fmt_key(&dana.public()), sub: "agent:dana".into(), aid: None, kel_sn: None });
+        mac.take_cert(&pod.store.cert(&fmt_key(&pod.me()), &fmt_key(&dana.public())).unwrap().unwrap()).unwrap();
+        pod.take_cert(&mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&bob.public())).unwrap().unwrap()).unwrap();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&pod, "dana", "agent:dana", &dana, &r1, Witnesses::default());
+        let rot = rotate(&icp, Some(&dana), &r1, &k1, &r2, Witnesses::default(), now());
+        pod.take_kel(&icp.encode(), true).unwrap();
+        hold(&pod, "dana", &k1);
+        pod.take_kel(&rot.encode(), true).unwrap();
+        pod.certify_identities();
+        for e in [&icp, &rot] { mac.take_kel(&e.encode(), true).unwrap(); }
+        let file = crate::exchange::exchange(&pod, "dana", "h.bob", "").unwrap()["file"].as_str().unwrap().to_string();
+        crate::exchange::exchange(&mac, "h.bob", "dana", &file).unwrap();
+        let a = mac.agents().into_iter().find(|a| a.name == "dana").unwrap();
+        assert_eq!((a.key, a.homes), (k1.public(), vec![pod.me()]));
+    }
 }

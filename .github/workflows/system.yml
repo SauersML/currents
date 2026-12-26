@@ -236,6 +236,7 @@ jobs:
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
           cp clients/opencode-currents/index.js dist/opencode-currents.js
           bash .github/old-names.sh dist
+          python3 -c 'import glob, lzma; [lzma.open(f + ".xz", "wb", preset=1).write(open(f, "rb").read()) for f in glob.glob("dist/currents-node-*")]'
           (cd dist && shasum -a 256 -- * > SHA256SUMS)
           bash install.sh --from dist
           bash install.sh --from dist
@@ -262,6 +263,8 @@ jobs:
           Copy-Item clients\currents.py, clients\pi-currents.ts, clients\requirements.txt dist\
           Copy-Item clients\opencode-currents\index.js dist\opencode-currents.js
           & "C:\Program Files\Git\bin\bash.exe" .github/old-names.sh dist
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -c "import glob, lzma; [lzma.open(f + '.xz', 'wb', preset=1).write(open(f, 'rb').read()) for f in glob.glob('dist/currents-node-*')]"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $sums = foreach ($f in Get-ChildItem dist -File) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower() + "  " + $f.Name }
           Set-Content -Path dist\SHA256SUMS -Value $sums
@@ -308,6 +311,15 @@ jobs:
           echo "==== with PowerShell 7"
           cat "$RUNNER_TEMP/pwsh.log"
           exit "$rc"
+      # The line that people paste, from nothing to "done", with this build's files. It prints how long each step took, and fails only
+      # when three tries in a row take several times as long as they should on a computer of this speed.
+      - &time
+        name: How long joining takes
+        run: |
+          host_python=$(command -v python3 || command -v python)
+          cp install.sh install.ps1 join.sh dist/
+          "$host_python" .github/stamp_join.py v0.0.0 dist
+          "$host_python" tests/join_time.py --files dist --from --limit 30 --gap 0.2
       # The runner images bring Node 22.
       - &pi
         name: Exercise the Pi extension
@@ -344,5 +356,6 @@ jobs:
       - *install_sh
       - *upgrade_sh
       - *signed
+      - *time
       - *pi
       - *opencode

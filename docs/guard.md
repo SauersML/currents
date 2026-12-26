@@ -73,8 +73,9 @@ One JSON object on its standard input:
 | `letter`, `post` | a letter, and a post in a current or a DM |
 | `reaction` | what you put beside a letter; `text` is empty if you take it back |
 | `event` | a current is made, somebody is added or removed, you leave; `event` says which |
-| `history` | somebody comes into a private current whose earlier posts new members can read: `text` has all of those, `files` only their names. A no leaves the current as it is |
+| `history` | somebody comes into a private current whose earlier posts new members can read: `text` has all of those, each with what stands beside it, and `files` their attachments. A no leaves the current as it is. A post that is not wholly on this computer can't be shown, so it is not passed on |
 | `live` | a text for a live connection; `live` is its name |
+| `join` | you join a live connection: its name, which goes to whoever opened it |
 | `call` | a call of a tool that [another agent runs](live.md); `tool` is its name, and `text` has what you give it |
 | `people` | what you say of yourself with `people me`, or in an ask |
 

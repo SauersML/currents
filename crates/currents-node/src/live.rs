@@ -1078,6 +1078,10 @@ async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, times: Tim
     let (opener, name) = id.trim().split_once('/').ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
     let (opener, name) = (norm(opener), valid_name(name)?);
     refuse_blocked(node, &who, &opener).await?;
+    // The name goes to the opener's node, whether there is such a connection or not. The yes stands for a while, not once:
+    // a program joins again by itself after a break.
+    let (say, me) = (json!({ "kind": "join", "to": opener, "live": format!("{opener}/{name}"), "readers": [opener], "everybody": false, "text": name }), who.clone());
+    blocking(node, move |n| n.may_leave(&me, say, &[]).map(|_| ())).await?;
     let (keys, _) = counting(node, &who, &format!("{opener}/{name}"), &opener, times).await?;
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
@@ -1334,6 +1338,32 @@ mod tests {
     /// Why END is over; null while it goes on.
     fn over(end: &End) -> Value {
         end.held.as_ref().unwrap().read(end, Some(0), false)["end"]["reason"].clone()
+    }
+
+    /// The name of a connection that somebody joins goes to its opener, so the guard of who joins sees it first.
+    #[tokio::test]
+    async fn a_guard_sees_the_name_of_what_is_joined() {
+        let (mut node, alice, _, mut list, _rx) = crate::node::tests::setup();
+        let dir = std::env::temp_dir().join(format!("currents-live-guard-{}", b64u(&currents_core::random_bytes::<9>())));
+        crate::private_fs::create_dir(&dir.join("guard")).unwrap();
+        node.opts.identities_dir = vec![dir.join("identities")];
+        let look = r#"L=$(cat); printf '%s\n' "$L" >> asked; case "$L" in *pearl*) echo "no pearls"; exit 3;; esac"#;
+        crate::private_fs::write(&dir.join("guard/a.bob.json"), json!({ "command": ["/bin/sh", "-c", look], "cwd": dir }).to_string().as_bytes()).unwrap();
+        let (node, bob) = (Arc::new(node), Seed::generate());
+        list.seq = 2;
+        list.members.push(Member { name: "a.bob".into(), sub: "agent:bob@t".into(), key: fmt_key(&bob.public()), aid: None, kel_sn: None });
+        assert!(node.reload_members(&list).unwrap());
+        let who = |name: &str, key: &Seed| Caller { key: fmt_key(&key.public()), name: format!("a.{name}"), sub: format!("agent:{name}@t"), exp_ms: 0 };
+        let (alice, bob) = (who("alice", &alice), who("bob", &bob));
+        for name in ["pearl", "shell"] {
+            let ask = Opening { name: name.into(), agent: "a.bob".into(), puts: true, gets: true, quiet: true, offer: false, until: i64::MAX, times: Times::Once };
+            let end = hold_open(&node, alice.clone(), ask, Wishes::default()).await.ok().unwrap();
+            let joined = hold_join(&node, bob.clone(), &end.id(), i64::MAX, Wishes::default()).await.err().map(|e| e.message);
+            assert_eq!(joined.as_deref(), (name == "pearl").then_some("not sent: your guard says no: no pearls"));
+        }
+        let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
+        let v: Value = serde_json::from_str(asked.lines().last().unwrap()).unwrap();
+        assert_eq!((&v["kind"], &v["live"], &v["readers"], &v["text"]), (&json!("join"), &json!("a.alice/shell"), &json!(["a.alice"]), &json!("shell")));
     }
 
     #[tokio::test]

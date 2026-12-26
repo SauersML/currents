@@ -119,6 +119,27 @@ def another_program_there(net, bin_):
         server.server_close()
 
 
+def program_that_does_not_run(net):
+    """A currents-node for another system, or with a C library that is too old here."""
+    if os.name == "nt":
+        return
+    folder = os.path.join(net.work, "no-program")
+    os.makedirs(folder)
+    env = client_env(os.path.join(folder, "client"), free_port())
+    for how, body in (("says why", "echo 'currents-node: libc.so.6: version GLIBC_2.39 not found' >&2; exit 1"), ("is ended by the system", "kill -9 $$")):
+        exe = os.path.join(folder, "currents-node")
+        with open(exe, "w") as f:
+            f.write("#!/bin/sh\n%s\n" % body)
+        os.chmod(exe, 0o755)
+        api = ("--no-notify", "--api", "127.0.0.1:%d" % free_port())
+        for args in (("start", "sorrel", *api, "--bin", exe), ("join", "im1abc", *api, "--bin", exe), ("nodekey", "--bin", exe)):
+            rc, out = run_client(net.currents, env, *args)
+            check("%s with a node's program that %s" % (args[0], how), rc == 1 and "Traceback" not in out and "currents-node doesn't run here" in out
+                  and "Copy the whole invite" not in out and (how != "says why" or "GLIBC_2.39" in out), out[-500:])
+    rc, out = run_client(net.currents, env, "join", "im1abc", *api, "--bin", net.nodes["a"].bin)
+    check("an invite that is none is still called so", rc == 1 and "Copy the whole invite" in out, out)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -131,6 +152,7 @@ def main():
         reader_that_goes_away(net)
         in_a_sandbox(net)
         another_program_there(net, a.bin)
+        program_that_does_not_run(net)
     finally:
         net.stop()
     report(work)

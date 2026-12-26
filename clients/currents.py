@@ -3144,14 +3144,24 @@ def invite_time(ts):
     return t.strftime("%d %b %H:%M").lstrip("0")
 
 
+def run_exe(exe, *words):
+    # What the node's program EXE answers to WORDS, and None or its own reason why not. Fail: it doesn't run here at all.
+    # No backtrace (RUST_BACKTRACE in an agent sandbox): the reason is the last line of the error, not a stack frame.
+    env = dict(os.environ, RUST_BACKTRACE="0", RUST_LIB_BACKTRACE="0")
+    p = subprocess.run([exe, *words], capture_output=True, encoding="utf-8", errors="replace", env=env)
+    if p.returncode == 0:
+        return p.stdout.strip(), None
+    said = p.stderr.split("Stack backtrace:")[0].strip().splitlines()
+    if any(line.startswith("Error: ") for line in said):
+        return None, said[-1].strip().removeprefix("Error: ")
+    raise Fail("currents-node doesn't run here (%s): %s. Get the one for this computer: %s" % (
+        exe, _one_line(said[-1])[:300] if said else "the system ended it (%d)" % p.returncode, INSTALL))
+
+
 def read_invite(exe, invite):
     # The node binary checks the invite (signature, expiry) and says what it holds, before anything is set up from it.
-    # No backtrace (RUST_BACKTRACE in an agent sandbox): the refusal is the last line of the error, not a stack frame.
-    env = dict(os.environ, RUST_BACKTRACE="0", RUST_LIB_BACKTRACE="0")
-    p = subprocess.run([exe, "invite-info", invite.strip()], capture_output=True, text=True, env=env)
-    if p.returncode != 0:
-        lines = p.stderr.split("Stack backtrace:")[0].strip().splitlines()
-        why = (lines or ["invite refused"])[-1].strip().removeprefix("Error: ")
+    said, why = run_exe(exe, "invite-info", invite.strip())
+    if why is not None:
         m = re.fullmatch(r"invite expired at (\S+), and this computer's clock says (\S+)", why)
         if m:
             raise BadInvite("this invite has expired: it was good until %s, and this computer's clock says %s. If that clock is right, ask "
@@ -3161,7 +3171,7 @@ def read_invite(exe, invite):
         raise BadInvite(why + (". If that clock is right, ask whoever invited you for a new one" if "clock" in why else
                           ". Ask whoever invited you for a new one" if "expired" in why else
                           ". Copy the whole invite again, from im1 to its last letter"))
-    inv = json.loads(p.stdout)
+    inv = json.loads(said)
     check_invite_words(inv)
     return inv
 
@@ -3235,7 +3245,10 @@ def new_node_key(exe, folder):
     if os.name == "nt":
         restrict(folder, folder=True)
     step = "pubkey" if os.path.exists(seed) else "keygen"
-    return subprocess.run([exe, step, seed], check=True, capture_output=True, text=True).stdout.strip()
+    key, why = run_exe(exe, step, seed)
+    if why is not None:
+        raise Fail("this computer's node key %s can't be %s: %s" % (seed, "read" if step == "pubkey" else "made", why))
+    return key
 
 
 def cmd_nodekey(a):
@@ -3580,7 +3593,9 @@ def cmd_start(a):
                    % (name, ident_path(name)))
     if not there:
         relay = [] if a.no_relay else a.relay or ["n0"]
-        network = subprocess.run([node_exe(a), "network-id"], check=True, capture_output=True, text=True).stdout.strip()
+        network, why = run_exe(node_exe(a), "network-id")
+        if why is not None:
+            raise Fail(why)
         with setting_up(config):
             if has_config(config):
                 raise Fail("another command is setting up this computer's node right now; run this again")
@@ -12929,7 +12944,7 @@ def main():
         MAIL = checked_node_url(MAIL)
         own_node()
         mail_command(a)
-    except (Fail, OSError, ValueError) as e:
+    except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
         if isinstance(e, OSError) and reader_gone():
             sys.exit(0)
         sys.stderr.write("currents: %s%s\n" % (e, why_barred(e)))

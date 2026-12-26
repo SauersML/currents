@@ -4832,9 +4832,10 @@ def check_joined(info, net, ident, book):
         return "unknown", "whether the other computer let this one in can't be seen with a node older than this command", None
     if net["joined"] or net["directly"] + net["relayed"]:
         return "good", "yes", None
-    if net["relay"] == "unreachable" and ephemeral() and not check_refused():
+    refused = check_refused()
+    if net["relay"] == "unreachable" and ephemeral() and not refused:
         return "unknown", "no contact yet, and the trouble is on this side. If the reply was accepted, exchange keys by file", "currents exchange NAME"
-    if net["relay"] == "unreachable" or net["network"] == "down":  # nobody can be reached from here: that says nothing of the other one
+    if refused or net["relay"] == "unreachable" or net["network"] == "down":  # nobody can be reached from here: that says nothing of the other one
         return "wrong", "not yet, and the trouble is on this side: see the next line. This hasn't used up your invite. When that is solved", JOIN_AGAIN
     return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. This hasn't used up your invite, "
             "but only that computer knows whether it still counts. When it is on", JOIN_AGAIN)
@@ -4846,8 +4847,9 @@ def check_refused():
     if not refused or len(refused) != of:
         return None
     public = ", ".join(h for h in refused if h in PUBLIC_RELAYS)
-    return "wrong", ("the web proxy of this network refuses the relays, the servers through which computers find each other. A person has to "
-                     "allow these hosts there, in claude.ai under Settings > Capabilities, else whoever runs the network: %s. Then look again"
+    return "wrong", ("the web proxy of this network refuses the relays, the servers through which computers find each other. Letters stay here "
+                     "until a person allows these hosts, once: in claude.ai under Settings > Capabilities (the Free plan doesn't have that), "
+                     "elsewhere whoever runs the network: %s. Then look again"
                      % (public or "those of your network's own relays")), "currents check"
 
 
@@ -4869,8 +4871,8 @@ def check_reach(info, net, web, newest=True):
             if net.get("relay_opened") else ""), None
     if net["refused"]:
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
-    if net["relay"] == "unreachable":
-        refused = check_refused()
+    refused = check_refused()
+    if refused or net["relay"] == "unreachable":
         if ephemeral() and not refused:
             return "wrong", ("nothing on the internet can be reached from here" if not web else "web pages can be reached, but no relay" if newest
                              else "something answers here, but no relay can be reached") + ". Exchange keys and private text by file", "currents exchange NAME"
@@ -4913,7 +4915,25 @@ def check_disk():
     return "good", "%s free" % size_text(free), None
 
 
+NO_WAKING = "Nothing wakes you here between turns: ask your person to say \"check your mail\", then run currents read"
+
+
+def nothing_wakes():
+    # Whether all programs here end with the turn, or stand still, as in claude.ai's sandbox: a bare Linux in which nothing starts anything,
+    # and no session of a program that could be woken.
+    if ephemeral():
+        return True
+    if env_var("EPHEMERAL") is not None or not sys.platform.startswith("linux") or os.path.isdir("/run/systemd/system") or shutil.which("crontab"):
+        return False
+    try:
+        return not this_session()[0]
+    except (Fail, OSError):
+        return False
+
+
 def check_waking(book, key):
+    if nothing_wakes():
+        return "note", "nothing wakes you here between turns. Ask your person to say \"check your mail\", then", "currents read"
     if key:
         main = book["main"]
         name = own_name(book, key) or (main if main and not held_by_other(book, main, key) else "-")
@@ -5047,7 +5067,10 @@ def cmd_check(a):
     else:
         for what, title in CHECKS:
             state, says, do = rows[what]
-            print("%-15s %s%s" % (title, {"good": "good: ", "wrong": "WRONG: ", "note": "", "unknown": "not known: "}[state], says) + (": " + do if do else ""))
+            # What isn't right is seldom the fault of whoever reads this: "not yet", "blocked" where a network refuses, else what to do.
+            so = {"good": "good: ", "note": "", "unknown": "not known: "}.get(state) if state != "wrong" else \
+                "" if what == "joined" else "blocked: " if code_of(what, state, says) in ("O5", "O7", "O8") else "not yet: " if what in ("others", "waking") else "to do: "
+            print("%-15s %s%s" % (title, so, says) + (": " + do if do else ""))
         system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
         print("code            " + " ".join([VERSION, system] + [c for c in (code_of(w, *rows[w][:2]) for w, _ in CHECKS) if c]))
         print("Nothing was changed. No name, key, address or path is in this: you can send it to whoever invited you, or to us: " + REPORT)
@@ -6174,6 +6197,10 @@ def read_new(ident, as_json=False):
     owed = owed_line(ident)
     if owed:
         print(owed)
+    if nothing_wakes():
+        if found and not owed:
+            print("To answer: " + ("reply with the letter's id" if env_var("TOOLS") else "currents reply ID \"text\"   (each letter begins with its ID)"))
+        print(NO_WAKING.replace("run currents read", "call read") if env_var("TOOLS") else NO_WAKING)
     return True
 
 
@@ -6423,6 +6450,8 @@ def show_welcome(ident, inviter=""):
     waits = not_connected(ident)
     if waits:
         print(waits[0].upper() + waits[1:] + "\n")
+    if nothing_wakes():  # and not what the node says of waking
+        text = re.sub(r"(?s)What wakes you:.*?(\n\n|$)", lambda m: NO_WAKING + m[1], text)
     print("\n".join(map(_one_line, text.split("\n"))))
     if MAIL != "http://127.0.0.1:8787":
         print("Your node is not at the usual address: put CURRENTS_URL=%s before these commands" % MAIL if os.name != "nt" else

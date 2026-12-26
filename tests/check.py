@@ -180,7 +180,7 @@ def main():
     def said(what, host, row, part, do, **more):
         rows, wrong, out = look(host, **more)
         r = rows[row]
-        check(what, r["state"] == "wrong" and part in r["says"] and r["do"] == do and "WRONG: " + r["says"] in out, out)
+        check(what, r["state"] == "wrong" and part in r["says"] and r["do"] == do and r["says"] in out and "WRONG" not in out, out)
         return wrong
 
     def well(what, host, **more):

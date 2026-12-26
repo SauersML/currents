@@ -17,7 +17,7 @@ use crate::node::Node;
 use crate::store::Store;
 
 /// Objects kept per log (events with their copies, receipts, vouches and kills).
-pub const MAX_OBJECTS_PER_AID: i64 = 1024;
+pub const MAX_OBJECTS_PER_AID: i64 = if cfg!(test) { 24 } else { 1024 };
 /// Distinct rotation (or recovery) events kept after one event: two already prove a fork.
 const MAX_CANDIDATES: usize = 2;
 /// Most objects (and bytes) one sync answer carries.
@@ -73,6 +73,23 @@ impl Store {
     fn kel_killed_at(&self, aid: &kel::Digest, digest: &kel::Digest) -> Result<Option<i64>> {
         Ok(self.read_trust().query_row("SELECT min(seen) FROM kel_objects WHERE aid = ? AND kind = ? AND ref = ?",
                                        params![&aid[..], K_KILL, &digest[..]], |r| r.get(0))?)
+    }
+
+    /// Room in a full log: drops the copies of events that `log`, read from them, has no use for, as an older version kept
+    /// each that a hybrid key signed anew. An event always keeps one.
+    fn kel_tidy(&self, aid: &kel::Digest, log: &Log) -> Result<()> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = tx.prepare("SELECT hash, ref FROM kel_objects WHERE aid = ? AND kind IN (1, 2, 3)")?
+            .query_map([&aid[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        if rows.len() as i64 * 2 < MAX_OBJECTS_PER_AID { return Ok(()) }
+        let used: HashSet<Vec<u8>> = log.events.values().flatten().map(|e| blake3::hash(&e.encode()).as_bytes().to_vec()).collect();
+        let kept: HashSet<&Vec<u8>> = rows.iter().filter(|(hash, _)| used.contains(hash)).map(|(_, of)| of).collect();
+        for (hash, _) in rows.iter().filter(|(hash, of)| !used.contains(hash) && kept.contains(of)) {
+            tx.execute("DELETE FROM kel_objects WHERE hash = ?", [hash])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Every object of a log, in the order this node took them.
@@ -324,6 +341,7 @@ impl Node {
             None => ensure!(self.accepts_aid(&aid)?, "an object of a key event log this host does not accept"),
         }
         let mut log = self.store.kel_log(&aid)?;
+        self.store.kel_tidy(&aid, &log)?;
         // Only what changes the log is kept: a copy's signatures that verify, one receipt per witness and event.
         let kept = match &o {
             Object::Event(e) => {
@@ -1430,5 +1448,47 @@ mod tests {
         mac.take_kel(&Kill::sign(&KeyPair::ed25519(dana.clone()), &icp, u64::MAX, u64::MAX).unwrap().encode(), true).unwrap();
         let at = mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap();
         assert!((icp.ts as i64..=now() as i64).contains(&at), "{at}");
+    }
+
+    /// The same event signed again and again by its hybrid key is kept once, so a log has room for what ends that key.
+    #[test]
+    fn copies_of_an_event_signed_anew_take_no_room() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let hyb = KeyPair::new(k1.clone(), currents_core::sigs::SUITE_HYBRID).unwrap();
+        let kp = |s: &Seed| KeyPair::ed25519(s.clone());
+        let mut rot = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts: now(),
+                              payload: Payload::Rotation { reveal: kp(&r1).spec(), key: hyb.spec(), next: commitment(&kp(&r2).spec()),
+                                                           witnesses: Witnesses::default(), cosigned: true }, sigs: vec![] };
+        rot.sign(ROLE_KEY, &hyb);
+        rot.sign(ROLE_REVEAL, &kp(&r1));
+        rot.sign(ROLE_PRIOR, &kp(&alice));
+        assert!(node.take_kel(&rot.encode(), true).unwrap());
+        let count = || node.store.kel_raw(&icp.aid).unwrap().len();
+        for _ in 0..5 {
+            rot.sign(ROLE_KEY, &hyb);
+            assert!(!node.take_kel(&rot.encode(), true).unwrap());
+        }
+        assert_eq!(count(), 2);
+        // A store that an older version filled with such copies: the log goes on.
+        let mut o = 0;
+        while count() < MAX_OBJECTS_PER_AID as usize {
+            rot.sign(ROLE_KEY, &hyb);
+            node.store.kel_put(&Object::Event(rot.clone()), &rot.encode(), now() as i64).unwrap();
+            o += 1;
+        }
+        assert!(o > 3);
+        let (k2, r3) = (Seed::generate(), Seed::generate());
+        let hyb2 = KeyPair::new(k2.clone(), currents_core::sigs::SUITE_HYBRID).unwrap();
+        let mut next = Event { net: icp.net, aid: icp.aid, sn: 2, prev: rot.digest(), ts: now(),
+                               payload: Payload::Rotation { reveal: kp(&r2).spec(), key: hyb2.spec(), next: commitment(&kp(&r3).spec()),
+                                                            witnesses: Witnesses::default(), cosigned: false }, sigs: vec![] };
+        next.sign(ROLE_KEY, &hyb2);
+        next.sign(ROLE_REVEAL, &kp(&r2));
+        assert!(node.take_kel(&next.encode(), true).unwrap());
+        assert_eq!((count(), node.kel_view().of("a.alice").unwrap().sn), (3, 2));
+        assert_eq!(node.kel_view().of("a.alice").unwrap().eras[0].until.map(|(_, how)| how), Some(Ended::CosignedRotation));
     }
 }

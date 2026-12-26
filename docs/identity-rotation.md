@@ -131,7 +131,7 @@ witnesses = n u8 (0..=7) | n x node key 32 (strictly ascending) | tr u8 | tv u8
   witness list: the event is refused.
 - One body can travel with different signature sets (the day-to-day host's K and P, the standby's R, hedged hybrid
   signatures that differ, a damaged copy from a peer). A log keeps from each copy only the signatures that verify (P
-  once the event it follows is known), and a copy only when it adds one; a role's signature counts if any copy carries
+  once the event it follows is known), and a copy only when it adds one for a role that had none; a role's signature counts if any copy carries
   it. Keeping only a few copies instead would let a peer without any key push the real P signature out with forged
   ones.
 

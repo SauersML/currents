@@ -4629,6 +4629,11 @@ pub(crate) mod tests {
         (node, alice, node_b, list, rx)
     }
 
+    /// The bytes that NODE has charged to WRITER by now.
+    pub(crate) fn bytes_charged(node: &Node, writer: &PublicKey) -> f64 {
+        node.meter.lock().unwrap().level(writer, now_millis())[1]
+    }
+
     /// What sync brings a node before it writes v2: the signed ML-KEM records of these identities.
     pub(crate) fn knows(node: &Node, seeds: &[&Seed]) {
         for s in seeds {

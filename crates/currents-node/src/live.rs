@@ -207,6 +207,8 @@ pub struct End {
     gets: bool,
     since: i64,
     joined: AtomicBool,
+    /// The connection has closed. What came before that may still be on its way to the program at this end.
+    over: AtomicBool,
     sent: Flow,
     received: Flow,
     /// When something last came through, either way; 0: nothing yet.
@@ -840,7 +842,10 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                 guarded = &mut put => break if guarded { (format!("{} has set a guard, which can't look at what a program sends", end.who.name), ENDED) } else { left() },
                 r = &mut *arrived, if waiting => { waiting = false; sent = r; }
                 r = &mut get, if got.is_none() => match r { Some(whole) => got = Some(whole), None => break left() },
-                code = &mut closed, if over.is_none() => over = Some(told(code, &end.other)),
+                code = &mut closed, if over.is_none() => {
+                    end.over.store(true, Relaxed);
+                    over = Some(told(code, &end.other));
+                }
                 _ = &mut more => break (format!("{}'s node broke the rules of live connections", end.other), NOT_TRUSTED),
                 _ = end.stop.notified() => {
                     if end.held.is_none() || closing || sent { break shut() }
@@ -1058,7 +1063,7 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
     let (slot, joined) = oneshot::channel();
     let (me, holds) = (who.name.clone(), held.is_some());
     let seat = Seat::take(node, End {
-        who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, lasts: times != Times::Once, puts, gets, since: clock(), joined: false.into(),
+        who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, lasts: times != Times::Once, puts, gets, since: clock(), joined: false.into(), over: false.into(),
         sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: until.into(), held, conn: OnceLock::new(),
     }, holds)?;
     let id = seat.end.id();
@@ -1114,7 +1119,7 @@ async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, times: Tim
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
         who: who.clone(), other: opener.clone(), keys, lasts: times != Times::Once, opener: opener.clone(), name: name.clone(), puts, gets, since: clock(),
-        joined: joined.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until: until.into(), held,
+        joined: joined.into(), over: false.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until: until.into(), held,
         conn: OnceLock::new(),
     };
     // Its place here comes first: a join this node could not keep would use up the opener's connection.
@@ -1278,7 +1283,7 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     let mut ends = s.node.live.lock().unwrap();
     forget(&mut ends);
     let rows: Vec<Value> = mine(&ends, &who).map(|e| (e, e.path())).map(|(e, path)| json!({
-        "path": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "since": e.since,
+        "path": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "over": e.over.load(Relaxed), "since": e.since,
         "sent": e.sent.bytes(), "received": e.received.bytes(), "sent_per_second": e.sent.per_second(), "received_per_second": e.received.per_second(), "unread": e.held.as_ref().map(|h| h.unread()),
         "ended": e.held.as_ref().and_then(|h| h.ended()),
         "last": Some(e.last.load(Relaxed)).filter(|t| *t > 0), "until": e.until(),
@@ -1557,7 +1562,7 @@ mod tests {
         let seat = Seat::take(&node, End {
             who: Caller { key: "none".into(), name: "alice".into(), sub: "agent:alice".into(), exp_ms: i64::MAX }, opener: "alice".into(),
             name: "x".into(), other: "bob".into(), keys: vec![Seed::generate().public()], lasts: false, puts: true, gets: true, since: 0,
-            joined: false.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX.into(), held: None,
+            joined: false.into(), over: false.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX.into(), held: None,
             conn: OnceLock::new(),
         }, false).ok().context("a place")?;
         let here = endpoint(&mine).await?;

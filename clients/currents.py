@@ -8697,6 +8697,7 @@ def live_pipe(a, path):
     out, source, sys.stdout = sys.stdout.buffer, sys.stdin.buffer, sys.stderr
     send, receive = node_socket(load_identity(a.as_), path, REQUEST_TTL)
     program, over, began, a.failed = None, threading.Event(), 0, 0
+    writing = 0  # since when the program is given what arrived; 0: it has taken all
     say = lambda text: sys.stderr.write("%s%s\n" % (a.tag, text))  # noqa: E731
 
     def nobody_yet(who):  # an agent without `live` gets the letter too, and can only wonder at it
@@ -8725,18 +8726,36 @@ def live_pipe(a, path):
                 except OSError:
                     pass
 
+    def unread(guest):
+        # A program that reads no more hides from this process that its guest has left. The node knows; from it (0.5.10) an
+        # offer hears it, ends that program and is open for the guest again.
+        while not over.wait(5):
+            if not writing or time.time() - writing < 10:
+                continue
+            try:
+                mine = api(load_identity(a.as_), "GET", "/api/live")["connections"]
+            except (Fail, OSError):
+                continue
+            if any(c.get("over") and c["with"] == guest and c["id"].endswith("/" + a.name) for c in mine):
+                program.terminate()
+                if not over.wait(10):
+                    program.kill()
+                return
+
     code, why = 1, ""
     try:
         while True:
             binary, data = receive(True)
             if binary:
                 try:
+                    writing = time.time()
                     out.write(data)
                     out.flush()
                 except OSError:
                     if not program:
                         raise
                     out = open(os.devnull, "wb")  # it has read enough
+                writing = 0
                 continue
             m = json.loads(data)
             a.until = m.get("until") or a.until
@@ -8758,6 +8777,8 @@ def live_pipe(a, path):
                     program = subprocess.Popen(argv, env={**os.environ, "CURRENTS_WITH": m["joined"], "ISLANDMAIL_WITH": m["joined"]},
                                                stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
                     out, source = program.stdin, program.stdout
+                    if a.offer:
+                        threading.Thread(target=unread, args=(m["joined"],), daemon=True).start()
                 if m["puts"] or program:
                     threading.Thread(target=put, args=(m["puts"],), daemon=True).start()
             elif "eof" in m:

@@ -4128,15 +4128,22 @@ mod tests {
     /// A file goes between two who may write to each other, and between no others at the same two computers.
     #[test]
     fn a_file_goes_only_between_two_who_may_write_to_each_other() {
+        let mut wrong = vec![];
         for full in [false, true] {
-            let (_, _p, b) = invited_and_agreed(full, "yes");
-            let goes = |mine: &str, them: &str| crate::exchange::exchange(&b, mine, them, "").is_ok();
-            let all = [("biscuit", "pickle"), ("bun", "plum"), ("biscuit", "plum"), ("bun", "pickle")].map(|(mine, them)| goes(mine, them));
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            let mut check = |when: &str, all: [(&str, &str, bool); 4]| for (mine, them, may) in all {
+                let goes = crate::exchange::exchange(&b, mine, them, "").is_ok();
+                if goes != may { wrong.push(format!("full: {full}, {when}, {mine} and {them}: {goes}")); }
+            };
             // pickle was invited to biscuit alone, or its computer is trusted in full. plum is there by its contact with bun.
-            assert_eq!(all, [true, true, false, full], "full: {full}");
+            check("agreed", [("biscuit", "pickle", true), ("bun", "plum", true), ("biscuit", "plum", false), ("bun", "pickle", full)]);
             part(&b, &who(&b, "bun"), "plum", "end").unwrap();
-            assert!(!goes("bun", "plum"), "ended; full: {full}");
-            assert!(goes("biscuit", "pickle"), "that one goes on; full: {full}");
+            check("ended", [("biscuit", "pickle", true), ("bun", "plum", false), ("biscuit", "plum", false), ("bun", "pickle", full)]);
+            // pickle's computer stays known here when biscuit has ended it with pickle.
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+            check("ended by biscuit", [("biscuit", "pickle", false), ("bun", "plum", false), ("biscuit", "plum", false), ("bun", "pickle", full)]);
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

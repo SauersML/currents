@@ -32,14 +32,14 @@ jobs:
             bash .github/old-names.sh "$d/dist"
             (cd "$d/dist" && sha256sum -- * > ../sums && mv ../sums SHA256SUMS)
           done
-      - name: Agent programs and a closed terminal, as a new user
-        shell: pwsh
-        run: ./tests/hunt_windows/as_user.ps1 day3.py
-      - name: The same without Git for Windows
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: taskkill /F /IM currents-node.exe; ./tests/hunt_windows/as_user.ps1 day3.py -Name "Bea" -NoGit
       - name: Printed commands
+        shell: pwsh
+        run: python tests/printed_commands.py dist
+      - name: Claude Code's hooks, with Git for Windows
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: taskkill /F /IM currents-node.exe; python tests/printed_commands.py dist
+        run: taskkill /F /IM currents-node.exe; ./tests/hunt_windows/as_user.ps1 hooks.py
+      - name: Claude Code's hooks, without it
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: taskkill /F /IM currents-node.exe; ./tests/hunt_windows/as_user.ps1 hooks.py -Name "Bea Lee" -NoGit

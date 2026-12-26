@@ -19,6 +19,7 @@ use crate::mcpl;
 use crate::node::{ApiError, Caller, Node};
 use crate::questions::Side;
 use crate::store::{in_lane, Lane, Query, MAX_TEXT};
+use crate::waits;
 
 const HEARTBEAT_MS: u64 = 25_000;
 /// The longest a list request waits for new mail (`wait=`), under clients' usual 30 s HTTP timeouts.
@@ -602,12 +603,13 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
 
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 1024 * 1024)?;
-    let p = blocking(&s.node, move |n| n.awaiting_kem(|n| match named_current(&v).filter(|_| v.get("to").is_none()) {
+    let me = who.clone();
+    let p = waits::for_key(&s.node, &me, move |n| match named_current(&v).filter(|_| v.get("to").is_none()) {
         // {current, text, files?, reply_to?, open?}: a post in a current, where the current's plan decides recipients
         // and mode. `open`: it is for everyone (`Node::meant_for_all`).
         Some(current) => n.current_send(&who, current, v.clone(), None),
         None => n.send(&who, &v),
-    })).await?;
+    }).await?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);
@@ -697,7 +699,8 @@ async fn react(State(s): State<AppState>, who: Caller, headers: HeaderMap, body:
         Value::String(t) => Some(t.clone()),
         _ => return Err(ApiError::new(400, "text must be a few words or one emoji")),
     };
-    Ok(json_resp(blocking(&s.node, move |n| n.awaiting_kem(|n| n.react(&who, &id, text.as_deref()))).await?, 200))
+    let me = who.clone();
+    Ok(json_resp(waits::for_key(&s.node, &me, move |n| n.react(&who, &id, text.as_deref())).await?, 200))
 }
 
 /// GET /api/messages/ID: ID is any unique prefix of a message's shared id (or its envelope hash).
@@ -741,7 +744,8 @@ async fn current(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery
 async fn current_ops(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     // An add waits, as a post does, for a new member's ML-KEM key to arrive by sync.
-    Ok(json_resp(blocking(&s.node, move |n| n.awaiting_kem(|n| n.current_op(&who, &v))).await?, 200))
+    let me = who.clone();
+    Ok(json_resp(waits::for_key(&s.node, &me, move |n| n.current_op(&who, &v)).await?, 200))
 }
 
 /// POST /api/current-read {current, seq}: the caller has read the current up to local seq `seq`.
@@ -906,6 +910,7 @@ async fn download(
     if !currents_core::envelope::is_id(&id) {
         return Err(ApiError::new(404, "no such file"));
     }
+    waits::for_file(&s.node, &id, &who).await?;
     let file = id.clone();
     let (f, bytes) = blocking(&s.node, move |n| n.open_file(&file, &who)).await?;
     let ty = f["type"].as_str().unwrap_or("application/octet-stream").to_string();
@@ -1415,6 +1420,58 @@ mod tests {
         let rid = currents_core::b64u(&currents_core::random_bytes::<16>());
         let sent = crate::ui::client::seal_request(&key, currents_core::now_millis(), &rid, "/ui/api/messages", Some(ask));
         assert_eq!(raw(addr, &sent).await.0, 401);
+    }
+
+    /// Those who wait for a key or a file to arrive hold no thread meanwhile: whoever else asks is answered.
+    #[test]
+    fn who_waits_for_a_key_holds_no_thread() {
+        few_threads(async {
+            let (node, _, _, _) = crate::node::tests::homes();
+            let [eve] = crate::node::tests::callers(&node, ["h.eve"]);
+            // "dana" is on the trust file, and no key for it is here yet.
+            let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                                   sockets: Arc::new(Default::default()), addresses: Default::default() };
+            for i in 0..12 {
+                let mut h = HeaderMap::new();
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                tokio::spawn(post(State(state.clone()), eve.clone(), h, Bytes::from(json!({ "to": "dana", "text": format!("wave {i}") }).to_string())));
+            }
+            state.node
+        });
+    }
+
+    #[test]
+    fn who_waits_for_a_file_holds_no_thread() {
+        few_threads(async {
+            let (node, alice, b, _, _rx) = crate::node::tests::setup();
+            let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+            let up = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
+            let id = node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [up] })).unwrap().row
+                .to_message()["files"][0]["id"].as_str().unwrap().to_string();
+            {   // as if a guest had sent it and nobody had opened it yet
+                let db = node.store.conn();
+                db.execute("DELETE FROM uploads", []).unwrap();
+                db.execute("DELETE FROM blobs", []).unwrap();
+                db.execute("INSERT OR IGNORE INTO pending_blobs (id) VALUES (?)", [&id]).unwrap();
+                db.execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?, ?, NULL, 0)", [&id, &currents_core::keys::fmt_key(&b.public())]).unwrap();
+            }
+            let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                                   sockets: Arc::new(Default::default()), addresses: Default::default() };
+            for _ in 0..12 { tokio::spawn(download(State(state.clone()), who.clone(), axum::extract::Path(id.clone()), RawQuery(None))); }
+            state.node
+        });
+    }
+
+    /// Runs ASKED, which has twelve wait at a node, with four threads for what blocks, and then asks that node something.
+    fn few_threads(asked: impl std::future::Future<Output = Arc<Node>>) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(4).enable_all().build().unwrap();
+        let answered = rt.block_on(async {
+            let node = asked.await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::timeout(Duration::from_secs(4), blocking(&node, |n| Ok(n.agents().len()))).await.is_ok()
+        });
+        rt.shutdown_background();
+        assert!(answered, "twelve who wait keep everybody else waiting");
     }
 
     /// POST /ui/api/x with `body`: the status and the answer's bytes.

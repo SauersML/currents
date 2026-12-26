@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 use crate::api::{blocking, json_resp, messages_json, named_current, params, parse_json, AppState};
 use crate::node::{ApiError, Caller};
 use crate::store::{Query, MAX_TEXT};
+use crate::waits;
 
 /// With the line ends a browser counts by when it checks `POLICY`.
 static PAGE: LazyLock<String> = LazyLock::new(|| include_str!("ui.html").replace("\r\n", "\n"));
@@ -476,8 +477,9 @@ async fn post(State(s): State<AppState>, Poster(who, seed): Poster, body: Bytes)
     }
     let reply_to = v["reply_to"].as_str().map(String::from);
     let open = v["open"] == true;
-    let out = blocking(&s.node, move |n| {
-        let p = n.awaiting_kem(|n| n.page_answer_with(&who, &current, &text, reply_to.as_deref(), open, &files, Some(&seed)))?;
+    let me = who.clone();
+    let out = waits::for_key(&s.node, &me, move |n| {
+        let p = n.page_answer_with(&who, &current, &text, reply_to.as_deref(), open, &files, Some(&seed))?;
         let mut out = json!({ "message": messages_json(n, &[p.row], &who).pop() });
         if let Some(sealed) = &p.sealed {
             out["sealed"] = sealed.json();
@@ -498,7 +500,8 @@ async fn new_current(State(s): State<AppState>, Poster(who, seed): Poster, body:
         _ => Vec::new(),
     };
     let topic = v["topic"].as_str().unwrap_or("").to_string();
-    let (current, unknown) = blocking(&s.node, move |n| n.awaiting_kem(|n| n.new_current_with(&who, &name, &members, &topic, false, Some(&seed)))).await?;
+    let me = who.clone();
+    let (current, unknown) = waits::for_key(&s.node, &me, move |n| n.new_current_with(&who, &name, &members, &topic, false, Some(&seed))).await?;
     Ok(json_resp(json!({ "current": current, "room": current, "unknown": unknown }), 201))
 }
 
@@ -613,10 +616,8 @@ async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Pat
         return Err(ApiError::new(404, "no such file"));
     }
     let opens = may && params(&raw).get("open").is_some_and(|v| v == "1");
-    // One that is to come first is waited for without a place.
-    let wanted = id.clone();
-    let here = !opens || blocking(&s.node, move |n| Ok(n.store.holds_blob(&wanted)?)).await?;
-    let place = if here { Some(s.ui.place().await?) } else { None };
+    if opens { waits::for_file(&s.node, &id, &who).await?; }
+    let place = s.ui.place().await?; // after the waiting, before it is read
     let (f, bytes) = blocking(&s.node, move |n| if opens { n.open_file(&id, &who) } else { n.download(&id, &who) }).await?;
     // Served only to the page's fetch (blob URLs), never rendered as a document.
     let mut r = (axum::http::StatusCode::OK, bytes).into_response();
@@ -628,7 +629,7 @@ async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Pat
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Some(place) = place { r.extensions_mut().insert(Arc::new(place)); }  // until it is sealed (`exchange`)
+    r.extensions_mut().insert(Arc::new(place)); // until it is sealed (`exchange`)
     Ok(r)
 }
 

@@ -235,10 +235,8 @@ type FileRef = (Value, Option<Vec<u8>>);
 /// goes without that member, and how long an add to a current waits for a new member's key before its v2 history is
 /// left out.
 const KEM_GRACE_MS: i64 = 15_000;
-/// How long `awaiting_kem` retries a send whose reader's ML-KEM key is missing, syncing meanwhile.
-const KEM_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const KEM_RECHECK_MS: i64 = 3_600_000;
-/// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`awaiting_kem`).
+/// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`waits::for_key`).
 pub(crate) const KEY_COMING: &str = "'s key has not reached this node yet, and nothing was sent; it comes when their computer is on. Try again then";
 /// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
 pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
@@ -373,6 +371,7 @@ pub struct Node {
     pub unanswered: Mutex<HashMap<String, (i64, u32)>>,
     /// What the guards of agents here are busy with (leaving.rs).
     pub guard_asked: crate::leaving::Asked,
+    pub(crate) waiting: crate::waits::Waiting,
     pub(crate) rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
     touched: Mutex<HashMap<String, i64>>,
     auth_seen: Mutex<HashSet<String>>,
@@ -522,6 +521,7 @@ impl Node {
             live_news: watch::channel(0).0,
             unanswered: Mutex::default(),
             guard_asked: Default::default(),
+            waiting: Default::default(),
             rates: Mutex::new(HashMap::new()),
             touched: Mutex::new(HashMap::new()),
             auth_seen: Mutex::new(HashSet::new()),
@@ -725,22 +725,6 @@ impl Node {
             *first = now;
         }
         now - *first >= KEM_GRACE_MS
-    }
-
-    /// Every send (API, /ui, MCPL, the operations on currents) goes through here: while a reader's ML-KEM key may still
-    /// arrive (503 NO_KEM), or the key of somebody who was let in (`key_is_coming`), sync now and try again, up to KEM_WAIT. Blocking: call it off the async runtime.
-    pub fn awaiting_kem<T>(&self, f: impl Fn(&Node) -> Result<T, ApiError>) -> Result<T, ApiError> {
-        let deadline = std::time::Instant::now() + KEM_WAIT;
-        loop {
-            match f(self) {
-                Err(e) if (e.status == 503 && e.message.starts_with(NO_KEM) || e.message.ends_with(KEY_COMING))
-                    && std::time::Instant::now() < deadline => {
-                    self.resync.notify_one();
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                }
-                other => return other.map_err(|e| self.or_no_way(e)),
-            }
-        }
     }
 
     /// E, but for a key that doesn't come although their computer may well be on, as the two have no way to each other.
@@ -1534,7 +1518,7 @@ impl Node {
                     _ => None,
                 };
                 Self::recipients(&members, &agents, narrowed.as_deref().unwrap_or(&to), &who.name, mode).inspect_err(|e| {
-                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`awaiting_kem`)
+                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`waits::for_key`)
                 })?
             }
         };
@@ -3660,7 +3644,7 @@ impl Node {
         // What was refused from them is asked for again.
         self.trust.send_modify(|g| *g += 1);
         self.resync.notify_one();
-        // Refused while their ML-KEM key is on its way: tried again (`awaiting_kem`), and then they are let in already.
+        // Refused while their ML-KEM key is on its way: tried again (`waits::for_key`), and then they are let in already.
         self.pass_on_own(current, a)?;
         Ok(json!({ "already": false }))
     }
@@ -5797,6 +5781,13 @@ pub(crate) mod tests {
         assert_eq!(from_before_the_start(now - up_ms() - 60_000, now).err().unwrap().status, 401);
     }
 
+    /// A new key for the agent `name` arrives at `node`.
+    pub(crate) fn certified(node: &Node, name: &str) {
+        let seed = Seed::generate();
+        hold(node, name, &seed);
+        assert_eq!(node.certify(&proof(&seed, name, node)).unwrap().0, 201);
+    }
+
     /// What `send` says when it refuses `body`; nothing is stored then.
     fn not_sent(node: &Node, who: &Caller, body: Value) -> String {
         let before = node.store.last_id().unwrap();
@@ -6807,49 +6798,6 @@ pub(crate) mod tests {
         assert!(mac.kem_waited(&k, now + KEM_RECHECK_MS - 1));
         assert!(!mac.kem_waited(&k, now + KEM_RECHECK_MS), "the clock restarts");
         assert!(mac.kem_waited(&k, now + KEM_RECHECK_MS + KEM_GRACE_MS));
-    }
-
-    /// Every send path retries while a reader's key may still sync (and asks for a sync), and no other error.
-    #[test]
-    fn awaiting_kem_retries_only_a_missing_key() {
-        let (mac, ..) = sealed_net();
-        let tries = std::cell::Cell::new(0);
-        let got = mac.awaiting_kem(|_| {
-            tries.set(tries.get() + 1);
-            if tries.get() < 3 { Err(ApiError::new(503, format!("{NO_KEM}node pod yet"))) } else { Ok(tries.get()) }
-        });
-        assert_eq!(got.unwrap(), 3);
-        tries.set(0);
-        let e = mac.awaiting_kem(|_| -> Result<(), ApiError> { tries.set(tries.get() + 1); Err(ApiError::new(503, "busy")) });
-        assert_eq!((e.unwrap_err().message.as_str(), tries.get()), ("busy", 1));
-    }
-
-    /// The first thing after a join is a letter, and the other's key comes a few seconds later with a sync.
-    #[test]
-    fn a_letter_to_somebody_let_in_waits_for_their_key() {
-        let (mac, _, _, _) = homes();
-        let [eve] = callers(&mac, ["h.eve"]);
-        // "dana" is on the trust file, and no key for it is here yet. The tool `send` and a DM.
-        for body in [json!({ "to": "dana", "text": "hello" }), json!({ "to": "dana", "text": "hello", "thread": currents_core::current::dm_id("dana", "h.eve") })] {
-            let e = mac.send(&eve, &body).err().unwrap();
-            assert!(e.status == 409 && e.message.starts_with("dana's key has not reached this node yet"), "{}", e.message);
-        }
-        // Nobody waits for a name that no node was given: under a prefix, or unknown.
-        for (to, status) in [("ops.typo", 400), ("nobody", 400)] {
-            let tries = std::cell::Cell::new(0);
-            let e = mac.awaiting_kem(|n| { tries.set(tries.get() + 1); n.send(&eve, &json!({ "to": to, "text": "hello" })) }).err().unwrap();
-            assert_eq!((e.status, tries.get()), (status, 1), "{}", e.message);
-        }
-        let dana = Seed::generate();
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                hold(&mac, "dana", &dana);
-                assert_eq!(mac.certify(&proof(&dana, "dana", &mac)).unwrap().0, 201);
-            });
-            let p = mac.awaiting_kem(|n| n.send(&eve, &json!({ "to": "dana", "text": "hello" }))).unwrap();
-            assert_eq!(p.row.readers.as_deref(), Some(",dana,h.eve,"));
-        });
     }
 
     /// Forward secrecy: mail sealed to a node's epoch keys still reads there after the epoch seed is deleted (its

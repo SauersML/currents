@@ -1178,11 +1178,18 @@ impl Node {
         let me = self.me();
         let list = self.members.read().unwrap().clone();
         let Some(mine) = list.node_by_key(&me).cloned() else { return };
-        let view = self.kel_view();
-        for (name, seed) in &self.held() {
+        let (view, held) = (self.kel_view(), self.held());
+        let several = |name: &str| held.iter().filter(|(n, _)| currents_core::addr::same(n, name)).count() > 1;
+        let mut spare = None;
+        for (name, seed) in &held {
             if !mine.covers(name) || !currents_core::cert::valid_name(name) { continue; }
-            // Under a key event log only its current key is certified (a pending rotation's key waits for it).
-            if view.signing_key(name).is_some_and(|k| k != Some(seed.public())) { continue; }
+            // Under a key event log only its current key is certified (a pending rotation's key waits for it). While the log
+            // isn't here, that is the key the identity file says the agent signs with.
+            match view.signing_key(name) {
+                Some(k) if k != Some(seed.public()) => continue,
+                None if several(name) && spare.get_or_insert_with(|| crate::config::spare(&self.opts.identities_dir)).contains(&seed.public()) => continue,
+                _ => {}
+            }
             let key = fmt_key(&seed.public());
             let ts = now_ts();
             let st = currents_core::statement(currents_core::cert::CERTIFY, Some(&list.network), &[name, &key, &fmt_key(&me), &ts]);

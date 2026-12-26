@@ -390,8 +390,11 @@ impl Node {
                 let k = fmt_key(&key.id());
                 let acceptable = match pin {
                     Some(m) => m.key == k && m.sub == *sub,
-                    None => *sub == currents_core::cert::agent_sub(name) && self.store.certs_at(Some(name), i64::MAX)?
-                        .iter().any(|c| c.key == k && list.accepts(c)),
+                    // Or a key that an identity file here holds for an agent of this node.
+                    None => *sub == currents_core::cert::agent_sub(name) && (self.store.certs_at(Some(name), i64::MAX)?
+                        .iter().any(|c| c.key == k && list.accepts(c))
+                        || list.node_by_key(&self.me()).is_some_and(|m| m.covers(name))
+                            && self.held().iter().any(|(n, s)| same(n, name) && s.public() == key.id())),
                 };
                 ensure!(acceptable, "the inception key is not {name}'s key on this host (pinned or certified, with that sub)");
             }
@@ -1369,5 +1372,36 @@ mod tests {
         let list = pod.members.read().unwrap().clone();
         let spec = pod.kel_view().hybrid_key(&k1.public());
         assert!(rec.verify(&list, spec.as_ref()).is_ok() && k1.kem_record(None).verify(&list, spec.as_ref()).is_err());
+    }
+
+    /// An identity file that has seen a change of key, at a node that has no key event log yet: the key the agent signs with
+    /// is certified, not the one before nor the one that waits, and the log still finds its beginning.
+    #[test]
+    fn only_the_key_an_identity_signs_with_is_certified() {
+        let (mut mac, _pod, _ops, list) = homes();
+        let dir = std::env::temp_dir().join(format!("currents-keys-{}", b64u(&currents_core::random_bytes::<9>())));
+        crate::private_fs::create_dir(&dir).unwrap();
+        let (old, now_key, next) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let file = crate::private_fs::options().write(true).create_new(true).open(dir.join("dana.json")).unwrap();
+        serde_json::to_writer(file, &json!({ "name": "dana", "sub": "agent:dana", "seed": now_key.to_hex(),
+            "pending": { "seed": next.to_hex() }, "previous": [{ "seed": old.to_hex() }] })).unwrap();
+        mac.opts.identities_dir = vec![dir.clone()];
+        *mac.opts.identities.get_mut().unwrap() = crate::config::held(&[dir.clone()], &list);
+        assert_eq!(mac.held().len(), 3, "all three open mail");
+        mac.certify_identities();
+        let certified = |s: &Seed| mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&s.public())).unwrap().is_some();
+        assert_eq!((certified(&old), certified(&now_key), certified(&next)), (false, true, false));
+        mac.verify(&token(&now_key, "dana", &mac)).unwrap();
+        // Revoked by the owner of the computer: none of the others takes its place.
+        let r1 = Seed::generate();
+        let icp = incept(&mac, "dana", "agent:dana", &old, &r1, Witnesses::default());
+        let rot = rotate(&icp, Some(&old), &r1, &now_key, &Seed::generate(), Witnesses::default(), now());
+        mac.take_kel(&icp.encode(), true).unwrap();
+        mac.take_kel(&rot.encode(), true).unwrap();
+        mac.verify(&token(&now_key, "dana", &mac)).unwrap();
+        mac.revoke(&crate::node::tests::revoke_request(&mac, "dana")).unwrap();
+        mac.certify_identities();
+        assert!(!certified(&next));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

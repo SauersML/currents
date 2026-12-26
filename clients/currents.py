@@ -2033,7 +2033,8 @@ def not_running(at):
     if seen:
         return ". The node that was here isn't running; it may be restarting. If it stays away, start it the way it was started"
     if own is None and env_var("URL") is None:
-        return ". No node on this computer yet? With an invite: currents join im1...; without one: currents start NAME"
+        return (". No node on this computer yet? With an invite: currents join im1...; without one: currents start NAME. If there was one and its "
+                "folder is gone, as in a new sandbox: ask whoever invited you for a new invite, for the same name")
     return ""
 
 
@@ -3817,7 +3818,14 @@ def cmd_invite(a):
     into = invited_into(ident, a)
     if into and into["kind"] == "private":
         before_it_grows(into["id"], len(into.get("members") or []), len(a.name.split(",")), into.get("people_only"))
-    out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.exact)
+    try:
+        out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.exact)
+    except Fail as e:
+        held = re.search(r"(\S+) is already held here by node ", str(e))
+        if not held:
+            raise
+        raise Fail("%s. Is that computer gone for good, as an emptied sandbox is? Then put it out, and invite again: currents remove %s"
+                   % (e, shlex.quote(held[1]))) from None
     print(out["invite"])
     if "full" not in out:
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "

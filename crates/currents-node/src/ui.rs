@@ -45,6 +45,8 @@ static POLICY: LazyLock<String> = LazyLock::new(|| {
 });
 const SESSION_MS: i64 = 12 * 3_600_000;
 const MAX_SESSIONS: usize = 256;
+/// Of these one agent has at most so many.
+const SESSIONS_EACH: usize = 32;
 const FRESH_MS: i64 = 120_000;
 const MAX_SEEN: usize = 4096;
 const MIN_ANSWER: usize = 4096;
@@ -65,13 +67,21 @@ fn aead(key: &[u8; 32]) -> LessSafeKey {
     LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("32-byte key"))
 }
 
-/// `data` behind its 4-byte length, zero-padded to a power of two of at least `min` bytes.
-fn frame(data: &[u8], min: usize) -> Vec<u8> {
-    let mut out = (data.len() as u32).to_be_bytes().to_vec();
-    out.extend_from_slice(data);
-    out.resize(out.len().max(min).next_power_of_two(), 0);
+/// How long `frame` makes N bytes.
+fn framed(n: usize, min: usize) -> usize { (4 + n).max(min).next_power_of_two() }
+
+/// The parts of `data`, one after the other, behind their 4-byte length, zero-padded to a power of two of at least `min`
+/// bytes, and in `out`, which grows once: a file is held no more often than it must be.
+fn frame(mut out: Vec<u8>, data: &[&[u8]], min: usize) -> Vec<u8> {
+    let (n, before) = (data.iter().map(|d| d.len()).sum(), out.len());
+    out.reserve_exact(framed(n, min) + aead_tag());
+    out.extend_from_slice(&(n as u32).to_be_bytes());
+    for d in data { out.extend_from_slice(d); }
+    out.resize(before + framed(n, min), 0);
     out
 }
+
+fn aead_tag() -> usize { AES_256_GCM.tag_len() }
 
 fn unframe(framed: &[u8]) -> Option<&[u8]> {
     let n = u32::from_be_bytes(framed.get(..4)?.try_into().ok()?) as usize;
@@ -87,12 +97,13 @@ async fn beside<T: Send + 'static>(n: usize, f: impl FnOnce() -> T + Send + 'sta
     match tokio::task::spawn_blocking(f).await { Ok(out) => out, Err(e) => std::panic::resume_unwind(e.into_panic()) }
 }
 
-fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8], min: usize) -> Vec<u8> {
-    if plain.len() > MUCH { crate::store::off_the_workers(); }
+fn seal(key: &[u8; 32], aad: &[u8], plain: &[&[u8]], min: usize) -> Vec<u8> {
+    if plain.iter().map(|p| p.len()).sum::<usize>() > MUCH { crate::store::off_the_workers(); }
     let nonce = currents_core::random_bytes::<NONCE_LEN>();
-    let mut buf = frame(plain, min);
-    aead(key).seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).expect("seal");
-    [&nonce[..], &buf].concat()
+    let mut buf = frame(nonce.to_vec(), plain, min);
+    let tag = aead(key).seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf[NONCE_LEN..]).expect("seal");
+    buf.extend_from_slice(tag.as_ref());
+    buf
 }
 
 fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
@@ -120,6 +131,10 @@ pub struct Sessions {
     open: Mutex<HashMap<[u8; 16], View>>,
     /// Requests over SMALL that are read or worked on now.
     large: Arc<Semaphore>,
+    /// Files that are read from the store and sealed now.
+    files: Arc<Semaphore>,
+    /// Room for answers on their way, in pieces of PIECE bytes.
+    room: Arc<Semaphore>,
     /// What `waiting` said last, by viewer: for which list of threads, and when.
     waits: Mutex<HashMap<(String, String), (u64, Instant, serde_json::Value)>>,
 }
@@ -128,13 +143,56 @@ pub struct Sessions {
 const WAITS: Duration = Duration::from_secs(60);
 
 impl Default for Sessions {
-    fn default() -> Self { Sessions { open: Mutex::default(), large: Arc::new(Semaphore::new(LARGE_AT_ONCE)), waits: Mutex::default() } }
+    fn default() -> Self { Sessions { open: Mutex::default(), large: Arc::new(Semaphore::new(LARGE_AT_ONCE)), files: Arc::new(Semaphore::new(LARGE_AT_ONCE)),
+                                                 room: Arc::new(Semaphore::new(ROOM / PIECE)), waits: Mutex::default() } }
+}
+
+/// What all answers together may take while they are on their way: a phone on a slow line takes minutes for one.
+const ROOM: usize = 256 * 1024 * 1024;
+const PIECE: usize = 64 * 1024;
+/// How long a file waits for its turn.
+const TURN: Duration = Duration::from_secs(60);
+/// An answer of which nothing goes out for so long is dropped.
+const STILL: Duration = Duration::from_secs(180);
+
+fn busy() -> ApiError {
+    ApiError::new(503, "this computer is sending other files to its pages just now; try again in some seconds")
+}
+
+async fn turn(of: &Arc<Semaphore>, n: usize) -> Result<OwnedSemaphorePermit, ApiError> {
+    tokio::time::timeout(TURN, of.clone().acquire_many_owned(n as u32)).await.ok().and_then(Result::ok).ok_or_else(busy)
+}
+
+/// SEALED as a body that holds ROOM until it is sent, or until nobody has taken any of it for STILL.
+fn body_of(sealed: Vec<u8>, room: OwnedSemaphorePermit, still: Duration) -> Body {
+    let left = Arc::new(Mutex::new(Some((Bytes::from(sealed), Instant::now(), room))));
+    let watched = Arc::downgrade(&left);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(still / 4).await;
+            let Some(left) = watched.upgrade() else { return };
+            let mut left = left.lock().unwrap();
+            if left.as_ref().is_some_and(|(_, at, _)| at.elapsed() >= still) { *left = None; }
+            if left.is_none() { return; }
+        }
+    });
+    Body::from_stream(futures::stream::unfold(left, |left| async move {
+        let next = match left.lock().unwrap().as_mut() {
+            None => Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+            Some((data, _, _)) if data.is_empty() => return None,
+            // A copy: a piece of the same memory would keep all of it.
+            Some((data, at, _)) => { *at = Instant::now(); let n = data.len().min(PIECE); Ok(Bytes::copy_from_slice(&data.split_to(n))) }
+        };
+        Some((next, left))
+    }))
 }
 
 impl Sessions {
     /// Whether a live view has this id. Whoever sends one knows the link, or has seen a request of its page.
     #[cfg(test)]
     pub fn count(&self) -> usize { self.open.lock().unwrap().len() }
+
+    async fn place(&self) -> Result<OwnedSemaphorePermit, ApiError> { turn(&self.files, 1).await }
 
     fn knows(&self, id: &[u8]) -> bool {
         <[u8; 16]>::try_from(id).is_ok_and(|id| self.open.lock().unwrap().get(&id).is_some_and(|v| v.auth.who.exp_ms > now_millis()))
@@ -148,10 +206,14 @@ impl Sessions {
         let (id, request, answer) = derive(&k[..]);
         let mut open = self.open.lock().unwrap();
         open.retain(|_, v| v.auth.who.exp_ms > now);
-        if open.len() >= MAX_SESSIONS {
-            if let Some(oldest) = open.iter().min_by_key(|(_, v)| v.auth.who.exp_ms).map(|(k, _)| *k) {
-                open.remove(&oldest);
-            }
+        // Where there is no room, a view of who has the most makes it, the one that ends first: nobody pushes out another's.
+        let mut of: HashMap<String, usize> = HashMap::new();
+        for v in open.values() { *of.entry(v.auth.who.key.clone()).or_default() += 1; }
+        let full = if of.get(&who.key).is_some_and(|n| *n >= SESSIONS_EACH) { Some(who.key.clone()) }
+                   else if open.len() >= MAX_SESSIONS { of.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k) } else { None };
+        if let Some(whose) = full {
+            let first = open.iter().filter(|(_, v)| v.auth.who.key == whose).min_by_key(|(_, v)| v.auth.who.exp_ms).map(|(k, _)| *k);
+            if let Some(first) = first { open.remove(&first); }
         }
         let exp = who.exp_ms;
         open.insert(id, View { auth: Auth { who, post }, request, answer, seen: HashMap::new() });
@@ -200,7 +262,11 @@ fn data_routes(state: AppState, full: bool) -> Router {
         .route("/ui/api/me", get(me))
         .route("/ui/api/currents", get(|s: State<AppState>, v: Viewer| currents(s, v, "currents")))
         .route("/ui/api/rooms", get(|s: State<AppState>, v: Viewer| currents(s, v, "rooms"))) // the old name
-        .route("/ui/api/files/{id}", get(file));
+        // Only a view of an agent, on this computer, opens a file: what it opens is fetched, and counts as opened.
+        .route("/ui/api/files/{id}", get(move |s: State<AppState>, v: Viewer, id: axum::extract::Path<String>, q: RawQuery| {
+            let may = full && !v.0.is_node_view();
+            file(s, v, id, q, may)
+        }));
     let r = if full {
         r.route("/ui/api/messages", get(messages).post(post))
             .route("/ui/api/files", posted(upload_file).layer(axum::extract::DefaultBodyLimit::max(UI_UPLOAD_BODY)))
@@ -220,33 +286,46 @@ const LARGE_AT_ONCE: usize = 2;
 /// How long a sender may pause, and how long a whole request may take.
 const PAUSE: Duration = Duration::from_secs(15);
 const WHOLE: Duration = Duration::from_secs(300);
+/// A request comes at least this fast after its first seconds, in bytes a second: half of what a phone on a slow line does.
+const SLOWEST: usize = 10_000;
+/// How long the id at its beginning may take, and how long one that is refused is still read.
+const FIRST: Duration = Duration::from_secs(10);
+const REFUSED: Duration = Duration::from_secs(3);
 
-/// Reads a request to /ui/api/x. Over SMALL, only what begins with the id of a live view is kept (`full`), and
-/// LARGE_AT_ONCE of them; the rest is read and dropped, so that its sender gets to the answer. The permit goes on until the
-/// request is done with. Err: the answer.
+/// Reads a request to /ui/api/x: only what begins with the id of a live view, over SMALL only on a view that can post
+/// (`full`), and LARGE_AT_ONCE of these. The rest is read and dropped for a moment (REFUSED), so that its sender gets to
+/// the answer, and then ended: there are only so many connections. The permit goes on until the request is done with. Err:
+/// the answer.
 async fn take_body(s: &AppState, body: Body, full: bool) -> Result<(Vec<u8>, Option<OwnedSemaphorePermit>), ApiError> {
     let (mut out, mut n, mut permit, mut refused) = (Vec::new(), 0usize, None, None);
     let mut body = body.into_data_stream();
     let slow = || ApiError::new(408, "the request came too slowly; send it again");
-    let until = tokio::time::Instant::now() + WHOLE;
+    let (began, mut known, mut until) = (tokio::time::Instant::now(), false, tokio::time::Instant::now() + FIRST);
     loop {
-        let next = tokio::time::timeout_at(until.min(tokio::time::Instant::now() + PAUSE), body.next()).await.map_err(|_| slow())?;
+        let next = match tokio::time::timeout_at(until.min(tokio::time::Instant::now() + PAUSE), body.next()).await {
+            Ok(next) => next,
+            Err(_) => return Err(refused.unwrap_or_else(slow)),
+        };
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|_| ApiError::new(400, "the request was cut off"))?;
         n += chunk.len();
         if n > UI_EXCHANGE_BODY { return Err(ApiError::new(413, "the request is too large")); }
         if refused.is_some() { continue; }
-        if n > SMALL && permit.is_none() {
-            let id: Vec<u8> = out.iter().chain(&chunk).take(16).copied().collect();
-            if !full || !s.ui.knows(&id) { refused = Some(expired()); } else {
+        out.extend_from_slice(&chunk);
+        if !known && out.len() >= 16 {
+            known = s.ui.knows(&out[..16]);
+            if !known { refused = Some(expired()); }
+        }
+        if known {
+            until = began + WHOLE.min(PAUSE + Duration::from_secs((n / SLOWEST) as u64));
+            if n > SMALL && permit.is_none() {
                 permit = s.ui.large.clone().try_acquire_owned().ok();
-                if permit.is_none() {
+                if !full { refused = Some(expired()); } else if permit.is_none() {
                     refused = Some(ApiError::new(503, "this computer is taking other files from its pages just now; try again in some seconds"));
                 }
             }
-            if refused.is_some() { out = Vec::new(); continue; }
         }
-        out.extend_from_slice(&chunk);
+        if refused.is_some() { (out, permit, until) = (Vec::new(), None, tokio::time::Instant::now() + REFUSED); }
     }
     match refused { Some(e) => Err(e), None => Ok((out, permit)) }
 }
@@ -256,13 +335,20 @@ fn fresh(now: i64, t: i64) -> bool {
     now.abs_diff(t) <= FRESH_MS as u64
 }
 
-/// The sealed answer to request RID of the live view ID.
-async fn reply((id, answer): ([u8; 16], Key), rid: &str, status: u16, kind: &str, data: Bytes) -> Response {
+/// The sealed answer to request RID of the live view ID. A large one waits until there is room for it.
+async fn reply(ui: &Sessions, (id, answer): ([u8; 16], Key), rid: &str, mut status: u16, mut kind: &str, mut data: Bytes) -> Response {
+    let mut room = None;
+    if data.len() > MUCH {
+        match turn(&ui.room, framed(data.len() + 1024, MIN_ANSWER).div_ceil(PIECE)).await {
+            Ok(r) => room = Some(r),
+            Err(e) => (status, kind, data) = (e.status, "application/json", Bytes::from(json!({ "error": e.message }).to_string())),
+        }
+    }
     let head = serde_json::to_vec(&json!({ "r": rid, "s": status, "t": now_millis(), "type": kind })).unwrap();
-    let sealed = beside(head.len() + 4 + data.len(), move || {
-        seal(&answer, &id, &[&(head.len() as u32).to_be_bytes()[..], &head, &data].concat(), MIN_ANSWER)
-    }).await;
-    let mut r = Response::new(Body::from(sealed));
+    let sealed = beside(head.len() + 4 + data.len(), move || seal(&answer, &id, &[&(head.len() as u32).to_be_bytes()[..], &head, &data], MIN_ANSWER)).await;
+    let n = sealed.len();
+    let mut r = Response::new(match room { Some(room) => body_of(sealed, room, STILL), None => Body::from(sealed) });
+    r.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(n));
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
@@ -292,21 +378,22 @@ pub async fn exchange(s: AppState, body: Body, full: bool) -> Response {
         None => return expired().into_response(),
     };
     if taken {
-        return reply((id, answer), &rid, 409, "application/json", Bytes::from_static(br#"{"error":"stale or repeated request"}"#)).await;
+        return reply(&s.ui, (id, answer), &rid, 409, "application/json", Bytes::from_static(br#"{"error":"stale or repeated request"}"#)).await;
     }
     let inner = match posts {
         None => axum::http::Request::get(&path).body(Body::empty()),
         Some(b) => axum::http::Request::post(&path).header(header::CONTENT_TYPE, "application/json").body(Body::from(b)),
     };
-    let Ok(mut inner) = inner else { return reply((id, answer), &rid, 400, "application/json", Bytes::from_static(br#"{"error":"bad path"}"#)).await };
+    let Ok(mut inner) = inner else { return reply(&s.ui, (id, answer), &rid, 400, "application/json", Bytes::from_static(br#"{"error":"bad path"}"#)).await };
     inner.extensions_mut().insert(auth);
-    let Ok(res) = tower::ServiceExt::oneshot(data_routes(s.clone(), full), inner).await;
+    let Ok(mut res) = tower::ServiceExt::oneshot(data_routes(s.clone(), full), inner).await;
+    let _place = res.extensions_mut().remove::<Arc<OwnedSemaphorePermit>>();
     let status = res.status().as_u16();
     let kind = res.headers().get("x-file-type").or_else(|| res.headers().get(header::CONTENT_TYPE))
         .and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
     match axum::body::to_bytes(res.into_body(), crate::node::MAX_FILE + (1 << 20)).await {
-        Ok(data) => reply((id, answer), &rid, status, &kind, data).await,
-        Err(_) => reply((id, answer), &rid, 500, "application/json", Bytes::from_static(br#"{"error":"answer too large"}"#)).await,
+        Ok(data) => reply(&s.ui, (id, answer), &rid, status, &kind, data).await,
+        Err(_) => reply(&s.ui, (id, answer), &rid, 500, "application/json", Bytes::from_static(br#"{"error":"answer too large"}"#)).await,
     }
 }
 
@@ -512,12 +599,16 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
 
 /// GET /ui/api/files/{id}: an attachment. With ?open=1 somebody opens it: it is fetched if it waited for that, and stays when
 /// its writer is put out. Without, the page only shows what is here.
-async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Path(id): axum::extract::Path<String>, RawQuery(raw): RawQuery)
+async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Path(id): axum::extract::Path<String>, RawQuery(raw): RawQuery, may: bool)
     -> Result<Response, ApiError> {
     if !currents_core::envelope::is_id(&id) {
         return Err(ApiError::new(404, "no such file"));
     }
-    let opens = params(&raw).get("open").is_some_and(|v| v == "1");
+    let opens = may && params(&raw).get("open").is_some_and(|v| v == "1");
+    // One that is to come first is waited for without a place.
+    let wanted = id.clone();
+    let here = !opens || blocking(&s.node, move |n| Ok(n.store.holds_blob(&wanted)?)).await?;
+    let place = if here { Some(s.ui.place().await?) } else { None };
     let (f, bytes) = blocking(&s.node, move |n| if opens { n.open_file(&id, &who) } else { n.download(&id, &who) }).await?;
     // Served only to the page's fetch (blob URLs), never rendered as a document.
     let mut r = (axum::http::StatusCode::OK, bytes).into_response();
@@ -529,6 +620,7 @@ async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Pat
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(place) = place { r.extensions_mut().insert(Arc::new(place)); }  // until it is sealed (`exchange`)
     Ok(r)
 }
 
@@ -607,7 +699,7 @@ pub(crate) mod client {
     pub fn seal_request(k: &str, t: i64, rid: &str, path: &str, body: Option<serde_json::Value>) -> Vec<u8> {
         let (id, request, _) = derive(&currents_core::b64u_decode(k).unwrap());
         let req = json!({ "t": t, "r": rid, "p": path, "b": body });
-        [&id[..], &seal(&request, &id, &serde_json::to_vec(&req).unwrap(), 1024)].concat()
+        [&id[..], &seal(&request, &id, &[&serde_json::to_vec(&req).unwrap()], 1024)].concat()
     }
 
     pub fn open_answer(k: &str, sealed: &[u8]) -> Option<(serde_json::Value, Vec<u8>)> {
@@ -631,9 +723,9 @@ mod tests {
 
     #[test]
     fn sealed_frames_pad_to_a_power_of_two_and_open_only_under_their_key_and_id() {
-        assert_eq!(frame(b"", 1024).len(), 1024);
-        assert_eq!(frame(&[7u8; 1021], 1024).len(), 2048);
-        assert_eq!(unframe(&frame(b"hello", 64)), Some(&b"hello"[..]));
+        assert_eq!(frame(vec![], &[], 1024).len(), 1024);
+        assert_eq!(frame(vec![], &[&[7u8; 1021]], 1024).len(), 2048);
+        assert_eq!(unframe(&frame(vec![], &[b"hel", b"lo"], 64)), Some(&b"hello"[..]));
         assert_eq!(unframe(&[0, 0, 0, 9, 1, 2]), None);
         let (id, request, answer) = derive(&[0u8; 32]);
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -641,7 +733,7 @@ mod tests {
         assert_eq!(hex(&request[..]), "00942cc7720cfffe9cf78eb7d5b20ba1e39753376a758354978ddc060f10a1f4");
         assert_eq!(hex(&answer[..]), "24fb42f256694cf97ab6e80d5b74a5b352790e57b1848eabae4d6cf0366aa92e");
         let (other_id, _, other) = derive(b"another key");
-        let sealed = seal(&answer, &id, b"mail text", MIN_ANSWER);
+        let sealed = seal(&answer, &id, &[b"mail text"], MIN_ANSWER);
         assert_eq!(sealed.len(), 12 + MIN_ANSWER + 16);
         assert!(!sealed.windows(9).any(|w| w == b"mail text"));
         assert_eq!(open(&answer, &id, &sealed).as_deref(), Some(&b"mail text"[..]));
@@ -723,12 +815,71 @@ mod tests {
         let (id, request, answer) = derive(&currents_core::b64u_decode(&key).unwrap());
         let data = currents_core::b64u(&vec![7u8; 8 * MUCH]);
         let ask = serde_json::json!({ "r": "0123456789abcdef", "t": currents_core::now_millis(), "p": "/ui/api/files", "b": { "name": "a.txt", "type": "text/plain", "data": data } });
-        let sealed = tokio::task::spawn_blocking(move || seal(&request, &id, ask.to_string().as_bytes(), MIN_ANSWER)).await.unwrap();
+        let sealed = tokio::task::spawn_blocking(move || seal(&request, &id, &[ask.to_string().as_bytes()], MIN_ANSWER)).await.unwrap();
         let r = exchange(s, Body::from([&id[..], &sealed].concat()), true).await;
         assert_eq!(r.status(), 200);
         let bytes = axum::body::to_bytes(r.into_body(), 1 << 24).await.unwrap();
         let plain = open(&answer, &id, &bytes).unwrap();
         assert!(String::from_utf8_lossy(&plain).contains("\"s\":201"), "{}", String::from_utf8_lossy(&plain));
+    }
+
+    /// However many views one agent opens, everybody else's stay.
+    #[test]
+    fn no_agent_pushes_out_the_views_of_another() {
+        use super::{Caller, Sessions, MAX_SESSIONS, SESSIONS_EACH};
+        let ui = Sessions::default();
+        let who = |n: &str, exp: i64| Caller { key: format!("key of {n}"), name: n.into(), sub: format!("agent:{n}"), exp_ms: currents_core::now_millis() + exp };
+        let id = |k: &str| derive(&currents_core::b64u_decode(k).unwrap()).0;
+        let bob = id(&ui.open(who("bob", 3_600_000), true).0);  // of all of them it ends first
+        let eves: Vec<_> = (0..300).map(|i| id(&ui.open(who("eve", 4_000_000 + i), true).0)).collect();
+        assert!(ui.knows(&bob) && ui.count() == 1 + SESSIONS_EACH);
+        assert!(!ui.knows(&eves[0]) && ui.knows(&eves[299]), "eve's own oldest make room");
+        for i in 0..MAX_SESSIONS { ui.open(who(&format!("guest{}", i / 20), 5_000_000), false); }
+        assert!(ui.knows(&bob) && ui.count() == MAX_SESSIONS, "{}", ui.count());
+    }
+
+    /// Whoever sends without a live view's id is answered at once and holds no connection; with one, a slow line will do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_sender_holds_a_place_only_with_a_live_view() {
+        use super::{take_body, AppState, Body, Bytes, Caller, Duration, Instant};
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let s = AppState { node: std::sync::Arc::new(node), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
+        let id = derive(&currents_core::b64u_decode(&s.ui.open(who, true).0).unwrap()).0;
+        // FIRST, and then PIECES of N bytes, one each 100 ms.
+        let slowly = |first: Vec<u8>, pieces: usize, n: usize| Body::from_stream(futures::stream::unfold((Some(first), pieces), move |(first, left)| async move {
+            if let Some(f) = first { return Some((Ok::<_, std::io::Error>(Bytes::from(f)), (None, left))); }
+            if left == 0 { return None; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Some((Ok(Bytes::from(vec![0; n])), (None, left - 1)))
+        }));
+        let t = Instant::now();
+        let e = take_body(&s, slowly(vec![7; 16], 10_000, 1), true).await.err().unwrap();
+        assert!(e.status == 401 && t.elapsed() < Duration::from_secs(8), "{} after {:?}", e.status, t.elapsed());
+        let t = Instant::now();
+        let e = take_body(&s, slowly(vec![7; 3], 10_000, 0), true).await.err().unwrap();
+        assert!(e.status == 408 && t.elapsed() < Duration::from_secs(15), "{} after {:?}", e.status, t.elapsed());
+        // 20 kB a second for 20 seconds, longer than any pause may be; and a trickle under a live view, which ends.
+        let (got, _) = take_body(&s, slowly(id.to_vec(), 200, 2_000), true).await.map_err(|e| e.message).unwrap();
+        assert_eq!(got.len(), 16 + 400_000);
+        let t = Instant::now();
+        let e = take_body(&s, slowly(id.to_vec(), 10_000, 1), true).await.err().unwrap();
+        assert!(e.status == 408 && t.elapsed() < Duration::from_secs(25), "{} after {:?}", e.status, t.elapsed());
+    }
+
+    /// An answer that nobody takes gives its room back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_nobody_takes_is_dropped() {
+        use super::{body_of, turn, Duration, Semaphore};
+        let room = std::sync::Arc::new(Semaphore::new(4));
+        let body = body_of(vec![1; 200_000], turn(&room, 4).await.map_err(|e| e.message).unwrap(), Duration::from_millis(400));
+        assert_eq!(room.available_permits(), 0);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(room.available_permits(), 4);
+        assert!(axum::body::to_bytes(body, 1 << 20).await.is_err(), "and its reader hears that it broke off");
+        let body = body_of(vec![1; 200_000], turn(&room, 4).await.map_err(|e| e.message).unwrap(), Duration::from_secs(60));
+        assert_eq!(axum::body::to_bytes(body, 1 << 20).await.unwrap().len(), 200_000);
+        assert_eq!(room.available_permits(), 4);
     }
 
     #[test]

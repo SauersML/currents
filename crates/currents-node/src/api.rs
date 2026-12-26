@@ -1309,12 +1309,14 @@ mod tests {
         let state = AppState { node: node.clone(), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
         let (key, _) = state.ui.open(who, false);
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
+        let (l, only_reads) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let (addr, tunnel) = (l.local_addr().unwrap(), only_reads.local_addr().unwrap());
+        tokio::spawn(serve(only_reads, ui_router(state.clone()), 8, std::future::pending()));
         tokio::spawn(serve(l, router(state), 8, std::future::pending()));
         let (look, click) = (format!("/ui/api/files/{id}"), format!("/ui/api/files/{id}?open=1"));
         assert_eq!(sealed(addr, &key, &look, None).await.0, 404);
-        assert!(node.store.on_demand(&id).unwrap(), "a look fetches nothing");
+        assert_eq!(sealed(tunnel, &key, &click, None).await.0, 404);
+        assert!(node.store.on_demand(&id).unwrap(), "a look fetches nothing, and nothing does through ui_listen");
         let (n, i) = (node.clone(), id.clone());
         let comes = tokio::task::spawn_blocking(move || {
             let began = std::time::Instant::now();
@@ -1328,6 +1330,7 @@ mod tests {
         node.store.conn().execute("INSERT OR REPLACE INTO guard_blobs (id, node, size, opened) VALUES (?, ?, 5, 0)", [&id, &guest]).unwrap();
         let opened = || node.store.conn().query_row("SELECT opened FROM guard_blobs WHERE id = ?", [&id], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!((sealed(addr, &key, &look, None).await.0, opened()), (200, 0));
+        assert_eq!((sealed(tunnel, &key, &click, None).await.0, opened()), (200, 0));
         assert_eq!((sealed(addr, &key, &click, None).await.0, opened()), (200, 1));
     }
 

@@ -21,9 +21,8 @@ pub const MAX_OBJECTS_PER_AID: i64 = if cfg!(test) { 24 } else { 1024 };
 /// Distinct rotations kept after one event: two already prove a fork. Also the events that one witness signs at one sn for
 /// one kind, so the recoveries kept there are at most two for each witness.
 const MAX_CANDIDATES: usize = 2;
-/// A kill that lowers the cutoff by less than this is a small step, and so many of them are taken in an hour for one key.
-const KILL_STEP_MS: u64 = 60_000;
-const SMALL_KILLS: usize = 20;
+/// How many kills that lower the cutoff of an earlier one are taken in an hour for one key.
+const LOWER_KILLS: usize = 20;
 /// How many events after the one a log stands on are kept while they wait for receipts.
 const MAX_AHEAD: u32 = 4;
 /// Most objects (and bytes) one sync answer carries.
@@ -377,12 +376,13 @@ impl Node {
                 ensure!(e.sn == k.sn && k.verify(e.key()), "the kill is not signed by the key its event set");
                 // The lowest cutoff wins: a kill is kept only if it lowers it, in the place of the one before it. Also where
                 // that one is dated ahead and counts here as of now: older nodes get the new one from here.
-                // How many an hour is limited; one that is not taken now comes again with a later sync.
+                // How many an hour is limited, but for the one that says now after one dated ahead: the agent's own, whose clock may
+                // be a little ahead of this one. One that is not taken now comes again with a later sync.
                 if let Some(least) = log.kills.iter().filter(|h| h.digest == k.digest).map(|h| h.cutoff).min() {
                     if least <= k.cutoff { return Ok(false) }
-                    let ahead = |cutoff: u64| cutoff > now.max(0) as u64;
-                    let small = if ahead(least) { ahead(k.cutoff) } else { least - k.cutoff < KILL_STEP_MS };
-                    if small && self.rate(&b64u(&k.digest), "small step of a kill", SMALL_KILLS).is_err() { return Ok(false) }
+                    let ahead = |cutoff: u64| cutoff > (now + currents_core::cert::CERTIFY_SKEW_MS).max(0) as u64;
+                    let says_now = ahead(least) && !ahead(k.cutoff);
+                    if !says_now && self.rate(&b64u(&k.digest), "lower kill", LOWER_KILLS).is_err() { return Ok(false) }
                 }
                 o
             }
@@ -1348,8 +1348,8 @@ mod tests {
         let k1p = KeyPair::ed25519(k1.clone());
         let t = now();
         let kept = (0..100u64).filter(|i| node.take_kel(&Kill::sign(&k1p, &rot, t + i, t - i).unwrap().encode(), true).unwrap()).count();
-        assert_eq!((kept, node.store.kel_log(&icp.aid).unwrap().kills.len()), (1 + SMALL_KILLS, 1));
-        assert!(node.take_kel(&Kill::sign(&k1p, &rot, t, t - KILL_STEP_MS - 100).unwrap().encode(), true).unwrap(), "one that says much earlier is taken at once");
+        assert_eq!((kept, node.store.kel_log(&icp.aid).unwrap().kills.len()), (1 + LOWER_KILLS, 1));
+        assert!(!node.take_kel(&Kill::sign(&k1p, &rot, t, t - 3_600_000).unwrap().encode(), true).unwrap(), "nor one that says much earlier, in the same hour");
         assert!(!node.take_kel(&Kill::sign(&k1p, &rot, t + 200, t + 100).unwrap().encode(), true).unwrap());
         // The agent's rotation key still rotates: the log is not full.
         let (k2, r3) = (Seed::generate(), Seed::generate());
@@ -1720,5 +1720,21 @@ mod tests {
         crate::exchange::exchange(&mac, "h.bob", "dana", &file).unwrap();
         let a = mac.agents().into_iter().find(|a| a.name == "dana").unwrap();
         assert_eq!((a.key, a.homes), (k1.public(), vec![pod.me()]));
+    }
+
+    /// However many kills dated ahead came before, the agent's own is taken, also where its clock is a little ahead of this
+    /// node's. After it, so many an hour are taken, however far apart their times are.
+    #[test]
+    fn the_agents_own_kill_is_taken_and_not_endlessly_many_after_it() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let key = KeyPair::ed25519(alice.clone());
+        let take = |cutoff: u64| node.take_kel(&Kill::sign(&key, &icp, now(), cutoff).unwrap().encode(), true).unwrap();
+        let far = 4_070_908_800_000u64;
+        assert_eq!((0..40).filter(|i| take(far - i)).count(), 1 + 20);
+        let t = now() + 60_000;
+        assert!(take(t), "says now, by a clock that is a minute ahead");
+        assert!((1..=40).filter(|i| take(t - i * 60_001)).count() <= 20);
     }
 }

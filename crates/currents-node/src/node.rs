@@ -959,7 +959,7 @@ impl Node {
         self.seed.public()
     }
 
-    /// Whether this node lets no other node in and has asked none to come, or not taken that back within the last hour: all its
+    /// Whether this node lets no other node in and has asked none to come, or not taken that back within the last 15 minutes: all its
     /// agents are on this computer.
     pub fn is_alone(&self) -> Result<bool> {
         let me = self.me();

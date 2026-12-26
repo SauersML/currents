@@ -4386,11 +4386,11 @@ def check_joined(info, net, ident, book):
     if net["joined"] or net["directly"] + net["relayed"]:
         return "good", "yes", None
     if net["relay"] == "unreachable" and ephemeral():
-        return "unknown", "no contact yet. If the reply was accepted, exchange keys by file", "currents exchange NAME"
+        return "unknown", "no contact yet, and the trouble is on this side. If the reply was accepted, exchange keys by file", "currents exchange NAME"
     if net["relay"] == "unreachable" or net["network"] == "down":  # nobody can be reached from here: that says nothing of the other one
-        return "wrong", "not yet, and the trouble is on this side: see the next line. Your invite is still good until it expires. When that is solved", JOIN_AGAIN
-    return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. Your invite is still good "
-            "until it expires. When that computer is on", JOIN_AGAIN)
+        return "wrong", "not yet, and the trouble is on this side: see the next line. This hasn't used up your invite. When that is solved", JOIN_AGAIN
+    return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. This hasn't used up your invite, "
+            "but only that computer knows whether it still counts. When it is on", JOIN_AGAIN)
 
 
 def check_reach(info, net, web, newest=True):
@@ -4412,14 +4412,15 @@ def check_reach(info, net, web, newest=True):
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":
         if ephemeral():
-            return "wrong", "the relays are unreachable. Exchange keys and private text by file", "currents exchange NAME"
+            return "wrong", ("nothing on the internet can be reached from here" if not web else "web pages can be reached, but no relay" if newest
+                             else "something answers here, but no relay can be reached") + ". Exchange keys and private text by file", "currents exchange NAME"
         return "wrong", (
             "nothing on the internet can be reached from here. Connect this computer. If web pages do open in your browser, this network wants "
             "a web proxy: set HTTPS_PROXY to its address, then join again" if not web else
             "something in this network answers in place of the web page that was asked for. In a hotel or a train, open any web page and log in "
             "first. In a company it may be opening what passes through: try another network" if not newest else
             "web pages can be reached, but no relay, the servers through which computers find each other. Your network blocks them, or they are "
-            "off just now. Try another network, such as your phone's; if it's the same there, wait") + ". Then look again", "currents check"
+            "off just now. Try another network, such as your phone's, or exchange letters by file: currents exchange NAME") + ". Then look again", "currents check"
     says = ("your network is fine, but " if net["relay"] == "connected" else "") + (
         "none of the computers you let in answers" if net["invited"] else "%s %s answer" % (who, "doesn't" if tried == 1 else "don't")) + (
         "; probably off" if net["relay"] == "connected" else "; it's off, or one of the two networks blocks the way") + (
@@ -4774,11 +4775,11 @@ def cmd_join(a):
             why = "the connection failed"
         if why == "the network is not up":  # a node before 0.5.6; later ones refuse, with the reason
             raise Fail("the network of this computer did not open, so nobody was asked. Its node.log says why; another program may have "
-                       "its UDP port. Your invite is still good: run the same command again when that is solved")
+                       "its UDP port. This hasn't used up your invite: run the same command again when that is solved")
         if out["unreachable"] == NO_RELAY:
             # Whoever invited is not to blame. The reply line is printed all the same: it helps two computers with a direct way.
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now, and that is no sign that it is off: "
-                             "%s. Your invite is still good. On another network, run the same command again. Where web pages open only "
+                             "%s. This hasn't used up your invite. On another network, run the same command again. Where web pages open only "
                              "through a web proxy, set HTTPS_PROXY to its address first. What is in the way: currents check. To set up trust for "
                              "a direct connection or file exchange, send them the line below and have them run: currents accept REPLY\n"
                              % no_relay_said())

@@ -16,7 +16,7 @@ that a [relay](join.md#who-can-read-what) passes on what stays sealed. Which of 
 | Only a web proxy leads out | works, see below | relay |
 | A company that opens every connection with a certificate of its own | works if your computer knows that certificate | relay |
 | A hotel or a train before you have logged in | not before the login | |
-| A network that blocks the relays | no; take another network, such as your phone's | |
+| A network that blocks the relays | no; take another network, such as your phone's, or [exchange letters by file](exchange.md) | by file |
 
 Not tried yet: mobile networks that have only IPv6.
 

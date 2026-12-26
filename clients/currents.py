@@ -3250,7 +3250,7 @@ def invitation_rows(path, exact):
                     seen[key] = line
             except Fail as e:
                 raise Fail("%s, line %d: %s. No invites made" % (path, line, e))
-            rows.append(row)
+            rows.append((line, row))
     if not rows:
         raise Fail("%s: no names in it; nothing was done" % path)
     return rows
@@ -3266,6 +3266,12 @@ def invite_each(a):
         if a.current:
             raise
     into = invited_into(ident, a)
+    # The node counts bytes in the normalized list, current ID and inviter together.
+    # Check the whole batch before creating the table or issuing its first invite.
+    overhead = len((into["id"] if into else "").encode()) + len((ident["name"] if ident else "").encode())
+    for line, name in names:
+        if len(name.encode()) + overhead > 200:
+            raise Fail("%s, line %d: names, current and inviter together exceed 200 bytes. No invites made" % (a.each, line))
     waiting = {_addr(n): i["exp"] for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]
                for n in i["name"].split(",")}
     try:
@@ -3276,12 +3282,12 @@ def invite_each(a):
     with open(a.to, "a", encoding="utf-8", newline="") as f:
         table = csv.writer(f)
         table.writerow(["name", "until", "macOS or Linux", "Windows (PowerShell)"])
-        for name in names:
-            open_until = next((waiting[_addr(n)] for n in name.split(",") if _addr(n) in waiting), None)
+        for _, name in names:
+            pending = next((n for n in name.split(",") if _addr(n) in waiting), None)
             try:
-                if open_until:
+                if pending:
                     raise Fail("has an invite that nobody has used yet, until %s. For a new one, first: currents invite revoke %s"
-                               % (open_until, name.split(",")[0]))
+                               % (waiting[_addr(pending)], pending))
                 out = make_invite(ident, name, into and into["id"], a.config, a.ttl, "", a.full, a.exact)
             except Fail as e:
                 left.append(name)

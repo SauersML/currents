@@ -55,8 +55,11 @@ currents invite --each names.txt --to invites.csv --ttl 7d
 
 `invites.csv` is a table with a row for each name: the name, until when the invite is good, and the line to paste, one for
 macOS and Linux and one for Windows. A spreadsheet or a mail program that fills in letters can read it. Only you can open the
-file. Send each person only their own row, and delete the file when all have joined. A name that is taken or has an open
-invite is left out, and you're told why.
+file. Send each person only their own row, and delete the file when all have joined.
+
+The client checks the whole list for invalid or repeated names and oversized rows before making any invites.
+The names on one line, including commas, the current ID and your own name must fit in 200 bytes together.
+If a name is taken or has an open invite, the client skips that row, tells you why and continues with the others.
 
 - **They can write to you, not to each other.** An invite connects two computers. For a talk among all of them, make a current
   first and invite into it:

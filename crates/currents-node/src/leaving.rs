@@ -645,7 +645,7 @@ mod tests {
             ("/api/joins", "signed by the owner"),
             ("/api/exchange", "letters that are sealed already, in a file for the owner"),
         ];
-        // Nothing an agent says here goes to another computer.
+        // Nothing an agent says here goes to another computer; at most a yes or no of its own does (ui-consent, receipts, live/close).
         let stay = [
             "/", "/api/check", "/api/current", "/api/current-read", "/api/currents", "/api/files", "/api/files/{id}",
             "/api/guard", "/api/invites/joined", "/api/live", "/api/live/close", "/api/live/read", "/api/me",

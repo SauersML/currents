@@ -5042,11 +5042,12 @@ def new_in(ident):
         return {}
 
 
-def stands_in(m, thread):
-    # Whether M is shown in the current or thread with this id. A letter that only bears a current's name is no post of it and
-    # stands beside it, under "mail:" and the name (the node's shown_in).
+def stands_in(m, rows):
+    # The id, among ROWS, of the current or thread that M is shown in. A letter that only bears a current's name is no post of it
+    # and stands beside it, under "mail:" and the name (the node's shown_in).
     t = named_current(m) or m.get("thread")
-    return thread == t or (not named_current(m) and thread == "mail:%s" % t)
+    beside = "mail:%s" % t
+    return beside if not named_current(m) and beside in rows else t
 
 
 def mark_shown(ident, msgs):
@@ -5055,8 +5056,9 @@ def mark_shown(ident, msgs):
     if all(_addr(m["from"]) == _addr(ident["name"]) for m in msgs):
         return new_in(ident)
     left = new_in(ident)
+    at = {m["seq"]: stands_in(m, left) for m in msgs}
     for current, r in list(left.items()):
-        here = [m["seq"] for m in msgs if stands_in(m, current)]
+        here = [seq for seq, where in at.items() if where == current]
         new = [m for m in msgs if m["seq"] in here and m["seq"] > r.get("read_upto", m["seq"]) and not is_event(m) and _addr(m["from"]) != _addr(ident["name"])]
         if new and len(new) >= r["unread"]:
             mark_read(ident, current, max(here))

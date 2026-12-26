@@ -3793,6 +3793,34 @@ def our_line_is_judged():
     print("ok: a turn with our line counts only if agy says that it ran in this conversation")
 
 
+def args_that_clash():
+    """Arguments for agy that a push gives itself are refused by notify attach, with the reason, and left out of a push to a
+    session that was attached with them before."""
+    im = load()
+
+    def attach(*args):
+        try:
+            im.cmd_notify_attach(types.SimpleNamespace(harness="antigravity", id=push.target["id"], args=list(args), queue=False, codex=None, as_="t.nobody"))
+        except im.Fail as e:
+            return str(e)
+    with fake_agy(im) as push:
+        im.program_on_path = lambda name, **k: AGY
+        im.load_identity = lambda name: (_ for _ in ()).throw(im.Fail("as far as the name"))
+        for clash in (["-p", "x"], ["--print", "x"], ["--prompt=x"], ["-i", "x"], ["--prompt-interactive", "x"], ["--"], ["--input-format", "text"],
+                      ["--output-format=json"], ["-output-format", "json"], ["--p=x\ny"], ["--conversation", "another"], ["-c"], ["--continue"]):
+            said = attach("--mode", "plan", *clash)
+            assert said.startswith("leave out " + clash[0]) and "itself" in said, (clash, said)
+            push.target["args"] = ["--mode", "plan"] + clash + ["--model=m"]
+            for plain in (False, True):
+                got, runs = push(AGY, "hello", plain=plain)
+                assert got is True and runs[0]["argv"][2:5] == ["--mode", "plan", "--model=m"], (clash, runs)
+                assert runs[0]["argv"][5:] == STREAM if not plain else runs[0]["argv"][5] == "-p" and len(runs[0]["argv"]) == 9, (clash, runs)
+        for fine in ([], ["--print-timeout", "5m"], ["--model=m", "--dangerously-skip-permissions"], ["--mode", "plan"]):
+            assert attach(*fine) == "as far as the name", fine
+            assert im.agy_args(fine) == (fine, []), fine
+    print("ok: arguments that clash with a push are refused by notify attach and not used")
+
+
 def agy_only_from_path():
     """The agy that is started is the one in a folder of PATH: never one that lies in the current folder."""
     im, end = load(), ".exe" if os.name == "nt" else ""
@@ -4041,6 +4069,7 @@ if __name__ == "__main__":
     agy_through_cmd()
     agy_by_stdin()
     our_line_is_judged()
+    args_that_clash()
     agy_only_from_path()
     agy_presence_lock()
     words_for_cmd()

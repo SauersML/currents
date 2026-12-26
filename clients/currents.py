@@ -8635,6 +8635,23 @@ def program_on_path(name, path=None, windows=os.name == "nt"):
     return None
 
 
+def agy_args(args):
+    # The arguments given to `notify attach` without those that clash with a push, and those: it gives agy the prompt, the format
+    # and the conversation itself. Refused by attach; a session attached before goes on without them.
+    keep, clash, args = [], [], list(args or [])
+    while args:
+        word = args.pop(0)
+        m = re.fullmatch(r"--?(?:(p|print|prompt|i|prompt-interactive|input-format|output-format|conversation|resume|r)|c|continue)(=.*)?", word, re.S)
+        if m or word == "--":
+            clash.append(word)
+            if m and m.group(1) and not m.group(2):
+                clash += args[:1]  # its value
+                args = args[1:]
+        else:
+            keep.append(word)
+    return keep, clash
+
+
 def push_wake(ident, msgs, target):
     # The fixed line for a program that may not get a sender's words as an argument, None for the others. agy needs it when it
     # can't take the text on its stdin (antigravity_push).
@@ -8732,7 +8749,8 @@ def antigravity_push(target, text, wake=None):
     agy = program_on_path("agy")
     if not agy:
         raise Fail("agy is not on PATH")
-    argv, line, version = [agy, "--conversation", target["id"]] + target.get("args", []), None, agy_version(agy)
+    args = agy_args(target.get("args"))[0]
+    argv, line, version = [agy, "--conversation", target["id"]] + args, None, agy_version(agy)
     says = ["--output-format", "stream-json"]  # its events say how the turn went: since 1.1.8, by its changelog
     if text is not None and not through_cmd(agy) and version and version >= (1, 1, 15):
         argv += ["--input-format", "stream-json"] + says
@@ -8742,7 +8760,7 @@ def antigravity_push(target, text, wake=None):
         # some of them. So our line, without a word of a sender.
         if not wake or not re.fullmatch(r"[A-Za-z0-9_ .:/\\=,+~;\[\]-]+" if through_cmd(agy) else r"[\w .:/\\=,+~;\[\]-]+", wake):
             raise Fail("refusing to give the text of mail to %s as an argument" % agy)
-        for_cmd(agy, target)
+        for_cmd(agy, dict(target, args=args))
         if version and version < (1, 1, 8):
             says = []
         argv += ["-p", wake] + says
@@ -8790,6 +8808,8 @@ def cmd_notify_attach(a):
         a.codex = os.path.expanduser(a.codex)
         codex_program({"codex": a.codex})
     if a.harness == "antigravity":
+        if agy_args(a.args)[1]:
+            raise Fail("leave out %s: each push gives agy the prompt, the format and the conversation itself" % " ".join(agy_args(a.args)[1]))
         for_cmd(program_on_path("agy"), {"id": a.id, "args": a.args})  # said now, not only in notify.log
     ident = load_identity(a.as_)
     name = ident["name"]

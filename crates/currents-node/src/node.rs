@@ -6543,7 +6543,9 @@ pub(crate) mod tests {
         let (mac, _pod, _ops, bob) = sealed_net();
         mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "from before"})).unwrap();
         mac.store.conn().execute("DELETE FROM settings WHERE k = 'receipts_since'", []).unwrap();
-        let again = Store::open(std::path::Path::new(mac.store.conn().path().unwrap())).unwrap();
+        let path = std::path::PathBuf::from(mac.store.conn().path().unwrap());
+        drop(mac);
+        let again = Store::open(&path).unwrap();
         assert!(again.receipts_since().unwrap() > 0);
     }
 

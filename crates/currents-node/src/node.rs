@@ -7617,7 +7617,7 @@ pub(crate) mod tests {
     #[test]
     fn a_wrong_grant_of_an_older_store_leaves_no_reader() {
         for right in [false, true] {
-            let (mac, pod, _bob, id) = letter_beside();
+            let (mac, mut pod, _bob, id) = letter_beside();
             assert_eq!(offer(&mac, &pod, ""), 0);
             let own = mac.store.content_key(&id).unwrap().unwrap();
             let key = |name: &str| fmt_key(&pod.held().into_iter().find(|h| h.0 == name).unwrap().1.public());
@@ -7627,7 +7627,10 @@ pub(crate) mod tests {
             }
             pod.store.add_readers(&id, &["dana.lab".into()]).unwrap();
             pod.store.conn().execute("DELETE FROM settings WHERE k = 'grants_sorted'", []).unwrap();
-            pod.look_at_old_grants();
+            let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+            let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
+            drop(pod);
+            pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
             assert!(reads(&pod, "dana", &id) && reads(&pod, "dana.lab", &id) == right);
             assert_eq!(pod.store.row_of(&id).unwrap().unwrap().readers.unwrap(), if right { ",dana,dana.lab,h.bob," } else { ",dana,h.bob," });
         }
@@ -7640,12 +7643,19 @@ pub(crate) mod tests {
         assert_eq!(offer(&mac, &pod, ""), 0);
         let (own, lab) = (mac.store.content_key(&id).unwrap().unwrap(), fmt_key(&pod.held().into_iter().find(|h| h.0 == "dana.lab").unwrap().1.public()));
         pod.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', 'h.bob/plan')", [&id, &lab, &currents_core::b64u(&own)]).unwrap();
+        pod.store.add_readers(&id, &["dana.lab".into()]).unwrap();
         pod.store.conn().execute_batch("DELETE FROM settings WHERE k = 'grants_sorted';
             CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k = 'grants_sorted' BEGIN SELECT RAISE(ABORT, 'no room'); END").unwrap();
         let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
         let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
         drop(pod);
         pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+        // Neither does a list show the beginning of it, or count it.
+        let seed = pod.held().into_iter().find(|h| h.0 == "dana.lab").unwrap().1;
+        let who = pod.verify(&token(&seed, "dana.lab", &pod)).unwrap();
+        let listed = |n: &Node| n.store.thread_rows(&who, 10).unwrap().len() + n.store.current_rows(&who, 10).unwrap().len()
+            + n.store.unread_posts(&who, "h.bob/plan").unwrap() as usize;
+        assert_eq!(listed(&pod), 0);
         let sealed = |n: &Node| n.store.row_of(&id).unwrap().unwrap().wrapped_to.contains(&lab);
         assert!(pod.store.granted_keys(&id).unwrap().is_empty() && !sealed(&pod));
         pod.look_at_old_grants();
@@ -7653,6 +7663,7 @@ pub(crate) mod tests {
         pod.store.conn().execute_batch("DROP TRIGGER no_room").unwrap();
         pod.look_at_old_grants();
         assert!(pod.store.granted_keys(&id).unwrap() == [lab.clone()] && sealed(&pod));
+        assert_eq!(listed(&pod), 3);
     }
 
     /// The creator's clock was ahead when it made the current, or when it added somebody, and is right again; its node was

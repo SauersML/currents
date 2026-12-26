@@ -408,7 +408,8 @@ class Host:
                 self.poke(signal.SIGKILL)
                 while self.alive():
                     time.sleep(.05)
-            return ended
+            # A process is given out as ended while its last threads still hold the store.
+            return self.world.im.store_free(self.config, 15) and ended
 
     def memory(self):
         try:
@@ -923,7 +924,7 @@ class World:
     def do_rotate(self, s):
         # A new key for this agent: its log is begun, and then goes on to the next key.
         h, next_ = self.home[s["who"]], [self.home[s["who"]].file("next-%d-%d" % (s["id"], i)) for i in range(2)]
-        for words in (("incept", "--next-out", next_[0], "--no-witnesses"), ("rotate", "--rotation-key", next_[0], "--next-out", next_[1], "--no-witnesses", "--bin", h.exe())):
+        for words in (("incept", "--next-out", next_[0], "--no-witnesses", "--bin", h.exe()), ("rotate", "--rotation-key", next_[0], "--next-out", next_[1], "--no-witnesses", "--bin", h.exe())):
             rc, out = self.command(s["who"], "identity", *words)
             if rc != 0:
                 self.fall("the test itself", "identity %s of %s: %s" % (words[0], s["who"], out[-400:]))

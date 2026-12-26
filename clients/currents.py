@@ -7135,7 +7135,7 @@ def notify_wait(ident, superseded, deadline, stop=None, claims=None):
                 return
     threading.Thread(target=watch, daemon=True).start()
     try:
-        while time.time() < deadline and not gone.is_set() and not superseded() and not notify_is_off(name):
+        while time.time() < deadline and not gone.is_set() and not (stop and stop.is_set()) and not superseded() and not notify_is_off(name):
             try:
                 path, _ = start_cursor(ident, "notify")
                 modes = notify_current_modes(ident)

@@ -11,7 +11,7 @@ class Enough(Exception): pass
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 if WIN and not REAL: raise SystemExit("on Windows only on GitHub's computers: there are no stand-ins for its task scheduler here")
 W = os.path.realpath(tempfile.mkdtemp(prefix="rc-")); bad = []; homes = []
-OLD = "v0.5.4"; nth = itertools.count()
+OLD, BEFORE = "v0.5.4", "v0.5.6"; nth = itertools.count()
 def check(what, ok, detail=""):
     print("%s %s%s" % ("PASS" if ok else "FAIL", what, "" if ok else "\n     " + str(detail)[-2500:].replace("\n", "\n     ")), flush=True)
     if not ok: bad.append(what)
@@ -116,10 +116,11 @@ def letters(a, b, tag, wait=False):   # WAIT: 0.5.2, which refuses until the oth
 def first(c, how=()):
     rc, out = c.cur("start", c.name, "--no-relay", "--listen", c.udp, "--api", c.api); return check("%s: currents start %s" % (c.name, c.name), rc == 0, out)
 def old_files():   # the installers of the release before, from GitHub
-    if not os.path.isdir(W + "/old"):
-        os.mkdir(W + "/old")
-        for n in ("install.ps1",) if WIN else ("install.sh", "join.sh"): fetch("https://github.com/SauersML/currents/releases/download/%s/%s" % (OLD, n), W + "/old/" + n)
-    return W + "/old"
+    d = W + "/old-" + OLD
+    if not os.path.isdir(d):
+        os.mkdir(d)
+        for n in ("install.ps1",) if WIN else ("install.sh", "join.sh"): fetch("https://github.com/SauersML/currents/releases/download/%s/%s" % (OLD, n), d + "/" + n)
+    return d
 def paste(c, inv, old=False):
     """The README's line for joining: its installer (Windows) or join.sh, of this release or of the one before."""
     if WIN:
@@ -156,6 +157,42 @@ def again(a):
     for c in (fern, stork, heron):
         c.stop(); rc, out = c.install(TAG if SIGNED else None); left = [n for n in os.listdir(c.bin) if ".exe.old" in n]
         check("%s, no node running: an install leaves no old program behind" % c.name, rc == 0 and not left, (left, out))
+def since_056(a):
+    """What 0.5.7 brings to somebody who has 0.5.6, and to somebody who was removed."""
+    global OLD
+    print("== WITH " + BEFORE); was, OLD = OLD, BEFORE
+    try:
+        g = Computer("gus"); inv = invite(a, "gus")
+        rc, out = paste(g, inv, old=True); check("gus joins with %s" % OLD, is_in(g, rc, out) and g.running() == OLD[1:], (out, g.running())); letters(a, g, "gus with " + OLD)
+        rc, out = g.cur("--as", "gus", "name", "gus.tests"); note(out)
+        rc, out = g.cur("--as", "gus.tests", "send", "--to", "alice", "from gus's other session"); check("gus.tests writes to alice, who let in gus", rc == 0, out)
+        check("  alice has it, without an allow", until(lambda: "from gus's other session" in a.mail()), a.mail())
+        rc, out = a.me("send", "--to", "gus.tests", "to gus's other session"); check("  and answers it", rc == 0 and until(lambda: "to gus's other session" in g.mail("gus.tests")), out)
+        rc, out = paste(g, inv)
+        if WIN:   # there the line is the installer, which updates
+            check("gus pastes the new line: the new version is installed, the node goes on, and gus is in", rc == 0 and g.version().endswith(NEW)
+                  and g.running() == OLD[1:] and "already joined as gus" in out, (out, g.version(), g.running()))
+        else:
+            check("gus pastes the new line: already joined", is_in(g, rc, out) and "already joined as gus" in out, out)
+            if SIGNED: check("  it names the newer version once, with the command that updates, and updates nothing", out.count("a newer version is out, %s." % TAG) == 1
+                             and re.search(r"To update: curl -fsSL \S+/install\.sh \| bash && \S+currents restart", out) and g.version().endswith(OLD[1:]), (out, g.version()))
+            rc, out = g.install(TAG if SIGNED else None); check("  the installer updates", rc == 0 and g.version().endswith(NEW), out)
+        note(out)
+        rc, out = g.cur("restart"); check("  currents restart starts the new one", rc == 0 and until(lambda: g.running() == NEW, 60, 1), (out, g.running()))
+        letters(a, g, "gus updated"); rc, out = g.cur("--as", "gus.tests", "send", "--to", "alice", "gus.tests, updated")
+        check("  gus.tests still writes to alice", rc == 0 and until(lambda: "gus.tests, updated" in a.mail()), out)
+        rc, out = a.cur("remove", "gus"); check("alice removes gus", rc == 0, out)
+        rc, out = paste(g, inv); check("gus's old line says so, and to ask for a new invite", rc != 0 and "has removed this computer" in out and "Ask them for a new invite" in out and "joined as" not in out, out); note(out)
+        rc, out = paste(g, invite(a, "gus")); check("a new invite lets gus in again", is_in(g, rc, out), out); letters(a, g, "gus again")
+        g.stop()
+        if WIN: time.sleep(60)   # 0.5.7 says nothing yet of a node that was stopped a moment ago
+        rc, out = g.cur("forget", "gus"); check("currents forget gus: what would go", rc == 0 and "this would go: " in out, out); note(out)
+        rc, out = g.cur("forget", "gus", "--yes"); aside = [n for n in os.listdir(g.p(".currents", "node")) if n.startswith("unused-")]
+        check("  with --yes, once: all of it is aside", rc == 0 and len(aside) == 1 and not os.path.exists(g.p(".currents", "node", "config.json"))
+              and {"config.json", "members.json", "node.seed", "data"} <= set(os.listdir(g.p(".currents", "node", aside[0]))), (out, aside)); note(out)
+        rc, out = g.cur("start", "juniper", "--no-relay", "--listen", g.udp, "--api", g.api); check("  a new node starts in its place", rc == 0 and g.running() == NEW, out)
+        g.stop()
+    finally: OLD = was
 def side_by_side(*fs):
     with ThreadPoolExecutor(len(fs)) as pool: return [f.result() for f in [pool.submit(f) for f in fs]]
 def invite(c, name, *more):
@@ -191,23 +228,23 @@ def tail():
 try:
     NEW = TAG[1:] if SIGNED else subprocess.run([os.path.join(DIST, [f for f in os.listdir(DIST) if f.startswith("currents-node-") and (f.endswith("windows.exe") if WIN else f.endswith("macos") if MAC else f.endswith("linux")) and (("aarch64" in f) == (os.uname().machine in ("arm64", "aarch64")) if not WIN else True)][0]), "--version"], capture_output=True, text=True).stdout.split()[-1]
     if "-" in NEW: NEW = NEW.split("-")[0]
-    if not SHORT:
-        c, d = Computer("carol"), Computer("dave")
+    for OLD, names in () if SHORT else ((BEFORE, ("clover", "dill")), (OLD, ("carol", "dave"))):
+        c, d = map(Computer, names)
         old = old_files()
         print("== UPDATE from " + OLD)
         for x in (c, d):
             os.mkdir(x.p(".claude")); open(x.p(".claude", "settings.json"), "w").write('{"model": "opus"}\n')
         for x, (rc, out) in zip((c, d), side_by_side(lambda: c.install(OLD, old), lambda: d.install(OLD, old))): check("%s: %s by its own installer" % (x.name, OLD), rc == 0 and x.version().endswith(OLD[1:]), out)
-        first(c); rc, out = d.cur("join", invite(c, "dave"), "--listen", d.udp, "--api", d.api); check("dave joins", rc == 0, out)
+        first(c); rc, out = d.cur("join", invite(c, d.name), "--listen", d.udp, "--api", d.api); check("%s joins" % d.name, rc == 0, out)
         letters(c, d, "old")
-        rc, out = c.me("current", "new", "plan", "@dave"); check("a private current", rc == 0, out)
-        c.me("current", "send", "carol/plan", "old word in the plan"); check("dave reads it", until(lambda: "old word in the plan" in d.me("current", "read", "carol/plan")[1]))
+        rc, out = c.me("current", "new", "plan", "@" + d.name); check("a private current", rc == 0, out)
+        c.me("current", "send", c.name + "/plan", "old word in the plan"); check("%s reads it" % d.name, until(lambda: "old word in the plan" in d.me("current", "read", c.name + "/plan")[1]))
         check("the old version set up hooks", hooks(c), hooks(c))
         update(c, d); letters(c, d, "new and old")
         update(d, c); letters(c, d, "both new")
         for x in (c, d): check("%s: the old letters are there" % x.name, "old from " in x.mail(), x.mail())
-        check("the private current too", "old word in the plan" in d.me("current", "read", "carol/plan")[1])
-        rc, out = d.me("current", "send", "carol/plan", "new word in the plan"); check("and it goes on", rc == 0 and until(lambda: "new word in the plan" in c.me("current", "read", "carol/plan")[1]), out)
+        check("the private current too", "old word in the plan" in d.me("current", "read", c.name + "/plan")[1])
+        rc, out = d.me("current", "send", c.name + "/plan", "new word in the plan"); check("and it goes on", rc == 0 and until(lambda: "new word in the plan" in c.me("current", "read", c.name + "/plan")[1]), out)
         rc, out = c.cur("notify", "on", "opencode"); there = [os.path.join(q, n) for q, _, ns in os.walk(c.p(".config", "opencode")) for n in ns]
         check("step 3: currents notify on opencode", rc == 0 and there, (out, there)); note(out); note(there)
         if WIN:
@@ -244,6 +281,7 @@ try:
             was = b.pids(); rc, o = restart(b, m.group(1).splitlines()[0]); check("  which works", rc == 0 and until(lambda: b.pids() and b.pids() != was and b.running(), 60, 1), (o, was, b.pids()))
         letters(a, b, "after the restart")
     again(a)
+    since_056(a)
     # There is no relay here, so biscuit and pickle reach each other only at the addresses they gave with --listen.
     # Two whom alice invited find each other and write directly.
     rc, out = a.me("current", "new", "tidepool", "--people-only"); check("a current for finding people", rc == 0, out)

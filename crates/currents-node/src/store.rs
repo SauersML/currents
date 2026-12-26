@@ -3552,6 +3552,14 @@ impl Store {
     }
 
     /// An envelope's row, whoever may read it (the node's own bookkeeping).
+    /// The keys a letter was sealed to when it was written, without those that a later grant gave it.
+    pub fn audience_of(&self, env_id: &str) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT value FROM messages, json_each(messages.audience) WHERE env_id = ?")?;
+        let keys = st.query_map([env_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
     pub fn row_of(&self, env_id: &str) -> Result<Option<Row>> {
         row_by(&self.read(), "env_id = ?", params![MAX_TEXT, env_id])
     }

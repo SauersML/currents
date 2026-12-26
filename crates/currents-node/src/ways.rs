@@ -45,9 +45,9 @@ impl Ways {
 
     pub fn others(&self) -> bool { self.list.len() > 1 }
 
-    /// Whether the way taken now leads through a proxy.
-    pub fn proxied(&self) -> bool {
-        match self.list[self.at] { Way::Environment => environment().is_some(), Way::Straight => false, Way::Proxy(_) => true }
+    /// The proxy through which the way taken now leads.
+    pub fn proxy(&self) -> Option<Url> {
+        match &self.list[self.at] { Way::Environment => environment(), Way::Straight => None, Way::Proxy(p) => Some(p.clone()) }
     }
 
     pub fn build(&self, b: Builder) -> Builder {
@@ -84,6 +84,6 @@ mod tests {
         w.next();
         w.works();
         assert_eq!((w.at, w.patience().as_secs()), (1, 15), "the way that works stays");
-        assert!(w.proxied());
+        assert_eq!(w.proxy().unwrap().as_str(), "http://proxy.work:3128/");
     }
 }

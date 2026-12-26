@@ -3362,12 +3362,19 @@ def system_proxy():
 
 def note_proxy(config):
     # Writes the system's web proxy into the node's config, which takes it when no relay is reached without. True: it is new there.
+    # One that a person wrote there stays, also null, which is none: only what is noted beside the config came from here.
     found = system_proxy()
     if not found or not has_config(config):
         return False
-    cfg = node_config(config)[1]
-    if cfg.get("proxy") == found:
+    cfg, note = node_config(config)[1], os.path.join(os.path.dirname(config), "system-proxy")
+    try:
+        with open(note, encoding="utf-8") as f:
+            ours = f.read()
+    except OSError:
+        ours = None
+    if "proxy" in cfg and cfg["proxy"] in (found, None) or cfg.get("proxy", ours) != ours:
         return False
+    write_private(note, found)
     write_private(config, json.dumps(dict(cfg, proxy=found), indent=1))
     return True
 

@@ -1515,6 +1515,30 @@ def fake_node(im, state, live=False):
     return srv
 
 
+def hook_in_each_shell():
+    """Windows: the command of Claude Code's hooks starts the client from a folder with a space and an accent in its name, in Git
+    Bash and in both PowerShells."""
+    if os.name != "nt":
+        return
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        folder = os.path.join(d, "Zo\u00eb Test")
+        os.mkdir(folder)
+        client = os.path.join(folder, "currents.py")
+        with open(client, "w") as f:
+            f.write("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        im.__file__ = client
+        line = im.notify_hook_command("t.alice")
+        assert im.is_notify_hook(line, "t.alice"), line
+        system = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        shells = [[system, "-NoProfile", "-Command"]] + [[p] + more for p, more in (
+            (shutil.which("pwsh"), ["-NoProfile", "-Command"]), (r"C:\Program Files\Git\bin\bash.exe", ["-c"])) if p and os.path.exists(p)]
+        for shell in shells:
+            p = subprocess.run(shell + [line], capture_output=True, timeout=60)
+            assert p.returncode == 0 and json.loads(p.stdout) == ["--as", "t.alice", "notify", "hook"], (shell[0], line, p)
+    print("ok: the hooks' command runs in %d shells of Windows" % len(shells))
+
+
 def pushes():
     """notify attach: mail pushed into a Codex thread through a fake app-server (a WebSocket on a unix socket) and into
     an Antigravity conversation through a fake agy, by the real detached waiter, against a fake node."""
@@ -4134,6 +4158,7 @@ if __name__ == "__main__":
     every_command_in_help()
     current_wake()
     antigravity()
+    hook_in_each_shell()
     pushes()
     pi()
     settings_files()

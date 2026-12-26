@@ -888,6 +888,10 @@ impl Store {
         use rusqlite::OpenFlags;
         use crate::private_fs;
 
+        // The library sets itself up when the first database of a process is opened, and takes no key before that is done: a
+        // second one opened in that moment was refused.
+        static SET_UP: std::sync::Once = std::sync::Once::new();
+        SET_UP.call_once(|| drop(Connection::open_in_memory()));
         let mut options = private_fs::options();
         options.read(true).write(true);
         let secure = |file: &std::fs::File, path: &Path| -> Result<()> {

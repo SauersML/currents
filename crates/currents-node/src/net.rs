@@ -204,16 +204,31 @@ pub fn key_exchange(conn: &Connection) -> Option<rustls::NamedGroup> {
 
 /// Every peer connection, both directions and every protocol (join too), whose handshake did not use
 /// PEER_KEY_EXCHANGE (a node built before it: ring, classical only): strict, it is closed with a reason that says to
-/// upgrade; otherwise it is accepted and the peer named in a warning (once an hour per peer), so a network can move
-/// to this release one node at a time.
+/// upgrade; otherwise it is accepted, so a network can move to this release one node at a time. The log names the peer
+/// either way, once an hour, and MAX_WARNED peers at most: any key gets this far.
 #[derive(Debug, Clone)]
 struct PostQuantumGate {
     strict: bool,
     warned: Arc<std::sync::Mutex<std::collections::HashMap<EndpointId, std::time::Instant>>>,
 }
 
+const MAX_WARNED: usize = 1000;
+
 /// Close code for a peer whose TLS key exchange was not post-quantum (HTTP's "426 Upgrade Required").
 const NOT_POST_QUANTUM: u32 = 426;
+
+impl PostQuantumGate {
+    /// Whether the log names `peer` now.
+    fn first(&self, peer: EndpointId) -> bool {
+        let old = |t: &std::time::Instant| t.elapsed() > Duration::from_secs(3600);
+        let mut w = self.warned.lock().unwrap();
+        if w.get(&peer).is_some_and(|t| !old(t)) { return false; }
+        if w.len() >= MAX_WARNED { w.retain(|_, t| !old(t)); }
+        if w.len() >= MAX_WARNED { return false; }
+        w.insert(peer, std::time::Instant::now());
+        true
+    }
+}
 
 impl EndpointHooks for PostQuantumGate {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
@@ -221,16 +236,7 @@ impl EndpointHooks for PostQuantumGate {
             Some(PEER_KEY_EXCHANGE) => AfterHandshakeOutcome::accept(),
             group if !self.strict => {
                 let peer = conn.remote_id();
-                let fresh = {
-                    let mut w = self.warned.lock().unwrap();
-                    let fresh = w.get(&peer).is_none_or(|t| t.elapsed() > Duration::from_secs(3600));
-                    if fresh {
-                        w.retain(|_, t| t.elapsed() < Duration::from_secs(3600));
-                        w.insert(peer, std::time::Instant::now());
-                    }
-                    fresh
-                };
-                if fresh {
+                if self.first(peer) {
                     tracing::warn!("connection with {} uses classical TLS key exchange ({group:?}), not post-quantum: \
                                     an older currents-node; upgrade it (pq_transport_only refuses such peers)",
                                    peer.fmt_short());
@@ -238,8 +244,10 @@ impl EndpointHooks for PostQuantumGate {
                 AfterHandshakeOutcome::accept()
             }
             group => {
-                tracing::info!("refused connection with {} over {group:?}: not post-quantum (an older currents-node?)",
-                               conn.remote_id().fmt_short());
+                if self.first(conn.remote_id()) {
+                    tracing::info!("refused connection with {} over {group:?}: not post-quantum (an older currents-node?)",
+                                   conn.remote_id().fmt_short());
+                }
                 AfterHandshakeOutcome::Reject {
                     error_code: NOT_POST_QUANTUM.into(),
                     reason: b"post-quantum TLS key exchange (X25519MLKEM768) required: upgrade currents-node".to_vec(),
@@ -3243,6 +3251,21 @@ mod tests {
         old_router.shutdown().await?;
         router.shutdown().await?;
         Ok(())
+    }
+
+    /// Keys cost nothing: however many come without post-quantum TLS, the list of those already named stays short.
+    #[test]
+    fn a_node_remembers_few_of_the_peers_it_warned_of() {
+        for strict in [false, true] {
+            let gate = PostQuantumGate { strict, warned: Default::default() };
+            let peers: Vec<EndpointId> = (0..5000).map(|_| EndpointId::from_bytes(&Seed::generate().public()).unwrap()).collect();
+            let began = std::time::Instant::now();
+            assert!(gate.first(peers[0]) && !gate.first(peers[0]), "each once an hour");
+            let named = peers[1..].iter().filter(|p| gate.first(**p)).count();
+            let kept = gate.warned.lock().unwrap().len();
+            println!("{} peers: {named} named, {kept} kept, {:?}", peers.len(), began.elapsed());
+            assert!(kept <= 1000 && named < 1000, "{named} named, {kept} kept");
+        }
     }
 
     #[test]

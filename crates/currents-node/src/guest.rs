@@ -260,18 +260,25 @@ impl Node {
 
     /// What this node knows of a current: guests brought in none of our agents that they may not bring in.
     pub fn current_state(&self, id: &str) -> Result<Option<current::State>> {
-        Ok(self.fold_current(id, false)?.map(|(state, _)| state))
+        Ok(self.fold_current(id, false, &[])?.map(|(state, ..)| state))
+    }
+
+    /// The same, and as it was at each of the times `then`.
+    pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<current::State>)>> {
+        Ok(self.fold_current(id, false, then)?.map(|(state, _, then)| (state, then)))
     }
 
     /// `current_state` as it counts for a guest's post, and whether a guest made the current. In such a one it is without
     /// the agents here that only another guest added.
     fn state_for_guests(&self, id: &str) -> Result<Option<(current::State, bool)>> {
-        self.fold_current(id, true)
+        Ok(self.fold_current(id, true, &[])?.map(|(state, by_guest, _)| (state, by_guest)))
     }
 
-    fn fold_current(&self, id: &str, for_guests: bool) -> Result<Option<(current::State, bool)>> {
+    #[allow(clippy::type_complexity)]
+    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, bool, Vec<current::State>)>> {
         if current::dm_pair(id).is_some() {
-            return Ok(Some((current::fold(id, &mut []), false)));
+            let state = current::fold(id, &mut []);
+            return Ok(Some((state.clone(), false, vec![state; then.len()])));
         }
         let list = self.members.read().unwrap().clone();
         let (rows, later) = self.counted_events(id, &list)?;
@@ -344,8 +351,9 @@ impl Node {
         let mut events: Vec<current::Folded> = metas.iter().zip(&known)
             .filter_map(|((id, ts, from, m), known)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event, known: known.as_ref() })).collect();
         let mut state = current::fold(id, &mut events);
-        for name in later { state.members.remove(&name); }
-        Ok(Some((state, by_guest)))
+        let mut then: Vec<_> = then.iter().map(|t| current::fold_until(id, &mut events, Some(*t))).collect();
+        for name in &later { for s in std::iter::once(&mut state).chain(&mut then) { s.members.remove(name); } }
+        Ok(Some((state, by_guest, then)))
     }
 
     /// The membership events of a current that count. A guest who got the name of an earlier one is not that one: its

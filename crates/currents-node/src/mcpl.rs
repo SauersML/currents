@@ -225,20 +225,31 @@ pub struct Sockets {
 impl Sockets {
     /// `register` where a new one takes nothing from those that are open: past the limit it is refused.
     pub fn one_more(&self, sub: &str, what: &str) -> Result<oneshot::Receiver<()>, ApiError> {
-        let open = self.open.lock().unwrap().get(sub).map_or(0, |slots| slots.iter().filter(|s| !s.is_closed()).count());
-        if open >= MAX_SOCKETS_PER_SUB {
-            return Err(ApiError::new(429, format!("{open} sessions of yours have {what} open or wait for it already")));
+        // Counted and entered under one lock: of several that come at once none is let in on another's place.
+        let mut open = self.open.lock().unwrap();
+        Self::clear(&mut open);
+        let n = open.get(sub).map_or(0, Vec::len);
+        if n >= MAX_SOCKETS_PER_SUB {
+            return Err(ApiError::new(429, format!("{n} sessions of yours have {what} open or wait for it already")));
         }
-        self.register(sub)
+        Self::enter(&mut open, sub)
     }
 
     pub fn register(&self, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         let mut open = self.open.lock().unwrap();
-        // The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.
+        Self::clear(&mut open);
+        Self::enter(&mut open, sub)
+    }
+
+    /// The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.
+    fn clear(open: &mut HashMap<String, Vec<oneshot::Sender<()>>>) {
         open.retain(|_, slots| {
             slots.retain(|s| !s.is_closed());
             !slots.is_empty()
         });
+    }
+
+    fn enter(open: &mut HashMap<String, Vec<oneshot::Sender<()>>>, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         if let Some(slots) = open.get_mut(sub).filter(|s| s.len() >= MAX_SOCKETS_PER_SUB) {
             let _ = slots.remove(0).send(());
         } else if open.values().map(Vec::len).sum::<usize>() >= MAX_SOCKETS {
@@ -2364,6 +2375,21 @@ mod tests {
         let post = node.current_send(&who, &current, json!({ "text": "hello lab" }), None).unwrap();
         let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
         assert!(!text.contains(" to room:"), "{text}");
+    }
+
+    /// Sessions that come at the same moment: as many as there is room for get in, and none of those is ended for a later one.
+    #[test]
+    fn of_many_sessions_at_once_none_takes_the_place_of_another() {
+        for round in 0..200 {
+            let (sockets, start) = (Sockets::default(), std::sync::Barrier::new(16));
+            let got: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..16).map(|_| s.spawn(|| { start.wait(); sockets.one_more("same", "a server") })).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let mut open: Vec<_> = got.into_iter().flatten().collect();
+            assert_eq!(open.len(), MAX_SOCKETS_PER_SUB, "round {round}");
+            assert!(open.iter_mut().all(|r| matches!(r.try_recv(), Err(oneshot::error::TryRecvError::Empty))), "round {round}: one was ended");
+        }
     }
 
     #[test]

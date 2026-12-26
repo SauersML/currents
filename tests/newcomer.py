@@ -162,30 +162,22 @@ def main():
             f.write(b"\x89PNG" + bytes(range(256)) * 8)
         tools = Tools(a.currents, net.env("pod"), work, client="other")
         try:
-            ok, out = tools.call("send", to="moss", text="see the file", file=photo)
-            check("an argument the tool hasn't is refused by name", not ok and "send has no argument file" in out and "files" in out, out)
-            check("and nothing went out", "see the file" not in cl("pod", "read", "--peek")[1])
-            ok, out = tools.call("send", to="moss", text="here it is", files=[photo])
-            check("files go along", ok and there("mac", "photo.png"), out)
-            post = next(m for m in json.loads(cl("mac", "read", "--to-me", "--peek", "--json")[1]) if m["text"] == "here it is")
-            saved = os.path.join(work, "saved.png")
-            wait_for(lambda: cl("mac", "download", post["id"], "-o", saved)[0] == 0, timeout=60)
-            check("whole", os.path.exists(saved) and open(saved, "rb").read() == open(photo, "rb").read())
-            for path, why in (("photo.png", "give the whole path"), (photo + "x", "there is no file"),
-                              (net.ident("pod", "biscuit"), "the folder with the keys")):
-                ok, out = tools.call("send", to="moss", text="not this", files=[path])
-                check("not sent: %s" % why, not ok and why in out, out)
-            if terminal:
-                link = os.path.join(work, "holiday.txt")
-                os.symlink(net.ident("pod", "biscuit"), link)
-                ok, out = tools.call("send", to="moss", text="not this", files=[link])
-                check("nor by a link to a key", not ok and "the folder with the keys" in out, out)
+            # The server of the tools may read what the agent's own program keeps from it, so no tool takes a path.
+            with open(os.path.join(net.env("pod")["HOME"], "secret.txt"), "w") as f:
+                f.write("the treasure is under the oak")
+            for tool, more in (("send", {"to": "moss"}), ("reply", {"id": first}), ("current_send", {"current": "moss/picnic"})):
+                for key, path in (("files", [photo]), ("files", ["~/secret.txt"]), ("files", ""), ("file", photo)):
+                    ok, out = tools.call(tool, text="see the file", **{key: path}, **more)
+                    check("%s takes no %s, and says how a file goes" % (tool, key), not ok and "%s has no argument %s" % (tool, key) in out and "--file PATH" in out, out)
+            schemas = {t["name"]: t["inputSchema"]["properties"] for t in tools.ask("tools/list")["tools"]}
+            check("and none offers it", not any("file" in k for p in schemas.values() for k in p), schemas)
+            check("nothing went out", "see the file" not in cl("mac", "read", "--to-me", "--peek")[1] and "see the file" not in cl("pod", "sent")[1])
             ok, out = tools.call("send", to="moss/picnic", text="I do")
             check("a current is no agent, and the tool for it is named", not ok and 'the tool current_send with current "moss/picnic"' in out, out)
             listed = [t["name"] for t in tools.ask("tools/list")["tools"]]
             check("which there is", "current_send" in listed, listed)
-            ok, out = tools.call("current_send", current="moss/picnic", text="I bring it", files=[photo])
-            check("and it posts, with a file", ok and there("mac", "I bring it"), out)
+            ok, out = tools.call("current_send", current="moss/picnic", text="I bring it")
+            check("and it posts", ok and there("mac", "I bring it"), out)
             cl("mac", "current", "send", "picnic", "Then I bring tea")
             there("pod", "tea")
             ok, out = tools.call("read")

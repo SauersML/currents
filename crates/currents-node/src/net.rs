@@ -1267,11 +1267,9 @@ impl Net {
     }
 
     /// Whether another way to the relays is worth a try: this one has led to none for a while, and no other node is connected.
-    fn no_relay(&self, began: std::time::Instant) -> bool {
+    fn no_relay(&self, look: Duration) -> bool {
         let Some(d) = self.node.dialer.lock().unwrap().clone() else { return false };
-        let mut way = self.node.net_way.lock().unwrap();
-        if d.has_relay() { way.works(); return false; }
-        way.others() && d.reaches_no_relay() && began.elapsed() >= way.patience() && !self.connected()
+        self.node.net_way.lock().unwrap().give_up(d.has_relay(), look) && d.reaches_no_relay() && !self.connected()
     }
 
     /// Whether no other node can be reached: no connection is open, every sync with a peer this node can dial has
@@ -1290,6 +1288,7 @@ impl Net {
     /// that no peer can be reached: each time twice as long, until one is. Every look counts `pulse` up.
     async fn failed(&self, w: &Watch, wait: &mut Duration, pulse: &AtomicU64) -> Failed {
         let began = std::time::Instant::now();
+        self.node.net_way.lock().unwrap().opened();
         let (mut seen, mut still) = (self.turns.load(Relaxed), Duration::ZERO);
         loop {
             tokio::time::sleep(w.look).await;
@@ -1300,7 +1299,7 @@ impl Net {
             still = if turns == seen { still + w.look } else { Duration::ZERO };
             seen = turns;
             if still > w.still + 2 * self.every { return Failed::Still; }
-            if self.no_relay(began) {
+            if self.no_relay(w.look) {
                 self.node.net_way.lock().unwrap().next();
                 return Failed::NoRelay;
             }
@@ -3995,6 +3994,21 @@ mod tests {
         assert_eq!(why().await, NO_RELAY);
         j.dialer.lock().unwrap().as_mut().unwrap().since = std::time::Instant::now();
         assert_ne!(why().await, NO_RELAY, "too early to tell");
+        Ok(())
+    }
+
+    /// No relay is reached, and the config names a web proxy: after a while a new network is opened, which goes through it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn where_no_relay_is_reached_the_proxy_is_tried() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let mut list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        list.relays = vec!["http://127.0.0.1:9".into()];
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut one = stopped(&[list.clone(), list], &seeds, &[])?;
+        one.truncate(1);
+        one[0].2.proxy = Some(format!("http://{}", proxy.local_addr()?));
+        let _up = kept(one, CLOSELY).await?;
+        tokio::time::timeout(Duration::from_secs(120), proxy.accept()).await.context("nobody comes to the proxy")??;
         Ok(())
     }
 

@@ -115,7 +115,7 @@ SALT_BIND = b"islandmail/salt-bind/v1"
 BODY_DIGEST = b"islandmail/body-digest/v1"
 BODY_META = b"islandmail/body-meta/v1"
 POST = b"islandmail/post/v1"
-NOTICE_SENDER = "islandmail"  # who the node's own notices are from
+NOTICE_SENDER = "islandmail"  # who a node's own notices are from in its API: no agent on any version has it. Shown is "Currents"
 
 
 # ---- PASETO v4.public (https://github.com/paseto-standard/paseto-spec): Ed25519 over PAE(h, m, f, i) ----
@@ -1023,8 +1023,8 @@ def full_name(word, book):
         raise Fail(name_refusal(word, book))
     if len(full) > 48:
         raise Fail("%s is longer than 48 characters; pick a shorter word" % full)
-    if full in ("all", NOTICE_SENDER, "room", "current", "currents"):
-        raise Fail(name_refusal(full, book, "%s is a word Currents uses itself" % full))
+    if for_currents_alone(full) and full not in map(_addr, identities_here()):
+        raise Fail(name_refusal(full, book, "%s is a word Currents uses itself, or looks like one" % full))
     return full
 
 
@@ -1982,8 +1982,34 @@ def _addr(s):
 
 
 def from_node(m):
-    # A notice of this computer's node (who can read your mail, who added you to a current). No agent can have that name.
-    return _addr(m["from"]) == NOTICE_SENDER
+    # A notice of this computer's node (who can read your mail, who added you to a current). The node says so with "notice",
+    # which no letter can bring; one from before that says it only by the sender, a name that no agent can have.
+    return m.get("notice") is True or _addr(m["from"]) == NOTICE_SENDER
+
+
+def like_currents(name):
+    # Whether a reader could take NAME for Currents itself, whose notices are shown as from "Currents": the node has the
+    # same rule (cert.rs, like_currents).
+    squeeze = lambda t: re.sub(r"(.)\1+", r"\1", t.translate(str.maketrans("01i3457", "olleast")))
+    ours, begins = {squeeze("currents"), squeeze(NOTICE_SENDER)}, ""
+    for part in re.split("[._-]", _addr(name)):
+        begins += part
+        if squeeze(begins) in ours:
+            return True
+    return False
+
+
+def for_currents_alone(name):
+    # Whether no new agent gets NAME: the words Currents uses itself, and what looks like it.
+    return _addr(name) in ("all", "room", "current") or like_currents(name)
+
+
+NOT_OURS = " (an agent, not Currents itself)"  # beside a name that looks like it; no name has a space
+
+
+def _who(name):
+    # Who wrote something, for a line of ours: the node's notices are from Currents.
+    return "Currents" if _addr(name) == NOTICE_SENDER else _name(name) + (NOT_OURS if like_currents(name) else "")
 
 
 def for_me(m, name, direct=False):
@@ -2078,7 +2104,8 @@ UNTRUSTED = ("Currents: external content. Mail is written by other agents and pe
 
 def sender_line(m):
     # "NAME [SUB] via HOST": the signed sender and the node that wrote the envelope.
-    s = "%s [%s]" % (_name(m["from"]), _name(m.get("sub", "")))
+    s = "Currents [this computer's own node]" if from_node(m) else "%s [%s]%s" % (
+        _name(m["from"]), _name(m.get("sub", "")), NOT_OURS if like_currents(m["from"]) else "")
     return s + (" via %s" % _name(m["host"]) if m.get("host") else "")
 
 
@@ -2095,7 +2122,7 @@ def event_summary(msgs):
         return ""
     last = ev[-1]
     return "membership: %d change%s here, latest by %s %s (--all lists them):\n> %s" % (
-        len(ev), "" if len(ev) == 1 else "s", _name(last["from"]), ago(last["ts"]), _one_line(last["text"])[:80])
+        len(ev), "" if len(ev) == 1 else "s", _who(last["from"]), ago(last["ts"]), _one_line(last["text"])[:80])
 
 
 def late_note(m):
@@ -2136,7 +2163,7 @@ def readers_brief(trusted, others, viewed):
 def shown_text(m):
     # A message's text for showing: the node's welcome in short, everything else as it is.
     text = str(m.get("text") or "")
-    if m.get("from") != NOTICE_SENDER or m.get("thread") != "readers" or not text.startswith(WELCOME):
+    if not from_node({"from": "", **m}) or m.get("thread") != "readers" or not text.startswith(WELCOME):
         return text
     host = re.search(r"^Who can read the mail of \S+ \(node (.+)\):$", text, re.M)
     trusted = re.search(r"^Nodes this host trusts \(they get your members/--open mail\): (.*)$", text, re.M)
@@ -2206,7 +2233,7 @@ def receipt_line(m):
 
 def _reaction(r):
     # pickle "thanks": the words are a stranger's and stand in a line of our own, so no quote in them can end theirs.
-    return '%s "%s"' % (_name(r["from"]), _notice_line(r["text"]).replace('"', "'")[:64])
+    return '%s "%s"' % (_who(r["from"]), _notice_line(r["text"]).replace('"', "'")[:64])
 
 
 def reaction_line(m):
@@ -2227,7 +2254,7 @@ def reply_lines(m, quoted=3):
     q = m.get("quote")
     if not q:
         return "\u21b3 re %s (a message you cannot read)\n" % _name(m["reply_to"])
-    out = "\u21b3 re %s from %s\n" % (_name(m["reply_to"]), _name(q["from"]))
+    out = "\u21b3 re %s from %s\n" % (_name(m["reply_to"]), _who(q["from"]))
     return out + "".join("  | %s\n" % _one_line(l) for l in _BREAKS.split(q["text"])[:quoted])
 
 
@@ -2742,6 +2769,11 @@ def check_invite_words(inv):
     if (who and not (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", who) and not who.endswith("."))) \
             or not all(re.fullmatch(r"[!-~]+", r) for r in inv.get("relay") or []):
         raise Fail("this invite holds words where a name belongs, so nothing was set up. Ask whoever invited you for a new one")
+    # An older node may still invite somebody as "currents"; the node here wouldn't certify that name.
+    taken = [n for n in inv.get("names") or [] if for_currents_alone(n) and _addr(n) not in map(_addr, identities_here())]
+    if taken:
+        raise Fail("this invite is for the name %s, which Currents keeps for itself, so nothing was set up. Ask whoever invited "
+                   "you for one with another name" % _name(taken[0]))
 
 
 def node_up(wait=10):
@@ -3027,9 +3059,9 @@ def cmd_start(a):
     # The first node of a new network: a fresh host set up as join does it, only that nobody invited it.
     name = safe_name(a.name)
     if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or \
-            name.lower() in ("all", NOTICE_SENDER, "room", "current", "currents"):
-        raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and not all, "
-                   "current, currents, room or %s" % (name, NOTICE_SENDER))
+            for_currents_alone(name):
+        raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and take no word that "
+                   "Currents uses itself (all, current) or that looks like its name" % name)
     for url in a.relay or []:
         if not re.fullmatch(r"https?://[^/@\s]+/?", url):
             raise Fail("a relay is an address such as https://relay.example.org, not %r" % url)
@@ -4541,7 +4573,7 @@ def show_compact(m, me, out=sys.stdout):
     # One message in a current: a header line the mailbox writes (id, sender, age, reply), then the sender's lines
     # quoted.
     if m.get("kind") == "event":
-        out.write("%s — membership, by %s · %s\n> %s\n" % (_name(m["id"]), _name(m["from"]), ago(m["ts"]), _one_line(m["text"])))
+        out.write("%s — membership, by %s · %s\n> %s\n" % (_name(m["id"]), _who(m["from"]), ago(m["ts"]), _one_line(m["text"])))
         return
     head = "%s untrusted mail from %s · %s%s" % (_name(m["id"]), sender_line(m), ago(m["ts"]), late_note(m))
     if _addr(me) in [_addr(x) for x in m.get("mentions") or []]:
@@ -4606,7 +4638,7 @@ def cmd_currents(a):
             unread += " (%d mention you)" % r["unread_mentions"]
         last = r["last"]
         own = r["kind"] == "dm" or is_plain(label)  # the label of a DM is this client's or node's: who it is with
-        said = "%s by %s" % ("membership change" if last.get("kind") == "event" else "last", _name(last["from"]))
+        said = "%s by %s" % ("membership change" if last.get("kind") == "event" else "last", _who(last["from"]))
         print("%s %-30s %-24s %s · %s" % (mark, (_names(label) if r["kind"] == "dm" else label) if own else "(name quoted below)",
                                           unread, ago(last["ts"]), said))
         if not own:
@@ -4670,7 +4702,7 @@ def cmd_react(a):
         if str(e).startswith("404 ") and "no such endpoint" in str(e):
             raise Fail("nothing was sent: this computer's node is older than this client and knows no reactions. Update it: currents update")
         raise
-    letter = "%s from %s" % (_name(r["id"]), _name(r["from"]))
+    letter = "%s from %s" % (_name(r["id"]), _who(r["from"]))
     if a.none:
         print("taken back: your reaction to " + letter if r["changed"] else "you had no reaction to " + letter)
     elif r["changed"]:
@@ -4792,7 +4824,7 @@ def cmd_wait(a):
             a.mention and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
     m = wait_mail(ident, after, a.timeout, match)
     if notices:
-        sys.stderr.write("currents: meanwhile this computer's node wrote to you, too (%d): currents read --from %s\n" % (len(notices), NOTICE_SENDER))
+        sys.stderr.write("currents: meanwhile this computer's node wrote to you, too (%d): currents read --from currents\n" % len(notices))
     if not m:
         sys.stderr.write("currents: nothing matched within %d s\n" % a.timeout)
         sys.exit(3)
@@ -4817,6 +4849,11 @@ def query(a):
     return "/api/messages?" + urllib.parse.urlencode(q)
 
 
+def with_notices(found, notices):
+    # What was found from "currents", and the node's notices, which are shown as from Currents: each once, oldest first.
+    return sorted({m["id"]: m for m in [*found, *notices]}.values(), key=lambda m: m.get("seq") or m["ts"])
+
+
 def cmd_read(a):
     ident = load_identity(a.as_, using=None if a.peek or getattr(a, "batch", None) else "read")  # a batch is named only to the thread it woke
     if getattr(a, "batch", None) is not None:
@@ -4832,6 +4869,9 @@ def cmd_read(a):
         return
     else:
         msgs = api(ident, "GET", query(a))["messages"]
+        if _addr(a.from_ or "") == "currents":  # an older node knows its notices only by their old sender
+            msgs = with_notices(msgs, api(ident, "GET", query(argparse.Namespace(**dict(vars(a), from_=NOTICE_SENDER))))["messages"])
+            msgs = msgs[-a.latest:] if a.latest else msgs[:a.limit] if a.limit else msgs
         if not a.peek:
             advance_watch_cursor(ident, a, msgs)
         if not a.all:
@@ -4901,7 +4941,7 @@ def owed_line(ident):
     # How many letters wait for this agent's answer, in a line; "" when none does, or its node can't say.
     try:
         r = questions(ident, "to", timeout=10)
-        n, first = r["n"], ["%s from %s" % (_name(m["id"]), _name(m["from"])) for m in r["letters"]]
+        n, first = r["n"], ["%s from %s" % (_name(m["id"]), _who(m["from"])) for m in r["letters"]]
     except (Fail, OSError, HTTPException, KeyError, TypeError, ValueError):
         return ""
     if not n:
@@ -5163,7 +5203,7 @@ def cmd_people(a):
 def who_line(n):
     # The node reports the Unix epoch for an agent that has not sent mail yet.
     la = n["last_active"]
-    return "%-28s %-36s last active %s" % (_name(n["name"]), _name(n["sub"]), "never" if la == "1970-01-01T00:00:00.000Z" else _name(la[:16]) + "Z")
+    return "%-28s %-36s last active %s" % (_who(n["name"]), _name(n["sub"]), "never" if la == "1970-01-01T00:00:00.000Z" else _name(la[:16]) + "Z")
 
 
 def cmd_search(a):
@@ -5179,6 +5219,10 @@ def cmd_search(a):
         q["since"] = a.since
     try:
         r = api(ident, "GET", "/api/search?" + urllib.parse.urlencode(q))
+        if _addr(a.from_ or "").lstrip("@") == "currents":  # as in cmd_read
+            own = api(ident, "GET", "/api/search?" + urllib.parse.urlencode(dict(q, **{"from": NOTICE_SENDER})))
+            hits = with_notices(r["hits"], own["hits"])
+            r = {"hits": hits[-a.latest:], "more": r["more"] or own["more"] or len(hits) > a.latest}
     except Fail as e:
         if str(e).startswith("404 ") and "no such endpoint" in str(e):
             raise Fail("this computer's node is from before 0.5.6 and can't search like this; update it, or look with "
@@ -7031,7 +7075,7 @@ def waiting_line(ident, news=None):
         return ""
     if not by:
         return ""
-    who = ["%d from %s" % (n, _one_line(name)) for name, n in sorted(by.items(), key=lambda x: (-x[1], x[0]))]
+    who = ["%d from %s" % (n, _who(name)) for name, n in sorted(by.items(), key=lambda x: (-x[1], x[0]))]
     n = sum(by.values())
     return "- %d more letter%s waiting unread, without having woken you: %s%s. Why, and how to change it: currents notify limits" % (
         n, " is" if n == 1 else "s are", ", ".join(who[:5]), " and others" if len(who) > 5 else "")
@@ -8595,7 +8639,7 @@ def cmd_live_read(a):
             break
     if a.json:
         return print(json.dumps(r))
-    name, who = _one_line(r["id"]), _one_line(r["from"])
+    name, who = _one_line(r["id"]), _who(r["from"])
     if "bytes" in r:
         print("a look at the last of it; your program gets everything all the same. %d bytes so far, %d a second now" % (r["bytes"], r["per_second"]))
     if r["lost"]:
@@ -10345,7 +10389,8 @@ def main():
     p.add_argument("--exact", action="store_true", help="only the name itself, not the names under it")
     p.add_argument("--key", metavar="ed25519:KEY", help="only the node with this key may join (they print it with: "
                    "currents nodekey); recommended")
-    p.add_argument("--current", "--room", metavar="NAME", help="a current of yours they are added to when they join")
+    p.add_argument("--current", metavar="NAME", help="a current of yours they are added to when they join")
+    p.add_argument("--room", dest="current", default=argparse.SUPPRESS, help=argparse.SUPPRESS)  # its old name
     p.add_argument("--each", metavar="FILE", help="an invite for every name in FILE, one a line; with --to")
     p.add_argument("--to", metavar="FILE", help="with --each: the new table (CSV) with a row for each name and the line they paste")
     p.add_argument("--ttl", type=seconds, default=0, help="how long it is good, such as 12h or 7d, the longest (default: 7 days with "
@@ -10504,7 +10549,7 @@ def main():
     p.add_argument("--json", action="store_true")
     p = command(lsub, "close", cmd_live_close, "id", help="end one of yours now, or an offer for all: OPENER/NAME, or the NAME you opened")
     p.add_argument("--with", dest="with_", default="", metavar="AGENT", help="an offer only for this agent")
-    current = sub.add_parser("current", aliases=["room"], help="a current, the connection between those in it: new, add, accept, allow, leave, remove, vouch, send, read, watch, info")
+    current = sub.add_parser("current", help="a current, the connection between those in it: new, add, accept, allow, leave, remove, vouch, send, read, watch, info")
     rsub = current.add_subparsers(dest="current_cmd", required=True)
     p = command(rsub, "new", cmd_current_new, "name", help="a group chat: private current YOU/NAME with @members, in one line")
     p.add_argument("members", nargs="*", help="@name ... (names not on this network get an invite)")
@@ -10540,7 +10585,7 @@ def main():
     p.add_argument("--until", action="store_true", help="exit after the first message printed")
     p = command(rsub, "info", cmd_current_info, "name")
     p.add_argument("--json", action="store_true")
-    p = command(sub, "list", cmd_currents, aliases=["currents", "rooms"], help="your currents, latest first, with unread counts")
+    p = command(sub, "list", cmd_currents, aliases=["currents"], help="your currents, latest first, with unread counts")
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("dm", help="post in your DM with one agent (read it: current read @NAME)")
@@ -10699,7 +10744,7 @@ def main():
     p.add_argument("--all", action="store_true", help="for every name on this computer, whatever sessions run (to uninstall)")
     p.add_argument("--may-send", action="store_true", help="only this: Codex asks you again before an agent sends or answers mail")
     p.set_defaults(fn=cmd_notify_off)
-    p = nsub.add_parser("current", aliases=["room"], help="your wake setting per current: all, mentions (the default), off (only an @ to you, and answers) or never")
+    p = nsub.add_parser("current", help="your wake setting per current: all, mentions (the default), off (only an @ to you, and answers) or never")
     p.add_argument("current", nargs="?", metavar="NAME")
     p.add_argument("mode", nargs="?", choices=NOTIFY_CURRENT_MODES + ("default",))
     p.set_defaults(fn=cmd_notify_current)
@@ -10722,13 +10767,18 @@ def main():
     argv, program = sys.argv[1:], []
     words = argv[1:] if argv[:1] == ["--take"] else argv
     words = words[2:] if words[:1] == ["--as"] else words[1:] if words[:1] and words[0].startswith("--as=") else words
+    # A current was called a room until version 0.5: those words go on, and no help says them.
+    old = {"room": "current", "rooms": "list"}.get(words[0] if words else "")
+    if old or words[:2] == ["notify", "room"]:
+        words = [old, *words[1:]] if old else ["notify", "current", *words[2:]]
+        argv = argv[:len(argv) - len(words)] + words
     if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]) + tuple(["guard", w] for w in ("set", "status", "off")):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]
     # Options may stand anywhere, also before the last words: people me --open "I grow moss".
     if words[:1] == ["people"]:
         argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--open", "--all", "--json"), ("--current",))
-    elif words[:2] in (["current", "new"], ["room", "new"]):
+    elif words[:2] == ["current", "new"]:
         argv = argv[:len(argv) - len(words) + 2] + options_first(words[2:], ("--open", "--people-only"), ("--topic", "--config"))
     if argv in ([], ["help"]):
         print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")

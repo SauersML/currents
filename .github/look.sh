@@ -1,38 +1,16 @@
 python3 tests/pretend_model.py 9099 "$PWD/model.jsonl" & sleep 1
-mkdir -p ~/.config/opencode ~/w1
-cat > ~/.config/opencode/opencode.json <<'X'
+mkdir -p ~/w1
+conf() { mkdir -p "$1/opencode"; cat > "$1/opencode/opencode.json" <<'X'
 {"$schema":"https://opencode.ai/config.json","model":"pretend/test","small_model":"pretend/test","autoupdate":false,"provider":{"pretend":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:9099/v1","apiKey":"pretend"},"models":{"test":{"name":"Test"}}}}}
 X
-cat > look.py <<'X'
-import sys, time, os, urllib.request, json
-sys.path.insert(0, "tests")
-import agent_programs as a
-from pretend_model import Model
-def ask(port, what, body=None):
-    t = time.time()
-    try:
-        q = urllib.request.Request("http://127.0.0.1:%d%s" % (port, what), json.dumps(body).encode() if body is not None else None, {"content-type": "application/json"})
-        r = urllib.request.urlopen(q, timeout=20).read()[:150]
-    except Exception as e:
-        r = repr(e)
-    print("  %s: %.1f s %s" % (what, time.time() - t, r), flush=True)
-port = int(sys.argv[1])
-w = a.Window(os.path.expanduser("~/w1"), "opencode", "--port", str(port), "--print-logs")
-time.sleep(15)
-print(w.screen(), flush=True)
-ask(port, "/config"); ask(port, "/tui/append-prompt", {"text": "hello"}); ask(port, "/tui/submit-prompt", {})
-time.sleep(10)
-print(w.screen(), flush=True)
-w.write(b"typed"); time.sleep(2); w.write(b"\r"); time.sleep(8)
-print(w.screen(), flush=True)
-w.end()
-X
-echo "=== without the plugin"; (cd ~/w1; timeout 60 opencode run "hello" --print-logs 2>&1 | tail -15); python3 look.py 4101
-ls ~/.local/share/opencode/log && tail -25 "$(ls -t ~/.local/share/opencode/log/* | head -1)" | cut -c1-300
-echo "=== with the plugin"
+}
+go() { for i in 1 2 3; do s=$(date +%s); (cd ~/w1; XDG_CONFIG_HOME=$1 timeout 240 opencode run "hello" >/dev/null 2>&1); echo "$2, start $i: rc $? $(( $(date +%s) - s )) s"; (cd $1/opencode; ls -A | tr '\n' ' '; du -sh node_modules 2>/dev/null; cat package.json 2>/dev/null | tr '\n' ' '; echo); done; }
+conf ~/c0; go ~/c0 "no plugin"
+conf ~/c1; mkdir ~/c1/opencode/plugins; echo 'export const Empty = async () => ({})' > ~/c1/opencode/plugins/empty.js; go ~/c1 "an empty plugin"
 curl -fsSL https://github.com/SauersML/currents/releases/latest/download/join.sh | bash -s -- --start alice >/dev/null 2>&1
-export PATH="$HOME/.local/bin:$PATH"; python3 clients/currents.py --as alice setup || ~/.local/share/currents/venv/bin/python clients/currents.py --as alice setup
-ls -la ~/.config/opencode ~/.config/opencode/plugins
-(cd ~/w1; timeout 60 opencode run "hello" --print-logs 2>&1 | tail -15); python3 look.py 4102
-tail -40 "$(ls -t ~/.local/share/opencode/log/* | head -1)" | cut -c1-300
-wc -l model.jsonl
+P=~/.local/share/currents/venv/bin/python
+conf ~/c2; XDG_CONFIG_HOME=~/c2 OPENCODE_CONFIG_DIR=~/c2/opencode $P clients/currents.py --as alice setup; ls ~/c2/opencode/plugins; go ~/c2 "ours"
+conf ~/c3; mkdir -p ~/c3/opencode/plugins; cp ~/c1/opencode/plugins/empty.js ~/c3/opencode/plugins/
+(cd ~/w1; XDG_CONFIG_HOME=~/c3 timeout 100 opencode run hello --print-logs --log-level DEBUG 2>&1 | grep -v "loading path" | cut -c1-260 | head -40) &
+for i in $(seq 9); do sleep 8; echo "-- $i"; ps -eo pid,etimes,args | grep -E "npm|bun|registry" | grep -v grep | cut -c1-200; ss -tnp 2>/dev/null | grep opencode | head -4; done; wait %2
+time (mkdir ~/n; cd ~/n; npm init -y >/dev/null; npm install @opencode-ai/plugin 2>&1 | tail -3); du -sh ~/n/node_modules

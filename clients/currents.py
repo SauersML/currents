@@ -4136,6 +4136,8 @@ def ident_names(names, under):
 
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
+    a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
+    a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
     try:
         inv = read_invite(node_exe(a), a.invite)
     except Fail as e:

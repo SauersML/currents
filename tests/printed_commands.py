@@ -149,6 +149,20 @@ def path_kept():
     check("the installer adds its folder to the user's Path once, and leaves the rest as it was", code == 0 and once == twice == want, (once, twice))
 
 
+def join_in_cmd():
+    """Windows: the invite in single quotes, as `currents check` and invites print it, typed into cmd, which leaves them on."""
+    invite = re.search(r"\bim1\w{16,}", terminal("currents invite --name wren")[1])
+    code, said = terminal("cmd /d /c \"currents join '%s'\"" % invite[0]) if invite else (1, "")
+    check("cmd: an invite in single quotes is read", code and "is not an invite" not in said and "own invite" in said or "made on this computer" in said, said[-600:])
+
+
+def join_in_cmd():
+    """Windows: the invite in single quotes, as `currents check` prints it, typed into cmd, which leaves them on."""
+    line = "cmd /d /s /c \"\"%s\" join 'im1abc'\"" % os.path.join(HOME, ".local", "bin", "currents.cmd")
+    said = subprocess.run(line, env=ENV, cwd=HOME, capture_output=True).stderr.decode("utf-8", "replace")
+    check("cmd: an invite in single quotes is taken for one", "an invite is cut short" in said, said[-600:])
+
+
 def held(install):
     """Windows: a file that another program has open for a moment, as a virus scanner does, stops no install."""
     import ctypes
@@ -268,6 +282,7 @@ def main():
     if WINDOWS:
         path_kept()
         held(install)
+        join_in_cmd()
     words.extend(re.findall(r"(?m)^  ([a-z-]+) ", terminal("currents --help")[1]) + ["unmute", "unblock"])
     try_all(said)
     if WINDOWS:  # there it prints this one without the folder

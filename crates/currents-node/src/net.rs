@@ -3439,6 +3439,70 @@ mod tests {
         Ok(())
     }
 
+    /// A node of its own, and a guest let in there as bob who may know alice.
+    fn with_a_guest() -> (Node, Seed, String) {
+        let (a, guest) = (crate::invite::tests::node_on([8; 32], &["alice", "heron"]), Seed::generate());
+        let mut list = a.members.write().unwrap();
+        let key = fmt_key(&guest.public());
+        list.nodes.push(NodeEntry { name: "bob".into(), key: key.clone(), addrs: vec![], names: vec!["bob".into()] });
+        list.scoped.push(currents_core::ScopedNode { key, share: vec!["alice".into()] });
+        list.validate().unwrap();
+        let network = list.network.clone();
+        drop(list);
+        (a, guest, network)
+    }
+
+    #[test]
+    fn who_is_not_on_the_trust_file_or_of_another_network_is_answered_nothing() {
+        let (a, guest, network) = with_a_guest();
+        let ask = |who: &PublicKey, network: &str| answer(&a, who, &serde_json::to_vec(&(network, Req::Certs)).unwrap());
+        ask(&guest.public(), &network).unwrap();
+        assert!(ask(&Seed::generate().public(), &network).is_err());
+        assert!(ask(&guest.public(), &currents_core::b64u(&[9; 32])).is_err());
+        a.members.write().unwrap().nodes.pop();
+        assert!(ask(&guest.public(), &network).is_err(), "put out since");
+    }
+
+    #[test]
+    fn a_guest_does_not_learn_of_names_it_may_not_know() {
+        let (a, guest, network) = with_a_guest();
+        for name in ["alice", "heron"] {
+            let (old, new) = (Seed::generate().public(), Seed::generate().public());
+            let ts = currents_core::now_ts();
+            a.take_cert(&currents_core::Cert::issue(&a.seed, Some(&network), name, &old, &ts)).unwrap();
+            a.take_revocation(&currents_core::Revocation::sign(&a.seed, Some(&network), name, &old, &ts)).unwrap();
+            a.take_cert(&currents_core::Cert::issue(&a.seed, Some(&network), name, &new, &ts)).unwrap();
+        }
+        for req in [Req::Certs, Req::CertsFor { issuer: fmt_key(&a.seed.public()) }] {
+            let r: Resp = serde_json::from_slice(&answer(&a, &guest.public(), &serde_json::to_vec(&(&network, &req)).unwrap()).unwrap()).unwrap();
+            assert!(!r.certs.is_empty() && r.certs.iter().all(|c| c.name == "alice"), "{req:?}");
+            assert!(!r.revocations.is_empty() && r.revocations.iter().all(|v| v.name == "alice"), "{req:?}");
+        }
+    }
+
+    /// A node hands on the records of others. One it made itself would let it read what is sealed to them.
+    #[test]
+    fn a_key_that_another_computer_did_not_sign_is_not_taken_as_its_key() {
+        let (a, guest, network) = with_a_guest();
+        let other = Seed::generate();
+        a.members.write().unwrap().nodes.push(NodeEntry { name: "c".into(), key: fmt_key(&other.public()), addrs: vec![], names: vec!["carol".into()] });
+        let now = currents_core::now_millis();
+        let epoch = now.div_euclid(currents_core::node_key::ROTATION_MS);
+        let from = EndpointId::from_bytes(&guest.public()).unwrap();
+        let key = |by: &Seed| {
+            let mut k = currents_core::node_key::NodeHybridKey::issue(by, &network, epoch, &Seed::generate());
+            k.node = fmt_key(&other.public());
+            k
+        };
+        let held = |k| {
+            take_keys(&a, from, &network, &Resp { hybrid_keys: vec![k], ..Default::default() }, now, None);
+            a.store.peer_hybrid_keys(&[fmt_key(&other.public())], epoch).unwrap()
+        };
+        assert!(held(key(&guest)).is_empty());
+        let good = key(&other);
+        assert_eq!(held(good.clone()), [good]);
+    }
+
     #[test]
     fn get_answers_stay_within_the_byte_budget() {
         let me = Seed::generate();

@@ -4,6 +4,7 @@ on:
     branches: [hunt-windows-trial]
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: hunt-windows-trial
   cancel-in-progress: false
@@ -13,7 +14,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        os: [windows-latest, windows-11-arm]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     steps:
@@ -33,20 +34,16 @@ jobs:
             bash .github/old-names.sh "$d/dist"
             (cd "$d/dist" && sha256sum -- * > ../sums && mv ../sums SHA256SUMS)
           done
-      - name: The hooks' command in each shell
-        shell: pwsh
+      - name: A port that Windows keeps
+        shell: powershell
+        run: ./tests/hunt_windows/port.ps1
+      - name: Suites, with the program of v0.5.9
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install -q -r clients/requirements.txt
-          python -c "import sys; sys.path.insert(0, 'tests'); import client; client.hook_in_each_shell(); client.antigravity(); client.settings_files()"
-      - name: The first day, the released version
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: ./tests/hunt_windows/as_user.ps1 day1.py
-      - name: Claude Code's hooks, with Git for Windows
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: taskkill /F /IM currents-node.exe; ./tests/hunt_windows/as_user.ps1 hooks.py -Name "Ada Test"
-      - name: Claude Code's hooks, without it
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: taskkill /F /IM currents-node.exe; ./tests/hunt_windows/as_user.ps1 hooks.py -Name "Bea Lee" -NoGit
+          gh run download 52013588913 -R "$GITHUB_REPOSITORY" -n currents-node-x86_64-pc-windows-msvc -D node
+          node/currents-node.exe --version
+          python -m pip install -q pywinpty==3.1.2 -r clients/requirements.txt
+          python tests/run.py --bin node/currents-node.exe --jobs 4 client settings start autostart check forget first_hour names mistakes waking notify people

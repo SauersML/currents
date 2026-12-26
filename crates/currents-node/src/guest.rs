@@ -697,6 +697,22 @@ mod tests {
         assert!(said.contains("its 2 earlier messages"), "{said}");
     }
 
+    /// The list of currents counts unread posts, not who came and went: an add names its member and is no mention.
+    #[test]
+    fn membership_changes_are_no_unread_posts() {
+        let n = net();
+        n.mac.new_current(&n.moss, "plan", &["h.heron".into()], "crabs", false).unwrap();
+        let unread = || {
+            let rows = n.mac.store.current_rows(&n.heron, 50).unwrap();
+            assert_eq!(rows, n.mac.store.current_rows_scan(&n.heron, 50).unwrap());
+            let r = rows.iter().find(|r| r["room"] == "h.bob/plan").unwrap_or_else(|| panic!("{rows:?}")).clone();
+            (r["unread"].as_i64().unwrap(), r["unread_mentions"].as_i64().unwrap())
+        };
+        assert_eq!(unread(), (0, 0));
+        for t in ["one", "@h.heron two"] { n.mac.current_send(&n.moss, "h.bob/plan", json!({ "text": t }), None).unwrap(); }
+        assert_eq!(unread(), (2, 1));
+    }
+
     #[test]
     fn a_guest_makes_only_agents_it_may_write_to_members() {
         let n = net();

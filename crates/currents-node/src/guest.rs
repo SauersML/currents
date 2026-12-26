@@ -1393,6 +1393,11 @@ mod vouched_tests {
             n.mac.current_add(&n.bob, "dana/x", &["dana".into()]).unwrap();
             assert_eq!(names(), ["dana", "h.bob", "h.heron"]);
             assert_eq!(hears(write("all", "dana/x", r#"{"room":"dana/x"}"#)), (true, true));
+            // From then on it may add somebody, too.
+            let e = craft(&n, &pod.seed, &seed, "dana", &dana.sub, "all", "dana/x", r#"{"room":"dana/x","event":{"op":"add","members":["zed"]}}"#,
+                          "event", &[&n.bob.key]);
+            n.mac.ingest(e).unwrap();
+            assert_eq!(names(), ["dana", "h.bob", "h.heron", "zed"]);
         }
     }
 

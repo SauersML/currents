@@ -3962,9 +3962,10 @@ def words_for_cmd():
             for line in ("a\u01c0b", "a\u01c3b", "a&b", "a\nb", "a\n"):
                 assert refused(push, wake=line), (push, line)
         assert refused(agy, wake="a (b)"), "no brackets in the line for agy"
-        for word in ("a & calc.exe", "a&calc", "%PATH%", "!a!", 'a"b', "a|b", "a>b", "a<b", "a^b", "a\nb"):
+        for word in ("a & calc.exe", "a&calc", "%PATH%", "!a!", 'a"b', "a|b", "a>b", "a<b", "a^b", "a\nb",
+                     "a\u01c0b", "a\u01c3b", "a \u201c b", "a\uff02b", "Jos\u00e9", "a)b", "(a", "a;b", "a,b"):
             assert refused(agy, args=["--model", word]), word
-        for word in ("Gemini Neon (High)", "C:\\Users\\Jos\u00e9\\work", "--dangerously-skip-permissions"):
+        for word in ("Gemini Neon (High)", "C:\\Users\\jose\\work", "a; b, c", "--model=gemini", "--dangerously-skip-permissions"):
             assert not refused(agy, args=["--model", word]), word
         try:
             im.cmd_notify_attach(types.SimpleNamespace(harness="antigravity", id=conversation, args=["a&b"], queue=False, codex=None, as_="t.nobody"))

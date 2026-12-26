@@ -8609,14 +8609,17 @@ def through_cmd(program):
 
 def for_cmd(program, target):
     # Refuses a TARGET whose id or arguments cmd.exe would act on, if it starts PROGRAM. They are this person's own words, from
-    # `notify attach`, but nothing in them is meant for cmd.exe.
+    # `notify attach`, but nothing in them is meant for cmd.exe. ASCII only, as in codex_wake_text. Brackets, ; and , end a word or a
+    # block of a batch file unless they stand in quotation marks, which Python puts around a word with a space.
     if not through_cmd(program):
         return
     if not re.fullmatch(r"[0-9A-Za-z._-]{1,80}", str(target["id"])):
         raise Fail("%r is not a thread or conversation id" % target["id"])
     for word in target.get("args") or []:
-        if not isinstance(word, str) or re.search(r'[&|<>^%!"\x00-\x1f]', word):
-            raise Fail("cmd.exe starts %s, and would act on & | < > ^ %% ! or a quotation mark in the argument %r" % (program, word))
+        if not isinstance(word, str) or not re.fullmatch(r"[ #$'()*+,./0-9:;=?@A-Z\[\\\]_`a-z{}~-]*", word) or (
+                " " not in word and re.search(r"[(),;]", word)):
+            raise Fail("cmd.exe starts %s, so the argument %s can't be used: only ASCII letters and digits, none of & | < > ^ %% ! or a "
+                       "quotation mark, and ( ) , ; only in one with a space" % (program, ascii(word)))
 
 
 def program_on_path(name, path=None, windows=os.name == "nt"):

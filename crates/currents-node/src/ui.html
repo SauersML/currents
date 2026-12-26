@@ -483,9 +483,9 @@ function link(text, url) {
   const said = goes(text, url);
   if (said == null) return document.createTextNode(text);
   const a = el('a', null, said); a.rel = 'noopener noreferrer'; a.target = '_blank';
-  // It gets its address when it is pressed: a browser may call there as soon as the mouse is over a link that has one.
-  a.tabIndex = 0; a.setAttribute('role', 'link'); a.onpointerdown = () => { a.href = url; };
-  a.onkeydown = ev => { if (ev.key === 'Enter' && !a.hasAttribute('href')) { ev.preventDefault(); a.href = url; a.click(); } };
+  // It gets its address when it is pressed, or its menu opens: a browser may call there as soon as the mouse is over a link that has one.
+  a.tabIndex = 0; a.setAttribute('role', 'link'); a.onpointerdown = a.oncontextmenu = () => { a.href = url; };
+  a.onkeydown = ev => { if (ev.key !== 'Tab') a.href = url; };
   // Pressed by neither, as a screen reader does. (A click() within a click() would do nothing.)
   a.onclick = ev => {
     if (a.hasAttribute('href')) return;

@@ -690,19 +690,21 @@ def as_in_safari(d):
 
 def quiet_links(d):
     """A link in a letter has its address only from when it is pressed; mouse and keyboard then open it."""
-    d.letter("heron", d.new("links"), "[the garden](https://garden.example/a) and https://garden.example/b and https://garden.example/c")
+    d.letter("heron", d.new("links"), "[the garden](https://garden.example/a) and " + " and ".join("https://garden.example/" + x for x in "bcd"))
     d.open()
     d.thread(d.new("links"), "the garden")
     d.js("window.went = []; document.addEventListener('click', ev => { const a = ev.target.closest('.text a'); "
          "if (a && !ev.defaultPrevented) { went.push([a.href, a.target, a.rel]); ev.preventDefault(); } }); 1")
     links = "V.msgs.querySelectorAll('.text a')"
     got = d.js("[...%s].map(a => [a.hasAttribute('href'), a.getAttribute('role'), a.tabIndex, a.textContent])" % links)
-    check("a link says where it goes, and has no address yet", got == [[False, "link", 0, "the garden (https://garden.example/a)"], [False, "link", 0, "https://garden.example/b"],
-                                                                                 [False, "link", 0, "https://garden.example/c"]], got)
+    check("a link says where it goes, and has no address yet", got == [[False, "link", 0, "the garden (https://garden.example/a)"],
+                                                                                 *([False, "link", 0, "https://garden.example/" + x] for x in "bcd")], got)
     d.click(links + "[0]")
     d.js("%s[1].focus()" % links)
     d.key("Enter", 13, text="\r")
     d.js("%s[2].click()" % links)
+    got = d.js("(() => { const a = %s[3]; a.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })); return a.href; })()" % links)
+    check("its menu has the address to copy", got == "https://garden.example/d", got)
     got = d.js("went")
     check("pressed, by mouse, by Enter and by a screen reader, it opens once",
           got == [["https://garden.example/" + x, "_blank", "noopener noreferrer"] for x in "abc"], got)

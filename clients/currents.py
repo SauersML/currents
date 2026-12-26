@@ -6902,12 +6902,16 @@ def tools_piece(name, *more):
 
 def tools_of(path):
     # Whose mail tools are in the file at PATH: a name, "" when somebody put them in themselves, None when there are none.
-    servers = read_settings(path, need_hooks=False).get("mcpServers")
-    entry = next((servers[n] for n in ("currents", "islandmail") if n in servers), None) if isinstance(servers, dict) else None
-    if entry is None:
-        return None
-    args = entry.get("args") if isinstance(entry, dict) else None
-    return str(args[2]) if isinstance(args, list) and len(args) > 3 and args[1] == "--as" and args[3] == "mcp" else ""
+    return next(iter(all_tools_of(path)), None)
+
+
+def all_tools_of(path):
+    # The same for the entry under each name, `currents` first, then the one from before the new name.
+    servers, found = read_settings(path, need_hooks=False).get("mcpServers"), []
+    for entry in [servers[n] for n in ("currents", "islandmail") if n in servers] if isinstance(servers, dict) else []:
+        args = entry.get("args") if isinstance(entry, dict) else None
+        found.append(str(args[2]) if isinstance(args, list) and len(args) > 3 and args[1] == "--as" and args[3] == "mcp" else "")
+    return found
 
 
 # ---- Gemini CLI: hooks and mail tools, both in ~/.gemini/settings.json. Nothing starts a turn in an idle session of it, so
@@ -7577,6 +7581,8 @@ def cmd_notify_install(a):
     ident = load_identity(a.as_)
     if a.print_:
         return print_piece(a.harness, ident["name"])
+    if a.harness in (notify_state().get("only") or {}):  # by hand: from now on it shares this name's mail (name_elsewhere)
+        change_notify_state(lambda state: state["only"].pop(a.harness, None))
     return install_harness(a, ident)
 
 
@@ -8597,10 +8603,11 @@ def cmd_notify_current(a):
 
 
 def name_elsewhere(name, program):
-    # Whether a running session of another program has NAME, the computer's own: PROGRAM got it as the only one here, and leaves
-    # its mail to that session.
-    book = read_book()
-    held = held_by_other(book, name, "%s:%s" % (program, name)) if _addr(name) == _addr(main_name(book) or "") else None
+    # Whether a running session of another program has NAME, which setup gave PROGRAM as the only one here: then the mail is that
+    # session's. Two programs that somebody set up for one name go on sharing its mail.
+    if (notify_state().get("only") or {}).get(program) != name:
+        return False
+    held = held_by_other(read_book(), name, "%s:%s" % (program, name))
     return bool(held) and not held.startswith(program + ":")
 
 
@@ -10288,7 +10295,8 @@ def headless_agy():
             line = _quiet("ps", "-ww", "-o", "args=", "-p", str(pid)).stdout.strip()
             if "agy" in (os.path.basename(program.strip()), os.path.basename((line.split() or [""])[0])):
                 words = re.sub(r"^(?:.*?/)?agy(?=\s|$)", "", line).split()
-                return any(w.split("=")[0] in ("-p", "--print", "--prompt") for w in words)
+                # The second: a turn that antigravity_push starts. Its messages come on stdin, so nobody types there.
+                return any(w.split("=")[0] in ("-p", "--print", "--prompt") for w in words) or "--input-format stream-json" in " ".join(words).replace("=", " ")
             pid = int(up)
         except (OSError, ValueError, subprocess.SubprocessError):
             break
@@ -11230,6 +11238,8 @@ def set_up_programs(name, waking=True):
                     attempt(program, tools, mine)
                 return "as %s; %s" % (mine, "its waking is turned off (currents --as %s notify on %s)" % (mine, program) if off else said)
             if attempt(program, lambda: install(identity(mine))):
+                if not several:
+                    change_notify_state(lambda state: state.setdefault("only", {}).update({program: mine}))  # name_elsewhere
                 tell("%s is here: its sessions are %s. Opt out: currents --as %s notify off" % (PROGRAMS.get(program, "Pi"), mine, mine))
             return "as %s; %s" % (mine, said)
         return job
@@ -11305,11 +11315,8 @@ def remove_programs():
             sys.stderr.write("currents: %s\n" % e)
 
     def json_tools(path, ours, prefix=""):
-        had = False
-        for _ in range(2):  # an entry under each name, for two agents perhaps
-            whose = tools_of(path)
-            had = bool(whose) and change_settings(path, prefix + whose, ours) or had
-        return had
+        # An entry under each name, for two agents perhaps; one that somebody wrote themselves stays.
+        return any([change_settings(path, prefix + whose, ours) for whose in sorted(set(all_tools_of(path)) - {""})])
     claude = find_program("claude")
     for folder in claude_dirs() if claude else []:
         take("Claude Code in " + folder, lambda: claude_tools_out(claude, folder))

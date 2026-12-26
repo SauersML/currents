@@ -11853,7 +11853,7 @@ def main():
         argv, program = argv[:i], argv[i + 1:]
     # Options may stand anywhere, also before the last words: people me --open "I grow moss".
     if words[:1] == ["people"]:
-        argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--open", "--all", "--json"), ("--current",))
+        argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--open", "--lookalike", "--all", "--json"), ("--current",))
     elif words[:1] == ["reply"]:  # reply ID --dm TEXT
         argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--dm", "--open"), ("--file",))
     elif words[:2] in (["current", "new"], ["room", "new"]):

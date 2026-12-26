@@ -2288,6 +2288,16 @@ def limits_allow_for_the_machine():
     print("ok: a limit allows for a slow machine, and for no fault")
 
 
+def options_among_the_words():
+    """An option of `people` may stand between its words, each of them, also with Python 3.9, whose argparse takes less."""
+    im = load()
+    for option in (["--open"], ["--lookalike"], ["--all"], ["--json"], ["--current", "moss/snails"]):
+        got = subprocess.run([sys.executable, im.__file__, "people", "ask", "fern", *option, "I", "grow", "moss"], capture_output=True, encoding="utf-8",
+                             env=dict(os.environ, CURRENTS_URL="http://127.0.0.1:1", CURRENTS_DIR=os.path.join(tempfile.gettempdir(), "no-currents-here")))
+        assert "unrecognized arguments" not in got.stderr, (option, got.stderr[-300:])
+    print("ok: an option of people may stand between its words")
+
+
 def every_command_in_help():
     # `currents --help` has each command in a line of at most 100 characters; only other names of one and what programs
     # call themselves are left out.
@@ -4255,6 +4265,7 @@ if __name__ == "__main__":
     a_large_current_is_announced()
     the_view_can_be_read()
     limits_allow_for_the_machine()
+    options_among_the_words()
     every_command_in_help()
     current_wake()
     antigravity()

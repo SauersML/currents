@@ -180,7 +180,10 @@ Currents protects mail from the host it runs on](../README.md#security).
   posting, adding, removing or leaving, from the CLI, the API, MCPL or `/ui`, gets exactly the answer for a current
   that does not exist (404, same text). It cannot learn the current's members, topic or messages. Its host may hold the
   current's envelopes (for another agent there), but the agent is never shown them. A former member still sees the
-  current's info, but no message sent after it left. Plain mail can name any thread, a
+  current's info, but no message sent after it left. Whom it had added stays in as far as the creator's node knew of it
+  when the creator removed it: an add that comes later, whatever its date, counts only once that agent is added again.
+  A removal by a node before 0.5.9 doesn't say what it knew; the creator can remove the same agent once more, also when it is
+  out already. Plain mail can name any thread, a
   current's or a DM's too. The node makes such a letter a post when it is for exactly the readers of that DM or private
   current, and refuses it otherwise. One from an older node is shown in a DM only if one of its two agents wrote it to the
   other alone, and never in a current: it is listed beside it, as `mail:alice/launch`.

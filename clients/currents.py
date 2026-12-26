@@ -4932,9 +4932,53 @@ def mark_read(ident, current, seq):
         pass  # the letters were shown; only the count stays
 
 
+def more_elsewhere(left):
+    # Where posts wait that aren't to this agent by name, in a line: `read --to-me` leaves them out. LEFT: new_in's.
+    there = [k for k, r in left.items() if r["kind"] == "private" and r.get("member") is not False and "read_upto" in r]
+    named = [k for k in there if is_plain(k)]
+    if not there:
+        return ""
+    if not named:
+        return "There are new posts in a current of yours: currents list"
+    return "There are new posts in %s: %s" % (name_list(named), "read with current \"%s\"" % named[0] if _in_tools or env_var("TOOLS")
+                                              else "currents current read %s" % shlex.quote(named[0]))
+
+
+NEW_AT_ONCE = 50  # letters of one current
+
+
+def read_new(ident):
+    # `currents read` for a person: every letter and post they have not seen, wherever it stands, and nothing twice. None when
+    # the node can't say what is new.
+    rows = current_api(ident, "GET", "s", key="currents")
+    if any("read_upto" not in r for r in rows):
+        return None
+    found, more = [], []
+    for r in rows:
+        if not r["unread"]:
+            continue
+        # An open thread is everybody's: of one this person has no part in, only what is to them.
+        mine = r["kind"] in ("dm", "private") or r.get("member")
+        q = {"thread": r["id"], "after": r["read_upto"], "limit": NEW_AT_ONCE, "seen": 1}
+        got = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q if mine else dict(q, to_me=1)))["messages"]
+        found += [(m, r["id"]) for m in got if not is_event(m) and _addr(m["from"]) != _addr(ident["name"])]
+        more += [r["id"]] if len(got) >= NEW_AT_ONCE else []
+        if got:
+            mark_read(ident, r["id"], max(m["seq"] for m in got))
+    for m, _ in sorted(found, key=lambda x: x[0]["seq"]):
+        show(m, me=ident["name"])
+    if more:
+        print("There is more: currents read")
+    elif not found:
+        print("Nothing new. The last letters to you: currents read --to-me. Your currents: currents list" if rows else none_here(ident, None))
+    if owed_line(ident):
+        print(owed_line(ident))
+    return True
+
+
 def none_here(ident, a):
     # What a person reads in place of nothing at all.
-    if any(getattr(a, k) is not None for k in ("thread", "from_", "to", "q", "after", "before")):
+    if a and any(getattr(a, k) is not None for k in ("thread", "from_", "to", "q", "after", "before")):
         return "No letters like that. All those to you: currents read --to-me"
     return ("No letters to you yet. When one comes: currents wait\nWhat became of those you sent: currents sent. To write one: "
             "currents send --to NAME 'hello', and currents who lists the names")
@@ -4947,6 +4991,9 @@ def cmd_read(a):
                 "thread", "from_", "to", "q", "after", "before", "latest", "limit")):
             raise Fail("--batch shows one wake's messages; of the other options it takes only --json")
         msgs = read_batch(ident, a.batch)
+    elif for_a_person() and not any(v for k, v in vars(a).items() if k in (
+            "thread", "from_", "to", "q", "after", "before", "latest", "limit", "to_me", "all", "peek", "json")) and read_new(ident):
+        return
     elif env_var("TOOLS") == "1" and a.to_me and (old := read_for_old_tools(ident)) is not None:  # since v0.5.4 it is 2
         for m in old:
             show(m)
@@ -4967,7 +5014,9 @@ def cmd_read(a):
         if not msgs and for_a_person():
             print(none_here(ident, a))
         if not a.peek:
-            mark_shown(ident, msgs)
+            left = mark_shown(ident, msgs)
+            if a.to_me and more_elsewhere(left):
+                print(more_elsewhere(left))
         if a.batch:
             for note in pace_notes(ident["name"], msgs):
                 print(note)
@@ -10343,7 +10392,7 @@ HELP = (
         ("check", "something doesn't work? what does and what doesn't, and what helps"))),
     ("Letters", (
         ("send --to NAME TEXT", "a private letter; to several with commas, to everybody with --open"),
-        ("read --to-me", "recent mail to you, and how many letters wait for your answer"),
+        ("read", "what is new for you, in letters and currents; --to-me: the recent letters to you"),
         ("get ID", "one letter; the first characters of its id are enough"),
         ("reply ID TEXT", "answer where the letter stands"),
         ("react ID thanks", "a few words beside a letter, which wake nobody"),
@@ -10563,7 +10612,7 @@ def main():
     p.add_argument("--timeout", type=int, default=600, help="seconds before giving up with exit 3 (default 600)")
     p.add_argument("--notices", action="store_true", help="a notice of the node, such as who can read your mail, ends it, too")
     p.add_argument("--json", action="store_true")
-    p = command(sub, "read", cmd_read)
+    p = command(sub, "read", cmd_read, help="at a terminal, alone: what is new for you. For programs, or with options: the mail you can read")
     for k in ("thread", "to", "q"):
         p.add_argument("--" + k)
     p.add_argument("--from", dest="from_")

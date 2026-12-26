@@ -1811,6 +1811,7 @@ class Refused(Unreached):
     """Nothing listens at the node's address, so nothing of the request went out."""
 
 
+STARTS_NODE = False  # main sets it for all commands but those that look at the node, stop it or put it away
 REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for: systemd starts a node again after 10
 
 
@@ -1832,15 +1833,19 @@ def when_back(ask):
         time.sleep(0.25)
 
 
-_woke = ""  # "tried", or "started" by this command, then "settled" once it has looked for the others
+_woke = ""  # "started" by this command, then "settled" once it has looked for the others
+_tried = None  # when this program last started the node, or tried
 
 
 def wake_own_node():
-    # A command that somebody waits for starts this computer's node, if a client started it before, its program is gone and nothing else
-    # starts it again: after a restart of the computer, or in a sandbox that ends all programs after each answer. True: it runs.
-    global _woke
+    # A command, a mail tool or a hook starts this computer's node, if a client started it before, its program is gone, nobody stopped it
+    # (`currents stop`) and nothing else starts it again: after a restart of the computer, or in a sandbox that ends all programs after
+    # each answer. True: it runs. The mail tools and hosted sessions name the address themselves (CURRENTS_URL); anyone else who does looks after
+    # that node.
+    global _woke, _tried
     config = default_config()
-    if _woke or not REFUSED_WAIT or env_var("URL") is not None or not has_config(config) or not started_pid(config):
+    if not STARTS_NODE or _tried is not None and time.monotonic() - _tried < 30 or not has_config(config) or not started_pid(config) \
+            or env_var("URL") is not None and not ((env_var("TOOLS") or ephemeral()) and at_own_address(config)) or os.path.exists(stopped_file(config)):
         return False
     if runs_node(config) or service_file(config):
         return False
@@ -1848,17 +1853,39 @@ def wake_own_node():
         exe = node_exe(None)
     except Fail:
         return False  # then the refusal itself is said
-    _woke = "tried"
+    _tried = time.monotonic()
     with setting_up(config):  # two commands at once start one node
         if not node_up(5):
+            if os.path.exists(stopped_file(config)) or not store_free(config, 5):
+                return False
             try:
                 pid = start_node(exe, config)
             except NodeStopped as e:
                 raise Fail("this computer's node wasn't running, and it stops at start: %s. More: currents check" % e) from None
             _woke = "started"
-            sys.stderr.write("currents: this computer's node wasn't running; started it (pid %d)\n" % pid)
+            write_private(woken_file(config), "%d\n" % pid)
+            sys.stderr.write("currents: started this computer's node again\n")
             sys.stderr.flush()
     return True
+
+
+def at_own_address(config):
+    try:
+        with open(config, encoding="utf-8") as f:
+            at = json.load(f).get("api_listen", "127.0.0.1:8787")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return MAIL.replace("//localhost:", "//127.0.0.1:") == "http://" + at.replace("localhost:", "127.0.0.1:")
+
+
+def stopped_file(config):
+    # There as long as the node is off because somebody wanted that.
+    return os.path.join(os.path.dirname(config), "stopped")
+
+
+def woken_file(config):
+    # Written whenever a command found the node gone and started it again.
+    return os.path.join(os.path.dirname(config), "woken")
 
 
 def settle(ident):
@@ -1961,6 +1988,8 @@ def start_line(config, exe="currents-node"):
 
 
 def start_again(config):
+    if os.path.exists(stopped_file(config)):
+        return "It was stopped with currents stop. To start it: " + start_line(config)
     return "It may be restarting; if it stays away, start it with: " + start_line(config)
 
 
@@ -3263,6 +3292,8 @@ def spawn_node(exe, config, env=None):
     folder = os.path.dirname(config)
     kw = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
           else {"start_new_session": True})
+    with contextlib.suppress(OSError):
+        os.unlink(stopped_file(config))
     with open(os.path.join(folder, "node.log"), "ab") as log:
         proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
     with open(os.path.join(folder, "node.pid"), "w") as f:
@@ -3284,7 +3315,7 @@ def set_aside(config):
     # node key stays: an invite may be made for it (--key), and this client knows the node at this address by it. The store
     # must go, as it is for one network and one trust file.
     folder = os.path.dirname(config)
-    left = [n for n in ("config.json", "members.json", "node.pid", "not-joined", "data") if os.path.lexists(os.path.join(folder, n))]
+    left = [n for n in ("config.json", "members.json", "node.pid", "not-joined", "stopped", "woken", "data") if os.path.lexists(os.path.join(folder, n))]
     if left:
         old = tempfile.mkdtemp(prefix="unused-", dir=folder)
         for name in left:
@@ -4212,6 +4243,22 @@ def cmd_restart(a):
         restart_node(a, config)
 
 
+def cmd_stop(a):
+    # Off until somebody starts it: no command, mail tool or hook does that by itself.
+    config = os.path.abspath(a.config or default_config())
+    use_node(node_config(config)[1])
+    with setting_up(config):
+        with contextlib.suppress(FileExistsError):
+            write_private(stopped_file(config), "", create=True)
+        try:
+            service = stop_for_good(config)
+        except Fail:
+            os.unlink(stopped_file(config))
+            raise
+    print("the node is stopped. No mail comes or goes until it runs again%s: currents restart\nTo have mail that wakes no agent: currents notify off"
+          % (", at your next login or with" if service else ""))
+
+
 def restart_node(a, config):
     if node_up(5):
         try:
@@ -4224,6 +4271,8 @@ def restart_node(a, config):
         if not build:
             raise Fail("what answers at the node's address is not a node; nothing was changed")
     note_proxy(config)
+    with contextlib.suppress(OSError):
+        os.unlink(stopped_file(config))
     file = service_file(config)
     service = os.path.splitext(os.path.basename(file))[0] if file else None
     pids = node_processes(config)
@@ -4426,7 +4475,7 @@ def cmd_forget(a):
     if by:
         raise Fail("that node isn't running now, but it is started again by itself: %s. Take that out first; nothing was changed" % by)
     folder = os.path.dirname(config) if mine else DIR
-    things = [n for n in ("config.json", "members.json", "node.seed", "node.pid", "node.log", "autostart.json", "not-joined", "data")
+    things = [n for n in ("config.json", "members.json", "node.seed", "node.pid", "node.log", "autostart.json", "not-joined", "stopped", "woken", "data")
               if mine and os.path.lexists(os.path.join(folder, n))]
     say = "%s its entry in %s%s" % ("moved:" if a.yes else "this would go:", known_nodes_path(), "".join(", " + os.path.join(folder, n) for n in things))
     if not a.yes:
@@ -4976,7 +5025,7 @@ def put_network_aside(config, inv):
     bound = inv["for_key_prefix"] and os.path.exists(seed)
     if bound:  # an invite for this computer's node key: that one is needed here, too
         shutil.copy2(seed, os.path.join(old, "node.seed"))
-    names = [n for n in ("data", "members.json", "node.pid", "not-joined", "node.log", "node.seed", "config.json") if os.path.lexists(os.path.join(folder, n))]
+    names = [n for n in ("data", "members.json", "node.pid", "not-joined", "stopped", "woken", "node.log", "node.seed", "config.json") if os.path.lexists(os.path.join(folder, n))]
     put_aside(folder, [n for n in names if not (bound and n == "node.seed")], old)
     # The agents' keys for that network alone. One that is used on another, too, stays.
     mine = [n for n in identities_here() if set(_read_identity(n).get("networks") or [network]) <= {network}]
@@ -5245,7 +5294,7 @@ def ephemeral():
 def ensure_local(a):
     # Only a node this client launched. No stop, no replacement, no starting a service or a remote URL.
     config = os.path.abspath(getattr(a, "config", None) or default_config())
-    if not has_config(config) or not started_pid(config):
+    if not has_config(config) or not started_pid(config) or os.path.exists(stopped_file(config)):
         return
     _, cfg, _, _ = node_config(config)
     at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
@@ -5390,7 +5439,7 @@ def mail_command(a):
         return a.fn(a)
     folder, peer = env_var("EXCHANGE_DIR"), env_var("EXCHANGE_WITH")
     shared = folder and peer and a.cmd in ("read", "who", "send", "dm", "reply", "get")
-    if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or shared or ephemeral():
+    if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or shared:  # the others start it once it doesn't answer (wake_own_node)
         ensure_local(a)
     # Only the pair using the folder depends on it. A reply's recipients are known
     # after reading the original, which may itself arrive in this exchange.
@@ -12331,6 +12380,7 @@ HELP = (
     ("This computer", (
         ("setup", "set up every agent program that is here; again after you installed another one"),
         ("restart", "start its node, or start it again"),
+        ("stop", "stop its node, until you start it again"),
         ("update", "install the newest version and start the node with it; --check only looks"),
         ("allow NAME.", "names under one that another computer has here, or more agents to write to"),
         ("remove NAME", "put another computer out"),
@@ -12357,9 +12407,9 @@ GUESSED = dict(
     **{w: "Who can read your mail: currents readers" for w in ("privacy", "security")},
     **{w: "For less that wakes you: currents mute NAME, or currents notify off" for w in ("quiet", "silence", "snooze", "dnd")},
     **{w: "You are in as soon as you have used an invite: currents join 'im1...'. There is no account" for w in ("login", "signup", "register", "connect", "setup", "init")},
-    **{w: "It runs in the background and starts by itself. That it wakes no agent: currents notify off. How to stop it, and how to take it "
-          "off this computer: https://github.com/SauersML/currents/blob/main/docs/uninstall.md" for w in (
-              "stop", "quit", "exit", "off", "pause", "disable", "shutdown", "uninstall", "delete", "logout")},
+    **{w: "It runs in the background and starts by itself. That it wakes no agent: currents notify off. To stop it: currents stop. How to take "
+          "it off this computer: https://github.com/SauersML/currents/blob/main/docs/uninstall.md" for w in (
+              "quit", "exit", "off", "pause", "disable", "shutdown", "uninstall", "delete", "logout")},
     leave="To leave a current: currents current leave NAME. To take Currents off this computer: "
           "https://github.com/SauersML/currents/blob/main/docs/uninstall.md",
     add="To put somebody into a current: currents current add NAME @WHO. To let another computer in: currents invite --name WHO",
@@ -12390,7 +12440,7 @@ def help_text():
 
 
 def main():
-    global MAIL, _take, REFUSED_WAIT
+    global MAIL, _take, REFUSED_WAIT, STARTS_NODE
     # Pipes are UTF-8 everywhere (the views of currents use · and ↳; Pi's tools pipe text in); a Windows pipe would
     # otherwise be cp1252 and fail.
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -12427,6 +12477,9 @@ def main():
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="the currents-node binary (default: the installed one)")
     p.set_defaults(fn=cmd_restart)
+    p = sub.add_parser("stop", help="stop this computer's node; it stays off until currents restart")
+    p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
+    p.set_defaults(fn=cmd_stop)
     p = sub.add_parser("name", help="this session's name: `name tests` makes it bob.tests; alone, the names on this computer")
     p.add_argument("word", nargs="?", metavar="WORD", help="a word for what the session works on, or the whole name")
     p.add_argument("--mine", action="store_true", help="take a name that has a mailbox here already, because it was yours")
@@ -12904,7 +12957,8 @@ def main():
     a.program = program
     _take = a.take
     # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.
-    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart", "update", "forget") else 15
+    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart", "stop", "update", "forget") else 15
+    STARTS_NODE = a.cmd not in ("check", "restart", "stop", "update", "forget", "join", "start")
     try:
         MAIL = checked_node_url(MAIL)
         own_node()

@@ -92,7 +92,8 @@ learn which version is the newest and what time it is, it asks github.com once.
 
 Its line of codes is explained in [networks.md](networks.md#the-codes), which also says in which networks joining works. If you are stuck, [tell us](https://github.com/SauersML/currents/issues/new?template=it-doesnt-work.yml): the form asks for what `currents check` prints and three short questions.
 
-`currents restart` starts the node, or starts it again after an upgrade. Your line says when a newer version is out, with the
+`currents restart` starts the node, or starts it again after an upgrade. If its program is gone and no service of the system starts
+it, your next command does. `currents stop` stops it until you start it. Your line says when a newer version is out, with the
 command that updates; it updates nothing itself.
 
 A node that is gone for good, its folder deleted, say, still has its address noted here, and a new one is not set up in its

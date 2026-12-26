@@ -2933,7 +2933,8 @@ def hosted_mail():
         assert out.count("can't be used") == 1 and "updated the shared file" in out, out
         for cmd in ("search", "wait", "watch"):
             run(cmd)
-            assert visits[-1] == cmd
+            assert calls[-1] == cmd
+        assert not {"search", "wait", "watch"} & set(visits), visits  # with a shared folder the node has to run before; else a command starts it that needs it
     print("ok: hosted mail distinguishes stored letters, file handoff and delivery")
 
 

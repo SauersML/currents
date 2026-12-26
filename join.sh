@@ -236,6 +236,7 @@ if [ -s "$CONFIG" ]; then
     if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); else NAME=$(main_name); fi
 fi
 start_node_bg() {
+    rm -f "$IM/node/stopped"
     nohup "$NODE_BIN" run "$CONFIG" >>"$IM/node/node.log" 2>&1 </dev/null &
     echo $! >"$IM/node/node.pid"
     up_within 30

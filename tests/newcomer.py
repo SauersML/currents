@@ -338,7 +338,7 @@ def main():
             check("which it is", rc == 0 and "Triton" in out, out)
         rc, out = cl("mac", "current", "read", "nonsense")
         check("for a program that is no error, as before", rc == 0 and "no messages you can read yet" in out, out)
-        for word, says in (("group", "currents current new"), ("inbox", "currents read"), ("stop", "currents notify off"), ("uninstall", "docs/uninstall.md"),
+        for word, says in (("group", "currents current new"), ("inbox", "currents read"), ("pause", "currents stop"), ("uninstall", "docs/uninstall.md"),
                            ("sned", "Did you mean currents send?"), ("xyzzy", "currents --help")):
             rc, out = cl("mac", word, "x")
             check("%s: the right word" % word, rc == 2 and "there is no command %s." % word in out and says in out and "invalid choice" not in out

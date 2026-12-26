@@ -6,6 +6,7 @@ the next command starts the node again, and the mail goes on. Real nodes and the
   python3 tests/own_first.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import alone  # noqa: F401 - first: a home folder of its own
+import concurrent.futures
 import json
 import os
 import re
@@ -34,7 +35,7 @@ def main():
     def at(who, *names):
         return os.path.join(work, who, *names)
 
-    def go(who, *words, **more):
+    def go(who, *words, said=None, **more):
         os.makedirs(at(who), exist_ok=True)
         if words[0] in ("join", "start"):
             api, udp = ports.setdefault(who, (free_port(), free_port(socket.SOCK_DGRAM)))
@@ -43,7 +44,7 @@ def main():
         # One of them has nothing but our programs in its PATH, as on a small system: no ps there.
         few = sys.platform.startswith("linux") and who == "new"
         env.update(HOME=at(who), USERPROFILE=at(who), CURRENTS_DIR=at(who, ".currents"), PATH=bins + ("" if few else os.pathsep + env["PATH"]), **more)
-        p = subprocess.run([sys.executable, a.currents, *words], env=env, cwd=at(who), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        p = subprocess.run([sys.executable, a.currents, *words], env=env, cwd=at(who), input=said or "", stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, encoding="utf-8", timeout=300)
         return p.returncode, p.stdout
 
@@ -111,11 +112,11 @@ def main():
         rows = {c["what"]: c for c in json.loads(out)["checks"]}
         check("check only looks: it starts nothing", rows["node"]["code"] == "N4" and not im.proc_start(pid("new")), out)
         rc, out = go("new", "read")
-        check("read starts the node, says so in one line, and shows what came meanwhile", rc == 0 and out.count("wasn't running; started it") == 1
+        check("read starts the node, says so in one line, and shows what came meanwhile", rc == 0 and out.count("started this computer's node again") == 1
               and "are you there?" in out, out)
         check("(it ends again)", end("new"))
         rc, out = go("new", "send", "--to", "moss", "yes, I am")
-        check("so does send, and it waits until the letter is there", rc == 0 and "wasn't running; started it" in out and "it has arrived" in out, out)
+        check("so does send, and it waits until the letter is there", rc == 0 and "started this computer's node again" in out and "it has arrived" in out, out)
         check("  so the node may end at once", end("new") and wait_for(
             lambda: "yes, I am" in go("moss", "read", "--to-me", "--peek")[1], timeout=5, every=1)[0], go("moss", "read", "--to-me", "--peek", "--latest", "3")[1])
         if os.name != "nt":
@@ -124,8 +125,29 @@ def main():
             with open(unit, "w") as f:
                 f.write("[Service]\nExecStart=currents-node run %s\n" % at("new", ".currents", "node", "config.json"))
             rc, out = go("new", "who")
-            check("one that the system starts is left to it", rc == 1 and "started it" not in out and not im.proc_start(pid("new")), out)
+            check("one that the system starts is left to it", rc == 1 and "started this" not in out and not im.proc_start(pid("new")), out)
             os.unlink(unit)
+
+        # Several at once, a mail tool, and one that was stopped on purpose.
+        with concurrent.futures.ThreadPoolExecutor(4) as many:
+            said = [o for _, o in many.map(lambda _: go("new", "who"), range(4))]
+        check("four commands at once start one node", sum(o.count("started this computer's node again") for o in said) == 1
+              and all("moss" in o for o in said), "\n--\n".join(said))
+        check("(it ends)", end("new"))
+        call = "".join(json.dumps(dict(m, jsonrpc="2.0")) + "\n" for m in (
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "1"}}},
+            {"method": "notifications/initialized"}, {"id": 2, "method": "tools/call", "params": {"name": "who", "arguments": {}}}))
+        rc, out = go("new", "mcp", said=call)
+        check("a mail tool starts it, too", '"id": 2' in out.replace('"id":2', '"id": 2') and "moss" in out and im.proc_start(pid("new")), out)
+        rc, out = go("new", "stop")
+        check("currents stop: it is off, and says how to start it", rc == 0 and "currents restart" in out and not im.proc_start(pid("new")), out)
+        rc, out = go("new", "read")
+        check("  then no command starts it, and the answer says why", rc == 1 and "stopped with currents stop" in out and not im.proc_start(pid("new")), out)
+        rc, out = go("new", "restart")
+        check("  restart does", rc == 0 and im.proc_start(pid("new")), out)
+        end("new")
+        rc, out = go("new", "who")
+        check("  and from then on it is started again when it is gone", rc == 0 and "started this computer's node again" in out, out)
     finally:
         for who in ports:
             end(who, signal.SIGTERM)

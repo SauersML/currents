@@ -4065,6 +4065,41 @@ def agy_only_from_path():
     print("ok: agy and the others are started from a folder of PATH, never from the current folder")
 
 
+def node_beside_the_client():
+    """An agent program that was started from a desktop has no ~/.local/bin on its PATH: the node's program is found all the same,
+    where the installer put it, and nowhere else."""
+    end, path = ".exe" if os.name == "nt" else "", os.environ.get("PATH")
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        exe = os.path.join(d, "bin", "currents-node" + end)
+        for folder in ("bin", "empty", os.path.join("share", "currents"), os.path.join("src", "clients")):
+            os.makedirs(os.path.join(d, folder))
+        with open(exe, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(exe, 0o755)
+
+        def found(*folder):
+            client = os.path.join(d, *folder, "currents.py")
+            shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"), client)
+            spec = importlib.util.spec_from_file_location("beside", client)
+            im = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(im)
+            try:
+                return im.node_exe(im.argparse.Namespace(bin=None))
+            except im.Fail as e:
+                return str(e)
+        try:
+            os.environ["PATH"] = os.path.join(d, "empty")
+            assert os.path.normcase(found("share", "currents")) == os.path.normcase(exe), found("share", "currents")
+            assert "not on PATH" in found("src", "clients"), "a copy that no installer put there has no program beside it"
+            os.environ["PATH"] = os.path.join(d, "other")
+            shutil.copytree(os.path.join(d, "bin"), os.path.join(d, "other"))
+            assert os.path.normcase(found("share", "currents")) == os.path.normcase(os.path.join(d, "other", "currents-node" + end)), "PATH goes first"
+        finally:
+            os.environ["PATH"] = path
+    print("ok: the node's program beside an installed client, without ~/.local/bin on PATH")
+
+
 def agy_presence_lock():
     """A conversation counts as open while another holds its presence lock, and for no other reason: first with a real lock of
     this system, then with the errors that Windows and other file systems can give."""
@@ -4288,6 +4323,7 @@ if __name__ == "__main__":
     our_line_is_judged()
     args_that_clash()
     agy_only_from_path()
+    node_beside_the_client()
     agy_presence_lock()
     words_for_cmd()
     push_that_fails()

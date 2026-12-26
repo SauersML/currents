@@ -2943,8 +2943,17 @@ def owner_step(action, config, arg, body, timeout=60, path=None):
     return http("POST", MAIL + "/api/" + (path or action + "s"), body, timeout=timeout)
 
 
+def node_beside():
+    # The node's program where the installer put it, for a client that lies where the installer puts that: ~/.local/bin and
+    # ~/.local/share/currents. A program that was started from a desktop has no ~/.local/bin on its PATH.
+    share = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    exe = os.path.join(os.path.dirname(share), "bin", "currents-node" + (".exe" if os.name == "nt" else ""))
+    return exe if os.path.basename(share) == "share" and os.path.isfile(exe) and os.access(exe, os.X_OK) else None
+
+
 def node_exe(a):
-    exe = getattr(a, "bin", None) or program_on_path("currents-node") or program_on_path("islandmail-node")  # the old name
+    exe = (getattr(a, "bin", None) or program_on_path("currents-node") or program_on_path("islandmail-node")  # the old name
+           or node_beside())
     if not exe:
         raise Fail("currents-node is not on PATH. The installer puts it there: https://github.com/SauersML/currents#install "
                    "(for one you built yourself: --bin PATH)")

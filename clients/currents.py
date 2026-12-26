@@ -1728,7 +1728,8 @@ def service_file(config):
             try:
                 if name.endswith(end):
                     with open(os.path.join(folder, name), encoding="utf-8") as f:
-                        if config in html.unescape(f.read()):
+                        text = html.unescape(f.read())
+                        if any(c in text for c in config_names(config)):
                             return os.path.join(folder, name)
             except (OSError, ValueError):
                 pass
@@ -2764,7 +2765,7 @@ def runs_node(config):
         said = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return True
-    return not said.strip() or config in said
+    return not said.strip() or any(c in said for c in config_names(config))
 
 
 def came_up(config):
@@ -3543,7 +3544,7 @@ def node_processes(config):
     for line in _quiet("ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args=").stdout.splitlines():
         pid, _, args = line.strip().partition(" ")
         exe, _, of = args.strip().partition("-node run ")
-        if of in (config, os.path.realpath(config)) and os.path.basename(exe) in ("currents", "islandmail"):
+        if of in config_names(config) + [os.path.realpath(config)] and os.path.basename(exe) in ("currents", "islandmail"):
             found.append(int(pid))
     return found
 
@@ -3584,6 +3585,12 @@ def store_free(config, secs):
 
 def cmd_restart(a):
     # The node of this computer, started again with the program that is installed now: by launchd or systemd if one of them runs it.
+    by_hand = getattr(a, "bring_over", False)
+    if by_hand and a.config:
+        raise Fail("--bring-over is for the folder of this user, not for a --config")
+    if not a.config and finish_move():
+        print("the node runs again, in ~/.currents")
+        return renew_programs()
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
     if node_up(5):
@@ -3602,6 +3609,19 @@ def cmd_restart(a):
     pids = node_processes(config)
     if node_up(5) and not pids and not service:
         raise Fail("the node runs, and it is not clear how it was started; stop it there and start it again. Nothing was changed")
+    old, alone = what_is_old() if not a.config else (None, False)
+    if old and (by_hand or not alone):
+        if by_hand:
+            for name in ("CURRENTS_DIR", "ISLANDMAIL_DIR"):
+                os.environ.pop(name, None)
+        done = bring_over(old, a.bin)
+        if done:
+            print("the node runs again. What was here under the old name, %s, is now under Currents, in ~/.currents; the old paths and commands lead there" % OLD_NAME)
+        elif done is False:
+            print("the node runs again")
+        if done is not None:
+            return renew_programs()
+        old = None  # it could not even be prepared: a restart as always
     before = {p: proc_start(p) for p in pids}
     by, held = None, None
     if service and sys.platform == "darwin":
@@ -3658,6 +3678,910 @@ def cmd_restart(a):
             raise Fail("the node did not answer within a minute; see %s" % log)
         time.sleep(0.2)
     print("the node runs again")
+    if old:
+        sys.stderr.write("currents: this installation is from before the new name and partly set up by hand, so it stays as it is. To bring it over: "
+                         "currents restart --bring-over\n")
+    if not a.config and not env_var("DIR"):
+        renew_programs()
+
+
+# ---- from before the new name: Currents was called islandmail until 0.5. `currents restart` brings what is here under that name
+# over: the folder, the node's start at login, and our entries in agent programs. The old paths go on as links. ----
+#
+# What it will do is written down first (~/.currents-moving), with the files it needs made beside their places, so that a full disk
+# stops it before anything has changed. After a kill, the next `currents restart` finishes if the folder has moved, else it undoes.
+# What somebody set up by hand is left alone, unless they say --bring-over.
+
+NEW_LABEL, NEW_UNIT = "org.currents.node", "currents-node"
+FORGET_WAIT = 15  # seconds for a node that was just stopped to let go of its port and its files
+
+
+def old_and_new():
+    home = os.path.expanduser("~")
+    return os.path.join(home, OLD_FOLDER), os.path.join(home, ".currents")
+
+
+def same_place(a, b):
+    return os.path.lexists(a) and os.path.lexists(b) and os.path.realpath(a) == os.path.realpath(b)
+
+
+def config_names(config):
+    # CONFIG, and the same file by the folder's other name, where one is a link to the other: what started the node may say either.
+    out = [config]
+    for a, b in (old_and_new(), old_and_new()[::-1]):
+        if config.startswith(a + os.sep) and same_place(b, a):
+            out.append(b + config[len(a):])
+    return out
+
+
+def from_before(text):
+    # Whether TEXT, a command or a path of ours, leads into the folders of an installation under the old name.
+    said = [str(text)]
+    with contextlib.suppress(ValueError):
+        said.append(" ".join(shlex.split(said[0])))  # a home with a quote or a space in its name
+    home = os.path.expanduser("~").replace("\\", "/")
+    return any(home + p in t.replace("\\", "/") for t in said for p in ("/" + OLD_FOLDER + "/", "/.local/share/%s/" % OLD_NAME))
+
+
+def serves_home(program):
+    # Whether PROGRAM (launchctl, systemctl, crontab) is about the home this runs in. The system's own serves this user's real
+    # one, whatever HOME says: in a trial with a HOME of its own nothing of the user's may be touched.
+    where = shutil.which(program)
+    if not where:
+        return False
+    if not os.path.realpath(where).startswith(("/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/")):
+        return True  # a stand-in
+    import pwd
+    try:
+        return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir) == os.path.realpath(os.path.expanduser("~"))
+    except KeyError:
+        return False
+
+
+def unit_word(x):
+    # One word of a systemd command, as join.sh writes it.
+    return x if re.fullmatch(r"[A-Za-z0-9_./-]*", x) else '"%s"' % re.sub(r'([\\"])', r"\\\1", x).replace("%", "%%")
+
+
+def starts_at_login(old, new):
+    # What starts the node of this folder by itself, each {"kind", "from", "to", "was", "now"}: a file and the one that takes its
+    # place, or cron's line. "now" is None for one that isn't as join.sh wrote it (but for the proxy and other variables).
+    home = os.path.expanduser("~")
+    configs, found = [os.path.join(f, "node", "config.json") for f in (old, new)], []
+    bins = [os.path.join(home, ".local", "bin", n) for n in (OLD_UNIT, NEW_UNIT)]
+
+    def add(kind, path, was, now, to=None):
+        if now is not None and (not os.path.exists(bins[1]) or to and to != path and os.path.lexists(to) or path and os.path.islink(path)):
+            now = None
+        found.append({"kind": kind, "from": path, "to": to if now is not None else path, "was": was, "now": now})
+    folder, end = {"darwin": (os.path.join(home, "Library", "LaunchAgents"), ".plist")}.get(
+        sys.platform, (os.path.join(home, ".config", "systemd", "user"), ".service"))
+    for name in sorted(os.listdir(folder)) if os.name != "nt" and os.path.isdir(folder) else ():
+        path = os.path.join(folder, name)
+        try:
+            if not name.endswith(end):
+                continue
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, ValueError):
+            continue
+        if not any(c in html.unescape(text) for c in configs):
+            continue
+        stem, now = name[:-len(end)], None
+        if end == ".plist":
+            import plistlib
+
+            def job(label, exe, home_):
+                log = os.path.join(home_, "node", "node.log")
+                return {"Label": label, "ProgramArguments": [exe, "run", os.path.join(home_, "node", "config.json")], "RunAtLoad": True,
+                        "KeepAlive": True, "ThrottleInterval": 10, "StandardOutPath": log, "StandardErrorPath": log}
+            try:
+                have = plistlib.loads(text.encode())
+                env = {k: have.pop(k) for k in ("EnvironmentVariables",) if k in have}
+            except (ValueError, AttributeError, plistlib.InvalidFileException):
+                have, env = None, {}
+            if stem in (OLD_LABEL, NEW_LABEL) and any(have == job(stem, b, f) for b in bins for f in (old, new)):
+                now = plistlib.dumps(dict(job(NEW_LABEL, bins[1], new), **env), sort_keys=False).decode()
+            to = os.path.join(folder, NEW_LABEL + end)
+        else:
+            def unit(what, exe, home_):
+                return ("[Unit]\nDescription=%s node\nAfter=network-online.target\n\n[Service]\nExecStart=%s run %s\nRestart=always\n"
+                        "RestartSec=10\n\n[Install]\nWantedBy=default.target\n" % (
+                            what, unit_word(exe), unit_word(os.path.join(home_, "node", "config.json"))))
+            env = "".join(re.findall(r"(?m)^Environment=.*\n", text))
+            bare = re.sub(r"(?m)^Environment=.*\n", "", text)
+            if stem in (OLD_UNIT, NEW_UNIT) and any(bare == unit(w, b, f) for w in (OLD_NAME, "currents") for b in bins for f in (old, new)):
+                now = unit("currents", bins[1], new).replace("[Service]\n", "[Service]\n" + env)
+            to = os.path.join(folder, NEW_UNIT + end)
+        add("launchd" if end == ".plist" else "systemd", path, text, now, to)
+    try:
+        table = _quiet("crontab", "-l").stdout.splitlines() if os.name != "nt" and serves_home("crontab") else []
+    except (OSError, subprocess.SubprocessError):
+        table = []
+    for line in table:
+        try:
+            words = shlex.split(line.replace("\\%", "%")) if line.startswith("@reboot ") else []
+        except ValueError:
+            words = []
+        hit = [f for f, c in zip((old, new), configs) if c in words]
+        if not hit or "run" not in words:
+            continue
+        q = lambda x: shlex.quote(x).replace("%", "\\%")
+        env = re.match(r"@reboot ((?:\w+=\S+ )*)", line)[1]
+        rest = words[1 + len(shlex.split(env.replace("\\%", "%"))):]
+        log = os.path.join(hit[0], "node", "node.log")
+        plain = rest in [[b, "run", os.path.join(hit[0], "node", "config.json"), ">>" + log, "2>&1"] for b in bins]
+        add("cron", None, line, "@reboot %s%s run %s >>%s 2>&1" % (env, q(bins[1]), q(configs[1]), q(os.path.join(new, "node", "node.log")))
+            if plain else None)
+    return found
+
+
+def what_is_old():
+    # What `restart` would bring over, and why not by itself: (plan, by_hand). The plan is None when folder and start at login have
+    # nothing from before the new name, or can't be brought over at all.
+    old, new = old_and_new()
+    folder = os.path.isdir(old) and not os.path.isdir(new)
+    if os.path.realpath(DIR) not in (os.path.realpath(old), os.path.realpath(new)) or os.path.isdir(new) and os.path.realpath(DIR) != os.path.realpath(new):
+        return None, False
+    starts = starts_at_login(old, new) if folder or same_place(old, new) or not os.path.lexists(old) else []
+    if not folder:  # it has moved: a file made by hand goes on by the link
+        starts = [s for s in starts if s["now"] is not None and (s["from"] != s["to"] or s["was"] != s["now"])]
+        starts = [s for s in starts if OLD_NAME in ((s["from"] or "") + s["was"]).replace(os.path.expanduser("~"), "")]
+        if not starts:
+            return None, False
+    programs = {"launchd": "launchctl", "systemd": "systemctl", "cron": "crontab"}
+    if any(s["kind"] != "systemd" and not serves_home(programs[s["kind"]]) for s in starts) \
+            or shutil.which("systemctl") and any(s["kind"] == "systemd" for s in starts) and not serves_home("systemctl"):
+        return None, False
+    by_hand = bool(env_var("DIR")) or os.path.islink(old) and folder or len(starts) > 1 or any(s["now"] is None for s in starts)
+    return {"old": old, "new": new, "folder": folder, "starts": starts}, by_hand
+
+
+def moving_path():
+    return old_and_new()[1] + "-moving"
+
+
+@contextlib.contextmanager
+def moving_lock():
+    # One at a time. The file is beside the folder, as Windows moves no folder in which a file is open.
+    path = moving_path() + ".lock"
+    while True:
+        f = open(path, "a+")
+        try:
+            if os.name == "nt":
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            raise Fail("another `currents restart` is at work; wait until it has ended") from None
+        try:
+            if os.name == "nt" or os.stat(path).st_ino == os.fstat(f.fileno()).st_ino:
+                break
+        except FileNotFoundError:
+            pass
+        f.close()  # the one before took its file away with it
+    try:
+        yield
+    finally:
+        if os.name != "nt":
+            os.unlink(path)
+        f.close()
+        if os.name == "nt":
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+
+def move_step(name):
+    # The tests end it here, as a kill would.
+    if os.environ.get("CURRENTS_TEST_KILL_AT") == name:
+        os._exit(9)
+
+
+def exchange(a, b):
+    # The two names change places in one step. False where this system or disk can't do that.
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        a, b = os.fsencode(a), os.fsencode(b)
+        if sys.platform == "darwin":
+            return libc.renamex_np(a, b, ctypes.c_uint(2)) == 0  # RENAME_SWAP
+        return libc.renameat2(-100, a, -100, b, ctypes.c_uint(2)) == 0  # AT_FDCWD, RENAME_EXCHANGE
+    except (AttributeError, OSError):
+        return False
+
+
+def link_folder(m, old, new):
+    # The name OLD leads to NEW from now on.
+    if os.path.lexists(old):
+        return
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(new, old)
+    else:
+        os.symlink(os.path.basename(new), old)
+
+
+def unlink_folder(path, other):
+    # Takes away the link PATH, and never a folder.
+    if os.path.islink(path):
+        os.unlink(path)
+    elif os.name == "nt" and same_place(path, other):
+        os.rmdir(path)
+
+
+def swap_folders(m, old, new):
+    # The folder OLD gets the name NEW, and OLD becomes a link to it. On macOS and Linux in one step, where the disk can: until then NEW
+    # is a link to itself, which nobody takes for a folder.
+    if os.name != "nt":
+        if os.path.islink(new):
+            os.unlink(new)
+        os.symlink(os.path.basename(new), new)
+        move_step("linked")
+        if os.environ.get("CURRENTS_TEST_KILL_AT") != "renamed" and exchange(old, new):
+            return
+        os.unlink(new)
+    until = time.monotonic() + FORGET_WAIT
+    while True:
+        try:
+            os.rename(old, new)
+            break
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() > until:
+                raise Fail("a program still has a file in the folder open") from None
+            time.sleep(0.2)
+    move_step("renamed")
+    try:
+        link_folder(m, old, new)
+    except OSError:
+        os.rename(new, old)
+        raise
+
+
+def moved(m):
+    if m["folder"]:
+        return os.path.isdir(m["new"])
+    return any(s["to"] != s["from"] and not os.path.lexists(s["from"]) for s in m["starts"] if s["from"])
+
+
+def moving_config(m):
+    return os.path.join(m["new"] if os.path.isdir(m["new"]) else m["old"], "node", "config.json")
+
+
+def renamed_config(raw, old, new):
+    # The config with every path into OLD leading into NEW, else as it is. None when there is nothing to do, or it isn't plain.
+    def there(v):
+        if isinstance(v, dict):
+            return {k: there(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [there(x) for x in v]
+        return new + v[len(old):] if isinstance(v, str) and (v == old or v.startswith((old + "/", old + os.sep))) else v
+    text = raw.decode()
+    q = lambda p: json.dumps(p, ensure_ascii=False)[1:-1]
+    out = re.sub('(?<=")%s(?=[/\\\\"])' % re.escape(q(old)), lambda _: q(new), text)
+    return out.encode() if out != text and json.loads(out) == there(json.loads(text)) else None
+
+
+def prepare_move(m):
+    # Everything that needs room on the disk. Until here nothing has changed.
+    write_private(moving_path(), json.dumps(m))
+    move_step("planned")
+    files = [(s["from"], s["to"], s["now"]) for s in m["starts"] if s["from"] and s["now"] is not None]
+    config = moving_config(m)
+    if m["folder"] and not os.path.islink(config):
+        with open(config, "rb") as f:
+            now = renamed_config(f.read(), m["old"], m["new"])
+        if now:
+            files.append((config, config, now))
+    for was, to, now in files:
+        with open(was, "rb") as f:
+            write_private(was + ".currents-old", f.read())
+        write_private(to + ".currents-new", now)
+        for f in (was + ".currents-old", to + ".currents-new"):
+            shutil.copymode(was, f)
+    move_step("prepared")
+
+
+def clean_move(m):
+    config = moving_config(m)
+    for path in [config] + [p for s in m["starts"] for p in (s["from"], s["to"]) if p]:
+        for end in (".currents-old", ".currents-new"):
+            with contextlib.suppress(FileNotFoundError):
+                _while_open_elsewhere(os.unlink, path + end)
+    with contextlib.suppress(FileNotFoundError):
+        _while_open_elsewhere(os.unlink, moving_path())
+
+
+def service_name(path):
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def stop_for_move(m):
+    # The node, and what would start it again.
+    for s in m["starts"]:
+        for path in {s["from"], s["to"]} - {None}:
+            if s["kind"] == "launchd":
+                job = "gui/%d/%s" % (os.getuid(), service_name(path))
+                _quiet("launchctl", "bootout", job)
+                until = time.monotonic() + 20
+                while not _quiet("launchctl", "print", job).returncode:
+                    if time.monotonic() > until:
+                        raise Fail("launchd did not let go of the node")
+                    time.sleep(0.2)
+            elif s["kind"] == "systemd" and shutil.which("systemctl"):
+                _quiet("systemctl", "--user", "stop", service_name(path))
+    pids = {p: proc_start(p) for p in node_processes(moving_config(m))}
+
+    def gone(secs):
+        until = time.monotonic() + secs
+        while any(began and proc_start(p) == began for p, began in pids.items()):
+            if time.monotonic() > until:
+                return False
+            time.sleep(0.1)
+        return True
+    for how in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+        for p, began in pids.items():
+            signal_node(p, began, how)
+        if gone(15):
+            return
+    raise Fail("the node did not stop")
+
+
+@contextlib.contextmanager
+def store_held(config, secs=FORGET_WAIT):
+    # The node's own lock on its mail, so that no node opens it meanwhile. On Windows an open file would keep the folder from
+    # moving, and a node that has the store open does that by itself.
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+    path = os.path.join(os.path.dirname(config), node_config(config)[1]["data_dir"], "mail.sqlite.lock")
+    try:
+        f = open(path, "rb")
+    except FileNotFoundError:
+        yield
+        return
+    with f:
+        until = time.monotonic() + secs
+        while True:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > until:
+                    raise Fail("another program has the node's mail open") from None
+                time.sleep(0.1)
+        yield
+
+
+def change_cron(was, now):
+    table = _quiet("crontab", "-l").stdout.splitlines()
+    if was in table:
+        table[table.index(was)] = now
+        if _quiet("crontab", "-", input="\n".join(table) + "\n").returncode:
+            raise Fail("cron did not take the new line")
+
+
+def start_files_over(m, back=False):
+    for s in m["starts"]:
+        if s["now"] is None:
+            continue
+        if s["kind"] == "cron":
+            change_cron(*((s["now"], s["was"]) if back else (s["was"], s["now"])))
+            continue
+        ctl = s["kind"] == "systemd" and shutil.which("systemctl")
+        source, to, leave = (s["from"] + ".currents-old", s["from"], s["to"]) if back else (s["to"] + ".currents-new", s["to"], s["from"])
+        if leave != to and os.path.lexists(leave) and (not back or os.path.lexists(source)):
+            if ctl:
+                _quiet("systemctl", "--user", "disable", service_name(leave))
+            os.unlink(leave)
+        if os.path.lexists(source):
+            os.replace(source, to)
+        if ctl:
+            _quiet("systemctl", "--user", "daemon-reload")
+
+
+def start_moved(m, exe, back=False):
+    # Starts the node as it was started before, and waits until this very node answers. A large store may take minutes at its first
+    # start with a new version: as long as its program runs, that is no failure.
+    config, by_service, proc = moving_config(m), False, None
+    use_node(node_config(config)[1])
+    for s in m["starts"]:
+        path = s["from"] if back else s["to"]
+        if s["kind"] == "launchd":
+            until = time.monotonic() + 10
+            while _quiet("launchctl", "bootstrap", "gui/%d" % os.getuid(), path).returncode:
+                if time.monotonic() > until or not _quiet("launchctl", "print", "gui/%d/%s" % (os.getuid(), service_name(path))).returncode:
+                    break
+                time.sleep(1)  # it lets go of the one before a little later
+            by_service = not _quiet("launchctl", "print", "gui/%d/%s" % (os.getuid(), service_name(path))).returncode or by_service
+        elif s["kind"] == "systemd" and shutil.which("systemctl"):
+            do = ("start",) if s["now"] is None else ("enable", "--now")
+            by_service = not _quiet("systemctl", "--user", *do, service_name(path)).returncode or by_service
+    kept = login_file(config)[1] if os.name == "nt" else {}
+
+    def start():
+        program = exe or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(None))
+        return spawn_node(program, config, dict(kept.get("env", {}), **os.environ))
+    if not by_service:
+        proc = start()
+    began, seen, told = time.monotonic(), time.monotonic(), False
+    while not node_up(5):
+        now = time.monotonic()
+        if proc.poll() is None if proc else node_processes(config):
+            seen = now
+        elif proc and now - began < 15:  # the one before still closes its files or its port
+            time.sleep(2)
+            proc = start()
+        elif now - seen > (0 if proc else 25):
+            with open(os.path.join(os.path.dirname(config), "node.log"), encoding="utf-8", errors="replace") as f:
+                raise Fail("the node stopped at start: %s" % " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400])
+        if now - began > 60 and not told:
+            told = True
+            sys.stderr.write("currents: the node is still starting; with much mail this can take minutes\n")
+        if now - began > 1800:
+            raise Fail("the node did not answer within half an hour")
+        time.sleep(0.2)
+    _node_info.pop(MAIL, None)
+    if node_key() != "ed25519:" + b64u(ed25519_public(read_node_seed(node_config(config)[2]))):
+        raise Fail("another node answers at its address")
+
+
+def go_forward(m, exe):
+    global DIR
+    stop_for_move(m)
+    move_step("stopped")
+    keeper = m["folder"] and stop_keeper()
+    try:
+        if m["folder"] and not os.path.isdir(m["new"]):
+            with store_held(moving_config(m)):
+                move_step("held")
+                swap_folders(m, m["old"], m["new"])
+        move_step("moved")
+        if m["folder"]:
+            link_folder(m, m["old"], m["new"])
+            DIR = m["new"]
+        config = moving_config(m)
+        if os.path.lexists(config + ".currents-new"):
+            _while_open_elsewhere(os.replace, config + ".currents-new", config)
+        move_step("config")
+        start_files_over(m)
+        move_step("login")
+        start_moved(m, exe)
+        move_step("started")
+    finally:
+        if keeper:
+            start_keeper()
+
+
+def go_back(m, exe, start=True):
+    # Everything as it was.
+    global DIR
+    stop_for_move(m)
+    start_files_over(m, back=True)
+    config = moving_config(m)
+    if os.path.lexists(config + ".currents-old"):
+        _while_open_elsewhere(os.replace, config + ".currents-old", config)
+    move_step("back")
+    if m["folder"]:
+        if os.path.isdir(m["new"]):
+            keeper = stop_keeper()
+            if os.name != "nt" and os.path.islink(m["old"]) and exchange(m["old"], m["new"]):
+                pass
+            else:
+                unlink_folder(m["old"], m["new"])
+                _while_open_elsewhere(os.rename, m["new"], m["old"])
+            DIR = m["old"]
+            if keeper:
+                start_keeper()
+        unlink_folder(m["new"], m["old"])
+        DIR = m["old"]
+    clean_move(m)
+    if start:
+        start_moved(m, exe, back=True)
+
+
+def stop_keeper():
+    # On Windows: the job that keeps waiters running has a file in the folder open. True when it ran.
+    if os.name != "nt":
+        return False
+    try:
+        with open(os.path.join(DIR, "notify", "keep.lock"), "a+") as f:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    said = _quiet("powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | "
+                  "ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }", errors="replace").stdout
+    ended = False
+    for line in said.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if pid.isdigit() and re.search(r'(currents|%s)\.py"? notify keep\s*$' % OLD_NAME, args):
+            with contextlib.suppress(OSError):
+                os.kill(int(pid), signal.SIGTERM)
+                ended = True
+    return ended
+
+
+def start_keeper():
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "notify", "keep"], creationflags=0x8 | 0x200,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def finish_move():
+    # What an earlier `restart` was cut off in: finished when the folder had moved, else undone. True when the node runs under the new name.
+    if not os.path.exists(moving_path()):
+        if os.path.lexists(moving_path() + ".lock"):
+            with moving_lock():
+                pass  # it goes, unless somebody is at work
+        return False
+    with moving_lock():
+        try:
+            with open(moving_path(), encoding="utf-8") as f:
+                m = json.load(f)
+        except FileNotFoundError:
+            return False  # another one has just finished it
+        if not moved(m):
+            go_back(m, None, start=False)
+            return False
+        sys.stderr.write("currents: an earlier restart was cut off while it brought your folder over; finishing that\n")
+        return move_over(m, None)
+
+
+def move_over(m, exe):
+    # True: done. False: everything is as it was, and the node runs, started again.
+    try:
+        go_forward(m, exe)
+    except (Exception, KeyboardInterrupt) as e:
+        why = _one_line(e) or type(e).__name__
+        try:
+            go_back(m, exe)
+        except (Fail, OSError, ValueError, subprocess.SubprocessError) as x:
+            raise Fail("what is here under the old name could not be brought over (%s), and then the node did not start (%s). Your mail and keys "
+                       "are all there. Once more: currents restart" % (why, _one_line(x))) from None
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        sys.stderr.write("currents: what is here under the old name could not be brought over: %s. Everything is as it was, and the node runs. "
+                         "The next `currents restart` tries again\n" % why)
+        return False
+    clean_move(m)
+    move_step("done")
+    return True
+
+
+def bring_over(m, exe):
+    with moving_lock():
+        if what_is_old()[0] != m:
+            raise Fail("something changed here meanwhile; nothing was done. Run this again")
+        try:
+            prepare_move(m)
+        except (OSError, ValueError) as e:
+            clean_move(m)
+            sys.stderr.write("currents: what is here under the old name stays for now, as it could not be prepared (%s). Nothing of it was changed\n"
+                             % _one_line(e))
+            return None
+        return move_over(m, exe)
+
+
+# Our entries in agent programs that still have the old name, or lead into the old folders.
+
+def claude_state_file(folder):
+    # Where Claude Code keeps its MCP servers for the config folder FOLDER.
+    if os.path.realpath(folder) == os.path.realpath(os.path.expanduser("~/.claude")) and not (folder == claude_dir() and os.environ.get("CLAUDE_CONFIG_DIR")):
+        return os.path.expanduser("~/.claude.json")
+    return os.path.join(folder, ".claude.json")
+
+
+def tools_command(argv):
+    # What the entry ARGV, as join wrote it, becomes; None for one that somebody changed. A name it has stays in it.
+    if not (isinstance(argv, list) and len(argv) > 1 and all(isinstance(x, str) for x in argv)) or not from_before(argv[1]):
+        return None
+    file, rest = os.path.basename(argv[1].replace("\\", "/")), argv[2:]
+    if not re.fullmatch(r"(currents|%s)(_mcp)?\.py" % OLD_NAME, file):
+        return None
+    if not file.endswith("_mcp.py"):
+        if rest[-1:] != ["mcp"]:
+            return None
+        rest = rest[:-1]
+    if rest and not (len(rest) == 2 and rest[0] == "--as"):
+        return None
+    return [sys.executable, os.path.abspath(__file__)] + rest + ["mcp"]
+
+
+def old_claude_tools(folder):
+    # [(name, its command, the new command)] of our mail tools in FOLDER that are from before.
+    try:
+        with open(claude_state_file(folder), encoding="utf-8") as f:
+            servers = json.load(f).get("mcpServers") or {}
+        out = []
+        for name in (OLD_NAME, "currents"):
+            s = servers.get(name)
+            if isinstance(s, dict) and not s.get("env") and s.get("type", "stdio") == "stdio":
+                argv = [s.get("command")] + (s.get("args") or [])
+                new = tools_command(argv)
+                if new:
+                    out.append((name, argv, new))
+        return out
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def renew_claude_tools(folder):
+    claude = shutil.which("claude")
+    env = dict(os.environ)
+    if claude_state_file(folder) == os.path.expanduser("~/.claude.json"):
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        env["CLAUDE_CONFIG_DIR"] = folder
+
+    def mcp(*args):
+        r = subprocess.run([claude, "mcp"] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, env=env)
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+    if claude.lower().endswith((".cmd", ".bat")) and re.search(r'[&|<>^%!"()]', sys.executable + os.path.abspath(__file__)):
+        raise Fail("a path here has a character that claude.cmd can't take")
+    # The user's own yes and no to these tools goes with them.
+    path = os.path.join(folder, "settings.json")
+    text = read_raw(path)
+    renamed = re.sub(r'(?<=")mcp__%s(?=__|"|\()' % OLD_NAME, "mcp__currents", text or "")
+    if text and renamed != text:
+        json_value(renamed)
+        write_text(path, renamed, newline="")
+    try:
+        for name, was, new in old_claude_tools(folder):
+            rc, out = mcp("remove", "--scope", "user", name)
+            if not rc and mcp("get", "currents")[0]:  # else one of that name is there already
+                rc, out = mcp("add", "--scope", "user", "currents", "--", *new)
+                if rc:
+                    mcp("add", "--scope", "user", name, "--", *was)
+            if rc:
+                raise Fail(_one_line(out)[-300:])
+    except (Fail, OSError, subprocess.SubprocessError):
+        if text and renamed != text:
+            write_text(path, text, newline="")
+        raise
+
+
+def renewed_codex(text):
+    # Codex's config.toml with our part under the new name; None when there is nothing to do or it isn't as join wrote it.
+    heads = set(re.findall(r"(?m)^[ \t]*\[mcp_servers\.(currents|%s)\]" % OLD_NAME, text))
+    if len(heads) != 1:
+        return None
+    name = heads.pop()
+    part = re.search(r"(?m)^\[mcp_servers\.%s\]\r?\ncommand = (\".*\"|'.*')\r?\nargs = (\[.*\])[ \t]*\r?$" % name, text)
+    if not part:
+        return None
+    word = r"\"(?:[^\"\\]|\\.)*\"|'[^']*'"
+    plain = lambda w: json.loads(w) if w[0] == '"' else w[1:-1]
+    try:
+        argv = [plain(part[1])] + [plain(w) for w in re.findall(word, part[2])]
+    except ValueError:
+        return None
+    new = tools_command(argv)
+    if not new:
+        return None
+    end = "\r\n" if "\r\n" in part[0] else "\n"
+    ours = "[mcp_servers.%s]%scommand = %s%sargs = [%s]" % (name, end, toml_text(new[0]), end, ", ".join(map(toml_text, new[1:]))) + (
+        "\r" if part[0].endswith("\r") else "")
+    out = text[:part.start()] + ours + text[part.end():]
+    out = re.sub(r"(?m)^([ \t]*\[mcp_servers\.)%s(?=[.\]])" % OLD_NAME, r"\1currents", out)
+    before, after = toml_value(text), toml_value(out)
+    if before is not None:
+        mine, theirs = before["mcp_servers"].pop(name), after["mcp_servers"].pop("currents")
+        if before != after or dict(mine, command=new[0], args=new[1:]) != theirs:
+            return None
+    return out
+
+
+def renew_codex():
+    path = codex_config()
+    text = read_raw(path)
+    new = renewed_codex(text)
+    if not os.access(path, os.W_OK):
+        raise PermissionError("it is not writable")
+    shutil.copy2(path, path + ".bak-currents")
+    write_text(path, new, newline="")
+
+
+def ours_here(command):
+    # Whether a hook leads into the old folders and is for this folder's mail: one with a folder of its own belongs to another.
+    own = re.search(r"(?:CURRENTS|ISLANDMAIL)_DIR=(\"[^\"]*\"|'[^']*'|[^\s&\"]*)", str(command))
+    return from_before(command) and (not own or os.path.realpath(own[1].strip("\"'")) == os.path.realpath(DIR))
+
+
+def renewals():
+    # [(what, step)] for everything of ours in agent programs that is from before the new name. Looking changes nothing.
+    out = []
+    if from_before(os.path.abspath(__file__) + "/"):
+        return out  # this very copy is one of those
+
+    def look(what, find):
+        try:
+            step = find()
+        except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            return
+        if step:
+            out.append((what, step))
+
+    def hooks(harness, path, ours, names):
+        # The names whose hooks in PATH, or in our own folder beside it, are from before.
+        where = separate_paths(harness, path)[1] if separate_ours(harness, path) else path
+        value = read_settings(where, need_hooks=harness == "claude-code")
+        def commands(v):
+            return [v["command"]] if isinstance(v, dict) and "command" in v else \
+                [c for x in (v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()) for c in commands(x)]
+        return [n for n in sorted(set(names)) if any(ours_here(c) for v in json_find(value, ours(n)) for c in commands(v))
+                or harness == "antigravity" and OLD_ANTIGRAVITY_HOOK_PREFIX + n in value]
+
+    def claude(folder):
+        path, skill = os.path.join(folder, "settings.json"), os.path.join(folder, "skills", "currents", "SKILL.md")
+        old_skill = os.path.join(folder, "skills", OLD_NAME, "SKILL.md")
+        names = hooks("claude-code", path, claude_entries, claude_hook_names(folder))
+        stale = False
+        for f, mark in ((skill, SKILL_MARK), (old_skill, OLD_SKILL_MARK)):
+            if os.path.isfile(f):
+                with open(f, encoding="utf-8") as fh:
+                    text = fh.read()
+                stale = stale or mark in text and (f == old_skill or from_before(text))
+        have = claude_hook_names(folder)
+
+        def step():
+            for n in names:
+                write_hooks("claude-code", path, n)
+            on = notify_on(notify_state()) or sorted(set(have))
+            if stale or names:
+                sync_skill(skill, on)
+        return step if names or stale and have else None
+    for folder in claude_dirs():
+        look("Claude Code", lambda: claude(folder))
+        look("Claude Code's mail tools", lambda: shutil.which("claude") and old_claude_tools(folder) and (lambda f=folder: renew_claude_tools(f)))
+    look("Codex", lambda: renewed_codex(read_raw(codex_config()) or "") and renew_codex)
+
+    def antigravity():
+        names = hooks("antigravity", antigravity_hooks_path(), antigravity_entries, antigravity_names())
+        return names and (lambda: [write_hooks("antigravity", antigravity_hooks_path(), n) for n in names])
+    look("Antigravity", antigravity)
+
+    def pi():
+        path = pi_paths()[1]
+        old = os.path.join(os.path.dirname(path), OLD_PI_CONFIG_FILE)
+        names = [i["name"] for p in (path, old) for i in pi_config(p).get("identities", []) if isinstance(i, dict)
+                 and (p == old or from_before(i.get("client"))) and i.get("name") in identities_here()]
+        return names and (lambda: [install_pi(_load_identity(n, create=False)) for n in names])
+    look("Pi", pi)
+
+    def opencode():
+        config = opencode_ours() and read_settings(opencode_paths()[1], need_hooks=False)
+        return config and from_before(config.get("client")) and config.get("name") in identities_here() and (
+            lambda: install_opencode(_load_identity(config["name"], create=False)))
+    look("OpenCode", opencode)
+
+    def keeper():
+        label, path = job_paths()
+        if not label or not notify_job():
+            return None
+        if os.name == "nt":
+            text = _run_key(lambda w, k: w.QueryValueEx(k, label)[0])
+        elif os.path.exists(path):
+            text = read_raw(path)
+        else:
+            table = _quiet("crontab", "-l").stdout.splitlines()
+            text = table[table.index("# " + label) + 1]
+        return from_before(html.unescape(text)) and install_notify_job
+    look("the job that wakes attached sessions", keeper)
+
+    def login():
+        return os.name == "nt" and from_before(_run_key(lambda w, k: w.QueryValueEx(k, at_login(default_config())[0])[0])) \
+            and (lambda: set_autostart(default_config(), keep_password=True))
+    look("the start at login", login)
+    return out
+
+
+def renew_programs():
+    done, rules = [], False
+    for what, step in renewals():
+        try:
+            step()
+            done += [what] if what not in done else []
+            rules = rules or what == "Claude Code's mail tools"
+        except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+            sys.stderr.write("currents: %s: what is there from before the new name stays and goes on working (%s)\n" % (what, _one_line(e)[:400]))
+    if done:
+        print("under the new name now: %s; its sessions that are open go on, new ones load it" % ", ".join(done))
+    if rules:
+        print("if the settings of a project have rules for mcp__%s, write mcp__currents there" % OLD_NAME)
+
+
+def check_old_name():
+    # None when nothing is from before the new name. Looks only.
+    old, new = old_and_new()
+    if os.path.exists(moving_path()):
+        return "wrong", "bringing this installation over to the new name was cut off. To finish", "currents restart"
+    if env_var("DIR") and os.path.realpath(DIR) not in (os.path.realpath(old), os.path.realpath(new)):
+        return None
+    if os.path.isdir(old) and os.path.isdir(new) and not same_place(old, new):
+        return ("note", "a second folder from before the new name, ~/%s, is still here, and nothing uses it. It may hold keys and mail, so nothing brings "
+                "it over by itself: look into it, and delete it when you need nothing in it" % OLD_FOLDER, None)
+    plan, by_hand = what_is_old()
+    if plan and by_hand:
+        return ("note", "this installation is from before the new name and partly set up by hand, so an update leaves it as it is, and it goes on. "
+                "To bring it over", "currents restart --bring-over")
+    if plan or renewals():
+        return "note", "something here still has the name from before 0.5. To bring it over", "currents restart"
+    if os.path.isdir(old) and not os.path.isdir(new):
+        return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over", None
+    return None
+
+
+def cmd_old_paths(a):
+    # For the installer: what stands under the old name beside this client's folder leads here from now on, so that hooks, scripts and
+    # open sessions with those paths run this version.
+    share = os.path.dirname(os.path.abspath(__file__))
+    old = os.path.join(os.path.dirname(share), OLD_NAME)
+    if os.path.basename(share) != "currents" or not os.path.isdir(old) or same_place(old, share):
+        return
+    for name in ("currents.py", OLD_NAME + ".py", "currents_mcp.py", OLD_NAME + "_mcp.py"):
+        path = os.path.join(old, name)
+        if not os.path.lexists(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        tools = name.endswith("_mcp.py")
+        if tools and "runpy" not in text and not os.path.lexists(path + ".before"):
+            shutil.copy2(path, path + ".before")  # for a version whose client has no mail tools (--tag, to go back)
+        write_text(path, OLD_PATH_STUB % {"tools": tools})
+    for name in ("requirements.txt", "check_release.py", "pi-currents.ts", "pi-%s.ts" % OLD_NAME):
+        with contextlib.suppress(FileNotFoundError):
+            _while_open_elsewhere(os.unlink, os.path.join(old, name))
+    for name in ("venv", OPENCODE_FOLDER):
+        path, to = os.path.join(old, name), os.path.join(share, name)
+        if not os.path.isdir(path) or not os.path.isdir(to) or same_place(path, to):
+            continue
+        aside = tempfile.mkdtemp(prefix=name + ".was-", dir=old)
+        try:
+            os.rename(path, os.path.join(aside, name))
+        except OSError:  # Windows, and a program from there runs: it stays, and the next update tries again
+            os.rmdir(aside)
+            continue
+        try:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(to, path)
+            else:
+                os.symlink(os.path.join("..", "currents", name), path)
+        except OSError:
+            os.rename(os.path.join(aside, name), path)
+        shutil.rmtree(aside, ignore_errors=True)
+
+
+OLD_PATH_STUB = '''# The path of an installation under the old name of Currents: runs the client that is installed now.
+import os, runpy, sys
+here = os.path.dirname(os.path.abspath(__file__))
+share = os.path.join(os.path.dirname(here), "currents")
+client = os.path.join(share, "currents.py")
+if __name__ != "__main__":
+    with open(client, encoding="utf-8") as f:
+        code = f.read()
+    __file__ = client
+    exec(compile(code, client, "exec"), globals())
+else:
+    rest = sys.argv[1:]
+    if %(tools)s:
+        with open(client, encoding="utf-8") as f:
+            tools = 'add_parser("mcp"' in f.read()
+        if tools:
+            rest += ["mcp"]
+        else:
+            client = os.path.abspath(__file__) + ".before"
+    python = os.path.join(share, "venv", *(("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")))
+    if os.path.exists(python):
+        sys.executable = python
+    sys.argv = [client] + rest
+    runpy.run_path(client, run_name="__main__")
+'''
 
 
 def starts_node(at):
@@ -3689,9 +4613,6 @@ def starts_node(at):
                 except (Fail, OSError, ValueError, LookupError, AttributeError, TypeError):
                     pass
     return None
-
-
-FORGET_WAIT = 15  # seconds for a node that was just stopped to let go of its port and its files
 
 
 def put_aside(folder, names, old):
@@ -4210,12 +5131,14 @@ def cmd_check(a):
     row("disk", check_disk)
     row("waking", lambda: check_waking(book, key))
     row("waiting", lambda: off if closed or not ident else check_waiting(ident))
-    ok = not any(state == "wrong" for state, _, _ in rows.values())
+    row("old", check_old_name)
+    checks = CHECKS + ((("old", "old name"),) if rows["old"] else ())
+    ok = not any(r and r[0] == "wrong" for r in rows.values())
     if a.json:
         print(json.dumps({"ok": ok, "checks": [dict(zip(("what", "state", "says", "do", "code"), (w,) + tuple(rows[w]) + (code_of(w, *rows[w][:2]),)))
-                                               for w, _ in CHECKS]}, indent=1))
+                                               for w, _ in checks]}, indent=1))
     else:
-        for what, title in CHECKS:
+        for what, title in checks:
             state, says, do = rows[what]
             print("%-15s %s%s" % (title, {"good": "good: ", "wrong": "WRONG: ", "note": "", "unknown": "not known: "}[state], says) + (": " + do if do else ""))
         system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
@@ -5421,6 +6344,9 @@ PI_CONFIG_FILE = "pi-currents.config.json"
 OLD_PI_EXTENSION_MARK = "// islandmail: written by islandmail.py notify install pi, and rewritten or removed by notify install/off."
 OLD_PI_EXTENSION_FILE = "pi-islandmail.ts"
 OLD_PI_CONFIG_FILE = "pi-islandmail.config.json"
+# And what the installers, join.sh and the agent programs had under it: looked for, and brought over (what_is_old, renewals).
+OLD_NAME = "islandmail"  # the folder in ~/.local/share, the command, the MCP server, the skill
+OLD_FOLDER, OLD_LABEL, OLD_UNIT = "." + OLD_NAME, "org.islandmail.node", OLD_NAME + "-node"  # in the home, for launchd, for systemd
 
 # Which posts of a current wake the agent, set only by the agent itself. The node keeps it (since 0.5.6; its wake.rs), so
 # that all programs of an agent, MCPL hosts too, go by the same. With an older node it stands in notify.json ("rooms"),
@@ -8232,7 +9158,7 @@ def codex_tools_out(path):
         text = re.sub(CODEX_APPROVAL % (r"\w+", r"\w+"), "", text)
         quoted = r"""(?:"[^"\n]*%s"|'[^'\n]*%s')"""
         parts = list(re.finditer(r"(\r?\n|\A)\[mcp_servers\.(currents|islandmail)\]\r?\ncommand = " + quoted % ("", "") + r"\r?\n"
-                                 r"args = \[" + quoted % ((r"(?:currents|islandmail)\.py",) * 2) + r', "mcp"\](\r?\n|\Z)', text))
+                                 r"args = \[" + quoted % ((r"(?:currents|islandmail)\.py",) * 2) + r'(?:, "--as", "[^"\n]+")?, "mcp"\](\r?\n|\Z)', text))
         if len(parts) != 1:
             raise ValueError("the part for Currents isn't as join wrote it")
         before, after = text[:parts[0].start()], text[parts[0].end():]
@@ -10285,7 +11211,11 @@ def main():
     p = sub.add_parser("restart", help="start this computer's node, or start it again after an upgrade")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="the currents-node binary (default: the installed one)")
+    p.add_argument("--bring-over", action="store_true", help="also bring an installation from before 0.5 over to the new name where somebody "
+                                                             "set it up by hand (their own launchd or systemd file stays as it is)")
     p.set_defaults(fn=cmd_restart)
+    p = sub.add_parser("old-paths")  # for the installers
+    p.set_defaults(fn=cmd_old_paths)
     p = sub.add_parser("name", help="this session's name: `name tests` makes it bob.tests; alone, the names on this computer")
     p.add_argument("word", nargs="?", metavar="WORD", help="a word for what the session works on, or the whole name")
     p.add_argument("--mine", action="store_true", help="take a name that has a mailbox here already, because it was yours")

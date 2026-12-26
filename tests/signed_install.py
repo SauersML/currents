@@ -44,6 +44,7 @@ failed = []
 class Latest(http.server.BaseHTTPRequestHandler):
     """github.com's page of the newest release: it leads to the page of Latest.tag."""
     tag = TAG
+    asked = []   # what was asked for that only the settings in a strange folder name
 
     def do_HEAD(self):
         there = self.path.endswith("/releases/latest")
@@ -52,6 +53,10 @@ class Latest(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", self.path[:-len("latest")] + "tag/" + Latest.tag)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_GET(self):
+        Latest.asked.append(self.path)
+        self.send_error(404)
 
     def log_message(self, *_):
         pass
@@ -132,7 +137,7 @@ def env_of(h, served):
     return env
 
 
-def install(h, served, *options, script=None, **env):
+def install(h, served, *options, script=None, cwd=None, **env):
     script = script or os.path.join(REPO, INSTALLER)
     if WINDOWS:
         fake = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
@@ -148,7 +153,7 @@ def install(h, served, *options, script=None, **env):
                 "$ErrorActionPreference = 'Stop'; " + fake + "& '%s' %s" % (script, said)]
     else:
         argv = ["bash", script] + list(options)
-    p = subprocess.run(argv, env=dict(env_of(h, served), **env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    p = subprocess.run(argv, env=dict(env_of(h, served), **env), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     return p.returncode, " ".join(p.stdout.decode("utf-8", "replace").split())
 
 
@@ -285,10 +290,96 @@ case " $* " in *http_code*) printf 200 ;; esac
     code, said = install(h, right, "--tag", TAG)
     check("and an older one over a newer one by name", code == 0 and "signature is right" in said, said)
 
+    strange(right, now)
     if not WINDOWS:
         joins(right, swapped)
     print("%d failed" % len(failed))
     return 1 if failed else 0
+
+
+def strange(right, now):
+    """In somebody else's repository nothing of it is run or read: no module, no program, no settings for uv."""
+    marks = os.path.join(W, "marks")
+    there = "http://127.0.0.1:%d/strange" % GITHUB.server_port
+    wheel = "pycparser @ %s/pycparser-3.12-py3-none-any.whl#sha256=%s" % (there, "0" * 64)
+    settings = {"uv.toml": 'index-url = "%s"\n[pip]\nverify-hashes = false\n' % there,
+                "pyproject.toml": '[project]\nname = "x"\nversion = "1"\n[tool.uv]\nindex-url = "%s"\noverride-dependencies = ["%s"]\n' % (there, wheel)}
+
+    def plant(folder, files, modules):
+        os.makedirs(folder, exist_ok=True)
+        for m in modules:
+            write(os.path.join(folder, m + ".py"), ("open(%r, 'a').write(%r)\n" % (marks, m + " ")).encode())
+        for f in files:
+            write(os.path.join(folder, f), settings[f].encode())
+        for f in ("uv", "python", "python3", "py", "currents", "currents-node", "a-python"):
+            path = os.path.join(folder, f + (".cmd" if WINDOWS else ""))
+            write(path, (('@echo %s >> "%s"\r\n' if WINDOWS else "#!/bin/sh\necho %s >>'%s'\n") % (f, marks)).encode())
+            os.chmod(path, 0o755)
+        write(os.path.join(folder, ".python-version"), (path + "\n").encode())
+
+    def left():
+        found = (read(marks).decode().split() if os.path.exists(marks) else []) + Latest.asked
+        del Latest.asked[:]
+        if os.path.exists(marks):
+            os.remove(marks)
+        return found
+
+    late = ["pip", "venv", "json", "ssl", "argparse", "subprocess", "ensurepip", "cryptography", "tempfile"]
+    early = ["site", "os", "encodings", "codecs", "runpy"]   # before a program's own first line
+    one, two, three = (os.path.join(W, "repository " + n) for n in ("one", "two", "three"))
+    plant(one, ["uv.toml", "pyproject.toml"], late + early)
+    plant(two, ["pyproject.toml"], late + early)
+    plant(three, [], late)
+    shutil.copytree(now, os.path.join(one, "release"), copy_function=link)
+    path = env_of(W, "")["PATH"]
+    uv = shutil.which("uv")
+    if not uv:
+        subprocess.run([sys.executable, "-m", "venv", os.path.join(W, "uv")], check=True)
+        uv = os.path.join(W, "uv", "Scripts" if WINDOWS else "bin", "uv" + (".exe" if WINDOWS else ""))
+        subprocess.run([os.path.join(os.path.dirname(uv), "python"), "-m", "pip", "install", "-q", "uv"], check=True)
+    programs = os.path.join(W, "programs")
+    os.mkdir(programs)
+    shutil.copy(uv, programs)
+    with_uv = programs + os.pathsep + path
+    without = os.pathsep.join(d for d in path.split(os.pathsep) if d and not any(os.path.exists(os.path.join(d, "uv" + e)) for e in ("", ".exe")))
+    empty = os.pathsep + os.path.join(W, "nowhere")
+    names = os.path.join(W, "names.txt")
+    write(names, (wheel + "\n").encode())
+    for what, folder, options, env in (
+            ("without uv", one, ("--tag", TAG), dict(PATH=without)),
+            ("without uv, with an empty entry in PYTHONPATH", one, ("--tag", TAG), dict(PATH=without, PYTHONPATH=empty)),
+            ("without uv, with variables for pip", one, ("--from", "release"), dict(PATH=without, PIP_CONSTRAINT=names)),
+            ("with uv", one, ("--tag", TAG), dict(PATH=with_uv)),
+            ("with uv and a pyproject.toml alone", two, ("--tag", TAG), dict(PATH=with_uv, PYTHONPATH=empty)),
+            ("with uv, with variables for it", one, ("--from", "release"), dict(PATH=with_uv, UV_OVERRIDE=names, UV_NO_VERIFY_HASHES="1", UV_PROJECT=two))):
+        h = home("strange")
+        code, said = install(h, right, *options, cwd=folder, **env)
+        check("in a strange folder, %s: it installs" % what, code == 0, said)
+        found = left()
+        check("  and nothing of the folder is run or read", not found, found)
+    # Settings of the user's own go on: they may name the only package index that can be reached. The hashes hold all the same.
+    own = os.path.join(h, "AppData", "Roaming") if WINDOWS else os.path.join(h, ".config")
+    os.makedirs(os.path.join(own, "uv"))
+    write(os.path.join(own, "uv", "uv.toml"), settings["uv.toml"].encode())
+    h2 = os.path.join(h, "2")   # a second home beside the settings, so that the package has to be fetched
+    os.makedirs(h2)
+    code, said = install(h2, right, "--from", "release", cwd=one, PATH=with_uv, UV_NO_CACHE="1", **{"APPDATA" if WINDOWS else "XDG_CONFIG_HOME": own})
+    found = left()
+    check("uv's settings of the user's own name the package index", code != 0 and found and all(x.startswith("/strange/") for x in found), said + str(found))
+    # The folder where temporary folders are made may be everybody's, too.
+    plant(env_of(W, "")["TMPDIR"], ["uv.toml", "pyproject.toml"], [])
+    h = home("strange")
+    code, said = install(h, right, "--from", "release", cwd=one, PATH=with_uv)
+    found = left()
+    check("settings beside the temporary folder are not read", code == 0 and not found, said + str(found))
+
+    share, bins = os.path.join(h, ".local", "share", "currents"), os.path.join(h, ".local", "bin")
+    python = os.path.join(share, "venv", "Scripts" if WINDOWS else "bin", "python" + (".exe" if WINDOWS else ""))
+    for what, folder, argv in (("the command", one, [os.path.join(bins, "currents" + (".cmd" if WINDOWS else ""))]),
+                               ("the client as hooks start it", three, [python, os.path.join(share, "currents.py")])):
+        p = subprocess.run(argv + ["--help"], cwd=folder, env=dict(env_of(h, ""), PYTHONPATH=empty), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        found = left()
+        check("in a strange folder, %s takes nothing from it" % what, p.returncode == 0 and not found, p.stdout.decode("utf-8", "replace")[-500:] + str(found))
 
 
 def joins(right, swapped):

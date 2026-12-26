@@ -449,12 +449,15 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
     Ok(json_resp(out, 200))
 }
 
-async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Path(id): axum::extract::Path<String>)
+/// GET /ui/api/files/{id}: an attachment. With ?open=1 somebody opens it: it is fetched if it waited for that, and stays when
+/// its writer is put out. Without, the page only shows what is here.
+async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Path(id): axum::extract::Path<String>, RawQuery(raw): RawQuery)
     -> Result<Response, ApiError> {
     if !currents_core::envelope::is_id(&id) {
         return Err(ApiError::new(404, "no such file"));
     }
-    let (f, bytes) = blocking(&s.node, move |n| n.download(&id, &who)).await?;
+    let opens = params(&raw).get("open").is_some_and(|v| v == "1");
+    let (f, bytes) = blocking(&s.node, move |n| if opens { n.open_file(&id, &who) } else { n.download(&id, &who) }).await?;
     // Served only to the page's fetch (blob URLs), never rendered as a document.
     let mut r = (axum::http::StatusCode::OK, bytes).into_response();
     let h = r.headers_mut();

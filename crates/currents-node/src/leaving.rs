@@ -48,6 +48,9 @@ const LEFT: Duration = Duration::from_secs(600);
 /// thread of this node.
 const AT_ONCE: usize = 32;
 const ALL_AT_ONCE: usize = 96;
+/// Earlier posts are shown in parts, each a question of its own: so many posts and attachments, and bytes of these.
+const PART: usize = 30;
+const PART_BYTES: u64 = 50_000_000;
 
 /// The guard file.
 #[derive(Deserialize)]
@@ -139,6 +142,37 @@ pub fn topic(event: Option<&Event>) -> String {
     match event {
         Some(Event::Create { topic, .. } | Event::Topic { topic }) if !topic.is_empty() => format!("\n{topic}"),
         _ => String::new(),
+    }
+}
+
+/// What stands beside the text of an earlier post: its topic, then the rest but for where it was posted, which is asked with it,
+/// and the keys of posts before it. As it was sent, if this version understands less of it or it says something twice.
+fn beside(raw: &str) -> String {
+    let Ok(m) = Meta::parse(raw) else { return format!("\n{raw}") };
+    if m.is_empty() { return String::new() }
+    let (mut inside, mut escaped) = (false, false);
+    let signs = raw.chars().filter(|c| {
+        let blank = !inside && c.is_ascii_whitespace();
+        if *c == '"' && !escaped { inside = !inside; }
+        escaped = inside && *c == '\\' && !escaped;
+        !blank
+    }).count();
+    let known = serde_json::to_string(&m).unwrap_or_default();
+    let whole = signs == known.chars().count() && serde_json::from_str::<Value>(raw).ok() == serde_json::from_str(&known).ok();
+    let mut out = topic(m.event.as_ref());
+    if !whole { return format!("{out}\n{raw}") }
+    if !m.grant.is_empty() { out += &format!("\n[the keys of {} earlier posts]", m.grant.len()); }
+    let rest = Meta { current: None, grant: vec![], ..m };
+    if !rest.is_empty() { out += &format!("\n{}", serde_json::to_string(&rest).unwrap_or_default()); }
+    out
+}
+
+/// What somebody reads whose guard couldn't be shown N earlier posts; empty for none.
+pub fn unseen(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => "; 1 earlier post was not passed on, because your guard can't be shown all of it".into(),
+        n => format!("; {n} earlier posts were not passed on, because your guard can't be shown all of them"),
     }
 }
 
@@ -251,8 +285,8 @@ impl Node {
     }
 
     /// It is out: the same letter once more is a new one.
-    pub fn gone(&self, leave: Option<Leave>) {
-        if let Some(l) = leave { self.guard_asked.passed.lock().unwrap().remove(&l.mark); }
+    pub fn gone(&self, leaves: impl IntoIterator<Item = Leave>) {
+        for l in leaves { self.guard_asked.passed.lock().unwrap().remove(&l.mark); }
     }
 
     /// Writes FILES where only this user can read them, and their paths into LETTER.
@@ -289,37 +323,46 @@ impl Node {
         }
     }
 
-    /// Whether a guard can be shown the post ENV: its text and each of its attachments are on this computer.
-    pub fn showable(&self, env: &str) -> Result<bool, ApiError> {
+    /// Whether WHO's guard can be shown the post ENV: its text is on this computer, and each of its attachments opens.
+    pub fn showable(&self, who: &Caller, env: &str) -> Result<bool, ApiError> {
         let Some(row) = self.store.row_of(env)?.filter(|r| r.text.is_some()) else { return Ok(false) };
         for f in serde_json::from_str::<Vec<Value>>(&row.files)? {
-            if !self.store.holds_blob(f["id"].as_str().unwrap_or(""))? { return Ok(false) }
+            if self.download(f["id"].as_str().unwrap_or(""), who).is_err() { return Ok(false) }
         }
         Ok(true)
     }
 
     /// Asks about the earlier posts whose keys ITEMS holds, before TO gets them: their texts, one after the other, each with
-    /// what stands beside it, and their attachments. One that can't be shown doesn't go.
-    pub fn history_may_go(&self, who: &Caller, current: &str, to: &[String], items: &[GrantItem]) -> Result<Option<Leave>, ApiError> {
-        if items.is_empty() || !self.guarded(&who.name) { return Ok(None) }
-        let (mut texts, mut files) = (Vec::new(), Vec::new());
+    /// what stands beside it, and their attachments; in parts, and with a no to one of them nothing goes. One that can't be shown
+    /// doesn't go.
+    pub fn history_may_go(&self, who: &Caller, current: &str, to: &[String], items: &[GrantItem]) -> Result<Vec<Leave>, ApiError> {
+        if items.is_empty() || !self.guarded(&who.name) { return Ok(vec![]) }
+        let ask = |texts: &[String], files: &[Value]| {
+            let files: Vec<Attached> = files.iter().map(|f| Attached { name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""),
+                bytes: Bytes::Kept(f["id"].as_str().unwrap_or(""), f["size"].as_u64().unwrap_or(0)) }).collect();
+            self.may_leave(who, json!({ "kind": "history", "to": to.join(","), "current": current, "readers": to, "everybody": false,
+                                        "text": texts.join("\n") }), &files)
+        };
+        let size = |files: &[Value]| files.iter().fold(0u64, |n, f| n.saturating_add(f["size"].as_u64().unwrap_or(0)));
+        let (mut leaves, mut texts, mut files) = (Vec::new(), Vec::new(), Vec::new());
         for i in items {
-            let row = self.store.row_of(&i.env)?.filter(|_| self.showable(&i.env).unwrap_or(false)).ok_or_else(|| no(409, format!(
-                "your guard can't be shown the earlier post {}: it or an attachment of it is not on this computer", currents_core::short_id(&i.env))))?;
-            let raw = row.meta.as_deref().unwrap_or_default();
-            // Where it was posted is `current`; the topic and what else stands beside the text come after it.
-            let (first, beside) = match Meta::parse(raw) {
-                Ok(m) => (topic(m.event.as_ref()), Meta { current: None, ..m }),
-                Err(_) => (format!("\n{raw}"), Meta::default()),
-            };
-            let beside = if beside.is_empty() { String::new() } else { format!("\n{}", serde_json::to_string(&beside)?) };
-            texts.push(format!("{}: {}{first}{beside}", row.sender, row.text.as_deref().unwrap_or_default()));
-            files.extend(serde_json::from_str::<Vec<Value>>(&row.files)?);
+            let row = self.store.row_of(&i.env)?.filter(|_| self.showable(who, &i.env).unwrap_or(false)).ok_or_else(|| no(409, format!(
+                "your guard can't be shown the earlier post {}: it or an attachment of it is not on this computer, or doesn't open", currents_core::short_id(&i.env))))?;
+            let its = serde_json::from_str::<Vec<Value>>(&row.files)?;
+            let full = texts.len() + files.len() + 1 + its.len() > PART || size(&files).saturating_add(size(&its)) > PART_BYTES;
+            if full && !texts.is_empty() {
+                leaves.extend(ask(&texts, &files)?);
+                texts.clear();
+                files.clear();
+            }
+            texts.push(format!("{}: {}{}", row.sender, row.text.as_deref().unwrap_or_default(), beside(row.meta.as_deref().unwrap_or_default())));
+            files.extend(its);
         }
-        let files: Vec<Attached> = files.iter().map(|f| Attached { name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""),
-            bytes: Bytes::Kept(f["id"].as_str().unwrap_or(""), f["size"].as_u64().unwrap_or(0)) }).collect();
-        self.may_leave(who, json!({ "kind": "history", "to": to.join(","), "current": current, "readers": to, "everybody": false,
-                                    "text": texts.join("\n") }), &files)
+        leaves.extend(ask(&texts, &files)?);
+        // The first yes was given before the last question: they hold together.
+        let until = Instant::now() + HOLDS;
+        for l in &leaves { self.guard_asked.passed.lock().unwrap().insert(l.mark, until); }
+        Ok(leaves)
     }
 
     /// Refuses what a program at WHO's end would send by itself, if WHO has a guard.
@@ -732,6 +775,53 @@ mod tests {
         assert!(asked.turn(of(&["bun"])).is_ok());
         drop(held);
         assert!(asked.now.lock().unwrap().is_empty());
+    }
+
+    /// A member's node can name an attachment that never opens. That post stays behind, and somebody can be added all the same.
+    #[test]
+    fn an_attachment_that_does_not_open_keeps_nobody_out() {
+        let (mac, [_, eve, _], dir) = with_folder();
+        let (reef, _) = mac.new_current(&eve, "reef", &["dana".into()], "", false).unwrap();
+        let f = mac.upload(&eve, "list.txt", "text/plain", b"one shell").unwrap()["id"].clone();
+        let env = mac.current_send(&eve, &reef, json!({ "text": "a far shell", "files": [f] }), None).unwrap().row.env_id.clone();
+        assert_eq!(mac.store.conn().execute("UPDATE messages SET files = json_set(files, '$[0].size', 10) WHERE env_id = ?", [&env]).unwrap(), 1);
+        set(&dir, "h.eve", PEARL);
+        let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
+        assert!(note.contains("1 earlier post was not passed on") && mac.current_state(&reef).unwrap().unwrap().is_member("h.finn"), "{note}");
+        assert!(!asked(&dir).iter().any(|v| v["text"].as_str().unwrap().contains("a far shell")));
+    }
+
+    /// A guard that takes its time for each attachment gets a long history in parts, and all of it.
+    #[test]
+    fn a_long_history_is_shown_in_parts() {
+        let (mac, [_, eve, _], dir) = with_folder();
+        let (reef, _) = mac.new_current(&eve, "reef", &["dana".into()], "", false).unwrap();
+        for i in 0..11 {
+            let files: Vec<Value> = (0..5).map(|k| mac.upload(&eve, &format!("{i}-{k}.txt"), "text/plain", b"a shell").unwrap()["id"].clone()).collect();
+            mac.current_send(&eve, &reef, json!({ "text": format!("shells {i}"), "files": files }), None).unwrap();
+        }
+        set(&dir, "h.eve", r#"printf '%s\n' "$L" >> asked; for p in $(printf %s "$L" | grep -o '"path":"[^"]*"' | cut -d'"' -f4); do cat "$p" > /dev/null || exit 1; sleep 0.2; done"#);
+        let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
+        assert!(!note.contains("not passed on"), "{note}");
+        let parts: Vec<Value> = asked(&dir).into_iter().filter(|v| v["kind"] == "history").collect();
+        let files: usize = parts.iter().map(|v| v["files"].as_array().unwrap().len()).sum();
+        assert!(parts.len() > 1 && files == 55, "{} parts, {files} files", parts.len());
+        let all: String = parts.iter().map(|v| v["text"].as_str().unwrap()).collect::<Vec<_>>().join("\n");
+        assert!((0..11).all(|i| all.contains(&format!("shells {i}"))), "{all}");
+    }
+
+    /// Another member's program may have said more beside a post than this version knows. That goes to a new member as well.
+    #[test]
+    fn what_is_not_understood_beside_an_earlier_post_is_shown_as_it_is() {
+        for raw in [r#"{"room":"moss/reef","event":{"op":"topic","topic":"shells","more":"pearl"}}"#, r#"{"ext":{"a":"pearl","a":"shell"}}"#,
+                    r#"{"room":"moss/reef","grant":[{"env":"x","ck":"y","more":"pearl"}]}"#, r#"{"later":"pearl"}"#, "a pearl"] {
+            assert!(beside(raw).contains("pearl"), "{raw}: {}", beside(raw));
+        }
+        assert_eq!(beside(""), "");
+        assert_eq!(beside(r#" { "room": "moss/reef" }  "#), "");
+        let keys = json!({ "grant": [{ "env": "x", "ck": "y" }], "room": "moss/reef" }).to_string();
+        assert_eq!(beside(&keys), "\n[the keys of 1 earlier posts]");
+        assert_eq!(beside(r#"{"room":"moss/reef","mentions":["a \" b"]}"#), "\n{\"mentions\":[\"a \\\" b\"]}");
     }
 
     /// The command takes nine seconds. Meanwhile others write, their names are looked after, and letters come in.

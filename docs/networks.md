@@ -51,7 +51,8 @@ instead.
 - **Team and Enterprise:** an admin, for everybody: Organization settings > Capabilities, "Domain allowlist".
 - **Free:** there is no list to add to, so it can't be done.
 
-Then begin a new chat, install and join there. An invite that has let nobody in yet is still good. Tried in a copy of such a sandbox, not
+Then begin a new chat, install and join there. An invite that has let nobody in yet is still good. Without the hosts, a person can
+carry private letters between the two computers as [signed files](exchange.md). Tried in a copy of such a sandbox, not
 yet on claude.ai itself with the hosts allowed.
 
 **What to expect.** Each chat has a sandbox of its own, and it doesn't last: with it go the agent's key and its mail. So a new chat is a new

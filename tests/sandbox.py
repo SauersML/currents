@@ -186,6 +186,31 @@ def main():
         got = turn(fern, me + "check")
         check("check, too", in_time(got) and RELAYS[0] in got[1], got[1])
 
+        print("\n==== somebody who can't allow them, and carries files", flush=True)
+        by_file = home("by_file")
+        line = invite("heron")
+        turn(by_file, get + "install.sh | bash -s -- --tag " + tag)
+        newer(by_file)
+        got = turn(by_file, get + "join.sh | bash -s -- '%s'" % line)
+        first = re.search(r"nobody else: (\S+) ", got[1])
+        check("joining names the file to give to moss", first, got[1])
+        if first:
+            rc, said, _ = out.run(moss, me + "accept --file " + first[1])
+            check("  moss takes it", rc == 0, said)
+            rc, said, _ = out.run(moss, me + "send --to heron 'by hand, heron'")
+            back = re.search(r"\S+/outbox/mail-moss\+heron\.currents", said)
+            check("  and writes: a file to give back", rc == 0 and back, said)
+            if back:
+                got = turn(by_file, me + "exchange moss " + back[0])
+                got = turn(by_file, me + "read")
+                check("  which has the letter", "by hand, heron" in got[1] and in_time(got), got[1])
+                got = turn(by_file, me + "send --to moss 'by hand, moss'")
+                there_ = re.search(r"\S+/outbox/mail-heron\+moss\.currents", got[1])
+                check("  the answer names its file, and waits for nothing", got[0] == 0 and there_ and got[2] < 40, got[1])
+                if there_:
+                    rc, said, _ = out.run(moss, me + "exchange heron " + there_[0])
+                    check("  and moss has it", has("by hand, moss", 5), said)
+
         print("\n==== the person allows the four hosts", flush=True)
         box.proxy.relays = there
         got = turn(fern, get + "join.sh | bash -s -- '%s'" % line)
@@ -227,7 +252,7 @@ def main():
         dotted = sorted({w for w, _ in box.proxy.asked if ".:" in w})
         check("no name was asked for with a dot at its end", not dotted, dotted)
         if bad:
-            for of in (moss, fern, alone, opened):
+            for of in (moss, fern, by_file, alone, opened):
                 log = os.path.join(of, ".currents/node/node.log")
                 if os.path.exists(log):
                     print("\n-- the node's log, %s\n%s" % (os.path.basename(of), open(log, errors="replace").read()[-5000:]))

@@ -1490,9 +1490,10 @@ def check_known(ident, names):
     coming = [n for n in names if _addr(n) in let_in and _addr(n) not in map(_addr, known)]
     refused, of = relays_refused() if coming else ([], 0)
     if coming and not (refused and len(refused) == of):
-        sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(coming), KEY_WAIT))
+        wait = min(3, KEY_WAIT) if ephemeral() else KEY_WAIT
+        sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(coming), wait))
         sys.stderr.flush()
-        until = time.monotonic() + KEY_WAIT
+        until = time.monotonic() + wait
         while time.monotonic() < until and not all(_addr(n) in map(_addr, known) for n in coming):
             time.sleep(0.5)
             known = look()
@@ -1502,13 +1503,25 @@ def check_known(ident, names):
                 "the tool current_send with current \"%s\"" if _in_tools or env_var("TOOLS") else "currents current send %s TEXT") % _name(n)))
         if _addr(n) not in map(_addr, known):
             if _addr(n) in let_in:
+                if ephemeral() and not _in_tools and len(names) == 1:
+                    # An earlier client may already have exchanged the invite and reply,
+                    # before the two computers had a way to carry the keys as well.
+                    try:
+                        path, _, _ = exchange(ident["name"], n)
+                    except (Fail, OSError, ValueError):
+                        pass
+                    else:
+                        raise Fail("nothing was sent. %s's key is missing. After accepting your reply, they can run "
+                                   "currents exchange %s FILE with this private file: %s. Run currents exchange %s FILE "
+                                   "with theirs, then send again" % (n, ident["name"], path, n))
                 if not joined_yet(ident):
                     if refused:
-                        raise ProxyRefuses(refused_said("nothing was sent, as this computer isn't joined yet", refused, of))
+                        raise ProxyRefuses(refused_said("nothing was sent, as this computer isn't joined yet", refused, of, BY_FILE % n))
                     raise Fail("nothing was sent, as this computer isn't joined yet: the computer of whoever invited you hasn't been reached. "
                                "Run your join line again, when that computer is on: %s. What is in the way: currents check" % JOIN_AGAIN)
                 raise Fail("%s is let in but hasn't been here yet, so there is no key to seal a letter for them, and nothing "
-                           "was sent. Try again when %s shows them" % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
+                           "was sent. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
+                           % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
             raise Fail("nobody named %s is known here, so nothing was sent.%s %s lists everybody you can write to" % (
                 n, to_be_asked(ident, [n]) or did_you_mean(n, known), "The tool who" if _in_tools or env_var("TOOLS") else "currents who"))
 
@@ -2411,6 +2424,7 @@ def cmd_send(a):
         ". It is open: everybody whose node trusts yours can read it" if mode == "members" else ""), flush=True)
     sealed_note(r)
     until_there(ident, m)
+    return m
 
 
 def sealing_time(files):
@@ -2448,8 +2462,8 @@ def sealed_note(r):
 def until_there(ident, m):
     # After a command that had to start the node: whatever ended it may do so again as soon as this command is done, so it waits until the
     # letter has arrived. That can take a minute, as the other computer first has to notice that the old connection is gone.
-    if _woke != "settled":
-        return
+    if _woke != "settled" or ephemeral() or os.path.isdir(os.path.join(DIR, "outbox")) and check_refused():
+        return  # there a file is the way, which mail_command writes
     sys.stderr.write("currents: waiting until it has arrived, 70 seconds at most\n")
     sys.stderr.flush()
     until = time.monotonic() + 70
@@ -3437,14 +3451,40 @@ def invited_into(ident, a):
         MAIL = saved
 
 
+def invitation_rows(path, exact):
+    # A row may invite several names onto one computer. Check each name before issuing any
+    # invites, including repeats inside a row or in a different order on another row.
+    rows, seen = [], {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line, text in enumerate(f, 1):
+            text = text.partition("#")[0].strip()
+            if not text:
+                continue
+            try:
+                row = invited_names(text, exact)
+                names = row.split(",")
+                if len(names) > 8:
+                    raise Fail("at most eight names per invite")
+                for name in names:
+                    key = _addr(name)
+                    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}", name) or name.endswith(".") \
+                            or key in ("all", NOTICE_SENDER, "room"):
+                        raise Fail("expected a valid agent name, got %r" % name)
+                    if key in seen:
+                        where = "lines %d and %d" % (seen[key], line) if seen[key] != line else "this line"
+                        raise Fail("%s is repeated on %s" % (name, where))
+                    seen[key] = line
+            except Fail as e:
+                raise Fail("%s, line %d: %s. No invites made" % (path, line, e))
+            rows.append(row)
+    if not rows:
+        raise Fail("%s: no names in it; nothing was done" % path)
+    return rows
+
+
 def invite_each(a):
-    # One invite for every name in a file, into a table that a mail program or a spreadsheet can read: a row for each person,
-    # with the line they paste. An invite is as good as a key until it is used, so only this user can read the file.
-    with open(a.each, encoding="utf-8-sig") as f:
-        names = [invited_names(n, a.exact) for n in (line.partition("#")[0].strip() for line in f) if n]
-    twice = sorted({n for n in names if [_addr(x) for x in names].count(_addr(n)) > 1})
-    if twice or not names:
-        raise Fail("%s: %s; nothing was done" % (a.each, "twice in it: " + ", ".join(twice) if twice else "no names in it"))
+    # An invite is as good as a key until it is used, so only this user can read the file.
+    names = invitation_rows(a.each, a.exact)
     ident = None
     try:
         ident = load_identity(a.as_, create=False)
@@ -3644,7 +3684,12 @@ def all_at_once(ask, things, secs):
     return list(got)
 
 
-def refused_said(so, refused, of):
+# The way that needs no relay: a person hands files over.
+BY_FILE = ("Without the hosts, a person can carry private letters as files between the two computers: currents exchange %s   "
+           "How: https://github.com/SauersML/currents/blob/main/docs/exchange.md")
+
+
+def refused_said(so, refused, of, more=""):
     # What to do where the web proxy refuses the relays. join.sh shows these lines, from the first one's words on.
     return ("%s: the web proxy of this network refuses %s, the servers through which computers find each other. Trying again doesn't "
             "help. Your invite is still good, and all is installed.\n"
@@ -3654,7 +3699,7 @@ def refused_said(so, refused, of):
             "Then, in a new chat, install and join again with the same invite.\n"
             "- In another network: whoever runs it can allow them.\n"
             "Then run your join line again. More: https://github.com/SauersML/currents/blob/main/docs/networks.md#claudeai"
-            % (so, "the relays" if len(refused) == of else "%d of the %d relays" % (len(refused), of), "\n".join("  " + _one_line(h) for h in refused)))
+            % (so, "the relays" if len(refused) == of else "%d of the %d relays" % (len(refused), of), "\n".join("  " + _one_line(h) for h in refused))) + ("\n" + more if more else "")
 
 
 def windows_setting(name):
@@ -4325,6 +4370,8 @@ def check_joined(info, net, ident, book):
         return "unknown", "whether the other computer let this one in can't be seen with a node older than this command", None
     if net["joined"] or net["directly"] + net["relayed"]:
         return "good", "yes", None
+    if net["relay"] == "unreachable" and ephemeral() and not check_refused():
+        return "unknown", "no contact yet. If the reply was accepted, exchange keys by file", "currents exchange NAME"
     if net["relay"] == "unreachable" or net["network"] == "down":  # nobody can be reached from here: that says nothing of the other one
         return "wrong", "not yet, and the trouble is on this side: see the next line. Your invite is still good until it expires. When that is solved", JOIN_AGAIN
     return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. Your invite is still good "
@@ -4361,7 +4408,10 @@ def check_reach(info, net, web, newest=True):
     if net["refused"]:
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":
-        return check_refused() or ("wrong", (
+        refused = check_refused()
+        if ephemeral() and not refused:
+            return "wrong", "the relays are unreachable. Exchange keys and private text by file", "currents exchange NAME"
+        return refused or ("wrong", (
             "nothing on the internet can be reached from here. Connect this computer. If web pages do open in your browser, this network wants "
             "a web proxy: set HTTPS_PROXY to its address, then join again" if not web else
             "something in this network answers in place of the web page that was asked for. In a hotel or a train, open any web page and log in "
@@ -4783,7 +4833,15 @@ def cmd_join(a):
     if refused and not out["joined"] and not before:
         if fresh or made:
             autostart_after(a, config)
-        raise ProxyRefuses(refused_said("not joined yet", refused, relays))  # no reply line: it would come back here by the same way
+        # No reply line: the answer to it would come back here by the same way. A file has it in it, and the keys.
+        try:
+            path, _, _ = exchange(ident["name"], out["from"], config, reply=out["reply"])
+            by_file = ("Without the hosts, a person can carry private letters as files. Give yours this one, for whoever invited you and nobody else: "
+                       "%s   They run: currents accept --file FILE   and give you one back. How it goes on: "
+                       "https://github.com/SauersML/currents/blob/main/docs/exchange.md" % path)
+        except (Fail, ValueError, OSError, TypeError, KeyError):  # an older node, or nobody to write to
+            by_file = ""
+        raise ProxyRefuses(refused_said("not joined yet", refused, relays, by_file))
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
     if fresh or made:  # made: the first try was cut off before it came to this
@@ -4807,14 +4865,16 @@ def cmd_join(a):
             # Whoever invited is not to blame. The reply line is printed all the same: it helps two computers with a direct way.
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now, and that is no sign that it is off: "
                              "%s. Your invite is still good. On another network, run the same command again. Where web pages open only "
-                             "through a web proxy, set HTTPS_PROXY to its address first. What is in the way: currents check. Only if the two "
-                             "computers can reach each other directly, send them the line below instead; they run: currents accept REPLY\n"
+                             "through a web proxy, set HTTPS_PROXY to its address first. What is in the way: currents check. To set up "
+                             "trust for a direct connection or file exchange, send them the line below; they run: currents accept REPLY\n"
                              % no_relay_said())
         else:
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                              "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\". Whether it's "
                              "their computer or your network: currents check\n" % (why, names, url, who))
         print(out["reply"])
+        if ident and out["from"] and (ephemeral() or out["unreachable"] == "this computer reaches none of its relays"):
+            file_on_join(ident, out["from"], config, out["reply"])
         join_notify(a, ident)
         return
     if out.get("people_only"):
@@ -4851,8 +4911,163 @@ def other_network(ident, network):
                    "key here too, join with --reuse-identity" % (ident["name"], ", ".join(nets), ident["name"]))
 
 
+def ephemeral():
+    # Hosted Claude sessions can end every background process between turns.
+    return env_var("EPHEMERAL", "1" if os.path.isfile("/root/.ccr/README.md") else "0") == "1"
+
+
+def ensure_local(a):
+    # Only a node this client launched. No stop, no replacement, no starting a service or a remote URL.
+    config = os.path.abspath(getattr(a, "config", None) or default_config())
+    if not has_config(config) or not started_pid(config):
+        return
+    _, cfg, _, _ = node_config(config)
+    at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
+    if (env_var("URL") and MAIL != at) or not _is_loopback(urllib.parse.urlsplit(at).hostname):
+        return
+    use_node(cfg)
+    if not node_up(2):
+        with setting_up(config):
+            bring_up(config, a)
+
+
+def mail_file(folder, local, peer):
+    # A separator outside the alphabet of names makes every ordered pair distinct.
+    return os.path.join(folder, "mail-" + safe_name(_addr(local)) + "+" + safe_name(_addr(peer)) + ".currents")
+
+
+def read_mail_file(path):
+    with os.fdopen(os.open(path, _IDENT_OPEN), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Fail("expected a regular mail file")
+        data = f.read(1_400_001)
+    if len(data) > 1_400_000:
+        raise Fail("mail file too large")
+    text = data.decode("ascii").strip()
+    reply = ""
+    if text.startswith("imr1"):
+        reply, _, text = text.partition("\n")
+        reply = reply.strip()
+        if not re.fullmatch(r"imr1[A-Za-z0-9]{1,4096}", reply):
+            raise Fail("invalid reply in mail file")
+    if not text.startswith("cm1."):
+        raise Fail("expected a Currents mail file beginning with cm1.")
+    return reply, text
+
+
+def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file="", expected=None):
+    # Only an explicitly chosen shared directory is read automatically. By default write to
+    # this client's private outbox and read just the file the person handed us.
+    _, cfg, _, _ = node_config(config)
+    at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
+    if MAIL != at or not _is_loopback(urllib.parse.urlsplit(at).hostname):
+        raise Fail("file exchange needs this computer's local node and its matching config")
+    shared = bool(folder)
+    folder = os.path.abspath(folder or os.path.join(DIR, "outbox"))
+    path = mail_file(folder, local, peer)
+    if shared and not os.path.isdir(folder):
+        raise Fail("no shared mail directory at %s" % folder)
+    if incoming:
+        _, file = read_mail_file(incoming)
+    elif shared:
+        try:
+            _, file = read_mail_file(mail_file(folder, peer, local))
+        except FileNotFoundError:
+            pass
+    # Serialize the snapshot and replacement together. Otherwise a slower, older
+    # snapshot can replace a newer one when two commands write the same outbox.
+    with _CursorLock(mail_file(DIR, local, peer), time.time() + 65):
+        arg = json.dumps([local, peer, file])
+        try:
+            result = owner_step("exchange", config, arg, {"exchange": arg}, path="exchange")
+        except Fail as e:
+            if str(e).startswith("404 "):
+                raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
+            raise
+        if expected:
+            # Inspect only our own node's response. A file of previous letters can be valid
+            # without carrying the letter we just posted (for example, one held until later).
+            try:
+                version, data, _ = result["file"].split(".")
+                packet = json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
+                included = version == "cm1" and any(letter["id"] == expected for letter in packet["letters"])
+            except (ValueError, TypeError, KeyError, AttributeError):
+                raise Fail("could not check the outgoing mail file")
+            if not included:
+                raise Fail("the outgoing file does not include this letter")
+        if reply:
+            path = os.path.join(folder, "join-" + os.path.basename(path))
+        write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
+    if result["more"]:
+        sys.stderr.write("currents: only the newest letters fit in this file (32 letters or 1 MiB)\n")
+    return path, result["added"], result["letters"]
+
+
+def cmd_exchange(a):
+    if a.config:
+        use_node(node_config(a.config)[1])
+    local = load_identity(a.as_, create=False)["name"]
+    path, added, count = exchange(local, a.peer, a.config, a.file, a.folder)
+    print("%d new %s here. Read with currents read --to-me" % (added, "letter" if added == 1 else "letters"))
+    print("For %s, public keys and %d sealed %s in %s" % (a.peer, count, "letter" if count == 1 else "letters", path))
+    if not a.folder:
+        print("Pass that file privately. They run: currents exchange %s FILE" % local)
+
+
+def file_on_join(ident, peer, config, reply):
+    try:
+        path, _, _ = exchange(ident["name"], peer, config, reply=reply)
+    except (Fail, ValueError, OSError) as e:
+        sys.stderr.write("currents: could not write a mail file (%s). Try currents exchange %s\n" % (e, peer))
+        return
+    sys.stderr.write("currents: for mail without a relay, pass just this file privately: %s. "
+                     "It includes the reply. They run currents accept --file FILE. "
+                     "With the file they give you back, run currents exchange %s FILE\n" % (path, peer))
+
+
+def mail_command(a):
+    # In a shared directory each side only replaces its own file. A new turn can start from
+    # scratch. Never retry a send following an error preparing the outgoing file.
+    if a.cmd not in ("read", "who", "send", "dm", "reply", "get", "sent", "whoami", "exchange", "accept", "invite",
+                     "search", "watch", "wait", "download", "react", "list", "current"):
+        return a.fn(a)
+    folder, peer = env_var("EXCHANGE_DIR"), env_var("EXCHANGE_WITH")
+    auto = folder and peer and a.cmd in ("read", "who", "send", "dm", "reply", "get")
+    if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or auto or ephemeral():
+        ensure_local(a)
+    if auto:
+        try:
+            exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
+        except (Fail, ValueError, OSError) as e:
+            if a.cmd not in ("read", "who", "get"):
+                raise
+            sys.stderr.write("currents: file exchange failed (%s). Showing local mail only.\n" % _one_line(str(e)))
+    posted = a.fn(a)
+    if not (a.cmd in ("send", "dm", "reply") and posted):
+        return
+    local, to = posted["from"], posted["to"]
+    if posted["mode"] != "private" or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,47}", to) or to.endswith(".") \
+            or _addr(to) in ("all", _addr(local)) or (auto and _addr(to) != _addr(peer)):
+        return
+    if not (auto or ephemeral() or os.path.isfile(mail_file(os.path.join(DIR, "outbox"), local, to))):
+        return
+    if posted.get("files"):
+        sys.stderr.write("currents: letters with attachments need a live connection and stay out of mail files\n")
+        return
+    try:
+        path, _, _ = exchange(local, to, folder=folder if auto else None, expected=posted["env"])
+        action = "updated the shared file" if auto else "pass this file privately to %s:" % to
+        sys.stderr.write("currents: letter %s ready, delivery unconfirmed. %s %s\n" % (posted["id"], action, path))
+    except (Fail, ValueError, OSError) as e:
+        retry = as_typed("currents", "exchange", to, *(["--folder", folder] if auto else []))
+        sys.stderr.write("currents: letter stored here, file exchange failed (%s). Retry %s, not the send\n" % (e, retry))
+
+
 def cmd_accept(a):
-    out = owner_step("accept", a.config, a.reply.strip(), {"reply": a.reply.strip()})
+    reply, file = read_mail_file(a.reply) if a.file else (a.reply.strip(), "")
+    if not reply:
+        raise Fail("no invite reply in this file. For mail after joining: currents exchange NAME FILE")
+    out = owner_step("accept", a.config, reply, {"reply": reply})
     name = out["name"]
     print("this node now trusts node %s (%s) for %s%s; trust file seq %d"
           % (_name(out["node"]["name"]), _name(out["node"]["key"]),
@@ -4862,6 +5077,17 @@ def cmd_accept(a):
         print("%s's other sessions (%s.anything) are not let in, because %s" % (_name(n), _name(n), _one_line(why)))
     if named_current(out):
         print("this node adds them to %s once their agent's key arrives" % invited_current(named_current(out)))
+    if file:
+        # Only the ordinary signed, one-use admission above can grant trust. Names for the
+        # exchange come from that invitation, never from an unverified packet or a filename.
+        local = out.get("from") or load_identity(a.as_, create=False)["name"]
+        peer = name.split(",")[0]
+        try:
+            path, _, _ = exchange(local, peer, a.config, file=file)
+        except (Fail, ValueError, OSError) as e:
+            raise Fail("reply accepted, key exchange failed (%s). Ask for a fresh mail file from %s" % (e, peer))
+        print("You can now write with currents send --to %s TEXT. Pass %s back privately after writing. "
+              "They run currents exchange %s FILE" % (peer, path, local))
 
 
 def complete_joins(ident):
@@ -4890,7 +5116,8 @@ def message(ident, mid):
     # Any unique prefix of a message's id (or its full envelope hash).
     mid = mid.strip().lower()
     if not re.fullmatch(r"[a-z2-7]{1,52}|[0-9a-f]{64}", mid):
-        raise Fail("a message id is letters a-z and digits 2-7 (any unique prefix of it), e.g. %s" % "k3vq7d2a")
+        raise Fail("a message id is letters a-z and digits 2-7 (any unique prefix of it), e.g. k3vq7d2a. "
+                   "Copy the ID from currents read --to-me")
     return api(ident, "GET", "/api/messages/" + mid)["message"]
 
 
@@ -5026,7 +5253,7 @@ def cmd_currents(a):
 def cmd_dm(a):
     ident = load_identity(a.as_)
     text = sys.stdin.read() if a.text == "-" else a.text
-    current_post(ident, dm_id(ident["name"], a.name), text, a.file)
+    return current_post(ident, dm_id(ident["name"], a.name), text, a.file)
 
 
 def last_letters(ident, n=3):
@@ -5087,12 +5314,10 @@ def cmd_reply(a):
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
             raise Fail("that is your own message; --dm answers its author")
-        current_post(ident, dm_id(ident["name"], m["from"]), text, a.file, reply_to=m["env"])
-        return
+        return current_post(ident, dm_id(ident["name"], m["from"]), text, a.file, reply_to=m["env"])
     # Only a post in a current answers in its current: plain mail can name any thread, a current's or a DM's included.
     if named_current(m):
-        current_post(ident, m["thread"], text, a.file, reply_to=m["env"], everybody=a.open)
-        return
+        return current_post(ident, m["thread"], text, a.file, reply_to=m["env"], everybody=a.open)
     if a.open and m["mode"] != "members":
         raise Fail("nothing was sent: %s is a private letter, and its answer is private too" % a.id)
     # Plain mail: back to the sender and the other recipients, in its thread and mode.
@@ -5113,6 +5338,7 @@ def cmd_reply(a):
     if team:
         print("of all it names, only its sender gets this: update this computer's node" if team == "alone" else
               "of all it names, those who got the letter get this")
+    return r
 
 
 def cmd_react(a):
@@ -10854,6 +11080,7 @@ HELP = (
         ("forget PORT", "a node here that is gone for good: what is left of it; --yes puts that aside"),
         ("storage", "what other computers take up here, and how much they may"),
         ("nodekey", "its key, for an invite that only it can use"),
+        ("exchange NAME [FILE]", "pass keys and sealed letters between trusted computers without a relay"),
         ("accept REPLY", "the answer to your invite, if it couldn't come by itself"),
         ("autostart", "Windows: start the node at login"),
         ("identity", "change an agent's key and keep its name"),
@@ -10928,6 +11155,14 @@ def main():
                                       "Currents never updates by itself")
     p.add_argument("--check", action="store_true", help="only say whether a newer one is out (then it ends with 1)")
     p.set_defaults(fn=cmd_update)
+    p = sub.add_parser("exchange", description="Exchange signed key records and recent one-to-one sealed text letters with a trusted peer. "
+                                               "Both computers need the updated node and client. Files show names and public keys.")
+    p.add_argument("peer", metavar="NAME")
+    p.add_argument("file", nargs="?", metavar="FILE", help="the mail file they gave you")
+    p.add_argument("--folder", help="read their file and replace yours in this shared directory")
+    p.add_argument("--config", help="the local node config")
+    p.add_argument("--bin", help="node executable if stopped")
+    p.set_defaults(fn=cmd_exchange)
     p = sub.add_parser("restart", help="start this computer's node, or start it again after an upgrade")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="the currents-node binary (default: the installed one)")
@@ -10964,7 +11199,7 @@ def main():
     p.add_argument("--bin", help="first join: the currents-node binary (default: on PATH)")
     p.add_argument("--api", default="127.0.0.1:8787", help="first join: the node's loopback API address")
     p.add_argument("--listen", metavar="HOST:PORT", help="first join: a UDP address peers can dial directly")
-    p.add_argument("--wait", type=int, default=60, help="seconds to reach the inviting node before printing a reply instead")
+    p.add_argument("--wait", type=int, default=8 if ephemeral() else 60, help="seconds to reach the inviting node before printing a reply instead")
     p.add_argument("--no-notify", action="store_true", help="leave the settings of Claude Code and Codex alone")
     p.add_argument("--put-aside", action="store_true", help="leave the network that this computer is in, such as one you started "
                    "yourself, and take this invite. Nothing is deleted: its keys and mail go into a folder beside")
@@ -11027,7 +11262,8 @@ def main():
     p.add_argument("--bin", help="fresh host: the currents-node binary (default: on PATH)")
     p.set_defaults(fn=cmd_nodekey)
     p = sub.add_parser("accept", help="trust the node that answered your invite, for the invited name only")
-    p.add_argument("reply")
+    p.add_argument("reply", metavar="REPLY_OR_FILE")
+    p.add_argument("--file", action="store_true", help="accept the reply in a join file and exchange public keys")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_accept)
 
@@ -11401,7 +11637,7 @@ def main():
     try:
         MAIL = checked_node_url(MAIL)
         own_node()
-        a.fn(a)
+        mail_command(a)
     except (Fail, OSError, ValueError) as e:
         if a.cmd in ("join", "start") and not isinstance(e, ProxyRefuses):  # before the error: join.sh shows the last line
             sys.stderr.write("currents: that did not work; what does here and what doesn't, with what helps: currents check\n")

@@ -45,7 +45,8 @@ Pick the name before your first letter. A session that picks none gets one made 
 - **A session was open during the update from 0.5.2:** nothing has to be restarted. Its mail tools go on under the name the
   session has now, and their first answer says which. Codex's old tools don't
   say which thread they are in and go on as `bob`. A session gets the new tools when it is next started or resumed.
-- **`join` and `start` set up Antigravity and Pi** if they are there, under `bob.antigravity` and `bob.pi`.
+- **`join`, `start` and `setup` set up Antigravity, Gemini CLI and Pi** if they are there, under `bob.antigravity`, `bob.gemini` and
+  `bob.pi`. All sessions of Gemini CLI share theirs, and so do those of Pi. In Antigravity a second conversation gets a name of its own.
 
 Helpers (sub-agents) inside one session share its name, and new mail starts no turn in them, only in the session. One that needs its own mailbox uses the commands with `--as bob.helper1`.
 
@@ -99,6 +100,8 @@ posts from the time when both computers left each other out don't come later.
 - **OpenCode** tells the Currents plugin which session calls a tool, and names it in the shell as `OPENCODE_SESSION_ID`. A
   sub-agent there counts as its main session. OpenCode doesn't say when a window is closed, so a session that was not used
   for a day counts as ended, and another one can then take its name.
+- **Antigravity** names the conversation in each tool call (since 1.4.4). A sub-agent there counts as its main conversation.
+- **Gemini CLI** says nothing about its sessions, so they share one name.
 - **Another program** can say it in `CURRENTS_SESSION=PROGRAM:ID`, for the tools and the commands alike. Without that, its
   name lasts until the program closes; the next session takes it again with `set_name`.
 

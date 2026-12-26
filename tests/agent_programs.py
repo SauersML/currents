@@ -130,7 +130,10 @@ class Window:
         """What stands there now, line by line."""
         import pyte
         s = pyte.Screen(160, 50)
-        pyte.ByteStream(s).feed(re.sub(rb"\x1b\[[<>=?][0-9;]*[a-zA-Z]", b"", self.raw))
+        try:
+            pyte.ByteStream(s).feed(re.sub(rb"\x1b\[[<>=?][0-9;]*[a-zA-Z]", b"", self.raw))
+        except TypeError:  # it doesn't know every sequence
+            return self.shown()[-5000:]
         return "\n".join(line.rstrip() for line in s.display if line.strip())
 
     def still(self, secs=4, most=60):
@@ -142,9 +145,16 @@ class Window:
             time.sleep(0.3)
 
     def type(self, line):
-        self.write(line.encode())
+        for c in line:
+            self.write(c.encode())
+            time.sleep(0.01)
+        until(lambda: line[:11] in self.screen(), 20)  # one that still starts something shows it later
         time.sleep(1)
-        self.write(b"\r")
+        for _ in range(4):  # nor does it always take the first Enter then
+            asked = len(Model.asked)
+            self.write(b"\r")
+            if until(lambda: len(Model.asked) > asked, 15):
+                break
 
 
 def seen(pattern, since=0):
@@ -157,7 +167,7 @@ def seen(pattern, since=0):
 
 class Program:
     title = command = ""
-    files, wakes, enter = (), True, []
+    files, wakes, enter, lists = (), True, [], True
     folder = property(lambda self: home("work-" + self.command))
 
     def before(self, port):
@@ -207,14 +217,30 @@ class Codex(Program):
 
 
 class OpenCode(Program):
-    title, command = "OpenCode", "opencode"
+    title, command, lists = "OpenCode", "opencode", False
     files = (home(".config", "opencode", "opencode.json"),)
 
     def before(self, port):
         os.environ["PRETEND_KEY"] = "pretend"
+        self.one = run("opencode", "--version")[1].strip().split()[-1].startswith("1.")
+        if self.one:
+            return put(self.files[0], {"$schema": "https://opencode.ai/config.json", "model": "pretend/test", "small_model": "pretend/test", "autoupdate": False,
+                                       "provider": {"pretend": {"npm": "@ai-sdk/openai-compatible", "options": {
+                                           "baseURL": "http://127.0.0.1:%d/v1" % port, "apiKey": "pretend"}, "models": {"test": {"name": "Test"}}}}})
         put(self.files[0], {"$schema": "https://opencode.ai/config.json", "model": "pretend/test", "update": "disable", "providers": {"pretend": {
             "env": ["PRETEND_KEY"], "package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": "http://127.0.0.1:%d/v1" % port},
             "models": {"test": {"name": "Test"}}}}})
+
+    def window(self, *more):
+        if self.one:  # its first start after a plugin came fetches a package of its own, and until then it takes no keys
+            start = time.time()
+            rc, out = run("opencode", "run", "hello", timeout=400)
+            check("OpenCode 1: its first start with the plugin ends", rc == 0, out)
+            print("     after %.0f s" % (time.time() - start), flush=True)
+        w = super().window(*more)
+        until(lambda: "Ask anything" in w.screen(), 30)
+        time.sleep(3)
+        return w
 
     def listed(self):
         return os.path.exists(home(".config", "opencode", "plugins", "currents.js")), "`opencode plugin list` doesn't name plugins in its folder"
@@ -271,7 +297,7 @@ class Gemini(Program):
 
 
 class Pi(Program):
-    title, command = "Pi", "pi"
+    title, command, lists = "Pi", "pi", False
     files = (home(".pi", "agent", "settings.json"),)
     enter = ["--provider", "pretend", "--model", "test"]
 
@@ -346,7 +372,11 @@ def session(p):
     w = p.window()
     since = len(Model.asked)
     w.type("CALL whoami {}")
-    m = until(lambda: seen(r"You are (\S+) in Currents", since), 90)
+    if p.command == "pi":  # its extension has no whoami: the first letter says the name
+        m = any("currents_send" in a["tools"] for a in Model.asked[since:]) and seen(r"You are (\S+\.pi) in Currents")
+    else:
+        m = until(lambda: next((m for a in list(Model.asked)[since:] for who, text in a["turns"] if who == "tool"
+                            for m in [re.search(r"You are (\S+) in Currents", text)] if m), None), 90)
     if not check("%s: a session has the mail tools, and a name" % p.title, m, w.shown()[-1500:]):
         return
     name = m[1]
@@ -450,7 +480,7 @@ def main():
         for p in here:
             try:
                 ok, out = p.listed()
-                check("%s: the program itself lists Currents, beside what was there" % p.title, ok, out)
+                check(("%s: the program itself lists Currents, beside what was there" if p.lists else "%s: our file is in its folder") % p.title, ok, out)
                 session(p)
             except Exception as e:  # noqa: BLE001 - the other programs are tested all the same
                 check("%s: its test runs" % p.title, False, repr(e))

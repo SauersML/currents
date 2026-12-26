@@ -258,6 +258,7 @@ def in_words(s, story):
            "invite": lambda: "%s is invited again" % host(s["guest"]), "allow": lambda: "%s may write to %s" % (host(s["guest"]), s["to"]),
            "cut": lambda: "nothing gets from %s to %s or back%s" % (host(s["host"]), host(s["other"]), last), "slow": lambda: "between %s and %s a third is lost%s" % (host(s["host"]), host(s["other"]), last),
            "double": lambda: "between %s and %s everything comes twice%s" % (host(s["host"]), host(s["other"]), last), "calm": lambda: "all is well for a while, and everything arrives",
+           "members": lambda: "who is in #%d, for %s" % (s["current"], ", ".join(s["names"])),
            "time": lambda: "%d s go by for all" % (s["ms"] // 1000), "known": lambda: "%s looks whether #%d is known there, for %d s" % (s["who"], s["current"], s["secs"]),
            "clock": lambda: "the clock of %s is %+d s off%s" % (host(s["host"]), s["ms"] // 1000, last), "kill": lambda: "the node of %s is killed%s" % (host(s["host"]), last),
            "stop": lambda: "the node of %s is stopped%s" % (host(s["host"]), last), "freeze": lambda: "the node of %s stands still for %s s" % (host(s["host"]), s["secs"]),
@@ -966,6 +967,12 @@ class World:
         for h in self.hosts:
             h.set_clock()
 
+    def do_members(self, s):
+        for n in s["names"]:
+            c = self.currents_made.get(s["current"])
+            st, r = self.api(n, "GET", "/api/current?" + urllib.parse.urlencode({"id": c["id"]})) if c else (None, {})
+            self.say("  members #%d for %s: %s" % (s["id"], n, ", ".join(sorted(self.im._addr(x) for x in r["current"].get("members") or [])) if st == 200 else json.dumps(r)[:200]))
+
     def do_known(self, s):
         # Waits until WHO's node knows the current, and says so or that it doesn't.
         c, t, got = self.currents_made.get(s["current"]), time.time(), (None, None)
@@ -1166,8 +1173,9 @@ class World:
 
     def judge_stores(self):
         """Posts of private currents in the stores themselves, whatever the API shows: whose keys one was sealed to, and on
-        which computers it is open. With story["gone"], who is taken out: from the answer "done" on, no post is for them."""
-        gone = self.story.get("gone")
+        which computers it is open. With story["gone"], who is taken out: from the answer "done" on, no post is for them (of a
+        second removal, if story["from"] names its step). story["aside"] is one of whom it is only told."""
+        gone, first, aside = self.story.get("gone"), self.story.get("from", 0), self.story.get("aside")
         posts = [l for l in self.letters.values() if l["out"] == "yes" and l["env"] and "/" in (l["current"] or "")]
         if not posts:
             return
@@ -1180,7 +1188,11 @@ class World:
         before, after = 0, set()
         for l in posts:
             sealed_to = rows.get(l["host"], {}).get(l["env"], (False, []))[1]
-            outs = [e for e in self.member.get(l["current"], []) if e["name"] == gone and e["kind"] == "out" and e["out"] == "yes"]
+            every = [e for e in self.member.get(l["current"], []) if e["name"] == gone and e["kind"] == "out" and e["out"] == "yes"]
+            outs = [e for e in every if e["round"] >= first]
+            if aside and rows.get(self.home[aside].i):
+                self.say("  #%d of %s: %s, %s for %s" % (l["id"], l["who"], "sealed to a key of %s" % aside if keys.get(aside, set()) & set(sealed_to) else "not sealed to %s" % aside,
+                                                       "open" if rows[self.home[aside].i].get(l["env"], (False,))[0] else "not open", aside))
             for n in self.home:
                 done = n == gone and any(e["t"] < l["start"] for e in outs)
                 if not self.usable(n) or not done and self.rights(l, n) != "not":
@@ -1193,15 +1205,15 @@ class World:
                 if l["start"] > outs[0]["t"]:
                     after.add(l["who"])
                     for n in self.home:
-                        if n != gone and not rows[self.home[n].i].get(l["env"], (False,))[0]:
+                        if n not in (gone, aside) and not rows[self.home[n].i].get(l["env"], (False,))[0]:
                             self.fall("the test itself", "#%d of %s is not open for %s, so that it is not for %s shows nothing" % (l["id"], l["who"], n, gone))
-                else:
+                elif l["start"] < every[0]["t"]:
                     before += 1
                     if not keys.get(gone, set()) & set(sealed_to) or not rows[self.home[gone].i].get(l["env"], (False,))[0]:
                         self.fall("the test itself", "#%d of %s, from before, should be open for %s" % (l["id"], l["who"], gone))
         if gone:
             self.say("  in the stores: %d posts from before %s was out, and from after some of %s" % (before, gone, ", ".join(sorted(after)) or "nobody"))
-            if any(e["kind"] == "out" and e["out"] == "yes" and e["name"] == gone for v in self.member.values() for e in v) and (not before or after != set(self.home) - {gone}):
+            if any(e["kind"] == "out" and e["out"] == "yes" and e["name"] == gone for v in self.member.values() for e in v) and (not before or after != set(self.home) - {gone, aside}):
                 self.fall("the test itself", "too few posts to say anything: %d before, after only of %s" % (before, sorted(after)))
 
     def rights(self, l, n):

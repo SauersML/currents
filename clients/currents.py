@@ -8628,30 +8628,44 @@ def push_wake(ident, msgs, target):
     return None
 
 
-def antigravity_push(target, text, wake=None):
-    # A headless turn in the conversation, unless a session has it open (agy holds presence/ID.lock then): that
-    # session's hooks show the mail at its next step, and this waits.
+def agy_open(conversation, windows=os.name == "nt"):
+    # Whether a session has the conversation open: agy holds presence/ID.lock then. Only a lock that another holds says so. Where
+    # the file system has no locks, agy has none either; any other error is raised, so that it is seen and tried again.
+    path = os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", conversation + ".lock"))
     try:
-        fd = os.open(os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", target["id"] + ".lock")),
-                     os.O_RDONLY)
+        if windows:  # os.open would not tell "in use" from "not allowed", and would keep agy from deleting the file meanwhile
+            import _winapi
+            fd = msvcrt.open_osfhandle(_winapi.CreateFile(path, 0x80000000, 7, 0, 3, 0, 0), os.O_RDONLY)  # read; share all; existing
+        else:
+            fd = os.open(path, os.O_RDONLY)
     except FileNotFoundError:
-        fd = None
-    except PermissionError:
-        if os.name != "nt":
+        return False
+    except PermissionError as e:
+        if getattr(e, "winerror", None) == 32:  # a sharing violation: opened by a session that shares it with nobody
+            return True
+        raise
+    try:
+        if windows:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return True
+        if e.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", None)):
             raise
-        return False  # opened by a session that shares it with nobody
-    if fd is not None:
-        try:
-            if os.name == "nt":
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            return False
-        finally:
-            os.close(fd)
+    finally:
+        os.close(fd)
+    return False
+
+
+def antigravity_push(target, text, wake=None):
+    # A headless turn in the conversation, unless a session has it open: that session's hooks show the mail at its next
+    # step, and this waits.
+    if agy_open(target["id"]):
+        return False
     agy = program_on_path("agy")
     if not agy:
         raise Fail("agy is not on PATH")

@@ -6,6 +6,7 @@ from in_time import in_time
 import importlib.util
 import base64
 import contextlib
+import errno
 import hashlib
 import http.server
 import io
@@ -3718,6 +3719,81 @@ def agy_only_from_path():
     print("ok: agy is started from a folder of PATH, never from the current folder")
 
 
+def agy_presence_lock():
+    """A conversation counts as open while another holds its presence lock, and for no other reason: first with a real lock of
+    this system, then with the errors that Windows and other file systems can give."""
+    im, home = load(), os.environ.get("HOME")
+    conversation = "9f3d2477-6e92-44fd-b702-627847ae3d62"
+    target, ran = {"harness": "antigravity", "id": conversation, "args": []}, []
+    had = {n: getattr(im, n, None) for n in ("agy_open", "msvcrt")}
+    user, modules = os.environ.get("USERPROFILE"), sys.modules.get("_winapi")
+
+    def push():
+        # What the waiter gets: False (open), or the error, or "started".
+        try:
+            return im.antigravity_push(target, "text", "line")
+        except im.Fail as e:
+            assert "not on PATH" in str(e), e
+            return "started"
+        except OSError as e:
+            return e
+    im.program_on_path = lambda name, **k: None  # so a push that would start agy says that there is none
+    with tempfile.TemporaryDirectory() as d:
+        os.environ["HOME"] = os.environ["USERPROFILE"] = d
+        presence = os.path.join(d, ".gemini", "antigravity-cli", "presence")
+        os.makedirs(presence)
+        try:
+            assert push() == "started", "no lock file: not open"
+            held = os.open(os.path.join(presence, conversation + ".lock"), os.O_RDWR | os.O_CREAT)
+            assert push() == "started", "a lock file that nobody holds: not open"
+            if os.name == "nt":
+                im.msvcrt.locking(held, im.msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(held, fcntl.LOCK_EX)
+            assert push() is False, "held by another: open"
+            os.close(held)
+            assert push() == "started", "let go: not open"
+
+            def refuse(number, winerror=None):
+                def f(*a):
+                    e = OSError(number, os.strerror(number))
+                    if winerror:
+                        e.winerror = winerror
+                    raise e
+                return f
+            if os.name != "nt":
+                flock = fcntl.flock
+                try:
+                    for number, want in ((errno.EIO, errno.EIO), (errno.ENOLCK, "started"), (errno.EWOULDBLOCK, False)):
+                        fcntl.flock = refuse(number)  # an I/O error, no locks on this file system, held
+                        got = push()
+                        assert (got.errno if isinstance(got, OSError) else got) == want, ("flock", number, got)
+                finally:
+                    fcntl.flock = flock
+            real = os.path.join(presence, conversation + ".lock")
+            here = {"CreateFile": lambda *a: 5, "locking": lambda *a: None}
+            sys.modules["_winapi"] = types.SimpleNamespace(CreateFile=lambda *a: here["CreateFile"](*a))
+            im.msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=lambda *a: here["locking"](*a),
+                                              open_osfhandle=lambda h, flags: os.open(real, os.O_RDONLY))
+            if had["agy_open"]:
+                im.agy_open = lambda conversation: had["agy_open"](conversation, windows=True)
+            assert push() == "started", "Windows, nobody holds it"
+            for what, number, winerror, want in (
+                    ("CreateFile", 2, 2, "started"), ("CreateFile", 13, 32, False), ("CreateFile", 13, 5, 13),
+                    ("locking", 13, None, False), ("locking", 22, None, "started"), ("locking", 9, None, 9), ("locking", 5, None, 5)):
+                was = here[what]
+                here[what] = refuse(number, winerror)
+                got = push()
+                here[what] = was
+                assert (got.errno if isinstance(got, OSError) else got) == want, (what, number, winerror, got)
+        finally:
+            for name, value in (("HOME", home), ("USERPROFILE", user)):
+                os.environ.pop(name, None) if value is None else os.environ.update({name: value})
+            sys.modules.pop("_winapi", None) if modules is None else sys.modules.update(_winapi=modules)
+    print("ok: an Antigravity conversation is open while another holds its lock, and no other error counts as that")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3741,6 +3817,7 @@ if __name__ == "__main__":
     codex_queue()
     agy_through_cmd()
     agy_only_from_path()
+    agy_presence_lock()
     slow_start()
     still_starting()
     restarting()

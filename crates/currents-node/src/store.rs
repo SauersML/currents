@@ -451,7 +451,7 @@ pub fn small(text: &str) -> String {
 }
 
 /// Whom a read is for (`Store::read`): an agent waiting for an answer (an API request, an MCPL tool call), or work in
-/// the background (pushes, sync, receipts, alarms), which every thread does unless `in_lane` says otherwise. A request
+/// the background (pushes, sync, receipts, alarms) and searches, which every thread does unless `in_lane` says otherwise. A request
 /// gets the next connection that comes free before any background read, and background reads hold at most
 /// BACKGROUND_READERS of them at once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -515,6 +515,12 @@ impl std::ops::Deref for Reader<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection {
         self.db.as_ref().expect("only drop takes it")
+    }
+}
+
+impl std::ops::DerefMut for Reader<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.db.as_mut().expect("only drop takes it")
     }
 }
 
@@ -1402,7 +1408,12 @@ impl Store {
 
     /// The newest `q.latest` letters with `q.words` in them that the viewer may read, newest last, and whether there are
     /// older ones that it may read. One that it may not read counts nowhere: it takes no place, and no "more" is due to it.
+    /// It reads letter after letter, for a second or more in a large store, so several at once leave connections to requests.
     pub fn search(&self, q: &Query, viewer: &Caller) -> Result<(Vec<Row>, bool)> {
+        in_lane(Lane::Background, || self.search_pages(q, viewer))
+    }
+
+    fn search_pages(&self, q: &Query, viewer: &Caller) -> Result<(Vec<Row>, bool)> {
         let want = q.latest.unwrap_or(PAGE).clamp(1, PAGE - 1) as usize;
         let (mut found, mut before): (Vec<Row>, _) = (Vec::new(), q.before);
         loop {
@@ -1635,50 +1646,57 @@ impl Store {
         // later, so the days before today hash every id: those come from `day_hash_cache`. Unserved, every day does.
         let (me, now) = served.map_or((String::new(), "~".into()), |s| (s.me.clone(), currents_core::ts_from_millis(s.now_ms)));
         let today: String = if served.is_some() { now.chars().take(10).collect() } else { "~".into() };
-        let mut db = self.conn();
-        let tx = db.transaction()?;
-        let mut out = BTreeMap::<String, String>::new();
-        {
-            // From day to day by the index, not through all ids of each: this runs at every sync, on the connection
-            // that writes.
-            let mut days = tx.prepare("WITH RECURSIVE
+        // This runs at every sync, so it reads beside whoever writes; only the hash of a day that has none is written.
+        let missing = |db: &Connection| -> Result<Vec<String>> {
+            // From day to day by the index, not through all ids of each.
+            let mut days = db.prepare_cached("WITH RECURSIVE
                 held(day) AS (SELECT min(day) FROM messages UNION ALL
                     SELECT (SELECT min(m.day) FROM messages m WHERE m.day > held.day) FROM held WHERE held.day IS NOT NULL),
                 dropped(day) AS (SELECT min(day) FROM pruned UNION ALL
                     SELECT (SELECT min(p.day) FROM pruned p WHERE p.day > dropped.day) FROM dropped WHERE dropped.day IS NOT NULL)
                 SELECT day FROM (SELECT day FROM held UNION SELECT day FROM dropped)
                 WHERE day < ?1 AND day != 'local' AND day NOT IN (SELECT day FROM day_hash_cache)")?;
-            let missing: Vec<String> = days.query_map([&today], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-            let mut ids = tx.prepare("SELECT env_id FROM messages WHERE day = ?1 UNION SELECT env_id FROM pruned WHERE day = ?1
-                                      ORDER BY env_id")?;
-            let mut put = tx.prepare("INSERT OR REPLACE INTO day_hash_cache (day, hash) VALUES (?, ?)")?;
-            for day in missing {
-                let mut h = currents_core::anchor::DayHasher::default();
-                let mut rows = ids.query([&day])?;
-                while let Some(r) = rows.next()? {
-                    h.add(&r.get::<_, String>(0)?);
+            let missing = days.query_map([&today], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(missing)
+        };
+        loop {
+            {
+                let mut db = self.read();
+                let tx = db.transaction()?; // one state of the store for all of it
+                if missing(&tx)?.is_empty() {
+                    let mut out = tx.prepare("SELECT day, hash FROM day_hash_cache WHERE day < ?1 AND day != 'local'")?
+                        .query_map([&today], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
+                    // Today and later (served only): by the day index, those days' rows alone.
+                    let mut st = tx.prepare("SELECT day, env_id FROM replicated WHERE day >= ?3 AND NOT (ts > ?2 AND node = ?1)
+                                             UNION SELECT day, env_id FROM pruned WHERE day >= ?3 ORDER BY day, env_id")?;
+                    let mut live = BTreeMap::<String, currents_core::anchor::DayHasher>::new();
+                    let mut rows = st.query(params![me, now, today])?;
+                    while let Some(r) = rows.next()? {
+                        live.entry(r.get(0)?).or_default().add(&r.get::<_, String>(1)?);
+                    }
+                    out.extend(live.into_iter().map(|(d, h)| (d, h.finish())));
+                    return Ok(out);
                 }
-                put.execute(params![day, h.finish()])?;
             }
-            let mut cached = tx.prepare("SELECT day, hash FROM day_hash_cache WHERE day < ?1 AND day != 'local'")?;
-            for r in cached.query_map([&today], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-                let (d, h) = r?;
-                out.insert(d, h);
+            // Asked again in the transaction that writes them: a row that came meanwhile would be missing in a hash. One
+            // that comes after it for a day gone by makes another round.
+            let mut db = self.conn();
+            let tx = db.transaction()?;
+            {
+                let mut ids = tx.prepare("SELECT env_id FROM messages WHERE day = ?1 UNION SELECT env_id FROM pruned WHERE day = ?1
+                                          ORDER BY env_id")?;
+                let mut put = tx.prepare("INSERT OR REPLACE INTO day_hash_cache (day, hash) VALUES (?, ?)")?;
+                for day in missing(&tx)? {
+                    let mut h = currents_core::anchor::DayHasher::default();
+                    let mut rows = ids.query([&day])?;
+                    while let Some(r) = rows.next()? {
+                        h.add(&r.get::<_, String>(0)?);
+                    }
+                    put.execute(params![day, h.finish()])?;
+                }
             }
+            tx.commit()?;
         }
-        // Today and later (served only): by the day index, those days' rows alone.
-        let mut st = tx.prepare("SELECT day, env_id FROM replicated WHERE day >= ?3 AND NOT (ts > ?2 AND node = ?1)
-                                 UNION SELECT day, env_id FROM pruned WHERE day >= ?3 ORDER BY day, env_id")?;
-        let mut live = BTreeMap::<String, currents_core::anchor::DayHasher>::new();
-        let mut rows = st.query(params![me, now, today])?;
-        while let Some(r) = rows.next()? {
-            live.entry(r.get(0)?).or_default().add(&r.get::<_, String>(1)?);
-        }
-        drop(rows);
-        drop(st);
-        tx.commit()?;
-        out.extend(live.into_iter().map(|(d, h)| (d, h.finish())));
-        Ok(out)
     }
 
     /// `day_hashes` by hashing every row (the reference `day_hash_cache` is checked against).
@@ -2161,7 +2179,7 @@ impl Store {
     /// What is kept of ME's live connection ID with OTHER: the keys that count, and "" until a letter told OTHER of it
     /// (`live_told`) or while OTHER had no key yet. Nothing if ME never began it, or closed it since.
     pub fn live_kept(&self, me: &str, id: &str, other: &str) -> Result<Vec<String>> {
-        live_rows(&self.conn(), &norm(me), &norm(id), &norm(other))
+        live_rows(&self.read(), &norm(me), &norm(id), &norm(other))
     }
 
     /// The same, after KEYS were kept if there were none yet. Only the FIRST time does this begin one.
@@ -4008,6 +4026,36 @@ mod tests {
         let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
         assert!(left < 1 << 20, "{} MiB left in the WAL", left >> 20);
         drop(readers);
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
+    }
+
+    /// At every sync, while an agent sends or an attachment is stored.
+    #[test]
+    fn the_days_are_told_while_somebody_writes() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        for (i, day) in ["2026-12-01", "2026-12-01", "2026-12-02", "2026-12-04"].iter().enumerate() {
+            put_row(&s, &format!("e{i}"), &format!("{day}T10:00:00.000Z"), "t", "members", "mail", "a.alice", Some("hi"), None, &["kA"], None, "n")?;
+        }
+        let served = Served { me: "n".into(), cutoff_ms: 0, now_ms: currents_core::parse_ts("2026-12-04T12:00:00.000Z").unwrap(), scope: None };
+        let first = s.served_day_hashes(&served)?;
+        assert_eq!((first.len(), &first), (3, &s.day_hashes_scan(Some(&served))?));
+        let again = std::thread::scope(|threads| {
+            let writing = s.conn();
+            let (done, answer) = std::sync::mpsc::channel();
+            let (s, served) = (&s, &served);
+            threads.spawn(move || { let _ = done.send(s.served_day_hashes(served)); });
+            let again = answer.recv_timeout(std::time::Duration::from_secs(60));
+            drop(writing);
+            again
+        }).context("the days waited for a write")??;
+        assert_eq!(again, first);
+        // A letter of a day gone by forgets that day's hash, and it is made anew.
+        put_row(&s, "late", "2026-12-02T11:00:00.000Z", "t", "members", "mail", "a.alice", Some("hi"), None, &["kA"], None, "n")?;
+        let now = s.served_day_hashes(&served)?;
+        assert!(now == s.day_hashes_scan(Some(&served))? && now["2026-12-01"] == first["2026-12-01"] && now["2026-12-02"] != first["2026-12-02"]);
         drop(s);
         std::fs::remove_dir_all(path.parent().unwrap())?;
         Ok(())

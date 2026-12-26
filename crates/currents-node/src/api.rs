@@ -18,7 +18,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::mcpl;
 use crate::node::{ApiError, Caller, Node};
 use crate::questions::Side;
-use crate::store::{Query, MAX_TEXT};
+use crate::store::{in_lane, Lane, Query, MAX_TEXT};
 
 const HEARTBEAT_MS: u64 = 25_000;
 /// The longest a list request waits for new mail (`wait=`), under clients' usual 30 s HTTP timeouts.
@@ -388,10 +388,11 @@ fn for_another_address(nonce: &str, own: &[std::net::SocketAddr]) -> Option<ApiE
 /// The domain of what a node signs to show a client it holds its key (GET /api/node?nonce=).
 pub const NODE_PROOF: &str = currents_core::wire::NODE_PROOF;
 
+/// Runs F, which somebody waits for, off the async workers: its reads come before those of the background (`Lane`).
 pub async fn blocking<T: Send + 'static>(node: &Arc<Node>, f: impl FnOnce(&Node) -> Result<T, ApiError> + Send + 'static)
                                         -> Result<T, ApiError> {
     let node = node.clone();
-    tokio::task::spawn_blocking(move || f(&node)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
+    tokio::task::spawn_blocking(move || in_lane(Lane::Request, || f(&node))).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
 }
 
 pub fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
@@ -562,7 +563,9 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
             }).await?
         } else {
             let (qq, w) = (q.clone(), who.clone());
-            blocking(&s.node, move |n| Ok(n.store.query_upto(&qq, &w, MAX_TEXT)?)).await?
+            // Looking for a text reads letter after letter: as `Store::search`, it leaves connections to the others.
+            let lane = if qq.q.is_some() { Lane::Background } else { Lane::Request };
+            blocking(&s.node, move |n| in_lane(lane, || Ok(n.store.query_upto(&qq, &w, MAX_TEXT)?))).await?
         };
         if !rows.is_empty() || causal || q.latest.is_some() || q.before.is_some() || wait.is_zero() {
             break (rows, more, upto);
@@ -1104,6 +1107,23 @@ mod tests {
             c.write_all(&body).await.expect("the closing node still reads");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Five reads in the background hold all the connections it may have, for as long as this takes.
+    #[tokio::test]
+    async fn a_request_does_not_wait_for_reads_in_the_background() {
+        let (node, ..) = crate::node::tests::setup();
+        let node = Arc::new(node);
+        let (held, all_held) = std::sync::mpsc::channel();
+        let ends: Vec<_> = (0..crate::store::BACKGROUND_READERS).map(|_| {
+            let (n, held, (end, ended)) = (node.clone(), held.clone(), std::sync::mpsc::channel::<()>());
+            std::thread::spawn(move || { let _db = n.store.read(); held.send(()).unwrap(); let _ = ended.recv(); });
+            end
+        }).collect();
+        for _ in &ends { all_held.recv().unwrap(); }
+        let got = tokio::time::timeout(Duration::from_secs(60), blocking(&node, |n| Ok(n.store.last_id()?))).await;
+        drop(ends);
+        assert!(got.is_ok_and(|r| r.is_ok()), "a request waits while connections are free");
     }
 
     #[tokio::test]

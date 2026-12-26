@@ -931,6 +931,7 @@ chmod 755 "$BIN_DIR/.currents-node.new"
 mv -f "$BIN_DIR/.currents-node.new" "$BIN_DIR/currents-node"
 cp "$tmp/requirements.txt" "$SHARE/"
 cp "$tmp/$CLIENT" "$SHARE/currents.py"
+cp "$tmp/check_release.py" "$SHARE/"   # `currents update` checks the next release's installer with it before that runs
 [ ! -f "$tmp/$PI" ] || cp "$tmp/$PI" "$SHARE/"
 if [ -f "$tmp/$OPENCODE" ]; then  # OpenCode takes a plugin as a folder
     mkdir -p "$SHARE/opencode-currents"

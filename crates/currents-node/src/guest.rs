@@ -483,7 +483,7 @@ impl Node {
         Ok(Some((state, by_guest, then)))
     }
 
-    /// Of a private current, by each event with which somebody went: the adds and topics by those who went that its writer
+    /// Of a private current, by each removal of its creator: the adds and topics by those who went that the creator's node
     /// knew of. It says so itself (`KNOWN_ADDS`), unless an older node wrote it. Then
     /// - what is among its ancestors was known, and
     /// - what somebody whom the creator took in, and who is still there, had answered or followed before that counts too.
@@ -495,7 +495,7 @@ impl Node {
         if !metas.iter().any(|(_, _, from, m)| same(from, creator) && matches!(m.event, Some(Event::Create { private: true, .. }))) { return Ok(all) }
         let mut posts = None;
         for (d, then, by, m) in metas {
-            let Some(out) = went(creator, by, m) else { continue };
+            let Some(out) = went(creator, by, m).filter(|_| same(by, creator)) else { continue };
             if let Some(said) = m.known_adds() { all.insert(d.clone(), said); continue }
             let mut known = BTreeSet::new();
             for (e, ts, from, m) in metas.iter().filter(|(_, ts, from, _)| ts <= then && out.contains(&norm(from))) {
@@ -1271,9 +1271,9 @@ mod vouched_tests {
         n.current_state("h.bob/plan").unwrap().unwrap().members.into_keys().collect::<Vec<_>>().join(" ")
     }
 
-    /// Whoever was removed or left changes nothing with what it dates before that. Every computer comes to the same members,
-    /// in whatever order it hears of it, also all at once. An older node does not say which adds it knew. Then a topic, and an
-    /// add by one who left, count no more if they come after the event.
+    /// Whoever was removed changes nothing with what it dates before that. Every computer comes to the same members, in whatever
+    /// order it hears of it, also all at once. An older node does not say which adds it knew. Then a topic counts no more if it
+    /// comes after the event. Of one who left, what it dates before that counts, until the creator removes it.
     #[test]
     fn who_has_gone_changes_nothing_whatever_the_date_and_the_order() {
         type Go = fn(&N);
@@ -1288,7 +1288,7 @@ mod vouched_tests {
         ];
         let mut wrong = Vec::new();
         for (how, go) in gone {
-            for order in 0..if how == "left by an older node" { 1 } else { 4 } {
+            for order in 0..4 {
                 let (n, then) = plan();
                 go(&n);
                 let late = by_heron(&n, json!({ "op": "add", "members": ["juniper"] }), json!({}), then, &[]);
@@ -1305,8 +1305,9 @@ mod vouched_tests {
                 }
                 for e in all { let _ = n.pod.ingest(e); }
                 let s = n.pod.current_state("h.bob/plan").unwrap().unwrap();
-                let topic = if how.ends_with("older node") && order > 0 { "" } else { &*s.topic };
-                if (&*in_plan(&n.pod), topic) != ("dana h.bob h.fig", "") { wrong.push(format!("{how}, order {order}: {}, {:?}", in_plan(&n.pod), s.topic)); }
+                let topic = if how == "removed by an older node" && order > 0 { "" } else { &*s.topic };
+                let right = if how.starts_with("left") { ("dana h.bob h.fig juniper", "mine") } else { ("dana h.bob h.fig", "") };
+                if (&*in_plan(&n.pod), topic) != right { wrong.push(format!("{how}, order {order}: {}, {:?}", in_plan(&n.pod), s.topic)); }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

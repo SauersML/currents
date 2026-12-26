@@ -653,6 +653,10 @@ const SHOWN_IN: &str = "shown_in(kind, thread, sender, recipient, readers)";
 const VIS_SHOWN_IN: &str = "CASE WHEN rv.kind = 'mail' AND room_shaped(rv.thread) THEN shown_in(rv.kind, rv.thread, rv.sender, \
                             (SELECT recipient FROM messages WHERE id = rv.id), rv.readers) ELSE rv.thread END";
 
+/// Whether an entry `rv` of `room_vis` counts: until the grants of an older version were looked at, only one that the row's own
+/// audience gives (`grants_count`).
+const VIS_COUNTS: &str = "(grants_count() OR EXISTS (SELECT 1 FROM messages o, json_each(o.audience) a WHERE o.id = rv.id AND a.value = rv.key))";
+
 /// The rows shown in the thread ID: a condition on `messages` and its parameters.
 fn in_thread(id: &str) -> (String, Vec<Value>) {
     let text = |t: &str| Value::Text(t.to_string());
@@ -893,6 +897,10 @@ impl Store {
         use rusqlite::OpenFlags;
         use crate::private_fs;
 
+        // The library sets itself up when the first database of a process is opened, and takes no key before that is done: a
+        // second one opened in that moment was refused.
+        static SET_UP: std::sync::Once = std::sync::Once::new();
+        SET_UP.call_once(|| drop(Connection::open_in_memory()));
         let mut options = private_fs::options();
         options.read(true).write(true);
         let secure = |file: &std::fs::File, path: &Path| -> Result<()> {
@@ -1538,7 +1546,7 @@ impl Store {
             (format!("(SELECT {SHOWN_IN} AS shown, id FROM messages WHERE {})", visible_sql(viewer)), viewer.key.clone())
         } else {
             (format!("(SELECT DISTINCT {VIS_SHOWN_IN} AS shown, rv.id FROM json_each(?3) k JOIN room_vis rv ON rv.key = k.value
-               WHERE rv.readers IS NULL OR instr(rv.readers, ?1) > 0)"), self.keys_of(viewer)?)
+               WHERE (rv.readers IS NULL OR instr(rv.readers, ?1) > 0) AND {VIS_COUNTS})"), self.keys_of(viewer)?)
         };
         let db = self.read();
         let mut st = db.prepare(&format!(
@@ -2461,7 +2469,7 @@ impl Store {
         let mut st = db.prepare(&format!(
             "WITH v AS (SELECT DISTINCT {VIS_SHOWN_IN} AS thread, rv.id, rv.sender, rv.sender_sub, rv.kind, rv.mentions
                         FROM json_each(?1) k JOIN room_vis rv ON rv.key = k.value
-                        WHERE rv.readers IS NULL OR instr(rv.readers, ?2) > 0),
+                        WHERE (rv.readers IS NULL OR instr(rv.readers, ?2) > 0) AND {VIS_COUNTS}),
                   r AS (SELECT thread, MAX(last_id) AS last_id FROM room_reads WHERE reads_as(viewer, ?3) GROUP BY thread),
                   t AS (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
                                json_group_array(DISTINCT sender) AS senders,
@@ -2480,10 +2488,10 @@ impl Store {
     /// The posts of others in a current that the viewer has not read, without membership events.
     pub fn unread_posts(&self, viewer: &Caller, current: &str) -> Result<i64> {
         let keys = self.keys_of(viewer)?;
-        Ok(self.read().prepare_cached(
+        Ok(self.read().prepare_cached(&format!(
             "SELECT COUNT(DISTINCT rv.id) FROM json_each(?1) k JOIN room_vis rv ON rv.key = k.value
              WHERE rv.thread = ?2 AND rv.kind = 'post' AND rv.sender_sub != ?3 AND (rv.readers IS NULL OR instr(rv.readers, ?4) > 0)
-                   AND rv.id > COALESCE((SELECT MAX(last_id) FROM room_reads WHERE thread = ?2 AND reads_as(viewer, ?5)), 0)")?
+                   AND rv.id > COALESCE((SELECT MAX(last_id) FROM room_reads WHERE thread = ?2 AND reads_as(viewer, ?5)), 0) AND {VIS_COUNTS}"))?
             .query_row(params![keys, current, viewer.sub, format!(",{},", norm(&viewer.name)), viewer.key], |r| r.get(0))?)
     }
 
@@ -2764,12 +2772,16 @@ impl Store {
     }
 
     /// Takes these out of `grants`, those marked true to wait for their letter, and writes down that `mark` is done.
-    pub fn sort_grants(&self, out: &[(String, Grant, bool)], mark: &str) -> Result<()> {
+    /// `unread`: (letter, name) of those whom only such a grant had made a reader.
+    pub fn sort_grants(&self, out: &[(String, Grant, bool)], unread: &[(String, String)], mark: &str) -> Result<()> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         for (env_id, g, waits) in out {
             tx.execute("DELETE FROM grants WHERE env_id = ? AND ck = ? AND thread = ? AND grant_env = ?", [env_id, &g.ck, &g.thread, &g.source])?;
             if *waits { due(&tx, env_id, g)?; }
+        }
+        for (env_id, name) in unread {
+            tx.execute("UPDATE messages SET readers = replace(readers, ',' || ? || ',', ',') WHERE env_id = ?", [name, env_id])?;
         }
         tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [mark])?;
         tx.commit()?;

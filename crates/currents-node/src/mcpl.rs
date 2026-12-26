@@ -942,7 +942,7 @@ impl Conn {
                 if r["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 let open = if r["open"] == true { crate::wake::IT_IS_OPEN } else { "" };
                 Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you (more or fewer: wake_in).{open}") }
-                   else { format!("You left {current}.") })
+                   else { format!("You left {current}.{}", r["note"].as_str().map(|n| format!(" But {n}.")).unwrap_or_default()) })
             }
             "current_send" | "room_send" => {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();

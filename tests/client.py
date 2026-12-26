@@ -3856,7 +3856,8 @@ def args_that_clash():
         im.program_on_path = lambda name, **k: AGY
         im.load_identity = lambda name: (_ for _ in ()).throw(im.Fail("as far as the name"))
         for clash in (["-p", "x"], ["--print", "x"], ["--prompt=x"], ["-i", "x"], ["--prompt-interactive", "x"], ["--"], ["--input-format", "text"],
-                      ["--output-format=json"], ["-output-format", "json"], ["--p=x\ny"], ["--conversation", "another"], ["-c"], ["--continue"]):
+                      ["--output-format=json"], ["-output-format", "json"], ["--p=x\ny"], ["--conversation", "another"], ["-c"], ["--continue"],
+                      ["--hub"], ["--hub-port", "4400"]):
             said = attach("--mode", "plan", *clash)
             assert said.startswith("leave out " + clash[0]) and "itself" in said, (clash, said)
             push.target["args"] = ["--mode", "plan"] + clash + ["--model=m"]
@@ -3910,7 +3911,14 @@ def agy_only_from_path():
             assert not im.opencode_is_1() and not ran, ran
             assert im.typed_program("codex") is None and im.typed_program(os.path.join(".", "codex" + end)), "a path that was typed is taken"
             shutil.copy(right, os.path.join(d, "programs", "agy.CMD"))
-            assert im.program_on_path("agy.CMD", windows=True) == os.path.join(d, "programs", "agy.CMD"), "a name with its ending"
+            split = os.path.splitdrive
+            try:
+                if os.name != "nt":
+                    assert im.program_on_path("agy.CMD", windows=True) is None, "a folder without a drive is not a whole path on Windows"
+                    os.path.splitdrive = lambda path: ("C:", path)
+                assert im.program_on_path("agy.CMD", windows=True) == os.path.join(d, "programs", "agy.CMD"), "a name with its ending"
+            finally:
+                os.path.splitdrive = split
         finally:
             os.chdir(here)
             im.subprocess.run = was

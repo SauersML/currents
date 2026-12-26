@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import socket
+import threading
 
 from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
 
@@ -87,6 +88,46 @@ def main():
                     f.write(text % config)
                 refused("nor one that the system starts again: " + path[-1], ["started again by itself", file], str(api), "--yes")
                 os.unlink(file)
+
+        # Just stopped: its port and its files are let go of a little later.
+        with socket.socket() as s:
+            if os.name != "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            check("its port is free again", tried(lambda: s.bind(("127.0.0.1", api))))
+            s.listen(50)
+            closing = threading.Timer(4, s.close)
+            closing.start()
+            rc, out = cl("forget", "moss")
+            closing.join()
+        check("a port that is still closing is waited for", rc == 0 and out.startswith("this would go: "), out)
+        part, apart = os.path.join(work, "part"), os.path.join(work, "part-aside")
+        real, left = os.replace, {}
+
+        def replace(old, new):
+            if left.get(os.path.basename(old), 0) > 0 and os.path.dirname(old) == part:
+                left[os.path.basename(old)] -= 1
+                raise PermissionError(13, "in use", old)
+            real(old, new)
+        os.makedirs(part)
+        for n in ("data", "config.json"):
+            with open(os.path.join(part, n), "w") as f:
+                f.write(n)
+        im.os.replace = replace
+        try:
+            os.makedirs(apart)
+            left["config.json"], im.FORGET_WAIT, said = 10 ** 6, 1, ""
+            try:
+                im.put_aside(part, ["data", "config.json"], apart)
+            except im.Fail as e:
+                said = str(e)
+            check("a file that stays open: all is where it was, and it says to run it again", "nothing was changed" in said and "again in a minute" in said
+                  and sorted(os.listdir(part)) == ["config.json", "data"] and not os.path.exists(apart), said)
+            os.makedirs(apart)
+            left["config.json"], im.FORGET_WAIT = 3, 30
+            im.put_aside(part, ["data", "config.json"], apart)
+            check("one that is open a little longer is waited for", sorted(os.listdir(apart)) == ["config.json", "data"] and not os.listdir(part))
+        finally:
+            im.os.replace = real
 
         was = there()
         rc, out = cl("forget", "moss")

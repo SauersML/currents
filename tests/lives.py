@@ -258,6 +258,7 @@ def in_words(s, story):
            "invite": lambda: "%s is invited again" % host(s["guest"]), "allow": lambda: "%s may write to %s" % (host(s["guest"]), s["to"]),
            "cut": lambda: "nothing gets from %s to %s or back%s" % (host(s["host"]), host(s["other"]), last), "slow": lambda: "between %s and %s a third is lost%s" % (host(s["host"]), host(s["other"]), last),
            "double": lambda: "between %s and %s everything comes twice%s" % (host(s["host"]), host(s["other"]), last), "calm": lambda: "all is well for a while, and everything arrives",
+           "time": lambda: "%d s go by for all" % (s["ms"] // 1000), "known": lambda: "%s looks whether #%d is known there, for %d s" % (s["who"], s["current"], s["secs"]),
            "clock": lambda: "the clock of %s is %+d s off%s" % (host(s["host"]), s["ms"] // 1000, last), "kill": lambda: "the node of %s is killed%s" % (host(s["host"]), last),
            "stop": lambda: "the node of %s is stopped%s" % (host(s["host"]), last), "freeze": lambda: "the node of %s stands still for %s s" % (host(s["host"]), s["secs"]),
            "full": lambda: "the disk of %s is full%s" % (host(s["host"]), last), "update": lambda: "%s is updated to this build" % host(s["host"]),
@@ -955,6 +956,22 @@ class World:
         if self.shim if h.version else self.story.get("clocks"):
             self.moves.append({"host": h.i, "kind": "clock", "round": self.round, "ms": s["ms"]})
             h.set_clock(s["ms"])
+
+    def do_time(self, s):
+        # The time goes on for all of them.
+        self.drift += s["ms"]
+        for h in self.hosts:
+            h.set_clock()
+
+    def do_known(self, s):
+        # Waits until WHO's node knows the current, and says so or that it doesn't.
+        c, t, got = self.currents_made.get(s["current"]), time.time(), (None, None)
+        while c and time.time() - t < s["secs"]:
+            got = self.api(s["who"], "GET", "/api/current?" + urllib.parse.urlencode({"id": c["id"]}))
+            if got[0] == 200:
+                return self.say("  %s knows #%d after %.0f s" % (s["who"], s["current"], time.time() - t))
+            time.sleep(.5)
+        self.say("  %s does not know #%d after %d s: %s" % (s["who"], s["current"], s["secs"], json.dumps(got)[:300]))
 
     def do_cut(self, s):
         if self.shim:

@@ -1770,6 +1770,13 @@ def check_proof(info, nonce, expected):
         raise Fail("the server at %s does not prove it holds the node key %s; not sending anything to it" % (MAIL, key))
 
 
+def disk_is_full():
+    try:
+        return shutil.disk_usage(DIR).free < 5 << 20
+    except OSError:
+        return False
+
+
 def http_error(e):
     with e:
         try:
@@ -1778,6 +1785,8 @@ def http_error(e):
             msg = e.reason
     # One line of ours; what the node puts below it (another computer's words) stays quoted.
     first, *more = _BREAKS.split(str(msg))
+    if e.code == 500 and disk_is_full():
+        first = _one_line(first) + ". This computer's disk is full: make some room, and it goes on"
     return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, _one_line(first))
                 + "".join("\n> " + _one_line(l.removeprefix("> ")) for l in more if l.strip()))
 

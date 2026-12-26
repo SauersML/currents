@@ -179,6 +179,16 @@ def bytes_that_are_no_text(net):
     check("a letter that only writes such a sign down goes out", rc == 0, out)
 
 
+def full_disk(net):
+    full = "import shutil, collections\nshutil.disk_usage = lambda p: collections.namedtuple('u', 'total used free')(10**9, 10**9, 4096)"
+    refuse = "\nimport urllib.request, urllib.error, io\nwas = urllib.request.OpenerDirector.open\ndef no(self, req, *a, **k):\n    if '/api/node' in req.full_url: return was(self, req, *a, **k)\n" \
+             "    raise urllib.error.HTTPError(req.full_url, 500, 'Internal Server Error', {}, io.BytesIO(b'{\"error\": \"server error\"}'))\nurllib.request.OpenerDirector.open = no"
+    rc, out = patched(net, "a", full + refuse, "whoami")
+    check("a node that fails on a full disk: it's the disk", rc == 1 and "disk is full" in out, out)
+    rc, out = patched(net, "a", refuse, "whoami")
+    check("one that fails with room on the disk: not the disk", rc == 1 and "server error" in out and "disk" not in out, out)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -194,6 +204,7 @@ def main():
         program_that_does_not_run(net)
         ctrl_c(net)
         bytes_that_are_no_text(net)
+        full_disk(net)
     finally:
         net.stop()
     report(work)

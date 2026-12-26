@@ -3468,6 +3468,45 @@ def claude_waiter_stops_when_gone():
     print("ok: Claude Code waiter stops inside notify_wait once its process exits")
 
 
+def wake_short_pages():
+    # notify wake follows `more` and `upto` across short pages (large non-waking mail before a waking letter).
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        im._load_identity = lambda as_=None, create=False: {"name": "moss"}
+        im.notify_is_off = lambda n: False
+        im.start_cursor = lambda ident, name: (os.path.join(d, "cur"), 0)
+        im.notify_current_modes = lambda ident: {}
+        im.accept_saved = lambda ident, modes: None
+        im.pace_held = lambda ident, path, modes: None
+        im.pace_woke = lambda ident, msgs: None
+        im.that_wake = lambda ident, msgs: [m for m in msgs if m.get("wakes") is not False]
+        im.currents_waiting = lambda ident, modes, quiet, posts: 0
+        calls = []
+
+        def fake_api(ident, method, path, body=None, timeout=None):
+            calls.append(path)
+            if "after=0&" in path:
+                return {"messages": [
+                    {"id": "q1", "seq": 1, "from": "fern", "to": "moss", "kind": "message", "mode": "private", "wakes": False},
+                    {"id": "q2", "seq": 2, "from": "fern", "to": "moss", "kind": "message", "mode": "private", "wakes": False},
+                ], "more": True, "upto": 2}
+            if "after=2&" in path:
+                return {"messages": [
+                    {"id": "wake3", "seq": 3, "from": "fern", "to": "moss", "kind": "message", "mode": "private"},
+                ], "more": False, "upto": 3}
+            return {"messages": [], "more": False}
+        im.api = fake_api
+        # If pagination stops after page 1, open_stream would be entered; fail immediately instead of hanging.
+        im.open_stream = lambda *a, **k: (_ for _ in ()).throw(AssertionError("stopped before page 2: %r" % (calls,)))
+        out = io.StringIO()
+        im.print = lambda *a: out.write(" ".join(map(str, a)))
+        im.cmd_notify_wake(type("A", (), {"as_": "moss"})())
+        assert "new mail for moss" in out.getvalue(), out.getvalue()
+        assert len(calls) == 2 and "after=2&" in calls[1], calls
+    print("ok: notify wake pages past short pages using more and upto")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3504,3 +3543,4 @@ if __name__ == "__main__":
     guard()
     cursor_lock_windows()
     claude_waiter_stops_when_gone()
+    wake_short_pages()

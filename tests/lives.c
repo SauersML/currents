@@ -1,7 +1,8 @@
 /* What happens to the computers of tests/lives.py, for the programs started there and nothing else (Linux, LD_PRELOAD):
    LIVES_NET names a file with a line "PORT WHAT" for each neighbour's UDP port: cut (nothing gets there), slow (a third
    is lost, the rest a little late) or double (everything arrives twice). While the file LIVES_FULL exists, the disk is
-   full: nothing more can be written to a file. */
+   full: nothing more can be written to a file. LIVES_CLOCK names a file with the milliseconds its clock is off: for older
+   releases, as this build's debug node has means of its own for that. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -16,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -28,6 +30,29 @@ enum { FREE, CUT, SLOW, DOUBLE };
 static struct { _Atomic int port, what; } ways[32];
 static _Atomic long looked;
 static _Atomic unsigned sent;
+
+int clock_gettime(clockid_t id, struct timespec *t) {
+    static _Atomic long read_at, off;
+    long r = syscall(SYS_clock_gettime, id, t);
+    const char *path = id == CLOCK_REALTIME || id == CLOCK_REALTIME_COARSE ? getenv("LIVES_CLOCK") : NULL;
+    if (r || !path) return (int)r;
+    struct timespec m;
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &m);
+    long now = m.tv_sec * 1000 + m.tv_nsec / 1000000 + 1, was = atomic_load(&read_at);
+    if ((!was || now - was > 20) && atomic_compare_exchange_strong(&read_at, &was, now)) {
+        char s[32] = "";
+        int e = errno, fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (read(fd, s, sizeof s - 1) > 0) atomic_store(&off, atol(s));
+            close(fd);
+        }
+        errno = e;
+    }
+    long long ns = t->tv_nsec + (atomic_load(&off) % 1000) * 1000000LL;
+    t->tv_sec += atomic_load(&off) / 1000 + (ns < 0 ? -1 : ns / 1000000000LL);
+    t->tv_nsec = ns < 0 ? ns + 1000000000LL : ns % 1000000000LL;
+    return 0;
+}
 
 static void look(void) {
     struct timespec t;

@@ -244,7 +244,7 @@ def in_words(s, story):
     host = lambda i: story["hosts"][i]["name"] + "'s computer"
     d, last = s["do"], ", for %d rounds" % s["last"] if s.get("last") else ""
     of = "#%s" % (s.get("of") or s.get("current"))
-    say = {"write": lambda: "%s writes to %s%s%s%s" % (s["who"], ", ".join(s["to"]), " openly" if s["open"] else "", " with a file" if s["file"] else "",
+    say = {"rotate": lambda: "%s gets a new key" % s["who"], "write": lambda: "%s writes to %s%s%s%s" % (s["who"], ", ".join(s["to"]), " openly" if s["open"] else "", " with a file" if s["file"] else "",
                                                        " in the thread " + s["thread"] if s["thread"] else ""),
            "answer": lambda: "%s answers %s" % (s["who"] or "a reader", of), "react": lambda: "a reader reacts to %s: %s" % (of, s["word"] or "takes it back"),
            "new": lambda: "%s makes the %s current %s with %s" % (s["who"], "open" if s["open"] else "private", s["name"], ", ".join(s["members"])),
@@ -316,7 +316,8 @@ class Host:
     def wrap(self):
         # The program the client starts as this computer's node: it sets the test's options in a new config first.
         real = self.world.bin if self.version is None else os.path.join(self.world.old, self.version, "currents-node")
-        env = {"CURRENTS_TEST_CLOCK": self.file("clock"), "ISLANDMAIL_TEST_CLOCK": self.file("clock"), "RUST_LOG": "currents_node=info,iroh=warn,iroh_gossip=warn", "RUST_BACKTRACE": "1", **self.weather()}
+        env = {"CURRENTS_TEST_CLOCK": self.file("clock"), "ISLANDMAIL_TEST_CLOCK": self.file("clock"), "RUST_LOG": "currents_node=info,iroh=warn,iroh_gossip=warn", "RUST_BACKTRACE": "1", **self.weather(),
+               **({"LIVES_CLOCK": self.file("clock")} if self.version else {})}
         text = "#!/bin/sh\n" + "".join("export %s='%s'\n" % x for x in env.items()) + \
             "[ \"$1\" = run ] && '%s' -I -S -c '%s' \"$2\"\nexec '%s' \"$@\"\n" % (sys.executable, (
                 'import json,os,sys; p=sys.argv[1]; c=json.load(open(p)); c.update(sync_secs=%d, iroh_ip="127.0.0.1"); '
@@ -456,7 +457,7 @@ class World:
     def command(self, who, *args, stdin=None, timeout=100, host=None, quiet=False):
         h = host or self.home[who]
         argv = [h.script(), *(["--take"] if who in self.story["wakers"] else []), *(["--as", who] if who else []), *args]  # a session has the name, and keeps it
-        if h.ms and h.version is None:
+        if h.ms:
             argv = [os.path.abspath(__file__), "--at", str(h.ms)] + argv
         t = time.time()
         try:
@@ -478,7 +479,7 @@ class World:
     def api(self, who, method, path, body=None, timeout=30):
         # (status, answer); status None: nobody can tell whether it was done. 0: nothing of it went out.
         h = self.home[who]
-        OFF.ms = h.ms if h.version is None else 0
+        OFF.ms = h.ms
         try:
             with open(os.path.join(h.mail, "identities", who + ".json")) as f:
                 ident = json.load(f)
@@ -641,7 +642,7 @@ class World:
 
     def put_file(self, who, data):
         h = self.home[who]
-        OFF.ms = h.ms if h.version is None else 0
+        OFF.ms = h.ms
         try:
             with open(os.path.join(h.mail, "identities", who + ".json")) as f:
                 ident = json.load(f)
@@ -919,6 +920,14 @@ class World:
         self.links.append({"allow": s["to"], "host": h.i})
         self.command(self.hosts[h.by].name, "allow", h.name, "--to", s["to"])
 
+    def do_rotate(self, s):
+        # A new key for this agent: its log is begun, and then goes on to the next key.
+        h, next_ = self.home[s["who"]], [self.home[s["who"]].file("next-%d-%d" % (s["id"], i)) for i in range(2)]
+        for words in (("incept", "--next-out", next_[0], "--no-witnesses"), ("rotate", "--rotation-key", next_[0], "--next-out", next_[1], "--no-witnesses", "--bin", h.exe())):
+            rc, out = self.command(s["who"], "identity", *words)
+            if rc != 0:
+                self.fall("the test itself", "identity %s of %s: %s" % (words[0], s["who"], out[-400:]))
+
     # what happens to them
     def do_kill(self, s):
         h = self.hosts[s["host"]]
@@ -942,7 +951,7 @@ class World:
 
     def do_clock(self, s):
         h = self.hosts[s["host"]]
-        if h.version is None and self.story.get("clocks"):
+        if self.shim if h.version else self.story.get("clocks"):
             self.moves.append({"host": h.i, "kind": "clock", "round": self.round, "ms": s["ms"]})
             h.set_clock(s["ms"])
 
@@ -1052,7 +1061,7 @@ class World:
 
     def do_calm(self, s):
         self.heal(calm=True)
-        until, open_ = time.time() + 25, None
+        until, open_ = time.time() + (6 if s.get("brief") else 25), None
         while time.time() < until:
             open_ = self.not_there() or self.views_differ()
             if not open_:
@@ -1239,6 +1248,10 @@ class World:
                     self.fall("said no, and it went out" if l["out"] == "no" else "one too many reads it", "#%d of %s: %s has it (%s)" % (l["id"], l["who"], n, l["out"]))
         for kind, says in self.members_differ():
             self.fall(kind, says)
+        for l in self.letters.values():
+            for n in l["reaches"] or () if l["out"] == "yes" and "/" in (l["current"] or "") else ():
+                if n in self.home and self.rights(l, n) == "not":
+                    self.fall("one too many reads it", "#%d of %s is sealed to %s, who is in %s no more" % (l["id"], l["who"], n, l["current"]))
         self.judge_order()
         self.judge_words()
         self.judge_live()
@@ -1346,7 +1359,7 @@ class World:
 
     def fetch(self, who, id_):
         h = self.home[who]
-        OFF.ms = h.ms if h.version is None else 0
+        OFF.ms = h.ms
         try:
             with open(os.path.join(h.mail, "identities", who + ".json")) as f:
                 ident = json.load(f)
@@ -1477,7 +1490,7 @@ class End:
         self.world, self.who, self.words, self.h = world, who, words, world.home[who]
         self.out, self.said, self.put, self.whole, self.killed, self.t = bytearray(), [], bytearray(), False, False, None
         argv = [self.h.script(), *(["--take"] if who in world.story["wakers"] else []), "--as", who, "live", *words]
-        if self.h.ms and self.h.version is None:
+        if self.h.ms:
             argv = [os.path.abspath(__file__), "--at", str(self.h.ms)] + argv
         self.p = subprocess.Popen([sys.executable, *argv], env=self.h.env(), cwd=self.h.home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         self.threads = [threading.Thread(target=f, daemon=True) for f in (self.hear, self.listen, self.wait)]

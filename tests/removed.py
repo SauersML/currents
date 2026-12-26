@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""A removal answers "done" only if from then on nothing is sealed to the one removed, whatever the clock of the computer
+said before; otherwise it answers with an error. The stories are played by tests/lives.py with real nodes:
+
+    python tests/removed.py --bin target/debug/currents-node --currents clients/currents.py [--old DIR]
+
+The clock is 2 minutes, 20 minutes or 15 days ahead while moss makes a private current with fig and dana (or adds fig to
+it). It is put right, the node restarts or doesn't, moss takes fig out, and moss and dana post. Also: a second removal, a new
+key for fig or for moss in between, and with --old DIR (DIR/VERSION/currents-node and currents.py) an older release on
+either side; what a creator's older release does is only told, as it can't be changed any more."""
+import argparse
+import itertools
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import lives
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def story(ahead, restart, creator=None, member=None, then=None, added=False):
+    hosts = [{"name": n, "agents": [n], "sessions": [], "by": None if n == "moss" else 0, "full": True, "version": v} for n, v in (("moss", creator), ("fig", member), ("dana", None))]
+    clock = lambda ms: dict(do="clock", host=0, ms=ms, last=None)  # noqa: E731
+    out, calm = dict(do="out", who="moss", current=None, names=["fig"], via="api"), dict(do="calm", brief=True)
+    post = lambda who: dict(do="post", who=who, current=None, via="api", call=None, file=False)  # noqa: E731
+    new = dict(do="new", who="moss", name="party", members=["dana"] if added else ["fig", "dana"], via="api", open=False)
+    steps = ([new, calm, clock(ahead), dict(do="add", who="moss", current=None, names=["fig"], via="api")] if added else [clock(ahead), new]) + [calm, clock(0)]
+    steps += [dict(do="kill", host=0, last=0, after=0)] if restart else []
+    steps += [out] + {None: [], "again": [out], "fig": [dict(do="rotate", who="fig")], "moss": [dict(do="rotate", who="moss")]}[then] + [post("moss"), calm, post("dana"), post("moss")]
+    made = steps.index(new) + 1
+    return {"seed": 0, "hosts": hosts, "wakers": [], "clocks": True,
+            "steps": [dict(s, id=i, round=i, **({"current": made} if "current" in s else {})) for i, s in enumerate(steps, 1)]}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ("bin", "currents", "old", "workdir", "keep"):
+        ap.add_argument("--" + name, type=os.path.abspath, required=name in ("bin", "currents"))
+    ap.add_argument("--version", default="0.5.8", help="the older release in --old DIR")
+    ap.add_argument("--jobs", type=int, default=4)
+    a = ap.parse_args()
+    with open(a.bin, "rb") as f:
+        if os.name == "nt" or b"TEST_CLOCK" not in f.read():
+            return print("only the clock of a debug build can be moved, on macOS and Linux")
+    root = tempfile.mkdtemp(prefix="removed-")
+    a.shim, a.patience, a.longest = None, 5, 400
+    if sys.platform == "linux" and shutil.which("cc"):
+        a.shim = os.path.join(root, "lives.so")
+        subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", a.shim, os.path.join(HERE, "lives.c"), "-ldl"], check=True)
+    times = {"2 minutes": 120_000, "20 minutes": 1_200_000, "15 days": 15 * 86_400_000}
+    cases = [dict(ahead=t, restart=r) for t, r in itertools.product(times, (False, True))]
+    cases += [dict(ahead=t, restart=True, added=True) for t in times]
+    cases += [dict(ahead=t, restart=True, then=x) for t in ("2 minutes", "20 minutes") for x in ("again", "fig", "moss")]
+    if a.old and a.shim:
+        cases += [dict(ahead=t, restart=True, **{side: a.version}) for t in times for side in ("member", "creator")]
+    failed = 0
+    try:
+        for c, r in zip(cases, lives.pool_of(a, [dict(story(**dict(c, ahead=times[c["ahead"]])), plant="case-%d" % i) for i, c in enumerate(cases)], root)):
+            wrong = [t for k, t in r["falls"] if k not in ("a letter is lost", "a writer isn't told", "out of order", "lists that don't agree")]
+            said = [line[7:].strip()[:150] for line in r["told"] if " remove: " in line]
+            told_only = bool(c.get("creator"))
+            failed += bool(wrong) and not told_only
+            print("%s ahead %s%s%s%s%s: the removal answers %s; %s" % (
+                "PASS" if not wrong else "told" if told_only else "FAIL", c["ahead"], ", fig added later" if c.get("added") else "", ", restarted" if c["restart"] else "",
+                ", then " + {"again": "removed again", "fig": "a new key for fig", "moss": "a new key for moss"}[c["then"]] if c.get("then") else "",
+                "".join(", the %s's node is %s" % (k, c[k]) for k in ("creator", "member") if c.get(k)), said, "; ".join(wrong)[:700] or "nothing more is sealed to fig"), flush=True)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+        if a.workdir:
+            os.makedirs(a.workdir, exist_ok=True)
+    print("%d stories, %d wrong" % (len(cases), failed))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

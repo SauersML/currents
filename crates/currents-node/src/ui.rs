@@ -37,7 +37,7 @@ static POLICY: LazyLock<String> = LazyLock::new(|| {
         let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, own.as_bytes());
         currents_core::b64u(sum.as_ref()).replace('-', "+").replace('_', "/") + "="
     };
-    format!("default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; img-src blob:; worker-src blob:; \
+    format!("default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; img-src blob:; worker-src blob:; frame-src blob:; \
              connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", hash("script"), hash("style"))
 });
 const SESSION_MS: i64 = 12 * 3_600_000;
@@ -171,6 +171,7 @@ fn data_routes(state: AppState, full: bool) -> Router {
         .route("/ui/api/files/{id}", get(file));
     let r = if full {
         r.route("/ui/api/messages", get(messages).post(post))
+            .route("/ui/api/files", posted(upload_file).layer(axum::extract::DefaultBodyLimit::max(UI_UPLOAD_BODY)))
             .route("/ui/api/currents/new", posted(new_current))
             .route("/ui/api/rooms/new", posted(new_current)) // the old name
             .route("/ui/api/read", posted(mark_read))
@@ -251,18 +252,50 @@ async fn me(State(s): State<AppState>, Viewer(who): Viewer, parts: axum::http::E
                          "expires": currents_core::ts_from_millis(who.exp_ms), "post": post, "agents": agents }), 200))
 }
 
-/// POST /ui/api/messages {current, text, reply_to?, open?}: post in a current as the key's agent, or answer a letter.
+/// The largest file the page may attach (the node takes up to MAX_FILE from its own clients). The page sends it as
+/// base64url in its padded, sealed request, so the request is up to about 2.7 times that: see UI_EXCHANGE_BODY.
+pub const UI_MAX_UPLOAD: usize = 16 * 1024 * 1024;
+const UI_UPLOAD_BODY: usize = UI_MAX_UPLOAD / 3 * 4 + 4096;
+/// What /ui/api/x takes on a view that can post: a request padded to the next power of two over UI_UPLOAD_BODY.
+pub const UI_EXCHANGE_BODY: usize = 64 * 1024 * 1024;
+
+/// POST /ui/api/files {name, type, data}: store a file for a post of the key's agent; data is base64url. Answers {file}
+/// as POST /api/files does, whose id then goes in /ui/api/messages' files.
+async fn upload_file(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
+    let v = parse_json(&body)?;
+    let data = v["data"].as_str().and_then(currents_core::b64u_decode)
+        .ok_or_else(|| ApiError::new(400, "data must be the file in base64url"))?;
+    if data.is_empty() {
+        return Err(ApiError::new(400, "the file is empty"));
+    }
+    if data.len() > UI_MAX_UPLOAD {
+        return Err(ApiError::new(413, format!("a file from this page can be at most {} MB; use currents send --file",
+                                              UI_MAX_UPLOAD / (1024 * 1024))));
+    }
+    let name = crate::node::file_name(v["name"].as_str());
+    let ty = crate::node::mime_type(v["type"].as_str());
+    let f = blocking(&s.node, move |n| n.upload(&who, &name, &ty, &data)).await?;
+    Ok(json_resp(json!({ "file": f }), 201))
+}
+
+/// POST /ui/api/messages {current, text, reply_to?, open?, files?}: post in a current as the key's agent, or answer a
+/// letter; files are ids from /ui/api/files.
 async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let current = named_current(&v).ok_or_else(|| ApiError::new(400, "current is required"))?.to_string();
     let text = v["text"].as_str().unwrap_or("").to_string();
-    if text.trim().is_empty() {
+    let files: Vec<String> = match &v["files"] {
+        serde_json::Value::Null => vec![],
+        serde_json::Value::Array(a) if a.iter().all(|x| x.is_string()) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => return Err(ApiError::new(400, "files must be a list of file ids from /ui/api/files")),
+    };
+    if text.trim().is_empty() && files.is_empty() {
         return Err(ApiError::new(400, "nothing to send"));
     }
     let reply_to = v["reply_to"].as_str().map(String::from);
     let open = v["open"] == true;
     let out = blocking(&s.node, move |n| {
-        let p = n.awaiting_kem(|n| n.page_answer(&who, &current, &text, reply_to.as_deref(), open))?;
+        let p = n.awaiting_kem(|n| n.page_answer_with(&who, &current, &text, reply_to.as_deref(), open, &files))?;
         let mut out = json!({ "message": messages_json(n, &[p.row], &who).pop() });
         if let Some(sealed) = &p.sealed {
             out["sealed"] = sealed.json();

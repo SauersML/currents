@@ -138,7 +138,7 @@ impl Node {
     pub fn owed_line(&self, who: &Caller) -> Result<String, ApiError> {
         let all = self.questions(who, Side::ToMe, None)?;
         if all.is_empty() { return Ok(String::new()); }
-        let first: Vec<String> = all.iter().take(NAMED).map(|q| format!("{} from {}", short_id(&q.row.env_id), shown_name(&q.row.sender))).collect();
+        let first: Vec<String> = all.iter().take(NAMED).map(|q| format!("{} from {}", short_id(&q.row.env_id), crate::node::writer_shown(&q.row))).collect();
         let more = if all.len() > NAMED { format!(" and {} more", all.len() - NAMED) } else { String::new() };
         Ok(format!("{} for your answer: {}{more}.", if all.len() == 1 { "1 letter waits".into() } else { format!("{} letters wait", all.len()) }, first.join(", ")))
     }

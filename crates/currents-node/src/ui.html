@@ -499,7 +499,13 @@ const norm = s => String(s || '').trim().toLowerCase();
 // The operator's names file (config ui_names): display names, thread titles, automatic senders, the human's addresses.
 const lookup = (o, k) => (o && typeof o === 'object' && typeof o[k] === 'string' && o[k].trim()) ? o[k].trim() : null;
 const listed = (k, a) => Array.isArray(S.names[k]) && S.names[k].some(x => norm(x) === norm(a));
-const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || a;
+const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || (norm(a) === NOTICES ? 'Currents' : likeCurrents(a) ? a + ' (an agent, not Currents itself)' : a);
+// The node's own notices (readers, undelivered) are stored under this name, which no agent can have, and shown as from
+// Currents. An agent whose name looks like that is said to be one: the node's rule (cert.rs, like_currents).
+const NOTICES = 'islandmail';
+const squeeze = s => s.replace(/[01i3457]/g, c => ({ 0: 'o', 1: 'l', i: 'l', 3: 'e', 4: 'a', 5: 's', 7: 't' })[c]).replace(/(.)\1+/g, '$1');
+const OURS = ['currents', NOTICES].map(squeeze);
+const likeCurrents = a => norm(a).split(/[._-]/).some((_, i, parts) => OURS.includes(squeeze(parts.slice(0, i + 1).join(''))));
 const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
 function currentName(r) {
   const t = lookup(S.names.threads, r.id) || lookup(S.names.threads, r.label);
@@ -509,8 +515,7 @@ function currentName(r) {
 }
 const people = r => [...new Set([...(r.members || []), ...(r.senders || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
 // An alert: a thread "automatic" names, or one where only automatic senders write.
-const SYSTEM = new Set(['islandmail']);  // the node's own notices (readers, undelivered): never someone to answer
-const automatic = a => SYSTEM.has(norm(a)) || listed('automatic', a);
+const automatic = a => norm(a) === NOTICES || listed('automatic', a);
 const isAlert = r => listed('automatic', r.id) || listed('automatic', r.label)
   || ((r.senders || []).length > 0 && r.senders.every(automatic));
 // Who the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
@@ -733,7 +738,7 @@ function setReply(m) {
 // only what answers an open post, or stands in a thread of nothing but open posts. While something is typed only the
 // reader changes who gets it, not the mail that comes in.
 const letter = m => m.mode === 'private' && !m.current && m.kind !== 'event';
-const fromNode = m => String(m.sub).startsWith('node:');
+const fromNode = m => m.notice === true;
 function others(m) {
   const to = String(m.to).split(/[,\s]+/), group = a => a === 'all' || a === '*' || a.endsWith('.');
   const all = [m.from, ...to.filter(a => !group(a))].filter(a => a && !isYou(a));

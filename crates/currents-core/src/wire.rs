@@ -4,8 +4,13 @@
 //! here too, so that everything of this kind is in one place. The client keeps its copies in `clients/currents.py`
 //! (WIRE).
 //!
-//! The last six are names that others match on: the node's own notices are stored and sent as mail from NOTICE_SENDER,
-//! the one name no agent on any version can take, and hosts' rules may name the tags, the channel type and the origin.
+//! The last eight nobody reads, but programs match on them:
+//! - NOTICE_SENDER and NOTICE_SUB: the node's own notices are rows of the store under them, and clients up to 0.5.9 know a
+//!   notice by the first. No agent on any version can have it. The node says `"notice": true` as well (`Row::notice`),
+//!   and a notice is shown as from NOTICE_SHOWN.
+//! - An MCPL host's rules may name HOST_ORIGIN, CHANNEL_TYPE, the channel ids `room:ID` and the feature set `rooms`. Each
+//!   of them has one place that holds one value, and a second channel would bring every post twice, so they stay.
+//!   A message can have several tags: each of the two comes with its new name beside it.
 //!
 //! The same holds for the invite prefix `im1`, for the key `room` in a message's signed fields (`current::Meta`) and
 //! `room:ID` as an address, and for the tables and columns of the store.
@@ -71,6 +76,10 @@ pub const HOST_ORIGIN: &str = "islandmail";
 pub const CHANNEL_TYPE: &str = "islandmail.room";
 pub const TAG_MEMBERSHIP: &str = "islandmail:membership";
 pub const TAG_LIVE: &str = "islandmail:live";
+/// The same two under the new name, and who a notice is shown as from.
+pub const TAG_MEMBERSHIP_NEW: &str = "currents:membership";
+pub const TAG_LIVE_NEW: &str = "currents:live";
+pub const NOTICE_SHOWN: &str = "Currents";
 
 #[cfg(test)]
 mod tests {

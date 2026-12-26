@@ -638,8 +638,9 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         let reactions = node.reactions_json(r, who);
         if !reactions.is_empty() { m["reactions"] = json!(reactions); }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
-            let text: String = q.text.unwrap_or_default().chars().take(280).collect();
+            let text: String = q.text.as_deref().unwrap_or_default().chars().take(280).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
+            if q.notice() { m["quote"]["notice"] = json!(true); }
         }
         m
     }).collect()

@@ -107,8 +107,7 @@ impl Node {
     /// `wakes` for many rows: `places` keeps what was found per current, None for one the agent set to never. Every program
     /// goes by this, older clients too: they wake for no message that says `"wakes": false`.
     pub fn wakes_by(&self, who: &Caller, r: &Row, places: &mut HashMap<String, Option<Place>>) -> bool {
-        // The name too, which no agent can have: the sub alone comes from whoever vouches.
-        if r.sender_sub == currents_core::wire::NOTICE_SUB && r.sender == currents_core::wire::NOTICE_SENDER {
+        if r.notice() {
             return !r.meta.as_deref().and_then(|m| Meta::parse(m).ok()).is_some_and(|m| m.ext.get("quiet") == Some(&json!(true)))
                 && !self.about_never(&who.name, r.id).unwrap_or(false);
         }
@@ -356,7 +355,7 @@ impl Node {
                 lines.extend(theirs[..some].iter().map(|t| t.line.clone()));
                 if theirs.len() > some {
                     named += theirs.len() - some;
-                    lines.push(format!("And {} added you to {} more: currents list", shown_name(adder), theirs.len() - some));
+                    lines.push(format!("And {} added you to {} more: currents list", crate::node::who_shown(adder), theirs.len() - some));
                 }
             }
             if part.is_empty() {
@@ -409,6 +408,7 @@ pub(crate) const IT_IS_OPEN: &str = " It is open: everybody whose node trusts yo
 
 fn added_line(current: &str, by: &str, others: usize, open: bool) -> String {
     let by: String = by.chars().map(|c| if plain(&c.to_string()) || c == '-' { c } else { '?' }).take(100).collect();
+    let by = if currents_core::cert::like_currents(&by) { by + crate::node::NOT_OURS } else { by };
     let with = match others { 0 => String::new(), 1 => ", with 1 other".into(), n => format!(", with {n} others") };
     let open = if open { IT_IS_OPEN } else { "" };
     if !plain(current) {
@@ -542,9 +542,9 @@ pub(crate) mod tests {
         assert_eq!((add(0..0).len(), pod.added_due.load(Relaxed)), (4, 0), "each is told of once");
     }
 
-    /// Only a notice that this node wrote is one: its name counts, not the id alone.
+    /// Only a notice that this node wrote is one: neither its id nor its name makes one of a letter that came from elsewhere.
     #[test]
-    fn a_notice_is_known_by_its_name_too() {
+    fn a_notice_is_known_by_the_nodes_own_record() {
         let (mac, pod, _ops, bob) = sealed_net();
         mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
         assert!(!says(&mac, &pod, &bob, "h.bob/plan", "@dana one"));
@@ -552,6 +552,9 @@ pub(crate) mod tests {
         r.sender_sub = currents_core::wire::NOTICE_SUB.into();
         assert!(!pod.wakes(&agent(&pod, "dana"), &r));
         r.sender = currents_core::wire::NOTICE_SENDER.into();
+        assert!(!pod.wakes(&agent(&pod, "dana"), &r) && r.to_message()["notice"].is_null());
+        r.local = true;
+        assert!(r.to_message()["notice"] == json!(true));
         assert!(pod.wakes(&agent(&pod, "dana"), &r));
     }
 

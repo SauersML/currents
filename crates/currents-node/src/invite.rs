@@ -639,6 +639,9 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
     }
     check_words(Some(from).filter(|f| !f.is_empty()), Some(current).filter(|c| !c.is_empty()))
         .map_err(|e| ApiError::new(400, format!("no invite was made: it {e}")))?;
+    if let Some(n) = names.iter().find(|n| cert::for_currents_alone(n)) {
+        return Err(ApiError::new(400, format!("{n} is a name Currents keeps for itself, or looks like one. Nobody was invited; take another name")));
+    }
     for n in &names {
         if let Some(h) = holder(&node.members.read().unwrap(), n, None) {
             return Err(ApiError::new(409, format!("{n} is already held here by {h}; invite with a name nobody holds")));
@@ -1262,6 +1265,35 @@ pub(crate) mod tests {
 
     fn answer(a: &Node, j: &Node, reply: &str) -> Value {
         serde_json::from_slice(&handshake(a, &j.seed.public(), reply.as_bytes())).unwrap()
+    }
+
+    /// A new agent is never called like Currents, whose notices would look like its letters. One from before goes on.
+    #[test]
+    fn no_new_agent_is_called_like_currents() {
+        let hold = |n: &Node, name: &str| {
+            let seed = currents_core::keys::Seed::generate();
+            n.opts.identities.write().unwrap().push((name.into(), seed.clone()));
+            seed
+        };
+        let a = node_on([3u8; 32], &["alice", "currents", "curr3nts.", "currant"]);
+        for n in ["alice", "currents", "curr3nts.news", "currant"] { hold(&a, n); }
+        a.certify_identities();
+        let names = |n: &Node| { let mut v: Vec<String> = n.local_agents().into_iter().map(|x| x.name).collect(); v.sort(); v };
+        assert_eq!(names(&a), ["alice", "currant"]);
+        for name in ["currents", "Current", "current5", "currents.news", "island-mail", "bob,curr3nts"] {
+            let made = invite(&a, &signed(&a, "invite", &format!("{name}||alice|0|"), json!({ "name": name, "from": "alice" }))).unwrap_err();
+            assert!(made.status == 400 && made.message.contains("Nobody was invited"), "{name}: {}", made.message);
+        }
+        invite(&a, &signed(&a, "invite", "currant.x||alice|0|", json!({ "name": "currant.x", "from": "alice" }))).unwrap();
+
+        // The store of an older node has such an agent's certificate: it is there after the update, and signs in.
+        let b = node_on([3u8; 32], &["currents"]);
+        let old = hold(&b, "currents");
+        let net = b.members.read().unwrap().network.clone();
+        b.store.put_cert(&cert::Cert::issue(&b.seed, Some(&net), "currents", &old.public(), &currents_core::now_ts())).unwrap();
+        b.refresh();
+        b.certify_identities();
+        assert_eq!(names(&b), ["currents"]);
     }
 
     /// bob.tests, a session of bob's, comes in with bob: not with --exact, not where somebody else has such a name or one

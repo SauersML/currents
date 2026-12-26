@@ -267,6 +267,8 @@ pub struct Row {
     pub writer: String,
     /// It arrived after a majority anchored its day without it (docs/day-anchors.md).
     pub late: bool,
+    /// This node wrote it for its own agents (`notice_in`), and no other node ever sees it: no envelope has such a day.
+    pub local: bool,
 }
 
 /// What a node that opened an envelope knows of it.
@@ -318,6 +320,11 @@ pub fn public_files(files: &str) -> serde_json::Value {
 }
 
 impl Row {
+    /// Whether it is a notice of this node: by the node's own record of it, never by a name that a letter brings.
+    pub fn notice(&self) -> bool {
+        self.local && self.sender == currents_core::wire::NOTICE_SENDER && self.sender_sub == currents_core::wire::NOTICE_SUB
+    }
+
     /// The current this row is shown in: its thread, unless it is a letter that only names a current's (`shown_in`).
     pub fn current(&self) -> Option<&str> {
         matches!(self.shown_in(), Cow::Borrowed(_)).then_some(self.thread.as_str())
@@ -352,6 +359,10 @@ impl Row {
         });
         if self.len > shown {
             m["truncated"] = json!(self.len);
+        }
+        // "from" keeps the name by which older clients know a notice.
+        if self.notice() {
+            m["notice"] = json!(true);
         }
         // Its "to" names a team or all, who needn't all have got it: an answer to those is sealed to who did (`Node::answered`).
         // A client says so, and with a node from before v0.5.3 answers the sender alone.
@@ -567,7 +578,7 @@ const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode,
                     (SELECT group_concat(k) FROM (SELECT value AS k FROM json_each(messages.audience) \
                      UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id)), \
                     kind, meta, mentions, reply_to, received, node, \
-                    EXISTS (SELECT 1 FROM late WHERE late.env_id = messages.env_id)";
+                    EXISTS (SELECT 1 FROM late WHERE late.env_id = messages.env_id), messages.day = 'local'";
 
 /// A row, and since a time was written down with it also that ("12 1790000000000").
 fn kept_since(v: &str) -> Option<(i64, i64)> {
@@ -738,6 +749,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         received: r.get(17)?,
         writer: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
         late: r.get(19)?,
+        local: r.get(20)?,
     })
 }
 
@@ -786,6 +798,12 @@ fn off_the_workers() {
         let _ = writeln!(std::io::stderr(), "the store was used on an async worker\n{}", std::backtrace::Backtrace::force_capture());
         std::process::abort();
     }
+}
+
+/// Somebody who asks for letters from "currents" means the node's notices, too: more of the condition on the sender.
+fn notices_too(name: &str) -> String {
+    use currents_core::wire::{NOTICE_SHOWN, NOTICE_SUB};
+    if currents_core::addr::same(name, NOTICE_SHOWN) { format!(" OR (day = 'local' AND sender_sub = '{NOTICE_SUB}')") } else { String::new() }
 }
 
 fn like_prefix(s: &str) -> String {
@@ -1420,7 +1438,8 @@ impl Store {
             args.extend(ids);
         }
         if let Some(f) = &q.from {
-            wh.push("sender LIKE ? ESCAPE '\\'".into());
+            // By the name it is shown with, a notice is found too.
+            wh.push(format!("(sender LIKE ? ESCAPE '\\'{})", notices_too(f)));
             args.push(Value::Text(like_prefix(f)));
         }
         if let Some(t) = &q.to {
@@ -1436,7 +1455,7 @@ impl Store {
             args.push(Value::Text(t.clone()));
         }
         if let Some(name) = &q.by {
-            wh.push("written_by(sender, ?)".into());
+            wh.push(format!("(written_by(sender, ?){})", notices_too(name)));
             args.push(Value::Text(name.clone()));
         }
         if !q.words.is_empty() {
@@ -3967,7 +3986,7 @@ mod tests {
             id: 1, env_id: String::new(), ts: String::new(), sender: "eve".into(), sender_sub: String::new(),
             recipient: "bob".into(), thread: thread.into(), mode: "private".into(), text: Some("x".into()), len: 1,
             files: "[]".into(), readers: None, wrapped_to: String::new(), kind: kind.into(), meta: None, mentions: None,
-            reply_to: None, received: 0, writer: String::new(), late: false,
+            reply_to: None, received: 0, writer: String::new(), late: false, local: false,
         };
         assert_eq!(row("mail", "alice/plan").current(), None);
         assert_eq!(row("mail", "dm:alice+bob").current(), None);
@@ -4065,7 +4084,7 @@ mod tests {
             id: 1, env_id: String::new(), ts: String::new(), sender: sender.into(), sender_sub: format!("agent:{sender}"),
             recipient: String::new(), thread: "t".into(), mode: mode.into(), text: Some("x".into()), len: 1,
             files: "[]".into(), readers: readers.map(String::from), wrapped_to: String::new(), kind: "mail".into(),
-            meta: None, mentions: None, reply_to: None, received: 0, writer: String::new(), late: false };
+            meta: None, mentions: None, reply_to: None, received: 0, writer: String::new(), late: false, local: false };
         assert!(!store.ui_shown(&row("alice", "members", None)));
         assert!(store.set_consent("Alice", true, "2026-11-30T00:00:01.000Z")?);
         assert!(!store.set_consent("alice", false, "2026-11-30T00:00:00.000Z")?, "an older statement loses");

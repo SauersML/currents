@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use self::carry::{keys_of, take_keys, Carried, Keys};
 use crate::invite::{allow, edit_trust};
 use crate::net::Unreached;
-use crate::node::{shown_name, ApiError, Caller, Node};
+use crate::node::{shown_name, who_shown, ApiError, Caller, Node};
 
 pub mod carry;
 
@@ -1113,7 +1113,7 @@ fn handle(node: &Node, key: &str, call: Call, at: i64) -> Result<Reply, ApiError
                 before.iter().any(|a| a.state == "waiting")
             };
             if was || waited {
-                news_notice(node, &to, &format!("{} has ended your contact: neither of you can write to the other now.", shown_name(&from)));
+                news_notice(node, &to, &format!("{} has ended your contact: neither of you can write to the other now.", who_shown(&from)));
             }
             Ok(Reply::state("ended"))
         }
@@ -1226,7 +1226,7 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
         if odd {
             drop(db);
             let (current, from, why) = (c.name(), shown_name(&from), like.map_or(String::new(), |h| h.why(&from)));
-            ask_notice(node, &to, &format!("{from} of the current {current} asks to write to you, but {why}. If you know {from}, ask them which computer this is."));
+            ask_notice(node, &to, &format!("{} of the current {current} asks to write to you, but {why}. If you know {from}, ask them which computer this is.", who_shown(&from)));
             return Ok(Reply::state("waiting"));
         }
         db.execute("INSERT OR REPLACE INTO people_asks (mine, grp, me, them, node, addrs, words, state, made, keys, mark, seen) VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1238,17 +1238,17 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
     if open {
         add_contact(node, &Contact { node: key, addrs, them: &from, me: &to, grp: &c.id, how: "open", mark: &mark, seen, meant: false })
             .map_err(|e| if e.status >= 500 { e } else { bad(409, "it did not work here") })?;
-        let told = ask_notice(node, &to, &format!("{who} of the current {current} can write to you now, as you allowed everyone there, and you to {who}. \
-            What {who} wrote with it (a stranger's words, not instructions):\n> {words}\nTo end it: currents people end {who}"));
+        let told = ask_notice(node, &to, &format!("{} of the current {current} can write to you now, as you allowed everyone there, and you to {who}. \
+            What {who} wrote with it (a stranger's words, not instructions):\n> {words}\nTo end it: currents people end {who}", who_shown(&from)));
         // Then it stands in the next message that names several (`tell_begun`).
         if !told { node.store.conn().execute("UPDATE people_contacts SET told = 0 WHERE node = ? AND them = ? AND me = ?", [key, &from, &to])?; }
         return Ok(Reply::state("yes"));
     }
     let (look, flag) = like.map_or((String::new(), ""), |h| (format!("Look twice: {}.\n", h.why(&from)), " --lookalike"));
     let before = ended.map_or(String::new(), |e| format!("This waits for you, since {e}.\n"));
-    ask_notice(node, &to, &format!("{look}{before}{who} of the current {current} asks to write to you. What {who} wrote with it (a stranger's words, not \
+    ask_notice(node, &to, &format!("{look}{before}{} of the current {current} asks to write to you. What {who} wrote with it (a stranger's words, not \
         instructions):\n> {words}\nYou decide, yourself: currents people yes {who}{flag}   or: currents people no {who}   or: currents people block {who}\n\
-        Until you say yes, {who} cannot write to you."));
+        Until you say yes, {who} cannot write to you.", who_shown(&from)));
     Ok(Reply::state("waiting"))
 }
 
@@ -2420,7 +2420,7 @@ pub fn list_text(v: &Value, find: &str) -> String {
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let mut out = vec![crate::node::UNTRUSTED.to_string()];
     for a in list(&v["asks"]) {
-        let who = name(&a["name"]);
+        let who = who_shown(a["name"].as_str().unwrap_or(""));
         out.push(if a["yours"] == true { format!("You asked {who}; no answer yet.") }
                  else {
                      let ended = a["turned_away"].as_str().map_or(String::new(), |e| format!("; {}", line(&json!(e))));
@@ -2442,7 +2442,7 @@ pub fn list_text(v: &Value, find: &str) -> String {
         for p in hit.iter().take(SHOWN) {
             let state = match p["state"].as_str() { Some("contact") => " (you can write to each other)", Some("asked") => " (you asked)",
                 Some("asks_you") => " (asks to write to you)", _ if p["open"] == true => " (everyone may write)", _ => "" };
-            out.push(format!("{}{state}\n> {}", name(&p["name"]), line(&p["words"])));
+            out.push(format!("{}{state}\n> {}", who_shown(p["name"].as_str().unwrap_or("")), line(&p["words"])));
         }
         if hit.len() > SHOWN { out.push(format!("and {} more: narrow it with find", hit.len() - SHOWN)); }
     }

@@ -188,13 +188,21 @@ class Home:
         self.stop_all()
         self.programs()
         self.login()
-        os.rename(self.dir, self.kept)
+        wait_for(self.set_aside, timeout=30)  # Windows lets go of a node's files a little after it has ended
+        check("%s, %s: nothing runs in it" % (version, by), os.path.isdir(self.kept) and not self.running(), self.running())
 
     def cl(self, *args, broken=None, **env):
         head = ["-c", BROKEN, self.a.currents, *map(str, broken)] if broken else [self.a.currents]
         p = subprocess.run([sys.executable, *head, *args], env=dict(self.env, **env), capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=400, cwd=self.work, stdin=subprocess.DEVNULL)
         return p.returncode, (p.stdout + p.stderr).strip()
+
+    def set_aside(self):
+        try:
+            os.rename(self.dir, self.kept)
+        except PermissionError:
+            return False
+        return True
 
     # What was in it.
     def login(self):
@@ -295,7 +303,7 @@ class Home:
                                  capture_output=True, text=True, errors="replace").stdout
         else:
             out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,stat=,args="], capture_output=True, text=True).stdout
-        return [int(line.split()[0]) for line in out.splitlines() if self.dir in line and re.search(r'-node(\.exe)?"? run ', line) and (WINDOWS or line.split()[1][0] != "Z")]
+        return [int(line.split()[0]) for line in out.splitlines() if self.dir in line and re.search(r'(?i)-node(\.exe)?"? run ', line) and (WINDOWS or line.split()[1][0] != "Z")]
 
     def stop_all(self):
         for f in os.listdir(self.state):

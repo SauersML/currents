@@ -2252,7 +2252,7 @@ def every_command_in_help():
     named = re.findall(r"(?m)^  ([a-z-]+)", text)
     have = set(re.findall(r"[a-z-]+", re.search(r"choose from ([^)]*)", run("no-such-command").stderr)[1]))
     assert len(named) == len(set(named)) and max(map(len, text.splitlines())) <= 110, max(text.splitlines(), key=len)
-    assert have - set(named) == {"room", "rooms", "currents", "run-node", "service-proxy", "unmute", "unblock"}, have ^ set(named)
+    assert have - set(named) == {"room", "rooms", "currents", "run-node", "service-proxy", "old-paths", "unmute", "unblock"}, have ^ set(named)
     assert set(named) <= have, set(named) - have
     assert run("send", "--help").stdout.startswith("usage: currents send "), run("send", "--help").stdout[:80]
     print("ok: currents --help has every command")

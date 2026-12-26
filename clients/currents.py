@@ -3539,7 +3539,7 @@ def node_processes(config):
                                   ).stdout.decode("ascii", "replace") if pid and pid > 0 else ""
         except (OSError, subprocess.SubprocessError):
             return []
-        return [pid] if pid and pid > 0 and re.match(r'"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()) else []
+        return [pid] if pid and pid > 0 and re.match(r'(?i)"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()) else []
     found = []
     for line in _quiet("ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args=").stdout.splitlines():
         pid, _, args = line.strip().partition(" ")

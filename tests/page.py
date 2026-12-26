@@ -290,9 +290,9 @@ def main():
         check("the view has the node's notices, marked", notices and all(m.get("notice") is True for m in notices), notices[:1])
         if chrome:
             chrome.open(cl("heron", "ui")[1].split()[0])
-            chrome.until("!!document.querySelector('#list .alerts')")
+            chrome.until("!!document.querySelector('#list .alerts:not([hidden])')")
             chrome.click("document.querySelector('#list .alerts')")
-            chrome.until("document.getElementById('list').innerText.includes('Who can read')")
+            chrome.until("!!document.querySelector('#list .conv.alert')")
             seen = chrome.js("document.getElementById('list').innerText")
             check("the page shows a notice as from Currents", "Currents" in seen and "islandmail" not in seen, seen[:300])
             told = chrome.js("['islandmail', 'curr3nts', 'currents.news', 'currant', 'moss'].map(dn)")

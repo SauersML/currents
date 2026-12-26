@@ -6932,4 +6932,14 @@ pub(crate) mod tests {
         let row = pod.post(&dana, &json!({ "to": "h.bob", "text": "a letter" })).unwrap().row;
         assert!(row.ts <= now_ts(), "nothing else is dated ahead");
     }
+
+    /// The same way of writing a computer's key everywhere: a letter that names its computer otherwise is not taken.
+    #[test]
+    fn a_letter_that_names_its_computer_in_another_way_is_not_kept() {
+        let (node, alice, node_b, list, _rx) = setup();
+        let mut e = envelope_at(&node_b, &list, &alice, "hello", now_ts(), "");
+        e.node.push('=');
+        e.sign(&node_b, None);
+        assert!(node.ingest(e.clone()).is_err() && !node.store.has(&e.id).unwrap());
+    }
 }

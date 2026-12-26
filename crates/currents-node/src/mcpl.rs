@@ -167,21 +167,26 @@ fn private_letter(r: &Row) -> bool {
     r.mode == "private" && r.kind != "event" && r.current().is_some_and(|t| !crate::store::current_shaped(t))
 }
 
-/// The answer to a call with ARGS as the agent gets it. Every tool's answer and refusal goes through here, whatever the
-/// words in it: where a name from ARGS that is not plain stands outside a quoted line, a current has its `safe_current`
-/// there and any other name its `shown_name`. Quoted lines, those of mail and lists, keep the name.
-fn in_our_words(args: &Value, answer: Result<String, ApiError>) -> Result<String, ApiError> {
-    let mut names: Vec<(String, String)> = Vec::new(); // as it may stand in the answer, and what stands there instead
+/// Characters that the names in one call may have together, those aside that are plain: no tool takes nearly as many.
+const NAMES_AT_ONCE: usize = 8_000;
+
+/// The names in the ARGS of a call that an answer may not say as they are: each as it may stand there, and what stands
+/// there instead. Refused when there is more of them than a name can be, so before anything is done.
+fn odd_names(args: &Value) -> Result<HashMap<String, String>, ApiError> {
+    let (mut names, mut size) = (HashMap::new(), 0);
     for (k, v) in args.as_object().into_iter().flatten() {
         if ["text", "to", "q", "topic", "wake_text"].contains(&k.as_str()) { continue; } // words, not a name; `to` is checked
         for given in v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice).iter().filter_map(Value::as_str) {
+            if plain_name(given) { continue; }
+            size += given.len();
+            if size > NAMES_AT_ONCE { return Err(ApiError::new(400, "this call has too many names, or longer ones than any name is")); }
             // The node takes a name without the spaces around it and the characters nobody sees, some in small letters.
             let bare = given.trim().trim_start_matches('@');
             let kept = crate::node::field(&json!(bare), k, |_| true).unwrap_or_else(|_| bare.into());
             let ours = if ["current", "room", "thread"].contains(&k.as_str()) { safe_current(&kept) } else { shown_name(&kept) };
             let mut add = |name: &str, ours: &str| {
                 let known = plain_name(name.strip_prefix('~').unwrap_or(name)) || !name.contains(char::is_alphanumeric);
-                if !known && !names.iter().any(|(n, _)| n == name) { names.push((name.into(), ours.into())); }
+                if !known && !names.contains_key(name) { names.insert(name.to_string(), ours.to_string()); }
             };
             // As a refusal may put it: as given, in small letters, on one line, or only one side of OPENER/NAME.
             for form in [given, bare, &kept].map(|n| [n.to_string(), crate::node::one_line(n)]).concat() {
@@ -192,18 +197,33 @@ fn in_our_words(args: &Value, answer: Result<String, ApiError>) -> Result<String
             }
         }
     }
-    names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
-    let clean = |text: String| names.iter().fold(text, |text, (name, ours)| {
-        let (mut out, mut done) = (String::with_capacity(text.len()), 0);
-        for (at, _) in text.match_indices(name.as_str()) {
-            let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    Ok(names)
+}
+
+/// The answer to a call as the agent gets it. Every tool's answer and refusal goes through here, whatever the words in it:
+/// where one of NAMES (`odd_names` of its arguments) stands outside a quoted line, a current has its `safe_current` there
+/// and any other name its `shown_name`. Quoted lines, those of mail and lists, keep the name. One pass, however many names.
+fn in_our_words(names: &HashMap<String, String>, answer: Result<String, ApiError>) -> Result<String, ApiError> {
+    if names.is_empty() { return answer; }
+    let names: Vec<(&String, &String)> = names.iter().collect();
+    // Where several begin at one place, the longest counts.
+    let Ok(find) = aho_corasick::AhoCorasick::builder().match_kind(aho_corasick::MatchKind::LeftmostLongest).build(names.iter().map(|(n, _)| n)) else {
+        return Err(ApiError::new(400, "the names in this call can't be looked for in its answer"));
+    };
+    let clean = |text: String| {
+        let (mut out, mut done, mut line) = (String::with_capacity(text.len()), 0, 0);
+        for m in find.find_iter(&text) {
+            let (name, ours) = names[m.pattern().as_usize()];
+            // LINE is where the line of this match begins; no part of the text is looked at twice for it.
+            if let Some(i) = text[done..m.start()].rfind('\n') { line = done + i + 1; }
             let quoted = text[line..].starts_with("> ") && *name == crate::node::one_line(name);
-            out += &text[done..at];
+            out += &text[done..m.start()];
             out += if quoted { name } else { ours };
-            done = at + name.len();
+            done = m.end();
+            if let Some(i) = name.rfind('\n') { line = m.start() + i + 1; }
         }
         out + &text[done..]
-    });
+    };
     answer.map(clean).map_err(|e| ApiError { message: clean(e.message), ..e })
 }
 
@@ -742,7 +762,8 @@ impl Conn {
                         }
                         reply(self, r)
                     }
-                    Err(e) => fail(self, -32603, in_our_words(&json!({ "current": current }), Err(e)).unwrap_or_else(|e| e.message)),
+                    Err(e) => fail(self, -32603, odd_names(&json!({ "current": current }))
+                        .and_then(|names| in_our_words(&names, Err(e))).unwrap_or_else(|e| e.message)),
                 }
             }
             "mcpl/manifest" => reply(self, manifest()),
@@ -786,12 +807,13 @@ impl Conn {
                 args[k] = json!(self.real_current(c));
             }
         }
+        let names = match odd_names(&args) { Ok(names) => names, Err(e) => return Call::Now(Err(e)) };
         let call = if name == "people" { self.people_tool(&args) } else {
             live::tools::call(&self.node, &self.who, name, &args).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
         };
         match call {
-            Call::Now(r) => Call::Now(in_our_words(&args, r)),
-            Call::Later(work) => Call::Later(Box::pin(async move { in_our_words(&args, work.await) })),
+            Call::Now(r) => Call::Now(in_our_words(&names, r)),
+            Call::Later(work) => Call::Later(Box::pin(async move { in_our_words(&names, work.await) })),
         }
     }
 
@@ -2222,6 +2244,44 @@ mod tests {
             }
         }
         assert!(raw.is_empty(), "{}", raw.join("\n"));
+    }
+
+    /// However many names a call gives and however long they are, it is answered at once; nothing is done for one with
+    /// more than any tool takes. What the answer says of names comes out as before.
+    #[test]
+    fn a_call_with_very_many_names_is_answered_at_once() {
+        let (_node, _who, mut c) = registered_conn();
+        let many: Vec<String> = (0..4_000).map(|i| format!("Ä {i}/Ö {i}")).collect();
+        let slow = |what: &str, began: std::time::Instant| {
+            println!("{what}: {} ms", began.elapsed().as_millis());
+            assert!(began.elapsed() < Duration::from_secs(2), "{what} took {:?}", began.elapsed());
+        };
+        let mut ask = |method: &str, params: Value| {
+            let frame = json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }).to_string();
+            assert!(frame.len() < MAX_WS_FRAME);
+            let began = std::time::Instant::now();
+            c.frame(&frame);
+            slow(&format!("{method} with {} bytes", frame.len()), began);
+            sent(&mut c).into_iter().find(|m| m["id"] == 7).unwrap()
+        };
+        for args in [json!({ "names": many }), json!({ "names": ["all"], "other": many.join("/") })] {
+            let answer = ask("tools/call", json!({ "name": "wake_from", "arguments": args }));
+            assert_eq!(answer["result"]["isError"], true, "{answer}");
+            assert!(answer.to_string().len() < 1_000, "{answer}");
+        }
+        let answer = ask("channels/publish", json!({ "channelId": format!("room:{}", many.join("/")), "content": [{ "type": "text", "text": "x" }] }));
+        assert!(answer["error"].is_object() && answer.to_string().len() < 1_000, "{answer}");
+        let plain: Vec<String> = (0..60_000).map(|i| format!("eng.{i}")).collect();
+        ask("tools/call", json!({ "name": "wake_from", "arguments": { "names": plain } }));
+
+        // As many names as a call may have, and a long answer with each of them in it, in our words and quoted.
+        let given: Vec<String> = (0..500).map(|i| format!("Ä {i}/Ö")).collect();
+        let text = given.iter().map(|n| format!("no {n} here\n> {n}\n")).collect::<String>().repeat(20);
+        let began = std::time::Instant::now();
+        let out = in_our_words(&odd_names(&json!({ "names": given })).map_err(|e| e.message).unwrap(), Ok(text)).map_err(|e| e.message).unwrap();
+        slow("500 names in a long answer", began);
+        assert!(out.starts_with("no ??0/? here\n> Ä 0/Ö\nno ??1/? here\n"), "{:?}", out.lines().take(3).collect::<Vec<_>>());
+        assert!(out.lines().all(|l| l.starts_with("> ") || !l.contains('Ä')));
     }
 
     /// A host that refuses channels/register, or never answers it, gets its mail once the wait for its currents is

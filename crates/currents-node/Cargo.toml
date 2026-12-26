@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# Many names looked for at once in an answer (mcpl.rs); already in the build through regex-automata.
+aho-corasick = "1"
 currents-core = { path = "../currents-core" }
 anyhow = "1"
 # AES-256-GCM and HMAC-SHA256 for the /ui view's sealed calls (the browser's WebCrypto has these, not ChaCha20); already

@@ -491,6 +491,16 @@ def main():
         check("what it named shows it", rc == 0 and "moss/party" in out, out)
         cl("b", "current", "accept", "moss/party")
         check("after a yes nothing waits", look("b")[0]["waiting"]["state"] == "good")
+        rc, out = cl("a", "send", "--to", "biscuit", "does the kettle sing?")
+        check("a question for biscuit", rc == 0, out)
+        got, t = wait_for(lambda: look("b")[0]["waiting"]["state"] == "note", timeout=60, every=1)
+        r = look("b")[0]["waiting"]
+        check("a letter that waits for an answer is said, as `read` says it", got and "1 letter" in r["says"] and r["do"] == "currents sent --waiting", str(r))
+        rc, out = cl("b", "sent", "--waiting")
+        letter = re.search(r"waits for your answer: (\w+) from moss", out)
+        check("what it named shows which", rc == 0 and letter, out)
+        cl("b", "reply", letter.group(1) if letter else "none", "it does")
+        check("after the answer nothing waits", look("b")[0]["waiting"]["state"] == "good")
 
         # A session of Claude Code.
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])

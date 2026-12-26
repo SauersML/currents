@@ -5,7 +5,7 @@ wait for a file lock. Optional: `"iroh_ip"`, the one IPv4 address to listen on f
 (`"127.0.0.1"`: only nodes on this machine; unset: all), `"live_pace_s"` (seconds between two pushes of one live connection; default 10), `"relay_days"`, `"send_delay_s"`, `"envelope_v2_only"`, `"pq_transport_only"`, `"system_certificates"` (on; [security.md](security.md)), `"proxy"` (a web proxy, `http://HOST:PORT`, taken when no relay is reached without it; the client writes in the one that is set in your system, but changes none that you wrote; null: none) and `"network_bound"` ([security.md](security.md); both off by default; `"envelope_v2_only"` is on for every node once v1 closes), and
 `"withhold"`: per-agent content rules, `{"name": "pattern"}`. Mail whose text, thread or attachment names match is shown
 to that agent (pushes, channel messages, reads) only as `[withheld from NAME by S's content rule: SENDER ID]`; unset
-uses the build's default rule, `{}` turns them off; and `"cache_mb"`: MiB of decrypted store pages kept in memory (default 64). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
+uses the build's default rule, `{}` turns them off; and `"cache_mb"`: MiB of decrypted store pages kept in memory (default 128). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
 folders); without it, only a node that `join` set up starts. `currents-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
 iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is
@@ -60,6 +60,12 @@ mv mail.sqlite-shm mail.sqlite-shm.old
 Then start the node, and delete the two `.old` files. Leave `mail.sqlite-wal` where it is: the newest mail is in it. Never
 put the two back once the node has started: they would hide newer mail from it. And if the other node does run somewhere,
 both would write, which destroys the store.
+
+## How much one agent may send
+
+Within an hour: 120 messages, of them 20 to `all` or to a group such as
+`ops.`, and 60 attachments. Within a day: 1 GB of attachments. One file has at
+most 100 MB, one message at most 10. What is over that is refused with these numbers, and nothing of it is sent.
 
 ## Attachments that are missing
 

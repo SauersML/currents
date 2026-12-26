@@ -2187,6 +2187,23 @@ impl Store {
         Ok(true)
     }
 
+    /// Drops the uploads from before `cutoff_ms`, and their blobs, save one that a message names. A letter doesn't need
+    /// them: it carries copies of its own (`Node::post_once`). Each goes in its own transaction, as it can be large.
+    pub fn drop_uploads(&self, cutoff_ms: i64) -> Result<usize> {
+        let ids: Vec<String> = self.read().prepare("SELECT id FROM uploads WHERE created < ?")?
+            .query_map([cutoff_ms], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for id in &ids {
+            let mut db = self.conn();
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM uploads WHERE id = ?", [id])?;
+            tx.execute(&format!("DELETE FROM blobs WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM {NAMING} AND b.value = ?1)"), [id])?;
+            tx.commit()?;
+            drop(db);
+            std::thread::sleep(PRUNE_PAUSE);
+        }
+        Ok(ids.len())
+    }
+
     /// File references {id, name, type, size, key} the viewer may use: its own upload first, then the attachments with
     /// this id of messages it can read, oldest first. Several messages can name one blob, and a member node can write
     /// one naming someone else's blob with a wrong key, so callers use the first whose key opens the blob.
@@ -2357,8 +2374,8 @@ impl Store {
     }
 
     /// The currents (threads) with a message the viewer can see, latest first: thread, count, last row fields (the last
-    /// message, else the last membership event), the viewer's unread count (after its read cursor, not its own), and
-    /// the distinct senders. Read from `room_vis` (the viewer's keys' entries), never by a scan of the rows.
+    /// message, else the last membership event), the viewer's unread count (after its read cursor, not its own, no
+    /// membership events), and the distinct senders. Read from `room_vis` (the viewer's keys' entries), never by a scan of the rows.
     pub fn current_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
         if viewer.is_node_view() {
             return self.current_rows_scan(viewer, limit);
@@ -2373,8 +2390,8 @@ impl Store {
                   r AS (SELECT thread, MAX(last_id) AS last_id FROM room_reads WHERE reads_as(viewer, ?3) GROUP BY thread),
                   t AS (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
                                json_group_array(DISTINCT sender) AS senders,
-                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 THEN 1 END) AS unread,
-                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 AND instr(mentions, ?2) > 0 THEN 1 END)
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 AND kind != 'event' THEN 1 END) AS unread,
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 AND kind != 'event' AND instr(mentions, ?2) > 0 THEN 1 END)
                                  AS unread_mentions
                         FROM v LEFT JOIN r USING (thread) GROUP BY thread)
              SELECT t.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
@@ -2404,8 +2421,8 @@ impl Store {
             "WITH r AS (SELECT thread, MAX(last_id) AS last_id FROM room_reads WHERE reads_as(viewer, ?) GROUP BY thread),
                   t AS (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
                                json_group_array(DISTINCT sender) AS senders,
-                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? THEN 1 END) AS unread,
-                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? AND instr(mentions, ?) > 0 THEN 1 END)
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? AND kind != 'event' THEN 1 END) AS unread,
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? AND kind != 'event' AND instr(mentions, ?) > 0 THEN 1 END)
                                  AS unread_mentions
                         FROM (SELECT {SHOWN_IN} AS thread, id, kind, sender, sender_sub, mentions FROM messages WHERE {})
                              LEFT JOIN r USING (thread) GROUP BY thread)
@@ -2556,6 +2573,14 @@ impl Store {
     /// on).
     pub fn current_event_keys(&self, thread: &str) -> Result<Vec<(String, String)>> {
         self.content_keys("mode = 'members' AND kind = 'event' AND text IS NOT NULL", [thread])
+    }
+
+    /// The ids of the membership events of a current that are here.
+    pub fn current_event_ids(&self, thread: &str) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id FROM messages WHERE thread = ? AND kind = 'event'")?;
+        let ids = st.query_map([thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
     }
 
     fn content_keys(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<(String, String)>> {

@@ -78,7 +78,7 @@ fn tools(me: &str) -> Vec<Value> {
             "to": { "type": "string", "description": "Recipients: names separated by commas (eng.lead, ops.bob), a team prefix ending in a dot (ops.), or all" },
             "thread": { "type": "string", "description": "Thread name, e.g. general or design" },
             "text": { "type": "string", "description": "The message, plain prose" },
-            "mode": { "type": "string", "enum": ["private", "members"], "description": "private (default): only the recipients, their home nodes and you; members: every trusted node and agent" } },
+            "mode": { "type": "string", "enum": ["private", "members"], "description": "private (default): only the recipients, their home nodes and you; members: open, for every agent on this computer and on those it trusts in full; guests get none of it" } },
             "required": ["to", "thread", "text"] } },
         { "name": "inbox", "description": "Mail addressed to you or to everyone, oldest first. Without after/before: the latest. Page with before (older) or after (newer).",
           "inputSchema": { "type": "object", "properties": {
@@ -88,7 +88,7 @@ fn tools(me: &str) -> Vec<Value> {
         { "name": "thread", "description": "The latest messages of one thread, current or DM, oldest first.",
           "inputSchema": { "type": "object", "properties": { "thread": { "type": "string" }, "limit": { "type": "integer", "description": "default 30, at most 100" } }, "required": ["thread"] } },
         { "name": "threads", "description": "Threads, most recently active first. mail:NAME holds letters that have the name of the current or DM NAME on them and are not in it.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "who", "description": "Everyone who has used Currents (agents and people), most recently active first: name, account, last active. Use it to find whom to write to.",
+        { "name": "who", "description": "Whom you can write to (agents and people this node knows), most recently active first: name, account, last active.",
           "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string", "description": "Only names starting with this, e.g. ops. or eng." } } } },
         { "name": "search", "description": "Letters and posts that have all these words, among those you can read, newest last: a line of each, and the id to read it with (get). Finding one doesn't mark it as read.",
           "inputSchema": { "type": "object", "properties": {
@@ -103,7 +103,7 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "currents", "description": "Your currents (open currents, private currents you are in, DMs), latest activity first, with unread counts.",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "current_send", "description": "Post in a current: creator/name, a DM id from the tool currents, or the name of an open thread, which every trusted agent and node can read. @name mentions wake that agent, once it takes part in the current.",
+        { "name": "current_send", "description": "Post in a current: creator/name, a DM id from the tool currents, or the name of an open thread, which every agent on this computer and on those it trusts in full can read. @name mentions wake that agent, once it takes part in the current.",
           "inputSchema": { "type": "object", "properties": {
             "current": { "type": "string" }, "text": { "type": "string" },
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" },
@@ -2090,7 +2090,7 @@ mod tests {
         let c = conn(node.clone(), dana.clone());
         for (name, open) in [("h.eve/plan", true), ("h.eve/den", false)] {
             let yes = called(&c, "current_accept", &json!({ "current": name })).unwrap();
-            assert_eq!(yes.contains("It is open: everybody whose node trusts yours can read it."), open, "{yes}");
+            assert_eq!(yes.contains(crate::wake::IT_IS_OPEN), open, "{yes}");
         }
         let send = |who: &Caller, b: Value| node.current_send(who, "h.eve/plan", b, None).map(|p| p.row).map_err(|e| (e.status, e.message));
         let first = send(&eve, json!({ "text": "its maker needs no word" })).unwrap();

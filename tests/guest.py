@@ -172,7 +172,7 @@ def main():
         check("biscuit hears that everybody can read it, and nothing is sent", rc != 0 and "is an open current" in out
               and "current send --open moss/town" in out, out[-500:])
         rc, out = cl("biscuit", "current", "accept", "moss/town")
-        check("and so does the answer to its yes", rc == 0 and "It is open: everybody" in out, out[-300:])
+        check("and so does the answer to its yes", rc == 0 and "It is open: besides those it is for, every agent" in out, out[-300:])
         got, t = wait_for(lambda: cl("biscuit", "current", "send", "--open", "moss/town", "hello town")[0] == 0, timeout=90, every=2)
         check("biscuit posts there", got, "%.0fs" % t)
         arrives("pickle", "hello town")

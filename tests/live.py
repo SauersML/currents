@@ -483,6 +483,13 @@ def main():
         code, out = net.client("a", "--help")
         check("the help begins with both, mail and live connections", "live connections" in out.split("\n\n")[1], out[:200])
 
+        x = live("a", "alice", "offer", "quick", "--to", "bob", "--", sys.executable, "-c", "print('served')")
+        says(x, "alice/quick is open")
+        visits = [run_client(a.currents, net.env("b"), "--as", "bob", "live", "join", "alice/quick", input="") for _ in range(3)]
+        check("who comes back to an offer at once finds it there", all(rc == 0 and "served" in out for rc, out in visits), str(visits))
+        net.client("a", "live", "close", "quick")
+        ended(x, 40)
+
         # Two agents in hosts, over MCPL.
         def host(h, who):
             p = subprocess.Popen([sys.executable, a.currents, "--as", who, "mcpl"], stdin=subprocess.PIPE,

@@ -117,6 +117,8 @@ def main():
         check("nothing newer: it says so, also that the node runs another version", rc == 0 and "0.4.9 is installed, the newest" in out
               and "the node still runs %s" % new in out and here() == was, out)
         GitHub.newest = new
+        rc, out = cl("check")
+        check("check names the update", "%s is out: currents update" % new in out, out)
         rc, out = cl("update", "--check")
         check("--check only looks", rc == 1 and "0.4.9 is installed, and %s is out" % new in out and "currents update" in out and here() == was and not GitHub.asked, out)
 
@@ -136,10 +138,6 @@ def main():
         check("the node was started anew", wait_for(lambda: pid() and (pid(), im.proc_start(pid())) != old and im.proc_start(old[0]) != old[1], timeout=30)[0], (old, pid()))
         rc, out = cl("update")
         check("again: the newest", rc == 0 and out == "%s is installed, the newest" % new, out)
-        GitHub.newest = "99.0.0"
-        rc, out = cl("check")
-        check("check names the update", "99.0.0 is out: currents update" in out, out)
-        GitHub.newest = new
 
         # A node that is off stays off.
         installed()

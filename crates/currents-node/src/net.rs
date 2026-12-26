@@ -707,17 +707,12 @@ pub async fn check(node: &Node) -> serde_json::Value {
     // After the tries: a node that has just started has had its time to connect to its relay.
     let configured = !relay_entries(&node.members.read().unwrap(), &node.opts.relay).is_empty();
     if configured {
-        let home = iroh::Watcher::get(&mut d.endpoint.home_relay_status()).iter().find(|r| r.is_connected()).map(|r| r.url().clone());
-        out["relay"] = if home.is_some() { "connected" } else { "unreachable" }.into();
+        let connected = iroh::Watcher::get(&mut d.endpoint.home_relay_status()).iter().any(|r| r.is_connected());
+        out["relay"] = if connected { "connected" } else { "unreachable" }.into();
         // Whoever was just reached through a relay shows that one works, also before a home relay is chosen.
-        if home.is_some() || n[1] > 0 {
-            let proxy = node.net_way.lock().unwrap().proxy();
-            if proxy.is_some() { out["proxy"] = true.into(); }
-            let relay = home.or_else(|| d.relays.read().unwrap().urls::<Vec<RelayUrl>>().into_iter().next());
-            if let Some(r) = relay {
-                if crate::relay_tls::opens(&d.endpoint, r, proxy).await { out["relay_opened"] = true.into(); }
-            }
-        }
+        let through = connected || n[1] > 0;
+        if through && crate::relay_tls::by_system() { out["relay_opened"] = true.into(); }
+        if through && node.net_way.lock().unwrap().proxied() { out["proxy"] = true.into(); }
     }
     out
 }
@@ -1497,7 +1492,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
             Closed::Failed(Failed::Broken(why)) => tracing::error!("the connection to other nodes broke off: {why}; opening it anew"),
             Closed::Failed(Failed::Still) => tracing::error!("the connection to other nodes broke off: its sync loop stands still; opening it anew"),
             Closed::Failed(Failed::Alone) => tracing::info!("no other node can be reached; opening the connection to them anew"),
-            Closed::Failed(Failed::NoRelay) => tracing::info!("no relay can be reached; trying {}", if node.net_way.lock().unwrap().proxy().is_some() { "through the web proxy" } else { "without a web proxy" }),
+            Closed::Failed(Failed::NoRelay) => tracing::info!("no relay can be reached; trying {}", if node.net_way.lock().unwrap().proxied() { "through the web proxy" } else { "without a web proxy" }),
             Closed::Alone => tracing::info!("the last other node has left the trust file; closing the network"),
             Closed::Stopped => {}
         }

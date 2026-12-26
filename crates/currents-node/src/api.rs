@@ -419,7 +419,11 @@ fn local_json(headers: &HeaderMap, body: &Bytes) -> Result<Value, ApiError> {
 fn loopback_host(headers: &HeaderMap) -> Result<(), ApiError> {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let bare = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
-    if !["127.0.0.1", "localhost", "[::1]"].contains(&bare) {
+    let ip = match bare.strip_prefix('[').and_then(|b| b.strip_suffix(']')) {
+        Some(v6) => v6.parse().ok().map(std::net::IpAddr::V6),
+        None => bare.parse().ok().map(std::net::IpAddr::V4),
+    };
+    if !bare.eq_ignore_ascii_case("localhost") && !ip.is_some_and(|ip| ip.is_loopback()) {
         return Err(ApiError::new(403, "this endpoint answers loopback requests only"));
     }
     Ok(())
@@ -1053,6 +1057,18 @@ mod tests {
         // Another loopback address as listened on.
         let allowed = allowed_hosts("127.0.0.2:9000".parse().unwrap());
         assert!(host_allowed(&host("127.0.0.2:9000"), &allowed) && !host_allowed(&host("127.0.0.1:8787"), &allowed));
+    }
+
+    #[test]
+    fn every_loopback_address_a_node_can_listen_on_counts_as_one() {
+        for ok in ["127.0.0.1:8787", "127.0.0.1", "localhost:8787", "LOCALHOST:8787", "Localhost", "[::1]:8787", "[::1]", "127.0.0.2:9000", "127.8.8.8"] {
+            assert!(loopback_host(&host(ok)).is_ok(), "{ok}");
+        }
+        for bad in ["rebind.example:8787", "127.0.0.1.example:8787", "evil.localhost:8787", "localhost.:8787", "192.0.2.7:8787", "0.0.0.0:8787",
+                    "[2001:db8::1]:8787", "[::]:8787", "127.1:8787", "2130706433", ":8787", ""] {
+            assert!(loopback_host(&host(bad)).is_err(), "{bad}");
+        }
+        assert!(loopback_host(&HeaderMap::new()).is_err(), "no Host at all");
     }
 
     #[test]

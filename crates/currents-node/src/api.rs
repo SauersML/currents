@@ -617,6 +617,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
     let mut places = HashMap::new();
+    let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
     rows.iter().map(|r| {
         let mut m = r.to_message();
         // Absent: it may. The client wakes nobody for a message that has it.
@@ -638,8 +639,10 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
             && r.received >= since && !node.receipt_readers(r).is_empty() {
             m["receipts"] = node.receipts_json(r);
         }
-        let reactions = node.reactions_json(r, who);
-        if !reactions.is_empty() { m["reactions"] = json!(reactions); }
+        if reacted.contains(&r.env_id) {
+            let reactions = node.reactions_json(r, who);
+            if !reactions.is_empty() { m["reactions"] = json!(reactions); }
+        }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
             let text: String = q.text.unwrap_or_default().chars().take(280).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });

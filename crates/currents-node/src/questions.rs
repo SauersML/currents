@@ -70,19 +70,23 @@ fn asked(r: &Row, known: &HashSet<String>) -> Vec<String> {
 }
 
 impl Store {
-    /// Whether VIEWER can see an answer to Q.
-    fn answered(&self, q: &Question, viewer: &Caller) -> Result<bool> {
-        let text = |t: &str| Sql::Text(t.into());
-        let (asker, see) = (norm(&q.row.sender), visible_sql(viewer));
+    /// To which of ALL, by their place there, VIEWER can see an answer.
+    fn answered(&self, all: &[Question], viewer: &Caller) -> Result<HashSet<usize>> {
+        let asked: Vec<Value> = all.iter().map(|q| {
+            let by = norm(&q.row.sender);
+            json!({ "id": q.row.env_id, "in": q.row.thread, "ts": q.row.ts, "reader": format!(",{by},"), "by": by, "asked": q.asked })
+        }).collect();
+        let see = visible_sql(viewer);
+        let sql = format!("SELECT q.key FROM json_each(?) q WHERE EXISTS (SELECT 1 FROM messages WHERE reply_to = q.value->>'id' \
+                AND lower(sender) != q.value->>'by' AND kind IN ('mail', 'post') AND {see}) \
+            OR EXISTS (SELECT 1 FROM messages WHERE thread = q.value->>'in' AND ts > q.value->>'ts' AND reply_to IS NULL \
+                AND lower(sender) IN (SELECT value FROM json_each(q.value, '$.asked')) \
+                AND (mode != 'private' OR instr(readers, q.value->>'reader') > 0) AND kind IN ('mail', 'post') AND {see})");
+        let args = std::iter::once(Sql::Text(serde_json::to_string(&asked)?)).chain(viewer_params(viewer)).chain(viewer_params(viewer));
         let db = self.read();
-        let found = |which: &str, args: Vec<Sql>| -> Result<bool> {
-            let sql = format!("SELECT EXISTS (SELECT 1 FROM messages WHERE {which} AND kind IN ('mail', 'post') AND {see})");
-            Ok(db.prepare_cached(&sql)?.query_row(params_from_iter(args.into_iter().chain(viewer_params(viewer))), |r| r.get(0))?)
-        };
-        Ok(found("reply_to = ? AND lower(sender) != ?", vec![text(&q.row.env_id), text(&asker)])?
-            || found("thread = ? AND ts > ? AND reply_to IS NULL AND lower(sender) IN (SELECT value FROM json_each(?)) \
-                      AND (mode != 'private' OR instr(readers, ?) > 0)",
-                     vec![text(&q.row.thread), text(&q.row.ts), text(&serde_json::to_string(&q.asked)?), text(&format!(",{asker},"))])?)
+        let mut st = db.prepare_cached(&sql)?;
+        let out = st.query_map(params_from_iter(args), |r| r.get::<_, i64>(0).map(|i| i as usize))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
     }
 }
 
@@ -110,8 +114,11 @@ impl Node {
         for row in rows {
             let q = Question { asked: asked(&row, &known), row };
             let mine = if side == Side::Mine { !q.asked.is_empty() } else { q.asked.contains(&me) };
-            if mine && !self.store.answered(&q, who)? { out.push(q); }
+            if mine { out.push(q); }
         }
+        let answered = if out.is_empty() { HashSet::new() } else { self.store.answered(&out, who)? };
+        let mut at = 0..;
+        out.retain(|_| at.next().is_some_and(|i| !answered.contains(&i)));
         out.sort_by(|a, b| (&a.row.ts, a.row.id).cmp(&(&b.row.ts, b.row.id)));
         Ok(out)
     }
@@ -233,6 +240,27 @@ mod tests {
         assert_eq!(both(), (vec![], vec![]));
         assert_eq!(node.owed_line(&me).unwrap(), "");
         assert_eq!(node.questions_json(&me, Side::ToMe, None).unwrap(), json!({ "n": 0, "letters": [] }));
+    }
+
+    /// A page of letters, a current in its order, and the questions among them cost as many queries whether they are ten or fifty.
+    #[test]
+    fn more_letters_are_not_more_queries() {
+        let work = |n: i64| {
+            let (node, alice, ..) = crate::node::tests::setup();
+            let key = currents_core::keys::fmt_key(&alice.public());
+            let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
+            for i in 0..n { letter(&node, &format!("q{i}"), 60 - i, "mail", ("moss", "a.alice"), "When does it go?", None, &[&key]); }
+            let page = || node.store.thread_causal("t", &me, &Query { latest: Some(50), ..Default::default() }, MAX_TEXT).unwrap().0;
+            let rows = page();
+            assert_eq!(rows.iter().map(|r| r.env_id.clone()).collect::<Vec<_>>(), (0..n).map(|i| format!("q{i}")).collect::<Vec<_>>());
+            let shown = || messages_json(&node, &rows, &me);
+            assert_eq!(shown().len() as i64, n);
+            let asked = || node.questions(&me, Side::ToMe, None).unwrap().len();
+            assert_eq!(asked() as i64, n);
+            let count = &node.store.counts;
+            (count.of(page).0.statements, count.of(shown).0.statements, count.of(asked).0.statements)
+        };
+        assert_eq!(work(10), work(50));
     }
 
     /// `read` and `whoami` ask this each time. Every store's first row is a notice of its own node, with no date.

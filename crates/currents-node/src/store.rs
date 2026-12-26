@@ -1716,9 +1716,17 @@ impl Store {
         if q.latest.is_some() { window.reverse(); }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE) as usize;
         let name = format!(",{},", norm(&viewer.name));
-        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {SHOWN_IN} = ? AND {}", visible_sql(viewer)))?;
-        page(window.iter().filter_map(|&i| {
-            read.query_row(params![text_cap, nodes[i].0, thread, name, viewer.key, viewer.key], read_row).optional().transpose()
+        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id IN (SELECT value FROM json_each(?)) AND {SHOWN_IN} = ? AND {}", visible_sql(viewer)))?;
+        // Many with one query, and put back in this order.
+        let mut fetch = |some: &[usize]| -> rusqlite::Result<Vec<Row>> {
+            let ids = format!("[{}]", some.iter().map(|&i| nodes[i].0.to_string()).collect::<Vec<_>>().join(","));
+            let mut found = read.query_map(params![text_cap, ids, thread, name, viewer.key, viewer.key], read_row)?
+                .map(|r| r.map(|r| (r.id, r))).collect::<rusqlite::Result<HashMap<i64, Row>>>()?;
+            Ok(some.iter().filter_map(|&i| found.remove(&nodes[i].0)).collect())
+        };
+        page(window.chunks(limit.clamp(1, 50) + 1).flat_map(|some| match fetch(some) {
+            Ok(rows) => rows.into_iter().map(Ok).collect::<Vec<_>>(),
+            Err(e) => vec![Err(e)],
         }), limit, q.latest.is_some())
     }
 

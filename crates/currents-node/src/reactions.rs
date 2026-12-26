@@ -96,6 +96,15 @@ impl Store {
         Ok(())
     }
 
+    /// Which of these letters somebody reacted to.
+    pub(crate) fn with_reactions(&self, letters: &[Row]) -> Result<HashSet<String>> {
+        let ids = serde_json::to_string(&letters.iter().map(|r| &r.env_id).collect::<Vec<_>>())?;
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT DISTINCT of FROM reactions WHERE of IN (SELECT value FROM json_each(?))")?;
+        let out = st.query_map([ids], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
+    }
+
     fn reactions_to(&self, of: &str) -> Result<Vec<String>> {
         let db = self.read();
         let mut st = db.prepare_cached("SELECT env FROM reactions WHERE of = ? ORDER BY seq LIMIT ?")?;

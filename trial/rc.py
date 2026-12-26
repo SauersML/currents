@@ -11,7 +11,7 @@ class Enough(Exception): pass
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 if WIN and not REAL: raise SystemExit("on Windows only on GitHub's computers: there are no stand-ins for its task scheduler here")
 W = os.path.realpath(tempfile.mkdtemp(prefix="rc-")); bad = []; homes = []
-OLD, BEFORE = "v0.5.4", "v0.5.6"; nth = itertools.count()
+OLD, BEFORE = "v0.5.4", "v0.5.7"; nth = itertools.count()
 def check(what, ok, detail=""):
     print("%s %s%s" % ("PASS" if ok else "FAIL", what, "" if ok else "\n     " + str(detail)[-2500:].replace("\n", "\n     ")), flush=True)
     if not ok: bad.append(what)
@@ -158,7 +158,7 @@ def again(a):
         c.stop(); rc, out = c.install(TAG if SIGNED else None); left = [n for n in os.listdir(c.bin) if ".exe.old" in n]
         check("%s, no node running: an install leaves no old program behind" % c.name, rc == 0 and not left, (left, out))
 def since_056(a):
-    """What 0.5.7 brings to somebody who has 0.5.6, and to somebody who was removed."""
+    """Somebody who has the version before, and somebody who was removed."""
     global OLD
     print("== WITH " + BEFORE); was, OLD = OLD, BEFORE
     try:
@@ -188,14 +188,26 @@ def since_056(a):
         if WIN:   # every home here is of one Windows account, which has one entry for the start at login: alice's by now
             rc, out = g.cur("forget", "gus", "--yes"); check("currents forget while the login starts a node: refused, with the command that helps", rc != 0 and "currents autostart off" in out and "nothing was changed" in out, out)
             rc, out = g.cur("autostart", "off"); check("  that command works", rc == 0, out)
-        if WIN: time.sleep(60)   # 0.5.7 says nothing yet of a node that was stopped a moment ago
         rc, out = g.cur("forget", "gus"); check("currents forget gus: what would go", rc == 0 and "this would go: " in out, out); note(out)
+        check("  the node runs once more", g.start()); g.stop()   # and forget at once, called one time: Windows lets go of its files a little later
         rc, out = g.cur("forget", "gus", "--yes"); aside = [n for n in os.listdir(g.p(".currents", "node")) if n.startswith("unused-")]
         check("  with --yes, once: all of it is aside", rc == 0 and len(aside) == 1 and not os.path.exists(g.p(".currents", "node", "config.json"))
               and {"config.json", "members.json", "node.seed", "data"} <= set(os.listdir(g.p(".currents", "node", aside[0]))), (out, aside)); note(out)
         rc, out = g.cur("start", "juniper", "--no-relay", "--listen", g.udp, "--api", g.api); check("  a new node starts in its place", rc == 0 and g.running() == NEW, out)
         g.stop()
     finally: OLD = was
+def view(a):
+    """The page of `currents ui --post`: a file goes in, and nothing large without the link's key."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests"))
+    from current import ui_call
+    print("== THE PAGE"); rc, out = a.me("ui", "--post"); at = int(a.api.split(":")[1]); m = re.search(r"/ui#k=(\S+)", out)
+    if not check("alice: currents ui --post", rc == 0 and m, out): return
+    page = urllib.request.urlopen("http://%s/ui" % a.api, timeout=30).read().decode(); check("  the page is the new one", "--faint: #6e675b" in page and "\u00b7" not in page)
+    import base64
+    data = os.urandom(5 << 20); st, inner, j, _, _ = ui_call(at, m[1], "POST", "/ui/api/files", {"name": "map.png", "type": "image/png", "data": base64.urlsafe_b64encode(data).decode().rstrip("=")})
+    if not check("  it takes a file of 5 MB", (st, inner) == (200, 201) and j["file"]["size"] == len(data), (st, inner, str(j)[:300])): return
+    st, inner, k, _, _ = ui_call(at, m[1], "POST", "/ui/api/messages", {"current": "attic", "text": "a map", "files": [j["file"]["id"]], "open": True}); check("  and sends it with a letter", inner == 201, (inner, str(k)[:300]))
+    st = ui_call(at, m[1], "POST", "/ui/api/files", raw=os.urandom(5 << 20))[0]; check("  5 MB without the key are refused", st == 401, st)
 def side_by_side(*fs):
     with ThreadPoolExecutor(len(fs)) as pool: return [f.result() for f in [pool.submit(f) for f in fs]]
 def invite(c, name, *more):
@@ -231,7 +243,7 @@ def tail():
 try:
     NEW = TAG[1:] if SIGNED else subprocess.run([os.path.join(DIST, [f for f in os.listdir(DIST) if f.startswith("currents-node-") and (f.endswith("windows.exe") if WIN else f.endswith("macos") if MAC else f.endswith("linux")) and (("aarch64" in f) == (os.uname().machine in ("arm64", "aarch64")) if not WIN else True)][0]), "--version"], capture_output=True, text=True).stdout.split()[-1]
     if "-" in NEW: NEW = NEW.split("-")[0]
-    for OLD, names in () if SHORT else ((BEFORE, ("clover", "dill")), (OLD, ("carol", "dave"))):
+    for OLD, names in () if SHORT else ((BEFORE, ("clover", "dill")), ("v0.5.6", ("basil", "sorrel")), (OLD, ("carol", "dave"))):
         c, d = map(Computer, names)
         old = old_files()
         print("== UPDATE from " + OLD)
@@ -285,6 +297,7 @@ try:
         letters(a, b, "after the restart")
     again(a)
     since_056(a)
+    view(a)
     # There is no relay here, so biscuit and pickle reach each other only at the addresses they gave with --listen.
     # Two whom alice invited find each other and write directly.
     rc, out = a.me("current", "new", "tidepool", "--people-only"); check("a current for finding people", rc == 0, out)

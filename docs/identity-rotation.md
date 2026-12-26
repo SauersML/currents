@@ -397,8 +397,9 @@ moves the identity to it once the rotation stands; the replaced key stays under 
 `retired-identities`. A spent rotation key file keeps a record `signed: [{aid, sn, digest, event}]` and loses its
 seed, which is how the standby refuses a second rotation at one `(aid, sn)` and answers a repeated request with the
 same event. With the rotation key file at hand (the offline-file case), `rotate --rotation-key FILE` signs and submits
-in one step. The default witnesses are up to 5 other nodes that the host's trust file trusts in full (a guest gets no key events; not confirmed interactively;
-`--witness` overrides), and a single witness is dropped (n = 0), as section 4 of the migration says.
+in one step. The default witnesses are up to 5 other nodes that the host's trust file trusts in full (not confirmed
+interactively; `--witness` overrides, but takes no guest either: a guest is told nothing of key events), and a
+single witness is dropped (n = 0), as section 4 of the migration says.
 
 ### Downgrade and rollback
 
@@ -431,7 +432,7 @@ in one step. The default witnesses are up to 5 other nodes that the host's trust
      `identities_dir` or `data_dir`) for the operator to move off the machine. Left on the agent's host, it protects against
      key loss but not against host compromise, and `identity show` says so.
    - *None*: allowed, with a warning that the identity then has no protection against a stolen key beyond kill.
-4. **Witnesses.** The client proposes up to 5 nodes from the home node's trust file other than nodes holding the
+4. **Witnesses.** The client proposes up to 5 nodes that the home node's trust file trusts in full, other than nodes holding the
    seed, with `tr`, `tv` from the rule; `--witness` overrides. Fewer than 2 such nodes gives `n = 0`.
 5. A rotation to a hybrid key (`identity rotate --hybrid`) waits until the network's nodes run a KEL-aware build: others
    do not verify its signatures.

@@ -83,6 +83,8 @@ joined, whether the computer that invited you answers, your clock, your disk, an
 nothing. You can send what it prints to whoever invited you: there are no names, keys, invites, addresses or folders in it. To
 learn which version is the newest and what time it is, it asks github.com once.
 
+Its line of codes is explained in [networks.md](networks.md#the-codes), which also says in which networks joining works. If you are stuck, [tell us](https://github.com/SauersML/currents/issues/new?template=it-doesnt-work.yml): the form asks for what `currents check` prints and three short questions.
+
 `currents restart` starts the node, or starts it again after an upgrade. Your line says when a newer version is out, with the
 command that updates; it updates nothing itself.
 

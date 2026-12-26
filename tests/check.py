@@ -153,6 +153,10 @@ def main():
         printed.extend([out, js])
         rows = {r["what"]: r for r in json.loads(js)["checks"]}
         wrong = [w for w, r in rows.items() if r["state"] == "wrong"]
+        last = [line for line in out.splitlines() if line.startswith("code  ")]
+        codes = last[0].split()[3:] if len(last) == 1 else None
+        if codes != [r["code"] for r in json.loads(js)["checks"] if r["code"]] or any(rows[w]["state"] == "wrong" and not rows[w]["code"] for w in rows):
+            check("each fault has a code, and the line of codes has them all", False, out)
         if files(host) != before or rc != rc2 or rc != (1 if wrong else 0) or json.loads(js)["ok"] != (not wrong):
             check("check on %s changes nothing and ends with 0 or 1" % host, False, "%s %s %s\n%s" % (rc, rc2, sorted(set(files(host)) ^ set(before)), out))
         return rows, wrong, out

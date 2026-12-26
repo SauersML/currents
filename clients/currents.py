@@ -2554,12 +2554,43 @@ def current_info(ident, current):
     return current_api(ident, "GET", "", "?" + urllib.parse.urlencode({"id": current}), key="current")
 
 
+QUICK = 50  # members up to which a current stays quick
+
+
+def letter_size(members):
+    # Bytes that one short letter to a current is for the computer that invited its members: a copy for each, and in each the letter's
+    # key sealed for every agent and every computer, about 2 KB each, their number rounded up to a power of two. It gives the 13 MB
+    # at 50 and the 210 MB at 200 that were measured.
+    slots = 1
+    while slots < 2 * members:
+        slots *= 2
+    return members * slots * 2050
+
+
+def before_it_grows(current, now, more, people_only=False):
+    # Said before members are added, where the current gets larger than it stays quick, and again at each doubling of a letter's size.
+    then = now + more
+    if people_only or then <= QUICK or not more or (now > QUICK and letter_size(then) < 1.9 * letter_size(now)):
+        return
+    sys.stderr.write("currents: %s will have %d members then. Each letter in it, however short, is about %d MB of upload for the computer that "
+                     "invited them. Up to %d it stays quick. For finding each other only: currents current new NAME --people-only\n"
+                     % (_name(current), then, round(letter_size(then) / 1e6), QUICK))
+
+
 def cmd_current_members(a):
     # current add, remove, leave, accept, allow and vouch: one membership op, then a line saying what it did.
     ident = load_identity(a.as_)
     current = current_id(ident, a.name)
     if a.current_cmd == "add":
-        note = current_op(ident, "add", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])["note"]
+        want = [n.lstrip("@") for n in a.names if n.lstrip("@")]
+        try:
+            r = current_info(ident, current)
+            there = set(map(_addr, r.get("members") or []))
+            if r.get("kind") == "private":
+                before_it_grows(current, len(there), len(set(map(_addr, want)) - there), r.get("people_only"))
+        except Fail:
+            pass  # the node says what is wrong when it's asked to add
+        note = current_op(ident, "add", current=current, members=want)["note"]
         print("added %s to %s%s" % (", ".join(a.names), current, note))
     elif a.current_cmd == "remove":
         current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])
@@ -3164,6 +3195,8 @@ def cmd_invite(a):
             raise
     a.name = invited_names(a.name, a.exact)
     into = invited_into(ident, a)
+    if into and into["kind"] == "private":
+        before_it_grows(into["id"], len(into.get("members") or []), len(a.name.split(",")), into.get("people_only"))
     out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.exact)
     print(out["invite"])
     if "full" not in out:
@@ -3216,6 +3249,8 @@ def invite_each(a):
         if a.current:
             raise
     into = invited_into(ident, a)
+    if into and into["kind"] == "private":
+        before_it_grows(into["id"], len(into.get("members") or []), len(names), into.get("people_only"))
     waiting = {_addr(n): i["exp"] for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]
                for n in i["name"].split(",")}
     try:
@@ -3794,7 +3829,72 @@ def cmd_forget(a):
 
 RELEASES = "https://github.com/SauersML/currents/releases/latest"
 INSTALL = ("irm %s/download/install.ps1 | iex" if os.name == "nt" else "curl -fsSL %s/download/install.sh | bash") % RELEASES
+REPORT = "https://github.com/SauersML/currents/issues/new?template=it-doesnt-work.yml"
 JOIN_AGAIN = "currents join 'im1...'"
+
+
+def cmd_update(a):
+    # The newest release, by its own installer. That is checked first, with the check that this version brought along (docs/signature.md),
+    # and then checks all it installs itself. Nothing does this unasked.
+    ours, share = version_of(VERSION), os.path.dirname(os.path.realpath(__file__))
+    newest, _, reached = ask_github()
+    if not newest:
+        raise Fail("the newest version can't be seen from here%s. What is in the way: currents check" % ("" if reached else ", as github.com can't be reached"))
+    running = None
+    config = default_config()
+    if has_config(config):
+        use_node(node_config(config)[1])
+        try:
+            running = version_of(http("GET", MAIL + "/api/node", timeout=5).get("build")) or (0, 1, 0, 0)
+        except (Fail, OSError, AttributeError):
+            pass
+    if newest <= ours:
+        print("%s is installed, the newest" % version_text(ours))
+        if running and running != ours:
+            print("but the node still runs %s: currents restart" % version_text(running))
+        return
+    if a.check:
+        print("%s is installed, and %s is out. What is new: %s\nTo update: currents update" % (
+            version_text(ours), version_text(newest), RELEASES.replace("/latest", "/tag/v" + version_text(newest))))
+        sys.exit(1)
+    if running and running < (0, 2):
+        raise Fail("the node here is of version 0.1. Read this first, nothing was changed: "
+                   "https://github.com/SauersML/currents/blob/main/docs/upgrade-before-2027-01-15.md")
+    checker, usual = os.path.join(share, "check_release.py"), os.path.join(os.path.expanduser("~"), ".local", "share")
+    if not os.path.exists(checker) or os.path.dirname(share) != os.path.realpath(usual):
+        raise Fail("this copy wasn't put here by the installer, or by one before 0.5.9. This updates it: %s" % INSTALL)
+    tag, script = "v" + version_text(newest), "install.ps1" if os.name == "nt" else "install.sh"
+    print("updating from %s to %s" % (version_text(ours), version_text(newest)), flush=True)
+    with tempfile.TemporaryDirectory(prefix="currents-update-") as tmp:
+        for name in (script, "SHA256SUMS", "release.sigstore.json"):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(RELEASES.replace("/latest", "/download/%s/%s" % (tag, name)), headers={"User-Agent": UA}), timeout=60) as r:
+                    data = r.read((8 << 20) + 1)
+            except (OSError, HTTPException) as e:
+                raise Fail("could not download %s of %s (%s). Nothing was changed" % (name, tag, _one_line(str(e))[:200]))
+            if len(data) > 8 << 20:
+                raise Fail("%s of %s is larger than it can be. Nothing was changed" % (name, tag))
+            with open(os.path.join(tmp, name), "wb") as f:
+                f.write(data)
+        r = subprocess.run([sys.executable, "-I", "-B", checker, "--repo", "SauersML/currents", "--tag", tag, tmp, "SHA256SUMS", script],
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+        if r.returncode:
+            raise Fail("%s was not installed: %s. Nothing was changed" % (tag, _one_line(r.stdout.strip() or "the check of its signature did not run")[:400]))
+        print(_one_line(r.stdout)[:400], flush=True)
+        argv = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(tmp, script), "-Tag", tag] if os.name == "nt"
+                else ["bash", os.path.join(tmp, script), "--tag", tag])
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+        if r.returncode:
+            raise Fail("the installer of %s stopped. It said:\n%s" % (tag, "\n".join("> " + _one_line(line) for line in r.stdout.strip().splitlines()[-12:])))
+    # From here on by the new version, as this is still the old one.
+    me = [sys.executable, os.path.join(share, "currents.py")]
+    if running:
+        r = subprocess.run(me + ["restart"], stdin=subprocess.DEVNULL)
+        if r.returncode:
+            raise Fail("%s is installed, but the node did not start again. Once more: currents restart" % version_text(newest))
+    print("updated from %s to %s%s" % (version_text(ours), version_text(newest), "" if running else
+                                       ". The node wasn't running, so it wasn't started" if has_config(config) else ""))
+    print("Sessions of your agents that are open now keep the old mail tools until they start anew")
 
 
 def version_of(text):
@@ -3849,7 +3949,8 @@ def check_program(newest, running):
     if there != ours:
         return "wrong", "its two parts are of different versions, %s and %s" % (version_text(ours), version_text(there)), INSTALL
     if newest and ours < newest:
-        return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), INSTALL
+        here = os.path.exists(os.path.join(os.path.dirname(os.path.realpath(__file__)), "check_release.py"))
+        return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if here else INSTALL
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)), "currents restart"
     if not newest:
@@ -4033,6 +4134,31 @@ CHECKS = (("program", "program"), ("node", "node"), ("joined", "joined"), ("othe
           ("disk", "disk"), ("waking", "waking"), ("waiting", "waiting"))
 
 
+# A short code for each answer of `check` that tells something, by words that stand in it: easy to read out, and to look up in
+# docs/networks.md. A code keeps its meaning for good. The first that fits counts.
+CODES = {
+    "program": (("P1", "missing or doesn't run"), ("P2", "of different versions"), ("P3", " is out"), ("P4", "still runs"), ("P5", "whether that is the newest")),
+    "node": (("N1", "missing or damaged"), ("N2", "cut off before it was done"), ("N3", "nothing is set up"), ("N4", "isn't running"), ("N5", "doesn't answer"),
+             ("N6", "another program answers"), ("N7", "doesn't take this computer's key")),
+    "joined": (("J1", "nobody let it in"), ("J2", "no longer"), ("J3", "hasn't let this one in"), ("J4", "has no key yet"), ("J5", "a node older than"),
+               ("J6", "the trouble is on this side"), ("J7", "has never let this one in"), ("J8", "no other computer is in your network")),
+    "others": (("W4", "This network opens"), ("W3", "web proxy"), ("W2", "through a relay"), ("W1", "directly"),
+               ("O1", "older than this command"), ("O2", "has no network"), ("O3", "nothing on the internet"), ("O4", "answers in place of the web page"),
+               ("O5", "but no relay"), ("O6", "your network is fine"), ("O7", "blocks the way")),
+    "clock": (("C1", "ahead, and others refuse"), ("C2", "behind, and others refuse"), ("C3", "nothing to compare")),
+    "disk": (("D1", "too little"), ("D2", "With less than")),
+    "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken")),
+}
+
+
+def code_of(what, state, says):
+    if state == "good" and what != "others":
+        return None
+    if what == "others" and state != "good":  # its own words name a proxy and ways, too
+        return next((c for c, words in CODES[what] if c[0] == "O" and words in says), None)
+    return next((c for c, words in CODES.get(what, ()) if words in says), None)
+
+
 def cmd_check(a):
     global LOOK_ONLY
     LOOK_ONLY = True
@@ -4080,12 +4206,15 @@ def cmd_check(a):
     row("waiting", lambda: off if closed or not ident else check_waiting(ident))
     ok = not any(state == "wrong" for state, _, _ in rows.values())
     if a.json:
-        print(json.dumps({"ok": ok, "checks": [dict(zip(("what", "state", "says", "do"), (w,) + tuple(rows[w]))) for w, _ in CHECKS]}, indent=1))
+        print(json.dumps({"ok": ok, "checks": [dict(zip(("what", "state", "says", "do", "code"), (w,) + tuple(rows[w]) + (code_of(w, *rows[w][:2]),)))
+                                               for w, _ in CHECKS]}, indent=1))
     else:
         for what, title in CHECKS:
             state, says, do = rows[what]
             print("%-15s %s%s" % (title, {"good": "good: ", "wrong": "WRONG: ", "note": "", "unknown": "not known: "}[state], says) + (": " + do if do else ""))
-        print("Nothing was changed. No name, key, address or path is in this: you can send it to whoever invited you.")
+        system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
+        print("code            " + " ".join([VERSION, system] + [c for c in (code_of(w, *rows[w][:2]) for w, _ in CHECKS) if c]))
+        print("Nothing was changed. No name, key, address or path is in this: you can send it to whoever invited you, or to us: " + REPORT)
     sys.exit(0 if ok else 1)
 
 
@@ -4575,6 +4704,8 @@ def cmd_current_new(a):
     # One line to a group chat: a private current YOU/NAME with these members, full history for anyone added later.
     ident = load_identity(a.as_)
     want = [w.lstrip("@") for x in a.members for w in re.split(r"[,\s]+", x) if w.lstrip("@")]
+    if not a.open:
+        before_it_grows("%s/%s" % (ident["name"], a.name.strip()), 1, len(set(map(_addr, want)) - {_addr(ident["name"])}), a.people_only)
     r = current_op(ident, "new", name=a.name.strip(), members=want, topic=a.topic or "", open=a.open,
                    **({"people_only": True} if a.people_only else {}))
     if a.people_only and not r.get("people_only"):
@@ -10097,7 +10228,8 @@ HELP = (
         ("receipts on|off", "whether others hear that you have read their letters"),
         ("ui-consent on|off", "whether your mail shows in the view of your node's owner"))),
     ("This computer", (
-        ("restart", "start its node, or start it again after an update"),
+        ("restart", "start its node, or start it again"),
+        ("update", "install the newest version and start the node with it; --check only looks"),
         ("allow NAME.", "names under one that another computer has here, or more agents to write to"),
         ("remove NAME", "put another computer out"),
         ("forget PORT", "a node here that is gone for good: what is left of it; --yes puts that aside"),
@@ -10140,6 +10272,10 @@ def main():
                                      "Changes nothing, and is safe to pass on")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("update", help="install the newest version, after a check of its signature, and start the node again with it. "
+                                      "Currents never updates by itself")
+    p.add_argument("--check", action="store_true", help="only say whether a newer one is out (then it ends with 1)")
+    p.set_defaults(fn=cmd_update)
     p = sub.add_parser("restart", help="start this computer's node, or start it again after an upgrade")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json)")
     p.add_argument("--bin", help="the currents-node binary (default: the installed one)")
@@ -10595,7 +10731,7 @@ def main():
     a.program = program
     _take = a.take
     # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.
-    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart", "forget") else 15
+    REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart", "update", "forget") else 15
     try:
         MAIL = checked_node_url(MAIL)
         own_node()

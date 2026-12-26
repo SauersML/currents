@@ -46,6 +46,95 @@ SKEW = 5 * 60_000   # a clock this much ahead dates letters into the future: the
 
 # ---- the story: made from the seed alone, and all there is to know to play it again ----
 
+def talk(r, everybody, who, to, midst=True):
+    """A live connection, as a step: who opens it to whom, what flows, and what happens in the middle of it."""
+    way = r.choice(("to", "to", "from", "with", "with", "hold", "again"))
+    what = r.choice((None, "kill a", "kill b", "sleep a", "sleep b", "node a", "node b", "node down b", "cut", "long cut", "close a", "close b", "block", "put out")) if midst else None
+    if way == "again" and what in ("kill a", "kill b", "block", "put out", "close a", "close b"):
+        what = r.choice(("node a", "node b", "long cut"))
+    if way == "hold" and what in ("kill a", "kill b"):
+        what = r.choice((None, "node a", "node b"))
+    strangers = [n for n in everybody if n not in (who, to)]
+    return dict(do="live", who=who, to=to, way=way, flow="paced" if what in ("block", "put out") else r.choice(("paced", "burst", "burst")), size=r.choice((1, 3000, 40_000)),
+                midst=what, after=r.choice((.1, .7, 2)), long=r.random() < .3, stranger=r.choice(strangers) if strangers and r.random() < .5 else None, twice=r.random() < .3)
+
+
+def invent_live(seed, old=()):
+    """A world of live connections: several at once, with a letter now and then."""
+    r = random.Random(seed)
+    n = r.randint(2, 4)
+    names = r.sample(NAMES, len(NAMES))
+    hosts = [{"name": names[2 * i], "agents": names[2 * i:2 * i + r.choice((1, 2))], "sessions": [], "by": None if i == 0 else 0, "full": i > 0 and r.random() < .6,
+              "version": r.choice(old) if old and r.random() < .3 else None} for i in range(n)]
+    everybody, steps = [a for h in hosts for a in h["agents"]], []
+    pairs = [(a, b) for i, h in enumerate(hosts) for j, o in enumerate(hosts) if j != i for a in h["agents"] for b in o["agents"]
+             if (h["full"] or i == 0 or b == hosts[0]["name"]) and (o["full"] or j == 0 or a == hosts[0]["name"])] + [(h["agents"][0], h["agents"][1]) for h in hosts if len(h["agents"]) > 1]
+    rounds = r.randint(3, 5)
+    for now in range(1, rounds + 1):
+        for _ in range(r.randint(1, 3)):
+            who, to = r.choice(pairs)
+            t = talk(r, everybody, who, to)
+            while t["midst"] in ("block", "put out") and now < rounds:  # nothing comes after these
+                t = talk(r, everybody, who, to)
+            steps.append(dict(t, round=now))
+        if r.random() < .4:
+            who, to = r.choice(pairs)
+            steps.append(dict(do="write", who=who, to=[to], via="api", file=False, open=False, thread=None, secret=False, ask=False, round=now))
+    return {"seed": seed, "hosts": hosts, "steps": [dict(s, id=i + 1) for i, s in enumerate(steps)], "wakers": []}
+
+
+def invent_circle(seed):
+    """A world of currents whose members come and go, by the hands of people whose clocks are up to ten minutes apart."""
+    r = random.Random(seed)
+    n = r.randint(3, 5)
+    names = r.sample(NAMES, len(NAMES))
+    hosts = [{"name": names[2 * i], "agents": names[2 * i:2 * i + r.choice((1, 1, 2))], "sessions": [], "by": None if i == 0 else 0, "full": i > 0 and r.random() < .8, "version": None} for i in range(n)]
+    everybody, steps = [a for h in hosts for a in h["agents"]], []
+
+    def step(do, **more):
+        steps.append({"id": len(steps) + 1, "round": now, "do": do, **more})
+        return steps[-1]["id"]
+    now = 1
+    made = []
+    for k in range(r.choice((1, 1, 2))):
+        who = r.choice(everybody)
+        rest = [a for a in everybody if a != who]
+        made.append((step("new", who=who, name="circle%d" % k, members=r.sample(rest, r.randint(1, len(rest))), via="api", open=False), who))
+    for i in range(n):
+        step("clock", host=i, last=None, ms=r.randint(-290_000, 290_000))
+    now = 2
+    step("calm")
+    for now in range(3, r.randint(9, 16)):
+        if r.random() < .25 and steps[-1]["do"] != "calm":
+            step("calm")
+            continue
+        for _ in range(r.randint(1, 4)):
+            which, creator = r.choice(made)
+            do, who, name = r.choice(("out", "out", "add", "add", "add", "leave", "post", "accept")), r.choice(everybody), r.choice(everybody)
+            if do == "out":
+                step(do, who=creator, current=which, names=[r.choice([a for a in everybody if a != creator])], via=r.choice(("api", "command")))
+            elif do == "add":
+                step(do, who=r.choice((creator, who)), current=which, names=[name], via=r.choice(("api", "command")))
+            elif do == "post":
+                step(do, who=who, current=which, via="api", call=None, file=False)
+            elif do == "leave" and who != creator or do == "accept":
+                step(do, who=who, current=which, via="api")
+        what, h = r.choice((None, "cut", "cut", "cut", "stop", "kill", "clock")), r.randrange(n)
+        if what == "cut":
+            step(what, host=h, other=r.choice([i for i in range(n) if i != h]), last=r.randint(1, 4))
+        elif what == "clock":
+            step(what, host=h, last=None, ms=r.randint(-290_000, 290_000))
+        elif what:
+            step(what, host=h, last=r.randint(0, 2), after=r.random())
+    return {"seed": seed, "hosts": hosts, "steps": steps, "wakers": [], "circle": True}
+
+
+def world(seed, kind, big, old):
+    if kind == "all":
+        kind = ("life", "life", "circle", "life", "live")[seed % 5]
+    return invent_live(seed, old) if kind == "live" else invent_circle(seed) if kind == "circle" else invent(seed, big, old)
+
+
 def invent(seed, big=False, old=()):
     r = random.Random(seed)
     n = r.randint(3, 8) if big else r.choice((2, 3, 3, 4))
@@ -78,7 +167,7 @@ def invent(seed, big=False, old=()):
             who, via = r.choice(everybody), r.choice(("api", "api", "command"))
             do = r.choices(["write", "answer", "react", "new", "post", "add", "out", "leave", "accept", "look", "rule", "never", "guard",
                             "receipts", "live", "put out", "invite", "allow"],
-                           [30, 12, 8, 6 if currents else 14, 16, 5, 5, 2, 3, 16, 6, 2, 2, 2, 2, 1.5, 3, 2])[0]
+                           [30, 12, 8, 6 if currents else 14, 16, 5, 5, 2, 3, 16, 6, 2, 2, 2, 9, 1.5, 3, 2])[0]
             if do in ("answer", "react") and not letters or do in ("post", "add", "out", "leave", "accept", "never") and not currents:
                 do = r.choice(("write", "write", "new"))
             if do == "write":
@@ -115,7 +204,7 @@ def invent(seed, big=False, old=()):
             elif do == "receipts":
                 step(do, who=who, on=r.random() < .4)
             elif do == "live":
-                step(do, who=who, to=others(who, 1)[0], size=r.choice((10, 70_000, 900_000)))
+                step(**talk(r, everybody, who, others(who, 1)[0], midst=r.random() < .3))
             elif do in ("put out", "invite", "allow") and n > 1:
                 guest = r.randrange(1, n)
                 gone = [s for s in steps if s["do"] == "put out"]
@@ -164,7 +253,8 @@ def in_words(s, story):
            "leave": lambda: "%s leaves %s" % (s["who"], of), "accept": lambda: "%s accepts %s" % (s["who"], of), "never": lambda: "%s sets %s to %s" % (s["who"], of, s["mode"]),
            "look": lambda: "%s runs: %s" % (s["who"], " ".join(LOOKS[s["way"]])), "rule": lambda: "%s: %s %s%s" % (s["who"], s["rule"], "--computer " if s["computer"] else "", s["name"]),
            "guard": lambda: "%s %s a guard" % (s["who"], "sets" if s["on"] else "ends"), "receipts": lambda: "%s turns read receipts %s" % (s["who"], "on" if s["on"] else "off"),
-           "live": lambda: "%s sends %s %d bytes live" % (s["who"], s["to"], s["size"]), "put out": lambda: "%s is put out by whoever invited it" % host(s["guest"]),
+           "live": lambda: "%s opens %s a live connection (%s), %s%s%s%s%s" % (s["who"], s["to"], s["way"], s["flow"], " of %d kB" % (s["size"] // 10) if s["flow"] == "burst" else ", long" if s["long"] else "",
+                                                     "; %s tries to join" % s["stranger"] if s["stranger"] else "", "; joined twice at once" if s["twice"] else "", "; in the middle: " + s["midst"] if s["midst"] else ""), "put out": lambda: "%s is put out by whoever invited it" % host(s["guest"]),
            "invite": lambda: "%s is invited again" % host(s["guest"]), "allow": lambda: "%s may write to %s" % (host(s["guest"]), s["to"]),
            "cut": lambda: "nothing gets from %s to %s or back%s" % (host(s["host"]), host(s["other"]), last), "slow": lambda: "between %s and %s a third is lost%s" % (host(s["host"]), host(s["other"]), last),
            "double": lambda: "between %s and %s everything comes twice%s" % (host(s["host"]), host(s["other"]), last), "calm": lambda: "all is well for a while, and everything arrives",
@@ -216,7 +306,8 @@ class Host:
         self.mail, self.home = os.path.join(self.dir, "mail"), os.path.join(self.dir, "home")
         self.config = os.path.join(self.mail, "node", "config.json")
         self.api, self.udp = world.tn.free_port(), world.tn.free_port(socket.SOCK_DGRAM)
-        self.power, self.pid, self.proc, self.ways, self.ms, self.key = threading.RLock(), 0, None, {}, 0, None
+        self.power, self.pid, self.proc, self.ways, self.key = threading.RLock(), 0, None, {}, None
+        self.ms = self.skew = 0  # how far its clock is from this computer's, and from the right time in the story
         self.began, self.rss, self.joined, self.off = None, [], i == 0, set()
         for d in (self.home, os.path.join(self.dir, "bin"), os.path.join(self.dir, "claude")):
             os.makedirs(d)
@@ -256,6 +347,11 @@ class Host:
         with open(new, "w") as f:
             f.write(text)
         os.replace(new, self.file(name))
+
+    def set_clock(self, skew=None):
+        self.skew = self.skew if skew is None else skew
+        self.ms = self.world.drift + self.skew
+        self.write("clock", str(self.ms))
 
     def set_ways(self):
         self.write("net", "".join("%d %s\n" % (self.world.hosts[i].udp, w) for i, w in self.ways.items()))
@@ -344,6 +440,7 @@ class World:
         self.reactions, self.seen, self.calms, self.guards, self.quiet, self.links = {}, [], [], [], [], []
         self.round, self.plant, self.wakes, self.shaken = 0, story.get("plant"), {}, []
         self.began, self.missing_agents = time.time(), set()
+        self.drift, self.circle, self.talks, self.net_lock = 0, bool(story.get("circle") and story.get("clocks")), [], threading.Lock()
 
     def say(self, line):
         with self.lock:
@@ -478,7 +575,7 @@ class World:
                 for f in [pool.submit(self.step, s, r.random() * .4) for s in mine]:
                     f.result()
             for s in mine:
-                if s.get("last") is not None:
+                if s.get("last") is not None and s["do"] != "live":
                     ends.setdefault(self.round + s["last"], []).append(s)
             over = ends.pop(self.round, []) if not any(s["do"] == "calm" for s in mine) else []
             self.each(over, self.over)
@@ -510,7 +607,7 @@ class World:
 
     def letter(self, s, who, to, text, **more):
         h = self.home[who]
-        l = {"id": s["id"], "who": who, "to": set(to), "text": text, "host": h.i, "round": self.round, "start": time.time(), "ms": h.ms, "out": "unknown",
+        l = {"id": s["id"], "who": who, "to": set(to), "text": text, "host": h.i, "round": self.round, "start": time.time(), "ms": h.skew, "out": "unknown",
              "reaches": None, "env": None, "current": None, "open": False, "file": None, "thread": None, "of": None, "waits": False, **more}
         self.letters[s["id"]] = l
         return l
@@ -662,12 +759,12 @@ class World:
             st, r = self.api(who, "POST", "/api/reactions", {"id": m["id"], "text": word})
             ok = "yes" if st in (200, 201) else "unknown"
             self.say("  %s: %s" % (who, st if ok == "yes" else r))
-        self.reactions.setdefault((l["id"], who), []).append({"word": s["word"], "out": ok, "round": self.round, "end": time.time(), "ms": self.home[who].ms})
+        self.reactions.setdefault((l["id"], who), []).append({"word": s["word"], "out": ok, "round": self.round, "end": time.time(), "ms": self.home[who].skew})
 
     # currents
     def event(self, current, kind, names, out, by):
         for n in names:
-            self.member.setdefault(current, []).append({"kind": kind, "name": n, "out": out, "round": self.round, "host": self.home[by].i, "t": time.time()})
+            self.member.setdefault(current, []).append({"kind": kind, "name": n, "out": out, "round": self.round, "host": self.home[by].i, "by": by, "t": time.time()})
 
     def op(self, s, who, op, **body):
         st, r = self.api(who, "POST", "/api/current-ops", dict(op=op, **body), timeout=60)
@@ -767,31 +864,31 @@ class World:
             self.command(s["who"], "receipts", "on" if s["on"] else "off")
 
     def do_live(self, s):
-        if not self.usable(s["who"]) or not self.usable(s["to"]):
-            return
-        data = random.Random(s["id"]).randbytes(s["size"])
-        name, got = "talk%d" % s["id"], {}
+        if self.usable(s["who"]) and self.usable(s["to"]):
+            self.talks.append(Talk(self, s))
+            self.talks[-1].play()
 
-        def end(who, args, given):
-            h = self.home[who]
-            p = subprocess.Popen([sys.executable, h.script(), "--as", who, "live", *args], env=h.env(), cwd=h.home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            try:
-                out, err = p.communicate(given, timeout=20)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                out, err = p.communicate()
-            if b"Traceback (most" in err:
-                self.fall("a traceback", "%s: live %s\n%s" % (who, " ".join(args), err.decode(errors="replace")[-900:]))
-            got[who] = (p.returncode, out)
-        a = threading.Thread(target=end, args=(s["who"], ("open", name, "--to", s["to"]), data))
-        a.start()
-        time.sleep(1.5)
-        end(s["to"], ("join", "%s/%s" % (s["who"], name)), b"")
-        a.join()
-        (ra, _), (rb, out) = got[s["who"]], got[s["to"]]
-        self.say("  live: %s sent %d (exit %s), %s got %d (exit %s)" % (s["who"], len(data), ra, s["to"], len(out), rb))
-        if out != data[:len(out)] or rb == 0 and out != data:
-            self.fall("live bytes", "%s to %s: %d of %d bytes, exit %s, and not the same" % (s["who"], s["to"], len(out), len(data), rb))
+    def judge_live(self):
+        # When all is over nothing of a live connection is left, and nobody else ever had a line of it.
+        if self.plant == "live left":
+            who = self.hosts[0].name
+            End(self, who, "open", "left", "--with", next(n for n in self.home if n != who)).says("is open")
+        for n in [n for n in self.home if self.usable(n)] if self.talks else []:
+            rows = lambda: (self.api(n, "GET", "/api/live")[1].get("connections"))  # noqa: E731,B023
+            ok, _ = self.tn.wait_for(lambda: not rows(), timeout=15)  # noqa: B023
+            if not ok:
+                self.fall("a live connection stays", "%s: %s" % (n, json.dumps(rows())[:400]))
+            if any(re.search(r"\blv\d+[ab] ", m["text"]) for m in self.boxes.get(n) or []):
+                self.fall("live words elsewhere", "in the mailbox of %s" % n)
+        for h in self.hosts if self.talks else []:
+            for folder, _, files in os.walk(h.mail):
+                for f in files:
+                    try:
+                        with open(os.path.join(folder, f), "rb") as x:
+                            if re.search(rb"\blv\d+[ab] \d+ ", x.read()):
+                                self.fall("live words elsewhere", "%s's computer has some in %s" % (h.name, f))
+                    except OSError:
+                        pass
 
     # who lets whom in
     def link(self, h, kind, out):
@@ -845,8 +942,7 @@ class World:
         h = self.hosts[s["host"]]
         if h.version is None and self.story.get("clocks"):
             self.moves.append({"host": h.i, "kind": "clock", "round": self.round, "ms": s["ms"]})
-            h.ms = s["ms"]
-            h.write("clock", str(s["ms"]))
+            h.set_clock(s["ms"])
 
     def do_cut(self, s):
         if self.shim:
@@ -923,8 +1019,7 @@ class World:
             self.shake(h.i, 10)
             self.started(h)
         elif d == "clock":
-            h.ms = 0
-            h.write("clock", "0")
+            h.set_clock(0)
         elif d in ("cut", "slow", "double"):
             o = self.hosts[s["other"]]
             h.ways.pop(o.i, None)
@@ -939,19 +1034,22 @@ class World:
         elif d == "backup":
             self.put_back(s)
 
-    def heal(self):
-        # All connected, with the right time and room on the disk. What a backup saved stays saved.
+    def heal(self, calm=False):
+        # All connected, with the right time and room on the disk. What a backup saved stays saved. In a circle ten minutes
+        # go by, so that what was written by a clock ahead is of the past for all; until the end the clocks stay apart.
+        if self.circle:
+            self.drift += 610_000
         for h in self.hosts:
-            h.ways, h.ms = {}, 0
+            h.ways = {}
             h.set_ways()
-            h.write("clock", "0")
+            h.set_clock(None if calm and self.circle else 0)
             if os.path.exists(h.file("full")):
                 os.unlink(h.file("full"))
             h.poke(signal.SIGCONT)
         self.each(self.hosts, lambda h: h.joined and self.started(h))
 
     def do_calm(self, s):
-        self.heal()
+        self.heal(calm=True)
         until, open_ = time.time() + 25, None
         while time.time() < until:
             open_ = self.not_there() or self.views_differ()
@@ -972,6 +1070,38 @@ class World:
                         views[n] = m
             if len({json.dumps(v) for v in views.values()}) > 1:
                 return "%s: %s" % (c["id"], views)
+
+    def members_differ(self):
+        """What is wrong with the members of the currents when all are connected: every node of a member names the same, and
+        whoever was surely added or removed last is in or out."""
+        out = []
+        for c in self.currents_made.values():
+            events = self.member.get(c["id"], [])
+            views = {}
+            for n in {e["name"] for e in events if self.usable(e["name"])}:
+                st, r = self.api(n, "GET", "/api/current?" + urllib.parse.urlencode({"id": c["id"]}))
+                m = sorted(self.im._addr(x) for x in r["current"].get("members") or []) if st == 200 else []
+                views[n] = m if n in m and (st != 200 or r["current"].get("kind") != "open" or c["open"]) else None
+            if self.plant == "members" and c["who"] in views and views[c["who"]]:
+                views[c["who"]] = views[c["who"]][1:]
+            loose = {n for n in views if any(k.get("host") in (self.home[n].i, self.hosts[self.home[n].i].by) and k.get("kind") == "out" for k in self.links) or self.restored(self.home[n].i, 0) or self.old_once(n)}
+            said = {n: v for n, v in views.items() if v is not None and n not in loose}
+            if len({json.dumps(v) for v in said.values()}) > 1:
+                out.append(("the members differ", "%s: %s" % (c["id"], "; ".join("%s names %s" % (n, ", ".join(v)) for n, v in sorted(said.items())))))
+                continue
+            if not self.circle or not said:
+                continue
+            listed = next(iter(said.values()))
+            for n in listed:
+                if n in views and views[n] is None and (self.home[n].full_peer or self.home[n].by is None):
+                    out.append(("a member doesn't know it", "%s: %s is one for %s" % (c["id"], n, ", ".join(sorted(said)))))
+            for n in sorted(views):
+                last = events and max((e for e in events if e["name"] == n), key=lambda e: e["t"])
+                sure = last["out"] == "yes" and last["by"] == c["who"] and not any(e["name"] == c["who"] and e["kind"] == "out" for e in events) and all(
+                    e is last or e["out"] == "no" or any(e["round"] < k < last["round"] for k in self.calms) for e in events if e["name"] == n)
+                if sure and (n in listed) != (last["kind"] == "add"):
+                    out.append(("the members are wrong", "%s: %s was %s last by %s, and is %s for %s" % (c["id"], n, "added" if last["kind"] == "add" else "taken out", last["by"], "in" if n in listed else "out", ", ".join(sorted(said)))))
+        return out
 
     # ---- the truth: who must have a letter, who may, who must not
     def restored(self, host, t):
@@ -1077,7 +1207,7 @@ class World:
     def judge(self, patience):
         t, late = time.time(), None
         while time.time() - t < patience:
-            late = self.not_there() or self.not_told() or self.not_woken()
+            late = self.not_there() or self.not_told() or self.not_woken() or self.members_differ()
             if not late:
                 break
             time.sleep(1)
@@ -1105,8 +1235,11 @@ class World:
                     self.fall("a letter came twice", "#%d of %s is there %d times for %s" % (l["id"], l["who"], len(ms), n))
                 if self.rights(l, n) == "not":
                     self.fall("said no, and it went out" if l["out"] == "no" else "one too many reads it", "#%d of %s: %s has it (%s)" % (l["id"], l["who"], n, l["out"]))
+        for kind, says in self.members_differ():
+            self.fall(kind, says)
         self.judge_order()
         self.judge_words()
+        self.judge_live()
         self.judge_files()
         for w in self.wakes.values():
             w.judge()
@@ -1211,7 +1344,7 @@ class World:
 
     def fetch(self, who, id_):
         h = self.home[who]
-        OFF.ms = 0
+        OFF.ms = h.ms if h.version is None else 0
         try:
             with open(os.path.join(h.mail, "identities", who + ".json")) as f:
                 ident = json.load(f)
@@ -1300,6 +1433,406 @@ class World:
         for h in self.hosts:
             h.poke(signal.SIGCONT)
             h.poke(signal.SIGKILL)
+
+
+PEER = """import sys, threading, time, os
+tag, log, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+run = "%s-%d" % (os.environ["CURRENTS_WITH"], time.time() * 1000)
+def hear():
+    with open(log, "a", buffering=1) as f:
+        f.write("RUN\\n")
+        for line in sys.stdin:
+            f.write(line)
+        f.write("OVER\\n")
+threading.Thread(target=hear, daemon=True).start()
+try:
+    for i in range(1, n):
+        print("%s %d %s" % (tag, i, run), flush=True)
+        time.sleep(.05)
+except OSError:
+    pass
+"""
+
+
+class End:
+    """One end of a live connection: the command, what goes in (GIVEN writes it), what came out, and what it said."""
+
+    def __init__(self, world, who, *words, given=None):
+        self.world, self.who, self.words, self.h = world, who, words, world.home[who]
+        self.out, self.said, self.put, self.whole, self.killed, self.t = bytearray(), [], bytearray(), False, False, None
+        argv = [self.h.script(), *(["--take"] if who in world.story["wakers"] else []), "--as", who, "live", *words]
+        if self.h.ms and self.h.version is None:
+            argv = [os.path.abspath(__file__), "--at", str(self.h.ms)] + argv
+        self.p = subprocess.Popen([sys.executable, *argv], env=self.h.env(), cwd=self.h.home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        self.threads = [threading.Thread(target=f, daemon=True) for f in (self.hear, self.listen, self.wait)]
+        for t in self.threads:
+            t.start()
+        if given:
+            threading.Thread(target=self.give, args=(given,), daemon=True).start()
+
+    def hear(self):
+        while True:
+            data = os.read(self.p.stdout.fileno(), 65536)
+            if not data:
+                return
+            self.out += data
+
+    def listen(self):
+        for line in self.p.stderr:
+            self.said.append(line.decode(errors="replace").rstrip())
+
+    def wait(self):
+        self.p.wait()
+        self.t = time.time()
+
+    def give(self, given):
+        try:
+            for data in given:
+                while data:
+                    k = os.write(self.p.stdin.fileno(), data)
+                    self.put += data[:k]
+                    data = data[k:]
+            self.p.stdin.close()
+            self.whole = True
+        except (OSError, ValueError):
+            pass
+
+    def says(self, word, secs=30):
+        until = time.time() + secs
+        while time.time() < until:
+            if any(word in x for x in list(self.said)):
+                return True
+            if self.t:
+                time.sleep(.2)
+                return any(word in x for x in list(self.said))
+            time.sleep(.02)
+        return False
+
+    def ended(self, secs):
+        until = time.time() + secs
+        while not self.t and time.time() < until:
+            time.sleep(.05)
+        if self.t:
+            for t in self.threads[:2]:
+                t.join(5)
+            if any("Traceback (most" in x for x in self.said):
+                self.world.fall("a traceback", "%s: live %s\n%s" % (self.who, " ".join(self.words), "\n".join(self.said)[-900:]))
+        return bool(self.t)
+
+    def kill(self):
+        self.killed = True
+        self.p.kill()
+
+
+class Talk:
+    """A live connection of the story, played and judged: each line at the other end once and in order, or both ends told
+    that it broke; nobody else gets in; no end waits for ever."""
+
+    def __init__(self, world, s):
+        self.world, self.s, self.a, self.b = world, s, s["who"], s["to"]
+        self.name, self.id = "talk%d" % s["id"], "%s/talk%d" % (s["who"], s["id"])
+        self.stopped = None
+
+    def fall(self, kind, says):
+        self.world.fall(kind, "#%d, %s and %s (%s): %s" % (self.s["id"], self.a, self.b, self.s["way"], says))
+
+    def lines(self, side):
+        # What goes in at SIDE: numbered lines, as fast as they are taken or some twenty in a second.
+        s, pad = self.s, "." * 80
+        if s["flow"] == "burst":
+            for i in range(0, s["size"], 500):
+                yield "".join("lv%d%s %d %s\n" % (s["id"], side, j, pad) for j in range(i, min(i + 500, s["size"]))).encode()
+        else:
+            for i in range(500 if s["midst"] in ("block", "put out") else 400 if s["long"] else 60):
+                yield ("lv%d%s %d %.2f\n" % (s["id"], side, i, time.time())).encode()
+                time.sleep(.05)
+
+    def calm(self, since):
+        # Whether nothing happened to either computer since then, and the two may surely talk.
+        w, a, b = self.world, self.world.home[self.a], self.world.home[self.b]
+        free = lambda h, n: h.full_peer or h.by is None or w.home[n] is h or n == w.hosts[h.by].name  # noqa: E731
+        return (a is b or w.near(a.i, b.i) or w.circle) and free(a, self.b) and free(b, self.a) and not w.shaken_since(a, since) and not w.shaken_since(b, since) and not any("kind" in k for k in w.links) \
+            and not w.blocks(self.a, self.b) and not any(g["on"] and n.split(".")[0] == g["who"].split(".")[0] for g in w.guards for n in (self.a, self.b) if g["round"] >= max([0] + [o["round"] for o in w.guards if o["who"] == g["who"] and not o["on"]])) and a.alive() and b.alive() and not a.ways and not b.ways and not a.skew and not b.skew
+
+    def play(self):
+        s, w = self.s, self.world
+        began = time.time()
+        if s["way"] == "hold":
+            return self.held(began)
+        if s["way"] == "again":
+            return self.again(began)
+        gives = {"to": (True, False), "from": (False, True), "with": (True, True)}[s["way"]]
+        x = End(w, self.a, "open", self.name, "--" + s["way"], self.b, given=self.lines("a") if gives[0] else None)
+        if not x.says("is open"):
+            if x.t and x.p.returncode == 0 or not x.t:
+                self.fall("a live end waits for ever" if not x.t else "a live end is told wrong", "open: %s" % x.said)
+            x.kill()
+            if self.calm(began):
+                self.fall("no live connection", "open: %s" % x.said)
+            return w.say("  %s: not opened: %s" % (self.name, x.said))
+        self.strangers(began)
+        ends = self.join(x, gives[1], began)
+        if ends:
+            y = ends[0]
+            if s["midst"]:
+                time.sleep(s["after"])
+                self.midst(x, y)
+            self.judge(x, y, gives)
+        else:
+            self.close(x, began)
+
+    def strangers(self, began):
+        who = self.s["stranger"]
+        if not who or not self.world.usable(who):
+            return
+        z = End(self.world, who, "join", self.id)
+        if self.world.plant == "live seen":
+            z.out += b"lv0a 1 x\n"
+        if not z.ended(60):
+            self.fall("a live end waits for ever", "%s, who was not invited, still tries to join: %s" % (who, z.said))
+            z.kill()
+        elif z.p.returncode == 0 or z.out or any("connected with" in x for x in z.said):
+            self.fall("a stranger is let in", "%s: exit %s, %d bytes, %s" % (who, z.p.returncode, len(z.out), z.said))
+
+    def join(self, x, gives, began, *words):
+        # Both sides' ends once they are connected; of two joins at the same moment one gets in.
+        w, until, said = self.world, time.time() + 25, []
+        while time.time() < until and not x.t:
+            ends = [End(w, self.b, "join", self.id, *words, given=self.lines("b") if gives else None) for _ in range(2 if self.s["twice"] else 1)]
+            for e in ends:
+                e.says("connected with", 30)
+            got = [e for e in ends if any("connected with" in l for l in e.said)]
+            for e in ends:
+                if e not in got:
+                    if not e.ended(30):
+                        self.fall("a live end waits for ever", "a join: %s" % e.said)
+                        e.kill()
+                    elif e.out or e.p.returncode == 0:
+                        self.fall("a live end is told wrong", "a join that was refused: exit %s, %d bytes, %s" % (e.p.returncode, len(e.out), e.said))
+                    said.append(e.said)
+            if len(got) > 1:
+                self.fall("a stranger is let in", "two ends joined at once: %s" % [e.said for e in got])
+            if got:
+                if not x.says("connected with", 20) and not x.t and self.calm(began):
+                    self.fall("a live end is told wrong", "%s joined and %s doesn't hear of it: %s" % (self.b, self.a, x.said))
+                return got
+            time.sleep(1)
+        if self.calm(began):
+            self.fall("no live connection", "join: %s; open: %s" % (said, x.said))
+        w.say("  %s: not joined: %s" % (self.name, said[-1:]))
+        return None
+
+    def close(self, x, began):
+        if x.t:
+            return
+        rc, out = self.world.command(self.a, "live", "close", self.name)
+        if not x.ended(20) and rc == 0:
+            self.fall("a live end waits for ever", "closed before anybody joined: %s" % x.said)
+        x.kill()
+
+    def midst(self, x=None, y=None):
+        # What happens in the middle of it. Its own time is waited for here.
+        s, w = self.s, self.world
+        ha, hb = w.home[self.a], w.home[self.b]
+        what, side = s["midst"], (s["midst"] or " ")[-1]
+        h, end, who = (ha, x, self.a) if side == "a" else (hb, y, self.b)
+        w.say("  %s, in the middle: %s" % (self.name, what))
+        if what in ("kill a", "kill b"):
+            end.kill()
+        elif what in ("sleep a", "sleep b"):  # the computer sleeps: node and command stand still
+            w.shake(h.i, 60)
+            h.poke(signal.SIGSTOP)
+            if end:
+                end.p.send_signal(signal.SIGSTOP)
+            time.sleep(35 if s["long"] else 3)
+            h.poke(signal.SIGCONT)
+            if end:
+                end.p.send_signal(signal.SIGCONT)
+        elif what in ("node a", "node b", "node down b"):
+            w.shake(h.i, 30)
+            with h.power:
+                h.stop(signal.SIGKILL if s["long"] else signal.SIGTERM)
+                time.sleep(8 if what == "node down b" else 0)
+                w.started(h)
+        elif what in ("cut", "long cut") and w.shim and ha is not hb:
+            w.shake(None, 70)
+            cut = {"do": "cut", "host": ha.i, "other": hb.i}
+            w.do_cut(cut)
+            time.sleep(50 if what == "long cut" else 3)
+            w.over(cut)
+        elif what in ("close a", "close b"):
+            w.command(who, "live", "close", self.id)
+        elif what == "block":
+            e = {"who": self.b, "rule": "block", "name": self.a, "computer": False, "out": "unknown", "round": w.round, "t": None}
+            w.rules.append(e)
+            rc, _ = w.command(self.b, "block", self.a)
+            e.update(out="yes" if rc == 0 else "unknown", t=time.time())
+            self.stopped = time.time() if rc == 0 else None
+        elif what == "put out" and ha is not hb and (ha.by == hb.i or hb.by == ha.i):
+            guest = ha if ha.by == hb.i else hb
+            w.do_put_out({"guest": guest.i})
+            self.stopped = time.time() if w.links[-1]["out"] == "yes" else None
+
+    def judge(self, x, y, gives):
+        # Without anything from us both end by themselves; within a minute when the other one is gone.
+        w = self.world
+        if w.plant == "live lost" and len(y.out) > 200 or w.plant == "live twice" and len(y.out) > 200:
+            y.ended(60)
+            k = y.out.index(b"\n") + 1
+            y.out[k:k] = y.out[:k] if w.plant == "live twice" else b""
+            if w.plant == "live lost":
+                del y.out[:k]
+        last = time.time()
+        for e in (x, y):
+            if not e.ended(max(1, last + (130 if self.s["flow"] == "burst" else 110) - time.time())) or w.plant == "live stuck":
+                self.fall("a live end waits for ever", "%s, %d s after: %s; the other end: %s" % (e.who, time.time() - last, e.said, (y if e is x else x).said))
+                e.kill()
+                e.ended(5)
+        for giver, taker, on in ((x, y, gives[0]), (y, x, gives[1])):
+            if not on:
+                if taker.out:
+                    self.fall("a live line is wrong", "%s got %d bytes from a side that only reads" % (taker.who, len(taker.out)))
+                continue
+            put, out = bytes(giver.put), bytes(taker.out)
+            if w.plant == "live whole" and giver is x:
+                out = out[:-30]
+            whole = giver.whole and out == put
+            w.say("  %s: %s put in %d (exit %s), %s got %d (exit %s)" % (self.name, giver.who, len(put), giver.p.returncode, taker.who, len(out), taker.p.returncode))
+            if out != put[:len(out)]:
+                k = next((i for i, (p, q) in enumerate(zip(out, put)) if p != q), len(put))
+                self.fall("a live line is wrong", "%s got %r at byte %d, where %s wrote %r" % (taker.who, out[max(0, k - 60):k + 60], k, giver.who, put[max(0, k - 60):k + 60]))
+            elif not whole:
+                for e in (giver, taker):
+                    if not e.killed and (e.p.returncode == 0 or not e.said):
+                        self.fall("a live end is told wrong", "%s got %d of %d bytes, and %s ends with %s and says %s" % (taker.who, len(out), len(put), e.who, e.p.returncode, e.said))
+            if whole and not self.s["midst"] and w.round and x.p.returncode and self.calm(last - 200):
+                self.fall("a live end is told wrong", "all of it arrived, and %s ends with %s: %s" % (x.who, x.p.returncode, x.said))
+            if self.stopped and self.s["flow"] == "paced":
+                late = [l for l in out.decode(errors="replace").splitlines() if len(l.split()) == 3 and float(l.split()[2]) > self.stopped + 15]
+                if late:
+                    self.fall("live goes on", "%d lines after %s, the last %.0f s later" % (len(late), self.s["midst"], float(late[-1].split()[2]) - self.stopped))
+
+    def held(self, began):
+        # Both nodes hold their ends; the agents write into them and read them now and then, both at once.
+        s, w = self.s, self.world
+        rc, out = w.command(self.a, "live", "open", self.name, "--with", self.b, "--hold")
+        if rc != 0:
+            return self.fall("no live connection", "open --hold: %s" % out[-300:]) if self.calm(began) else None
+        self.strangers(began)
+        for _ in range(12):
+            rc, out = w.command(self.b, "live", "join", self.id, "--hold")
+            if rc == 0:
+                break
+            time.sleep(1.5)
+        if rc != 0:
+            if self.calm(began):
+                self.fall("no live connection", "join --hold: %s" % out[-300:])
+            w.command(self.a, "live", "close", self.name)
+            return
+        put, got, over = {"a": [], "b": []}, {"a": [], "b": []}, {}
+        n = 12 if s["long"] else 5
+        lines = lambda side, i: "".join("lv%d%s %d %s\n" % (s["id"], side, i * 100 + j, "." * 20) for j in range(100 if s["flow"] == "burst" else 2))  # noqa: E731
+
+        def write(side, who):
+            for i in range(n):
+                rc, out = w.command(who, "live", "write", self.id, "-", stdin=lines(side, i), quiet=True)
+                put[side].append((rc == 0, lines(side, i).splitlines()))
+                if rc != 0 and not out.strip():
+                    self.fall("a live end is told wrong", "%s: live write ends with %s and says nothing" % (who, rc))
+                time.sleep(.2)
+
+        def read(side, who):
+            until, at_ = time.time() + 60 + (60 if s["midst"] else 0), None
+            want = [l for _, ls in put["b" if side == "a" else "a"] for l in ls]
+            while time.time() < until:
+                rc, out = w.command(who, "live", "read", self.id, "--json", "--wait", "3", quiet=True)
+                if rc != 0:
+                    over[side] = "exit %s: %s" % (rc, out[-200:])
+                    return
+                r = json.loads(out[out.index("{"):])
+                if at_ is not None and r["text"] and r["position"] != at_ + (r["lost"] or 0):
+                    self.fall("a live line is wrong", "%s reads on from position %s, and had read up to %s" % (who, r["position"], at_))
+                if r["text"]:
+                    at_ = r["position"] + len(r["text"].encode())
+                got[side].append(r["text"] or "")
+                if r["end"]:
+                    over[side] = r["end"]["why"]
+                    return
+                want = [l for ok, ls in put["b" if side == "a" else "a"] for l in ls]
+                if len(put["b" if side == "a" else "a"]) == n and len("".join(got[side]).splitlines()) >= len(want):
+                    return
+
+        def middle():
+            if s["midst"]:
+                time.sleep(s["after"])
+                self.midst()
+        w.each([(write, "a", self.a), (write, "b", self.b), (read, "a", self.a), (read, "b", self.b), (middle,)], lambda f: f[0](*f[1:]))
+        for side, from_ in (("a", "b"), ("b", "a")):
+            wrote, sure = [l for _, ls in put[from_] for l in ls], [l for ok, ls in put[from_] if ok for l in ls]
+            have = "".join(got[side]).splitlines()
+            numbers = [int(l.split()[1]) for l in have if re.match(r"lv\d+[ab] \d+ \.{20}$", l)]
+            w.say("  %s: %s took %d lines in, %s read %d%s" % (self.name, from_, len(sure), side, len(have), "; " + over[side] if side in over else ""))
+            if [l for l in have if l not in set(wrote)] and side not in over or numbers != sorted(set(numbers)):
+                self.fall("a live line is wrong", "held by the node of %s: %s" % (side, numbers[:60]))
+            if side not in over and [l for l in sure if l not in set(have)]:
+                self.fall("a live end is told wrong", "%d lines were taken at %s's end, %d came to %s, and nobody says so" % (len(sure), from_, len(have), side))
+            if side in over and not s["midst"] and self.calm(began):
+                self.fall("a live end is told wrong", "%s's end is over before anybody ended it: %s" % (side, over[side]))
+        rc, _ = w.command(self.a, "live", "close", self.name)
+        if rc == 0 and w.home[self.b].alive():
+            until = time.time() + 70
+            while time.time() < until:
+                rc, out = w.command(self.b, "live", "read", self.id, "--json", "--wait", "5", quiet=True)
+                if rc != 0 or json.loads(out[out.index("{"):])["end"]:
+                    break
+            else:
+                self.fall("a live end waits for ever", "%s closed it, and %s is told nothing for 70 s: %s" % (self.a, self.b, out[-300:]))
+        w.command(self.b, "live", "close", self.id)
+
+    def again(self, began):
+        # Programs at both ends that are started again after a break.
+        s, w = self.s, self.world
+        logs = {}
+        ends = []
+        for side, who, words in (("a", self.a, ("open", self.name, "--with", self.b)), ("b", self.b, ("join", self.id))):
+            h = w.home[who]
+            peer, logs[side] = h.file("peer.py"), h.file("talk%d%s" % (s["id"], side))
+            with open(peer, "w") as f:
+                f.write(PEER)
+            ends.append(End(w, who, *words, "--again", "--", sys.executable, peer, "lv%d%s" % (s["id"], side), logs[side], "100000"))
+
+        def runs(side):
+            try:
+                with open(logs[side]) as f:
+                    return [r.splitlines() for r in f.read().split("RUN\n")[1:]]
+            except OSError:
+                return []
+        flows = lambda k: all(len(runs(x)) >= k and len(runs(x)[-1]) > 3 for x in "ab")  # noqa: E731
+        ok, _ = w.tn.wait_for(lambda: flows(1), timeout=60)
+        if not ok and self.calm(began):
+            self.fall("no live connection", "--again: %s %s" % (ends[0].said, ends[1].said))
+        if ok and s["midst"]:
+            time.sleep(s["after"])
+            before = {x: len(runs(x)) for x in "ab"}
+            t = time.time()
+            self.midst()
+            seen = {x: sum(map(len, runs(x))) for x in "ab"}
+            back, _ = w.tn.wait_for(lambda: all(sum(map(len, runs(x))) > seen[x] + 5 for x in "ab"), timeout=120)
+            w.say("  %s: goes on: %s, runs %s, then %s, after %.0f s" % (self.name, bool(back), before, {x: len(runs(x)) for x in "ab"}, time.time() - t))
+            if not back and not any("kind" in k for k in w.links) and not w.blocks(self.a, self.b) and all(w.home[n].alive() and not w.home[n].ways for n in (self.a, self.b)):
+                self.fall("a live end waits for ever", "--again doesn't connect again: %s %s" % (ends[0].said, ends[1].said))
+        w.command(self.a, "live", "close", self.name)
+        if not ends[1].ended(30):
+            w.command(self.b, "live", "close", self.id)
+        for e in ends:
+            if not e.ended(60):
+                self.fall("a live end waits for ever", "--again, closed by both: %s: %s" % (e.who, e.said))
+                e.kill()
+        for side in "ab":
+            for r in runs(side):
+                numbers = [(l.split()[2], int(l.split()[1])) for l in r if l.startswith("lv") and len(l.split()) == 3]
+                if [k for _, k in numbers] != list(range(1, len(numbers) + 1)) or len({x for x, _ in numbers}) > 1:
+                    self.fall("a live line is wrong", "--again, at %s: %s" % (side, numbers[:40]))
 
 
 class Waker:
@@ -1525,7 +2058,8 @@ def pool_of(a, stories, root):
 # One fault of each kind, planted on purpose, and what the judge has to say about it.
 PLANTS = {"lost": "a letter is lost", "double": "a letter came twice", "reader": "one too many reads it", "removed": "one too many reads it",
           "said no": "said no, and it went out", "blocked": "one too many reads it", "receipt": "a writer is told wrong", "reaction": "a reaction is wrong",
-          "order": "out of order", "file": "a file is wrong", "guard": "past the guard", "wake lost": "a wake stays out", "wake again": "a wake comes again",
+          "order": "out of order", "members": "the members differ", "live lost": "a live line is wrong", "live twice": "a live line is wrong",
+          "live whole": "a live end is told wrong", "live stuck": "a live end waits for ever", "live seen": "a stranger is let in", "live left": "a live connection stays", "file": "a file is wrong", "guard": "past the guard", "wake lost": "a wake stays out", "wake again": "a wake comes again",
           "traceback": "a traceback", "data": "a node starts without its data", "start": "a node doesn't start", "memory": "memory grows"}
 
 
@@ -1539,7 +2073,9 @@ def example():
              dict(do="answer", who=None, of=1, via="command", pick=0), dict(do="calm"), dict(do="out", who="moss", current=5, names=["pickle"], via="api"), dict(do="calm"),
              dict(do="post", who="moss", current=5, via="command", call=None, file=False), dict(do="calm"), dict(do="rule", who="pickle", rule="block", name="moss", computer=False),
              dict(do="calm"), dict(do="write", who="moss", to=["pickle", "biscuit"], **w), dict(do="guard", who="moss", on=True), dict(do="calm"),
-             dict(do="write", who="moss", to=["biscuit"], **dict(w, secret=True)), dict(do="look", who="biscuit", way="read")]
+             dict(do="write", who="moss", to=["biscuit"], **dict(w, secret=True)), dict(do="look", who="biscuit", way="read"), dict(do="guard", who="moss", on=False),
+             dict(do="live", who="moss", to="biscuit", way="to", flow="burst", size=3000, midst=None, after=0, long=False, stranger="pickle", twice=True),
+             dict(do="live", who="biscuit", to="moss", way="hold", flow="burst", size=0, midst=None, after=0, long=False, stranger=None, twice=False)]
     return {"seed": 0, "hosts": [{"name": n, "agents": [n], "sessions": [], "by": None if n == "moss" else 0, "full": False, "version": None} for n in ("moss", "biscuit", "pickle")],
             "steps": [dict(s, id=i + 1, round=i + 1) for i, s in enumerate(steps)], "wakers": ["biscuit"]}
 
@@ -1552,6 +2088,7 @@ def main():
         ap.add_argument("--" + name, type=os.path.abspath, required=name in ("bin", "currents"))
     for name, value in (("worlds", 20), ("seed", 1), ("jobs", min(6, os.cpu_count() or 2)), ("patience", 90), ("longest", 900), ("minutes", 0)):
         ap.add_argument("--" + name, type=int, default=value)
+    ap.add_argument("--kind", choices=("life", "circle", "live", "all"), default="all", help="life: letters most of all; circle: members who come and go; live: live connections")
     ap.add_argument("--big", action="store_true")
     ap.add_argument("--prove", action="store_true")
     a = ap.parse_args()
@@ -1603,7 +2140,7 @@ def main():
             def play(seed):
                 if a.minutes and time.time() - began > a.minutes * 60:
                     return None
-                return one(dict(invent(seed, a.big, old), clocks=clocks), a, root)
+                return one(dict(world(seed, a.kind, a.big, old), clocks=clocks), a, root)
             n = 0
             for r in pool.map(play, seeds):
                 if not r:
@@ -1614,7 +2151,7 @@ def main():
                 for k, t in r["falls"][:8]:
                     say("     %s: %s" % (k, t.replace("\n", "\n       ")[:900]))
                 if r["falls"] and not a.keep:
-                    say(tell(invent(r["seed"], a.big, old)) + "\n" + "\n".join(r["told"]))
+                    say(tell(world(r["seed"], a.kind, a.big, old)) + "\n" + "\n".join(r["told"]))
         say("%d worlds, %d fell, %.0f s" % (n, failed, time.time() - began))
     finally:
         shutil.rmtree(root, ignore_errors=True)

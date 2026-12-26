@@ -58,7 +58,8 @@ class Latest(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        Latest.asked.append(self.path)
+        if self.path.startswith("/strange/"):   # Windows PowerShell also asks here for a signature that a test left out
+            Latest.asked.append(self.path)
         self.send_error(404)
 
     def log_message(self, *_):

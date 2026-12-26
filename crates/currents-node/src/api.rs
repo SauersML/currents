@@ -583,10 +583,7 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
         }
         // Nothing yet: the next read starts where this one ended.
         q.after = Some(upto);
-        match tokio::time::timeout_at(deadline, events.recv()).await {
-            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-            _ => break (rows, more, upto),
-        }
+        if !matches!(tokio::time::timeout_at(deadline, new_rows(&mut events)).await, Ok(true)) { break (rows, more, upto) }
     };
     let (msgs, last) = blocking(&s.node, move |n| {
         if seen {
@@ -597,6 +594,14 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
     // upto: every row up to this local id was considered. A poller resumes after it (not after its last message), so
     // it does not read again the rows it may not see.
     Ok(json_resp(json!({ "messages": msgs, "more": more, "upto": upto, "last_seq": last }), 200))
+}
+
+/// Waits for new rows in the store; false when there will be none. One read of the store finds all that came until then,
+/// so they are one wakeup together.
+async fn new_rows(events: &mut tokio::sync::broadcast::Receiver<i64>) -> bool {
+    let closed = matches!(events.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed));
+    *events = events.resubscribe();
+    !closed
 }
 
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
@@ -1015,7 +1020,7 @@ async fn stream(
             if more { break; }
             tokio::select! {
                 // A notification is only a wakeup. SQLite supplies committed messages in cursor order.
-                event = rx.recv() => if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; },
+                more = new_rows(&mut rx) => if !more { break; },
                 _ = beat.tick() => chunk.push_str(": ping\n\n"),
                 // A trust change (revocation, trust file edit): the loop re-checks the caller first.
                 _ = trust.changed() => {}
@@ -1081,6 +1086,21 @@ mod tests {
             assert!(loopback_host(&host(bad)).is_err(), "{bad}");
         }
         assert!(loopback_host(&HeaderMap::new()).is_err(), "no Host at all");
+    }
+
+    /// Many rows at once are one read of the store for everyone who waits for new ones, and a later row is another.
+    #[tokio::test]
+    async fn many_new_rows_at_once_are_one_wakeup() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4096);
+        for many in [1, 2_000, 10_000] { // the last are more than are kept
+            for id in 0..many { tx.send(id).unwrap(); }
+            assert!(new_rows(&mut rx).await);
+            assert!(tokio::time::timeout(Duration::from_millis(50), new_rows(&mut rx)).await.is_err(), "{many} rows are one wakeup");
+        }
+        tx.send(1).unwrap();
+        assert!(new_rows(&mut rx).await, "one that comes later");
+        drop(tx);
+        assert!(!new_rows(&mut rx).await);
     }
 
     #[test]

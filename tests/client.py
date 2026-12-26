@@ -2147,6 +2147,13 @@ def the_systems_proxy():
             assert (im.note_proxy(config), im.note_proxy(config)) == (True, False), "new once"
             with open(config) as f:
                 assert json.load(f) == {"api_listen": "127.0.0.1:1", "node_key_file": "k", "members_file": "m", "proxy": "http://proxy.work:3128"}
+            im.urllib.request.getproxies = lambda: {"https": "http://new.work:3128"}
+            assert im.note_proxy(config) is True and im.node_config(config)[1]["proxy"] == "http://new.work:3128", "the system's has changed"
+            for own in (None, "http://mine:1"):
+                was_there = json.dumps(dict(im.node_config(config)[1], proxy=own))
+                im.write_private(config, was_there)
+                assert im.note_proxy(config) is False and open(config).read() == was_there, "what a person wrote stays"
+            im.write_private(config, was_there.replace("mine:1", "proxy.work:3128"))
             im.urllib.request.getproxies = lambda: {}
             assert im.note_proxy(config) is False and "proxy.work" in open(config).read(), "at home it stays: the node tries both ways"
         if os.name != "nt":  # GNOME

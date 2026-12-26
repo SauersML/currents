@@ -11,10 +11,10 @@ import sys
 tag, folder = sys.argv[1:]
 if not re.fullmatch("[0-9A-Za-z._+-]+", tag):
     sys.exit("not a release's tag: " + tag)
-with open(os.path.join(folder, "install.sh"), encoding="utf-8", newline="") as f:
+with open(os.path.join(folder, "install.sh"), encoding="utf-8") as f:  # with any line ends: Git on Windows makes CRLF
     install = f.read()
 path = os.path.join(folder, "join.sh")
-with open(path, encoding="utf-8", newline="") as f:
+with open(path, encoding="utf-8") as f:
     join = f.read()
 END = "END_OF_INSTALL_SH"
 assert install.endswith("\n") and END not in install
@@ -23,5 +23,5 @@ for line, new in (('RELEASE="" INSTALL_SHA256=""\n', 'RELEASE="%s" INSTALL_SHA25
                   (empty, "carried() {\n    cat <<'%s'\n%s%s\n}\n" % (END, install, END))):
     assert join.count(line) == 1, line
     join = join.replace(line, new)
-with open(path, "w", encoding="utf-8", newline="") as f:
+with open(path, "w", encoding="utf-8", newline="\n") as f:
     f.write(join)

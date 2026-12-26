@@ -27,7 +27,7 @@ use currents_core::envelope::Opened;
 use currents_core::keys::{fmt_key, PublicKey};
 use currents_core::members::Scope;
 use currents_core::people::{current_of, digest, home_of, list_id, plain, valid_addrs, valid_list, new_mark, Card, Entry, Head, In, Left, Pass, MAX_LISTED, MAX_WORDS};
-use currents_core::{b64u, now_millis, ts_from_millis, Agent, MemberList, NodeEntry, ScopedNode};
+use currents_core::{b64u, now_millis, ts_from_millis, Agent, Envelope, MemberList, NodeEntry, ScopedNode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -950,7 +950,8 @@ fn consequences(node: &Node, id: &str) {
 /// Mail from somebody who is known only through this module. guest.rs has already kept it to the agents a guest may write
 /// to; one narrower thing is added here: an agent's yes is for the one who asked and ends with the contact, even if the
 /// agent has written to that name before. Of somebody invited, a letter still reaches nobody who has ended their contact.
-pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()> {
+pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened) -> Result<()> {
+    let writer = &currents_core::keys::parse_key(&env.node)?;
     let key = fmt_key(writer);
     let list = node.members.read().unwrap().clone();
     let (contact, ended) = {
@@ -996,6 +997,8 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
         o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
         return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
     }
+    // Whom a key grant lets read it is not among those it was sealed to.
+    reached = reached || !node.store.grants_for(&env.id)?.is_empty();
     // Looked at again in half an hour, and taken once a new list is here.
     if !reached && resting {
         return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))

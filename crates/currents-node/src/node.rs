@@ -2352,17 +2352,29 @@ impl Node {
             let opened = (!has_text).then(|| env.open_with(&ck).ok()).flatten()
                 .and_then(|mut o| self.verify_read(&env, &mut o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
             match opened {
-                Some((o, v)) => {
-                    let (files, _, mut extra, mut readers) = opened_fields(&id, &o, &self.reader_agents(&agents))?;
-                    extra.hide = self.screen(&o.header.from, &env.node, extra.kind, o.header.mode, &mut readers, &o.header.audience, &agents)?.hide;
-                    self.store.fill_opened(&id, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(),
-                                           &o.body.text, &files, &extra)?;
+                Some((mut o, v)) => {
+                    if crate::people::check_mail(self, &env, &mut o).is_ok() { self.open_stored(&env, &o, &v, &agents, &[])?; }
+                    else { self.store.set_content_key(&id, &ck)?; }
                 }
                 None => self.store.set_content_key(&id, &ck)?,
             }
             n += 1;
         }
         Ok(n)
+    }
+
+    /// Fills in the row of an envelope that was kept sealed and opens now, as `store_opened` would have. A private letter is for
+    /// the agents `granted` too, whom a key grant lets read it. If all who could read it here block its sender, nobody's words
+    /// are kept.
+    fn open_stored(&self, env: &Envelope, o: &Opened, v: &currents_core::Verified, agents: &[Agent], granted: &[String]) -> Result<()> {
+        let h = &o.header;
+        let (mut files, meta, mut extra, mut readers) = opened_fields(&env.id, o, &self.reader_agents(agents))?;
+        if let Some(r) = &mut readers { granted.iter().map(|n| norm(n)).for_each(|n| if !r.contains(&format!(",{n},")) { r.push_str(&format!("{n},")) }); }
+        let screened = self.screen(&h.from, &env.node, screened_as(&extra, &meta), h.mode, &mut readers, &h.audience, agents)?;
+        extra.hide = screened.hide;
+        if screened.gone { files = "[]".into(); }
+        let text = (!screened.gone).then_some(o.body.text.as_str());
+        self.store.fill_opened(&env.id, Read { header: h, v, ck: &o.ck }, readers.as_deref(), text, &files, &extra)
     }
 
     /// What sync serves peers (`store::Served`): with relay_days, envelopes past it only if this node wrote them.
@@ -2429,7 +2441,7 @@ impl Node {
         Ok(match opened {
             Some(mut o) => {
                 let v = self.verify_read(env, &mut o, members, cut)?;
-                crate::people::check_mail(self, &parse_key(&env.node)?, &mut o)?;
+                crate::people::check_mail(self, env, &mut o)?;
                 Some((o, v))
             }
             None => None,
@@ -3659,12 +3671,10 @@ impl Node {
             self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
             if !has_text {
                 let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env)) else { continue };
-                let (files, meta, mut extra, mut readers) = opened_fields(&item.env, &o, &self.reader_agents(agents))?;
-                extra.hide = self.screen(&o.header.from, &env.node, extra.kind, o.header.mode, &mut readers, &o.header.audience, agents)?.hide;
-                self.store.fill_opened(&item.env, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(), &o.body.text,
-                                       &files, &extra)?;
+                if crate::people::check_mail(self, &env, &mut o).is_err() { continue }
+                self.open_stored(&env, &o, &v, agents, if private { &names } else { &[] })?;
                 // Membership and vouches decide which refused envelopes may now be taken.
-                learned |= meta.event.is_some();
+                learned |= currents_core::current::Meta::parse(&o.body.meta).is_ok_and(|m| m.event.is_some());
             }
             if private {
                 let mut names = names.clone();
@@ -6694,6 +6704,31 @@ pub(crate) mod tests {
         assert_eq!(look(&["bob"]), None, "one fewer is no news");
         assert!(look(&["bob", "carol"]).is_some_and(|t| t.contains("carol can read it")), "carol is back");
         assert_eq!(look(&["bob", "carol"]), None);
+    }
+
+    /// dana blocks the writer of a letter that a grant opens: its words are kept for nobody, until somebody here may read them.
+    #[test]
+    fn a_grant_keeps_no_words_of_somebody_whom_all_its_readers_here_block() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.members.write().unwrap().nodes[1].names.push("dana.".into());
+        mac.members.write().unwrap().nodes[1].names.push("dana.".into());
+        pod.certify_identities();
+        for c in pod.store.certs_at(None, i64::MAX).unwrap() { mac.take_cert(&c).unwrap(); }
+        let id = current_with_a_letter(&mac, &pod, &bob);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        pod.block("dana", "h.bob", 0).unwrap();
+        pod.store.set_consent("h.bob", true, &now_ts()).unwrap();
+        mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+        offer(&mac, &pod, "");
+        let row = || pod.store.row_of(&id).unwrap().unwrap();
+        assert_eq!(row().text, None);
+        assert!(!pod.store.visible(&row(), &Caller::node_view(i64::MAX)));
+        mac.current_add(&bob, "h.bob/plan", &["dana.lab".to_string()]).unwrap();
+        offer(&mac, &pod, "");
+        assert_eq!(row().text.as_deref(), Some("from before"), "dana.lab blocks nobody");
+        let readers = row().readers.unwrap();
+        assert!(readers.contains(",dana.lab,") && !readers.contains(",dana,"), "{readers}");
     }
 
     /// h.bob sends dana the key `ck` for `id`, right or wrong.

@@ -2703,13 +2703,15 @@ impl Store {
     }
 
     /// A row this node could not open, opened through a grant: fill in its header and body. A row whose sender
-    /// signature is already here under another envelope stays sealed (a replay).
-    pub fn fill_opened(&self, env_id: &str, read: Read<'_>, readers: Option<&str>, text: &str, files: &str, extra: &Extra) -> Result<()> {
+    /// signature is already here under another envelope stays sealed (a replay). Without a text its words are kept for nobody,
+    /// as in `insert_with`; one like that is filled in later when somebody here may read it.
+    pub fn fill_opened(&self, env_id: &str, read: Read<'_>, readers: Option<&str>, text: Option<&str>, files: &str, extra: &Extra) -> Result<()> {
         let db = self.conn();
         let Read { header: h, v, ck } = read;
         db.execute("UPDATE OR IGNORE messages SET sender = ?, sender_sub = ?, recipient = ?, thread = ?, mode = ?, \
                     parents = ?, audience = ?, agent_key = ?, agent_sig = ?, readers = ?, text = ?, files = ?, kind = ?, \
-                    meta = ?, mentions = ?, reply_to = ?, ck = ? WHERE env_id = ? AND mode = 'sealed'",
+                    meta = ?, mentions = ?, reply_to = ?, ck = ? \
+                    WHERE env_id = ? AND (mode = 'sealed' OR (text IS NULL AND mode = 'private'))",
                    params![h.from, v.sender_sub, h.to, h.thread, h.mode.as_str(), serde_json::to_string(&h.parents)?,
                            audience(h, extra)?, h.attest.key.trim_end_matches('='), h.attest.sig, readers,
                            text, files, extra.kind, extra.meta, extra.mentions, extra.reply_to,

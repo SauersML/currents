@@ -3393,6 +3393,8 @@ def join_lines(invite):
 def how_to_join(invite):
     # What the invited one types, with Currents on their computer and without it. (One with --key has it already.)
     return ("  macOS or Linux:          %s\n  Windows, in PowerShell:  %s\n" % join_lines(invite)
+            # Its sandbox lets a release's own address through, and not that of the latest one.
+            + "  In a chat on claude.ai:  curl -fsSL https://github.com/SauersML/currents/releases/download/v%s/join.sh | bash -s -- '%s'\n" % (VERSION, invite)
             + "  Currents already there:  currents join %s\n" % invite)
 
 

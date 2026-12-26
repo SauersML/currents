@@ -94,7 +94,21 @@ class GitHub(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def pages():
+    # What an agent is told on the first page: the release named there is this one or the next, and both pages say the same.
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f, open(os.path.join(ROOT, "AGENTS.md"), encoding="utf-8") as g:
+        readme, agents = f.read(), g.read()
+    with open(os.path.join(ROOT, "docs", "join.md"), encoding="utf-8") as f:
+        named = re.findall(r"releases/download/v([0-9.]+)/\w+\.sh", readme + agents + f.read())
+    im = client_module()
+    check("the release that README.md, AGENTS.md and docs/join.md name is not an older one than this", len(named) == 5 and len(set(named)) == 1
+          and im.version_of(named[0]) >= im.version_of(im.VERSION), (named, im.VERSION))
+    said = agents[agents.index("**You have an invite,**"):agents.index("Something doesn't work?")]
+    check("README.md and AGENTS.md tell an agent the same", said in readme, said)
+
+
 def main():
+    pages()
     a, work = suite_args("currents")
     im = client_module()
     with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:

@@ -971,17 +971,23 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
             }
         }
         let known = list.nodes.iter().any(|n| n.key == r.node.key);
-        if !known && !full {
-            // A new node from a scoped invite: its own names only. Shared with it: the inviting agent, else this
-            // host's first exact name, so it has someone to mail.
+        let guest = list.scoped.iter().position(|s| s.key == r.node.key);
+        if full {
+            if let Some(i) = guest { list.scoped.remove(i); }
+        } else if !known || guest.is_some() {
+            // A new node from a scoped invite, or a guest invited again: its own names only. Shared with it: the
+            // inviting agent, else this host's first exact name, so it has someone to mail.
             let me = fmt_key(&node.seed.public());
             let first = list.nodes.iter().find(|n| n.key == me)
                 .and_then(|n| n.names.iter().find(|e| !e.ends_with('.')).cloned());
-            let share = if from.is_empty() { first } else { Some(from.clone()) };
-            list.scoped.push(currents_core::ScopedNode {
-                key: r.node.key.clone(),
-                share: share.filter(|e| currents_core::cert::valid_namespace_entry(e)).into_iter().collect(),
-            });
+            let share = if from.is_empty() { first } else { Some(from.clone()) }.filter(|e| valid_namespace_entry(e));
+            match guest {
+                Some(i) => {
+                    let had = &mut list.scoped[i].share;
+                    if let Some(e) = share.filter(|e| !had.iter().any(|h| cert::entry_covers(h, e))) { had.push(e); }
+                }
+                None => list.scoped.push(currents_core::ScopedNode { key: r.node.key.clone(), share: share.into_iter().collect() }),
+            }
         }
         let entry = match list.nodes.iter().position(|n| n.key == r.node.key) {
             Some(i) => &mut list.nodes[i],
@@ -1564,6 +1570,28 @@ pub(crate) mod tests {
         let path = a.opts.members_file.clone().unwrap();
         let list = crate::config::Config::parse_members(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(list.scoped.len(), 2);
+    }
+
+    /// A guest invited again by another agent here may write to that one too; with --full it becomes a full peer, and stays one.
+    #[test]
+    fn a_guest_invited_again_gets_what_the_new_invite_says() {
+        let a = node_on([5u8; 32], &["heron"]);
+        let b = node_on([5u8; 32], &[]);
+        let share = || a.members.read().unwrap().scope(&b.seed.public()).map(|s| s.share);
+        let join = |inv: &str, name: &str| assert_eq!(answer(&a, &b, &reply_of(&b, inv, name))["ok"], true, "{name}");
+        join(&issue(&a, "robin", "", "alice", 0, "").unwrap(), "robin");
+        assert_eq!(share(), Some(vec!["alice".to_string()]));
+        join(&issue(&a, "wren", "", "fern", 0, "").unwrap(), "wren");
+        assert_eq!(share(), Some(vec!["alice".to_string(), "fern".into()]));
+        join(&issue(&a, "stork", "", "Fern", 0, "").unwrap(), "stork");
+        assert_eq!(share().unwrap().len(), 2, "once is enough");
+        let body = json!({ "name": "plover", "room": "", "from": "", "ttl_s": 0, "key": "", "full": true });
+        let full = invite(&a, &signed(&a, "invite", "plover|||0||full", body)).unwrap()["invite"].as_str().unwrap().to_string();
+        join(&full, "plover");
+        assert!(share().is_none() && a.members.read().unwrap().is_node(&b.seed.public()), "a full peer");
+        let c = node_on([5u8; 32], &[]);
+        a.members.read().unwrap().validate().unwrap();
+        assert_eq!(answer(&a, &c, &reply_of(&c, &issue(&a, "lark", "", "alice", 0, "").unwrap(), "lark"))["scoped"], true, "others are guests as before");
     }
 
     #[test]

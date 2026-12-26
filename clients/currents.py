@@ -7678,7 +7678,7 @@ def codex_program(target):
     # only ever the one on that command line, kept in notify.json: nothing in mail reaches it.
     path = target.get("codex")
     if path is None:
-        found = shutil.which("codex")
+        found = program_on_path("codex")
         if not found:
             raise Fail("codex is not on PATH (notify attach --queue --codex PATH codex THREAD names one)")
         return found
@@ -8622,18 +8622,18 @@ def for_cmd(program, target):
                        "quotation mark, and ( ) , ; only in one with a space" % (program, ascii(word)))
 
 
-def program_on_path(name, path=None, windows=os.name == "nt"):
+def program_on_path(name, path=None):
     # The program NAME in the folders of PATH and nowhere else. shutil.which looks in the current folder first on Windows, whatever
     # PATH it is given, and an empty or relative entry means that folder everywhere: the waiter runs in whatever folder it was
     # started from, somebody else's repository perhaps.
-    ends = [e for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";") if e] if windows else [""]
+    ends = [e for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";") if e] if os.name == "nt" else [""]
     for folder in (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep):
-        folder = folder.strip('"') if windows else folder
+        folder = folder.strip('"') if os.name == "nt" else folder
         if not os.path.isabs(folder) or (os.name == "nt" and not os.path.splitdrive(folder)[0]):
             continue
         for end in ends:
             found = os.path.join(folder, name + end)
-            if os.path.isfile(found) and os.access(found, os.X_OK):
+            if os.path.exists(found) and not os.path.isdir(found) and os.access(found, os.X_OK):
                 return found
     return None
 
@@ -8718,7 +8718,12 @@ def agy_open(conversation, windows=os.name == "nt"):
     try:
         if windows:  # os.open would not tell "in use" from "not allowed", and would keep agy from deleting the file meanwhile
             import _winapi
-            fd = msvcrt.open_osfhandle(_winapi.CreateFile(path, 0x80000000, 7, 0, 3, 0, 0), os.O_RDONLY)  # read; share all; existing
+            handle = _winapi.CreateFile(path, 0x80000000, 7, 0, 3, 0, 0)  # read; share all; existing
+            try:
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+            except OSError:
+                _winapi.CloseHandle(handle)
+                raise
         else:
             fd = os.open(path, os.O_RDONLY)
     except FileNotFoundError:

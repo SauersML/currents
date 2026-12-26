@@ -84,6 +84,7 @@ A path that contains a version number changes with an update: then attach again.
 leaves the mail to that session's hooks and checks again later. When no session has it open, the waiter runs one
 headless turn in it. agy reads `hooks.json` for every session on the host, so once an agent is attached its hooks
 speak only in the attached conversation (agy names it in each event as `conversationId`). Extra agy arguments given to attach, such as a permission mode, go on that command line.
+Attach refuses those that a push gives itself (`-p`, `-i`, the formats, the conversation).
 The letters' text never does: agy since 1.1.15 gets the notice as one JSON line on its stdin (`--input-format stream-json`), and
 its exit code and its `result` event say whether the turn ran. An older agy, one that doesn't say its version and one that
 cmd.exe starts (`agy.cmd`) get a fixed line with `-p` instead, which says how to read exactly those letters.

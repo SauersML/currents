@@ -3831,7 +3831,7 @@ def agy_only_from_path():
         d = os.path.realpath(d)
         for folder in ("repository", "programs"):
             os.mkdir(os.path.join(d, folder))
-        for name in ("agy" + end, "agy.EXE"):
+        for name in ("agy" + end, "codex" + end):
             with open(os.path.join(d, "repository", name), "w") as f:
                 f.write("#!/bin/sh\n")
             os.chmod(f.name, 0o755)
@@ -3845,7 +3845,10 @@ def agy_only_from_path():
                     raise AssertionError("with %r on PATH it started %r" % (entry, ran))
                 except im.Fail as e:
                     assert not ran and "not on PATH" in str(e), (entry, ran, e)
-            assert im.program_on_path("agy", windows=True) is None, "nor as Windows looks for it"
+                try:
+                    raise AssertionError("with %r on PATH it found %s" % (entry, im.codex_program({})))
+                except im.Fail as e:
+                    assert "not on PATH" in str(e), e
             right = os.path.join(d, "programs", "agy" + end)
             shutil.copy(os.path.join(d, "repository", "agy" + end), right)
             assert os.path.normcase(im.program_on_path("agy")) == os.path.normcase(right), im.program_on_path("agy")
@@ -3853,7 +3856,7 @@ def agy_only_from_path():
             os.chdir(here)
             im.subprocess.run = was
             os.environ.pop("PATH", None) if path is None else os.environ.update(PATH=path)
-    print("ok: agy is started from a folder of PATH, never from the current folder")
+    print("ok: agy and codex are started from a folder of PATH, never from the current folder")
 
 
 def agy_presence_lock():
@@ -3910,7 +3913,8 @@ def agy_presence_lock():
                     fcntl.flock = flock
             real = os.path.join(presence, conversation + ".lock")
             here = {"CreateFile": lambda *a: 5, "locking": lambda *a: None}
-            sys.modules["_winapi"] = types.SimpleNamespace(CreateFile=lambda *a: here["CreateFile"](*a))
+            closed = []
+            sys.modules["_winapi"] = types.SimpleNamespace(CreateFile=lambda *a: here["CreateFile"](*a), CloseHandle=closed.append)
             im.msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=lambda *a: here["locking"](*a),
                                               open_osfhandle=lambda h, flags: os.open(real, os.O_RDONLY))
             if had["agy_open"]:
@@ -3924,6 +3928,8 @@ def agy_presence_lock():
                 got = push()
                 here[what] = was
                 assert (got.errno if isinstance(got, OSError) else got) == want, (what, number, winerror, got)
+            im.msvcrt.open_osfhandle = refuse(24)
+            assert push().errno == 24 and closed == [5], "a handle that no descriptor takes over is closed"
         finally:
             for name, value in (("HOME", home), ("USERPROFILE", user)):
                 os.environ.pop(name, None) if value is None else os.environ.update({name: value})

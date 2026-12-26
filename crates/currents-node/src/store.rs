@@ -637,6 +637,8 @@ impl<T: Clone> Kept<T> {
         }
         let new = work()?;
         let mut k = kept.lock().unwrap();
+        // Work that took long ends after a change: what others found out since then stays.
+        if k.at.0 > at.0 || k.at.1 > at.1 { return Ok(new); }
         if k.at != at || k.of.len() >= most { *k = Kept { at, of: HashMap::new() }; }
         k.of.insert(key.into(), new.clone());
         Ok(new)
@@ -3902,6 +3904,17 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who read slowly brings the state from before a change, and must not throw away what was found out after it.
+    #[test]
+    fn a_slow_reader_leaves_what_is_newer() {
+        let kept = Mutex::new(Kept::default());
+        let get = |at, key: &str, v: i32| Kept::get(&kept, 10, at, key, || Ok(v)).unwrap();
+        assert_eq!(get((11, 0), "list", 1), 1);
+        assert_eq!((get((10, 0), "list", 2), get((10, 0), "other", 3)), (2, 3), "each is given what it worked out");
+        assert_eq!(get((11, 0), "list", 4), 1, "still kept");
+        assert_eq!((get((11, 1), "list", 5), get((11, 0), "list", 6), get((11, 1), "list", 7)), (5, 6, 5));
+    }
 
     /// Beta report: a node kept every envelope it could not open (mail for other hosts) for good, so it could count
     /// and time other people's mail indefinitely. Sealed rows past relay_days go, their ids stay: day hashes still

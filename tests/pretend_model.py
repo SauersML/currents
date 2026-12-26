@@ -49,7 +49,9 @@ def turns(q):
     out = []
     for m in q.get("messages") or q.get("contents") or (q["input"] if isinstance(q.get("input"), list) else []):
         role, parts = m.get("role"), m.get("content") if "content" in m else m.get("parts")
-        if role in ("assistant", "model"):
+        if role == "model" and any("functionResponse" in p for p in parts if isinstance(p, dict)):  # so says Antigravity
+            out.append(("tool", words(parts)))
+        elif role in ("assistant", "model"):
             out.append(("model", words(parts)))
         elif role == "tool" or str(m.get("type", "")).endswith("call_output"):
             out.append(("tool", words(m)))

@@ -41,6 +41,7 @@ def main():
         ap.add_argument("--" + name, type=os.path.abspath, required=name in ("bin", "currents"))
     ap.add_argument("--version", default="0.5.8", help="the older release in --old DIR")
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--only", default="", help="only the stories whose name has these words in it")
     a = ap.parse_args()
     with open(a.bin, "rb") as f:
         if os.name == "nt" or b"TEST_CLOCK" not in f.read():
@@ -56,6 +57,12 @@ def main():
     cases += [dict(ahead=t, restart=True, then=x) for t in ("2 minutes", "20 minutes") for x in ("again", "fig", "moss")]
     if a.old and a.shim:
         cases += [dict(ahead=t, restart=True, **{side: a.version}) for t in times for side in ("member", "creator")]
+    def name(c):
+        return "ahead %s%s%s%s%s" % (
+            c["ahead"], ", fig added later" if c.get("added") else "", ", restarted" if c["restart"] else "",
+            ", then " + {"again": "removed again", "fig": "a new key for fig", "moss": "a new key for moss"}[c["then"]] if c.get("then") else "",
+            "".join(", the %s's node is %s" % (k, c[k]) for k in ("creator", "member") if c.get(k)))
+    cases = [c for c in cases if a.only in name(c)]
     failed = 0
     try:
         for c, r in zip(cases, lives.pool_of(a, [dict(story(**dict(c, ahead=times[c["ahead"]])), plant="case-%d" % i) for i, c in enumerate(cases)], root)):
@@ -63,10 +70,8 @@ def main():
             said = [line[7:].strip()[:150] for line in r["told"] if " remove: " in line]
             told_only = bool(c.get("creator"))
             failed += bool(wrong) and not told_only
-            print("%s ahead %s%s%s%s%s: the removal answers %s; %s" % (
-                "PASS" if not wrong else "told" if told_only else "FAIL", c["ahead"], ", fig added later" if c.get("added") else "", ", restarted" if c["restart"] else "",
-                ", then " + {"again": "removed again", "fig": "a new key for fig", "moss": "a new key for moss"}[c["then"]] if c.get("then") else "",
-                "".join(", the %s's node is %s" % (k, c[k]) for k in ("creator", "member") if c.get(k)), said, "; ".join(wrong)[:700] or "nothing more is sealed to fig"), flush=True)
+            print("%s %s: the removal answers %s; %s" % (
+                "PASS" if not wrong else "told" if told_only else "FAIL", name(c), said, "; ".join(wrong)[:700] or "nothing more is sealed to fig"), flush=True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
         if a.workdir:

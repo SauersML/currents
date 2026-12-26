@@ -1231,6 +1231,49 @@ mod tests {
         assert!(s == 403 || s == 404 || s == 405, "a read-only view: {s}");
     }
 
+    /// A file that is fetched only once somebody opens it: the page's own look does not fetch it, its reader's click does,
+    /// and what was clicked counts as opened.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_opened_in_the_page_is_fetched_and_counts_as_opened() {
+        let (node, alice, b, _, _rx) = crate::node::tests::setup();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+        let id = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
+        node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [id] })).unwrap();
+        let sealed_file = node.store.get_blob(&id).unwrap().unwrap();
+        let guest = currents_core::keys::fmt_key(&b.public());
+        {   // as if a guest had sent it and nobody had opened it yet
+            let db = node.store.conn();
+            db.execute("DELETE FROM uploads", []).unwrap();
+            db.execute("DELETE FROM blobs", []).unwrap();
+            db.execute("INSERT OR IGNORE INTO pending_blobs (id) VALUES (?)", [&id]).unwrap();
+            db.execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?, ?, NULL, 0)", [&id, &guest]).unwrap();
+        }
+        let node = Arc::new(node);
+        let state = AppState { node: node.clone(), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        let (look, click) = (format!("/ui/api/files/{id}"), format!("/ui/api/files/{id}?open=1"));
+        assert_eq!(sealed(addr, &key, &look, None).await.0, 404);
+        assert!(node.store.on_demand(&id).unwrap(), "a look fetches nothing");
+        let (n, i) = (node.clone(), id.clone());
+        let comes = tokio::task::spawn_blocking(move || {
+            let began = std::time::Instant::now();
+            while n.store.on_demand(&i).unwrap() && began.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(50)); }
+            n.store.put_blob(&i, &sealed_file, currents_core::now_millis()).unwrap();
+        });
+        let (s, got) = sealed(addr, &key, &click, None).await;
+        assert!(s == 200 && got == b"a map", "{s}: {}", String::from_utf8_lossy(&got));
+        comes.await.unwrap();
+        // One that came by itself: a look leaves it unopened.
+        node.store.conn().execute("INSERT OR REPLACE INTO guard_blobs (id, node, size, opened) VALUES (?, ?, 5, 0)", [&id, &guest]).unwrap();
+        let opened = || node.store.conn().query_row("SELECT opened FROM guard_blobs WHERE id = ?", [&id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((sealed(addr, &key, &look, None).await.0, opened()), (200, 0));
+        assert_eq!((sealed(addr, &key, &click, None).await.0, opened()), (200, 1));
+    }
+
     /// POST /ui/api/x with `body`: the status and the answer's bytes.
     async fn raw(addr: std::net::SocketAddr, body: &[u8]) -> (u16, Vec<u8>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

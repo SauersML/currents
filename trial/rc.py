@@ -196,18 +196,25 @@ def since_056(a):
         rc, out = g.cur("start", "juniper", "--no-relay", "--listen", g.udp, "--api", g.api); check("  a new node starts in its place", rc == 0 and g.running() == NEW, out)
         g.stop()
     finally: OLD = was
+VIEW = r"""
+import base64, json, os, sys
+sys.path.insert(0, sys.argv[1])
+from current import ui_call
+at, key, data = int(sys.argv[2]), sys.argv[3], os.urandom(5 << 20)
+st, inner, j, _, _ = ui_call(at, key, "POST", "/ui/api/files", {"name": "map.png", "type": "image/png", "data": base64.urlsafe_b64encode(data).decode().rstrip("=")})
+f = j.get("file") or {}
+sent = ui_call(at, key, "POST", "/ui/api/messages", {"current": "attic", "text": "a map", "files": [f.get("id", "")], "open": True})[1]
+print("RESULT", json.dumps({"file": [st, inner, f.get("size") == len(data)], "letter": sent, "without": ui_call(at, key, "POST", "/ui/api/files", raw=os.urandom(5 << 20))[0]}))
+"""
 def view(a):
-    """The page of `currents ui --post`: a file goes in, and nothing large without the link's key."""
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests"))
-    from current import ui_call
-    print("== THE PAGE"); rc, out = a.me("ui", "--post"); at = int(a.api.split(":")[1]); m = re.search(r"/ui#k=(\S+)", out)
+    """The page of `currents ui --post`: a file goes in, and nothing large without the link's key. By the Python that Currents installed."""
+    print("== THE PAGE"); rc, out = a.me("ui", "--post"); m = re.search(r"/ui#k=(\S+)", out)
     if not check("alice: currents ui --post", rc == 0 and m, out): return
     page = urllib.request.urlopen("http://%s/ui" % a.api, timeout=30).read().decode(); check("  the page is the new one", "--faint: #6e675b" in page and "\u00b7" not in page)
-    import base64
-    data = os.urandom(5 << 20); st, inner, j, _, _ = ui_call(at, m[1], "POST", "/ui/api/files", {"name": "map.png", "type": "image/png", "data": base64.urlsafe_b64encode(data).decode().rstrip("=")})
-    if not check("  it takes a file of 5 MB", (st, inner) == (200, 201) and j["file"]["size"] == len(data), (st, inner, str(j)[:300])): return
-    st, inner, k, _, _ = ui_call(at, m[1], "POST", "/ui/api/messages", {"current": "attic", "text": "a map", "files": [j["file"]["id"]], "open": True}); check("  and sends it with a letter", inner == 201, (inner, str(k)[:300]))
-    st = ui_call(at, m[1], "POST", "/ui/api/files", raw=os.urandom(5 << 20))[0]; check("  5 MB without the key are refused", st == 401, st)
+    open(W + "/view.py", "w").write(VIEW); py = a.p(".local", "share", "currents", "venv", *(("Scripts", "python.exe") if WIN else ("bin", "python")))
+    rc, out = a.run(py, W + "/view.py", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests"), a.api.split(":")[1], m[1])
+    said = re.search(r"RESULT (.*)", out); got = json.loads(said[1]) if said else {}
+    check("  it takes a file of 5 MB, sends it with a letter, and refuses 5 MB without the key", got == {"file": [200, 201, True], "letter": 201, "without": 401}, (rc, out))
 def side_by_side(*fs):
     with ThreadPoolExecutor(len(fs)) as pool: return [f.result() for f in [pool.submit(f) for f in fs]]
 def invite(c, name, *more):

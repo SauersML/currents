@@ -4705,10 +4705,58 @@ def cmd_dm(a):
     current_post(ident, dm_id(ident["name"], a.name), text, a.file)
 
 
+def last_letters(ident, n=3):
+    # The last letters to IDENT, a line of each with its ID: which one was meant?
+    got = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"to_me": 1, "latest": 20}))["messages"]
+    got = [m for m in got if not is_event(m) and not from_node(m) and _addr(m["from"]) != _addr(ident["name"])][-n:]
+    if not got:
+        return "There is no letter to you yet that you could answer."
+    return "The last to you, newest first:\n" + "\n".join("  %s from %s, %s:\n  > %s" % (
+        _name(m["id"]), _name(m["from"]), clock(m["ts"]), _one_line(m.get("text") or "")[:70]) for m in reversed(got))
+
+
+def which_letter(ident, a):
+    # `reply` without an ID, or with something else in its place. One word that is no letter's ID is the text; it goes to the
+    # letter that waits for an answer, if that is one alone and a person asked. Nothing is guessed among several, or for a program.
+    how = "the tool reply with its id" if env_var("TOOLS") else "currents reply ID 'your answer'"
+    if a.text is None:
+        try:
+            m = message(ident, a.id)
+        except Fail as e:
+            if str(e).startswith("409 "):
+                raise Fail("nothing was sent: %s begins the ID of several letters, and the answer itself is missing. Write: %s" % (a.id, how)) from None
+        else:
+            raise Fail("nothing was sent: what do you want to answer to %s from %s? Write: currents reply %s 'your answer'" % (
+                _name(m["id"]), _name(m["from"]), _name(m["id"])))
+        try:
+            r = questions(ident, "to", timeout=10) if for_a_person() and not from_stdin(a.id) else {"n": 0}
+        except (Fail, OSError, HTTPException):
+            r = {"n": 0}
+        if r["n"] == 1 and len(r["letters"]) == 1:
+            a.text, a.id = a.id, r["letters"][0]["id"]
+            print("your answer to %s from %s:" % (_name(a.id), _name(r["letters"][0]["from"])))
+            return
+        raise Fail("nothing was sent: which letter do you want to answer? Write: %s\n%s" % (how, last_letters(ident)))
+    try:
+        message(ident, a.id)
+    except Fail as e:
+        if str(e).startswith("409 ") or "was" in _old_tools_seen:
+            raise  # several, which it says; or an old window's, which letter_of looks for elsewhere
+        if not str(e).startswith(("404 ", "a message id ")):
+            raise
+        raise Fail("nothing was sent: no letter that you can read has the ID %s. Write: %s\n%s" % (_one_line(a.id)[:60], how, last_letters(ident))) from None
+
+
+def from_stdin(text):
+    return text == "-"
+
+
 def cmd_reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
-    ident, m = letter_of(load_identity(a.as_, using="reply"), a.id)
+    ident = load_identity(a.as_, using="reply")
+    which_letter(ident, a)
+    ident, m = letter_of(ident, a.id)
     text = sys.stdin.read() if a.text == "-" else a.text
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
@@ -10786,7 +10834,7 @@ def main():
     p.set_defaults(fn=cmd_dm)
     p = sub.add_parser("reply", help="answer a message in its current, with the same privacy, quoting it")
     p.add_argument("id", help="any unique prefix of the message's id")
-    p.add_argument("text")
+    p.add_argument("text", nargs="?", help="the answer, or - for stdin. At a terminal it may stand alone, if one letter only waits for your answer")
     p.add_argument("--file", action="append")
     p.add_argument("--dm", action="store_true", help="answer its author alone, in your DM")
     p.add_argument("--open", action="store_true", help="it stands in an open current, and your answer is for everybody whose node trusts yours")

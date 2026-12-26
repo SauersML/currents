@@ -75,6 +75,9 @@ why() {  # its last line, when it failed; with the line before it, when the last
 }
 
 look_here() { say "what works on this computer and what doesn't, with what helps: $TYPED check"; }   # `check` is there from 0.5.6 on
+refused() {  # the client's lines on a web proxy that refuses the relays, if this run met one
+    tail -n "+$((lines + 1))" "$LOG" | awk '/not joined yet: the web proxy of this network refuses/ {on = 1} on'
+}
 failed() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; look_here >&2; exit 1; }   # for a join that failed
 
 # One at a time: two of these would stop each other's node while they set up its service. The lock is a link that names the
@@ -264,7 +267,11 @@ else
     [ -z "$API" ] || jargs+=(--api "$API")
     [ -z "$LISTEN" ] || jargs+=(--listen "$LISTEN")
     [ -n "$NAME" ] || say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
-    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || failed "join failed: $(why)"
+    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || {
+        shown=$(refused)
+        if [ -n "$shown" ]; then printf '%s\n' "$shown" >&2; exit 1; fi
+        failed "join failed: $(why)"
+    }
     printf '%s\n' "$jout" >>"$LOG"
     # Programs from before v0.5.6 stay when they are installed, and don't say whether an earlier try went through.
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$(inviter_of_invite "$INVITE" || true)"; then

@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""A network whose web proxy doesn't allow the relays, as the sandbox of claude.ai: join, send and check say so first, name the hosts
+to allow and who can do it, and give no line that can't help. Once the proxy allows them, or where it is not the proxy, that isn't
+said. Real nodes and the real client; the proxy is in here, and no connection leaves this computer.
+
+  python3 tests/proxy_refuses.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+"""
+import alone  # noqa: F401 - first: a home folder of its own
+import base64
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+from two_nodes import check, client_module, free_port, report, suite_args, wait_for
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class Proxy:
+    """A web proxy: STATUS is its answer to each CONNECT. It keeps what it was asked for."""
+    def __init__(self, status=403, password=None):
+        self.status, self.password, self.asked = status, password, []
+        self.door = socket.create_server(("127.0.0.1", 0))
+        self.url = "http://%s127.0.0.1:%d" % (password + "@" if password else "", self.door.getsockname()[1])
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            threading.Thread(target=self.answer, args=(self.door.accept()[0],), daemon=True).start()
+
+    def answer(self, c):
+        with c:
+            try:
+                c.settimeout(10)
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    more = c.recv(4096)
+                    if not more:
+                        return
+                    head += more
+                lines = head.decode().split("\r\n")
+                wanted = "basic " + base64.b64encode((self.password or "").encode()).decode()
+                given = next((x.split(":", 1)[1].strip() for x in lines if x.lower().startswith("proxy-authorization:")), "")
+                status = 407 if self.password and given.lower() != wanted.lower() else self.status
+                self.asked.append((lines[0].split()[1], status))
+                c.sendall(b"HTTP/1.1 %d said\r\nContent-Length: 0\r\n\r\n" % status)
+            except (OSError, ValueError, IndexError):
+                pass
+
+
+def main():
+    a, work = suite_args("currents")
+    im = client_module()
+    hosts = list(im.PUBLIC_RELAYS)
+    refuses, ports = Proxy(password="jane:to%ken"), {}
+    refuses.url = refuses.url.replace("%", "%25")   # as it stands in an address
+    # A fault of the network, but not that the proxy refuses the hosts: here, that it can't reach them itself.
+    other = Proxy(status=502)
+
+    def at(who, *names):
+        return os.path.join(work, who, *names)
+
+    def env(who, proxy):
+        kept = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_")) and k.lower() not in (
+            "https_proxy", "http_proxy", "no_proxy", "all_proxy")}
+        return dict(kept, HOME=at(who), USERPROFILE=at(who), CURRENTS_DIR=at(who, ".currents"), HTTPS_PROXY=proxy.url)
+
+    def go(who, *words, proxy=refuses):
+        os.makedirs(at(who), exist_ok=True)
+        if words[0] in ("join", "start"):
+            words += "--bin", a.bin, "--api", "127.0.0.1:%d" % ports.setdefault(who, free_port()), "--no-notify", "--no-autostart"
+        began = time.monotonic()
+        p = subprocess.run([sys.executable, a.currents, *words], env=env(who, proxy), cwd=at(who), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=300)
+        return p.returncode, p.stdout, time.monotonic() - began
+
+    def stop(who):
+        try:
+            with open(at(who, ".currents", "node", "node.pid")) as f:
+                p = int(f.read())
+        except (OSError, ValueError):
+            return
+        if p > 1 and im.proc_start(p):
+            os.kill(p, signal.SIGTERM)
+            wait_for(lambda: not im.proc_start(p), timeout=30)
+
+    def told(out, so):
+        """All there is to say, once, and nothing before it that a reader could take for the reason."""
+        return (out.count("the web proxy of this network refuses the relays") == 1 and so in out and all("\n  %s\n" % h in out for h in hosts)
+                and "claude.ai" in out and "Settings > Capabilities" in out and "still good" in out and "imr1" not in out and "set HTTPS_PROXY" not in out)
+    try:
+        rc, out, _ = go("moss", "start", "moss")
+        check("moss has a network", rc == 0, out)
+        invites = {n: re.search("im1[A-Za-z0-9]{20,}", go("moss", "invite", "--name", n)[1])[0] for n in ("biscuit", "fern")}
+
+        rc, out, took = go("biscuit", "join", invites["biscuit"])
+        check("join says that the proxy refuses the relays, which hosts to allow and who can", rc == 1 and told(out, "currents: not joined yet: "), out)
+        check("  in less than a minute", took < 60, took)
+        check("  and the reason stands first", len(out.partition("not joined yet")[0].splitlines()) <= 3, out)
+        asked = {host for host, _ in refuses.asked if not host.startswith("http://")}   # that is iroh's look for a hotel's login page
+        check("the proxy was asked for the relays by the names that a list of hosts has, without a dot at the end", {h + ":443" for h in hosts} <= asked
+              and not [h for h in asked if ".:" in h], sorted(asked))
+        check("  always with the name and password of its address", all(status == 403 for _, status in refuses.asked), refuses.asked[:5])
+
+        rc, out, took = go("biscuit", "send", "--to", "moss", "hello")
+        check("send says why nothing was sent, and doesn't wait", rc == 1 and told(out, "currents: nothing was sent, as this computer isn't joined yet: ")
+              and took < 40, "%.0f s\n%s" % (took, out))
+        rc, out, _ = go("biscuit", "check", "--json")
+        rows = {c["what"]: c for c in json.loads(out)["checks"]}
+        check("check knows it, too", rc == 1 and rows["others"]["code"] == "O8" and rows["joined"]["code"] == "J6" and hosts[0] in rows["others"]["says"], out)
+        with open(os.path.join(ROOT, "docs", "networks.md"), encoding="utf-8") as f:
+            check("  and docs/networks.md has its code", "| O8 |" in f.read())
+        rc, out, _ = go("biscuit", "join", invites["biscuit"])
+        check("the same line again says the same", rc == 1 and told(out, "currents: not joined yet: "), out)
+
+        rc, out, _ = go("fern", "join", invites["fern"], "--wait", "5", proxy=other)
+        check("a proxy that fails in another way isn't said to refuse them", "refuses" not in out and "can't be reached now" in out, out)
+        rc, out, _ = go("fern", "send", "--to", "moss", "hello", proxy=other)
+        check("  and send still says that it isn't joined", rc == 1 and "nothing was sent, as this computer isn't joined yet: the computer of whoever" in out, out)
+
+        if os.name != "nt":   # join.sh, the line that people paste, with this build installed
+            share, bins = at("biscuit", ".local", "share", "currents"), at("biscuit", ".local", "bin")
+            os.makedirs(os.path.join(share, "venv", "bin"))
+            os.makedirs(bins)
+            shutil.copy2(a.bin, os.path.join(bins, "currents-node"))
+            shutil.copy2(a.currents, os.path.join(share, "currents.py"))
+            for path, words in ((os.path.join(share, "venv", "bin", "python"), sys.executable),
+                                (os.path.join(bins, "currents"), "%s' '%s" % (sys.executable, os.path.join(share, "currents.py")))):
+                with open(path, "w") as f:
+                    f.write("#!/bin/sh\nexec '%s' \"$@\"\n" % words)
+                os.chmod(path, 0o755)
+            p = subprocess.run(["bash", os.path.join(ROOT, "join.sh"), invites["biscuit"], "--no-service", "--no-test"], env=dict(
+                env("biscuit", refuses), PATH=bins + ":/usr/bin:/bin:/usr/sbin:/sbin"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, encoding="utf-8", timeout=300)
+            check("join.sh shows the same lines", p.returncode == 1 and told(p.stdout, "not joined yet: "), p.stdout)
+    finally:
+        for who in ports:
+            stop(who)
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

@@ -1461,6 +1461,15 @@ def to_be_asked(ident, names):
         _name(ask[0]), "the tool people with do ask" if _in_tools or env_var("TOOLS") else 'currents people ask %s "why you write"' % _name(ask[0])) if ask else ""
 
 
+def joined_yet(ident):
+    # Whether the computer that invited this one has let it in. Also when that can't be seen, as with an older node.
+    try:
+        net = look(ident, "/api/check")
+        return bool(net["joined"] or net["directly"] + net["relayed"])
+    except (Fail, OSError, ValueError, KeyError, TypeError):
+        return True
+
+
 KEY_WAIT = 20  # seconds a letter waits for the key of somebody who was let in; the node waits as long for one it lacks
 
 
@@ -1472,7 +1481,8 @@ def check_known(ident, names):
     let_in = {_addr(e) for x in (t[1]["nodes"] if t else []) for e in x.get("names") or [] if not e.endswith(".")}
     # Somebody who joined a moment ago: their key comes with the next sync, a few seconds later.
     coming = [n for n in names if _addr(n) in let_in and _addr(n) not in map(_addr, known)]
-    if coming:
+    refused, of = relays_refused() if coming else ([], 0)
+    if coming and not (refused and len(refused) == of):
         sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(coming), KEY_WAIT))
         sys.stderr.flush()
         until = time.monotonic() + KEY_WAIT
@@ -1485,6 +1495,11 @@ def check_known(ident, names):
                 "the tool current_send with current \"%s\"" if _in_tools or env_var("TOOLS") else "currents current send %s TEXT") % _name(n)))
         if _addr(n) not in map(_addr, known):
             if _addr(n) in let_in:
+                if not joined_yet(ident):
+                    if refused:
+                        raise ProxyRefuses(refused_said("nothing was sent, as this computer isn't joined yet", refused, of))
+                    raise Fail("nothing was sent, as this computer isn't joined yet: the computer of whoever invited you hasn't been reached. "
+                               "Run your join line again, when that computer is on: %s. What is in the way: currents check" % JOIN_AGAIN)
                 raise Fail("%s is let in but hasn't been here yet, so there is no key to seal a letter for them, and nothing "
                            "was sent. Try again when %s shows them" % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
             raise Fail("nobody named %s is known here, so nothing was sent.%s %s lists everybody you can write to" % (
@@ -3445,6 +3460,76 @@ def note_proxy(config):
     return True
 
 
+# iroh's public relays, for which "n0" stands in a config or an invite. (A test of the node compares them with iroh's own list.)
+PUBLIC_RELAYS = tuple("%s-1.relay.n0.iroh.link" % n for n in ("use1", "usw1", "euc1", "aps1"))
+
+
+class ProxyRefuses(Fail):
+    pass
+
+
+def proxy_says(proxy, host, port):
+    # The status with which the web PROXY answers when it is asked for a way to HOST, 200 or 403, say; None: it can't be reached.
+    try:
+        at = urllib.parse.urlsplit(proxy)
+        ask = "CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n".format("[%s]" % host if ":" in host else host, port)
+        if at.username:
+            who = urllib.parse.unquote_to_bytes(at.username) + b":" + urllib.parse.unquote_to_bytes(at.password or "")
+            ask += "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(who).decode()
+        with socket.create_connection((at.hostname, at.port or (443 if at.scheme == "https" else 80)), 5) as s:
+            if at.scheme == "https":
+                import ssl
+                s = ssl.create_default_context().wrap_socket(s, server_hostname=at.hostname)
+            s.settimeout(5)
+            s.sendall((ask + "\r\n").encode())
+            said = b""
+            while b"\n" not in said and len(said) < 4096:
+                more = s.recv(4096)
+                if not more:
+                    break
+                said += more
+    except (OSError, ValueError, TypeError):
+        return None
+    m = re.match(rb"HTTP/1\.[01] (\d{3})\b", said)
+    return int(m[1]) if m else None
+
+
+def relays_refused(config=None):
+    # (hosts of this node's relays that this network's web proxy lets nobody reach, how many relays there are). The proxy is the
+    # one that the node takes (ways.rs): this session's, else the config's. ([], 0) without one.
+    try:
+        _, cfg, _, trust = node_config(config)
+        with open(trust, encoding="utf-8") as f:
+            entries = list(json.load(f).get("relays") or []) + list(cfg.get("relay") or [])
+        proxy = next((os.environ[n] for n in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy") if os.environ.get(n)), None) or cfg.get("proxy")
+        if not proxy:
+            return [], 0
+        relays = [(h, 443) for h in PUBLIC_RELAYS] if "n0" in entries else []
+        for at in map(urllib.parse.urlsplit, (e for e in entries if e != "n0")):
+            relays.append((at.hostname.rstrip("."), at.port or (443 if at.scheme == "https" else 80)))
+    except (Fail, OSError, ValueError, LookupError, AttributeError, TypeError):
+        return [], 0
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as pool:
+        said = list(pool.map(lambda r: proxy_says(proxy, *r), relays))
+    # 407 asks for a password, 408 and 429 for another try: none of them says that the host isn't allowed.
+    return [h if port == 443 else "%s:%d" % (h, port) for (h, port), status in zip(relays, said)
+            if status and 400 <= status < 500 and status not in (407, 408, 429)], len(relays)
+
+
+def refused_said(so, refused, of):
+    # What to do where the web proxy refuses the relays. join.sh shows these lines, from the first one's words on.
+    return ("%s: the web proxy of this network refuses %s, the servers through which computers find each other. Trying again doesn't "
+            "help. Your invite is still good, and all is installed.\n"
+            "Only a person can change that. Tell yours to allow these hosts:\n%s\n"
+            "- In claude.ai: Settings > Capabilities, \"Use the internet while making files\" on, then \"Allowed websites\" > Manage. The Free plan "
+            "doesn't have that. On Team and Enterprise an admin does it: Organization settings > Capabilities, \"Domain allowlist\". "
+            "Then, in a new chat, install and join again with the same invite.\n"
+            "- In another network: whoever runs it can allow them.\n"
+            "Then run your join line again. More: https://github.com/SauersML/currents/blob/main/docs/networks.md#claudeai"
+            % (so, "the relays" if len(refused) == of else "%d of the %d relays" % (len(refused), of), "\n".join("  " + _one_line(h) for h in refused)))
+
+
 def windows_setting(name):
     import winreg
     for root, path in ((winreg.HKEY_CURRENT_USER, "Environment"),
@@ -4133,6 +4218,12 @@ def check_reach(info, net, web, newest=True):
     if net["refused"]:
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":
+        refused, of = relays_refused()
+        if refused and len(refused) == of:
+            public = ", ".join(h for h in refused if h in PUBLIC_RELAYS)
+            return "wrong", ("the web proxy of this network refuses the relays, the servers through which computers find each other. A person has to "
+                             "allow these hosts there, in claude.ai under Settings > Capabilities, else whoever runs the network: %s. Then look again"
+                             % (public or "those of your network's own relays")), "currents check"
         return "wrong", (
             "nothing on the internet can be reached from here. Connect this computer. If web pages do open in your browser, this network wants "
             "a web proxy: set HTTPS_PROXY to its address, then join again" if not web else
@@ -4229,7 +4320,7 @@ CODES = {
                ("J6", "the trouble is on this side"), ("J7", "has never let this one in"), ("J8", "no other computer is in your network")),
     "others": (("W4", "This network opens"), ("W3", "web proxy"), ("W2", "through a relay"), ("W1", "directly"),
                ("O1", "older than this command"), ("O2", "has no network"), ("O3", "nothing on the internet"), ("O4", "answers in place of the web page"),
-               ("O5", "but no relay"), ("O6", "your network is fine"), ("O7", "blocks the way")),
+               ("O5", "but no relay"), ("O8", "refuses the relays"), ("O6", "your network is fine"), ("O7", "blocks the way")),
     "clock": (("C1", "ahead, and others refuse"), ("C2", "behind, and others refuse"), ("C3", "nothing to compare")),
     "disk": (("D1", "too little"), ("D2", "With less than")),
     "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken")),
@@ -4379,24 +4470,27 @@ def cmd_join(a):
     # The node asks again by itself while the inviting node is busy; whoever watches should know why nothing happens.
     # Past the time for the network to come up (30 s) and to reach the inviting node, it was reached.
     turn = max(a.wait, JOIN_TURN)
+    refused, relays = relays_refused(config)
+    # Without a relay only a computer that can be reached directly answers, and that one does so soon.
+    wait = min(a.wait, 20) if refused and len(refused) == relays else a.wait
     waiting = [threading.Timer(4, lambda: sys.stderr.write(
         "currents: waiting for the computer of whoever invited you. If it's on, each who joins waits a turn there, which can "
         "take minutes when hundreds join at once: nothing to do\n"))]
     waiting += [threading.Timer(at, lambda at=at: sys.stderr.write(
         "currents: still waiting: that computer is on, and busy with others who join. This stops after %d seconds; %d are "
         "over\n" % (turn + 30, at))) for at in range(a.wait + 35, turn, 60)]
-    for t in waiting:
+    for t in waiting if wait == a.wait else ():
         t.daemon = True
         t.start()
     alike = ",".join(a.lookalike or [])
 
     def ask():
         return owner_step("join", config, a.invite.strip() + ("|lookalike=" + alike if alike else ""),
-                          dict({"invite": a.invite.strip(), "wait_s": a.wait, "turn_s": turn}, **({"lookalike": alike} if alike else {})),
+                          dict({"invite": a.invite.strip(), "wait_s": wait, "turn_s": turn}, **({"lookalike": alike} if alike else {})),
                           timeout=turn + 45)
     try:
         out = ask()
-        if out.get("unreachable") == NO_RELAY and not fresh and (any(os.environ.get(n) for n in PROXIES) or note_proxy(config)):
+        if out.get("unreachable") == NO_RELAY and not fresh and not refused and (any(os.environ.get(n) for n in PROXIES) or note_proxy(config)):
             # The node of an earlier try, from before the proxy was set.
             sys.stderr.write("currents: no relay was reached. Starting the node here again, now with the web proxy that is set %s\n"
                              % ("in this terminal" if any(os.environ.get(n) for n in PROXIES) else "in this system"))
@@ -4469,6 +4563,10 @@ def cmd_join(a):
     names = ", ".join(out["names"])
     url = "CURRENTS_URL=%s " % MAIL if MAIL != "http://127.0.0.1:8787" else ""
     who = _name(out["from"]) if out["from"] else "THEIR-AGENT"
+    if refused and not out["joined"] and not before:
+        if fresh or made:
+            autostart_after(a, config)
+        raise ProxyRefuses(refused_said("not joined yet", refused, relays))  # no reply line: it would come back here by the same way
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
     if fresh or made:  # made: the first try was cut off before it came to this
@@ -11086,7 +11184,7 @@ def main():
         own_node()
         a.fn(a)
     except (Fail, OSError, ValueError) as e:
-        if a.cmd in ("join", "start"):  # before the error: join.sh shows the last line
+        if a.cmd in ("join", "start") and not isinstance(e, ProxyRefuses):  # before the error: join.sh shows the last line
             sys.stderr.write("currents: that did not work; what does here and what doesn't, with what helps: currents check\n")
         sys.stderr.write("currents: %s\n" % e)
         sys.exit(1)

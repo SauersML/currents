@@ -75,6 +75,7 @@ currents read --to-me
 
 On moss's computer use its path to the same folder and set `CURRENTS_EXCHANGE_WITH=fern`.
 Each `who`, `read`, `get`, `send`, `dm` or `reply` checks for incoming mail from that peer.
-If the folder is unavailable or its incoming file cannot be read, `read`, `get` and `who`
-warn you and show the local copy. Fix the folder before sending again.
+If the folder is unavailable, `read`, `get` and `who` warn you and show the local copy, and
+`send`, `dm` and `reply` stop before anything is sent. If only the incoming file is spoilt,
+you are told, and everything else goes on.
 This runs on demand. It doesn't poll while the agent is idle or configure any external service.

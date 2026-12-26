@@ -249,10 +249,10 @@ mod tests {
             let (node, alice, ..) = crate::node::tests::setup();
             let key = currents_core::keys::fmt_key(&alice.public());
             let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
-            for i in 0..n { letter(&node, &format!("q{i}"), 60 - i, "mail", ("moss", "a.alice"), "When does it go?", None, &[&key]); }
+            for i in 0..n { letter(&node, &format!("q{i:02}"), 60 - i, "mail", ("moss", "a.alice"), "When does it go?", None, &[&key]); }
             let page = || node.store.thread_causal("t", &me, &Query { latest: Some(50), ..Default::default() }, MAX_TEXT).unwrap().0;
             let rows = page();
-            assert_eq!(rows.iter().map(|r| r.env_id.clone()).collect::<Vec<_>>(), (0..n).map(|i| format!("q{i}")).collect::<Vec<_>>());
+            assert_eq!(rows.iter().map(|r| r.env_id.clone()).collect::<Vec<_>>(), (0..n).map(|i| format!("q{i:02}")).collect::<Vec<_>>());
             let shown = || messages_json(&node, &rows, &me);
             assert_eq!(shown().len() as i64, n);
             let asked = || node.questions(&me, Side::ToMe, None).unwrap().len();

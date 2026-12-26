@@ -711,7 +711,7 @@ mod tests {
     use crate::node::tests::{hold, sealed_net, token};
     use crate::node::{Caller, Posted};
     use currents_core::keys::Seed;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     struct Net { mac: Node, pod: Node, moss: Caller, tests: Caller, heron: Caller, pickle: Caller, dana: Caller }
 

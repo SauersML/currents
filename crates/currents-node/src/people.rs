@@ -2657,6 +2657,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::node::Opts;
+    use crate::store::Store;
     use currents_core::envelope::{post_digest_meta, Draft, PostStatement};
     use currents_core::keys::Seed;
     use currents_core::{now_ts, Mode, Attest, Body, Cert, Envelope};

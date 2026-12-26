@@ -1516,27 +1516,46 @@ def fake_node(im, state, live=False):
 
 
 def hook_in_each_shell():
-    """Windows: the command of Claude Code's hooks starts the client from a folder with a space and an accent in its name, in Git
-    Bash and in both PowerShells."""
+    """Windows: the command of Claude Code's hooks starts the client, with an address and a folder of one's own, too, when Python and the
+    client lie in a folder with a space and an accent in its name: in Git Bash, both PowerShells and cmd. Where the drive has no short
+    names, in all but cmd."""
     if os.name != "nt":
         return
     im = load()
-    with tempfile.TemporaryDirectory() as d:
+    was = sys.executable, im.short_name, im.MAIL, im.DIR, os.environ.get("CURRENTS_DIR")
+    system = os.path.join(os.environ["SystemRoot"], "System32")
+    shells = [[os.path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-Command"]] + [[p] + more for p, more in (
+        (shutil.which("pwsh"), ["-NoProfile", "-Command"]), (r"C:\Program Files\Git\bin\bash.exe", ["-c"])) if p and os.path.exists(p)]
+    with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
         folder = os.path.join(d, "Zo\u00eb Test")
-        os.mkdir(folder)
-        client = os.path.join(folder, "currents.py")
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder], check=True)
+        client, keys = os.path.join(folder, "currents.py"), os.path.join(folder, "my & keys")
         with open(client, "w") as f:
-            f.write("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
-        im.__file__ = client
-        line = im.notify_hook_command("t.alice")
-        assert im.is_notify_hook(line, "t.alice"), line
-        system = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-        shells = [[system, "-NoProfile", "-Command"]] + [[p] + more for p, more in (
-            (shutil.which("pwsh"), ["-NoProfile", "-Command"]), (r"C:\Program Files\Git\bin\bash.exe", ["-c"])) if p and os.path.exists(p)]
-        for shell in shells:
-            p = subprocess.run(shell + [line], capture_output=True, timeout=60)
-            assert p.returncode == 0 and json.loads(p.stdout) == ["--as", "t.alice", "notify", "hook"], (shell[0], line, p)
-    print("ok: the hooks' command runs in %d shells of Windows" % len(shells))
+            f.write("import json, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
+        try:
+            sys.executable, im.__file__ = os.path.join(folder, "Scripts", "python.exe"), client
+            for short in (was[1], lambda path: None):
+                for own in (False, True):
+                    im.short_name = short
+                    im.MAIL, im.DIR = ("http://127.0.0.1:9", keys) if own else ("http://127.0.0.1:8787", was[3])
+                    os.environ.pop("CURRENTS_DIR", None)
+                    if own:
+                        os.environ["CURRENTS_DIR"] = keys
+                    line = im.notify_hook_command("t.alice")
+                    assert im.is_notify_hook(line, "t.alice"), line
+                    want = (["--url", im.MAIL, "--dir", keys.replace("\\", "/")] if own else []) + ["--as", "t.alice", "notify", "hook"]
+                    lines = [(s[0], s + [line]) for s in shells]
+                    if short(folder):
+                        lines.append(("cmd", '"%s" /d /s /c "%s"' % (os.path.join(system, "cmd.exe"), line)))
+                    for shell, run in lines:
+                        p = subprocess.run(run, input=b"what the hook is told", capture_output=True, timeout=60)
+                        assert p.returncode == 0 and json.loads(p.stdout) == [want, "what the hook is told"], (shell, line, p)
+        finally:
+            sys.executable, im.short_name, im.MAIL, im.DIR = was[:4]
+            os.environ.pop("CURRENTS_DIR", None)
+            if was[4] is not None:
+                os.environ["CURRENTS_DIR"] = was[4]
+    print("ok: the hooks' command runs in %d shells of Windows" % (len(shells) + 1))
 
 
 def pushes():

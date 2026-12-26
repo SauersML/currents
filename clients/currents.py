@@ -71,6 +71,12 @@ def home_folder():
     return old if os.path.isdir(old) and not os.path.isdir(new) else new
 
 
+if __name__ == "__main__":
+    # `--url URL --dir FOLDER` before everything else are CURRENTS_URL and CURRENTS_DIR, for a line that has to run in PowerShell, too.
+    while len(sys.argv) > 2 and sys.argv[1] in ("--url", "--dir"):
+        os.environ["CURRENTS_" + sys.argv[1][2:].upper()] = sys.argv[2]
+        del sys.argv[1:3]
+
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.expanduser(env_var("DIR") or home_folder())
 UA = "currents.py/2"
@@ -5760,30 +5766,43 @@ def claude_hook_names(folder):
     return names
 
 
+def short_name(path):
+    # The name without spaces and accents that Windows gives PATH; None on a drive that has none.
+    short = ctypes.create_unicode_buffer(32768)
+    return short.value if ctypes.WinDLL("kernel32").GetShortPathNameW(ctypes.c_wchar_p(path), short, len(short)) else None
+
+
 def shell_word(path):
-    # PATH as a word for bash. On Windows Claude Code has PowerShell run its hooks where there is no Git Bash, and there a path in quotes
-    # at the start of a line is a text and no program. So it goes without them, if need be under the short name Windows gives it.
+    # The program PATH as the first word of a line. On Windows Claude Code has PowerShell run its hooks where there is no Git Bash, and
+    # there a path in quotes at the start of a line is a text and no program. So it goes without them: under its own name, the short one,
+    # or from the home folder, which Git Bash and PowerShell know as ~ (cmd doesn't).
     if os.name != "nt":
         return shlex.quote(path)
+    home = os.path.expanduser("~")
+    for p in (path, short_name(path), "~" + path[len(home):] if path.lower().startswith(home.lower() + "\\") else None):
+        if p and re.fullmatch(r"[\w:/.~+-]+", p.replace("\\", "/"), re.ASCII):
+            return p.replace("\\", "/")
+    return shlex.quote(path.replace("\\", "/"))
 
-    def plain(p):
-        return re.fullmatch(r"[\w:/.~+-]+", p)
-    word = path.replace("\\", "/")
-    if not plain(word):
-        short = ctypes.create_unicode_buffer(32768)
-        if ctypes.WinDLL("kernel32").GetShortPathNameW(ctypes.c_wchar_p(path), short, len(short)) and plain(short.value.replace("\\", "/")):
-            return short.value.replace("\\", "/")
-    return word if plain(word) else shlex.quote(word)
+
+def shell_argument(val):
+    # The same for a word further on, where quotes do no harm. Those that cmd knows, too, unless a shell would read something in them.
+    if os.name != "nt":
+        return shlex.quote(val)
+    return val if re.fullmatch(r"[\w:/.~+-]+", val, re.ASCII) else '"%s"' % val if not re.search(r'["$`%!\\]', val) else shlex.quote(val)
 
 
 def notify_hook_command(name):
-    # Runs under Claude Code's shell. Node URL and key folder go in as they are now.
-    parts = []
-    if MAIL != "http://127.0.0.1:8787":
-        parts.append("CURRENTS_URL=" + shlex.quote(MAIL))
-    if env_var("DIR"):
-        parts.append("CURRENTS_DIR=" + shlex.quote(DIR))
-    return " ".join(parts + [shell_word(sys.executable), shell_word(os.path.abspath(__file__)), "--as", shlex.quote(name), "notify", "hook"])
+    # Runs under Claude Code's shell. Node URL and key folder go in as they are now: on Windows as arguments, as PowerShell has no
+    # VARIABLE=value before a command.
+    url, folder = MAIL if MAIL != "http://127.0.0.1:8787" else None, DIR if env_var("DIR") else None
+    parts = [shell_word(sys.executable), shell_argument(os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__))]
+    if os.name == "nt":
+        parts += ["--url", shell_argument(url)] if url else []
+        parts += ["--dir", shell_argument(os.path.abspath(folder).replace("\\", "/"))] if folder else []
+    else:
+        parts = [k + "=" + shlex.quote(v) for k, v in (("CURRENTS_URL", url), ("CURRENTS_DIR", folder)) if v] + parts
+    return " ".join(parts + ["--as", shlex.quote(name), "notify", "hook"])
 
 
 def antigravity_hooks_path():

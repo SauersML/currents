@@ -31,6 +31,7 @@ use currents_core::cert::{self, valid_name, valid_namespace_entry};
 use currents_core::keys::{fmt_key, parse_key};
 use currents_core::members::NodeEntry;
 use currents_core::{b64u, b64u_decode, now_millis, MemberList};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
 use crate::node::{safe_current, ApiError, Node};
@@ -915,7 +916,14 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
     let name = r.name.clone();
     let mut row: Option<(String, String)> = None;
     let mut alone: Vec<(String, String)> = Vec::new();
-    let list = edit_trust(node, |list, _, db| {
+    // The same node again, whose answer may have been lost: it hears the same, and nothing changes.
+    let members = node.members.read().unwrap().clone();
+    if members.nodes.iter().any(|n| n.key == r.node.key) {
+        row = node.store.read().query_row("SELECT room, from_ FROM join_invites WHERE nonce = ? AND spent_by = ? AND name = ?",
+                                          [&nonce, &r.node.key, &name], |x| Ok((x.get(0)?, x.get(1)?))).optional().map_err(anyhow::Error::from)?;
+    }
+    let again = row.is_some();
+    let list = if again { members } else { edit_trust(node, |list, _, db| {
         alone.clear(); // of an earlier try
         type InviteRow = (String, String, String, i64, Option<String>, Option<String>, Option<i64>, bool, bool);
         let got: Option<InviteRow> = db.query_row(
@@ -930,8 +938,11 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
                                                   currents_core::ts_from_millis(t))));
         }
         if let Some(by) = spent {
-            if by == r.node.key { row = Some((current, from)); return Ok(()); }  // the same node again: nothing to do
-            return Err(ApiError::new(409, "this invite was already used"));
+            if by != r.node.key { return Err(ApiError::new(409, "this invite was already used")); }
+            if !list.nodes.iter().any(|n| n.key == by) {
+                return Err(ApiError::new(409, "this invite was already used, and the computer that used it was removed here since; ask for a new one"));
+            }
+            if want == name { row = Some((current, from)); return Ok(()); } // back on the trust file, by its owner's hand
         }
         if now_millis() >= exp {
             return Err(ApiError::new(403, format!("the invite expired at {}, and the clock here says {}", currents_core::ts_from_millis(exp),
@@ -998,11 +1009,13 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
         crate::people::joined(node, db, &current, &names, &r.node.key)?;
         row = Some((current, from));
         Ok(())
-    })?;
+    })? };
     let (current, from) = row.expect("set on success");
     let scoped = list.scoped.iter().any(|s| s.key == r.node.key);
-    tracing::info!("node {} joined with an invite for {name} ({})", r.node.key,
-                   if scoped { "scoped: its own names only" } else { "full trust" });
+    if !again {
+        tracing::info!("node {} joined with an invite for {name} ({})", r.node.key,
+                       if scoped { "scoped: its own names only" } else { "full trust" });
+    }
     if !alone.is_empty() {
         let said: Vec<String> = alone.iter().map(|(n, why)| format!("{n} joined, under that name alone. Its other sessions, \
             named {n}.anything, are not let in here, because {why}. Their letters wait at {n}'s computer.")).collect();
@@ -1097,14 +1110,15 @@ pub(crate) fn allow(key: &str, max: usize) -> bool {
 pub const MAX_JOIN_REQUEST: usize = 1024;
 
 /// The nonce of the invite of this node that `req`, a reply signed by `peer`, can still join with: unspent and
-/// unexpired, or spent by `peer` itself, whose answer may not have arrived.
+/// unexpired, or spent by `peer` itself, whose answer may not have arrived, and which is still on the trust file.
 pub fn open_invite(node: &Node, peer: &[u8; 32], req: &[u8]) -> Option<[u8; 16]> {
     let r = read_reply(std::str::from_utf8(req).ok()?).ok()?;
     let peer = fmt_key(peer);
     if r.node.key != peer { return None; }
+    let here = node.members.read().unwrap().nodes.iter().any(|n| n.key == peer);
     node.store.read().query_row(
-        "SELECT 1 FROM join_invites WHERE nonce = ?1 AND (spent_by IS NULL AND exp > ?2 AND (for_key IS NULL OR for_key = ?3) OR spent_by = ?3)",
-        rusqlite::params![b64u(&r.nonce), now_millis(), peer], |_| Ok(())).ok()?;
+        "SELECT 1 FROM join_invites WHERE nonce = ?1 AND (spent_by IS NULL AND exp > ?2 AND (for_key IS NULL OR for_key = ?3) OR spent_by = ?3 AND ?4)",
+        rusqlite::params![b64u(&r.nonce), now_millis(), peer, here], |_| Ok(())).ok()?;
     Some(r.nonce)
 }
 
@@ -1474,6 +1488,30 @@ pub(crate) mod tests {
             let got = join_finish(&b, plan, Outcome::Answered(json!({ "ok": true, "now": now }))).unwrap();
             assert_eq!(got["clock_ms"].as_i64().map(|ms| (ms as f64 / 3_600_000.0).round() as i64), off);
         }
+    }
+
+    /// The same join once more is answered again and changes nothing. A computer that was taken off the trust file since does
+    /// not come back with its old invite, only with a new one.
+    #[test]
+    fn a_used_invite_changes_nothing_and_brings_nobody_back() {
+        let a = node_on([5u8; 32], &["alice"]);
+        let b = node_on([5u8; 32], &[]);
+        let file = || std::fs::read(a.opts.members_file.as_deref().unwrap()).unwrap();
+        let reply = reply_of(&b, &week(&a, "moss"), "moss");
+        let first = answer(&a, &b, &reply);
+        assert_eq!(first["ok"], true, "{first}");
+        let before = file();
+        let again = answer(&a, &b, &reply);
+        assert_eq!((&again["ok"], &again["seq"], &again["under"], &again["scoped"]), (&json!(true), &first["seq"], &first["under"], &first["scoped"]), "{again}");
+        assert!(file() == before, "the trust file was written anew");
+
+        edit_trust(&a, |list, me, _| { list.nodes.retain(|n| n.key == me); list.scoped.clear(); Ok(()) }).unwrap();
+        let before = file();
+        assert!(open_invite(&a, &b.seed.public(), reply.as_bytes()).is_none(), "it waits among the strangers");
+        let v = answer(&a, &b, &reply);
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("already used")) && v.get("seq").is_none() && v.get("people").is_none(), "{v}");
+        assert!(file() == before && !a.members.read().unwrap().is_node(&b.seed.public()));
+        assert_eq!(answer(&a, &b, &reply_of(&b, &week(&a, "moss"), "moss"))["ok"], true, "invited again");
     }
 
     /// Whether a join went through is what the inviting node has said, not what a failed try leaves here.

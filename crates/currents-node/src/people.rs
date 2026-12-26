@@ -753,6 +753,7 @@ pub fn new_only(node: &Node, who: &Caller, name: &str, members: &[String]) -> Re
     let id = list_id(&me(node), &current);
     if !valid_list(&id) { return Err(bad(400, "the name of a current for finding people is made of a to z, digits, dot, dash and underscore, at most 48")); }
     if node.current_state(&current)?.is_some() || group(&node.store.read(), &id)?.is_some() { return Err(bad(409, format!("you already have a current {current}"))); }
+    node.gone(node.list_may_go(who, &current, members)?);
     open_list(node, &id, true)?;
     let list = node.members.read().unwrap().clone();
     let mut unknown = Vec::new();
@@ -777,6 +778,7 @@ pub fn add_only(node: &Node, who: &Caller, id: &str, names: &[String]) -> Result
     let places = names.iter().map(|n| node_of(node, &list, n).map(|k| (n.clone(), k)).ok_or_else(|| bad(404,
         format!("nobody called {0} has joined here. Invite them: currents invite --name {0} --current {1}", shown_name(n), shown_name(current_of(id))))))
         .collect::<Result<Vec<Place>, ApiError>>()?;
+    node.gone(node.list_may_go(who, current_of(id), names)?);
     let mut db = node.store.conn();
     let tx = db.transaction()?;
     for (name, key) in &places { admit(node, &tx, id, name, key)?; }

@@ -428,6 +428,27 @@ fn vouched_id(a: &Agent) -> String {
     format!("{} {}", norm(&a.name), fmt_key(&a.key))
 }
 
+/// What a writer is charged for an attachment that is on its way (`Node::charge_blob`).
+pub struct Charged<'a> {
+    meter: &'a Mutex<crate::meter::Meter>,
+    writer: Option<PublicKey>,
+    left: f64,
+}
+
+impl Charged<'_> {
+    /// All of it is here: BYTES.
+    pub fn came(mut self, bytes: usize) {
+        self.left -= bytes as f64;
+    }
+}
+
+impl Drop for Charged<'_> {
+    fn drop(&mut self) {
+        // Giving back asks for no share of anybody's.
+        if let Some(w) = &self.writer { self.meter.lock().unwrap().charge(w, [0.0, -self.left], [0.0; 2], &[], now_millis()); }
+    }
+}
+
 impl Node {
     pub fn new(
         store: Store,
@@ -872,10 +893,12 @@ impl Node {
         }
     }
 
-    /// Charges (or with negative `bytes`, refunds) attachment bytes to the node that wrote the envelope naming it.
-    pub fn charge_blob(&self, id: &str, bytes: f64) -> Result<()> {
-        let Some(writer) = self.store.blob_writer(id)? else { return Ok(()) };
-        self.charge(&writer, [0.0, bytes], &self.members.read().unwrap().clone())
+    /// Charges the fetch of attachment `id`, of at most `bytes`, to the node that wrote the envelope naming it. What does not
+    /// come of them is given back, however the fetch ends.
+    pub fn charge_blob(&self, id: &str, bytes: f64) -> Result<Charged<'_>> {
+        let Some(writer) = self.store.blob_writer(id)? else { return Ok(Charged { meter: &self.meter, writer: None, left: 0.0 }) };
+        self.charge(&writer, [0.0, bytes], &self.members.read().unwrap().clone())?;
+        Ok(Charged { meter: &self.meter, writer: Some(writer), left: bytes })
     }
 
     pub(crate) fn vouched_agents(&self, members: &MemberList) -> Vec<Agent> {
@@ -1415,7 +1438,11 @@ impl Node {
         }
         // The sender's guard sees what was understood of these fields, so that is what goes out, and nothing else they held.
         let guarded = !own && self.guarded(&who.name);
-        let meta_raw = if guarded && !meta.is_empty() { serde_json::to_string(&meta).map_err(anyhow::Error::from)? } else { meta_raw };
+        let meta_raw = match () {
+            _ if !guarded => meta_raw,
+            _ if meta.is_empty() => String::new(),
+            _ => serde_json::to_string(&meta).map_err(anyhow::Error::from)?,
+        };
         if meta_raw.len() > currents_core::current::MAX_META { return Err(ApiError::new(400, "meta is too long")); }
         let mut answered = None;
         // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
@@ -1512,7 +1539,7 @@ impl Node {
         if guarded {
             let letter = self.as_letter(who, &agents, &members, &recipients, (&to, &thread, &text, mode), &meta)?;
             let files: Vec<crate::leaving::Attached> = attached.iter().filter_map(|(f, plain)| Some(crate::leaving::Attached {
-                name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""), bytes: plain.as_ref()? })).collect();
+                name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""), bytes: crate::leaving::Bytes::Here(plain.as_ref()?) })).collect();
             if files.len() < attached.len() {
                 return refuse(ApiError::new(409, "an attachment has not reached this node yet; try again soon"));
             }
@@ -2114,7 +2141,6 @@ impl Node {
         let at = members.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", ");
         // A current for finding people only is no more than a list (people.rs).
         if let Some(list) = crate::people::only_list(self, current)? {
-            if v["op"] == "add" { self.gone(self.list_may_go(who, current, &members)?); }
             return match v["op"].as_str().unwrap_or("") {
                 "add" => crate::people::add_only(self, who, &list, &members).map(|()| json!({ "note": "" })),
                 "remove" => crate::people::remove_only(self, who, &list, &members).map(|()| json!({})),
@@ -2126,7 +2152,6 @@ impl Node {
         match v["op"].as_str().unwrap_or("") {
             "new" if v["people_only"] == true => {
                 if v["open"] == true { return Err(ApiError::new(400, "a current for finding people is private")); }
-                self.gone(self.list_may_go(who, &format!("{}/{}", norm(&who.name), v["name"].as_str().unwrap_or("").trim()), &members)?);
                 let (current, unknown) = crate::people::new_only(self, who, v["name"].as_str().unwrap_or(""), &members)?;
                 Ok(json!({ "current": current, "room": current, "unknown": unknown, "people_only": true }))
             }
@@ -2169,7 +2194,7 @@ impl Node {
     }
 
     /// Asks before a current for finding people is offered to `members`: its name is all they get of it.
-    fn list_may_go(&self, who: &Caller, current: &str, members: &[String]) -> Result<Option<crate::leaving::Leave>, ApiError> {
+    pub(crate) fn list_may_go(&self, who: &Caller, current: &str, members: &[String]) -> Result<Option<crate::leaving::Leave>, ApiError> {
         self.may_leave(who, json!({ "kind": "event", "to": members.join(","), "current": current, "readers": members, "everybody": false,
                                     "text": format!("offered {current}, a current for finding people") }), &[])
     }
@@ -2206,12 +2231,17 @@ impl Node {
         }
         // Before the add, so that a no leaves the current as it is.
         let looks = plan.mode == Mode::Private && self.guarded(&who.name);
-        let earlier = || -> Result<Vec<GrantItem>, ApiError> {
-            Ok(self.current_keys(who, current)?.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect())
+        // What it can't be shown is not passed on.
+        let earlier = || -> Result<(Vec<GrantItem>, usize), ApiError> {
+            let all: Vec<GrantItem> = self.current_keys(who, current)?.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+            let (mut items, before) = (Vec::new(), all.len());
+            for i in all { if self.showable(&i.env)? { items.push(i); } }
+            let unseen = before - items.len();
+            Ok((items, unseen))
         };
         let mut seen: HashSet<String> = HashSet::new();
         let leaves = if looks {
-            let items = earlier()?;
+            let (items, _) = earlier()?;
             seen.extend(items.iter().map(|i| i.env.clone()));
             self.history_may_go(who, current, names, &items)?
         } else { None };
@@ -2221,10 +2251,15 @@ impl Node {
         // What was posted while the guard looked: those who came since don't have it, and it goes to them only if they may.
         let mut kept_back = None;
         if looks {
-            let new: Vec<GrantItem> = earlier()?.into_iter().filter(|i| !seen.contains(&i.env)).collect();
+            let (items, unseen) = earlier()?;
+            let new: Vec<GrantItem> = items.into_iter().filter(|i| !seen.contains(&i.env)).collect();
             match self.history_may_go(who, current, names, &new) {
                 Ok(l) => { self.gone(l); seen.extend(new.into_iter().map(|i| i.env)); }
                 Err(e) => kept_back = Some(format!("; what was posted there just now was not passed on to them: {}", e.message)),
+            }
+            if unseen > 0 {
+                let (posts, them) = if unseen == 1 { ("post was", "it or an attachment of it is") } else { ("posts were", "they or their attachments are") };
+                kept_back.get_or_insert_default().push_str(&format!("; {unseen} earlier {posts} not passed on to them, because your guard can't be shown it: {them} not on this computer"));
             }
         }
         let mut note = String::new();
@@ -5194,9 +5229,11 @@ pub(crate) mod tests {
         assert_eq!(node.store.blob_writer(&blob).unwrap(), Some(node_b.public()));
         *node.meter.lock().unwrap() = crate::meter::Meter::default();
         let full = MAX_BLOB as f64;
-        assert_eq!((0..100).take_while(|_| node.charge_blob(&blob, full).is_ok()).count(), BURST as usize);
-        assert!(node.charge_blob(&blob, full).unwrap_err().downcast_ref::<Deferred>().is_some());
-        node.charge_blob(&blob, 100.0 - full).unwrap();
+        let mut under_way: Vec<_> = (0..100).map_while(|_| node.charge_blob(&blob, full).ok()).collect();
+        assert_eq!(under_way.len(), BURST as usize);
+        assert!(node.charge_blob(&blob, full).err().unwrap().downcast_ref::<Deferred>().is_some());
+        under_way.pop().unwrap().came(100);
+        assert!(node.charge_blob(&blob, full).is_err(), "it did cost its 100 bytes");
         assert!(node.charge_blob(&blob, full - 200.0).is_ok(), "a 100-byte attachment frees the rest of its reservation");
     }
 

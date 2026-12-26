@@ -81,6 +81,9 @@ pub fn now_millis() -> i64 {
 /// build only, so that a test can move the clock of one node while it runs (tests/lives.py) and never the computer's.
 #[cfg(debug_assertions)]
 fn test_clock() -> i64 {
+    // Whoever lets this into a release build learns it from the compiler: a clock that somebody else can set in
+    // people's programs would undo the order of everything.
+    const { assert!(cfg!(debug_assertions)) };
     static FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let file = FILE.get_or_init(|| env("TEST_CLOCK"));
     file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()?.trim().parse().ok()).unwrap_or(0)

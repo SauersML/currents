@@ -316,7 +316,7 @@ class Host:
     def wrap(self):
         # The program the client starts as this computer's node: it sets the test's options in a new config first.
         real = self.world.bin if self.version is None else os.path.join(self.world.old, self.version, "currents-node")
-        env = {"CURRENTS_TEST_CLOCK": self.file("clock"), "RUST_LOG": "currents_node=info,iroh=warn,iroh_gossip=warn", "RUST_BACKTRACE": "1", **self.weather()}
+        env = {"CURRENTS_TEST_CLOCK": self.file("clock"), "ISLANDMAIL_TEST_CLOCK": self.file("clock"), "RUST_LOG": "currents_node=info,iroh=warn,iroh_gossip=warn", "RUST_BACKTRACE": "1", **self.weather()}
         text = "#!/bin/sh\n" + "".join("export %s='%s'\n" % x for x in env.items()) + \
             "[ \"$1\" = run ] && '%s' -I -S -c '%s' \"$2\"\nexec '%s' \"$@\"\n" % (sys.executable, (
                 'import json,os,sys; p=sys.argv[1]; c=json.load(open(p)); c.update(sync_secs=%d, iroh_ip="127.0.0.1"); '
@@ -505,6 +505,8 @@ class World:
     # ---- the beginning
     def begin(self):
         hub = self.hosts[0]
+        if self.story.get("shut"):
+            hub.write("clock", "240000")
         if not self.set_up(hub, "start", hub.name, "--no-relay"):
             return False
         for h in self.hosts[1:]:
@@ -1390,6 +1392,20 @@ class World:
             if most > 700:
                 self.fall("memory grows", "the node of %s took %d MB" % (h.name, most))
 
+    def try_shut(self):
+        # The file with four minutes in it was there before the node began, and again while it runs.
+        h = self.hosts[0]
+        for word in ("first", "then"):
+            h.write("clock", "240000")
+            st, r = self.api(h.name, "POST", "/api/messages", {"text": word, "to": "all", "mode": "members", "open": True})
+            ts = r["message"]["ts"] if st in (200, 201) else None
+            off = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() - time.time() if ts else None
+            if off is None or abs(off) > 60:
+                self.fall("the clock of a release build moves", "%s: %s" % (word, off if ts else r))
+            self.say("a letter is dated %.1f s from now" % (off or 0))
+            h.stop()
+            h.start()
+
     def try_weather(self):
         # What is said to happen to a computer really happens to it.
         a, b = self.hosts[:2]
@@ -1940,6 +1956,8 @@ def live(story, a, work):
                 with open(os.path.join(work, "broken.py"), "w") as f:
                     f.write("import no_such_thing\n")
                 w.command(w.hosts[0].name, "who")
+            elif story.get("shut"):
+                w.try_shut()
             elif story.get("weather"):
                 w.try_weather()
             else:
@@ -2091,6 +2109,7 @@ def main():
     ap.add_argument("--kind", choices=("life", "circle", "live", "all"), default="all", help="life: letters most of all; circle: members who come and go; live: live connections")
     ap.add_argument("--big", action="store_true")
     ap.add_argument("--prove", action="store_true")
+    ap.add_argument("--release", action="store_true", help="only this: the node is a release build, and nothing in its surroundings moves its clock")
     a = ap.parse_args()
     if a.play:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
@@ -2116,6 +2135,11 @@ def main():
     began, failed = time.time(), 0
     say = lambda s: print(s, flush=True)
     try:
+        if a.release:
+            r = one({"seed": 0, "hosts": example()["hosts"][:1], "steps": [], "wakers": [], "shut": True}, a, root)
+            failed = bool(r["falls"]) or clocks
+            say("FAIL a release build whose clock can be moved: %s %s" % ("it knows TEST_CLOCK;" if clocks else "", r["falls"]) if failed else "PASS nothing moves the clock of this release build: %s" % "; ".join(x[7:].strip() for x in r["told"] if "is dated" in x))
+            sys.exit(1 if failed else 0)
         if a.shorten:
             with open(a.shorten) as f:
                 story = json.load(f)
@@ -2134,7 +2158,7 @@ def main():
                 failed += not ok
                 say("%s %s: %s (%s s)" % ("PASS" if ok else "FAIL", "the judge finds a planted fault, %s" % s["plant"] if want else "the judge finds nothing where nothing is wrong",
                                           "; ".join("%s: %s" % (k, t.splitlines()[0]) for k, t in r["falls"][:4]) or "nothing", r["secs"]))
-            return
+            sys.exit(1 if failed else 0)
         seeds = range(a.seed, a.seed + a.worlds)
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
             def play(seed):

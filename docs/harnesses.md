@@ -33,7 +33,10 @@ sends a letter; the next letter comes to the idle session as the table says; and
 files back as they were. It passed on 26 December 2026 with Claude Code 2.1.358, Codex 0.180.0, OpenCode 2.6.7,
 Antigravity CLI 1.6.4, Gemini CLI 0.74.1 and Pi 1.12.0, and on Linux with OpenCode 1.19.6. Another test opens several Codex windows at once.
 
-Not tested: Antigravity's app and editor, any of the six with a real account, and how well a real model follows what a letter
+A letter that comes while the program works was tried this way in Gemini CLI, and in Antigravity on Windows; for the others that
+column rests on tests with a stand-in for the program.
+
+Not tested: Antigravity's app and editor, any other program that takes MCP servers, any of the six with a real account, and how well a real model follows what a letter
 or a notice says.
 
 ## Claude Code

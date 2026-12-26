@@ -710,7 +710,7 @@ fn current_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
         "ts": r.get::<_, String>(3)?, "sender": r.get::<_, String>(4)?,
         "snippet": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
         "senders": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(6)?).unwrap_or(json!([])),
-        "unread": r.get::<_, i64>(7)?, "unread_mentions": r.get::<_, i64>(8)?,
+        "unread": r.get::<_, i64>(7)?, "unread_mentions": r.get::<_, i64>(8)?, "read_upto": r.get::<_, i64>(13)?,
         "last_kind": r.get::<_, String>(9)?, "to": r.get::<_, String>(11)?,
         "mentions": r.get::<_, Option<String>>(12)?.unwrap_or_default(),
     }))
@@ -2357,8 +2357,8 @@ impl Store {
     }
 
     /// The currents (threads) with a message the viewer can see, latest first: thread, count, last row fields (the last
-    /// message, else the last membership event), the viewer's unread count (after its read cursor, not its own), and
-    /// the distinct senders. Read from `room_vis` (the viewer's keys' entries), never by a scan of the rows.
+    /// message, else the last membership event), the viewer's unread count (after its read cursor, not its own, no
+    /// membership events), that cursor, and the distinct senders. Read from `room_vis` (the viewer's keys' entries), never by a scan of the rows.
     pub fn current_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
         if viewer.is_node_view() {
             return self.current_rows_scan(viewer, limit);
@@ -2373,12 +2373,12 @@ impl Store {
                   r AS (SELECT thread, MAX(last_id) AS last_id FROM room_reads WHERE reads_as(viewer, ?3) GROUP BY thread),
                   t AS (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
                                json_group_array(DISTINCT sender) AS senders,
-                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 THEN 1 END) AS unread,
-                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 AND instr(mentions, ?2) > 0 THEN 1 END)
-                                 AS unread_mentions
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 AND kind != 'event' THEN 1 END) AS unread,
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 AND kind != 'event' AND instr(mentions, ?2) > 0 THEN 1 END)
+                                 AS unread_mentions, COALESCE(MAX(r.last_id), 0) AS read_upto
                         FROM v LEFT JOIN r USING (thread) GROUP BY thread)
              SELECT t.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
-                    m.kind, m.env_id, m.recipient, m.mentions
+                    m.kind, m.env_id, m.recipient, m.mentions, t.read_upto
              FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?5"))?;
         let rows = st.query_map(params![keys, name, viewer.key, viewer.sub, limit], current_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2404,13 +2404,13 @@ impl Store {
             "WITH r AS (SELECT thread, MAX(last_id) AS last_id FROM room_reads WHERE reads_as(viewer, ?) GROUP BY thread),
                   t AS (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
                                json_group_array(DISTINCT sender) AS senders,
-                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? THEN 1 END) AS unread,
-                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? AND instr(mentions, ?) > 0 THEN 1 END)
-                                 AS unread_mentions
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? AND kind != 'event' THEN 1 END) AS unread,
+                               COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ? AND kind != 'event' AND instr(mentions, ?) > 0 THEN 1 END)
+                                 AS unread_mentions, COALESCE(MAX(r.last_id), 0) AS read_upto
                         FROM (SELECT {SHOWN_IN} AS thread, id, kind, sender, sender_sub, mentions FROM messages WHERE {})
                              LEFT JOIN r USING (thread) GROUP BY thread)
              SELECT t.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
-                    m.kind, m.env_id, m.recipient, m.mentions
+                    m.kind, m.env_id, m.recipient, m.mentions, t.read_upto
              FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", visible_sql(viewer)))?;
         let k = &viewer.key;
         let rows = st

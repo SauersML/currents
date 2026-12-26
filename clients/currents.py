@@ -1406,7 +1406,7 @@ def cmd_remove(a):
             continue
         for r in currents:
             there = [m for m in r.get("members") or [] if any(_covers(e, _addr(m)) for e in names)]
-            if not there or r["kind"] not in ("private", "open"):
+            if not there or r["kind"] not in ("private", "open") or r.get("member") is False:  # left already
                 continue
             if _addr(r["id"].partition("/")[0]) != _addr(mine) or "/" not in r["id"]:
                 left.append(r["id"])
@@ -4614,6 +4614,8 @@ def cmd_currents(a):
         print("> " + _one_line(last["snippet"])[:60])
         if r.get("accepted") is False:
             print("  " + not_accepted(r))
+        if r["kind"] == "private" and r.get("member") is False:
+            print("  you are no longer in it; what you could read before is still here")
 
 
 def cmd_dm(a):
@@ -4800,6 +4802,7 @@ def cmd_wait(a):
         print(json.dumps(m, indent=1))
     else:
         show(m)
+    mark_shown(ident, [m])
 
 
 def query(a):
@@ -4815,6 +4818,36 @@ def query(a):
     if a.thread is not None and not (a.to_me or a.from_ or a.to or a.q):
         q["order"] = "causal"  # one current: the display order (by time, replies under their parent)
     return "/api/messages?" + urllib.parse.urlencode(q)
+
+
+def new_in(ident):
+    # The currents and threads that hold something IDENT has not read, by their ids; {} when the node can't say.
+    try:
+        return {r["id"]: r for r in current_api(ident, "GET", "s", key="currents") if r["unread"]}
+    except (Fail, OSError, HTTPException, KeyError, TypeError, ValueError):
+        return {}
+
+
+def mark_shown(ident, msgs):
+    # MSGS were shown to IDENT. A current whose unread letters are all among them is read now, so that `list` and the page
+    # say so too; where one was left out nothing is marked, or nobody would hear of it. Returns what is still unread.
+    if all(_addr(m["from"]) == _addr(ident["name"]) for m in msgs):
+        return new_in(ident)
+    left = new_in(ident)
+    for current, r in list(left.items()):
+        here = [m["seq"] for m in msgs if (named_current(m) or m.get("thread")) == current]
+        new = [m for m in msgs if m["seq"] in here and m["seq"] > r.get("read_upto", m["seq"]) and not is_event(m) and _addr(m["from"]) != _addr(ident["name"])]
+        if new and len(new) >= r["unread"]:
+            mark_read(ident, current, max(here))
+            del left[current]
+    return left
+
+
+def mark_read(ident, current, seq):
+    try:
+        current_api(ident, "POST", "-read", body={"current": current, "room": current, "seq": seq})
+    except (Fail, OSError, HTTPException):
+        pass  # the letters were shown; only the count stays
 
 
 def cmd_read(a):
@@ -4841,6 +4874,8 @@ def cmd_read(a):
     else:
         for m in msgs:
             show(m)
+        if not a.peek:
+            mark_shown(ident, msgs)
         if a.batch:
             for note in pace_notes(ident["name"], msgs):
                 print(note)
@@ -5205,6 +5240,7 @@ def cmd_get(a):
         print(json.dumps(m, indent=1))
     else:
         show(m)
+    mark_shown(ident, [m])
 
 
 # Endings a saved attachment may keep; every other goes, and md becomes txt. The node (node.rs, ui.html) has the same list.

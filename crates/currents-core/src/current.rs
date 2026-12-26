@@ -389,24 +389,30 @@ pub struct Folded<'a> {
 fn in_order(events: &mut [Folded<'_>]) {
     events.sort_by(|x, y| (x.ts, x.event.rank(), x.id).cmp(&(y.ts, y.event.rank(), y.id)));
     if events.iter().all(|e| e.after.is_empty()) { return }
-    let here: BTreeSet<&str> = events.iter().map(|e| e.id).collect();
-    let (mut placed, mut out) = (BTreeSet::new(), Vec::with_capacity(events.len()));
-    let mut waiting: BTreeMap<&str, Vec<Folded>> = BTreeMap::new();
-    for e in events.iter() {
-        let mut next = vec![*e];
-        while let Some(e) = next.pop() {
-            match e.after.iter().find(|a| here.contains(a.as_str()) && !placed.contains(a.as_str())) {
-                Some(a) => waiting.entry(a).or_default().push(e),
-                None => {
-                    placed.insert(e.id);
-                    out.push(e);
-                    next.extend(waiting.remove(e.id).into_iter().flatten().rev());
-                }
+    let at: BTreeMap<&str, usize> = events.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
+    // How many of those that it names are still to come, and who waits for each. All is looked at once, however much is named.
+    let mut open = vec![0; events.len()];
+    let mut waiting: Vec<Vec<usize>> = vec![Vec::new(); events.len()];
+    for (i, e) in events.iter().enumerate() {
+        for j in e.after.iter().filter_map(|a| at.get(a.as_str())).collect::<BTreeSet<_>>() {
+            waiting[*j].push(i);
+            open[i] += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(events.len());
+    for i in 0..events.len() {
+        if open[i] > 0 { continue }
+        let mut next = vec![i];
+        while let Some(i_now) = next.pop() {
+            out.push(events[i_now]);
+            for k in waiting[i_now].iter().rev() {
+                open[*k] -= 1;
+                if open[*k] == 0 && *k < i { next.push(*k); }
             }
         }
     }
-    // None is left: an id is the hash of what names the others, so no two name each other.
-    out.extend(waiting.into_values().flatten());
+    // An id is the hash of what names the others, so no two name each other and none is left.
+    if out.len() < events.len() { return }
     events.copy_from_slice(&out);
 }
 
@@ -850,6 +856,12 @@ mod tests {
         assert_eq!(members(&[e("c", far, &create, &[]), e("r", now, &remove, &gone)]), "carol dana", "one that is not here is passed over");
         assert_eq!(members(&[e("c", far, &create, &[]), e("r", now, &remove, &c), e("a", later, &add, &c)]), "bob carol dana");
         assert_eq!(members(&[e("c", far, &create, &[]), e("r", now, &remove, &c), e("a", later, &add, &c), e("r2", last, &remove, &ca)]), "carol dana");
+        // Each names all those that are dated after it.
+        let ids: Vec<String> = (0..1500).map(|i| format!("{i:04}")).collect();
+        let dates: Vec<String> = (0..1500).map(|i| format!("2026-01-02T00:00:00.{i:04}Z")).collect();
+        let mut many: Vec<Folded> = (0..1500).map(|i| Folded { id: &ids[i], ts: &dates[i], from: "dana", event: &add, known: None, after: &ids[i + 1..] }).collect();
+        in_order(&mut many);
+        assert!(many.iter().map(|e| e.id).eq(ids.iter().rev().map(String::as_str)));
         let raw = |event: &str| Meta::parse(&format!(r#"{{"room":"dana/plan","event":{event},"ext":{{"after":["c"]}}}}"#)).unwrap().after();
         assert_eq!(raw(r#"{"op":"leave"}"#), c);
     }

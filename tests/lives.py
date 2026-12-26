@@ -57,6 +57,9 @@ def invent(seed, big=False, old=()):
                       "by": None if i == 0 else 0 if r.random() < .75 else r.randrange(i), "full": i > 0 and r.random() < .3,
                       "version": r.choice(old) if old and r.random() < .35 else None})
     everybody = [a for h in hosts for a in h["agents"] + h["sessions"]]
+    # Whom each knows: its own computer, the one that invited it and those it invited; the others it writes to seldom.
+    of = {a: i for i, h in enumerate(hosts) for a in h["agents"] + h["sessions"]}
+    near = {a: {b for b in everybody if of[a] == of[b] or hosts[of[a]]["by"] == of[b] or hosts[of[b]]["by"] == of[a]} for a in everybody}
     steps, rounds = [], r.randint(18, 34) if big else r.randint(6, 9)
     letters, currents = [], []
 
@@ -65,7 +68,7 @@ def invent(seed, big=False, old=()):
         return steps[-1]["id"]
 
     def others(who, most=3):
-        rest = [a for a in everybody if a != who]
+        rest = [a for a in everybody if a != who and (a in near[who] or r.random() < .2)] or [a for a in everybody if a != who]
         return r.sample(rest, min(len(rest), r.choice((1, 1, 1, 2, most))))
     for now in range(1, rounds + 1):
         if now % r.choice((6, 7, 9)) == 0:
@@ -82,27 +85,27 @@ def invent(seed, big=False, old=()):
                 letters.append(step(do, who=who, to=others(who), via=via, file=r.random() < .12, open=r.random() < .1,
                                     thread=r.choice((None, None, "garden", "launch")), secret=r.random() < .1, ask=r.random() < .2))
             elif do in ("answer", "react") and letters:
-                of = r.choice(letters[-12:])
+                which = r.choice(letters[-12:])
                 if do == "answer":
-                    letters.append(step(do, who=who if r.random() < .3 else None, of=of, via=via, pick=r.random()))
+                    letters.append(step(do, who=who if r.random() < .3 else None, of=which, via=via, pick=r.random()))
                 else:
-                    step(do, who=None, of=of, via=via, pick=r.random(), word=r.choice(("thanks", "well done", "ha", None)))
+                    step(do, who=None, of=which, via=via, pick=r.random(), word=r.choice(("thanks", "well done", "ha", None)))
             elif do == "new":
                 currents.append(step(do, who=who, name=r.choice(("party", "plan", "launch", "tea")) + str(len(currents)), members=others(who, 5), via=via,
                                      open=r.random() < .15))
             elif do in ("post", "add", "out", "leave", "accept", "never") and currents:
-                of = r.choice(currents[-4:])
-                made = next(s for s in steps if s["id"] == of)
+                which = r.choice(currents[-4:])
+                made = next(s for s in steps if s["id"] == which)
                 inside = [made["who"]] * (6 if do in ("add", "out") else 2) + made["members"]
                 who = r.choice(inside)
                 if do == "post":
-                    letters.append(step(do, who=who, current=of, via=via, call=r.choice((None, None, "@current", r.choice(everybody))), file=r.random() < .08))
+                    letters.append(step(do, who=who, current=which, via=via, call=r.choice((None, None, "@current", r.choice(everybody))), file=r.random() < .08))
                 elif do in ("add", "out"):
-                    step(do, who=who, current=of, names=others(who, 1), via=via)
+                    step(do, who=who, current=which, names=others(who, 1), via=via)
                 elif do == "never":
-                    step(do, who=who, current=of, mode=r.choice(("never", "off", "all", "default")))
+                    step(do, who=who, current=which, mode=r.choice(("never", "off", "all", "default")))
                 else:
-                    step(do, who=r.choice(made["members"]), current=of, via=via)
+                    step(do, who=r.choice(made["members"]), current=which, via=via)
             elif do == "look":
                 step(do, who=who, way=r.choice(list(LOOKS)))
             elif do == "rule":
@@ -638,11 +641,11 @@ class World:
             return
         self.seen.append((who, time.time()))  # whoever answers has read it
         if m.get("current"):
-            self.write(s, who, set(), self.text(s), current=m["current"], reply=m["id"], of=l["id"])
+            self.write(s, who, set(), self.text(s), current=m["current"], reply=m["id"] if s["via"] == "command" else m["env"], of=l["id"])
         elif s["via"] == "command":
-            self.write(s, who, {l["who"]} | (l["to"] - {who}), self.text(s), reply=m["id"], of=l["id"])
+            self.write(s, who, {l["who"]} | (l["to"] - {who}), self.text(s), reply=m["id"], of=l["id"], open_=l["open"])  # an answer to an open letter is open
         else:
-            self.write(s, who, {l["who"]}, self.text(s), reply=m["id"], thread=m["thread"], of=l["id"])
+            self.write(s, who, {l["who"]}, self.text(s), reply=m["env"], thread=m["thread"], of=l["id"])
 
     def do_react(self, s):
         l = self.letters.get(s["of"])

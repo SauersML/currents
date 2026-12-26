@@ -616,7 +616,7 @@ pub fn current_shaped(thread: &str) -> bool {
 }
 
 /// What the id of a thread of letters begins with: "mail:alice/plan" holds those that name alice/plan and are not in it.
-const LETTERS: &str = "mail:";
+pub(crate) const LETTERS: &str = "mail:";
 
 /// The name on the letters that the thread ID holds, if it is such a thread.
 pub fn letters_of(id: &str) -> Option<&str> {

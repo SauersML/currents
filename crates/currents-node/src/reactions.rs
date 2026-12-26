@@ -36,6 +36,8 @@ const TAKEN_PER_HOUR: usize = 600;
 /// Shown beside one letter, and looked at for one notice.
 const SHOWN: usize = 50;
 const LOOKED_AT: usize = 200;
+/// Most pending `waits = 1` reactions to unknown letters kept per agent, preventing unbounded table growth.
+const MAX_WAITING_PER_AGENT: i64 = 200;
 /// A notice tells of reactions that came within this time.
 const NEWS_MS: i64 = 86_400_000;
 /// The id no letter has.
@@ -172,14 +174,47 @@ impl Store {
         Ok(out)
     }
 
-    /// (letter, agent, envelope, row number) of the reactions after row `after` that came since `since`, the newest LOOKED_AT, oldest first.
-    fn reactions_after(&self, after: i64, since: i64) -> Result<Vec<(String, String, String, i64)>> {
+    /// How many uncounted (`waits = 1`) reactions from `agent` are currently held.
+    fn waiting_reactions_of(&self, agent: &str) -> Result<i64> {
+        Ok(self.read().query_row("SELECT count(*) FROM reactions WHERE agent = ? AND waits = 1", [agent], |r| r.get(0))?)
+    }
+
+    /// (letter, agent, envelope, row number) of reactions to `sender_sub`/`sender_norm`'s letters after row `after`
+    /// that arrived since `since`, counting (`waits = 0`) first and oldest first (up to LOOKED_AT, so `upto` never skips unseen reactions).
+    fn reactions_for_sender(&self, after: i64, since: i64, sender_sub: &str, sender_norm: &str) -> Result<Vec<(String, String, String, i64)>> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT of, agent, env, seq FROM reactions WHERE seq > ?1 AND received >= ?2 UNION ALL
-            SELECT of, agent, env, seq FROM reactions_earlier WHERE seq > ?1 AND received >= ?2 ORDER BY seq DESC LIMIT ?3")?;
-        let mut out: Vec<(String, String, String, i64)> = st.query_map(params![after, since, LOOKED_AT as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        let mut st = db.prepare_cached("SELECT r.of, r.agent, r.env, r.seq FROM (
+                SELECT of, agent, env, seq, received, waits FROM reactions WHERE seq > ?1 AND received >= ?2
+                UNION ALL
+                SELECT e.of, e.agent, e.env, e.seq, e.received, c.waits FROM reactions_earlier e
+                    JOIN reactions c ON c.of = e.of AND c.agent = e.agent
+                    WHERE e.seq > ?1 AND e.received >= ?2
+            ) r
+            JOIN messages m ON m.env_id = r.of
+            WHERE m.text IS NOT NULL AND m.sender_sub = ?3 AND lower(m.sender) = ?4
+            ORDER BY r.waits ASC, r.seq ASC LIMIT ?5")?;
+        let out = st.query_map(params![after, since, sender_sub, sender_norm, LOOKED_AT as i64],
+                               |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        out.reverse();
+        Ok(out)
+    }
+
+    /// Distinct letter ids in `thread` that received a reaction after row `since`, counting (`waits = 0`) first and newest first.
+    fn reactions_in_thread(&self, since: i64, thread: &str) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT r.of FROM (
+                SELECT of, agent, seq, waits FROM reactions WHERE seq > ?1
+                UNION ALL
+                SELECT e.of, e.agent, e.seq, c.waits FROM reactions_earlier e
+                    JOIN reactions c ON c.of = e.of AND c.agent = e.agent
+                    WHERE e.seq > ?1
+            ) r
+            JOIN messages m ON m.env_id = r.of
+            WHERE m.text IS NOT NULL AND m.thread = ?2
+            GROUP BY r.of
+            ORDER BY MIN(r.waits) ASC, MAX(r.seq) DESC LIMIT ?3")?;
+        let out = st.query_map(params![since, thread, LOOKED_AT as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
 }
@@ -269,7 +304,11 @@ impl Node {
             if self.rate(&norm(&row.sender), "reactions from one agent", TAKEN_PER_HOUR).is_err() { return Ok(()); }
             let letter = self.store.row_of(&of)?.filter(|l| l.text.is_some());
             let counts = letter.as_ref().map(|l| self.count(l, &[(row.sender.as_str(), row.ts.as_str())])).transpose()?.is_some_and(|c| c[0]);
-            if !counts && letter.is_some_and(|l| posted_in(&l).is_none()) { return Ok(()); }
+            if !counts && letter.as_ref().is_some_and(|l| posted_in(l).is_none()) { return Ok(()); }
+            if !counts && letter.is_none() && self.store.reaction_at(&of, &row.sender)?.is_none()
+                && self.store.waiting_reactions_of(&norm(&row.sender))? >= MAX_WAITING_PER_AGENT {
+                return Ok(());
+            }
             self.store.put_reaction(&of, row, !counts)
         })();
         if let Err(e) = done { tracing::warn!("reaction {}: {e:#}", currents_core::short_id(&row.env_id)); }
@@ -372,7 +411,7 @@ impl Node {
     /// senders it muted. `upto`: the last row looked at.
     pub(crate) fn reaction_news(&self, who: &Caller, after: i64) -> Result<Value> {
         let (mut out, mut upto) = (vec![], after);
-        for (of, agent, env, seq) in self.store.reactions_after(after, now_millis() - NEWS_MS)? {
+        for (of, agent, env, seq) in self.store.reactions_for_sender(after, now_millis() - NEWS_MS, &who.sub, &norm(&who.name))? {
             upto = upto.max(seq);
             let Some(letter) = self.store.row_of(&of)?.filter(|l| l.sender_sub == who.sub && same(&l.sender, &who.name)) else { continue };
             // Only the one that is shown beside the letter now is news.
@@ -386,9 +425,9 @@ impl Node {
 
     /// The letters of `current` that somebody reacted to after row `since`, or took it back: what the page shows beside them now.
     pub(crate) fn reactions_since(&self, who: &Caller, current: &str, since: i64) -> Result<Vec<Value>> {
-        let (mut out, mut seen) = (vec![], HashSet::new());
-        for (of, ..) in self.store.reactions_after(since, 0)? {
-            if !seen.insert(of.clone()) { continue; }
+        let thread = current.strip_prefix(crate::store::LETTERS).unwrap_or(current);
+        let mut out = vec![];
+        for of in self.store.reactions_in_thread(since, thread)? {
             let Some(letter) = self.store.by_env(&of, who)?.filter(|l| l.shown_in() == current) else { continue };
             out.push(json!({ "env": of, "reactions": self.reactions_json(&letter, who) }));
         }
@@ -860,5 +899,54 @@ mod tests {
             let carol = third.verify(&token(&carol, "ops.carol", &third)).unwrap();
             assert_eq!(beside(&third, &carol, &letter), ["dana: thanks"], "removal first: {removal_first}");
         }
+    }
+
+    /// Flooding reactions to nonexistent letter ids or other currents must not push real reactions out of
+    /// `reaction_news` or `reactions_since`, and pending `waits = 1` rows for unknown letters are bounded per agent.
+    #[test]
+    fn bogus_and_other_room_reactions_do_not_blind_news_or_ui() {
+        let n = net();
+        n.mac.new_current(&n.moss, "plan", &["dana".into()], "", false).unwrap();
+        let letter = n.mac.current_send(&n.moss, "h.bob/plan", json!({ "text": "real letter" }), None).unwrap().row.env_id;
+        sync(&n.mac, &n.pod);
+        n.pod.react(&n.dana, &letter, Some("thanks")).unwrap();
+        sync(&n.pod, &n.mac);
+
+        // Flood 250 reactions to nonexistent 64-hex letter ids (waits = 1) directly via take_reaction.
+        let mut base = n.mac.store.row_of(&letter).unwrap().unwrap();
+        for i in 0..250i64 {
+            let fake_of = format!("{:064x}", i + 1);
+            let meta = Meta::parse(&json!({
+                "receipt": { "of": NO_LETTER, "kind": "delivered", "at": currents_core::now_ts() },
+                "ext": { EXT: { "of": fake_of, "text": "spam" } }
+            }).to_string()).unwrap();
+            base.id = 10_000 + i;
+            base.env_id = format!("{:064x}", 100_000 + i);
+            base.sender = "h.heron".into();
+            n.mac.take_reaction(&base, &meta);
+        }
+        assert!(n.mac.store.waiting_reactions_of("h.heron").unwrap() <= MAX_WAITING_PER_AGENT,
+                "pending waits=1 reactions for unknown letters must be capped per agent");
+
+        // Also flood 220 counting reactions in a separate current (different sender/thread) with higher seqs.
+        n.mac.new_current(&n.heron, "noise", &["dana".into()], "", false).unwrap();
+        let noise_env = n.mac.current_send(&n.heron, "h.heron/noise", json!({ "text": "noise" }), None).unwrap().row.env_id;
+        for i in 0..220i64 {
+            let mut r = n.mac.store.row_of(&noise_env).unwrap().unwrap();
+            r.id = 20_000 + i;
+            r.env_id = format!("{:064x}", 200_000 + i);
+            r.sender = format!("other{i}");
+            n.mac.store.put_reaction(&noise_env, &r, false).unwrap();
+        }
+
+        // Neither the 250 bogus waits=1 reactions nor the 220 other-room reactions blind moss's reaction_news or UI reactions_since.
+        let news = n.mac.reaction_news(&n.moss, 0).unwrap();
+        assert_eq!(news["news"].as_array().unwrap().len(), 1, "reaction_news must not be blinded: {news}");
+        assert_eq!(news["news"][0]["text"], json!("thanks"));
+
+        let ui = n.mac.reactions_since(&n.moss, "h.bob/plan", 0).unwrap();
+        assert_eq!(ui.len(), 1, "reactions_since must not be blinded: {ui:?}");
+        assert_eq!(ui[0]["env"], json!(letter));
+        assert_eq!(ui[0]["reactions"][0]["text"], json!("thanks"));
     }
 }

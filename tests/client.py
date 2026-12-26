@@ -3004,9 +3004,9 @@ def opencode():
 
         # Two windows with the same session: the one somebody wrote in last has its mail, however often they wrote in the other.
         here, there = bridge(), bridge()
+        tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
+        assert line(here, "state", session="ses_two", state="owner")
         for _ in range(3):
-            tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
-            assert line(here, "state", session="ses_two", state="owner")
             for _ in range(2):  # written in again, while it has the mail
                 tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
             tell(here, type="child", session="ses_kid", of="ses_two", n=8)

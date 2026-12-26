@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use axum::body::{Body, Bytes};
@@ -120,10 +120,15 @@ pub struct Sessions {
     open: Mutex<HashMap<[u8; 16], View>>,
     /// Requests over SMALL that are read or worked on now.
     large: Arc<Semaphore>,
+    /// What `waiting` said last, by viewer: for which list of threads, and when.
+    waits: Mutex<HashMap<(String, String), (u64, Instant, serde_json::Value)>>,
 }
 
+/// How long `waiting` holds while the list of threads stays the same.
+const WAITS: Duration = Duration::from_secs(60);
+
 impl Default for Sessions {
-    fn default() -> Self { Sessions { open: Mutex::default(), large: Arc::new(Semaphore::new(LARGE_AT_ONCE)) } }
+    fn default() -> Self { Sessions { open: Mutex::default(), large: Arc::new(Semaphore::new(LARGE_AT_ONCE)), waits: Mutex::default() } }
 }
 
 impl Sessions {
@@ -413,13 +418,31 @@ async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: Bytes) 
 }
 
 async fn currents(State(s): State<AppState>, Viewer(who): Viewer, key: &'static str) -> Result<Response, ApiError> {
+    let ui = s.ui.clone();
     let out = blocking(&s.node, move |n| {
         let mut out = json!({ key: n.currents(&who)? });
-        if who.is_node_view() { mask_json(&mut out); } else { out["waiting"] = waiting(n, &who)?; }
+        if who.is_node_view() { mask_json(&mut out); } else { out["waiting"] = ui.waiting(n, &who, &out)?; }
         out["names"] = names(n.opts.ui_names.as_deref());
         Ok(out)
     }).await?;
     Ok(json_resp(out, 200))
+}
+
+impl Sessions {
+    /// `waiting`, counted again only when LIST, which the page asks for every few seconds, has changed, or after WAITS (for
+    /// what doesn't show in it, such as somebody muted): it reads two weeks of letters.
+    fn waiting(&self, n: &crate::node::Node, who: &Caller, list: &serde_json::Value) -> Result<serde_json::Value, ApiError> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let (mut h, whose) = (DefaultHasher::new(), (who.key.clone(), who.name.clone()));
+        list.to_string().hash(&mut h);
+        let list = h.finish();
+        if let Some((_, _, v)) = self.waits.lock().unwrap().get(&whose).filter(|(of, at, _)| *of == list && at.elapsed() < WAITS) { return Ok(v.clone()); }
+        let v = waiting(n, who)?;
+        let mut kept = self.waits.lock().unwrap();
+        kept.retain(|_, (_, at, _)| at.elapsed() < WAITS);
+        kept.insert(whose, (list, Instant::now(), v.clone()));
+        Ok(v)
+    }
 }
 
 /// Who is asked something and hasn't answered, by thread, as `currents whoami` and `sent --waiting` count it (questions.rs):

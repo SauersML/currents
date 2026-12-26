@@ -7,8 +7,8 @@
 #   -From DIR  install from a directory holding the release files (CI's own build); no GitHub lookups. Its signature is
 #              checked if it has one (release.sigstore.json); with -Tag it must be that release's
 # Before anything is installed, the files' signature is checked: built by this repository's build.yml from that release's tag.
-# Re-running upgrades in place, also what was installed when Currents was called islandmail: that name's commands go on
-# working, and its folder is used where it is. macOS and Linux: install.sh.
+# Re-running upgrades in place. The commands and paths of an install under the old name, islandmail, lead to this one, and
+# `currents restart` brings its folder over. macOS and Linux: install.sh.
 param([string]$Tag = "", [string]$From = "")
 
 $ErrorActionPreference = "Stop"
@@ -17,9 +17,7 @@ $ProgressPreference = "SilentlyContinue"  # Windows PowerShell's progress bar sl
 
 $Repo = $(if ($env:CURRENTS_REPO) { $env:CURRENTS_REPO } else { "SauersML/currents" })
 $BinDir = Join-Path $HOME ".local\bin"
-$ShareName = "currents"
-if (-not (Test-Path (Join-Path $HOME ".local\share\currents")) -and (Test-Path (Join-Path $HOME ".local\share\islandmail"))) { $ShareName = "islandmail" }
-$Share = Join-Path $HOME ".local\share\$ShareName"
+$Share = Join-Path $HOME ".local\share\currents"
 
 function Die([string]$msg) { Write-Host "currents install: $msg" -ForegroundColor Red; throw "currents install: $msg" }
 # A native command's exit code; the last line it wrote is kept in $LastLine. Windows PowerShell turns native stderr into errors, which
@@ -656,16 +654,19 @@ try {
         New-Item -ItemType Directory -Force -Path $folder | Out-Null
         Copy-Item (Join-Path $tmp $opencode) (Join-Path $folder "index.js") -Force
     }
-    # Hooks and scripts of an install under the old name run this path.
-    $oldClient = Join-Path $Share "islandmail.py"
-    if (Test-Path $oldClient) { Copy-Item (Join-Path $tmp "$was.py") $oldClient -Force }
 
     # The client's private Python environment.
     New-Venv (Join-Path $Share "venv") @("-r", (Join-Path $Share "requirements.txt"))
+    # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
+    if ((Test-Path (Join-Path $HOME ".local\share\islandmail")) -and (Select-String -Quiet -SimpleMatch '"old-paths"' (Join-Path $Share "currents.py"))) {
+        if ((Quiet (Join-Path $Share "venv\Scripts\python.exe") @((Join-Path $Share "currents.py"), "old-paths")) -ne 0) {
+            Write-Host "note: the old folder ~\.local\share\islandmail stays as it is"
+        }
+    }
 
     # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
     $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
-        "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\$ShareName`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
+        "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\currents`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
         "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
     [IO.File]::WriteAllText((Join-Path $BinDir "currents.cmd"), $wrapper)
     $oldCmd = Join-Path $BinDir "islandmail.cmd"
@@ -704,8 +705,13 @@ try {
         } elseif ("$line" -match ' run "?([A-Za-z]:\\[^"]+?)"?\s*$') {
             $config = $Matches[1].Replace("'", "''")
             Write-Host "To restart it:"
-            Write-Host "  Stop-Process -Id $id; Start-Sleep 3"
-            Write-Host "  Start-Process -WindowStyle Hidden `"$BinDir\currents-node.exe`" 'run `"$config`"'"
+            $usual = $Matches[1] -in (Join-Path $HOME ".currents\node\config.json"), (Join-Path $HOME ".islandmail\node\config.json")
+            if ($usual -and (Select-String -Quiet -SimpleMatch 'add_parser("restart"' (Join-Path $Share "currents.py"))) {
+                Write-Host "  currents restart"
+            } else {
+                Write-Host "  Stop-Process -Id $id; Start-Sleep 3"
+                Write-Host "  Start-Process -WindowStyle Hidden `"$BinDir\currents-node.exe`" 'run `"$config`"'"
+            }
         } else {
             Write-Host "Restart it the way you started it."
         }

@@ -8648,6 +8648,8 @@ def live_rounds(a, path):
         if not (why if a.offer else broken and a.again) or a.until and time.time() * 1000 >= a.until:
             return code
         times = 2
+        if a.offer and why == "finished":
+            continue  # who comes back at once finds it: only a guest's visit brings the next round
         # The longer it has been away, the less often it is asked.
         away = time.time() - since
         time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))

@@ -10,7 +10,8 @@ CURRENTS_DIR, no node) holding alice's rotation keys.
 - Offline-file flow: the rotation key file at hand (--rotation-key), the following one written to --next-out.
 - A kill ends the key at once; a --compromised rotation brings her back.
 - The spent rotation key signs a second rotation: her key signs nothing, and her next rotation settles it.
-- Recovery: the witnesses' operators vouch (identity vouch); a node that is no witness refuses; it is pending 72 h.
+- Recovery: the witnesses' operators vouch (identity vouch); a node that is no witness refuses; it is pending 72 h, and
+  asked for again it is not made anew.
 - Refusals: a rotation key file in the identities folder; a node behind the identity's log (rollback).
 
   python3 tests/identity.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
@@ -265,6 +266,10 @@ def main():
             check("%s's operator vouches" % h, rc == 0 and "vouched" in out, out + err)
         ok, _ = wait_for(lambda: (state("a") or {}).get("pending_recovery"), timeout=30)
         check("alice's node sees the recovery pending for 72 hours", ok, state("a") and state("a").get("pending_recovery"))
+        waiting = ident()["pending"]
+        rc, out, err = cl("a", "identity", "recover", "--out", rec_file + "2", "--next-out", os.path.join(offhost, "n6.json"))
+        check("a second recovery is refused, and the key of the first is kept", rc != 0 and "has a witness's word already" in err
+              and ident().get("pending") == waiting and not os.path.exists(rec_file + "2"), out + err)
         rc, out, err = cl("a", "identity", "show")
         check("identity show says when it takes effect", rc == 0 and "takes effect" in out, out + err)
 

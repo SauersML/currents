@@ -9992,11 +9992,18 @@ def cmd_identity_recover(a):
         ident = load_identity(a.as_, create=False)
     else:  # both keys lost with the host: a new identity file for the name, holding the recovery's key
         ident = {"name": safe_name(a.as_), "sub": "agent:" + a.as_, "networks": [network_of()]}
+    if "seed" in ident:
+        settle_rotation(ident)
     state = kel_state(ident["name"])
     if state is None:
         raise Fail("%s has no key event log here: nothing to recover" % ident["name"])
     other_networks(ident, moves_key=True)
     check_log(ident, state)
+    p = ident.get("pending") or {}
+    if p.get("recovery") and p.get("digest") in state.get("events", []) and state["sn"] < p["sn"]:
+        # The key of that one is in this file only, and who vouched for it vouches for no other.
+        raise Fail("a recovery of %s to %s has a witness's word already; a second one would lose its key and gets no vouch "
+                   "from that witness" % (ident["name"], p["id"]))
     if state["status"] == "dead":
         raise Fail("%s's log is dead (two recoveries were vouched); enroll a new identity" % ident["name"])
     if not state["tv"]:
@@ -10010,10 +10017,11 @@ def cmd_identity_recover(a):
     suite = "hyb65" if a.hybrid or state["key"].startswith("hyb65:") else "ed25519"
     new_id = kel_tool(a, {"op": "key", "seed": new_seed, "suite": suite})["id"]
     ev = kel_tool(a, {"op": "recover", "head": state["head"], "seed": new_seed, "suite": suite, "next": commitment,
-                      "witnesses": state["witnesses"]})["event"]
+                      "witnesses": state["witnesses"]})
+    ev, digest = ev["event"], ev["digest"]
     if "seed" in ident:
         ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True,
-                            "suite": suite}
+                            "suite": suite, "digest": digest}
     else:
         ident.update(seed=new_seed, id=new_id, suite=suite)
     save_identity(ident)

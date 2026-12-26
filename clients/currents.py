@@ -23,7 +23,7 @@ import sys
 
 if __name__ == "__main__" and os.environ.get("PYTHONPATH"):
     # An empty or relative entry there (PYTHONPATH=:/a/folder) is the current folder, which may be anybody's repository: nothing
-    # is imported from it. Hooks and agent programs start this file without python's -I.
+    # is imported from it.
     try:
         _here = {os.path.abspath(p) for p in os.environ["PYTHONPATH"].split(os.pathsep) if not os.path.isabs(p)}
         sys.path[:] = [p for p in sys.path if os.path.abspath(p) not in _here]

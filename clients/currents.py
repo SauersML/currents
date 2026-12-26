@@ -1811,6 +1811,8 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
         _node_info.clear()
         at = urllib.parse.urlsplit(url).netloc
         refused = isinstance(e.reason, ConnectionRefusedError)
+        if isinstance(e.reason, PermissionError):
+            raise Barred("cannot reach %s (%s). %s" % (at, e.reason, IN_A_SANDBOX)) from e
         raise (Refused if refused else Unreached)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
     except (TimeoutError, socket.timeout) as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
@@ -1823,6 +1825,32 @@ class Unreached(Fail):
 
 class Refused(Unreached):
     """Nothing listens at the node's address, so nothing of the request went out."""
+
+
+class Barred(Unreached):
+    """The system doesn't let this process make a connection to the node."""
+
+
+IN_A_SANDBOX = ("This command runs in a sandbox, as Codex gives its commands, and that keeps it from Currents, which may be running well. An "
+                "agent takes its mail tools instead (send, read, reply), or asks its user to let this command run outside the sandbox")
+
+
+def why_barred(e):
+    # What the system's refusal E of a file of ours comes from, and what helps; "" where its own words have to do.
+    if os.name == "nt" or not isinstance(e, OSError) or e.errno not in (errno.EPERM, errno.EACCES, errno.EROFS):
+        return ""
+    path = e.filename if isinstance(e.filename, str) else ""
+    if path != DIR and not path.startswith(DIR + os.sep):
+        return ". " + IN_A_SANDBOX if e.errno == errno.EPERM and path == "ps" else ""
+    while not os.path.lexists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    if st.st_uid == os.geteuid():  # our own, and its mode lets us: something else doesn't
+        return ". " + IN_A_SANDBOX if e.errno != errno.EACCES or st.st_mode & 0o600 == 0o600 else ""
+    return ""
 
 
 REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for: systemd starts a node again after 10
@@ -2541,7 +2569,7 @@ def put_letter(ident, body, files):
     # A letter that got no answer may have gone out: whoever wrote it has to hear that before they send it again.
     try:
         return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
-    except Refused:
+    except (Refused, Barred):
         raise
     except (Unreached, TimeoutError, ConnectionError) as e:
         raise Fail("%s. The letter may have gone out all the same. %s" % (
@@ -4555,6 +4583,8 @@ def check_node():
     try:
         http("GET", MAIL + "/api/node", timeout=10)
         return ("good", "it runs and answers", None), node_info()
+    except Barred:
+        return ("wrong", "it can't be seen from here. " + IN_A_SANDBOX, None), None
     except Refused:
         if own or known:
             return ("wrong", "it isn't running" + by_hand, again), None
@@ -4725,7 +4755,7 @@ CHECKS = (("program", "program"), ("node", "node"), ("joined", "joined"), ("othe
 CODES = {
     "program": (("P1", "missing or doesn't run"), ("P2", "of different versions"), ("P3", " is out"), ("P4", "still runs"), ("P5", "whether that is the newest")),
     "node": (("N1", "missing or damaged"), ("N2", "cut off before it was done"), ("N3", "nothing is set up"), ("N4", "isn't running"), ("N5", "doesn't answer"),
-             ("N6", "another program answers"), ("N7", "doesn't take this computer's key")),
+             ("N6", "another program answers"), ("N7", "doesn't take this computer's key"), ("N8", "it can't be seen from here")),
     "joined": (("J1", "nobody let it in"), ("J2", "no longer"), ("J3", "hasn't let this one in"), ("J4", "has no key yet"), ("J5", "a node older than"),
                ("J6", "the trouble is on this side"), ("J7", "has never let this one in"), ("J8", "no other computer is in your network")),
     "others": (("W4", "This network opens"), ("W3", "web proxy"), ("W2", "through a relay"), ("W1", "directly"),
@@ -12878,7 +12908,7 @@ def main():
     except (Fail, OSError, ValueError) as e:
         if isinstance(e, OSError) and reader_gone():
             sys.exit(0)
-        sys.stderr.write("currents: %s\n" % e)
+        sys.stderr.write("currents: %s%s\n" % (e, why_barred(e)))
         if a.cmd in ("join", "start") and not isinstance(e, BadInvite) and not env_var("JOIN_SH"):  # join.sh says it itself
             sys.stderr.write("currents: what works on this computer and what doesn't, with what helps: currents check\n")
         sys.exit(1)

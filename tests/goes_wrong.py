@@ -61,6 +61,31 @@ def reader_that_goes_away(net):
     check("and is read once it was shown", not unread())
 
 
+def in_a_sandbox(net):
+    """Codex runs its commands without the network and with a home folder that can't be written to."""
+    if os.name == "nt":
+        return
+    shut = """import errno, socket
+def no(*_, **__): raise PermissionError(errno.EPERM, "Operation not permitted")
+socket.socket.connect = no
+was = os.open
+def look(path, flags, *a, **k):
+    if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT) and str(path) != os.devnull: raise PermissionError(errno.EPERM, "Operation not permitted", path)
+    return was(path, flags, *a, **k)
+os.open = look
+import builtins; plain = builtins.open
+def look2(path, mode="r", *a, **k):
+    if isinstance(path, str) and set(mode) & set("wa+x"): raise PermissionError(errno.EPERM, "Operation not permitted", path)
+    return plain(path, mode, *a, **k)
+builtins.open = look2"""
+    session = {"CODEX_THREAD_ID": "0a1b2c3d-1111-2222-3333-444455556666"}
+    for args in (("read",), ("--as", "moss", "whoami")):
+        rc, out = patched(net, "a", shut, *args, **session)
+        check("%s in a sandbox says that it is in one, and what to do" % args[-1], rc == 1 and "sandbox" in out and "mail tools" in out, out)
+    rc, out = patched(net, "a", shut, "check", **session)
+    check("check in a sandbox blames no other program", rc == 1 and "another program" not in out and "sandbox" in out and " N8" in out, out)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -71,6 +96,7 @@ def main():
             check("%s is there" % name, net.client(h, "whoami")[0] == 0)
         check("fern can write to moss", wait_for(lambda: net.client("b", "send", "--to", "moss", "the first")[0] == 0, timeout=60, every=1)[0])
         reader_that_goes_away(net)
+        in_a_sandbox(net)
     finally:
         net.stop()
     report(work)

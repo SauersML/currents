@@ -820,7 +820,7 @@ def seen_session(book, key, pid=None, goes_on=None):
                     for x in book["names"].values():
                         if x.get("session") == other:
                             x["session"] = key
-    pids = {p: t for p, t in s.get("pids", {}).items() if p.isdigit() and same_start(proc_start(int(p)), t)}
+    pids = {p: t for p, t in s.get("pids", {}).items() if p.isdigit() and same_start(now if p == str(pid) else proc_start(int(p)), t)}
     if pid and (now != "?" or str(pid) not in pids):  # a time that is known isn't given up for "?"
         pids[str(pid)] = now
     s["pids"] = pids
@@ -6452,8 +6452,9 @@ def claude_hook_names(folder):
     return names
 
 
-def notify_hook_command(name):
-    # Runs under Claude Code's shell (bash, also Git Bash on Windows). Node URL and key folder go in as they are now.
+def notify_hook_command(name, start=True):
+    # Runs under Claude Code's shell (bash, also Git Bash on Windows). Node URL and key folder go in as they are now. Not START:
+    # for somebody who reads or types it.
     parts = []
     if MAIL != "http://127.0.0.1:8787":
         parts.append("CURRENTS_URL=" + shlex.quote(MAIL))
@@ -6461,7 +6462,7 @@ def notify_hook_command(name):
         parts.append("CURRENTS_DIR=" + shlex.quote(DIR))
     exe = sys.executable.replace("\\", "/") if os.name == "nt" else sys.executable
     me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
-    return " ".join(parts + [shlex.quote(exe), shlex.quote(me), "--as", shlex.quote(name), "notify", "hook"])
+    return " ".join(parts + [shlex.quote(exe)] + (["-c", '"%s"' % START] if start else []) + [shlex.quote(me), "--as", shlex.quote(name), "notify", "hook"])
 
 
 def antigravity_hooks_path():
@@ -6480,8 +6481,8 @@ def antigravity_hook_command(name, windows=os.name == "nt"):
         return notify_hook_command(name) + " --harness antigravity"
     env = ([("CURRENTS_URL", MAIL)] if MAIL != "http://127.0.0.1:8787" else []) + \
           ([("CURRENTS_DIR", DIR)] if env_var("DIR") else [])
-    run = "call %s %s --as %s notify hook --harness antigravity" % (
-        cmd_quote(sys.executable), cmd_quote(os.path.abspath(__file__)), safe_name(name))
+    run = "call %s -c %s %s --as %s notify hook --harness antigravity" % (
+        cmd_quote(sys.executable), cmd_quote(START), cmd_quote(os.path.abspath(__file__)), safe_name(name))
     return " && ".join(["set " + cmd_quote(k + "=" + v) for k, v in env] + [run])
 
 
@@ -6914,7 +6915,7 @@ SKILL_NAMES = """- **You have a name of your own.** This computer has a name, su
 
 def skill_text(names, pi=False, more=""):
     # Claude Code's sessions each have their own name, so their commands go without --as. A Pi session serves one of NAMES.
-    run = notify_hook_command(names[0]).rsplit(" --as ", 1)[0]
+    run = notify_hook_command(names[0], start=False).rsplit(" --as ", 1)[0]
     if not pi:
         who = "You are one session of possibly several here; `whoami` says your name."
     elif len(names) == 1:

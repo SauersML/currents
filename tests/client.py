@@ -4130,6 +4130,35 @@ def compiled_once():
     print("ok: a client that is compiled once runs as it does by its path, from any folder and after an update")
 
 
+def hooks_start_soon():
+    """The hooks an agent program waits for run a client that is compiled already, and what the skill tells an agent to type stays short."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        client = os.path.join(os.path.realpath(d), "a folder & more", "currents.py")
+        os.mkdir(os.path.dirname(client))
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"), client)
+        im.__file__ = client
+        commands = [(im.notify_hook_command("moss"), ["sh", "-c"] if os.name != "nt" else None),
+                    (im.antigravity_hook_command("moss"), ["sh", "-c"] if os.name != "nt" else ["cmd", "/c"])]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        for line, shell in commands:
+            assert im.is_notify_hook(line, "moss") or line.endswith(" --as moss notify hook --harness antigravity"), line
+            if shell:
+                p = subprocess.run(" ".join(shell) + " " + line if os.name == "nt" else [*shell, line], input="{}", text=True, capture_output=True,
+                                   cwd=d, env=dict(env, CURRENTS_DIR=os.path.join(d, "keys")), timeout=60)
+                assert p.returncode == 0 and not p.stderr, (line, p)
+                assert os.listdir(os.path.join(os.path.dirname(client), "__pycache__")), "the client is not compiled anew for each: " + line
+                shutil.rmtree(os.path.join(os.path.dirname(client), "__pycache__"))
+        assert "-c" not in im.skill_text(["moss"]).split() and "currents.py" in im.skill_text(["moss"])
+        asked, im.proc_start = [], lambda pid: asked.append(pid) or "Mon"
+        book = {"names": {}, "sessions": {}}
+        for _ in range(2):
+            asked.clear()
+            im.seen_session(book, "claude-code:11111111-2222", 4242)
+            assert asked == [4242], "the system is asked once when a process started: %s" % asked
+    print("ok: hooks run a client that is compiled already")
+
+
 def agy_presence_lock():
     """A conversation counts as open while another holds its presence lock, and for no other reason: first with a real lock of
     this system, then with the errors that Windows and other file systems can give."""
@@ -4355,6 +4384,7 @@ if __name__ == "__main__":
     agy_only_from_path()
     node_beside_the_client()
     compiled_once()
+    hooks_start_soon()
     agy_presence_lock()
     words_for_cmd()
     push_that_fails()

@@ -2194,6 +2194,8 @@ def receipt_line(m):
             parts.append(not_let_in(m["from"], r["to"], r["not_let_in"]))
         elif r.get("left"):
             parts.append("%s: their computer couldn't be reached; waiting with others, sealed" % who)
+        elif r.get("no_way"):
+            parts.append("%s: waits here: %s" % (who, _one_line(r["no_way"])))
         elif r.get("no_receipts"):
             parts.append("%s: no receipts from its node" % who)
         else:
@@ -2290,6 +2292,8 @@ def sealed_note(r):
         print("note: %s" % note, file=sys.stderr, flush=True)
     for w in r.get("not_let_in") or []:
         print("note: %s" % not_let_in(r["message"]["from"], w["to"], w["as"]), file=sys.stderr, flush=True)
+    for w in r.get("no_way") or []:
+        print("note: the letter to %s waits here: %s" % (_name(w["to"]), _one_line(w["why"])), file=sys.stderr, flush=True)
 
 
 def not_let_in(sender, to, names):

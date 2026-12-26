@@ -3247,6 +3247,18 @@ impl Store {
         Ok(self.read().prepare_cached("SELECT 1 FROM settings WHERE k = ?")?.exists([key])?)
     }
 
+    /// The relays a peer uses, as JSON (`net::note_relays`).
+    pub fn peer_relays(&self, node: &str) -> Result<Option<String>> {
+        Ok(self.read().query_row("SELECT v FROM settings WHERE k = ?", [format!("relays_of:{node}")], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_peer_relays(&self, node: &str, relays: &str) -> Result<()> {
+        if self.peer_relays(node)?.as_deref() == Some(relays) { return Ok(()); } // each sync says it again
+        self.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
+                            params![format!("relays_of:{node}"), relays])?;
+        Ok(())
+    }
+
     /// A notice that wakes nobody, and in the same step the settings `keys`, by which it is known to be told.
     pub fn notice_once(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str, keys: &[String]) -> Result<Option<Row>> {
         let mut db = self.conn();

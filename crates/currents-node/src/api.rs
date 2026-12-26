@@ -600,6 +600,9 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     if !p.waits.is_empty() {
         out["not_let_in"] = p.waits.iter().map(|(to, names)| json!({ "to": to, "as": names })).collect();
     }
+    if !p.no_way.is_empty() {
+        out["no_way"] = p.no_way.iter().map(|(to, why)| json!({ "to": to, "why": why })).collect();
+    }
     // How it was sealed, so the sender learns of a downgrade (v1, or no forward secrecy for some reader).
     if let Some(sealed) = &p.sealed {
         out["sealed"] = sealed.json();

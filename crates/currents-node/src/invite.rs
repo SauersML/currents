@@ -885,6 +885,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
         }
         Ok(())
     })?;
+    crate::net::note_relays(node, &inv.node.key, &inv.relay)?;
     if let (Some(people), Some(c)) = (&people, inv.current.as_deref()) { crate::people::from_inviter(node, &inv.node.key, c, people); }
     // Whoever uses an invite into a current wants to be in it.
     for name in inv.current.iter().flat_map(|_| &names) {

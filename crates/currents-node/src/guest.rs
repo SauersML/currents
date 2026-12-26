@@ -514,6 +514,23 @@ impl Node {
         self.receipt_readers(row).into_iter().filter_map(|n| self.not_let_in(&row.sender, &n, agents).map(|names| (n, names))).collect()
     }
 
+    /// Why a letter doesn't reach TO, if no computer of TO has a way to this one (`net::no_way`).
+    pub(crate) fn no_way_to(&self, to: &str, agents: &[Agent]) -> Option<String> {
+        let mut why = None;
+        for home in members::named(agents, to).flat_map(|a| &a.homes) { why = Some(crate::net::no_way(self, home)?); }
+        why
+    }
+
+    /// The readers of ROW, written here, that have not got it and that it can't reach. What goes to a contact is also left with others (`people::carry`).
+    pub(crate) fn without_way(&self, row: &crate::store::Row, agents: &[Agent]) -> Vec<(String, String)> {
+        if self.lost.lock().unwrap().is_empty() { return vec![]; }
+        let contact = |h: &PublicKey| self.store.read().prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")
+            .and_then(|mut s| s.exists([fmt_key(h)])).unwrap_or(false);
+        let carried = |n: &str| members::named(agents, n).flat_map(|a| &a.homes).any(contact);
+        let got: HashSet<String> = self.store.receipts_for(&row.env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
+        self.receipt_readers(row).into_iter().filter(|n| !got.contains(n) && !carried(n)).filter_map(|n| self.no_way_to(&n, agents).map(|why| (n, why))).collect()
+    }
+
     /// Whether the writer of `id` was told that it was refused: then no notice says that it may still arrive.
     pub(crate) fn told_turned_away(&self, id: &str) -> bool {
         self.store.receipt_sent(id, "", TURNED_AWAY).unwrap_or(false)

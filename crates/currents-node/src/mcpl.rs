@@ -812,6 +812,7 @@ impl Conn {
         // A downgrade (v1, or no forward secrecy for a reader) is said to the sender, not only logged.
         fn sealed_note(p: &crate::node::Posted) -> String {
             p.waits.iter().map(|(to, names)| format!(" {}.", crate::node::not_let_in_text(&p.row.sender, to, names)))
+                .chain(p.no_way.iter().map(|(to, why)| format!(" The letter to {} waits here: {why}.", crate::node::shown_name(to))))
                 .chain(p.sealed.as_ref().and_then(|s| s.note()).map(|n| format!(" Note: {n}."))).collect()
         }
         let cap = |v: &Value, d: i64| v.as_i64().unwrap_or(d).clamp(1, 100);

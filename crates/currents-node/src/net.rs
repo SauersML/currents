@@ -148,6 +148,9 @@ struct Resp {
     /// For `certs`: the names this node takes from the asker's (`Node::known_as`). Older nodes don't say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     known_as: Vec<String>,
+    /// For `certs`: the relays this node uses (`note_relays`). Older nodes don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relays: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     receipts: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1068,6 +1071,7 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
     // The versions of the lists of people it shares are part of what `seen_by` digests, so a new list ends the quiet.
     r.people = crate::people::versions_for(node, peer)?;
     r.known_as = node.members.read().unwrap().node_by_key(peer).map(|n| n.names.clone()).unwrap_or_default();
+    r.relays = Some(relay_entries(&node.members.read().unwrap(), &node.opts.relay));
     let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
     if let Some(scope) = scope {
         r.caps.push("scoped".into());
@@ -1490,6 +1494,38 @@ pub fn relay_entries(list: &currents_core::MemberList, local: &[String]) -> Vec<
     let mut all = list.relays.clone();
     all.extend(local.iter().filter(|r| !list.relays.contains(r)).cloned());
     all
+}
+
+/// Keeps which relays the node KEY uses, as it said itself or as its invite says.
+pub(crate) fn note_relays(node: &Node, key: &str, theirs: &[String]) -> Result<()> {
+    let known = |r: &&String| *r == "n0" || currents_core::members::valid_relay_url(r);
+    let theirs: Vec<&String> = theirs.iter().filter(known).take(2 * currents_core::members::MAX_RELAYS).collect();
+    node.store.set_peer_relays(key, &serde_json::to_string(&theirs)?)
+}
+
+/// Why letters to the node KEY don't arrive, when that can't change by waiting: no sync with it works, neither computer has
+/// an address of the other, and they use no relay in common. None: they may meet, or KEY hasn't said which relays it uses.
+pub(crate) fn no_way(node: &Node, key: &PublicKey) -> Option<String> {
+    if !node.lost.lock().unwrap().contains_key(key) { return None; }
+    let ours = {
+        let (me, list) = (node.seed.public(), node.members.read().unwrap());
+        if [key, &me].iter().any(|k| list.node_by_key(k).is_none_or(|n| !n.addrs.is_empty())) { return None; }
+        relay_entries(&list, &node.opts.relay)
+    };
+    let theirs: Vec<String> = serde_json::from_str(&node.store.peer_relays(&fmt_key(key)).ok()??).ok()?;
+    let at = |r: &[String]| relay_mode(r).ok().map(|m| m.relay_map().urls::<Vec<RelayUrl>>());
+    let (us, them) = (at(&ours)?, at(&theirs)?);
+    if us.iter().any(|u| them.contains(u)) { return None; }
+    let said = |r: &[String]| if r.is_empty() { "no relay".to_string() } else {
+        r.iter().map(|r| if r == "n0" { "iroh's public relays" } else { r.as_str() }).collect::<Vec<_>>().join(" and ")
+    };
+    let how = match theirs.first() {
+        Some(r) => format!("this computer uses one of theirs, too: add \"{r}\" to the list \"relay\" in config.json, in the folder node of \
+                            ~/.currents, then run: currents restart"),
+        None => "their computer uses a relay of this one, too".into(),
+    };
+    Some(format!("this computer and theirs have no way to each other: this one uses {}, theirs {}, and neither has an address of the \
+                  other. What helps: {how}", said(&ours), said(&theirs)))
 }
 
 /// Other member nodes, with their listed addresses added to the address book.
@@ -1980,6 +2016,9 @@ impl Ctx {
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         block_in_place(|| crate::people::heard(node, peer.as_bytes(), &trust.people));
         node.note_known_as(peer.as_bytes(), std::mem::take(&mut trust.known_as));
+        if let Some(theirs) = trust.relays.take() {
+            if let Err(e) = block_in_place(|| note_relays(node, &key, &theirs)) { tracing::warn!("keeping which relays a peer uses: {e:#}"); }
+        }
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
         block_in_place(|| {
             kept.keys = take_keys(node, peer, &network, &trust, now, had);
@@ -3657,6 +3696,41 @@ mod tests {
         assert_eq!(l.warn(at(600 + 6 * 3600)), Some(Duration::from_secs(600 + 6 * 3600)), "again hours later");
         l.dialable = false;
         assert_eq!((l.long(at(90_000)), l.warn(at(90_000))), (None, None), "a peer that can only dial us");
+    }
+
+    /// Two computers without an address of each other and with no relay in common can't meet, however long a letter waits.
+    #[test]
+    fn a_letter_without_a_way_says_why() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        let (key, now) = (pod.seed.public(), std::time::Instant::now());
+        for n in [&mac, &pod] { for e in &mut n.members.write().unwrap().nodes { e.addrs.clear(); } }
+        let relays = |r: &[&str]| mac.members.write().unwrap().relays = r.iter().map(|r| r.to_string()).collect();
+        let theirs = |r: &[&str]| note_relays(&mac, &fmt_key(&key), &r.iter().map(|r| r.to_string()).collect::<Vec<_>>()).unwrap();
+        let mut n = 0;
+        let mut send = || { n += 1; mac.post(&bob, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("letter {n}") })).unwrap() };
+        relays(&["https://one.example"]);
+        theirs(&["https://two.example"]);
+        assert!(send().no_way.is_empty(), "no sync has failed yet");
+        mac.lost.lock().unwrap().insert(key, Lost { since: now, warned: None, told_scoped: false, dialable: true });
+        let p = send();
+        assert!(p.no_way.len() == 1 && p.no_way[0].0 == "dana", "{:?}", p.no_way);
+        let why = &p.no_way[0].1;
+        let again = mac.post(&bob, &serde_json::json!({ "to": "dana", "mode": "private", "text": p.row.text })).unwrap();
+        assert!(again.repeated && again.no_way == p.no_way, "and when the same is sent again");
+        assert!(why.contains("this one uses https://one.example, theirs https://two.example, and neither has an address") && why.contains("add \"https://two.example\""), "{why}");
+        assert_eq!(mac.receipts_json(&p.row)[0]["no_way"], serde_json::json!(why), "sent says it, too");
+        let coming = || crate::node::ApiError::new(409, format!("dana{}", crate::node::KEY_COMING));
+        assert_eq!(mac.or_no_way(coming()).message, format!("nothing was sent, as dana's key can't reach this computer: {why}"));
+        assert_eq!(pod.or_no_way(coming()).message, coming().message);
+
+        theirs(&["https://two.example", "https://one.example/"]);
+        assert!(send().no_way.is_empty() && mac.receipts_json(&p.row)[0].get("no_way").is_none(), "one in common: they may be off");
+        theirs(&["n0", "not a relay", "https://evil.example/x y"]);
+        assert!(send().no_way[0].1.contains("theirs iroh's public relays, and") && send().no_way[0].1.contains("add \"n0\""));
+        theirs(&[]);
+        assert!(send().no_way[0].1.contains("theirs no relay, and") && send().no_way[0].1.contains("their computer uses a relay of this one"));
+        mac.members.write().unwrap().nodes.iter_mut().find(|n| n.key == fmt_key(&key)).unwrap().addrs = vec!["192.0.2.1:7".into()];
+        assert!(send().no_way.is_empty(), "there is an address to try");
     }
 
     /// The real sync loop: a peer that is off is kept as lost since its first failed sync, and told of after

@@ -85,6 +85,8 @@ pub struct Posted {
     pub sealed: Option<Sealed>,
     /// Who of its readers does not get it yet, because their computer does not let in this sender, and whom it lets in.
     pub waits: Vec<(String, Vec<String>)>,
+    /// Who of its readers it can't reach, and why (`net::no_way`).
+    pub no_way: Vec<(String, String)>,
 }
 
 /// How a message the caller just sent was sealed, so the sending agent learns of a downgrade (not only the log).
@@ -196,7 +198,7 @@ const KEM_GRACE_MS: i64 = 15_000;
 const KEM_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const KEM_RECHECK_MS: i64 = 3_600_000;
 /// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`awaiting_kem`).
-const KEY_COMING: &str = "'s key has not reached this node yet, and nothing was sent; it comes when their computer is on. Try again then";
+pub(crate) const KEY_COMING: &str = "'s key has not reached this node yet, and nothing was sent; it comes when their computer is on. Try again then";
 /// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
 pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
 /// The one attachment limit, the same on every node: uploads, blobs fetched from peers and the peer response cap.
@@ -676,8 +678,19 @@ impl Node {
                     self.resync.notify_one();
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
-                other => return other,
+                other => return other.map_err(|e| self.or_no_way(e)),
             }
+        }
+    }
+
+    /// E, but for a key that doesn't come although their computer may well be on, as the two have no way to each other.
+    pub(crate) fn or_no_way(&self, e: ApiError) -> ApiError {
+        let Some(name) = e.message.strip_suffix(KEY_COMING) else { return e };
+        let homes: Vec<PublicKey> = self.members.read().unwrap().nodes.iter().filter(|n| n.covers(name))
+            .filter_map(|n| parse_key(&n.key).ok()).filter(|k| *k != self.me()).collect();
+        match homes.iter().map(|h| crate::net::no_way(self, h)).collect::<Option<Vec<_>>>().and_then(|w| w.into_iter().next()) {
+            Some(why) => ApiError::new(409, format!("nothing was sent, as {name}'s key can't reach this computer: {why}")),
+            None => e,
         }
     }
 
@@ -1468,7 +1481,9 @@ impl Node {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
             if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text, meta.reply_to.as_deref())?
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
-                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub), row, repeated: true, sealed: None, waits: vec![] }));
+                // Often sent again because no answer came.
+                let no_way = self.without_way(&row, &agents);
+                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub), row, repeated: true, sealed: None, waits: vec![], no_way }));
             }
         }
         let mut hybrid = true;
@@ -1620,7 +1635,7 @@ impl Node {
                 let row = self.store.by_agent_sig(sig)?.ok_or_else(|| ApiError::new(401, "session expired or membership changed"))?;
                 if !self.store.visible(&row, who) { return Err(ApiError::new(409, "signed message already stored")); }
                 let reaches = self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub);
-                return Ok(Some(Posted { row, reaches, repeated: true, sealed: None, waits: vec![] }));
+                return Ok(Some(Posted { row, reaches, repeated: true, sealed: None, waits: vec![], no_way: vec![] }));
             }
         };
         drop(sending);
@@ -1653,7 +1668,8 @@ impl Node {
             None => self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub),
         };
         let waits = if bookkeeping { vec![] } else { self.waits_for(&row, &agents) };
-        Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits }))
+        let no_way = if bookkeeping { vec![] } else { self.without_way(&row, &agents) };
+        Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits, no_way }))
     }
 
     /// A letter as the sender's guard gets it (docs/guard.md).
@@ -2674,6 +2690,7 @@ impl Node {
                 let left = crate::people::carry::is_left(self, r, &homes.iter().cloned().collect());
                 let mut one = json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left });
                 if let Some(names) = self.not_let_in(&r.sender, n, &agents) { one["not_let_in"] = json!(names); }
+                if let Some(why) = self.no_way_to(n, &agents).filter(|_| !left) { one["no_way"] = json!(why); }
                 one
             }));
         }
@@ -2716,6 +2733,9 @@ impl Node {
             } else if crate::people::carry::is_left(self, &row, &off) {
                 "That computer can't be reached right now. The message waits, sealed, with others in a current you share until that \
                  computer gets it there; yours need not be on then. It waits there for 14 days".to_string()
+            } else if let Some((name, why)) = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n))
+                .find_map(|n| self.no_way_to(&n, &agents).map(|w| (n, w))) {
+                format!("The letter to {} waits here: {why}", shown_name(&name))
             } else {
                 "That node has not taken it: it may be down or unreachable. The message stays queued and goes \
                  out when the node is back".to_string()

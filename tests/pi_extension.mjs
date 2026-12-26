@@ -113,7 +113,9 @@ function load(as, oldName) {
 		tools: new Map(), handlers: {}, sent: [],
 		registerTool(tool) { this.tools.set(tool.name, tool); },
 		// Every handler for an event runs, as in Pi: also those of an earlier session_start.
+		listeners: 0,
 		on(event, handler) {
+			this.listeners++;
 			const earlier = this.handlers[event];
 			this.handlers[event] = earlier ? (...args) => (earlier(...args), handler(...args)) : handler;
 		},
@@ -279,7 +281,7 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	process.env.FAKE_NOTICES = JSON.stringify(["for either"]);
 	const pi = load("bob");
 	pi.busy = true;
-	const first = tui(), second = tui();
+	const first = tui(), second = tui(), listeners = pi.listeners;
 	first.idle = false;
 	await pi.handlers.session_start({}, first);
 	await until(() => pi.sent.length === 1);
@@ -295,6 +297,7 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	await until(replies);
 	const sent = pi.sent.map(({ message, options }) => `${message.content}:${options.triggerTurn}`).join();
 	check("the next session gets a notice from its own bridge only", sent === "for either:true,for either:true" && replies() === "ack", JSON.stringify([sent, replies()]));
+	check("a session adds no listeners to Pi, which can't take one off", pi.listeners === listeners, `${listeners}, then ${pi.listeners}`);
 	await pi.handlers.session_shutdown({}, second);
 	delete process.env.FAKE_NOTICES;
 }

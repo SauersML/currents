@@ -3789,7 +3789,8 @@ def ask_github():
             return h, None
         return h, (began + time.time()) / 2 - there - 0.5
     try:
-        h, ahead = head(RELEASES)
+        # A number nobody has asked with: else GitHub may give an answer it has kept for minutes, with the time of then.
+        h, ahead = head("%s?%d" % (RELEASES, int.from_bytes(os.urandom(6), "big")))
         return version_of((h.get("Location") or "").rpartition("/tag/")[2]), ahead, True
     except (Fail, OSError, ValueError, HTTPException) as e:
         if "CERTIFICATE_VERIFY_FAILED" not in str(e):

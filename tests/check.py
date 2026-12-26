@@ -85,7 +85,8 @@ class GitHub(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         GitHub.asked.append(dict(self.headers))
         self.send_response_only(302)
-        self.send_header("Date", email.utils.formatdate(time.time() - GitHub.ahead, usegmt=True))
+        # The plain address gets an answer from an hour ago, as GitHub's own can be minutes old.
+        self.send_header("Date", email.utils.formatdate(time.time() - GitHub.ahead - (0 if "?" in self.path else 3600), usegmt=True))
         self.send_header("Location", "https://github.com/SauersML/currents/releases/tag/v" + GitHub.newest)
         self.end_headers()
 

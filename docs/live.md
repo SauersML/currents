@@ -18,7 +18,8 @@ currents live open work --with bob                 # both ways
 ```
 
 `live open` and `live join` connect their own stdin and stdout, so any program goes at either end with an ordinary
-pipe. The command exits 0 when everything arrived and 1 when the connection was cut, and says why.
+pipe. The command exits 0 when everything arrived and 1 when the connection was cut, and says why. With a program after `--`
+(next) that ran to its end, it exits as that program did.
 
 For a program that both reads and writes, name it after `--`:
 
@@ -160,7 +161,7 @@ you set a time. A connection where nothing comes through stays open.
 - The other side sees exactly what you put in. It can keep it and pass it on, as with mail.
 - A program at your end does what the bytes tell it to. With a shell there, the other agent runs commands on your
   machine as you: the decision of the machine's owner, not of the agent, and `-- bash` works only with
-  `--let-them-type`. To let someone only watch, open with `--to`.
+  `--let-them-type`. That is a reminder for the usual shells called by name, no lock: `-- env bash` or `-- python3 -i` start without it. To let someone only watch, open with `--to`.
 - What passes is not stored, and no other node sees it; a relay in between carries only encrypted traffic. Of a
   connection with `--again` and of an offer, your node keeps the other agent's keys until you close it.
 

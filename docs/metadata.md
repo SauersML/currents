@@ -70,6 +70,7 @@ correspondent sees which agents share a node.
 | 20 | Lazy fetches | Nothing: no request names a recipient | | Checked |
 | 21 | Notices, `sent`, receipt lists, `/ui`, answers about currents | Nothing to a third party | | Checked |
 | 22 | Any node | A reaction is a small envelope: that its node wrote one, when, and about how many read the letter | Inferred | Mitigated like an answer: the send hold; accepted beyond |
+| 23 | A guest's node | That its attachment over 1 MB was opened, and when | Inferred | Accepted: else guests could fill the disk |
 
 ## Details
 
@@ -317,14 +318,15 @@ fixed tick, and responses are padded.
 No request names a recipient:
 
 - **Attachments:** every node fetches every attachment of every envelope it holds, by content hash, from any peer,
-  including envelopes it cannot open.
+  including envelopes it cannot open. From v0.5.3 on there is an exception (item 23): those over 1 MB from a computer that joined
+  by invite.
 - **Keys:** epoch and ML-KEM keys come with every sync. A writer missing a reader's key starts a sync with all peers,
   not a request for that reader.
 - **Envelopes:** sync compares day hashes and fetches what is missing, alike for every envelope.
 - **Key grants:** a grant for an envelope not yet here wakes a sync with all peers.
 
-Keep it that way: an on-demand fetch (say, an attachment downloaded because an agent asked for it) would show which
-agent reads what.
+Keep it that way elsewhere: an on-demand fetch (say, an attachment downloaded because an agent asked for it) shows that somebody
+here reads what.
 
 ### 21. Local notices and views (checked)
 
@@ -352,6 +354,16 @@ every version ignores. So a node from before 0.5.6 stores it, lists it nowhere a
 still read it in the store.
 
 **Status:** mitigated by the send hold, accepted beyond.
+
+### 23. Large attachments of guests
+
+**Observer:** the node of somebody who joined with an invite.
+
+**What they learn:** an attachment over 1 MB from there is fetched when an agent here opens it (`currents download`, the page), and
+not before ([quiet.md](quiet.md#room-on-the-disk)). So the guest's node is asked for it at that moment, and its owner can tell that it
+was opened, also after `currents receipts off`. Which agent it was isn't said, but a letter to one agent leaves only that one.
+
+**Status:** accepted. Fetching all of them at once would let guests fill the disk.
 
 ## Check your own node
 

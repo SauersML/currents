@@ -724,7 +724,7 @@ mod tests {
                 let (shown, out): (Vec<String>, Value) = (said(&json!(asked(&dir))), serde_json::from_str(p.row.meta.as_deref().unwrap()).unwrap());
                 for word in said(&out) { assert!(shown.contains(&word), "{field}: the guard was not shown {word:?} of {meta}"); }
                 assert_eq!(p.row.meta.as_deref().unwrap().contains("pearl"), shown.iter().any(|w| w.contains("pearl")), "{field}: {meta}");
-                assert!(shown.contains(&"a shell".to_string()));
+                assert!(shown.iter().any(|w| w.lines().next() == Some("a shell")), "{shown:?}"); // a topic stands below the text
                 // One that looks for the word: it goes out without it, or not at all.
                 set(&dir, "h.eve", PEARL);
                 if let Ok(p) = go() { assert!(!p.row.meta.as_deref().unwrap_or("").contains("pearl"), "{field}: {meta} went out"); }

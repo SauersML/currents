@@ -1940,17 +1940,17 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    /// Keeps an identity's self-signed ML-KEM key (checked by the caller). The first one for a key stays: an identity
-    /// derives exactly one, so another record for the same key is refused; a network-bound record (`bound`) of the
-    /// same key replaces a v1 one. Ok(true) when new.
-    pub fn put_identity_kem(&self, r: &currents_core::kem::IdentityKem, bound: bool) -> Result<bool> {
+    /// Keeps an identity's self-signed ML-KEM key (checked by the caller, `Node::take_kem`). The first one for a key stays:
+    /// an identity derives exactly one, so a record with another is refused. With `replace` this record of the same one
+    /// takes the place of the one here. Ok(true) when new.
+    pub fn put_identity_kem(&self, r: &currents_core::kem::IdentityKem, replace: bool) -> Result<bool> {
         let db = self.conn();
         let known: Option<String> = db.query_row("SELECT record->>'mlkem' FROM identity_kems WHERE key = ?", [&r.key],
                                                  |row| row.get(0)).optional()?;
         match known {
             Some(k) => {
                 anyhow::ensure!(k == r.mlkem, "another ML-KEM key is already known for {}", r.key);
-                if bound {
+                if replace {
                     let changed = db.execute("UPDATE identity_kems SET record = ?1 WHERE key = ?2 AND record <> ?1", params![serde_json::to_string(r)?, r.key])?;
                     self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
                 }

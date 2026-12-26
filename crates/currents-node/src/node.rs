@@ -874,6 +874,26 @@ impl Node {
         out
     }
 
+    /// Keeps the ML-KEM key record of an identity, with its signature in the one exact form. One that is here stays, unless
+    /// this one counts for more: bound to the network where that is not, or signed as `members` and the key event logs
+    /// ask by now where that is not. So records that differ never take each other's place in turn. Ok(true) when new.
+    /// Fails only if the record does not verify, or nothing can be stored.
+    pub(crate) fn take_kem(&self, record: &currents_core::kem::IdentityKem, members: &MemberList) -> Result<bool> {
+        let hybrid = parse_key(&record.key).ok().and_then(|k| self.kel_view().hybrid_key(&k));
+        let counts = |r: &currents_core::kem::IdentityKem| r.verify(members, hybrid.as_ref()).map(|(.., bound)| 1 + u8::from(bound));
+        let exact = |sig: &str| currents_core::b64u_decode(sig).map(|s| currents_core::b64u(&s)).unwrap_or_default();
+        let new = counts(record)?;
+        let record = currents_core::kem::IdentityKem { sig: exact(&record.sig), ..record.clone() };
+        if let Some(held) = self.store.identity_kem_records(std::slice::from_ref(&record.key))?.pop() {
+            if held.mlkem != record.mlkem {
+                tracing::debug!("another ML-KEM key is already known for {}", record.key);
+                return Ok(false);
+            }
+            if held == record || (counts(&held).unwrap_or(0), held.sig == exact(&held.sig)) >= (new, true) { return Ok(false); }
+        }
+        self.store.put_identity_kem(&record, true)
+    }
+
     /// Identities this node may wrap mail to: the member list's agents and nodes, and the certified agents it knows.
     /// Only their ML-KEM records are kept and passed on.
     pub fn known_identities(&self) -> HashSet<PublicKey> {

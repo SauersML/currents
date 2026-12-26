@@ -1667,6 +1667,8 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
                 return Ok(());
             }
             record.verify(&n, network, currents_core::now_millis())?;
+            // The first of an interval stays. Another is no reason to ask for all records again.
+            if !node.store.peer_hybrid_keys(std::slice::from_ref(&record.node), record.epoch)?.is_empty() { return Ok(()); }
             node.store.remember_hybrid_key(record)
         });
         if let Err(e) = checked {
@@ -1694,12 +1696,7 @@ pub(crate) fn take_kems(node: &Node, kems: &[currents_core::kem::IdentityKem], f
             unknown = true;
             continue;
         }
-        let hybrid = key.and_then(|k| node.kel_view().hybrid_key(&k));
-        let checked = record.verify(&members, hybrid.as_ref()).and_then(|(key, _, bound)| {
-            anyhow::ensure!(known.contains(&key), "not an identity this node knows");
-            node.store.put_identity_kem(record, bound)
-        });
-        if let Err(e) = checked {
+        if let Err(e) = node.take_kem(record, &members) {
             tracing::debug!("refused an ML-KEM key record from {from}: {e:#}");
             failed = true;
         }
@@ -3888,6 +3885,46 @@ mod tests {
         assert_eq!(strangers(), 0);
         assert!(matches!(ask_trust(&mac, &mut keys).0, Req::Certs));
         assert!(newcomer("fig"));
+    }
+
+    /// An identity's key record is written once, in one form, however often others of the same key come: only a bound one
+    /// replaces an unbound one. A second key of one identity, or of a node in one interval, does not end the mark.
+    #[test]
+    fn a_key_record_is_written_once_in_one_form() {
+        use currents_core::kem::IdentityKem;
+        use currents_core::node_key::{NodeHybridKey, ROTATION_MS};
+        let (mac, pod, ops, _) = crate::node::tests::sealed_net();
+        let list = pod.members.read().unwrap().clone();
+        let padded = |r: &IdentityKem| IdentityKem { sig: format!("{}==", r.sig), ..r.clone() };
+        let (old, bound) = (ops.seed.kem_record(None), ops.seed.kem_record(Some(&list.network)));
+        let held = || pod.store.identity_kem_records(std::slice::from_ref(&bound.key)).unwrap().remove(0);
+        assert_eq!(held(), old);
+        assert_eq!(take_kems(&pod, &[padded(&bound)], "mac"), (false, false));
+        assert_eq!(held(), bound, "bound now, and in the one form");
+        let version = pod.store.key_records_version();
+        for _ in 0..3 {
+            for r in [&bound, &padded(&bound), &old, &padded(&old)] { assert_eq!(take_kems(&pod, std::slice::from_ref(r), "mac"), (false, false)); }
+        }
+        assert_eq!((held(), pod.store.key_records_version()), (bound.clone(), version));
+        // As a node before 0.5.10 may have stored it: it counts, and is written in the one form when that comes.
+        pod.store.conn().execute("UPDATE identity_kems SET record = ?1 WHERE key = ?2", [&serde_json::to_string(&padded(&bound)).unwrap(), &bound.key]).unwrap();
+        assert!(pod.store.identity_kem(&ops.me(), &list, None).unwrap().is_some());
+        take_kems(&pod, std::slice::from_ref(&old), "mac");
+        assert_eq!(held(), padded(&bound), "not by an unbound one");
+        take_kems(&pod, std::slice::from_ref(&bound), "mac");
+        assert_eq!(held(), bound);
+        // Another ML-KEM key, signed by the same identity: the first stays, and the peer's mark counts on.
+        let mut other = IdentityKem { mlkem: Seed::generate().kem_record(None).mlkem, ..bound.clone() };
+        other.sig = currents_core::b64u(&ops.seed.sign(&currents_core::signed(currents_core::wire::IDENTITY_MLKEM, &list.network, &[other.key.as_bytes(), other.mlkem.as_bytes()])));
+        assert!(other.verify(&list, None).is_ok());
+        assert_eq!(take_kems(&pod, &[other], "mac"), (false, false));
+        assert_eq!(held(), bound);
+        let peer = EndpointId::from_bytes(&mac.me()).unwrap();
+        let epoch = currents_core::now_millis().div_euclid(ROTATION_MS);
+        for _ in 0..2 {
+            let r = Resp { keys_mark: Some("m".into()), hybrid_keys: vec![NodeHybridKey::issue(&ops.seed, &list.network, epoch, &Seed::generate())], ..Default::default() };
+            assert!(take_keys(&pod, peer, &list.network, &r, currents_core::now_millis(), None).is_some());
+        }
     }
 
     /// A session that panics (or is stopped) leaves its peer free for the next one.

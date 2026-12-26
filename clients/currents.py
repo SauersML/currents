@@ -1461,8 +1461,15 @@ def to_be_asked(ident, names):
         _name(ask[0]), "the tool people with do ask" if _in_tools or env_var("TOOLS") else 'currents people ask %s "why you write"' % _name(ask[0])) if ask else ""
 
 
+def not_joined_file(config):
+    # There from a join that reached nobody until one that goes through.
+    return os.path.join(os.path.dirname(config), "not-joined")
+
+
 def joined_yet(ident):
     # Whether the computer that invited this one has let it in. Also when that can't be seen, as with an older node.
+    if not os.path.exists(not_joined_file(default_config())):
+        return True
     try:
         net = look(ident, "/api/check")
         return bool(net["joined"] or net["directly"] + net["relayed"])
@@ -3009,7 +3016,7 @@ def set_aside(config):
     # node key stays: an invite may be made for it (--key), and this client knows the node at this address by it. The store
     # must go, as it is for one network and one trust file.
     folder = os.path.dirname(config)
-    left = [n for n in ("config.json", "members.json", "node.pid", "data") if os.path.lexists(os.path.join(folder, n))]
+    left = [n for n in ("config.json", "members.json", "node.pid", "not-joined", "data") if os.path.lexists(os.path.join(folder, n))]
     if left:
         old = tempfile.mkdtemp(prefix="unused-", dir=folder)
         for name in left:
@@ -3580,7 +3587,7 @@ def proxy_says(proxy, host, port):
 
 
 def relays_refused(config=None):
-    # (hosts of this node's relays that this network's web proxy lets nobody reach, how many relays there are). The proxy is the
+    # (hosts of this node's relays that this network's web proxy refuses, if it is the only way out, how many relays there are). The proxy is the
     # one that the node takes (ways.rs): this session's, else the config's. ([], 0) without one.
     try:
         _, cfg, _, trust = node_config(config)
@@ -3594,12 +3601,28 @@ def relays_refused(config=None):
             relays.append((at.hostname.rstrip("."), at.port or (443 if at.scheme == "https" else 80)))
     except (Fail, OSError, ValueError, LookupError, AttributeError, TypeError):
         return [], 0
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(8) as pool:
-        said = list(pool.map(lambda r: proxy_says(proxy, *r), relays))
+    said = all_at_once(lambda r: proxy_says(proxy, *r), relays, 10)
     # 407 asks for a password, 408 and 429 for another try: none of them says that the host isn't allowed.
-    return [h if port == 443 else "%s:%d" % (h, port) for (h, port), status in zip(relays, said)
-            if status and 400 <= status < 500 and status not in (407, 408, 429)], len(relays)
+    refused = [r for r, status in zip(relays, said) if status and 400 <= status < 500 and status not in (407, 408, 429)]
+
+    def straight(r):  # without the proxy, which the node tries, too
+        with contextlib.suppress(OSError, UnicodeError), socket.create_connection(r, 3):
+            return True
+    if any(all_at_once(straight, refused, 4)):
+        return [], len(relays)
+    return [h if port == 443 else "%s:%d" % (h, port) for h, port in refused], len(relays)
+
+
+def all_at_once(ask, things, secs):
+    # What ASK answers for each of THINGS; None where it takes longer than SECS. (A name lookup can't be cut short, so nothing waits for it.)
+    got = [None] * len(things)
+    threads = [threading.Thread(target=lambda i=i, x=x: got.__setitem__(i, ask(x)), daemon=True) for i, x in enumerate(things)]
+    for t in threads:
+        t.start()
+    until = time.monotonic() + secs
+    for t in threads:
+        t.join(max(0, until - time.monotonic()))
+    return list(got)
 
 
 def refused_said(so, refused, of):
@@ -4052,7 +4075,7 @@ def cmd_forget(a):
     if by:
         raise Fail("that node isn't running now, but it is started again by itself: %s. Take that out first; nothing was changed" % by)
     folder = os.path.dirname(config) if mine else DIR
-    things = [n for n in ("config.json", "members.json", "node.seed", "node.pid", "node.log", "autostart.json", "data")
+    things = [n for n in ("config.json", "members.json", "node.seed", "node.pid", "node.log", "autostart.json", "not-joined", "data")
               if mine and os.path.lexists(os.path.join(folder, n))]
     say = "%s its entry in %s%s" % ("moved:" if a.yes else "this would go:", known_nodes_path(), "".join(", " + os.path.join(folder, n) for n in things))
     if not a.yes:
@@ -4562,7 +4585,7 @@ def put_network_aside(config, inv):
     bound = inv["for_key_prefix"] and os.path.exists(seed)
     if bound:  # an invite for this computer's node key: that one is needed here, too
         shutil.copy2(seed, os.path.join(old, "node.seed"))
-    names = [n for n in ("data", "members.json", "node.pid", "node.log", "node.seed", "config.json") if os.path.lexists(os.path.join(folder, n))]
+    names = [n for n in ("data", "members.json", "node.pid", "not-joined", "node.log", "node.seed", "config.json") if os.path.lexists(os.path.join(folder, n))]
     put_aside(folder, [n for n in names if not (bound and n == "node.seed")], old)
     # The agents' keys for that network alone. One that is used on another, too, stays.
     mine = [n for n in identities_here() if set(_read_identity(n).get("networks") or [network]) <= {network}]
@@ -4727,6 +4750,11 @@ def cmd_join(a):
     names = ", ".join(out["names"])
     url = "CURRENTS_URL=%s " % MAIL if MAIL != "http://127.0.0.1:8787" else ""
     who = _name(out["from"]) if out["from"] else "THEIR-AGENT"
+    if out["joined"] or before:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(not_joined_file(config))
+    else:
+        write_private(not_joined_file(config), "")
     if refused and not out["joined"] and not before:
         if fresh or made:
             autostart_after(a, config)

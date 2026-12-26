@@ -58,7 +58,7 @@ class Proxy:
 def main():
     a, work = suite_args("currents")
     im = client_module()
-    hosts = list(im.PUBLIC_RELAYS)
+    hosts = ["near.relay.invalid", "far.relay.invalid"]   # names that nobody has, so that nothing is reached past the proxy
     refuses, ports = Proxy(password="jane:to%ken"), {}
     refuses.url = refuses.url.replace("%", "%25")   # as it stands in an address
     # A fault of the network, but not that the proxy refuses the hosts: here, that it can't reach them itself.
@@ -95,8 +95,10 @@ def main():
         """All there is to say, once, and nothing before it that a reader could take for the reason."""
         return (out.count("the web proxy of this network refuses the relays") == 1 and so in out and all("\n  %s\n" % h in out for h in hosts)
                 and "claude.ai" in out and "Settings > Capabilities" in out and "still good" in out and "imr1" not in out and "set HTTPS_PROXY" not in out)
+    with open(at("trust.json"), "w") as f:
+        f.write('{"relays": []}')
     try:
-        rc, out, _ = go("moss", "start", "moss")
+        rc, out, _ = go("moss", "start", "moss", *(w for h in hosts for w in ("--relay", "https://%s." % h)))
         check("moss has a network", rc == 0, out)
         invites = {n: re.search("im1[A-Za-z0-9]{20,}", go("moss", "invite", "--name", n)[1])[0] for n in ("biscuit", "fern")}
 
@@ -114,13 +116,22 @@ def main():
               and took < 40, "%.0f s\n%s" % (took, out))
         rc, out, _ = go("biscuit", "check", "--json")
         rows = {c["what"]: c for c in json.loads(out)["checks"]}
-        check("check knows it, too", rc == 1 and rows["others"]["code"] == "O8" and rows["joined"]["code"] == "J6" and hosts[0] in rows["others"]["says"], out)
+        check("check knows it, too", rc == 1 and rows["others"]["code"] == "O8" and rows["joined"]["code"] == "J6" 
+              and "those of your network's own relays" in rows["others"]["says"] and "invalid" not in rows["others"]["says"], out)
         with open(os.path.join(ROOT, "docs", "networks.md"), encoding="utf-8") as f:
             check("  and docs/networks.md has its code", "| O8 |" in f.read())
         rc, out, _ = go("biscuit", "join", invites["biscuit"])
         check("the same line again says the same", rc == 1 and told(out, "currents: not joined yet: "), out)
 
         rc, out, _ = go("fern", "join", invites["fern"], "--wait", "5", proxy=other)
+        # A computer that gets out without the proxy, too, isn't kept from anything by it.
+        with socket.create_server(("127.0.0.1", 0)) as relay:
+            sees = "import json, os, sys; sys.argv[0] = os.environ['CLIENT']; sys.path.insert(0, os.path.dirname(sys.argv[0])); import currents; " \
+                   "currents.node_config = lambda c: ('', {'relay': ['https://127.0.0.1:%d']}, '', os.environ['TRUST']); print(currents.relays_refused())"
+            port = relay.getsockname()[1]
+            told_by = [subprocess.run([sys.executable, "-c", sees % n], env=dict(env("fern", refuses), CLIENT=a.currents, TRUST=at("trust.json")),
+                                      capture_output=True, encoding="utf-8", timeout=60).stdout.strip() for n in (port, free_port())]
+        check("a relay that can be reached past the proxy isn't refused, another one is", told_by[0] == "([], 1)" and told_by[1].startswith("(['127.0.0.1:"), told_by)
         check("a proxy that fails in another way isn't said to refuse them", "refuses" not in out and "can't be reached now" in out, out)
         rc, out, _ = go("fern", "send", "--to", "moss", "hello", proxy=other)
         check("  and send still says that it isn't joined", rc == 1 and "nothing was sent, as this computer isn't joined yet: the computer of whoever" in out, out)

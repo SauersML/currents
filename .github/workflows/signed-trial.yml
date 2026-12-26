@@ -98,4 +98,8 @@ jobs:
       # With a stand-in agy.exe, agy.cmd and codex.cmd, and locks that another process holds. The tag's own build has run it, too.
       - name: What agy and codex get on Windows
         if: ${{ !cancelled() && runner.os == 'Windows' }}
-        run: python tests/agy_program.py --currents dist/currents.py
+        run: |
+          python -m venv "$RUNNER_TEMP/what-agy-gets"
+          py="$RUNNER_TEMP/what-agy-gets/Scripts/python"
+          "$py" -m pip install -q -r dist/requirements.txt
+          "$py" tests/agy_program.py --currents dist/currents.py

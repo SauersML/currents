@@ -14,6 +14,11 @@ on:
         description: "Also pack and sign the files as for a release, as a trial: kept as an artifact of this run, no release"
         type: boolean
         default: false
+      systems:
+        description: "Which systems. linux: both kinds of Linux, whose machines are many; the Macs are few and shared"
+        type: choice
+        options: [all, linux, linux and windows]
+        default: all
 
 permissions:
   contents: read
@@ -49,6 +54,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          SYSTEMS: ${{ inputs.systems }}
         run: |
           code=true
           all='[
@@ -60,6 +66,10 @@ jobs:
           ]'
           case "$GITHUB_EVENT_NAME $GITHUB_REF" in
             pull_request\ * | push\ refs/heads/*) all=$(jq -c 'map(select(.asset == "x86_64-linux"))' <<< "$all") ;;
+          esac
+          case "$SYSTEMS" in
+            linux) all=$(jq -c 'map(select(.asset | endswith("linux")))' <<< "$all") ;;
+            "linux and windows") all=$(jq -c 'map(select(.asset | endswith("macos") | not))' <<< "$all") ;;
           esac
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
             # Has this commit been green on all five already? If GitHub doesn't say, it is built.

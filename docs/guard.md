@@ -92,7 +92,8 @@ access lists for that: only you, the system and the computer's administrators ma
 the file, the client sends nothing.
 
 While it looks at a letter, everything else goes on: other names' letters, what arrives, who joins. If who can read the letter
-changes in that time, the command is asked again. Up to 32 letters of one name can wait for it at once.
+changes in that time, the command is asked again. Up to 32 letters can be with one guard at once, those of all the names it holds for together, and 96 with all
+guards of a computer. One more is not sent, and you read that you can try again.
 
 It runs as the user your node runs as, in the folder where you set it, with the `PATH` you had there. A letter that has to be
 tried again because a key is still on its way is not asked about twice.

@@ -44,8 +44,10 @@ const REASON: usize = 300;
 /// What is older than this in the folder of attachments was left by a node that stopped in between.
 const LEFT: Duration = Duration::from_secs(600);
 
-/// How many letters of one name may be with its guard at once: each holds a thread of this node.
+/// How many letters may be with one guard at once, whichever names under it they are from, and with all guards: each holds a
+/// thread of this node.
 const AT_ONCE: usize = 32;
+const ALL_AT_ONCE: usize = 96;
 
 /// The guard file.
 #[derive(Deserialize)]
@@ -75,27 +77,32 @@ fn yes() -> bool {
 pub struct Asked {
     /// The letters whose guard said yes and that haven't gone out yet, and until when that holds.
     passed: Mutex<HashMap<blake3::Hash, Instant>>,
-    /// How many of each name's letters are with its guard now.
+    /// How many letters are with each guard now, by the name that set it.
     now: Mutex<HashMap<String, usize>>,
 }
 
 /// One letter that is with its sender's guard.
-struct Turn<'a>(&'a Asked, String);
+struct Turn<'a>(&'a Asked, Vec<String>);
 
 impl Asked {
-    fn turn(&self, name: &str) -> Result<Turn<'_>, ApiError> {
+    /// A turn with the guards that NAMES set, all of them or none.
+    fn turn(&self, names: Vec<String>) -> Result<Turn<'_>, ApiError> {
         let mut now = self.now.lock().unwrap();
-        let n = now.entry(norm(name)).or_default();
-        if *n >= AT_ONCE { return Err(no(429, format!("{AT_ONCE} of your letters are with your guard already; try again when it is through with them"))) }
-        *n += 1;
-        Ok(Turn(self, norm(name)))
+        if names.iter().any(|n| now.get(n).is_some_and(|n| *n >= AT_ONCE)) {
+            return Err(no(429, format!("{AT_ONCE} letters are with your guard already; try again when it is through with them")));
+        }
+        if now.values().sum::<usize>() + names.len() > ALL_AT_ONCE {
+            return Err(no(429, "the guards of this computer have too many letters to look at just now; try again in a moment"));
+        }
+        for n in &names { *now.entry(n.clone()).or_default() += 1; }
+        Ok(Turn(self, names))
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut now = self.0.now.lock().unwrap();
-        if let Some(n) = now.get_mut(&self.1) { *n -= 1; }
+        for name in &self.1 { if let Some(n) = now.get_mut(name) { *n -= 1; } }
         now.retain(|_, n| *n > 0);
     }
 }
@@ -208,6 +215,8 @@ impl Node {
     pub fn may_leave_to(&self, who: &Caller, mut letter: Value, files: &[Attached], keys: &[PublicKey]) -> Result<Option<Leave>, ApiError> {
         let guards = self.guards(&who.name);
         if guards.is_empty() { return Ok(None) }
+        // Before any yes of before: with one that can't be asked nothing goes out.
+        let guards = guards.into_iter().collect::<Result<Vec<_>, _>>().map_err(broken)?;
         letter["from"] = json!(who.name);
         let about = |f: &Attached| json!({ "name": f.name, "type": f.kind, "size": match f.bytes { Bytes::Here(b) => b.len() as u64, Bytes::Kept(_, size) => size } });
         letter["files"] = letter["files"].as_array().cloned().unwrap_or_default().into_iter().chain(files.iter().map(about)).collect();
@@ -223,7 +232,7 @@ impl Node {
             let mut keys: Vec<String> = keys.iter().map(fmt_key).collect();
             keys.sort();
             h.update(json!(keys).to_string().as_bytes());
-            for g in guards.iter().flatten() { h.update(json!([g.of, g.command, g.env, g.cwd]).to_string().as_bytes()); }
+            for g in &guards { h.update(json!([g.of, g.command, g.env, g.cwd]).to_string().as_bytes()); }
             h.finalize()
         };
         let now = Instant::now();
@@ -232,8 +241,7 @@ impl Node {
             passed.retain(|_, until| *until > now);
             if passed.contains_key(&mark) { return Ok(Some(Leave { mark, fresh: false })) }
         }
-        let guards = guards.into_iter().collect::<Result<Vec<_>, _>>().map_err(broken)?;
-        let _turn = self.guard_asked.turn(&who.name)?;
+        let _turn = self.guard_asked.turn(guards.iter().map(|g| g.of.clone()).collect())?;
         let folder = self.show_files(who, &mut letter, files).map_err(|e| broken(format!("the attachments couldn't be shown to it: {e:#}")))?;
         let input = letter.to_string();
         for g in &guards { g.ask(input.as_bytes())?; }
@@ -693,6 +701,37 @@ mod tests {
         ] {
             assert_eq!(code(text).matches(what).count(), times, "{file}: {what}");
         }
+    }
+
+    /// A yes that still holds for a letter doesn't let it out once one of the guards can't be asked any more.
+    #[test]
+    fn a_broken_guard_stands_before_a_yes_of_before() {
+        let (mac, _, dir) = with_folder();
+        let [tests] = callers(&mac, ["h.eve.tests"]);
+        set(&dir, "h.eve", "exit 0");
+        set(&dir, "h.eve.tests", "exit 0");
+        let ask = || mac.may_leave(&tests, json!({ "kind": "letter", "text": "a shell" }), &[]);
+        assert!(ask().unwrap().unwrap().fresh && !ask().unwrap().unwrap().fresh);
+        let path = dir.join("guard/h.eve.json");
+        std::fs::remove_file(&path).unwrap();
+        crate::private_fs::write(&path, b"{ half").unwrap();
+        assert!(why(ask()).contains("couldn't be asked"), "{}", why(ask()));
+    }
+
+    /// Many sessions under one name share its guard's room, and all guards together leave the node threads to work with.
+    #[test]
+    fn sessions_do_not_multiply_the_room_of_a_guard() {
+        let asked = Asked::default();
+        let of = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut held: Vec<_> = (0..AT_ONCE).map(|i| asked.turn(of(&["moss", &format!("moss.s{i}")])).ok().unwrap()).collect();
+        assert_eq!(asked.turn(of(&["moss.s99", "moss"])).err().map(|e| e.status), Some(429));
+        assert!(!asked.now.lock().unwrap().contains_key("moss.s99"), "none is counted if one has no room");
+        held.extend((0..ALL_AT_ONCE - 2 * AT_ONCE).map(|i| asked.turn(of(&[&format!("fern{i}")])).ok().unwrap()));
+        assert_eq!(asked.turn(of(&["bun"])).err().map(|e| e.status), Some(429));
+        held.pop();
+        assert!(asked.turn(of(&["bun"])).is_ok());
+        drop(held);
+        assert!(asked.now.lock().unwrap().is_empty());
     }
 
     /// The command takes nine seconds. Meanwhile others write, their names are looked after, and letters come in.

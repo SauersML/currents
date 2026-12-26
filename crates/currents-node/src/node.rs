@@ -416,6 +416,8 @@ struct Written {
 
 /// How far ahead a removal is dated for what those removed have written themselves (`Node::after_known_events`).
 const THEIRS_AHEAD_MS: i64 = 300_000;
+/// The same for what others have written: a minute less than others take, whose clocks are seldom right to the second.
+const KNOWN_AHEAD_MS: i64 = currents_core::envelope::FUTURE_SKEW_MS - 60_000;
 /// The longest hold ("delay_s", config "send_delay_s"): under the 10 minutes a reader allows an envelope's time to be
 /// ahead of its clock.
 pub const MAX_SEND_DELAY_S: u64 = 300;
@@ -1735,7 +1737,7 @@ impl Node {
         let (Some(current), false) = (&meta.current, matches!(meta.event, None | Some(Event::Vouch { .. }))) else { return Ok(raw) };
         // `after_known_events` dates it after all others.
         let (now, out) = (now_millis(), Self::who_goes(meta.event.as_ref(), by));
-        let far = ts_from_millis(now + currents_core::envelope::FUTURE_SKEW_MS);
+        let far = ts_from_millis(now + KNOWN_AHEAD_MS);
         let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
         let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.into_iter()
             .filter(|r| r.1 >= theirs && (r.1 >= far || out.contains(&norm(&r.2))))
@@ -1789,6 +1791,29 @@ impl Node {
             make a new current", if still.len() == 1 { format!("{} is", still[0]) } else { format!("{} are", still.join(", ")) })))
     }
 
+    /// Who of `names`, just taken out of a current, stays in it by the dates alone, which are all that a node before 0.5.9 goes
+    /// by. What helps is said with it, and who may have such a node: a peer's version isn't known here. `{}`: nobody does.
+    fn stay_by_date(&self, current: &str, names: &[String]) -> Result<Value, ApiError> {
+        use currents_core::current::{fold, Folded, Meta};
+        let steps: Vec<_> = self.store.event_steps(current)?.into_iter().filter_map(|r| Some((r.0, r.1, r.2, Meta::parse(&r.3).ok()?))).collect();
+        if steps.iter().all(|s| s.3.after().is_empty()) { return Ok(json!({})) }
+        let mut events: Vec<Folded> = steps.iter().filter_map(|(id, ts, from, m)| Some(Folded { id, ts, from, event: m.event.as_ref()?, known: None, after: &[] })).collect();
+        let state = fold(current, &mut events);
+        let still: Vec<&str> = names.iter().filter(|n| state.is_member(n)).map(String::as_str).collect();
+        let me = self.me();
+        let mut older: Vec<String> = match self.current_state(current)? {
+            Some(s) => self.agents().iter().filter(|a| s.is_member(&a.name) && !(a.homes.is_empty() || a.homes.contains(&me))).map(|a| norm(&a.name)).collect(),
+            None => vec![],
+        };
+        older.sort();
+        older.dedup();
+        if still.is_empty() || older.is_empty() { return Ok(json!({})) }
+        let who = still.join(", ");
+        Ok(json!({ "older": older, "note": format!("on a computer with a version before 0.5.9 {who} can still count as a member, as a clock was \
+            ahead when this current was changed before, and then what is posted there still reaches {who}. These are on other computers, whose version \
+            isn't known here: {}. What helps: 0.5.9 or later there, or a new current without {who}", older.join(", ")) }))
+    }
+
     /// The fields of a creator's removal in a private current, and of whoever leaves one, with the adds and topics that this node
     /// has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
     fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
@@ -1824,7 +1849,7 @@ impl Node {
         let last = self.store.event_steps(current)?.into_iter()
             .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
             .filter_map(|r| Some((currents_core::parse_ts(&r.1)?, out.contains(&norm(&r.2)))))
-            .filter(|(ts, theirs)| *ts < now + if *theirs { THEIRS_AHEAD_MS } else { currents_core::envelope::FUTURE_SKEW_MS })
+            .filter(|(ts, theirs)| *ts < now + if *theirs { THEIRS_AHEAD_MS } else { KNOWN_AHEAD_MS })
             .map(|(ts, _)| ts).max();
         Ok(last.map_or(t, |last| t.max(last + 1)))
     }
@@ -2088,13 +2113,13 @@ impl Node {
                 }
                 self.current_send(who, current, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members: members.clone() }))?;
                 self.are_out(current, &members)?;
-                Ok(json!({}))
+                self.stay_by_date(current, &members)
             }
             "leave" if crate::people::decline(self, who, current)? => Ok(json!({ "people_only": true })),
             "leave" => {
                 self.current_send(who, current, json!({ "text": "left the current" }), Some(&Event::Leave {}))?;
                 self.are_out(current, std::slice::from_ref(&who.name))?;
-                Ok(json!({}))
+                self.stay_by_date(current, std::slice::from_ref(&who.name))
             }
             "vouch" => {
                 if !currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
@@ -7596,6 +7621,20 @@ pub(crate) mod tests {
                 assert!(out.len() == 2 && out.iter().all(|id| served.contains(id)), "{ahead} ms ahead, restart: {restart}");
                 assert_eq!(mac.store.served_day_hashes(&mac.served()).unwrap(), mac.store.day_hashes_scan(Some(&mac.served())).unwrap());
             }
+        }
+    }
+
+    /// Where a removal counts only for nodes that know what it names, the answer says so, and who may have an older one. Where
+    /// the dates say the same, it says nothing.
+    #[test]
+    fn a_removal_says_where_it_may_not_count() {
+        for (ahead, says) in [(0, false), (120_000, false), (1_200_000, true)] {
+            let (mac, _pod, bob, _id) = letter_beside();
+            mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+            mac.store.conn().execute("UPDATE messages SET ts = ?1, day = substr(?1, 1, 10) WHERE kind = 'event'", [&ts_from_millis(now_millis() + ahead)]).unwrap();
+            let r = mac.current_op(&bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+            assert_eq!(r["older"], if says { json!(["dana.lab"]) } else { Value::Null }, "{ahead}: {r}");
+            assert_eq!(r["note"].as_str().is_some_and(|n| n.contains("dana can still count as a member") && n.contains("What helps")), says, "{r}");
         }
     }
 

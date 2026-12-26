@@ -1424,8 +1424,10 @@ def cmd_remove(a):
                 left.append(r["id"])
                 continue
             try:
-                current_op(ident, "remove", current=r["id"], members=there)
+                note = current_op(ident, "remove", current=r["id"], members=there).get("note")
                 out.append(r["id"])
+                if note:
+                    failed.append("%s: %s" % (r["id"], _one_line(note)))
             except Fail as e:
                 failed.append("%s could not be taken out of %s: %s" % (", ".join(there), r["id"], e))
 
@@ -2595,14 +2597,15 @@ def cmd_current_members(a):
         note = current_op(ident, "add", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])["note"]
         print("added %s to %s%s" % (", ".join(a.names), current, note))
     elif a.current_cmd == "remove":
-        current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])
-        print("removed %s from %s" % (", ".join(a.names), current))
+        note = current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")]).get("note")
+        print("removed %s from %s%s" % (", ".join(a.names), current, "; but " + _one_line(note) if note else ""))
     elif a.current_cmd == "leave":
-        if current_op(ident, "leave", current=current).get("people_only"):
+        r = current_op(ident, "leave", current=current)
+        if r.get("people_only"):
             print("you said no to %s: it is not offered to you again" % current)
             return
         forget_current_mode(ident["name"], current)
-        print("left %s" % current)
+        print("left %s%s" % (current, "; but " + _one_line(r["note"]) if r.get("note") else ""))
     elif a.current_cmd == "accept":
         try:
             r = current_op(ident, "accept", current=current)

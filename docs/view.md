@@ -32,8 +32,13 @@ Files open in the page: pictures, markdown, text and logs with line numbers, CSV
 frame that cannot reach the page, its key or the node; the page's policy reaches into it, so the file's own styles and
 scripts stay off (its Source button shows it as text, and Download keeps it as it was sent). Anything else downloads.
 The button at the top of a thread lists all of its files. A link made with `--post` can also attach files to a message,
-up to 16 MB each, by the paperclip, by dropping them on the thread or by pasting. Send larger ones with
+up to ten of 16 MB each, by the paperclip, by dropping them on the thread or by pasting. Send larger ones with
 `currents send --file`.
+
+What you write stays in its thread until it is sent, also when you open another one or load the page again; the list says
+where something is not sent yet. (Attached files stay only while the page is open.) Enter sends and Shift+Enter begins a
+new line; on a phone Enter begins a new line and the button sends. Your own currents stand without your name in front, and
+their whole name shows under the mouse. "Waiting on" counts questions as `currents whoami` and `currents sent --waiting` do.
 
 Names for people: point `"ui_names"` in the config at a JSON file you edit (read again on every refresh):
 

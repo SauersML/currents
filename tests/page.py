@@ -17,10 +17,12 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 
 from current import ui_req
 from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
@@ -214,6 +216,9 @@ class Desk:
         for kind in ("keyDown", "keyUp"):
             self.chrome.call("Input.dispatchKeyEvent", self.chrome.session, type=kind, key=key, code=key, windowsVirtualKeyCode=code, **more)
 
+    def type(self, text):
+        self.chrome.call("Input.insertText", self.chrome.session, text=text)
+
     def size(self, w=1200, h=900, touch=False):
         self.chrome.call("Emulation.setDeviceMetricsOverride", self.chrome.session, width=w, height=h, deviceScaleFactor=1, mobile=touch)
         self.chrome.call("Emulation.setTouchEmulationEnabled", self.chrome.session, enabled=touch, maxTouchPoints=1)
@@ -291,7 +296,416 @@ def what_is_written(d):
     d.js("V.c.ta.value = ''; V.c.keep && V.c.keep()")
 
 
-ONCE_WRONG = [whose_mail, short_names, what_is_written]
+def fits(d):
+    """Nothing in a letter makes the thread wider than the window."""
+    wide, name = d.new("wide"), "a-name-for-a-file-in-which-somebody-wrote-down-every-word-that-came-to-mind-that-morning.txt"
+    table = "| " + " | ".join("column%d" % i for i in range(14)) + " |\n" + "|---" * 14 + "|\n| " + " | ".join("value%d" % i for i in range(14)) + " |"
+    d.letter("heron", wide, "beds\n\n%s\n\n%s\n\n```\n%s\n```" % (table, "x" * 600, "water " * 90), d.file(name, "x"))
+    d.open()
+    for w, h, touch in ((1200, 900, False), (320, 560, True)):
+        d.size(w, h, touch)
+        d.js("V && closeCurrent()")
+        d.thread(wide, "beds")
+        got = d.js("[V.scroll.scrollWidth - V.scroll.clientWidth, document.documentElement.scrollWidth - innerWidth, "
+                   "Math.max(...[...V.msgs.querySelectorAll('*')].filter(e => !e.closest('.wide, pre')).map(e => e.getBoundingClientRect().right)) - innerWidth]")
+        check("a wide table, a long word, code and a long file name fit at %d pixels" % w, got[:2] == [0, 0] and got[2] <= 0, got)
+        tall = d.js("V.msgs.querySelector('th').getBoundingClientRect().height")
+        check("  and the table's words stay whole", tall < 40, tall)
+    d.js("closeCurrent()")
+    time.sleep(0.2)
+    got = d.js("(() => { const c = document.createElement('canvas').getContext('2d'); c.font = getComputedStyle(findEl).font; const s = getComputedStyle(findEl); "
+               "return findEl.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight) - c.measureText(findEl.placeholder).width; })()")
+    check("the search field says all that it is for", got >= 0, got)
+    got = d.js("(() => { const s = whoEl.cloneNode(true); s.style.flex = 'none'; s.style.width = 'max-content'; whoEl.after(s); const w = [whoEl.offsetWidth, s.offsetWidth]; s.remove(); return w; })()")
+    check("and the choice beside it, too", got[0] >= got[1], got)
+    d.size()
+
+
+def as_written(d):
+    """A letter's text comes out as it was meant, and no text stops the page."""
+    d.open()
+    d.js("window.as = s => { const b = document.createElement('div'); renderText(b, s); return b; }; 1")
+    got = d.js("[...as('1. dig\\n\\n2. sow\\n\\n```\\nwater\\n```\\n\\n3. wait\\n7. eat').querySelectorAll('li')].map(l => l.value)")
+    check("steps keep their numbers over a gap and over code", got == [1, 2, 3, 7], got)
+    got = d.js("[...as('- fruit\\n  - apple\\n    - red\\n  - pear\\n- nuts').querySelectorAll('li')].map(l => l.style.marginInlineStart)")
+    check("a list in a list stands further in", got[0] == got[4] == "" and got[1] == got[3] != "" and got[2] not in got[:2], got)
+    got = d.js("[as('look into __init__.py and a__b__c, __this one__').innerText, plain('snake_case, C# and 2 > 1, **so** *it* is `x`')]")
+    check("names with underscores stay what they are, in the list, too", got == ["look into __init__.py and a__b__c, this one", "snake_case, C# and 2 > 1, so it is x"], got)
+    for what, text in (("brackets", "'['.repeat(1e5)"), ("links without an end", "'[a](https://x'.repeat(7000)"), ("dots", "'https://' + '.'.repeat(99000) + 'x'"),
+                       ("dots after a name", "'@a' + '.'.repeat(99000) + 'x'"), ("blanks below a table's head", "'| a |\\n' + ' '.repeat(99000) + 'x'"),
+                       ("stars", "'*a '.repeat(33000)"), ("bars", "'| a |\\n|' + '---|'.repeat(24000) + 'x'"), ("ticks", "'`a\\n'.repeat(33000)")):
+        got = d.js("(() => { const t = performance.now(); as(%s); plain(%s); return performance.now() - t; })()" % (text, text))
+        check("a letter of nothing but %s does not hold the page up" % what, got < 1000, "%d ms" % got)
+
+
+def right_to_left(d):
+    d.open()
+    d.js("window.lay = s => { const b = el('div', 'text'); b.style.width = '400px'; renderText(b, s); document.body.append(b); return b; }; "
+         "window.gap = e => { const r = document.createRange(); r.selectNodeContents(e); const a = r.getBoundingClientRect(), b = e.getBoundingClientRect(); return [a.left - b.left, b.right - a.right].map(Math.round); }; 1")
+    peace, garden = "\u05e9\u05dc\u05d5\u05dd", "\u05d2\u05df"
+    got = d.js("(() => { const b = lay(%s); return [gap(b.querySelector('p')), gap(b.querySelector('li')), getComputedStyle(b.querySelector('ul')).direction]; })()"
+               % json.dumps("%s, %s!\n\n- %s" % (peace, garden, garden)))
+    check("Hebrew begins at the right, its lists, too", got[0][1] == 0 and got[0][0] > 100 and got[1][1] == 0 and got[2] == "rtl", got)
+    got = d.js("(() => { const b = lay('hello, garden'); return gap(b.querySelector('p')); })()")
+    check("English still at the left", got[0] == 0, got)
+    check("the field turns with what is typed", d.js("getComputedStyle((V && V.c.ta) || document.body).direction") == "ltr"
+          and d.js("V.c.ta.value = %s; getComputedStyle(V.c.ta).direction" % json.dumps(peace)) == "rtl")
+    d.js("V.c.ta.value = ''; 1")
+
+
+def odd_files(d):
+    """Files that cannot go out say so by name before anything is sent; those that come in broken say that, too."""
+    odd = d.new("odd")
+    d.letter("heron", odd, "look", d.file("broken.png", "no picture"), d.file("inches.csv", 'what,wide\npipe,5" or so\nrope,"2, or 3"\n'),
+             d.file("long.log", "\n".join("line %d" % i for i in range(20007))), d.file("rows.csv", "n\n" + "\n".join(map(str, range(5003)))))
+    d.open()
+    d.thread(odd, "look")
+    d.js("V.scroll.scrollTop = 1e6; 1")
+    check("a picture that is none leaves only its card", d.until("!document.querySelector('#main .pic')") and d.js("document.querySelectorAll('#main .fcard').length") == 4)
+    card = "[...document.querySelectorAll('#main .fcard')].find(x => x.innerText.includes(%s))"
+    shut = "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))"
+    for name, words, what in (("broken.png", "not a picture", "opened, it says so"), ("inches.csv", '5" or so', "a table with inches in it"),
+                              ("long.log", "7 more lines are in the file", "a long file says that there is more"), ("rows.csv", "4 more rows are in the file", "a long table, too")):
+        d.click(card % json.dumps(name))
+        got = d.until("(document.querySelector('.reader .body') || { innerText: '' }).innerText.includes(%s)" % json.dumps(words))
+        check(what, got, d.js("(document.querySelector('.reader .body') || { innerText: '' }).innerText.slice(0, 200)"))
+        if name == "inches.csv":
+            check("  has all its cells", d.js("document.querySelectorAll('.reader td').length") == 4)
+        d.js(shut)
+    names = ["f%d.txt" % i for i in range(11)]
+    d.attach(*[d.file(n, "x") for n in names], d.file("empty.txt", ""), d.file("big.bin", b"\0" * ((16 << 20) + 1)))
+    d.until("!!document.querySelector('.staged .chip')")
+    got = d.js("[document.querySelectorAll('.staged .chip').length, V.c.note.innerText]")
+    check("ten files go with a letter; what is too much, empty or too big says so by name", got[0] == 10 and all(x in got[1] for x in ("f10.txt is one", "empty.txt is empty", "big.bin is over 16.0 MB")), got)
+    d.js("[...document.querySelectorAll('.staged .chip button')].forEach(() => document.querySelector('.staged .chip button').click())")
+    d.attach(d.file("full.bin", os.urandom(16 << 20)))
+    d.until("!!document.querySelector('.staged .chip')")
+    d.click("document.querySelector('#main .compose .btn')")
+    got = d.until("[...document.querySelectorAll('#main .fcard')].some(c => c.innerText.includes('full.bin') && c.innerText.includes('16.0 MB'))", 60)
+    check("a file of just 16 MB goes out", got, d.js("V.c.note.innerText"))
+
+
+def picture(n, w=1, h=1):
+    """A grey picture, another one for each N."""
+    part = lambda t, x: struct.pack(">I", len(x)) + t + x + struct.pack(">I", zlib.crc32(t + x))  # noqa: E731
+    return (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)) + part(b"tEXt", b"n\0%d" % n)
+            + part(b"IDAT", zlib.compress((b"\0" + bytes([n % 256]) * w) * h)) + part(b"IEND", b""))
+
+
+def nobody_waits(d):
+    """Neither many pictures nor a call that went nowhere keep the page from what somebody does there."""
+    many, next_door = d.new("many"), d.new("next-door")
+    d.letter("heron", many, "a day at the lake", *[d.file("p%d.png" % i, picture(int(d.mark[1:]) + i)) for i in range(10)])
+    d.letter("heron", next_door, "come over")
+    d.open(first="const real = window.fetch; window.lost = 0; window.way = 'ok'; window.fetch = (u, o) => way === 'ok' ? real(u, o) : way === 'off' ? Promise.reject(new TypeError('no')) "
+                 ": new Promise((ok, no) => { lost++; if (o.signal) o.signal.addEventListener('abort', () => no(new DOMException('late', 'AbortError'))); });")
+    d.thread(many, "a day at the lake")
+    d.click("document.querySelector('#main .filesbtn')")
+    d.until("document.querySelectorAll('.reader .tile').length === 10")
+    d.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
+    t = time.time()
+    d.click(d.row(next_door))
+    got = d.until("S.loaded && V.msgs.innerText.includes('come over')", 40)
+    check("ten pictures on their way do not hold up the next thread", got and time.time() - t < 6, "%.1fs" % (time.time() - t))
+    d.js("PATIENCE = 2000; way = 'lost'; 1")
+    check("calls get lost, as when the computer slept", d.until("lost > 5", 25))
+    d.js("way = 'ok'; 1")
+    d.letter("heron", next_door, "are you awake?")
+    check("afterwards new mail comes again", d.until("V.msgs.innerText.includes('are you awake?')", 20))
+    d.js("way = 'off'; 1")
+    d.click(d.row(many))
+    check("a thread that is opened while the node is away says so", d.until("V.msgs.innerText.includes('the node does not answer')", 10), d.js("V.msgs.innerText"))
+    d.js("way = 'ok'; 1")
+    check("and opens when it is back", d.until("S.loaded && V.msgs.innerText.includes('a day at the lake')", 10), d.js("V.msgs.innerText"))
+    d.js("way = 'off'; 1")
+    d.chrome.write("is anybody there?")
+    d.click("document.querySelector('#main .compose .btn')")
+    check("a letter that finds nobody stays in the field, and that is said in plain words", d.until("V.c.note.innerText.includes('The node does not answer')", 10)
+          and d.js("V.c.ta.value") == "is anybody there?", d.js("V.c.note.innerText"))
+    d.js("V.c.ta.value = ''; V.c.keep && V.c.keep(); way = 'ok'; 1")
+    d.js("Object.defineProperty(document, 'hidden', { value: true, configurable: true }); 1")
+    d.letter("heron", many, "while you were elsewhere")
+    d.until("V.msgs.innerText.includes('while you were elsewhere')")
+    unread = "(S.currents.find(r => r.id === %s) || {}).unread" % json.dumps(many)
+    d.until("%s === 1" % unread, 15)
+    d.js("delete document.hidden; 1")
+    check("what came while the page was out of sight counts as read when moss looks again", d.until("%s === 0" % unread, 15), d.js(unread))
+
+
+def ways_back(d):
+    """The browser's Back goes one step back in the page, and a new link opens in the same tab."""
+    here, there = d.new("here"), d.new("there")
+    d.letter("heron", here, "I am here", d.file("note.txt", "a note"))
+    d.letter("heron", there, "I am there")
+    d.open()
+    d.size(390, 700, True)
+    d.js("V && closeCurrent(); window.mine = 1")
+    back = "history.back(); 1"
+    side = "getComputedStyle(document.querySelector('.side')).display !== 'none'"
+    d.thread(here, "I am here")
+    d.js(back)
+    check("on a phone, Back leads from a thread to the list", d.until("window.mine === 1 && !S.cur && %s" % side, 5))
+    if not d.js("window.mine === 1"):
+        d.open()
+        d.size(390, 700, True)
+        d.js("V && closeCurrent()")
+    d.thread(here, "I am here")
+    d.click("document.querySelector('#main .fcard')")
+    d.until("!!document.querySelector('.reader .src')")
+    d.js(back)
+    check("from an open file to its thread", d.until("window.mine === 1 && !document.querySelector('.reader') && S.cur === %s" % json.dumps(here), 5))
+    d.js("(document.querySelector('.back') || {click() {}}).click()")
+    check("the arrow in the page does as Back does", d.until("!S.cur && %s" % side, 5))
+    d.size()
+    d.thread(here, "I am here")
+    d.thread(there, "I am there")
+    d.js(back)
+    check("on a wide screen, to the thread before", d.until("window.mine === 1 && S.cur === %s && V.msgs.innerText.includes('I am here')" % json.dumps(here), 8))
+    d.chrome.write("half a sentence")
+    d.click("document.querySelector('#main .fcard')")
+    d.until("!!document.querySelector('.reader .src')")
+    d.js("C.id = new Uint8Array(16); 1")
+    d.until("!!document.querySelector('.gate')")
+    got = d.js("[document.querySelector('.gate').innerText, document.elementFromPoint(innerWidth / 2, innerHeight / 2).closest('.gate') !== null]")
+    check("when the link has expired, that stands over all, with the command for another one like it", got[1] and "currents ui --post" in got[0] and "CONFIG" not in got[0], got)
+    new = d.cl("moss", "ui", "--post")[1].split()[0].split("#")[1]
+    d.js("window.before = 1; location.hash = %s; 1" % json.dumps(new))
+    got = d.until("!window.before && document.readyState === 'complete' && typeof S === 'object' && !!S.okAt && !document.querySelector('.gate')", 15)
+    check("the new link works in the same tab", got)
+    if got:
+        d.thread(here, "I am here")
+    check("and what was half written is there", got and d.js("V.c.ta.value") == "half a sentence", d.js("V && V.c && V.c.ta.value"))
+    d.js("V && V.c && (V.c.ta.value = '', V.c.keep && V.c.keep()); 1")
+    d.chrome.said.clear()  # the refusal of the old link
+
+
+def without_a_mouse(d):
+    """All of it by keyboard, and for whoever hears the page instead of seeing it."""
+    keys, other = d.new("keys"), d.new("other")
+    d.letter("heron", keys, "press me", d.file("a.txt", "file a"), d.file("b.txt", "file b"))
+    d.letter("heron", other, "another one")
+    d.open()
+    d.thread(keys, "press me")
+    d.js("document.querySelector('.back').focus(); document.activeElement.blur(); V.head.tabIndex = -1; V.head.focus(); 1")
+    seen = []
+    for _ in range(8):
+        d.key("Tab", 9)
+        seen.append(d.js("[document.activeElement.className, getComputedStyle(document.activeElement).opacity, document.activeElement.getAttribute('aria-label') || document.activeElement.innerText]"))
+        if seen[-1][0] == "rep":
+            break
+    check("Reply is reached with the Tab key, shows then, and says to what", seen[-1][:2] == ["rep", "1"] and seen[-1][2] == "Reply to heron: press me", seen)
+    d.key("Enter", 13, text="\r")
+    check("  Enter there goes to the field, which says to whom one answers", d.until("document.activeElement === V.c.ta", 3)
+          and "Replying to heron: press me" in (d.js("(document.getElementById(V.c.ta.getAttribute('aria-describedby')) || {}).innerText") or ""))
+    d.js("document.querySelector('#main .fcard').focus(); 1")
+    d.key("Enter", 13, text="\r")
+    d.until("!!document.querySelector('.reader .src')")
+    got = d.js("(() => { const r = document.querySelector('.reader .sheet'); return [r.getAttribute('role'), r.getAttribute('aria-label'), r.contains(document.activeElement)]; })()")
+    check("an open file is a window of its own, with its name, and has the focus", got == ["dialog", "a.txt", True], got)
+    held = []
+    for _ in range(9):
+        d.key("Tab", 9)
+        held.append(d.js("document.activeElement === document.body || !!document.activeElement.closest('.reader')"))
+    check("  the Tab key stays in it", all(held), held)
+    d.key("ArrowRight", 39, modifiers=1)
+    check("  Alt and an arrow are the browser's, not the next file's", d.js("document.querySelector('.reader .rh b').textContent") == "a.txt")
+    d.key("Escape", 27)
+    check("  and Escape leads back to where one was", d.until("!document.querySelector('.reader') && document.activeElement.classList.contains('fcard')", 3),
+          d.js("document.activeElement.className"))
+    d.click("document.querySelector('#main .filesbtn')")
+    d.click("document.querySelectorAll('.reader .tile')[1]")
+    d.until("!!document.querySelector('.reader .src')")
+    d.js("window.asked = document.querySelector('.reader .nav a'); queue('/ui/api/ping'); 1")
+    got = d.js("(() => { const p = document.querySelector('.reader .nav a'); const s = [...document.querySelectorAll('.reader .nav button')].find(b => b.textContent.includes('prev')); s.click(); "
+               "const h = p.getAttribute('href'); return p.hidden || (h || '').startsWith('blob:'); })()")
+    check("Download is there only when there is something to load down", got)
+    d.key("Escape", 27)
+    row = d.row(other)
+    d.js("%s.focus(); 1" % row)
+    d.letter("heron", other, "it moves up")
+    d.until("%s.innerText.includes('it moves up')" % row)
+    check("a thread that moves up in the list keeps the focus", d.js("document.activeElement === %s" % row))
+    check("the list says which thread is open", d.js("%s.getAttribute('aria-current')" % d.row(keys)) == "true")
+    bare = d.js("[...document.querySelectorAll('button, input:not([type=file]), select, textarea, nav')].filter(e => !e.closest('[hidden]') && !(e.getAttribute('aria-label') || e.innerText.trim())).map(e => e.outerHTML.slice(0, 90))")
+    check("everything that can be pressed or filled in has a name", not bare, bare)
+
+
+def on_a_phone(d):
+    phone = d.new("phone")
+    d.letter("heron", phone, "\n\n".join("line %d" % i for i in range(60)) + "\n\nthe last line")
+    d.open()
+    d.size(390, 700, True)
+    d.js("V && closeCurrent(); 1")
+    d.thread(phone, "the last line")
+    d.chrome.write("one")
+    d.key("Enter", 13, text="\r")
+    d.type("two")
+    time.sleep(3)
+    check("Enter on a phone's keyboard begins a new line", d.js("V.c.ta.value") == "one\ntwo", d.js("[V.c.ta.value, V.c.note.innerText]"))
+    below = "V.scroll.scrollHeight - V.scroll.clientHeight - V.scroll.scrollTop"
+    d.type("\n3\n4\n5\n6")
+    time.sleep(0.3)
+    check("the last letter stays in sight while the field grows", d.js(below) < 2, d.js(below))
+    d.size(390, 420, True)
+    check("and when the keyboard takes its room", d.js(below) < 2, d.js(below))
+    # An iPhone's keyboard lies over the page; only visualViewport tells.
+    d.size(390, 700, True)
+    d.js("Object.defineProperty(visualViewport, 'height', { value: 380, configurable: true }); visualViewport.dispatchEvent(new Event('resize')); 1")
+    time.sleep(0.3)
+    got = d.js("[V.c.wrap.getBoundingClientRect().bottom, %s]" % below)
+    check("the field stands above a keyboard that lies over the page", got[0] <= 380 and got[1] < 2, got)
+    d.js("delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); V.c.ta.value = ''; V.c.keep && V.c.keep(); closeCurrent(); 1")
+    got = d.js("[...document.querySelectorAll('.side input, .side select')].map(e => parseFloat(getComputedStyle(e).fontSize))")
+    check("no field is so small that an iPhone zooms in on it", min(got) >= 16, got)
+    d.size()
+
+
+def stays_put(d):
+    """What somebody reads does not move away while older letters, pictures or a new day arrive."""
+    old = d.new("old")
+    d.letter("heron", old, "the first of all")
+    d.letter("heron", old, "a tall picture", d.file("tall.png", picture(int(d.mark[1:]), 40, 300)))
+    for i in range(8):
+        d.letter("heron" if i % 2 else "basil", old, "\n\n".join("part %d of letter %d" % (k, i) for k in range(9)))
+    d.open()
+    # The page asks for few, so that there are older ones to ask for.
+    d.js("window.real = call; call = (p, b, l) => real(p.replace('limit=200', 'limit=3'), b, l); V && closeCurrent(); 1")
+    d.thread(old, "letter 7")
+    place = "[...V.msgs.querySelectorAll('.msg p')].find(p => p.textContent === 'part 4 of letter 5').getBoundingClientRect().top"
+    d.js("V.scroll.scrollTop = 0; 1")
+    time.sleep(0.3)
+    a = d.js(place)
+    d.click("V.more")
+    b = d.until("V.msgs.innerText.includes('letter 2')") and d.js(place)
+    check("older letters come above what one reads, and it stays where it is", b and abs(a - b) < 2, (a, b))
+    d.js("window.go = null; const f = fileData; fileData = (...a) => new Promise(ok => go = () => ok(f(...a))); 1")
+    while d.js("S.more"):
+        n = d.js("S.msgs.length")
+        d.click("V.more")
+        d.until("S.msgs.length > %d" % n)
+    past = "V.scroll.scrollTop += document.querySelector('#main .pic').getBoundingClientRect().top - V.scroll.getBoundingClientRect().top + %d; 1"
+    d.js(past % 200)
+    d.until("!!go")
+    d.js(past % 60)
+    time.sleep(0.3)
+    first = "[...V.msgs.querySelectorAll('.msg p')].find(p => p.textContent === 'part 4 of letter 0').getBoundingClientRect().top"
+    a = d.js(first)
+    card = "document.querySelector('#main .fcard .fm').textContent"
+    said = d.js(card)
+    d.js("go(); 1")
+    d.until("document.querySelector('#main .pic').naturalHeight === 300 && document.querySelector('#main .pic').offsetHeight > 200")
+    b = d.js(first)
+    check("a picture above it does not push it down", abs(a - b) < 3, (a, b))
+    check("while a picture is on its way its card says so, and then no more", "loading" in said and "loading" not in d.js(card), (said, d.js(card)))
+    d.js("window.Then = Date; Date = class extends Then { constructor(...a) { if (a.length) super(...a); else super(Then.now() + 864e5); } }; 1")
+    got = d.until("[...V.msgs.querySelectorAll('.day')].at(-1).textContent === 'Yesterday'", 10)
+    check("after midnight, Today is Yesterday", got, d.js("[...V.msgs.querySelectorAll('.day')].map(x => x.textContent)"))
+
+
+def begun(d):
+    """A new conversation, and files dropped or pasted."""
+    club, near = d.new("club"), d.new("near")
+    d.letter("heron", near, "over here")
+    d.open()
+    d.until("!!%s" % d.row(near))
+    d.click("document.getElementById('new')")
+    d.type("heron, basil, nobody.here")
+    d.chrome.write("shall we meet?")
+    d.thread(near, "over here")
+    d.click("document.getElementById('new')")
+    got = d.js("[document.querySelector('#main .to').value, document.querySelector('#main textarea').value]")
+    check("a conversation that was begun is there when one comes back", got == ["heron, basil, nobody.here", "shall we meet?"], got)
+    d.js("document.querySelector('#main .to').value = 'heron, basil, nobody.here'; document.querySelector('#main textarea').value = 'shall we meet?'; "
+         "document.querySelector('#main .rname').value = %s; window.alerts = 0; alert = () => alerts++; window.real = call; window.no = 1; "
+         "call = (p, b, l) => p === '/ui/api/messages' && b && no-- > 0 ? Promise.reject(new Error('not now')) : real(p, b, l); 1" % json.dumps(club))
+    send, note = "document.querySelector('#main .compose .btn')", "document.querySelector('#main .note').innerText"
+    d.click(send)
+    d.until("%s.includes('not now')" % note)
+    d.click(send)
+    check("a group whose first letter did not go out gets it the second time", d.until("S.cur === %s && V.msgs.innerText.includes('shall we meet?')" % json.dumps("moss/" + club), 15), d.js(note))
+    check("who is missing stands in the page", d.js("[alerts, %s]" % note) == [0, "Not on this network yet, so without this letter: nobody.here"], d.js("[alerts, %s]" % note))
+    d.thread(near, "over here")
+    d.js("window.bring = (kind, at, more) => { const t = new DataTransfer(); t.items.add(new File(['x'], 'dropped.txt')); for (const [k, v] of more || []) t.setData(k, v); "
+         "const e = kind === 'paste' ? new ClipboardEvent(kind, { clipboardData: t, bubbles: true, cancelable: true }) : new DragEvent(kind, { dataTransfer: t, bubbles: true, cancelable: true }); "
+         "at.dispatchEvent(e); return [e.defaultPrevented, document.querySelectorAll('#main .chip').length]; }; 1")
+    got = d.js("bring('drop', listEl)")
+    check("a file dropped beside the thread does not take the page away", got == [True, 0], got)
+    got = d.js("bring('drop', V.scroll)")
+    check("on the thread it goes to the letter", got == [True, 1], got)
+    got = d.js("bring('paste', V.c.ta, [['text/html', '<b>1</b>'], ['text/plain', '1']])")
+    check("cells copied from a table are pasted as text, not as a picture of them", got == [False, 1], got)
+    got = d.js("bring('paste', V.c.ta)")
+    check("a copied picture is pasted as a file", got == [True, 2], got)
+    d.js("[1, 2].forEach(() => document.querySelector('#main .chip button').click()); 1")
+    d.click("document.getElementById('new')")
+    got = d.js("bring('drop', document.querySelector('#main .blank'))")
+    check("in a new conversation, too", got == [True, 1], got)
+    d.js("document.querySelector('#main .chip button').click(); 1")
+
+
+def asks_somebody(d):
+    """"Waiting on you" stands only where somebody asks something, as `currents whoami` counts; who left is gone; no keys."""
+    asks, tells, answered, asked = d.new("asks"), d.new("tells"), d.new("answered"), d.new("asked")
+    d.letter("heron", asks, "are the beans in?")
+    d.letter("heron", tells, "the beans are in")
+    d.letter("heron", answered, "tea or soup?")
+    d.cl("moss", "send", "--to", "heron", "--thread", answered, "soup")
+    d.cl("moss", "send", "--to", "heron", "--thread", asked, "which soup?")
+    d.letter("basil", d.new("key"), "joined with your invite (node ed25519:%s)" % ("Ab-_" * 11)[:43])
+    club = d.new("choir")
+    d.cl("moss", "current", "new", club, "@heron", "@basil")
+    d.cl("heron", "current", "accept", "moss/" + club)
+    d.cl("heron", "current", "send", "moss/" + club, "la la")
+    d.cl("heron", "current", "leave", "moss/" + club)
+    d.open()
+    d.until("!!%s && !!%s" % (d.row(asks), d.row(club)))
+    says = lambda name: d.js("(%s.querySelector('.wait') || { innerText: '' }).innerText" % d.row(name))  # noqa: E731
+    got = [says(t) for t in (asks, tells, answered, asked)]
+    check("a question waits on moss, a statement and an answered one do not, moss's own waits on heron", got == ["Waiting on you", "", "", "Waiting on heron"], got)
+    d.thread(d.new("key"), "joined")
+    got = d.js("[V.msgs.querySelector('.text').innerText.trim(), %s.querySelector('.s').innerText]" % d.row(d.new("key")))
+    check("somebody has joined, without the key of their computer", got == ["joined with your invite", "basil: joined with your invite"], got)
+    d.thread(club, "la la")
+    got = d.js("[V.head.querySelector('.title span').innerText, V.head.querySelectorAll('.av').length, %s.querySelector('.p').innerText]" % d.row(club))
+    check("who has left stands neither at the top nor in the list", all("heron" not in x for x in (got[0], got[2])) and got[1] == 2, got)
+    check("what the node says itself is called that", d.until("/notices? of this node/.test(document.querySelector('.alerts').textContent)", 3), d.js("alertsEl.textContent"))
+    check("no line says who vouched for computers", "vouched" not in d.js("listEl.innerText"))
+
+
+def as_in_safari(d):
+    """Safari gives a button that the mouse pressed no focus; a file that was opened so still gives it back there."""
+    seed = os.path.join(d.work, "seed.txt")
+    with open(seed, "w", encoding="utf-8") as f:
+        f.write("beans")
+    d.cl("heron", "send", "--to", "moss", "--thread", d.new("safari"), "see this", "--file", seed)
+    d.open()
+    d.thread(d.new("safari"), "see this")
+    d.js("document.addEventListener('mousedown', ev => ev.preventDefault(), true); document.activeElement.blur(); 1")
+    d.click("document.querySelector('#main .fcard')")
+    d.until("!!document.querySelector('.reader')")
+    d.key("Escape", 27)
+    got = d.js("[!document.querySelector('.reader'), document.activeElement.className]")
+    check("after a file is closed the focus is on what opened it", got == [True, "fcard"], got)
+
+
+def a_no_is_heard(d):
+    """Where nothing can be marked as read (ui_listen answers 404), the page asks once; where the node was away, again."""
+    d.letter("heron", d.new("read"), "the kettle is on")
+    d.open()
+    d.js("V && closeCurrent(); S.readAt = ''; window.marks = 0; window.busy = false; window.real = call; call = (p, b, l) => p !== '/ui/api/read' ? real(p, b, l) : "
+         "(marks++, busy ? Promise.reject(Object.assign(new Error('busy'), { status: 503 })) : real('/ui/api/nothing', b, l)); 1")
+    d.thread(d.new("read"), "the kettle")
+    d.until("marks > 0")
+    time.sleep(8)
+    got = d.js("marks")
+    check("a thread that can't be marked as read is asked about once", got == 1, got)
+    d.js("busy = true; V && closeCurrent(); S.readAt = ''; 1")
+    d.thread(d.new("read"), "the kettle")
+    check("one the node was too busy for is tried again", d.until("marks >= 3", 15), d.js("marks"))
+
+
+ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
+              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, a_no_is_heard]
 
 
 def no_mail_yet(chrome, cl, at):

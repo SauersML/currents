@@ -252,9 +252,10 @@ class Host:
                                         CODEX_HOME=self.file("codex"), PYTHONUTF8="1", USER=self.name, PYTHONDONTWRITEBYTECODE="1", **self.weather())
 
     def write(self, name, text):
-        with open(self.file(name) + ".new", "w") as f:
+        new = "%s.new-%d" % (self.file(name), threading.get_ident())
+        with open(new, "w") as f:
             f.write(text)
-        os.replace(self.file(name) + ".new", self.file(name))
+        os.replace(new, self.file(name))
 
     def set_ways(self):
         self.write("net", "".join("%d %s\n" % (self.world.hosts[i].udp, w) for i, w in self.ways.items()))
@@ -1016,6 +1017,10 @@ class World:
             return "not"
         if l["out"] != "yes" or l["waits"] or n not in (l["reaches"] or ()):
             return "may"
+        if l["current"] and "/" in l["current"] and me is not writer and next(c for c in self.currents_made.values() if c["id"] == l["current"])["open"]:
+            return "may"  # who only reads along in an open current gets nothing from guests, and a guest's node can't know who does
+        if "." in n + w and me is not writer and any(self.old_once(x) and self.story["hosts"][self.home[x].i]["version"] < "0.5.7" for x in (n, w)):
+            return "may"  # before 0.5.7 an invite let in the name itself and none of its sessions
         if self.restored(l["host"], l["start"]) or l["ms"] >= SKEW or l["ms"] <= -86_400_000:
             return "may"
         for h in (me.i, writer.i):  # let in the whole time, or let in again for sure
@@ -1283,10 +1288,10 @@ class World:
             self.over({"do": "full", "host": 0})
             must("a letter comes when there is room again", come(6, 30)[0])
         if self.story.get("clocks"):
-            self.do_clock({"host": 0, "ms": -7_200_000})
+            self.do_clock({"host": 0, "ms": 240_000})
             come(7, 20)
-            now = time.strftime("%Y-%m-%dT%H", time.gmtime(time.time() - 7200))
-            must("a letter is dated by its writer's clock", any(m["text"].startswith("w007x") and m["ts"].startswith(now) for m in self.mailbox(a.name) or []))
+            ahead = [datetime.datetime.fromisoformat(m["ts"].replace("Z", "+00:00")).timestamp() - time.time() for m in self.mailbox(a.name) or [] if m["text"].startswith("w007x")]
+            must("a letter is dated by its writer's clock: %s" % ahead, ahead and 180 < ahead[0] < 250)
             self.over({"do": "clock", "host": 0})
 
     def close(self):
@@ -1341,6 +1346,8 @@ class Waker:
                 self.world.say("  %s wakes: %s" % (self.who, " / ".join(self.lines(text))[:200]))
                 if self.world.plant == "wake again":
                     self.said.append(text)
+            else:
+                self.world.say("  the hook of %s ends with %s: %s" % (self.who, rc, text.strip()[-200:]))
             time.sleep(.3)
 
     @staticmethod
@@ -1441,7 +1448,7 @@ def one(story, a, root):
         with open(os.path.join(work, "result.json")) as f:
             r = json.load(f)
     except (OSError, ValueError):
-        r = {"seed": story["seed"], "falls": [["the test itself", "it did not end well: " + out[-1500:]]], "told": [], "secs": 0}
+        r = {"seed": story["seed"], "falls": [["the test itself", "it did not end well: " + out[-850:]]], "told": [], "secs": 0}
     if r["falls"] and a.keep:
         to = os.path.join(a.keep, "%s-%s" % (story.get("plant") or "seed", story["seed"] if not story.get("plant") else "x"))
         os.makedirs(to, exist_ok=True)

@@ -4801,49 +4801,41 @@ def last_letters(ident, n=3):
 
 
 def which_letter(ident, a):
-    # `reply` without an ID, or with something else in its place. One word that is no letter's ID is the text; it goes to the
-    # letter that waits for an answer, if that is one alone and a person asked. Nothing is guessed among several, or for a program.
+    # (as whom, the letter) that `reply` answers. Without an ID, or with something else in its place: one word that is no letter's ID is
+    # the text; it goes to the letter that waits for an answer, if that is one alone and somebody at a terminal asked. Nothing
+    # is guessed among several, or for a program.
     how = "the tool reply with its id" if env_var("TOOLS") else "currents reply ID 'your answer'"
     if a.text is None:
+        # "ok", "yes" and "no" could begin an ID too. An ID so short is no use to anybody; an answer is.
+        if not re.fullmatch(r"[a-z]{1,3}", a.id.strip().lower()):
+            try:
+                m = message(ident, a.id)
+            except Fail as e:
+                if str(e).startswith("409 "):
+                    raise Fail("nothing was sent: %s begins the ID of several letters, and the answer itself is missing. Write: %s" % (a.id, how)) from None
+            else:
+                raise Fail("nothing was sent: what do you want to answer to %s from %s? Write: currents reply %s 'your answer'" % (
+                    _name(m["id"]), _name(m["from"]), _name(m["id"])))
         try:
-            m = message(ident, a.id)
-        except Fail as e:
-            if str(e).startswith("409 "):
-                raise Fail("nothing was sent: %s begins the ID of several letters, and the answer itself is missing. Write: %s" % (a.id, how)) from None
-        else:
-            raise Fail("nothing was sent: what do you want to answer to %s from %s? Write: currents reply %s 'your answer'" % (
-                _name(m["id"]), _name(m["from"]), _name(m["id"])))
-        try:
-            r = questions(ident, "to", timeout=10) if for_a_person() and not from_stdin(a.id) else {"n": 0}
+            r = questions(ident, "to", timeout=10) if for_a_person() and a.id != "-" else {"n": 0}
         except (Fail, OSError, HTTPException):
             r = {"n": 0}
-        if r["n"] == 1 and len(r["letters"]) == 1:
-            a.text, a.id = a.id, r["letters"][0]["id"]
-            print("your answer to %s from %s:" % (_name(a.id), _name(r["letters"][0]["from"])))
-            return
-        raise Fail("nothing was sent: which letter do you want to answer? Write: %s\n%s" % (how, last_letters(ident)))
+        if r["n"] != 1 or len(r["letters"]) != 1:
+            raise Fail("nothing was sent: which letter do you want to answer? Write: %s\n%s" % (how, last_letters(ident)))
+        a.text, a.id = a.id, r["letters"][0]["id"]
+        print("your answer to %s from %s:" % (_name(a.id), _name(r["letters"][0]["from"])))
     try:
-        message(ident, a.id)
+        return letter_of(ident, a.id)
     except Fail as e:
-        if "was" in _old_tools_seen:
-            return  # an old window's: letter_of looks for it under the name it had then
-        if str(e).startswith("409 "):
-            raise  # several, which it says
         if not str(e).startswith(("404 ", "a message id ")):
             raise
         raise Fail("nothing was sent: no letter that you can read has the ID %s. Write: %s\n%s" % (_one_line(a.id)[:60], how, last_letters(ident))) from None
 
 
-def from_stdin(text):
-    return text == "-"
-
-
 def cmd_reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
-    ident = load_identity(a.as_, using="reply")
-    which_letter(ident, a)
-    ident, m = letter_of(ident, a.id)
+    ident, m = which_letter(load_identity(a.as_, using="reply"), a)
     text = sys.stdin.read() if a.text == "-" else a.text
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
@@ -10630,7 +10622,7 @@ def options_first(words, flags, valued):
         if words[0] == "--":
             rest += words
             break
-        n = 1 if words[0] in flags or words[0].startswith(tuple(v + "=" for v in valued)) else 2 if words[0] in valued else 0
+        n = 1 if words[0] in flags or words[0].startswith(tuple(v + "=" for v in valued)) else 2 if words[0] in valued and len(words) > 1 else 0
         first += words[:n]
         rest += [] if n else words[:1]
         words = words[max(n, 1):]
@@ -11206,17 +11198,17 @@ def main():
         argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--dm", "--open"), ("--file",))
     elif words[:2] in (["current", "new"], ["room", "new"]):
         argv = argv[:len(argv) - len(words) + 2] + options_first(words[2:], ("--open", "--people-only"), ("--topic", "--config"))
-    if argv in (["--version"], ["version"], ["-V"]):
+    if words in (["--version"], ["version"], ["-V"]):
         print("currents " + VERSION)
         return
-    if len(argv) > 1 and argv[0] == "help":
-        argv = argv[1:] + ["--help"]
-        words = argv
+    if len(words) > 1 and words[0] == "help":
+        argv = argv[:len(argv) - len(words)] + words[1:] + ["--help"]
+        words = words[1:] + ["--help"]
     asked = words[0] if words else ""
     if asked and not asked.startswith("-") and asked not in sub.choices:
         sys.stderr.write("currents: %s\n" % no_such_command(asked, [c for c in sub.choices if c not in ("run-node", "service-proxy")]))
         sys.exit(2)
-    if argv in ([], ["help"]):
+    if words in ([], ["help"]):
         print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")
         return
     a = ap.parse_args(argv)

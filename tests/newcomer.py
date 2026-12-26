@@ -6,6 +6,7 @@ an agent may have a terminal too, and the tools drop nothing in silence. Real no
   python3 tests/newcomer.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import alone  # noqa: F401 - first: a home folder of its own
+import argparse
 import contextlib
 import io
 import json
@@ -93,8 +94,35 @@ def pages():
     check("then nothing is new", read().startswith("Nothing new to you."))
 
 
+def short_answers():
+    # "ok" to the one letter that waits, on a computer where a letter's ID begins with ok.
+    im, asked, sent = client_module(), [], []
+
+    def message(ident, mid):
+        asked.append(mid)
+        if "okra2345".startswith(mid) or mid == "waits234":
+            return {"id": "okra2345" if mid != "waits234" else mid, "from": "moss", "thread": "dm:biscuit+moss", "current": "dm:biscuit+moss", "env": "e", "mode": "private", "to": "biscuit"}
+        raise im.Fail("404 no message")
+    im.message, im.load_identity, im.for_a_person = message, lambda *a, **k: {"name": "biscuit"}, lambda: True
+    im.questions = lambda *a, **k: {"n": 1, "letters": [{"id": "waits234", "from": "moss"}]}
+    im.last_letters, im.current_post = lambda *a: "", lambda ident, current, text, *a, **k: sent.append(text)
+
+    def reply(*words):
+        words = list(words) + [None] * (2 - len(words))
+        del asked[:]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                im.cmd_reply(argparse.Namespace(as_=None, id=words[0], text=words[1], dm=False, open=False, file=None))
+        except im.Fail as e:
+            return str(e)
+    check("ok is an answer, not the ID that begins so", reply("ok") is None and sent == ["ok"] and asked == ["waits234"], (sent, asked))
+    check("an ID alone is no answer", "what do you want to answer to okra2345" in (reply("okra") or "") and sent == ["ok"], sent)
+    check("before a text ok is an ID as ever, asked for once", reply("ok", "agreed") is None and sent == ["ok", "agreed"] and asked == ["ok"], (sent, asked))
+
+
 def main():
     pages()
+    short_answers()
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"mac": ["moss", "moss."], "pod": ["biscuit", "biscuit."]}, 1, a.currents)
     net.start()
@@ -174,6 +202,8 @@ def main():
         rc, out = cl("pod", "reply", "Triton, I think")
         check("a program's answer without an ID goes nowhere", rc == 1 and "which letter do you want to answer" in out and "posted" not in out, out)
         if terminal:
+            rc, out = person("pod", "reply", first, "--file")
+            check("--file without a file: that is what is missing", rc == 2 and "--file: expected one argument" in out, out)
             rc, out = person("pod", "reply", "Triton, I think")
             check("a person's goes to the one letter that waits, and says to which", rc == 0 and re.search(r"^your answer to \w{8} from moss:$", out, re.M), out)
             there("mac", "Triton")
@@ -303,6 +333,9 @@ def main():
             check("%s: the right word" % word, rc == 2 and "there is no command %s." % word in out and says in out and "invalid choice" not in out
                   and "service-proxy" not in out, out)
         check("help send", cl("mac", "help", "send")[1].startswith("usage: currents send"))
+        for args in (("--as", "moss", "help", "send"), ("--as=moss", "help", "send")):
+            check(" ".join(args), cl("mac", *args)[1].startswith("usage: currents send"), cl("mac", *args)[1])
+        check("--as moss --version", re.fullmatch(r"currents \d+\.\d+\.\d+", cl("mac", "--as", "moss", "--version")[1]))
         check("--version", re.fullmatch(r"currents \d+\.\d+\.\d+", cl("mac", "--version")[1]))
 
         # Gone.

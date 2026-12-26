@@ -204,16 +204,31 @@ pub fn key_exchange(conn: &Connection) -> Option<rustls::NamedGroup> {
 
 /// Every peer connection, both directions and every protocol (join too), whose handshake did not use
 /// PEER_KEY_EXCHANGE (a node built before it: ring, classical only): strict, it is closed with a reason that says to
-/// upgrade; otherwise it is accepted and the peer named in a warning (once an hour per peer), so a network can move
-/// to this release one node at a time.
+/// upgrade; otherwise it is accepted, so a network can move to this release one node at a time. The log names the peer
+/// either way, once an hour, and MAX_WARNED peers at most: any key gets this far.
 #[derive(Debug, Clone)]
 struct PostQuantumGate {
     strict: bool,
     warned: Arc<std::sync::Mutex<std::collections::HashMap<EndpointId, std::time::Instant>>>,
 }
 
+const MAX_WARNED: usize = 1000;
+
 /// Close code for a peer whose TLS key exchange was not post-quantum (HTTP's "426 Upgrade Required").
 const NOT_POST_QUANTUM: u32 = 426;
+
+impl PostQuantumGate {
+    /// Whether the log names `peer` now.
+    fn first(&self, peer: EndpointId) -> bool {
+        let old = |t: &std::time::Instant| t.elapsed() > Duration::from_secs(3600);
+        let mut w = self.warned.lock().unwrap();
+        if w.get(&peer).is_some_and(|t| !old(t)) { return false; }
+        if w.len() >= MAX_WARNED { w.retain(|_, t| !old(t)); }
+        if w.len() >= MAX_WARNED { return false; }
+        w.insert(peer, std::time::Instant::now());
+        true
+    }
+}
 
 impl EndpointHooks for PostQuantumGate {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
@@ -221,16 +236,7 @@ impl EndpointHooks for PostQuantumGate {
             Some(PEER_KEY_EXCHANGE) => AfterHandshakeOutcome::accept(),
             group if !self.strict => {
                 let peer = conn.remote_id();
-                let fresh = {
-                    let mut w = self.warned.lock().unwrap();
-                    let fresh = w.get(&peer).is_none_or(|t| t.elapsed() > Duration::from_secs(3600));
-                    if fresh {
-                        w.retain(|_, t| t.elapsed() < Duration::from_secs(3600));
-                        w.insert(peer, std::time::Instant::now());
-                    }
-                    fresh
-                };
-                if fresh {
+                if self.first(peer) {
                     tracing::warn!("connection with {} uses classical TLS key exchange ({group:?}), not post-quantum: \
                                     an older currents-node; upgrade it (pq_transport_only refuses such peers)",
                                    peer.fmt_short());
@@ -238,8 +244,10 @@ impl EndpointHooks for PostQuantumGate {
                 AfterHandshakeOutcome::accept()
             }
             group => {
-                tracing::info!("refused connection with {} over {group:?}: not post-quantum (an older currents-node?)",
-                               conn.remote_id().fmt_short());
+                if self.first(conn.remote_id()) {
+                    tracing::info!("refused connection with {} over {group:?}: not post-quantum (an older currents-node?)",
+                                   conn.remote_id().fmt_short());
+                }
                 AfterHandshakeOutcome::Reject {
                     error_code: NOT_POST_QUANTUM.into(),
                     reason: b"post-quantum TLS key exchange (X25519MLKEM768) required: upgrade currents-node".to_vec(),
@@ -848,6 +856,12 @@ struct SyncProto {
     /// Answers other nodes get at once; the rest wait here in turn. So however many ask, some of the store's reading
     /// connections stay free for the agents of this node.
     slots: Arc<tokio::sync::Semaphore>,
+    /// Of them, and of those being sent, one peer's: an answer is in memory until the peer has read it.
+    each: Arc<std::sync::Mutex<HashMap<[u8; 32], Arc<tokio::sync::Semaphore>>>>,
+    /// The open connections, the oldest first.
+    open: Arc<std::sync::Mutex<Vec<Connection>>>,
+    /// How long a peer may read nothing of an answer.
+    patience: Duration,
     lines: Lines,
     /// Who asked what, by the first word of the question.
     #[cfg(test)]
@@ -895,10 +909,14 @@ impl Drop for Opened {
 }
 
 const PEER_ANSWERS: usize = crate::store::READERS / 2;
+const ANSWERS_EACH: usize = 2;
+/// A node needs one or two; more for a while when its network changed, and the old ones are not yet known to be gone.
+const SYNCS_EACH: usize = 16;
 
 impl SyncProto {
     fn new(node: Arc<Node>) -> Self {
-        SyncProto { node, slots: Arc::new(tokio::sync::Semaphore::new(PEER_ANSWERS)), lines: Lines::default(),
+        SyncProto { node, slots: Arc::new(tokio::sync::Semaphore::new(PEER_ANSWERS)), each: Default::default(),
+                    open: Default::default(), patience: IDLE_TIMEOUT, lines: Lines::default(),
                     #[cfg(test)] asked: Default::default(), #[cfg(test)] silent: Default::default() }
     }
 
@@ -913,6 +931,7 @@ impl SyncProto {
 
 impl ProtocolHandler for SyncProto {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let _place = self.place(&conn);
         let done = self.serve(&conn).await;
         if self.lines.is(&conn) { self.lines.end(&conn); }
         done
@@ -920,6 +939,19 @@ impl ProtocolHandler for SyncProto {
 }
 
 impl SyncProto {
+    /// A place among the open connections. The oldest of too many of one peer is closed: whoever starts anew gets in.
+    fn place(&self, conn: &Connection) -> impl Send + use<> {
+        let mut open = self.open.lock().unwrap();
+        let of = |c: &Connection| c.remote_id() == conn.remote_id();
+        if open.iter().filter(|c| of(c)).count() >= SYNCS_EACH {
+            let oldest = open.iter().position(of).expect("counted");
+            open.remove(oldest).close(0u32.into(), b"another took its place");
+        }
+        open.push(conn.clone());
+        let id = conn.stable_id();
+        Place(self.open.clone(), move |c: &Connection| c.stable_id() == id)
+    }
+
     async fn serve(&self, conn: &Connection) -> Result<(), AcceptError> {
         loop {
             let Ok((mut send, mut recv)) = conn.accept_bi().await else { return Ok(()) };
@@ -946,8 +978,14 @@ impl SyncProto {
                 && matches!(serde_json::from_slice::<(String, Req)>(&req), Ok((_, Req::Receipts { since: Some(_), .. }))) {
                 self.lines.put(conn);
             }
+            let each = self.each.lock().unwrap().entry(peer).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(ANSWERS_EACH))).clone();
+            let _one = slot(&each, conn).await.map_err(|e| AcceptError::from_boxed(e.into()))?;
             let resp = self.answer(peer, req).await.map_err(|e| AcceptError::from_boxed(e.into()))?;
-            send.write_all(&resp).await.map_err(AcceptError::from_err)?;
+            let mut rest = &resp[..];
+            while !rest.is_empty() {
+                let n = tokio::time::timeout(self.patience, send.write(rest)).await.map_err(AcceptError::from_err)?.map_err(AcceptError::from_err)?;
+                rest = &rest[n..];
+            }
             send.finish().map_err(AcceptError::from_err)?;
         }
     }
@@ -2184,7 +2222,10 @@ impl Ctx {
                 }
                 let most = 4 * cap.div_ceil(3) + (1 << 20);
                 let answer = call_within(&conn, &network, &Req::Blob { id: id.clone() }, most).await;
-                if answer.is_err() { kept.lacking.missed(id.clone(), cap, std::time::Instant::now()); } // larger than its letter says, or the line broke
+                if answer.is_err() { // larger than its letter says, or the line broke
+                    let _ = block_in_place(|| node.charge_blob(&id, -full));
+                    kept.lacking.missed(id.clone(), cap, std::time::Instant::now());
+                }
                 let Some(b64) = answer?.blob else {
                     let _ = block_in_place(|| node.charge_blob(&id, -full));
                     kept.lacking.missed(id, cap, std::time::Instant::now());
@@ -2892,6 +2933,97 @@ mod tests {
         }
     }
 
+    /// A node holding an attachment of 8 MiB that another one, whose seed comes with it, may have.
+    async fn holding_a_large_file() -> Result<(Arc<Node>, Seed, String, Req, Endpoint, EndpointAddr)> {
+        use crate::node::tests::{junk, setup, throwaway};
+        let (node, _, peer, list, _rx) = setup();
+        let data = vec![7u8; 8 << 20];
+        let id = blake3::hash(&data).to_hex().to_string();
+        node.ingest(junk(&peer, &throwaway(1), vec![id.clone()]))?.context("the letter naming it")?;
+        node.store.put_blob(&id, &data, currents_core::now_millis())?;
+        let ep = local_endpoint(Some(&node.seed)).await?;
+        let to = EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]);
+        Ok((Arc::new(node), peer, list.network, Req::Blob { id }, ep, to))
+    }
+
+    /// Asks for REQ and leaves the answer unread.
+    async fn ask(conn: &Connection, network: &str, req: &Req) -> Result<iroh::endpoint::RecvStream> {
+        let (mut send, recv) = conn.open_bi().await?;
+        send.write_all(&serde_json::to_vec(&(network, req))?).await?;
+        send.finish()?;
+        Ok(recv)
+    }
+
+    /// However many connections a peer asks on without reading, two answers for it are in memory at a time. Read, all come.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_that_reads_nothing_has_two_answers_made_for_it_at_a_time() -> Result<()> {
+        let (node, peer, network, req, ep, to) = holding_a_large_file().await?;
+        let router = Router::builder(ep).accept(SYNC_ALPN, SyncProto::new(node)).spawn();
+        let from = local_endpoint(Some(&peer)).await?;
+        let mut most = Vec::new();
+        for n in [2, 6, 12] {
+            let (begun, mut held) = (Arc::new(AtomicU64::new(0)), Vec::new());
+            for _ in 0..n {
+                let conn = from.connect(to.clone(), SYNC_ALPN).await?;
+                let mut recv = ask(&conn, &network, &req).await?;
+                let begun = begun.clone();
+                held.push((conn, tokio::spawn(async move {
+                    let mut first = [0; 1];
+                    let _ = recv.read_exact(&mut first).await;
+                    begun.fetch_add(1, Relaxed);
+                    recv
+                })));
+            }
+            until("two answers begin", || begun.load(Relaxed) >= 2).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            println!("{n} questions, {} answers begun, of 11 MB each", begun.load(Relaxed));
+            most.push(begun.load(Relaxed));
+            if n < 12 {
+                held.iter().for_each(|(c, _)| c.close(0u32.into(), b"done"));
+                continue;
+            }
+            let read: Vec<_> = held.into_iter().map(|(conn, recv)| tokio::spawn(async move {
+                let got = recv.await.unwrap().read_to_end(MAX_RESP).await.map(|b| b.len());
+                conn.close(0u32.into(), b"done");
+                got
+            })).collect();
+            for r in read { assert!(r.await??  > 10 << 20, "each answer comes whole"); }
+        }
+        assert_eq!(most, [2, 2, 2]);
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// An answer of which nothing is read for a while is given up, and its connection with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_nobody_reads_is_given_up() -> Result<()> {
+        let (node, peer, network, req, ep, to) = holding_a_large_file().await?;
+        let proto = SyncProto { patience: Duration::from_secs(1), ..SyncProto::new(node) };
+        let router = Router::builder(ep).accept(SYNC_ALPN, proto).spawn();
+        let from = local_endpoint(Some(&peer)).await?;
+        let conn = from.connect(to, SYNC_ALPN).await?;
+        let _unread = ask(&conn, &network, &req).await?;
+        assert!(tokio::time::timeout(Duration::from_secs(20), conn.closed()).await.is_ok(), "it waits for a reader that isn't there");
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// A peer has a few sync connections open at a time; the oldest makes way, so that one that starts anew always gets in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_keeps_a_few_sync_connections_and_the_newest_works() -> Result<()> {
+        let (node, peer, network, _, ep, to) = holding_a_large_file().await?;
+        let router = Router::builder(ep).accept(SYNC_ALPN, SyncProto::new(node)).spawn();
+        let from = local_endpoint(Some(&peer)).await?;
+        let mut held = Vec::new();
+        for _ in 0..40 { held.push(from.connect(to.clone(), SYNC_ALPN).await?); }
+        let open = || held.iter().filter(|c| c.close_reason().is_none()).count();
+        let fewer = tokio::time::timeout(Duration::from_secs(20), async { while open() > 16 { tokio::time::sleep(Duration::from_millis(100)).await; } }).await;
+        assert!(fewer.is_ok(), "{} of 40 connections stay open", open());
+        call(held.last().unwrap(), &network, &Req::Days).await?;
+        router.shutdown().await?;
+        Ok(())
+    }
+
     /// A copy that is damaged or forged, from one peer, does not keep out the letter itself from another.
     #[test]
     fn a_damaged_copy_does_not_keep_the_letter_out() {
@@ -3243,6 +3375,21 @@ mod tests {
         old_router.shutdown().await?;
         router.shutdown().await?;
         Ok(())
+    }
+
+    /// Keys cost nothing: however many come without post-quantum TLS, the list of those already named stays short.
+    #[test]
+    fn a_node_remembers_few_of_the_peers_it_warned_of() {
+        for strict in [false, true] {
+            let gate = PostQuantumGate { strict, warned: Default::default() };
+            let peers: Vec<EndpointId> = (0..5000).map(|_| EndpointId::from_bytes(&Seed::generate().public()).unwrap()).collect();
+            let began = std::time::Instant::now();
+            assert!(gate.first(peers[0]) && !gate.first(peers[0]), "each once an hour");
+            let named = peers[1..].iter().filter(|p| gate.first(**p)).count();
+            let kept = gate.warned.lock().unwrap().len();
+            println!("{} peers: {named} named, {kept} kept, {:?}", peers.len(), began.elapsed());
+            assert!(kept <= 1000 && named < 1000, "{named} named, {kept} kept");
+        }
     }
 
     #[test]
@@ -4464,6 +4611,47 @@ mod tests {
         for (_, net) in nodes {
             net.shutdown().await?;
         }
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// An attachment whose fetch breaks off costs its writer nothing: more of them than a writer's share holds are all asked for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fetch_that_breaks_off_is_not_charged_to_the_writer() -> Result<()> {
+        use crate::node::tests::{junk, throwaway};
+        /// Answers a question for an attachment with half an answer, and tells what it is asked.
+        #[derive(Debug)]
+        struct Peer(mpsc::UnboundedSender<String>);
+        impl ProtocolHandler for Peer {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let resp = if let Req::Blob { id } = req { let _ = self.0.send(id); b"{\"blob\":\"".to_vec() } else { serde_json::to_vec(&Resp::default()).unwrap() };
+                    send.write_all(&resp).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (me, other, writer) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&me, &other, &writer], "olga");
+        let addr = list.nodes[1].addrs[0].clone();
+        let nodes = stopped(std::slice::from_ref(&list), std::slice::from_ref(&me), &[])?;
+        let node = nodes[0].0.clone();
+        let ids: Vec<String> = (0..crate::node::BURST as u8 + 2).map(|i| blake3::hash(&[i]).to_hex().to_string()).collect();
+        for id in &ids { node.ingest(junk(&writer, &throwaway(1), vec![id.clone()]))?.context("a letter")?; }
+        let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx)).spawn();
+        let nodes = running(nodes).await?;
+        let mut seen = std::collections::BTreeSet::new();
+        let all = tokio::time::timeout(Duration::from_secs(90), async {
+            while seen.len() < ids.len() { seen.insert(asked.recv().await.unwrap()); }
+        }).await;
+        assert!(all.is_ok(), "{} of {} attachments were asked for", seen.len(), ids.len());
+        for (_, net) in nodes { net.shutdown().await?; }
         router.shutdown().await?;
         Ok(())
     }

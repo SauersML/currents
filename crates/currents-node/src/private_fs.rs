@@ -1,6 +1,7 @@
 //! Owner-only files and directories for keys and mail. On Unix: modes 0600 and 0700, no group or world bits. On
-//! Windows: a protected DACL that grants only the current user; a file passes the check when every allow entry names
-//! that user, the file's owner, SYSTEM or Administrators (the Windows counterparts of root, which can read any file).
+//! Windows: a protected DACL that grants only the current user; a file passes the check when it belongs to that user,
+//! SYSTEM or Administrators (the Windows counterparts of root, which can read any file) and every allow entry names one of
+//! them. An owner that no account of the computer has any more, as after a new installation, is nobody.
 
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -50,14 +51,42 @@ pub fn check_dir(path: &Path) -> Result<()> {
 #[cfg(any(windows, test))]
 const PRIVILEGED: [&str; 8] = ["SY", "S-1-5-18", "BA", "S-1-5-32-544", "OW", "S-1-3-4", "CO", "S-1-3-0"];
 
-/// Check an SDDL string (owner and DACL). Err names the first trustee, other than `user` (a SID string), the owner,
-/// SYSTEM or Administrators, that an allow entry grants access to. A missing (NULL) DACL grants everyone.
+/// The owner in an SDDL string: a SID, or two letters for a well-known one.
 #[cfg(any(windows, test))]
-pub fn sddl_private(sddl: &str, user: &str) -> std::result::Result<(), String> {
-    let owner = sddl.strip_prefix("O:").map(|rest| match rest.strip_prefix("S-") {
+fn sddl_owner(sddl: &str) -> Option<String> {
+    sddl.strip_prefix("O:").map(|rest| match rest.strip_prefix("S-") {
         Some(tail) => format!("S-{}", tail.split(|c: char| !(c.is_ascii_digit() || c == '-')).next().unwrap_or("")),
         None => rest.chars().take(2).collect(),
-    });
+    })
+}
+
+/// Where the entry that `s` begins with ends, after its opening bracket: a condition has brackets of its own, and texts.
+#[cfg(any(windows, test))]
+fn ace_end(s: &str) -> Option<usize> {
+    let (mut depth, mut text) = (0, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => text = !text,
+            '(' if !text => depth += 1,
+            ')' if !text && depth == 0 => return Some(i),
+            ')' if !text => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Check an SDDL string (owner and DACL). Err names the owner, who can always change the list, or the first trustee that
+/// an allow entry grants access to, if that is another than `user` (a SID string), SYSTEM or the administrators. A missing
+/// (NULL) DACL grants everyone. `nobody`: a SID that no account has, as in a file from an earlier installation; it counts as
+/// the user's.
+#[cfg(any(windows, test))]
+pub fn sddl_private(sddl: &str, user: &str, nobody: Option<&str>) -> std::result::Result<(), String> {
+    let owner = sddl_owner(sddl);
+    // The built-in administrator and those of a domain are administrators: they can take any file.
+    if let Some(o) = owner.as_deref().filter(|o| *o != user && Some(*o) != nobody && !PRIVILEGED.contains(o) && !["LA", "DA", "EA", "DD"].contains(o)) {
+        return Err(o.to_string());
+    }
     let Some(at) = sddl.find("D:") else { return Err("everyone (no access list)".into()) };
     let dacl = &sddl[at + 2..];
     let aces_at = dacl.find('(').unwrap_or(dacl.len());
@@ -66,7 +95,7 @@ pub fn sddl_private(sddl: &str, user: &str) -> std::result::Result<(), String> {
     }
     let mut rest = &dacl[aces_at..];
     while let Some(body) = rest.strip_prefix('(') {
-        let Some(end) = body.find(')') else { return Err("an unreadable access list".into()) };
+        let Some(end) = ace_end(body) else { return Err("an unreadable access list".into()) };
         let fields: Vec<&str> = body[..end].split(';').collect();
         rest = &body[end + 1..];
         let (Some(kind), Some(sid)) = (fields.first(), fields.get(5)) else { return Err("an unreadable access list".into()) };
@@ -77,6 +106,9 @@ pub fn sddl_private(sddl: &str, user: &str) -> std::result::Result<(), String> {
         if *sid != user && Some(*sid) != owner.as_deref() && !PRIVILEGED.contains(sid) && !local_admin {
             return Err((*sid).to_string());
         }
+    }
+    if !rest.is_empty() && !rest.starts_with("S:") {
+        return Err("an unreadable access list".into());
     }
     Ok(())
 }
@@ -162,15 +194,15 @@ mod imp {
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
     use windows_sys::core::PWSTR;
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_NONE_MAPPED, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetNamedSecurityInfoW, SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo, SetNamedSecurityInfoW, SDDL_REVISION_1,
         SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorDacl, GetTokenInformation, LookupAccountSidW, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -232,10 +264,30 @@ mod imp {
         }
     }
 
+    /// Whether the system says that no account has this SID, as when a file is from an earlier installation. Not known (its
+    /// domain cannot be asked) is no.
+    fn nobody_has(sid: &str) -> bool {
+        unsafe {
+            let mut p: PSID = null_mut();
+            if ConvertStringSidToSidW(wide(OsStr::new(sid)).as_ptr(), &mut p) == 0 {
+                return false;
+            }
+            // Without room for the name it fails either way, and says why.
+            let (mut name, mut domain, mut kind) = (0u32, 0u32, 0);
+            let found = LookupAccountSidW(null_mut(), p, null_mut(), &mut name, null_mut(), &mut domain, &mut kind);
+            let err = GetLastError();
+            LocalFree(p.cast());
+            found == 0 && err == ERROR_NONE_MAPPED
+        }
+    }
+
     pub fn check_file(file: &File, path: &Path) -> Result<()> {
-        if let Err(who) = sddl_private(&sddl_of(file)?, &user_sid()?) {
+        let (sddl, user) = (sddl_of(file)?, user_sid()?);
+        let nobody = sddl_owner(&sddl).filter(|o| *o != user && o.starts_with("S-1-5-21-") && nobody_has(o));
+        if let Err(who) = sddl_private(&sddl, &user, nobody.as_deref()) {
+            let own = if sddl_owner(&sddl).as_ref() == Some(&who) { format!("takeown /F \"{}\", then ", path.display()) } else { String::new() };
             anyhow::bail!("{} must be private but {who} can access it; allow only your user \
-                (icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:F\")", path.display(), path.display());
+                ({own}icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:F\")", path.display(), path.display());
         }
         Ok(())
     }
@@ -338,17 +390,38 @@ mod tests {
 
     #[test]
     fn sddl_allows_only_the_user_owner_system_and_administrators() {
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001G:S-1-5-21-1-2-3-513D:P(A;;FA;;;S-1-5-21-1-2-3-1001)", ME), Ok(()));
-        assert_eq!(sddl_private("O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-1-2-3-1001)", ME), Ok(()));
-        assert_eq!(sddl_private("O:BAD:P(A;OICIIO;GA;;;CO)(D;;FA;;;WD)", ME), Ok(()));
-        assert_eq!(sddl_private("O:DDD:P", ME), Ok(()));
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:P(A;;FR;;;WD)", ME), Err("WD".into()));
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:AI(A;ID;0x1200a9;;;BU)", ME), Err("BU".into()));
-        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:P(A;;FA;;;S-1-5-21-1-2-3-1002)", ME), Err("S-1-5-21-1-2-3-1002".into()));
-        assert!(sddl_private("O:S-1-5-21-1-2-3-1001D:NO_ACCESS_CONTROL", ME).is_err());
-        assert!(sddl_private("O:S-1-5-21-1-2-3-1001", ME).is_err());
-        assert_eq!(sddl_private("O:BAD:P(A;;FA;;;LA)", "S-1-5-21-1-2-3-500"), Ok(()));
-        assert_eq!(sddl_private("O:BAD:P(A;;FA;;;LA)", ME), Err("LA".into()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001G:S-1-5-21-1-2-3-513D:P(A;;FA;;;S-1-5-21-1-2-3-1001)", ME, None), Ok(()));
+        assert_eq!(sddl_private("O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-1-2-3-1001)", ME, None), Ok(()));
+        assert_eq!(sddl_private("O:BAD:P(A;OICIIO;GA;;;CO)(D;;FA;;;WD)", ME, None), Ok(()));
+        assert_eq!(sddl_private("O:DDD:P", ME, None), Ok(()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:P(A;;FR;;;WD)", ME, None), Err("WD".into()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:AI(A;ID;0x1200a9;;;BU)", ME, None), Err("BU".into()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1001D:P(A;;FA;;;S-1-5-21-1-2-3-1002)", ME, None), Err("S-1-5-21-1-2-3-1002".into()));
+        assert!(sddl_private("O:S-1-5-21-1-2-3-1001D:NO_ACCESS_CONTROL", ME, None).is_err());
+        assert!(sddl_private("O:S-1-5-21-1-2-3-1001", ME, None).is_err());
+        assert_eq!(sddl_private("O:BAD:P(A;;FA;;;LA)", "S-1-5-21-1-2-3-500", None), Ok(()));
+        assert_eq!(sddl_private("O:BAD:P(A;;FA;;;LA)", ME, None), Err("LA".into()));
+    }
+
+    #[test]
+    fn sddl_reads_the_whole_list_and_who_the_file_belongs_to() {
+        // The owner of a file can always change who may read it.
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1002D:P(A;;FA;;;S-1-5-21-1-2-3-1001)", ME, None), Err("S-1-5-21-1-2-3-1002".into()));
+        assert_eq!(sddl_private("O:S-1-5-21-1-2-3-1002D:P(A;;FA;;;S-1-5-21-1-2-3-1002)(A;;FA;;;S-1-5-21-1-2-3-1001)", ME, None),
+                   Err("S-1-5-21-1-2-3-1002".into()));
+        for owner in ["SY", "BA", "LA", "DA", "S-1-5-18", "S-1-5-32-544", ME] {
+            assert_eq!(sddl_private(&format!("O:{owner}D:P(A;;FA;;;{ME})"), ME, None), Ok(()), "{owner}");
+        }
+        // A SID that nobody has counts as the user's, and no other that begins or ends like it.
+        let old = "S-1-5-21-1-2-3-100";
+        assert_eq!(sddl_private(&format!("O:{old}D:P(A;;FA;;;{old})(A;;FA;;;{ME})"), ME, Some(old)), Ok(()));
+        assert_eq!(sddl_private(&format!("O:{old}D:P(A;;FA;;;{ME})(A;;FR;;;{old}2)"), ME, Some(old)), Err(format!("{old}2")));
+        // An entry with a condition has brackets of its own, and text in quotes.
+        let mine = "(XA;;FA;;;S-1-5-21-1-2-3-1001;(Exists WIN://SYSAPPID))";
+        assert_eq!(sddl_private(&format!("O:BAD:P{mine}"), ME, None), Ok(()));
+        assert_eq!(sddl_private(&format!("O:BAD:P{mine}(A;;FR;;;WD)"), ME, None), Err("WD".into()));
+        assert_eq!(sddl_private("O:BAD:P(XA;;FA;;;SY;(@User.Title == \"a) b(\"))(A;;FR;;;BU)", ME, None), Err("BU".into()));
+        assert!(sddl_private("O:BAD:P(A;;FA;;;SY)x(A;;FR;;;WD)", ME, None).is_err());
     }
 
     #[test]

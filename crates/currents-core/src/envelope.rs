@@ -455,7 +455,9 @@ impl Envelope {
         if !id_ok {
             bail!("id is not the hash of the envelope");
         }
-        let node = parse_key(&self.node)?;
+        // What is kept, counted and blocked by the writer goes by this text, so there is one for each key: the one that every
+        // release writes.
+        let node = crate::cert::canonical_key(&self.node)?;
         let sig = b64u_decode(&self.sig).ok_or_else(|| anyhow!("bad sig"))?;
         if members.signed_by(&node, &sig, |n| self.signing_bytes(n)).is_none() {
             bail!("node signature does not verify");
@@ -1174,5 +1176,19 @@ mod tests {
         let agents = l.agents(&both, &revoked, now);
         assert_eq!(members::named(&agents, "dana").next().unwrap().homes, vec![pod.public()],
                    "the pod's cert for the same key stays live");
+    }
+
+    /// The writing node is named in one way only, as every release writes it: rules and room go by that name.
+    #[test]
+    fn an_envelope_names_its_node_in_the_one_way_it_is_written() {
+        let w = world();
+        for network in [None, Some(w.members.network.as_str())] {
+            let mut e = env(&w, "a.alice", "all", Mode::Members);
+            e.sign(&w.node, network);
+            e.check(&w.members, crate::now_millis()).unwrap();
+            e.node.push('=');
+            e.sign(&w.node, network);
+            assert!(e.check_frame(&w.members, crate::now_millis()).is_err(), "{network:?}");
+        }
     }
 }

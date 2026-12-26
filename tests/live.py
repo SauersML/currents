@@ -211,6 +211,44 @@ def main():
         if sys.platform == "linux":  # elsewhere 127.0.0.2 is no address
             check("a node with iroh_ip listens there only", free(net.udp["a"]))
 
+        # A program that has sent more than bob reads, and then is gone: the name is free again.
+        def pour(p):
+            try:
+                p.stdin.write(bytes(40_000_000))
+            except OSError:
+                pass
+
+        def gone(p, name):
+            if p.stdin:
+                threading.Thread(target=pour, args=(p,), daemon=True).start()
+                time.sleep(3)
+            p.kill()
+            p.wait()
+            start = time.time()
+            while time.time() - start < 40:
+                again = live("a", "alice", "open", name, "--to", "bob")
+                if says(again, "waiting for bob", 5)[0]:
+                    again.kill()
+                    return True
+                again.kill()
+                time.sleep(1)
+            return False
+
+        x, y = pair("stuck", "--to", "bob")
+        check("a program that is gone holds its name no longer, also if the reader had stopped reading", gone(x, "stuck"))
+        y.kill()
+
+        # The same before anybody has joined: it has sent more than is kept for then.
+        early = ("import sys, time\nfrom websockets.sync.client import connect\n"
+                 "w = connect(sys.argv[1], additional_headers={'Authorization': 'Bearer ' + sys.argv[2]})\nw.recv(timeout=30)\n"
+                 "for i in range(18): w.send(bytes(60_000))\nprint('sent', flush=True)\ntime.sleep(600)\n")
+        x = subprocess.Popen([sys.executable, "-c", early, "ws://127.0.0.1:%d/api/live/open?name=early&agent=bob&puts=1&gets=1" % net.api["a"],
+                              net.token("a", "alice")], stdout=subprocess.PIPE)
+        procs.append(x)
+        check("a program sends a megabyte before anybody has joined", x.stdout.readline().strip() == b"sent")
+        time.sleep(1)
+        check("a program that is gone holds its name no longer, also if nobody had joined", gone(x, "early"))
+
         # One way, a lot of bytes, both ends through.
         data = os.urandom(20_000_000)
         x = live("a", "alice", "open", "bytes", "--to", "bob")

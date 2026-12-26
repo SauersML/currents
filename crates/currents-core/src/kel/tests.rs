@@ -461,6 +461,26 @@ fn copies_with_a_forged_prior_signature_cannot_push_out_the_real_one() {
     }
 }
 
+/// A hybrid signature is a new one each time it is made. One of a role is enough, whoever holds the key makes more.
+#[test]
+fn a_log_keeps_one_copy_of_an_event_however_often_its_key_signs_it() {
+    let mut a = Agent::new(kp(1), kp(2), witnesses(0));
+    let e = a.rotation(&hyb(3), &kp(4), witnesses(0), true, T0 + 1);
+    let mut without = e.clone();
+    without.sigs.retain(|(r, _)| *r != ROLE_PRIOR);
+    assert!(a.log.add(Object::Event(without.clone())));
+    assert!(a.log.add(Object::Event(e.clone())), "it adds the signature of the key before");
+    for from in [&e, &without] {
+        for i in 1..4 {
+            let mut again = from.clone();
+            again.sign_with_rnd(ROLE_KEY, &hyb(3), &[i; 32]);
+            assert!(!a.log.add(Object::Event(again)));
+        }
+    }
+    assert_eq!(a.log.events[&e.digest()].len(), 1);
+    assert_eq!(a.state(T0 + 2).eras[0].until.map(|(_, how)| how), Some(Ended::CosignedRotation));
+}
+
 /* Forks, recovery and kills */
 
 #[test]

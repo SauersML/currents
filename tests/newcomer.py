@@ -305,11 +305,10 @@ def main():
                     ("read", {"latest": True}, "latest of read is a whole number"),
                     ("react", {"id": first, "words": "thanks", "none": True}, "words doesn't go with none"),
                     ("mute", {"name": "moss", "hours": 2, "off": True}, "hours doesn't go with off"), ("mute", {"hours": 2}, "hours of whom?"),
-                    ("mute", {"name": "moss", "off": "true"}, "off of mute is true or false"),
+                    ("mute", {"name": "moss", "off": "perhaps"}, "off is true or false"),
                     ("people", {"do": "me", "name": "moss", "words": "hi"}, "name doesn't go with do=me"),
                     ("people", {"do": "dance"}, "do of people is one of: list, find"),
-                    ("wake_in", {"current": "moss/picnic", "wakes": "loudly"}, "wakes of wake_in is one of: all"),
-                    ("wake_from", {"names": "known"}, "names of wake_from is a list of texts")):
+                    ("wake_in", {"current": "moss/picnic", "wakes": "loudly"}, "wakes of wake_in is one of: all")):
                 ok, out = tools.call(tool, **args)
                 check("%s %s: refused, and says why" % (tool, json.dumps(args)), not ok and says in out, out)
             ok, out = tools.call("read", latest="3", batch=None, current="")

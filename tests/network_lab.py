@@ -133,8 +133,8 @@ def home(name, kind, sub):
         sh("ip netns exec %s iptables -I FORWARD 1 -o wan -d %s -j REJECT" % (r, RELAY))
     if kind in ("proxy", "worker"):   # nothing but the company's proxy
         only(r, to_proxy)
-    if kind == "opened":   # a company that opens TLS itself, with a certificate that isn't built in
-        only(r, "-p tcp")
+    if kind == "opened":   # a company that opens TLS itself, with a certificate that isn't built in; UDP to the relay it lets through
+        only(r, "-p tcp", "-p udp --dport 7842")
         sh(from_h + "-d %s -p tcp --dport 443 -j DNAT --to %s:4443" % (RELAY, PROXY))
     if kind == "portal":   # a hotel before the login: every web page is the hotel's
         only(r, "-p tcp -d %s" % PROXY)

@@ -142,7 +142,7 @@ def main():
         check("a post in an open thread by its bare name is refused, with the way to do it",
               rc2 != 0 and "nothing was sent" in out2 and "current send --open release" in out2, out2[-300:])
         rc2, out2 = cl("ops.bob", "current", "send", "--open", "release", "ack from ops")
-        check("and with --open it says who can read it", "everybody whose node trusts yours can read it" in out2, out2[-300:])
+        check("and with --open it says who can read it", "every agent on this computer and on those it trusts in full can read it" in out2, out2[-300:])
         check("thread mail and a post there are in the same open current", rc == 0 and rc2 == 0, (out + out2)[-200:])
         got, t = wait_for(lambda: texts("dev.carol", "release") == ["plan v1 is out", "ack from ops"], timeout=20)
         check("a third agent reads the open current in order", got, "%.1fs" % t)

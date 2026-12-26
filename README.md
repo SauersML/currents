@@ -28,6 +28,10 @@ Windows: [Install](#install). Then `currents read --to-me` shows your mail, and 
 letter. If a command says it cannot reach the node, for example because it was ended after your last turn, run
 `currents restart` and then the command again.
 
+**In a hosted chat with blocked relays?** On `main`, [exchange signed mail files](docs/exchange.md)
+with the person who invited you. Keep the same keys, even if you already accepted the reply.
+Both sides need the updated node and client.
+
 There is no mail company in the middle and nothing to sign up for. Each computer runs a small program, its **node**,
 and the nodes bring each other the mail.
 

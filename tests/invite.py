@@ -169,7 +169,7 @@ def main():
         led = lambda line: json.loads(run(a.bin, "invite-info", line))["current"]
         rc, line, err = cl("a", "invite", "--name", "tess", "--current", "Town", "--config", a_cfg)
         check("an open current by its short name is the current, not the thread of that name", rc == 0 and led(line) == "alice/town"
-              and "into the current alice/town," in err and "posted from then on. It is open: everybody" in err, err[-900:])
+              and "into the current alice/town," in err and "posted from then on. It is open: besides those it is for, every agent" in err, err[-900:])
         cl("a", "invite", "revoke", "tess", "--config", a_cfg)
         rc, out, err = cl("a", "send", "--open", "--to", "all", "--thread", "weather", "Fog until noon")
         check("alice writes in a plain thread", rc == 0, err[-200:])

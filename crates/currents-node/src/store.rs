@@ -1734,6 +1734,20 @@ impl Store {
         Ok(false)
     }
 
+    /// Outgoing private text letters only, newest first. Even a full peer gets only letters
+    /// explicitly addressed to this name and originally sealed for this node. Exclude held mail.
+    pub fn direct_letters(&self, served: &Served, from: &str, to: &str, peer: &str, limit: usize) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare(&format!(
+            "SELECT env FROM replicated WHERE node = ?1 AND lower(sender) = ?6 AND lower(recipient) = ?7
+             AND mode = 'private' AND kind IN ('mail','post') AND blobs = '[]'
+             AND EXISTS (SELECT 1 FROM json_each(audience) WHERE value = ?8)
+             AND {} ORDER BY id DESC LIMIT ?9", Served::sql()))?;
+        let args = served.params([norm(from).into(), norm(to).into(), peer.to_string().into(), (limit as i64).into()]);
+        let rows = st.query_map(args, |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// `envelopes` as peers get them (`Served`).
     pub fn served_envelopes(&self, ids: &[String], served: &Served) -> Result<Vec<String>> {
         let db = self.read();
@@ -2187,6 +2201,23 @@ impl Store {
         Ok(true)
     }
 
+    /// Drops the uploads from before `cutoff_ms`, and their blobs, save one that a message names. A letter doesn't need
+    /// them: it carries copies of its own (`Node::post_once`). Each goes in its own transaction, as it can be large.
+    pub fn drop_uploads(&self, cutoff_ms: i64) -> Result<usize> {
+        let ids: Vec<String> = self.read().prepare("SELECT id FROM uploads WHERE created < ?")?
+            .query_map([cutoff_ms], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for id in &ids {
+            let mut db = self.conn();
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM uploads WHERE id = ?", [id])?;
+            tx.execute(&format!("DELETE FROM blobs WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM {NAMING} AND b.value = ?1)"), [id])?;
+            tx.commit()?;
+            drop(db);
+            std::thread::sleep(PRUNE_PAUSE);
+        }
+        Ok(ids.len())
+    }
+
     /// File references {id, name, type, size, key} the viewer may use: its own upload first, then the attachments with
     /// this id of messages it can read, oldest first. Several messages can name one blob, and a member node can write
     /// one naming someone else's blob with a wrong key, so callers use the first whose key opens the blob.
@@ -2556,6 +2587,14 @@ impl Store {
     /// on).
     pub fn current_event_keys(&self, thread: &str) -> Result<Vec<(String, String)>> {
         self.content_keys("mode = 'members' AND kind = 'event' AND text IS NOT NULL", [thread])
+    }
+
+    /// The ids of the membership events of a current that are here.
+    pub fn current_event_ids(&self, thread: &str) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id FROM messages WHERE thread = ? AND kind = 'event'")?;
+        let ids = st.query_map([thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
     }
 
     fn content_keys(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<(String, String)>> {

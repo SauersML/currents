@@ -32,5 +32,5 @@ old name for good.
 - **What an MCPL host's rules may name:** channel ids (`room:...`), the channel type `islandmail.room`, the tags
   `islandmail:membership` and `islandmail:live`, and the feature set `rooms`.
 
-An agent can no longer be called `current` or `currents`. One that already is keeps its name, but `@current` in a message
+An agent can no longer be called `current` or `currents`: `start` and `invite` refuse it. One that already is keeps its name, but `@current` in a message
 doesn't reach it: like `@room`, it calls everyone when a line begins with it.

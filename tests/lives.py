@@ -900,7 +900,14 @@ class World:
 
     # who lets whom in
     def link(self, h, kind, out):
-        self.links.append({"host": h.i, "by": h.by, "kind": kind, "out": out, "round": self.round, "t": time.time()})
+        self.links.append({"host": h.i, "by": h.by, "kind": kind, "out": out, "round": self.round, "from": time.time(), "t": time.time()})
+
+    def last_link(self, host):
+        """(the last invite or removal of that computer, whether it began after all others had ended). Two that ran at the same
+        moment may have been taken in either order; one that never came to its end counts as still running."""
+        said = [k for k in self.links if "kind" in k and k["host"] == host]
+        last = max(said, key=lambda k: k["t"], default=None)
+        return last, all(k is last or k["out"] == "yes" and k["t"] <= last["from"] for k in said)
 
     def do_put_out(self, s):
         h = self.hosts[s["guest"]]
@@ -1255,7 +1262,8 @@ class World:
             return "may"
         for h in (me.i, writer.i):  # let in the whole time, or let in again for sure
             said = [k for k in self.links if "kind" in k and k["host"] == h]
-            if said and (said[-1]["kind"] == "out" or any(k["round"] >= l["round"] or k["out"] != "yes" for k in said)):
+            last, sure = self.last_link(h)
+            if said and (last["kind"] == "out" or not sure or any(k["round"] >= l["round"] or k["out"] != "yes" for k in said)):
                 return "may"
         if l["open"] and me is not writer and writer.version and (me.by == writer.i and not me.full_peer or not self.near(me.i, writer.i)):
             return "may"  # an older release says that an open letter reaches a guest, and seals it to none
@@ -1278,9 +1286,9 @@ class World:
         # Whether one of the two computers had put the other out for good before the letter was written.
         pair = {l["host"], self.home[n].i}
         for h in self.hosts:
-            said = [k for k in self.links if "kind" in k and k["host"] == h.i]
-            if h.by is not None and pair == {h.i, h.by} and said and said[-1]["kind"] == "out" and said[-1]["out"] == "yes" and said[-1]["t"] < l["start"] \
-                    and not any(self.restored(i, said[-1]["t"]) for i in pair):
+            last, sure = self.last_link(h.i)
+            if h.by is not None and pair == {h.i, h.by} and last and sure and last["kind"] == "out" and last["out"] == "yes" and last["t"] < l["start"] \
+                    and not any(self.restored(i, last["t"]) for i in pair):
                 return True
         return False
 
@@ -1951,7 +1959,8 @@ class Talk:
             for r in runs(side):
                 numbers = [(l.split()[2], int(l.split()[1])) for l in r if l.startswith("lv") and len(l.split()) == 3]
                 if [k for _, k in numbers] != list(range(1, len(numbers) + 1)) or len({x for x, _ in numbers}) > 1:
-                    self.fall("a live line is wrong", "--again, at %s: %s" % (side, numbers[:40]))
+                    k = next((k for k, (x, n) in enumerate(numbers) if n != k + 1 or x != numbers[0][0]), 0)
+                    self.fall("a live line is wrong", "--again, at %s, line %d of %d: %s" % (side, k + 1, len(numbers), numbers[max(0, k - 10):k + 20]))
 
 
 class Waker:

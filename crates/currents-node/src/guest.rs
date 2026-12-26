@@ -339,8 +339,9 @@ impl Node {
                 *names = kept;
             }
         }
-        let mut events: Vec<current::Folded> = metas.iter()
-            .filter_map(|(id, ts, from, m)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event })).collect();
+        let known: Vec<_> = metas.iter().map(|(.., m)| m.known_adds()).collect();
+        let mut events: Vec<current::Folded> = metas.iter().zip(&known)
+            .filter_map(|((id, ts, from, m), known)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event, known: known.as_ref() })).collect();
         let mut state = current::fold(id, &mut events);
         for name in later { state.members.remove(&name); }
         Ok(Some((state, by_guest)))

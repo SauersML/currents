@@ -6,7 +6,7 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::keys::{fmt_key, parse_key, PublicKey};
+use crate::keys::{fmt_key, PublicKey};
 use crate::sigs::{KeyPair, KeySpec};
 use crate::{b64u, b64u_decode, parse_ts, ts_from_millis};
 
@@ -93,7 +93,7 @@ impl Anchor {
         ensure!(ts <= end + DAYS * DAY_MS, "anchor signed more than {DAYS} days after its day");
         ensure!(ts <= now_ms + crate::envelope::FUTURE_SKEW_MS, "anchor dated in the future");
         ensure!(is_hash(&self.hash), "bad anchor hash");
-        let node = parse_key(&self.node)?;
+        let node = crate::cert::canonical_key(&self.node)?;
         let spec = KeySpec::from_text(&self.spec)?;
         ensure!(spec.is_hybrid() && spec.id() == node, "anchor key is not the node's hybrid key");
         let sig = b64u_decode(&self.sig).context("bad anchor signature")?;
@@ -215,5 +215,16 @@ mod tests {
         assert_eq!(hash_of(&[]), format!("0:{}", blake3::hash(b"").to_hex()));
         assert_eq!(hash_of(&["a", "b"]), format!("2:{}", blake3::hash(b"a\nb\n").to_hex()));
         assert!(is_hash(&hash_of(&["a"])) && !is_hash("01:00") && !is_hash(&format!("1:{}", "A".repeat(64))));
+    }
+
+    /// The node is named in one way only, as every release writes it: what is kept by its name is kept once.
+    #[test]
+    fn an_anchor_names_its_node_in_the_one_way_it_is_written() {
+        let k = key();
+        let mut a = Anchor::sign(&k, NET, DAY, &hash_of(&["x"]), &at(2));
+        let now = day_end_ms(DAY).unwrap() + 3 * 3_600_000;
+        a.node.push('=');
+        a.sig = b64u(&k.sign(DOMAIN.as_bytes(), &message(NET, &a.node, &a.day, &a.hash, &a.ts)));
+        assert!(a.verify(NET, now).is_err());
     }
 }

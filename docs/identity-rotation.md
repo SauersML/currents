@@ -131,7 +131,7 @@ witnesses = n u8 (0..=7) | n x node key 32 (strictly ascending) | tr u8 | tv u8
   witness list: the event is refused.
 - One body can travel with different signature sets (the day-to-day host's K and P, the standby's R, hedged hybrid
   signatures that differ, a damaged copy from a peer). A log keeps from each copy only the signatures that verify (P
-  once the event it follows is known), and a copy only when it adds one; a role's signature counts if any copy carries
+  once the event it follows is known), and a copy only when it adds one for a role that had none; a role's signature counts if any copy carries
   it. Keeping only a few copies instead would let a peer without any key push the real P signature out with forged
   ones.
 
@@ -227,7 +227,7 @@ Witnesses are up to 7 node keys the agent names in each establishment event; the
   that hold the agent's seed (its home nodes) are fewer than `tr`, and fewer than `tv` when recovery is on. A rogue
   home node can then neither block a rotation away from it nor recover the identity to a key of its choosing.
 - Witness policy (what an honest witness node does): it receipts at most one rotation per `(aid, sn)`, none at an
-  `sn` where it vouched a recovery, and none while two rotations compete there (a fork is for operators to settle), except past a fork with exactly one
+  `sn` where it vouched a recovery, none before the rotation's own time (less 5 minutes), and none while two rotations compete there (a fork is for operators to settle), except past a fork with exactly one
   receipted side, where it receipts the agent's next rotation (rule 3.i's "a receipted rotation follows it"); it vouches a recovery at an `sn` where it receipted a rotation only when it holds
   rotation-key duplicity proof for that `sn` (rule 3.i). A node vouches only through its operator
   (`identity vouch --config`, signed with the node key), never by itself. It takes the vouch, then the recovery, and
@@ -283,7 +283,8 @@ nodes holding the same set reach the same state.
    4. Otherwise the one receipted rotation, or the one effective recovery, is the event at `sn` k. With none, S stays
       current (a vouched, not yet effective recovery shows as "recovery pending until eff").
 4. **Kills** are a grow-only set and need no ordering: a valid kill for `(sn, digest)` marks that event's `K` dead
-   with `cutoff = min` over all its kills. A killed current key leaves the identity live but keyless until the next
+   with `cutoff = min` over all its kills, and on each node no later than when the first of them came there: a kill
+   dated ahead ends the key at once. A killed current key leaves the identity live but keyless until the next
    rotation, which the rotation key can still sign.
 5. **Monotonic suite.** A rotation or recovery whose `key` has a lower suite than `S.K` is invalid (no going back
    from hybrid to Ed25519). `reveal` may be Ed25519 when the commitment was made before the move to hybrid.
@@ -311,14 +312,14 @@ Tables `kel_objects (hash, aid, kind, sn, ref, raw, seen)` (every event copy, re
 its bytes) and `kel_bind (lname, aid)` (which log speaks for a name here). The key state is not stored: the node
 resolves each bound log from its objects whenever trust changes (and every minute, for recoveries reaching `eff`), so
 it follows from the same objects on every node. After one event at most two rotation candidates (two already prove
-duplicity) and two recovery candidates, nothing that follows an event the log does not stand on (past a fork, the side
+duplicity) and as many recovery candidates as its witnesses vouched for (two each), nothing that follows an event the log does not stand on (past a fork, the side
 without the receipts), and a recovery is stored and forwarded only once a vouch from a witness its
 predecessor names is here (so a stranger cannot fill the table with self-signed recoveries). A rotation or recovery is
 taken only after the event it follows, with valid K and R signatures and a reveal that meets the commitment, and a copy
 of it only for the signatures it adds that verify (P against the event it follows). A receipt or vouch is kept only
 from a witness the predecessor names, once per event, for at most two events per witness, kind and `sn`; a receipt
 only for a rotation held here. A kill is kept only when signed by the key its event set and lowering that event's
-cutoff, at most 4 per event. So nobody without a key of the log can add objects to it: the cap of 1024 objects per
+cutoff, in the place of the one before it: one for each event, also in a full log. So nobody without a key of the log can add objects to it: the cap of 1024 objects per
 log is never reached by spam. Only logs whose inception this host accepts.
 
 **One log per name.** Rule 1 alone lets two logs start from the same key: whoever holds the current key can incept,
@@ -375,7 +376,8 @@ everywhere (a revocation counts against mail arriving after it, docs/day-anchors
 at once. Certify proofs for a hybrid key
 use the hybrid signature over the same statement.
 
-**Members lists.** `Member` gains optional `aid` (and `kel_sn`, the lowest `sn` this host will accept). With `aid`,
+**Members lists.** `Member` gains optional `aid` (and `kel_sn`, the lowest `sn` this host will accept: below it, or
+while a log that should be further is not here at all, no key signs for the name). With `aid`,
 the pin means "this KEL", `key` stays the inception key for older builds, and the node accepts the log's current key
 for the name (and certificates for it from trusted nodes covering the name). `MemberList` itself has `deny_unknown_fields` but `Member` does not, so older builds read the file and ignore the
 field. The `TRUST_FILE` version does not change.

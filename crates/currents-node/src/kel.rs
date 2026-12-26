@@ -17,11 +17,10 @@ use crate::node::Node;
 use crate::store::Store;
 
 /// Objects kept per log (events with their copies, receipts, vouches and kills).
-pub const MAX_OBJECTS_PER_AID: i64 = 1024;
-/// Distinct rotation (or recovery) events kept after one event: two already prove a fork.
+pub const MAX_OBJECTS_PER_AID: i64 = if cfg!(test) { 24 } else { 1024 };
+/// Distinct rotations kept after one event: two already prove a fork. Also the events that one witness signs at one sn for
+/// one kind, so the recoveries kept there are at most two for each witness.
 const MAX_CANDIDATES: usize = 2;
-/// Kills kept per event (each lowering the cutoff).
-const MAX_KILLS: usize = 4;
 /// Most objects (and bytes) one sync answer carries.
 pub const SYNC_PAGE: usize = 512;
 pub const SYNC_PAGE_BYTES: usize = 4 << 20;
@@ -44,19 +43,54 @@ fn shape(o: &Object) -> (i64, u32, kel::Digest) {
 }
 
 impl Store {
-    /// Ok(true) when new. Refused past MAX_OBJECTS_PER_AID for one log.
+    /// Ok(true) when new. Refused past MAX_OBJECTS_PER_AID for one log, but for a kill: it takes the place of the one before
+    /// it for the same event, so there is one for each, and it keeps that one's time of arrival.
     pub fn kel_put(&self, o: &Object, raw: &[u8], now_ms: i64) -> Result<bool> {
-        let db = self.conn();
+        let mut db = self.conn();
         let aid = o.aid();
         let hash = blake3::hash(raw);
         if db.query_row("SELECT 1 FROM kel_objects WHERE hash = ?", [hash.as_bytes()], |_| Ok(())).optional()?.is_some() {
             return Ok(false);
         }
-        let held: i64 = db.query_row("SELECT count(*) FROM kel_objects WHERE aid = ?", [&aid[..]], |r| r.get(0))?;
-        ensure!(held < MAX_OBJECTS_PER_AID, "this node already holds {MAX_OBJECTS_PER_AID} objects of {}", kel::fmt_aid(&aid));
         let (kind, sn, digest) = shape(o);
-        Ok(db.execute("INSERT OR IGNORE INTO kel_objects (hash, aid, kind, sn, ref, raw, seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                      params![hash.as_bytes(), &aid[..], kind, sn, &digest[..], raw, now_ms])? > 0)
+        let tx = db.transaction()?;
+        let mut seen = now_ms;
+        if kind == K_KILL {
+            let first: Option<i64> = tx.query_row("SELECT min(seen) FROM kel_objects WHERE aid = ? AND kind = ? AND ref = ?",
+                                                  params![&aid[..], K_KILL, &digest[..]], |r| r.get(0))?;
+            seen = first.map_or(now_ms, |t| t.min(now_ms));
+            tx.execute("DELETE FROM kel_objects WHERE aid = ? AND kind = ? AND ref = ?", params![&aid[..], K_KILL, &digest[..]])?;
+        } else {
+            let held: i64 = tx.query_row("SELECT count(*) FROM kel_objects WHERE aid = ?", [&aid[..]], |r| r.get(0))?;
+            ensure!(held < MAX_OBJECTS_PER_AID, "this node already holds {MAX_OBJECTS_PER_AID} objects of {}", kel::fmt_aid(&aid));
+        }
+        let new = tx.execute("INSERT OR IGNORE INTO kel_objects (hash, aid, kind, sn, ref, raw, seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             params![hash.as_bytes(), &aid[..], kind, sn, &digest[..], raw, seen])? > 0;
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// When the first kill of the key that event `digest` set came here.
+    fn kel_killed_at(&self, aid: &kel::Digest, digest: &kel::Digest) -> Result<Option<i64>> {
+        Ok(self.read_trust().query_row("SELECT min(seen) FROM kel_objects WHERE aid = ? AND kind = ? AND ref = ?",
+                                       params![&aid[..], K_KILL, &digest[..]], |r| r.get(0))?)
+    }
+
+    /// Room in a full log: drops the copies of events that `log`, read from them, has no use for, as an older version kept
+    /// each that a hybrid key signed anew. An event always keeps one.
+    fn kel_tidy(&self, aid: &kel::Digest, log: &Log) -> Result<()> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = tx.prepare("SELECT hash, ref FROM kel_objects WHERE aid = ? AND kind IN (1, 2, 3)")?
+            .query_map([&aid[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        if rows.len() as i64 * 2 < MAX_OBJECTS_PER_AID { return Ok(()) }
+        let used: HashSet<Vec<u8>> = log.events.values().flatten().map(|e| blake3::hash(&e.encode()).as_bytes().to_vec()).collect();
+        let kept: HashSet<&Vec<u8>> = rows.iter().filter(|(hash, _)| used.contains(hash)).map(|(_, of)| of).collect();
+        for (hash, _) in rows.iter().filter(|(hash, of)| !used.contains(hash) && kept.contains(of)) {
+            tx.execute("DELETE FROM kel_objects WHERE hash = ?", [hash])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Every object of a log, in the order this node took them.
@@ -125,6 +159,8 @@ impl Store {
 #[derive(Clone, Debug, Default)]
 pub struct KelView {
     pub states: HashMap<String, State>,
+    /// Names that the trust file pins to a later step (`kel_sn`) of a log that is not here: no key signs for them until it is.
+    pub behind: HashSet<String>,
 }
 
 impl KelView {
@@ -132,9 +168,10 @@ impl KelView {
         self.states.get(&norm(name))
     }
 
-    /// The key that signs for `name` now, if a log speaks for it: None when the log has none (frozen, dead or
-    /// killed), Some(None) wrapped in the outer Some.
+    /// The key that signs for `name` now, if a log speaks for it: None when the log has none (frozen, dead, killed or not
+    /// here yet), Some(None) wrapped in the outer Some.
     pub fn signing_key(&self, name: &str) -> Option<Option<PublicKey>> {
+        if self.behind.contains(&norm(name)) { return Some(None) }
         self.of(name).map(|s| s.signing_key().map(|k| k.id()))
     }
 
@@ -174,6 +211,7 @@ fn agent_for(list: &MemberList, s: &State, k: PublicKey, certs: &[Cert], at_ms: 
 /// time (`allowed`) comes in, with its homes from certificates for it. Agents of names no log speaks for are unchanged.
 pub fn apply(view: &KelView, list: &MemberList, mut agents: Vec<Agent>, certs: &[Cert], at_ms: i64,
              allowed: &dyn Fn(&State) -> Vec<PublicKey>) -> Vec<Agent> {
+    agents.retain(|a| !view.behind.contains(&norm(&a.name)));
     for s in view.states.values() {
         let log_keys: HashSet<PublicKey> = s.eras.iter().map(|e| &e.key).chain(&s.void).map(|k| k.id()).collect();
         let keep = allowed(s);
@@ -217,15 +255,28 @@ impl Node {
         let mut out = KelView::default();
         for (lname, aid) in bound {
             let state = self.store.kel_log(&aid).and_then(|log| log.resolve(&aid, now));
+            let floor = list.member_by_name(&lname).filter(|m| m.aid.as_deref() == Some(&kel::fmt_aid(&aid))).and_then(|m| m.kel_sn);
             let mut s = match state {
                 Ok(s) if norm(&s.name) == lname => s,
-                Ok(_) => continue,
-                Err(e) => { tracing::debug!("key event log {}: {e:#}", kel::fmt_aid(&aid)); continue }
+                other => {
+                    if let Err(e) = other { tracing::debug!("key event log {}: {e:#}", kel::fmt_aid(&aid)); }
+                    if floor.is_some_and(|f| f > 0) {
+                        tracing::warn!("{lname}: its key event log is not here, and the trust file's kel_sn is {}: no key signs for it until \
+                                        the log comes", floor.unwrap_or(0));
+                        out.behind.insert(lname);
+                    }
+                    continue;
+                }
             };
+            // A kill is the key's own word that it is dead, so it is from when that came here at the latest, whatever it says.
+            for e in s.eras.iter_mut() {
+                let Some(cutoff) = e.killed else { continue };
+                let seen = self.store.kel_killed_at(&aid, &e.digest).unwrap_or_default().map_or(now, |t| t.max(0) as u64);
+                e.killed = Some(cutoff.min(seen));
+            }
             if list.member_by_name(&lname).is_some_and(|m| m.aid.is_none() && !s.eras.iter().any(|e| fmt_key(&e.key.id()) == m.key)) {
                 continue; // the trust file now pins the name to a key this log never had: the pin decides
             }
-            let floor = list.member_by_name(&lname).filter(|m| m.aid.as_deref() == Some(&kel::fmt_aid(&aid))).and_then(|m| m.kel_sn);
             if floor.is_some_and(|f| s.sn < f) {
                 tracing::warn!("{}: its key event log here is at sn {}, below the trust file's kel_sn {}: no key signs for it until \
                                 the log catches up", s.name, s.sn, floor.unwrap_or(0));
@@ -302,6 +353,7 @@ impl Node {
             None => ensure!(self.accepts_aid(&aid)?, "an object of a key event log this host does not accept"),
         }
         let mut log = self.store.kel_log(&aid)?;
+        self.store.kel_tidy(&aid, &log)?;
         // Only what changes the log is kept: a copy's signatures that verify, one receipt per witness and event.
         let kept = match &o {
             Object::Event(e) => {
@@ -318,9 +370,10 @@ impl Node {
             Object::Kill(k) => {
                 let e = log.events.get(&k.digest).map(|c| &c[0]).ok_or_else(|| anyhow!("a kill for an event not held here"))?;
                 ensure!(e.sn == k.sn && k.verify(e.key()), "the kill is not signed by the key its event set");
-                let held: Vec<&kel::Kill> = log.kills.iter().filter(|h| h.digest == k.digest).collect();
-                // The lowest cutoff wins: a kill is kept only if it lowers it (at most 4 per event).
-                if held.len() >= MAX_KILLS || held.iter().any(|h| h.cutoff <= k.cutoff) { return Ok(false) }
+                // The lowest cutoff wins: a kill is kept only if it lowers it, in the place of the one before it. One dated
+                // ahead counts as of now, so another such adds nothing, and one that is not dated ahead always does.
+                let by = |h: &kel::Kill| h.cutoff.min(now.max(0) as u64);
+                if log.kills.iter().any(|h| h.digest == k.digest && by(h) <= k.cutoff) { return Ok(false) }
                 o
             }
         };
@@ -400,8 +453,8 @@ impl Node {
     }
 
     /// A rotation or recovery is kept when its log is accepted here and it follows an event held here, with valid
-    /// K (and R) signatures, a reveal that meets the commitment it answers, at most two candidates per kind after one
-    /// event, and, for a recovery, a valid vouch from a witness its predecessor names (so strangers cannot fill the
+    /// K (and R) signatures, a reveal that meets the commitment it answers, at most two rotations after one event, and, for a
+    /// recovery, a valid vouch from a witness its predecessor names (so strangers cannot fill the
     /// table). Nothing is kept that follows the losing side of a fork (nor can whoever holds a spent rotation key).
     fn check_event(&self, e: &Event, log: &kel::Log) -> Result<()> {
         let prev = log.events.get(&e.prev).map(|c| &c[0]).ok_or_else(|| anyhow!("its previous event is not here yet"))?;
@@ -423,8 +476,9 @@ impl Node {
         if log.events.contains_key(&e.digest()) {
             return Ok(()); // a copy, for the signatures it adds
         }
+        // Not so for recoveries: each has a vouch, and a witness has two, so none takes the place of another's.
         let beside = log.events.values().map(|c| &c[0]).filter(|h| h.prev == e.prev && h.kind() == e.kind()).count();
-        ensure!(beside < MAX_CANDIDATES, "already two candidates after its previous event");
+        ensure!(beside < MAX_CANDIDATES || e.kind() == kel::KIND_RECOVERY, "already two candidates after its previous event");
         // The log as far as it stands, or would past a fork with one receipted side: `e` follows it, or what waits
         // there.
         let s = log.resolve(&e.aid, currents_core::now_millis().max(0) as u64)?;
@@ -481,10 +535,9 @@ impl Node {
     /// After a change: receipts this node owes as a witness, revocations it owes as a home node, retired held keys.
     pub fn kel_duties(&self) {
         let view = self.kel_view();
-        let me = self.me();
         let now = currents_core::now_millis();
         for s in view.states.values() {
-            if s.witnesses.contains(&me) && s.status != Status::Dead {
+            if s.status != Status::Dead {
                 if let Err(e) = self.witness(s, now) {
                     tracing::warn!("{}: receipting its rotation: {e:#}", s.name);
                 }
@@ -498,19 +551,22 @@ impl Node {
     }
 
     /// A witness receipts at most one rotation per (log, sn), none where it vouched a recovery, and none while two
-    /// rotations compete (a fork: an operator decides, by vouching a recovery).
+    /// rotations compete (a fork: an operator decides, by vouching a recovery). One dated ahead waits for its time: before
+    /// that its new key would sign nothing, and the one before it no more.
     fn witness(&self, s: &State, now: i64) -> Result<()> {
         let log = self.store.kel_log(&s.aid)?;
         // Frozen by a fork with one receipted side: what follows that side is what the agent's next rotation builds on.
         let past = (s.status == Status::Frozen).then(|| log.past_fork(s)).flatten();
         let s = past.as_ref().unwrap_or(s);
         let me = self.me();
+        if !s.witnesses.contains(&me) { return Ok(()) } // those of the event that the next one follows
         let sn = s.sn + 1;
         if log.receipts.iter().any(|r| r.witness == me && r.aid == s.aid && r.sn == sn) {
             return Ok(());
         }
         let rots = log.rotations_after(s);
         let [rot] = rots.as_slice() else { return Ok(()) };
+        if i128::from(rot.ts) > i128::from(now) + i128::from(currents_core::cert::CERTIFY_SKEW_MS) { return Ok(()) }
         let r = Receipt::sign(&self.seed, kel::RECEIPT, rot, now.max(0) as u64);
         tracing::info!("{}: receipted rotation to sn {sn} as a witness", s.name);
         self.take_kel(&r.encode(), true)?;
@@ -1270,11 +1326,11 @@ mod tests {
         stripped.sigs.retain(|(r, _)| *r != ROLE_PRIOR);
         assert!(!node.take_kel(&stripped.encode(), true).unwrap());
         assert_eq!(count(), before + 1, "only the other witness's receipt (this node receipted as it took the rotation)");
-        // A thief with the current key spams kills: only kills that lower the cutoff count, at most 4.
+        // Whoever has the current key signs many kills: only those that lower the cutoff count, and one is kept.
         let k1p = KeyPair::ed25519(k1.clone());
         let t = now();
         let kept = (0..100u64).filter(|i| node.take_kel(&Kill::sign(&k1p, &rot, t + i, t - i).unwrap().encode(), true).unwrap()).count();
-        assert_eq!(kept, 4);
+        assert_eq!((kept, node.store.kel_log(&icp.aid).unwrap().kills.len()), (100, 1));
         assert!(!node.take_kel(&Kill::sign(&k1p, &rot, t + 200, t + 100).unwrap().encode(), true).unwrap());
         // The agent's rotation key still rotates: the log is not full.
         let (k2, r3) = (Seed::generate(), Seed::generate());
@@ -1369,5 +1425,192 @@ mod tests {
         let list = pod.members.read().unwrap().clone();
         let spec = pod.kel_view().hybrid_key(&k1.public());
         assert!(rec.verify(&list, spec.as_ref()).is_ok() && k1.kem_record(None).verify(&list, spec.as_ref()).is_err());
+    }
+
+    /// Whoever has the key can sign kills with any date. The first one ends the key from when it came, and the agent's own
+    /// kill is always taken where it says an earlier time.
+    #[test]
+    fn a_kill_dated_ahead_ends_the_key_now_and_keeps_no_other_out() {
+        for far in [4_070_908_800_000u64, i64::MAX as u64 + 9, u64::MAX] {
+            let (node, alice, _node_b, list, _rx) = setup();
+            let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
+            node.take_kel(&icp.encode(), true).unwrap();
+            let key = KeyPair::ed25519(alice.clone());
+            let writes = |ts: i64| node.ingest(envelope_at(&node.seed, &list, &alice, &format!("at {ts}"), currents_core::ts_from_millis(ts), "")).is_ok();
+            assert!(writes(now() as i64));
+            for i in 0..4 { let _ = node.take_kel(&Kill::sign(&key, &icp, far, far - i).unwrap().encode(), true); }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(!writes(now() as i64), "a killed key writes nothing, whatever date the kill has ({far})");
+            assert!(!writes(now() as i64 - 60_000));
+            let t = now();
+            assert!(node.take_kel(&Kill::sign(&key, &icp, t, t - 1000).unwrap().encode(), true).unwrap(), "the agent's own kill ({far})");
+            let killed = node.kel_view().of("a.alice").unwrap().eras[0].killed.unwrap();
+            assert!(killed < t, "{killed}");
+            let log = node.store.kel_log(&icp.aid).unwrap();
+            assert_eq!(log.kills.iter().map(|k| k.cutoff).collect::<Vec<_>>(), [t - 1000], "one for each key");
+        }
+    }
+
+    /// The home node revokes a killed key at once for the computers that know no logs, whatever date the kill has.
+    #[test]
+    fn a_home_node_revokes_a_key_killed_with_a_date_ahead_now() {
+        let (mac, _pod, _ops, _list) = homes();
+        let dana = Seed::generate();
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &Seed::generate(), Witnesses::default());
+        mac.take_kel(&icp.encode(), true).unwrap();
+        mac.take_kel(&Kill::sign(&KeyPair::ed25519(dana.clone()), &icp, u64::MAX, u64::MAX).unwrap().encode(), true).unwrap();
+        let at = mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap();
+        assert!((icp.ts as i64..=now() as i64).contains(&at), "{at}");
+    }
+
+    /// The same event signed again and again by its hybrid key is kept once, so a log has room for what ends that key.
+    #[test]
+    fn copies_of_an_event_signed_anew_take_no_room() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let hyb = KeyPair::new(k1.clone(), currents_core::sigs::SUITE_HYBRID).unwrap();
+        let kp = |s: &Seed| KeyPair::ed25519(s.clone());
+        let mut rot = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts: now(),
+                              payload: Payload::Rotation { reveal: kp(&r1).spec(), key: hyb.spec(), next: commitment(&kp(&r2).spec()),
+                                                           witnesses: Witnesses::default(), cosigned: true }, sigs: vec![] };
+        rot.sign(ROLE_KEY, &hyb);
+        rot.sign(ROLE_REVEAL, &kp(&r1));
+        rot.sign(ROLE_PRIOR, &kp(&alice));
+        assert!(node.take_kel(&rot.encode(), true).unwrap());
+        let count = || node.store.kel_raw(&icp.aid).unwrap().len();
+        for _ in 0..5 {
+            rot.sign(ROLE_KEY, &hyb);
+            assert!(!node.take_kel(&rot.encode(), true).unwrap());
+        }
+        assert_eq!(count(), 2);
+        // A store that an older version filled with such copies: the log goes on.
+        let mut o = 0;
+        while count() < MAX_OBJECTS_PER_AID as usize {
+            rot.sign(ROLE_KEY, &hyb);
+            node.store.kel_put(&Object::Event(rot.clone()), &rot.encode(), now() as i64).unwrap();
+            o += 1;
+        }
+        assert!(o > 3);
+        let (k2, r3) = (Seed::generate(), Seed::generate());
+        let hyb2 = KeyPair::new(k2.clone(), currents_core::sigs::SUITE_HYBRID).unwrap();
+        let mut next = Event { net: icp.net, aid: icp.aid, sn: 2, prev: rot.digest(), ts: now(),
+                               payload: Payload::Rotation { reveal: kp(&r2).spec(), key: hyb2.spec(), next: commitment(&kp(&r3).spec()),
+                                                            witnesses: Witnesses::default(), cosigned: false }, sigs: vec![] };
+        next.sign(ROLE_KEY, &hyb2);
+        next.sign(ROLE_REVEAL, &kp(&r2));
+        assert!(node.take_kel(&next.encode(), true).unwrap());
+        assert_eq!((count(), node.kel_view().of("a.alice").unwrap().sn), (3, 2));
+        assert_eq!(node.kel_view().of("a.alice").unwrap().eras[0].until.map(|(_, how)| how), Some(Ended::CosignedRotation));
+    }
+
+    /// One witness that vouches for recoveries of its own keeps nobody else's out.
+    #[test]
+    fn a_recovery_has_room_beside_those_that_another_witness_made_up() {
+        let (node, alice, node_b, _list, _rx) = setup();
+        let others: Vec<Seed> = (0..3).map(|_| Seed::generate()).collect();
+        let w = Witnesses::new([node.seed.public(), node_b.public()].into_iter().chain(others.iter().map(|s| s.public())).collect()).unwrap();
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), w.clone());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let recovery = |key: &Seed| {
+            let ts = now();
+            let mut e = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts,
+                                payload: Payload::Recovery { key: KeyPair::ed25519(key.clone()).spec(), next: [1; 32], witnesses: w.clone(),
+                                                             eff: ts + kel::RECOVERY_WAIT_MS }, sigs: vec![] };
+            e.sign(ROLE_KEY, &KeyPair::ed25519(key.clone()));
+            e
+        };
+        for _ in 0..2 {
+            let made_up = recovery(&Seed::generate());
+            node.take_kel(&Receipt::sign(&node_b, kel::VOUCH, &made_up, now()).encode(), true).unwrap();
+            assert!(node.take_kel(&made_up.encode(), true).unwrap());
+        }
+        let third = recovery(&Seed::generate());
+        assert!(node.take_kel(&Receipt::sign(&node_b, kel::VOUCH, &third, now()).encode(), true).is_err(), "two of each witness");
+        assert!(node.take_kel(&third.encode(), true).is_err(), "and none without a vouch");
+        let k2 = Seed::generate();
+        let real = recovery(&k2);
+        node.kel_vouch(&real.encode()).unwrap();
+        for s in &others { node.take_kel(&Receipt::sign(s, kel::VOUCH, &real, now()).encode(), true).unwrap(); }
+        let Payload::Recovery { eff, .. } = real.payload else { unreachable!() };
+        let s = node.store.kel_log(&icp.aid).unwrap().resolve(&icp.aid, eff).unwrap();
+        assert_eq!((s.sn, s.status, s.key.id()), (1, Status::Live, k2.public()));
+    }
+
+    /// The trust file says that the name's log is further than its first key: without that log here the key signs nothing.
+    #[test]
+    fn a_pin_with_a_later_step_of_its_log_takes_no_key_until_the_log_is_here() {
+        let (node, alice, _node_b, list, _rx) = setup();
+        let me = node.seed.public();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
+        let pin = |sn: Option<u32>| {
+            let mut l = list.clone();
+            (l.members[0].aid, l.members[0].kel_sn) = (Some(kel::fmt_aid(&icp.aid)), sn);
+            *node.members.write().unwrap() = l;
+            node.refresh();
+        };
+        let mail = |by: &Seed| envelope_at(&node.seed, &list, by, "hello", currents_core::now_ts(), "");
+        for sn in [None, Some(0)] {
+            pin(sn);
+            node.verify(&agent_token(&alice, &me)).unwrap();
+            assert!(node.ingest(mail(&alice)).unwrap().is_some());
+        }
+        pin(Some(1));
+        assert!(node.verify(&agent_token(&alice, &me)).is_err() && node.ingest(mail(&alice)).is_err());
+        node.take_kel(&icp.encode(), true).unwrap();
+        assert!(node.verify(&agent_token(&alice, &me)).is_err() && node.ingest(mail(&alice)).is_err());
+        hold(&node, "a.alice", &k1);
+        node.take_kel(&rotate(&icp, Some(&alice), &r1, &k1, &r2, Witnesses::default(), now()).encode(), true).unwrap();
+        node.verify(&agent_token(&k1, &me)).unwrap();
+        assert!(node.ingest(mail(&k1)).unwrap().is_some());
+    }
+
+    /// Past a fork the witnesses of the agent's own branch confirm its next rotation, also when it changed them there.
+    #[test]
+    fn past_a_fork_the_witnesses_of_the_agents_branch_confirm_what_follows() {
+        for new in [true, false] {
+            let (node, alice, node_b, _list, _rx) = setup();
+            let me = node.seed.public();
+            let (before, after) = if new { (node_b.public(), me) } else { (me, node_b.public()) };
+            let (before, after) = (Witnesses::new(vec![before]).unwrap(), Witnesses::new(vec![after]).unwrap());
+            let (r1, k1, r2, k2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+            let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, before.clone());
+            node.take_kel(&icp.encode(), true).unwrap();
+            let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, after.clone(), now());
+            node.take_kel(&rot.encode(), true).unwrap();
+            if new { node.take_kel(&Receipt::sign(&node_b, kel::RECEIPT, &rot, now()).encode(), true).unwrap(); }
+            assert_eq!(node.kel_view().of("a.alice").unwrap().sn, 1);
+            node.take_kel(&rotate(&icp, None, &r1, &Seed::generate(), &r2, before.clone(), now()).encode(), true).unwrap();
+            assert_eq!(node.kel_view().of("a.alice").unwrap().status, Status::Frozen);
+            let rot2 = rotate(&rot, Some(&k1), &r2, &k2, &Seed::generate(), after.clone(), now());
+            node.take_kel(&rot2.encode(), true).unwrap();
+            if !new {
+                node.witness(&node.kel_view().of("a.alice").unwrap().clone(), now() as i64).expect("nothing to do for one that is no witness there");
+                continue;
+            }
+            let s = node.kel_view().of("a.alice").unwrap().clone();
+            assert_eq!((s.sn, s.status, s.key.id()), (2, Status::Live, k2.public()));
+        }
+    }
+
+    /// A witness confirms a rotation once its time has come: until then the key before it goes on.
+    #[test]
+    fn a_witness_waits_for_the_time_of_a_rotation() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let me = node.seed.public();
+        let w = Witnesses::new(vec![me]).unwrap();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, w.clone());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, w.clone(), now() + 3_600_000);
+        node.take_kel(&rot.encode(), true).unwrap();
+        assert_eq!(node.kel_view().of("a.alice").unwrap().sn, 0);
+        node.verify(&agent_token(&alice, &me)).unwrap();
+        node.witness(&node.kel_view().of("a.alice").unwrap().clone(), now() as i64 + 3_600_000).unwrap();
+        assert_eq!(node.kel_view().of("a.alice").unwrap().sn, 1);
     }
 }

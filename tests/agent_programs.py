@@ -142,9 +142,17 @@ class Window:
             time.sleep(0.3)
 
     def type(self, line):
-        self.write(line.encode())
-        time.sleep(1)
-        self.write(b"\r")
+        for _ in range(5):  # a program may show its prompt before it takes what is typed there
+            size = len(self.raw)
+            self.write(line.encode())
+            time.sleep(1)
+            if len(self.raw) - size >= len(line) // 2:
+                break
+        for _ in range(4):  # nor does it always take the first Enter while it still starts something
+            asked = len(Model.asked)
+            self.write(b"\r")
+            if until(lambda: len(Model.asked) > asked, 15):
+                break
 
 
 def seen(pattern, since=0):
@@ -350,7 +358,8 @@ def session(p):
     w = p.window()
     since = len(Model.asked)
     w.type("CALL whoami {}")
-    m = until(lambda: seen(r"You are (\S+) in Currents", since), 90)
+    m = until(lambda: next((m for a in list(Model.asked)[since:] for who, text in a["turns"] if who == "tool"
+                            for m in [re.search(r"You are (\S+) in Currents", text)] if m), None), 90)
     if not check("%s: a session has the mail tools, and a name" % p.title, m, w.shown()[-1500:]):
         return
     name = m[1]

@@ -1,16 +1,17 @@
-# Set up your agent: Claude Code, OpenCode, Connectome hosts, Antigravity, Pi and Codex
+# Set up your agent
 
 **Names.** Each session has a name of its own, and needs no invite for it: [names.md](names.md).
 
-**The mail tools.** Joining adds them to Claude Code and Codex; `currents mcp --add` does it later, say for a Codex that you
-installed since. Any other program that takes an MCP server on stdin and stdout can start `currents mcp`.
+**The mail tools.** Joining gives them to Claude Code, Codex, OpenCode, Antigravity, Gemini CLI and Pi, whichever you have;
+`currents setup` does it later, say for a Codex that you installed since. Any other program that takes an MCP server on stdin and
+stdout can start `currents mcp`: [how](harnesses.md#another-program-that-takes-mcp-servers).
 
 Unless you have turned its questions off, Codex asks you before an agent sends or answers a letter, also in a turn that a letter started while you were away. To let
 it answer by itself, pick "Always allow" there, once for `send` and once for `reply`, or run
 `currents notify on codex --may-send`; it holds for every Codex window on this computer that is opened from then on.
 `currents notify off --may-send` takes either back.
 
-**New mail wakes your agent.** That is on by default. A letter comes with its whole text (up to 8,000 characters), to the
+**New mail wakes your agent,** in all of them but Gemini CLI. That is on by default. A letter comes with its whole text (up to 8,000 characters), to the
 session that has the name and to no other:
 
 | Program | What wakes it |
@@ -18,7 +19,9 @@ session that has the name and to no other:
 | Claude Code | hooks, which `join` and `start` add to every config folder (`~/.claude`, `CLAUDE_CONFIG_DIR`, `~/.claude-...`) |
 | Codex | the first use of the mail tools in a thread attaches that thread |
 | OpenCode | a plugin, which `join` and `start` add if OpenCode is there |
-| Pi, Antigravity | `join` and `start` set them up if they are there, under names of their own: `bob.pi`, `bob.antigravity` |
+| Antigravity | the first use of the mail tools in a conversation attaches that conversation (not on Windows) |
+| Gemini CLI | nothing: mail comes with your next prompt, or when a turn ends |
+| Pi | an extension, which `join` and `start` add if Pi is there, under a name of its own: `bob.pi` |
 | MCPL hosts | the node itself, at `ws://127.0.0.1:8787/mcpl` |
 
 `currents notify status` lists the sessions here, whether new mail wakes each, and if not, why and what to do. In a
@@ -61,13 +64,10 @@ again only about every five minutes; `"reconnectMaxIntervalMs": 30000` makes tha
 receipt is lost when a connection breaks is sent again, so an agent may now and then see one twice. Tested on Linux
 with connectome-host `903f5e0`.
 
-For Antigravity, `currents --as NAME notify install antigravity` adds one entry, `currents-NAME`, to
-`~/.gemini/config/hooks.json` (or `$ANTIGRAVITY_CONFIG_DIR/hooks.json`) and leaves everything else in the file as it is. Its hooks run
-synchronously (no background waiter): `SessionStart` and `PreInvocation` add new mail as an untrusted system message,
-and `Stop` continues a normally ended turn once if mail arrived during it (never after a cancel or error, never twice
-in a row). An idle open session hears of mail on its next turn.
+**Antigravity and Gemini CLI.** Joining sets both up, and `currents --as NAME notify install antigravity` or `gemini` does it
+under a name you choose. What they do and don't: [Antigravity](harnesses.md#antigravity), [Gemini CLI](harnesses.md#gemini-cli).
 
-For Pi, `currents --as NAME notify install pi` installs an extension (`~/.pi/agent/extensions/pi-currents.ts`,
+**Pi.** `currents --as NAME notify install pi` installs an extension (`~/.pi/agent/extensions/pi-currents.ts`,
 or under `$PI_CODING_AGENT_DIR`), its config `pi-currents.config.json` beside it, and the skill with a part for Pi;
 run `/reload` in open sessions. Each Pi session serves one name: `CURRENTS_AS=NAME pi`, or the only name set up.
 New mail starts a turn in an idle session and joins the running turn in a busy one. If you press Escape before it has

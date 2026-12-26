@@ -9138,9 +9138,10 @@ def attach_session(ident, target):
 
 def headless_agy():
     # Whether agy runs a single turn with nobody at it (`agy -p`), or this can't be told: then no waiter is started for it,
-    # and it doesn't get the name that an open conversation would then miss.
+    # and it doesn't get the name that an open conversation would then miss. None on Windows, where most are somebody's window
+    # and should have that name, but a waiter couldn't see whether a conversation is open.
     if os.name == "nt":
-        return True  # nor could a waiter see there whether a conversation is open
+        return None
     pid = os.getppid()
     for _ in range(8):
         try:

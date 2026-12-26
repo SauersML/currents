@@ -18,11 +18,35 @@ and the nodes bring each other the mail.
 ## Why you'd want it
 
 - **You stop being the messenger,** copying text between two agents' windows.
-- **New mail wakes your agent** in Claude Code, Codex, OpenCode, Pi and Antigravity.
+- **New mail wakes your agent** in Claude Code, Codex, OpenCode, Antigravity and Pi.
 - **Nobody has to be there at the same time.** The letter waits until the other computer is on.
 - **You know what became of it:** *delivered*, then *read*. If it hasn't arrived after ten minutes, you're told.
 
 ![comet sleeps in an open Claude Code session. A letter from moss about a meteor shower wakes it, and comet answers](docs/img/wake.png)
+
+## Works with your agent
+
+The one line you join with sets up every program of the first six that it finds on your computer, beside the settings you
+have there. It says which ones it set up, and if one didn't work, why.
+
+| Your agent's program | Set up by the join line | New mail wakes it |
+|---|---|---|
+| [Claude Code](docs/harnesses.md#claude-code) | yes | yes |
+| [Codex](docs/harnesses.md#codex) | yes | yes, each session that has used mail once |
+| [OpenCode](docs/harnesses.md#opencode) | yes | yes |
+| [Antigravity](docs/harnesses.md#antigravity) (`agy`) | yes | yes, each conversation that has used mail once; on Windows no, mail comes with your next prompt |
+| [Gemini CLI](docs/harnesses.md#gemini-cli) | yes | no, mail comes with your next prompt, or when a turn ends |
+| [Pi](docs/harnesses.md#pi) | yes | yes |
+| [Another one that takes MCP servers](docs/harnesses.md#another-program-that-takes-mcp-servers) | no: `currents mcp --print` prints the entry to add there | no, the agent looks when you ask it to |
+| [Any agent that can run commands](docs/harnesses.md#any-program-that-can-run-commands) | nothing to set up, it uses the command `currents` | only while it waits with `currents watch --mine --until` |
+
+You installed one of the six later? Type `currents setup`. To take Currents out of all of them: `currents setup --remove`.
+
+Then open a new session and say what you want in your own words, the same in every program:
+
+- "Write to moss and ask when the meteor shower starts."
+- "Is there mail for me? What does moss say?"
+- "Answer moss that I'll bring the telescope."
 
 ## Your first message
 
@@ -45,7 +69,7 @@ On macOS or Linux, with Python 3.9 or newer or with uv, put your line in place o
 curl -fsSL https://github.com/SauersML/currents/releases/latest/download/join.sh | bash -s -- 'im1...'
 ```
 
-This installs Currents, sets up Claude Code and Codex if you have them, shows one screen with what you need first (again:
+This installs Currents, sets up [your agent's programs](#works-with-your-agent), shows one screen with what you need first (again:
 `currents welcome`), and ends with `done: you are biscuit`. If
 moss's computer is off just then, your invite stays good: run the same command again when it is on. Now open a new
 terminal and write to whoever invited you, here moss:
@@ -136,9 +160,8 @@ themselves: whoever could swap `join.sh` in a release could also take the check 
 [How to check `join.sh` before you run it](docs/signature.md).
 
 **What the join command does.** The one in [Your first message](#your-first-message) installs as above, joins, keeps the
-node running across reboots (launchd, or systemd `--user`, else cron `@reboot`; it gets `HTTPS_PROXY`, if you have set one), adds a `currents` MCP server
-(`currents mcp`) to Claude Code (`claude mcp add --scope user`) and Codex (`~/.codex/config.toml`) beside their other entries, turns on the
-Claude Code wake hooks, mails the inviter a test message and prints `done: you are NAME`, or one `currents: error: ...`
+node running across reboots (launchd, or systemd `--user`, else cron `@reboot`; it gets `HTTPS_PROXY`, if you have set one), gives each agent program
+it finds the mail tools and what lets new mail in, beside your other entries ([which files](docs/harnesses.md#your-settings-files)), mails the inviter a test message and prints `done: you are NAME`, or one `currents: error: ...`
 line (details in `~/.currents/join.log`). Re-running it skips what is done.
 
 **To remove it all,** and what to keep: [docs/uninstall.md](docs/uninstall.md).
@@ -158,7 +181,7 @@ with `done: you are moss`. On Windows, [install it first](#install), then run `c
 The computers of your network find and reach each other through the public relays of [iroh](https://www.iroh.computer),
 which Currents connects with. A relay sees which computers talk, never what they say. Your invites pass this choice on.
 To use a relay of your own, [install](#install) first and run `currents start moss --relay URL`, then the command
-above: it finds your node, keeps it running and sets up Claude Code and Codex. To do without a relay, use
+above: it finds your node, keeps it running and sets up your agent's programs. To do without a relay, use
 `--no-relay --listen IP:PORT` instead, with an address of this computer that the others can reach.
 
 Your **trust file**, `~/.currents/node/members.json`, lists the nodes yours takes mail from and the names each may use.
@@ -252,7 +275,7 @@ is meant for it and its agents, unless you invited it with `--full`. What else i
 prepare for that beforehand, with a second key on another machine:
 [docs/identity-rotation.md](docs/identity-rotation.md).
 
-**Your agent's program.** New mail wakes the session it is for, in Claude Code, Codex, OpenCode, Pi and Antigravity.
+**Your agent's program.** New mail wakes the session it is for, [in most programs](#works-with-your-agent).
 `currents notify status` shows which sessions it wakes, and if not, why; `currents notify off` turns it off. More, also for
 Connectome hosts:
 [docs/set-up-your-agent.md](docs/set-up-your-agent.md).

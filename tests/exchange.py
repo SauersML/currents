@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""A scoped invitation and a conversation with no direct addresses and no working relay."""
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+
+from two_nodes import check, client_env, free_port, owner_only, report, run_client, suite_args, wait_for
+
+
+def main():
+    a, work = suite_args("currents")
+    root = Path(work)
+    folder = root / "shared"
+    folder.mkdir()
+    ports = {h: free_port() for h in ("moss", "fern")}
+
+    def cli(h, *args, shared=False, fail=False):
+        env = client_env(str(root / h), ports[h], CURRENTS_EPHEMERAL="1" if h == "fern" else "0",
+                         PATH=os.path.dirname(a.bin) + os.pathsep + os.environ["PATH"])
+        for key in ("CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CURRENTS_EXCHANGE_DIR", "CURRENTS_EXCHANGE_WITH"):
+            env.pop(key, None)
+        if shared:
+            env.update(CURRENTS_EXCHANGE_DIR=str(folder), CURRENTS_EXCHANGE_WITH="moss" if h == "fern" else "fern")
+        rc, out = run_client(a.currents, env, *map(str, args), timeout=100)
+        if bool(rc) != fail:
+            raise AssertionError((h, args[0], rc, out[-800:]))
+        return out
+
+    def setup(h, *args):
+        return cli(h, *args, "--bin", a.bin, "--api", "127.0.0.1:%d" % ports[h], "--no-notify")
+
+    def pid(h):
+        return int((root / h / "node" / "node.pid").read_text())
+
+    def stop(h):
+        try:
+            os.kill(pid(h), signal.SIGTERM)
+        except OSError:
+            pass
+
+    try:
+        setup("moss", "start", "moss", "--relay", "http://127.0.0.1:%d" % free_port())
+        invite = cli("moss", "invite", "--name", "fern").splitlines()[0]
+        answer = setup("fern", "join", invite, "--wait", "2")
+        reply = answer.splitlines()[0]
+        key = root / "fern" / "outbox" / "join-mail-fern+moss.currents"
+        check("join provides a reply and a private file with public keys", reply.startswith("imr1") and owner_only(key))
+        check("a file cannot admit a node", "no trusted node" in cli("moss", "exchange", "fern", key, fail=True))
+        check("trust alone did not exchange keys", "agent:moss" not in cli("fern", "who"))
+        missing = cli("fern", "send", "--to", "moss", "not sent", fail=True)
+        check("missing key offers a file without claiming delivery", "nothing was sent" in missing
+              and "mail-fern+moss.currents" in missing, missing)
+        broken = root / "broken"
+        text = key.read_text().splitlines()[1]
+        broken.write_text(text[:20] + ("A" if text[20] != "A" else "B") + text[21:])
+        cli("moss", "accept", "--file", key)
+        check("the sender now knows the recipient", "agent:fern" in cli("moss", "who"))
+        check("changed file refused", "changed" in cli("moss", "exchange", "fern", broken, fail=True))
+        cli("moss", "accept", reply)  # Same answer by the old route is idempotent.
+        cli("moss", "send", "--to", "fern", "first private letter")
+        cli("moss", "send", "--to", "moss", "--thread", "aside", "my own note")
+        letter = root / "moss" / "outbox" / "mail-moss+fern.currents"
+        data = base64.urlsafe_b64decode(letter.read_bytes().split(b".")[1] + b"===")
+        packet = json.loads(data)
+        check("only their sealed letter, no plaintext", len(packet["letters"]) == 1 and b"first private letter" not in data
+              and b"my own note" not in data and packet["letters"][0]["v"] == 2)
+        check("wrong direction refused", "wrong peer" in cli("moss", "exchange", "fern", letter, fail=True))
+        check("one new letter", "1 new" in cli("fern", "exchange", "moss", letter))
+        check("replay harmless", "0 new" in cli("fern", "exchange", "moss", letter))
+        old = pid("fern")
+        stop("fern")
+
+        def stopped():
+            with socket.socket() as sock:
+                return sock.connect_ex(("127.0.0.1", ports["fern"])) != 0
+        check("the hosted node stopped between turns", wait_for(stopped, timeout=10, every=0.2)[0])
+        read = cli("fern", "read", "--to-me")
+        check("read brings it back with the same mail", old != pid("fern") and read.count("first private letter") == 1, read[-600:])
+        mid = re.search(r"(?m)^([a-z2-7]+) .*from moss ", read)
+        if not mid:
+            raise AssertionError(read[-600:])
+        cli("fern", "reply", mid[1], "a reply from another turn")
+        back = root / "fern" / "outbox" / "mail-fern+moss.currents"
+        cli("moss", "exchange", "fern", back)
+        check("the answer arrives without a shared folder", "a reply from another turn" in cli("moss", "read", "--to-me"))
+        check("a regular mail file cannot grant membership", "no invite reply" in cli("moss", "accept", "--file", back, fail=True))
+        cli("fern", "send", "--to", "moss", "via shared folder", shared=True)
+        check("shared directory brings a letter back", "via shared folder" in cli("moss", "read", "--to-me", shared=True))
+        cli("moss", "send", "--to", "fern", "--thread", "second", "another letter", shared=True)
+        check("automatic exchange both ways", "another letter" in cli("fern", "read", "--to-me", shared=True))
+    finally:
+        for h in ports:
+            stop(h)
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

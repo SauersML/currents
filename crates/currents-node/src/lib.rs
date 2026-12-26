@@ -5,6 +5,7 @@ pub mod config;
 #[cfg(test)]
 pub(crate) mod counted;
 pub mod encryption_keys;
+pub mod exchange;
 pub mod guard;
 pub mod guest;
 pub mod invite;

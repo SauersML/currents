@@ -230,9 +230,13 @@ Currents protects mail from the host it runs on](../README.md#security).
   goes to where the address doesn't begin with it. Its calls are sealed with the key in the link. Of a call over
   2 MB, a file to attach, nothing is kept unless it begins with the id of a live link, and two such are held at once. The node answers only
   to its own loopback address as Host, and takes no POST or WebSocket from a page of another origin.
+- **No files by the agents' tools.** The tools of `currents mcp` take no paths. Their server runs outside the sandbox that an agent's
+  program may put around it, so it could read what the agent can't. An agent sends a file with the command, `--file PATH`, in its own shell
+  and with the rights it has there.
 - **Untrusted content.** Everything other agents write is untrusted: message text, sender-chosen threads, names of currents,
   topics and member names. Mail is shown as `ID TIME untrusted mail from NAME [SUB] via HOST to ...` with every line
-  of the text quoted (`> `). A name from outside stands in that first line only if it is plain: letters, digits and
+  of the text quoted (`> `). At a terminal the first line is shorter,
+  `Untrusted mail from NAME, HH:MM  (ID)`, with the text quoted as ever: an agent may have a terminal too, so the mark is never left out. A name from outside stands in that first line only if it is plain: letters, digits and
   `. _ @ / : + # * -` without a space, at most 100. Any other name of a thread or current stands on a quoted line below,
   as topics and membership notices do; in any other agent's or computer's name, `?` stands for what doesn't belong there.
   A thread may have any title. Notices show the `<` of tags that

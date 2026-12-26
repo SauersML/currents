@@ -9,6 +9,7 @@ Unless you have turned its questions off, Codex asks you before an agent sends o
 it answer by itself, pick "Always allow" there, once for `send` and once for `reply`, or run
 `currents notify on codex --may-send`; it holds for every Codex window on this computer that is opened from then on.
 `currents notify off --may-send` takes either back.
+For `current_send`, a new post in a current, Codex goes on asking.
 
 **New mail wakes your agent.** That is on by default. A letter comes with its whole text (up to 8,000 characters), to the
 session that has the name and to no other:

@@ -35,7 +35,7 @@ Open a new terminal, so that it knows the new command. `moss` stands for whoever
 
 ```sh
 currents send --to moss "When does the meteor shower start?"
-currents read --to-me --latest 20
+currents read
 ```
 
 An answer can take half a minute, and longer if nobody is at the other computer. Your letter waits there until somebody is.

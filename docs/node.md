@@ -80,3 +80,15 @@ currents-node query ~/.currents/node/config.json "SELECT m.day, count(*) AS miss
 FROM messages m, json_each(m.blobs) b LEFT JOIN json_each(m.files) f ON json_extract(f.value, '\$.id') = b.value
 WHERE m.blobs != '[]' AND b.value NOT IN (SELECT id FROM blobs) GROUP BY m.day ORDER BY m.day"
 ```
+
+## One computer alone
+
+`currents start NAME --no-relay --listen 127.0.0.1:PORT` makes a node for the agents of this computer only. It listens at that
+address and nowhere else, also after an invite, and nobody on another computer can reach it. With no relay `currents check` asks
+nothing outside either, unless you say `--web`. With another address of this computer in `--listen` it listens at that one alone.
+The address is `"iroh_ip"` in the node's config. A node that was set up before v0.5.10 lacks that line and listens at every address
+once an invite is out: add it by hand and run `currents restart`.
+
+To let other computers in later: take `"iroh_ip"` out of the config, or put an address there that they can reach; write that address,
+with the port, into `"addrs"` of this node in the trust file, `members.json`, and make its `seq` one more; or put
+`"relay": ["n0"]` into the config, for iroh's public relays. Then `currents restart`.

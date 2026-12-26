@@ -3280,6 +3280,17 @@ def listen_port(a):
     return port, addrs
 
 
+def own_address(listen):
+    # The IPv4 address in LISTEN, IP:PORT, if this computer has it itself: behind a router it is the router's.
+    ip = listen.rpartition(":")[0]
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((ip, 0))
+        return ip
+    except OSError:
+        return None
+
+
 def first_run(config, inv, a):
     # A fresh host: node key, trust file (this node only, for the invited names) and config, then start the node.
     folder = os.path.dirname(config)
@@ -3296,6 +3307,10 @@ def first_run(config, inv, a):
            "identities_dir": os.path.join(DIR, "identities")}  # the node signs posts with these keys
     if system_proxy():
         cfg["proxy"] = system_proxy()
+    # Without a relay the others come to the address in --listen or not at all: so the node listens there and nowhere else.
+    only = own_address(a.listen) if a.listen and not inv["relay"] else None
+    if only:
+        cfg["iroh_ip"] = only
     # Whatever is here without a config is of a try that was cut off. The config comes last and whole, so with it all is there;
     # the 0 says that no program was started yet. Owner-only whatever the umask: the node refuses files others can write.
     set_aside(config)
@@ -3445,6 +3460,23 @@ def invited_names(names, exact):
     return ",".join(n.strip()[:-1] if n.strip().endswith(".") else n.strip() for n in names.split(","))
 
 
+def relays_of(cfg, trust):
+    # The relays a node uses: those in its config CFG and those in its trust file TRUST.
+    with open(trust, encoding="utf-8") as f:
+        return list(cfg.get("relay") or []) + list(json.load(f).get("relays") or [])
+
+
+def said_of_reach(config):
+    # For who invites from a node that listens on this computer alone.
+    try:
+        _, cfg, _, trust = node_config(config)
+        alone = ipaddress.ip_address(cfg.get("iroh_ip") or "0.0.0.0").is_loopback and not relays_of(cfg, trust)
+    except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    return ("currents: Nobody on another computer can use this invite: your node listens at %s alone, which is this computer, and uses no "
+            "relay. How to change that: https://github.com/SauersML/currents/blob/main/docs/node.md#one-computer-alone\n" % cfg["iroh_ip"]) if alone else ""
+
+
 def said_of_sessions(out):
     # Whom an invite lets in beside the names it is for.
     alone = out.get("alone") or []
@@ -3533,6 +3565,7 @@ def cmd_invite(a):
     if out.get("full") is False:  # an invited node fetches its mail at each sync
         sys.stderr.write("currents: their computer gets only the mail between %s and the agents here (--full: everything). "
                          "It can take half a minute to arrive\n" % a.name)
+    sys.stderr.write(said_of_reach(a.config))
 
 
 def invited_into(ident, a):
@@ -3627,7 +3660,8 @@ def invite_each(a):
     if a.full and len(left) < len(names):
         sys.stderr.write(FULL_TRUST % "NAME")
     sys.stderr.write("currents: whoever uses a line first has that name, so send each person only their own row. Leave this computer "
-                     "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n")
+                     "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n"
+                     + said_of_reach(a.config))
     if left:
         raise Fail("%d of %d names left out, for the reasons above" % (len(left), len(names)))
 

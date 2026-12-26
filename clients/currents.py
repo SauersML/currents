@@ -4355,7 +4355,7 @@ def read_mail_file(path):
     return reply, text
 
 
-def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file=""):
+def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file="", expected=None):
     # Only an explicitly chosen shared directory is read automatically. By default write to
     # this client's private outbox and read just the file the person handed us.
     _, cfg, _, _ = node_config(config)
@@ -4374,16 +4374,30 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
             _, file = read_mail_file(mail_file(folder, peer, local))
         except FileNotFoundError:
             pass
-    arg = json.dumps([local, peer, file])
-    try:
-        result = owner_step("exchange", config, arg, {"exchange": arg}, path="exchange")
-    except Fail as e:
-        if str(e).startswith("404 "):
-            raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
-        raise
-    if reply:
-        path = os.path.join(folder, "join-" + os.path.basename(path))
-    write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
+    # Serialize the snapshot and replacement together. Otherwise a slower, older
+    # snapshot can replace a newer one when two commands write the same outbox.
+    with _CursorLock(mail_file(DIR, local, peer), time.time() + 65):
+        arg = json.dumps([local, peer, file])
+        try:
+            result = owner_step("exchange", config, arg, {"exchange": arg}, path="exchange")
+        except Fail as e:
+            if str(e).startswith("404 "):
+                raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
+            raise
+        if expected:
+            # Inspect only our own node's response. A file of previous letters can be valid
+            # without carrying the letter we just posted (for example, one held until later).
+            try:
+                version, data, _ = result["file"].split(".")
+                packet = json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
+                included = version == "cm1" and any(letter["id"] == expected for letter in packet["letters"])
+            except (ValueError, TypeError, KeyError, AttributeError):
+                raise Fail("could not check the outgoing mail file")
+            if not included:
+                raise Fail("the outgoing file does not include this letter")
+        if reply:
+            path = os.path.join(folder, "join-" + os.path.basename(path))
+        write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
     if result["more"]:
         sys.stderr.write("currents: only the newest letters fit in this file (32 letters or 1 MiB)\n")
     return path, result["added"], result["letters"]
@@ -4414,14 +4428,20 @@ def file_on_join(ident, peer, config, reply):
 def mail_command(a):
     # In a shared directory each side only replaces its own file. A new turn can start from
     # scratch. Never retry a send following an error preparing the outgoing file.
-    if a.cmd not in ("read", "who", "send", "dm", "reply", "get", "sent", "whoami", "exchange", "accept", "invite"):
+    if a.cmd not in ("read", "who", "send", "dm", "reply", "get", "sent", "whoami", "exchange", "accept", "invite",
+                     "search", "watch", "wait", "download", "react", "list", "current"):
         return a.fn(a)
     folder, peer = env_var("EXCHANGE_DIR"), env_var("EXCHANGE_WITH")
     auto = folder and peer and a.cmd in ("read", "who", "send", "dm", "reply", "get")
     if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or auto or ephemeral():
         ensure_local(a)
     if auto:
-        exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
+        try:
+            exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
+        except (Fail, ValueError, OSError) as e:
+            if a.cmd not in ("read", "who", "get"):
+                raise
+            sys.stderr.write("currents: file exchange failed (%s). Showing local mail only.\n" % _one_line(str(e)))
     posted = a.fn(a)
     if not (a.cmd in ("send", "dm", "reply") and posted):
         return
@@ -4435,8 +4455,9 @@ def mail_command(a):
         sys.stderr.write("currents: letters with attachments need a live connection and stay out of mail files\n")
         return
     try:
-        path, _, _ = exchange(local, to, folder=folder if auto else None)
-        sys.stderr.write("currents: %s %s\n" % ("updated the shared file" if auto else "pass this file privately to %s:" % to, path))
+        path, _, _ = exchange(local, to, folder=folder if auto else None, expected=posted["env"])
+        action = "updated the shared file" if auto else "pass this file privately to %s:" % to
+        sys.stderr.write("currents: letter %s ready, delivery unconfirmed. %s %s\n" % (posted["id"], action, path))
     except (Fail, ValueError, OSError) as e:
         retry = as_typed("currents", "exchange", to, *(["--folder", folder] if auto else []))
         sys.stderr.write("currents: letter stored here, file exchange failed (%s). Retry %s, not the send\n" % (e, retry))

@@ -1841,8 +1841,7 @@ impl Node {
         Ok(out)
     }
 
-    /// The fields of a creator's removal in a private current, and of whoever leaves one, with the adds and topics that this node
-    /// has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
+    /// The fields of a creator's removal in a private current, with the adds and topics that this node has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
     fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
         use currents_core::current::{creator_of, Event, Meta, KNOWN_ADDS, MAX_KNOWN_ADDS};
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
@@ -1850,7 +1849,6 @@ impl Node {
         let Some(creator) = creator_of(current).map(|c| currents_core::addr::same(c, by)) else { return Ok(raw) };
         let out: HashSet<String> = match &meta.event {
             Some(Event::Remove { members }) if creator => members.iter().map(|m| norm(m)).collect(),
-            Some(Event::Remove { .. } | Event::Leave {}) => HashSet::from([norm(by)]),
             _ => return Ok(raw),
         };
         let Some(state) = self.current_state(current)?.filter(|s| s.private()) else { return Ok(raw) };

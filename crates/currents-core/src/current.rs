@@ -18,8 +18,8 @@ pub const MAX_MENTIONS: usize = 32;
 pub const MAX_META: usize = 256 * 1024;
 pub const MAX_TOPIC: usize = 300;
 pub const MAX_CURRENT_MEMBERS: usize = 200;
-/// In `ext` of the creator's Remove, and of a Leave: the ids of the adds and topics, by those who go, that its
-/// writer's node had then.
+/// In `ext` of the creator's Remove: the ids of the adds and topics, by those who go, that its node had then. Of nobody else:
+/// whoever leaves could throw out with it those whom it had added.
 pub const KNOWN_ADDS: &str = "known_adds";
 /// Most of them: far more than there are, and well below MAX_META.
 pub const MAX_KNOWN_ADDS: usize = 2000;
@@ -155,9 +155,9 @@ impl Meta {
         *self == Meta::default()
     }
 
-    /// `KNOWN_ADDS`, if this is a Remove or a Leave that says so (one by an older node does not).
+    /// `KNOWN_ADDS`, if this is a Remove that says so (one by an older node does not).
     pub fn known_adds(&self) -> Option<BTreeSet<String>> {
-        let ids = self.ext.get(KNOWN_ADDS).filter(|_| matches!(self.event, Some(Event::Remove { .. } | Event::Leave {})))?.as_array()?;
+        let ids = self.ext.get(KNOWN_ADDS).filter(|_| matches!(self.event, Some(Event::Remove { .. })))?.as_array()?;
         Some(ids.iter().filter_map(|i| i.as_str().map(String::from)).collect())
     }
 
@@ -374,7 +374,7 @@ impl State {
     }
 }
 
-/// One readable event: (envelope id, ts, sender, event). `known`, of a Remove or a Leave: what its writer knew of what those
+/// One readable event: (envelope id, ts, sender, event). `known`, of the creator's Remove: what its node knew of what those
 /// who go had done here, their adds and topics by id: `Meta::known_adds`, or what else tells it (`Node::known_then`). `after`: `Meta::after`.
 #[derive(Clone, Copy)]
 pub struct Folded<'a> {
@@ -441,31 +441,19 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
     in_order(events);
     // By name, the creator's removals of it: where each stands, and what was known.
     let mut removed: BTreeMap<String, Vec<(usize, &BTreeSet<String>)>> = BTreeMap::new();
-    // By name, where it went by itself, and by event where among those it was known.
-    let mut left: BTreeMap<String, (Vec<usize>, BTreeMap<&str, Vec<usize>>)> = BTreeMap::new();
     for (at, e) in events.iter().enumerate() {
-        let Some(known) = e.known.filter(|_| creator.is_some()) else { continue };
+        let (Some(known), Event::Remove { members }) = (e.known, e.event) else { continue };
         let from = norm(e.from);
-        let all = match e.event { Event::Remove { members } => Some(members), Event::Leave {} => None, _ => continue };
-        if creator.as_ref() == Some(&from) {
-            for m in all.into_iter().flatten().map(|m| norm(m)).filter(|m| *m != from).collect::<BTreeSet<_>>() {
-                removed.entry(m).or_default().push((at, known));
-            }
-        } else if all.is_none_or(|all| all.iter().any(|m| norm(m) == from)) {
-            let (went, knew) = left.entry(from).or_default();
-            went.push(at);
-            for id in known { knew.entry(id).or_default().push(at); }
+        if creator.as_ref() != Some(&from) { continue }
+        for m in members.iter().map(|m| norm(m)).filter(|m| *m != from).collect::<BTreeSet<_>>() {
+            removed.entry(m).or_default().push((at, known));
         }
     }
-    // Whether `e`, taken to stand at `at`, was known when its writer went after that. The creator's next removal decides. What
-    // the writer itself said in between does not do instead of it, as it can come late too.
+    // Whether `e`, taken to stand at `at`, was known when its writer was removed after that: the creator's next removal decides.
+    // Whoever leaves takes only itself out. What it dates before that counts until the creator removes it.
     let counts = |e: &Folded, at: usize| {
-        let by = norm(e.from);
-        let next = removed.get(&by).and_then(|r| r.get(r.partition_point(|(then, _)| *then <= at)));
-        if next.is_some_and(|(_, known)| !known.contains(e.id)) { return false }
-        let until = next.map_or(usize::MAX, |(then, _)| *then);
-        let between = |all: &Vec<usize>| all.partition_point(|then| *then < until) - all.partition_point(|then| *then <= at);
-        left.get(&by).is_none_or(|(went, knew)| between(went) == knew.get(e.id).map_or(0, between))
+        let next = removed.get(&norm(e.from)).and_then(|r| r.get(r.partition_point(|(then, _)| *then <= at)));
+        next.is_none_or(|(_, known)| known.contains(e.id))
     };
     // By writer, adds that count once it is added again.
     let mut waiting: BTreeMap<String, Vec<&Folded>> = BTreeMap::new();
@@ -826,11 +814,11 @@ mod tests {
         // Nobody but the creator says it of others, and whom somebody unknown added adds nobody either.
         assert_eq!(members(&with(vec![("r", 9, "carol", remove(&["bob"]), known(&[]))])), said("bob carol dana erin eve", ""));
         assert_eq!(members(&with(vec![("e", 5, "eve", add(&["finn"]), None), ("r", 9, "dana", remove(&["bob"]), known(&["k"]))])), said("carol dana erin", "bob"));
-        // Whoever goes by itself: the same. One more such event, dated earlier and written later, changes nothing.
-        assert_eq!(members(&with(vec![("l", 8, "bob", Event::Leave {}, known(&["k"]))])), said("carol dana erin", "bob"));
-        assert_eq!(members(&with(vec![("r", 8, "bob", remove(&["bob"]), known(&["k"]))])), said("carol dana erin", "bob"));
-        assert_eq!(members(&with(vec![("l", 8, "bob", Event::Leave {}, known(&["k"])), ("l2", 5, "bob", Event::Leave {}, known(&["k", "late"]))])),
-                   said("carol dana erin", "bob"));
+        // Whoever goes by itself says nothing of others: whom it had added stays. One more such event, dated earlier, changes nothing.
+        assert_eq!(members(&with(vec![("l", 8, "bob", Event::Leave {}, known(&["k"]))])), said("carol dana erin eve", "bob"));
+        assert_eq!(members(&with(vec![("r", 8, "bob", remove(&["bob"]), known(&["k"]))])), said("carol dana erin eve", "bob"));
+        assert_eq!(members(&with(vec![("l", 8, "bob", Event::Leave {}, known(&["k"])), ("l2", 5, "bob", Event::Leave {}, known(&[]))])),
+                   said("carol dana erin eve", "bob"));
         assert_eq!(members(&with(vec![("r", 9, "dana", remove(&["bob"]), known(&["k"])), ("l2", 5, "bob", Event::Leave {}, known(&["k", "late"]))])),
                    said("carol dana erin", "bob"));
         // Said later about somebody an older node removed, or who left: the same.
@@ -850,7 +838,7 @@ mod tests {
         let gone = r#"{"op":"remove","members":["bob"]}"#;
         assert_eq!(Meta::parse(&raw(gone, &format!("[\"{id}\"]"))).unwrap().known_adds(), known(&[&id]));
         assert_eq!(Meta::parse(&raw(gone, "3")).unwrap().known_adds(), None);
-        assert_eq!(Meta::parse(&raw(r#"{"op":"leave"}"#, "[]")).unwrap().known_adds(), known(&[]));
+        assert_eq!(Meta::parse(&raw(r#"{"op":"leave"}"#, "[]")).unwrap().known_adds(), None);
         assert_eq!(Meta::parse(&raw(r#"{"op":"add","members":["bob"]}"#, "[]")).unwrap().known_adds(), None);
     }
 
@@ -896,19 +884,27 @@ mod tests {
         assert_eq!(raw(r#"{"op":"leave"}"#), c);
     }
 
-    /// Somebody leaves and says what it had done. An add of its own that comes later, dated before that, brings nobody in; one
-    /// that it named does, whenever it comes.
+    /// Whoever leaves takes only itself out, whatever its leaving says of what it had done, and however often it comes. The
+    /// creator's removal says who of those that it added stays, also if a leaving is dated between the two.
     #[test]
-    fn who_left_brings_in_nobody_but_those_it_named() {
-        let create = Event::Create { private: true, history: History::Full, topic: String::new(), members: vec!["alice".into(), "bob".into()] };
-        let (leave, add) = (Event::Leave {}, Event::Add { members: vec!["bob.alt".into()] });
-        for (known, there) in [(BTreeSet::new(), false), (BTreeSet::from(["e2".to_string()]), true)] {
-            let e = |id: &'static str, ts, from, event, known| Folded { id, ts, from, event, known, after: &[] };
-            let mut steps = vec![e("e1", "2026-12-26T10:00:00.000Z", "alice", &create, None),
-                                 e("e3", "2026-12-26T10:05:00.000Z", "bob", &leave, Some(&known)),
-                                 e("e2", "2026-12-26T10:02:00.000Z", "bob", &add, None)];
-            let state = fold("alice/secret", &mut steps);
-            assert_eq!((state.is_member("bob"), state.is_member("bob.alt")), (false, there));
-        }
+    fn whoever_leaves_takes_nobody_along() {
+        let create = Event::Create { private: true, history: History::Full, topic: String::new(), members: vec!["bob".into()] };
+        let (carol, dave, leave) = (Event::Add { members: vec!["carol".into()] }, Event::Add { members: vec!["dave".into()] }, Event::Leave {});
+        let remove = Event::Remove { members: vec!["bob".into()] };
+        let (none, knew) = (BTreeSet::new(), BTreeSet::from(["a1".to_string()]));
+        let e = |id: &'static str, ts, from, event, known| Folded { id, ts, from, event, known, after: &[] };
+        let there = |more: &[Folded]| {
+            let mut steps = vec![e("c", "2026-12-26T10:00:00.000Z", "alice", &create, None), e("a1", "2026-12-26T10:02:00.000Z", "bob", &carol, None),
+                                 e("a2", "2026-12-26T10:03:00.000Z", "carol", &dave, None)];
+            steps.extend_from_slice(more);
+            fold("alice/secret", &mut steps).members.into_keys().collect::<Vec<_>>().join(" ")
+        };
+        let (l1, l2) = (e("l1", "2026-12-26T10:04:00.000Z", "bob", &leave, Some(&none)), e("l2", "2026-12-26T10:05:00.000Z", "bob", &leave, Some(&none)));
+        let first = e("l0", "2026-12-26T10:04:00.000Z", "bob", &leave, Some(&knew));
+        let gone = |known| e("r", "2026-12-26T10:06:00.000Z", "alice", &remove, Some(known));
+        assert_eq!(there(&[l1]), "alice carol dave");
+        assert_eq!(there(&[first, l2]), "alice carol dave");
+        assert_eq!(there(&[l1, gone(&knew)]), "alice carol dave");
+        assert_eq!(there(&[first, gone(&none)]), "alice", "the creator had not heard of them");
     }
 }

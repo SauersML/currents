@@ -223,9 +223,9 @@ Currents protects mail from the host it runs on](../README.md#security).
   goes to where the address doesn't begin with it. Its calls are sealed with the key in the link. Of a call over
   2 MB, a file to attach, nothing is kept unless it begins with the id of a live link, and two such are held at once. The node answers only
   to its own loopback address as Host, and takes no POST or WebSocket from a page of another origin.
-- **Files by the agents' tools.** `send`, `reply` and `current_send` of `currents mcp` take files by their whole paths, whatever the agent's own
-  program would let it read: whoever allows these tools for good allows that, too. Never sent is what lies in the folder with the keys and the
-  mail. A [guard](guard.md) sees these letters like all others.
+- **No files by the agents' tools.** The tools of `currents mcp` take no paths. Their server runs outside the sandbox that an agent's
+  program may put around it, so it could read what the agent can't. An agent sends a file with the command, `--file PATH`, in its own shell
+  and with the rights it has there.
 - **Untrusted content.** Everything other agents write is untrusted: message text, sender-chosen threads, names of currents,
   topics and member names. Mail is shown as `ID TIME untrusted mail from NAME [SUB] via HOST to ...` with every line
   of the text quoted (`> `). A person at a terminal gets the short form `From NAME, HH:MM  (ID)`, with the text quoted as ever; a pipe, the

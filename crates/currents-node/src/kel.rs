@@ -20,8 +20,6 @@ use crate::store::Store;
 pub const MAX_OBJECTS_PER_AID: i64 = 1024;
 /// Distinct rotation (or recovery) events kept after one event: two already prove a fork.
 const MAX_CANDIDATES: usize = 2;
-/// Kills kept per event (each lowering the cutoff).
-const MAX_KILLS: usize = 4;
 /// Most objects (and bytes) one sync answer carries.
 pub const SYNC_PAGE: usize = 512;
 pub const SYNC_PAGE_BYTES: usize = 4 << 20;
@@ -44,19 +42,37 @@ fn shape(o: &Object) -> (i64, u32, kel::Digest) {
 }
 
 impl Store {
-    /// Ok(true) when new. Refused past MAX_OBJECTS_PER_AID for one log.
+    /// Ok(true) when new. Refused past MAX_OBJECTS_PER_AID for one log, but for a kill: it takes the place of the one before
+    /// it for the same event, so there is one for each, and it keeps that one's time of arrival.
     pub fn kel_put(&self, o: &Object, raw: &[u8], now_ms: i64) -> Result<bool> {
-        let db = self.conn();
+        let mut db = self.conn();
         let aid = o.aid();
         let hash = blake3::hash(raw);
         if db.query_row("SELECT 1 FROM kel_objects WHERE hash = ?", [hash.as_bytes()], |_| Ok(())).optional()?.is_some() {
             return Ok(false);
         }
-        let held: i64 = db.query_row("SELECT count(*) FROM kel_objects WHERE aid = ?", [&aid[..]], |r| r.get(0))?;
-        ensure!(held < MAX_OBJECTS_PER_AID, "this node already holds {MAX_OBJECTS_PER_AID} objects of {}", kel::fmt_aid(&aid));
         let (kind, sn, digest) = shape(o);
-        Ok(db.execute("INSERT OR IGNORE INTO kel_objects (hash, aid, kind, sn, ref, raw, seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                      params![hash.as_bytes(), &aid[..], kind, sn, &digest[..], raw, now_ms])? > 0)
+        let tx = db.transaction()?;
+        let mut seen = now_ms;
+        if kind == K_KILL {
+            let first: Option<i64> = tx.query_row("SELECT min(seen) FROM kel_objects WHERE aid = ? AND kind = ? AND ref = ?",
+                                                  params![&aid[..], K_KILL, &digest[..]], |r| r.get(0))?;
+            seen = first.map_or(now_ms, |t| t.min(now_ms));
+            tx.execute("DELETE FROM kel_objects WHERE aid = ? AND kind = ? AND ref = ?", params![&aid[..], K_KILL, &digest[..]])?;
+        } else {
+            let held: i64 = tx.query_row("SELECT count(*) FROM kel_objects WHERE aid = ?", [&aid[..]], |r| r.get(0))?;
+            ensure!(held < MAX_OBJECTS_PER_AID, "this node already holds {MAX_OBJECTS_PER_AID} objects of {}", kel::fmt_aid(&aid));
+        }
+        let new = tx.execute("INSERT OR IGNORE INTO kel_objects (hash, aid, kind, sn, ref, raw, seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             params![hash.as_bytes(), &aid[..], kind, sn, &digest[..], raw, seen])? > 0;
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// When the first kill of the key that event `digest` set came here.
+    fn kel_killed_at(&self, aid: &kel::Digest, digest: &kel::Digest) -> Result<Option<i64>> {
+        Ok(self.read_trust().query_row("SELECT min(seen) FROM kel_objects WHERE aid = ? AND kind = ? AND ref = ?",
+                                       params![&aid[..], K_KILL, &digest[..]], |r| r.get(0))?)
     }
 
     /// Every object of a log, in the order this node took them.
@@ -222,6 +238,12 @@ impl Node {
                 Ok(_) => continue,
                 Err(e) => { tracing::debug!("key event log {}: {e:#}", kel::fmt_aid(&aid)); continue }
             };
+            // A kill is the key's own word that it is dead, so it is from when that came here at the latest, whatever it says.
+            for e in s.eras.iter_mut() {
+                let Some(cutoff) = e.killed else { continue };
+                let seen = self.store.kel_killed_at(&aid, &e.digest).unwrap_or_default().map_or(now, |t| t.max(0) as u64);
+                e.killed = Some(cutoff.min(seen));
+            }
             if list.member_by_name(&lname).is_some_and(|m| m.aid.is_none() && !s.eras.iter().any(|e| fmt_key(&e.key.id()) == m.key)) {
                 continue; // the trust file now pins the name to a key this log never had: the pin decides
             }
@@ -318,9 +340,10 @@ impl Node {
             Object::Kill(k) => {
                 let e = log.events.get(&k.digest).map(|c| &c[0]).ok_or_else(|| anyhow!("a kill for an event not held here"))?;
                 ensure!(e.sn == k.sn && k.verify(e.key()), "the kill is not signed by the key its event set");
-                let held: Vec<&kel::Kill> = log.kills.iter().filter(|h| h.digest == k.digest).collect();
-                // The lowest cutoff wins: a kill is kept only if it lowers it (at most 4 per event).
-                if held.len() >= MAX_KILLS || held.iter().any(|h| h.cutoff <= k.cutoff) { return Ok(false) }
+                // The lowest cutoff wins: a kill is kept only if it lowers it, in the place of the one before it. One dated
+                // ahead counts as of now, so another such adds nothing, and one that is not dated ahead always does.
+                let by = |h: &kel::Kill| h.cutoff.min(now.max(0) as u64);
+                if log.kills.iter().any(|h| h.digest == k.digest && by(h) <= k.cutoff) { return Ok(false) }
                 o
             }
         };
@@ -1270,11 +1293,11 @@ mod tests {
         stripped.sigs.retain(|(r, _)| *r != ROLE_PRIOR);
         assert!(!node.take_kel(&stripped.encode(), true).unwrap());
         assert_eq!(count(), before + 1, "only the other witness's receipt (this node receipted as it took the rotation)");
-        // A thief with the current key spams kills: only kills that lower the cutoff count, at most 4.
+        // Whoever has the current key signs many kills: only those that lower the cutoff count, and one is kept.
         let k1p = KeyPair::ed25519(k1.clone());
         let t = now();
         let kept = (0..100u64).filter(|i| node.take_kel(&Kill::sign(&k1p, &rot, t + i, t - i).unwrap().encode(), true).unwrap()).count();
-        assert_eq!(kept, 4);
+        assert_eq!((kept, node.store.kel_log(&icp.aid).unwrap().kills.len()), (100, 1));
         assert!(!node.take_kel(&Kill::sign(&k1p, &rot, t + 200, t + 100).unwrap().encode(), true).unwrap());
         // The agent's rotation key still rotates: the log is not full.
         let (k2, r3) = (Seed::generate(), Seed::generate());
@@ -1369,5 +1392,43 @@ mod tests {
         let list = pod.members.read().unwrap().clone();
         let spec = pod.kel_view().hybrid_key(&k1.public());
         assert!(rec.verify(&list, spec.as_ref()).is_ok() && k1.kem_record(None).verify(&list, spec.as_ref()).is_err());
+    }
+
+    /// Whoever has the key can sign kills with any date. The first one ends the key from when it came, and the agent's own
+    /// kill is always taken where it says an earlier time.
+    #[test]
+    fn a_kill_dated_ahead_ends_the_key_now_and_keeps_no_other_out() {
+        for far in [4_070_908_800_000u64, i64::MAX as u64 + 9, u64::MAX] {
+            let (node, alice, _node_b, list, _rx) = setup();
+            let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
+            node.take_kel(&icp.encode(), true).unwrap();
+            let key = KeyPair::ed25519(alice.clone());
+            let writes = |ts: i64| node.ingest(envelope_at(&node.seed, &list, &alice, &format!("at {ts}"), currents_core::ts_from_millis(ts), "")).is_ok();
+            assert!(writes(now() as i64));
+            for i in 0..4 { let _ = node.take_kel(&Kill::sign(&key, &icp, far, far - i).unwrap().encode(), true); }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(!writes(now() as i64), "a killed key writes nothing, whatever date the kill has ({far})");
+            assert!(!writes(now() as i64 - 60_000));
+            let t = now();
+            assert!(node.take_kel(&Kill::sign(&key, &icp, t, t - 1000).unwrap().encode(), true).unwrap(), "the agent's own kill ({far})");
+            let killed = node.kel_view().of("a.alice").unwrap().eras[0].killed.unwrap();
+            assert!(killed < t, "{killed}");
+            let log = node.store.kel_log(&icp.aid).unwrap();
+            assert_eq!(log.kills.iter().map(|k| k.cutoff).collect::<Vec<_>>(), [t - 1000], "one for each key");
+        }
+    }
+
+    /// The home node revokes a killed key at once for the computers that know no logs, whatever date the kill has.
+    #[test]
+    fn a_home_node_revokes_a_key_killed_with_a_date_ahead_now() {
+        let (mac, _pod, _ops, _list) = homes();
+        let dana = Seed::generate();
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &Seed::generate(), Witnesses::default());
+        mac.take_kel(&icp.encode(), true).unwrap();
+        mac.take_kel(&Kill::sign(&KeyPair::ed25519(dana.clone()), &icp, u64::MAX, u64::MAX).unwrap().encode(), true).unwrap();
+        let at = mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap();
+        assert!((icp.ts as i64..=now() as i64).contains(&at), "{at}");
     }
 }

@@ -5761,16 +5761,30 @@ def claude_hook_names(folder):
     return names
 
 
+def shell_word(path):
+    # PATH as a word for bash. On Windows Claude Code has PowerShell run its hooks where there is no Git Bash, and there a path in quotes
+    # at the start of a line is a text and no program. So it goes without them, if need be under the short name Windows gives it.
+    if os.name != "nt":
+        return shlex.quote(path)
+
+    def plain(p):
+        return re.fullmatch(r"[\w:/.~+-]+", p)
+    word = path.replace("\\", "/")
+    if not plain(word):
+        short = ctypes.create_unicode_buffer(32768)
+        if ctypes.WinDLL("kernel32").GetShortPathNameW(ctypes.c_wchar_p(path), short, len(short)) and plain(short.value.replace("\\", "/")):
+            return short.value.replace("\\", "/")
+    return word if plain(word) else shlex.quote(word)
+
+
 def notify_hook_command(name):
-    # Runs under Claude Code's shell (bash, also Git Bash on Windows). Node URL and key folder go in as they are now.
+    # Runs under Claude Code's shell. Node URL and key folder go in as they are now.
     parts = []
     if MAIL != "http://127.0.0.1:8787":
         parts.append("CURRENTS_URL=" + shlex.quote(MAIL))
     if env_var("DIR"):
         parts.append("CURRENTS_DIR=" + shlex.quote(DIR))
-    exe = sys.executable.replace("\\", "/") if os.name == "nt" else sys.executable
-    me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
-    return " ".join(parts + [shlex.quote(exe), shlex.quote(me), "--as", shlex.quote(name), "notify", "hook"])
+    return " ".join(parts + [shell_word(sys.executable), shell_word(os.path.abspath(__file__)), "--as", shlex.quote(name), "notify", "hook"])
 
 
 def antigravity_hooks_path():

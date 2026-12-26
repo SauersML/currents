@@ -1981,7 +1981,7 @@ def downloads():
         page = f.read()
     with open(os.path.join(src, "node.rs"), encoding="utf-8") as f:
         assert 'const SAVED_AS: &str = "%s";' % im.SAVED_AS in f.read()
-    assert "const SAVED_AS = '%s';" % im.SAVED_AS in page and re.findall(r"\.download = ([^;]*);", page) == ["savedName(stem, name)"]
+    assert "const SAVED_AS = '%s';" % im.SAVED_AS in page and re.findall(r"\.download = ([^;]*);", page) == ["savedName(g.stem || 'file', g.name || 'file')"]
     node = shutil.which("node")
     if node:
         js = page[page.index("const SAVED_AS"):page.index("function fileNode")]

@@ -1518,7 +1518,23 @@ def joined_yet(ident):
         return True
 
 
+def not_connected(ident):
+    # Why nobody can be written to yet: the computer that invited this one hasn't answered. "" once it has.
+    if not os.path.exists(not_joined_file(default_config())) or joined_yet(ident):
+        return ""
+    return "not connected yet: " + ("the web proxy of this network refuses the relays. Who can change that: currents check" if check_refused() else
+                                    "the computer of whoever invited you hasn't answered. When it is on, run your join line again: " + JOIN_AGAIN)
+
+
 KEY_WAIT = 20  # seconds a letter waits for the key of somebody who was let in; the node waits as long for one it lacks
+
+
+def names_of_open_invites():
+    # Those whose invite is still open; none where this isn't known.
+    try:
+        return {_addr(x) for i in owner_step("invites", None, "", {}, path="invites/open")["invites"] for x in i["name"].split(",")}
+    except (Fail, OSError, HTTPException, ValueError, LookupError, TypeError, AttributeError):
+        return set()
 
 
 def check_known(ident, names):
@@ -1557,12 +1573,15 @@ def check_known(ident, names):
                                    "with theirs, then send again" % (n, ident["name"], path, n))
                 if not joined_yet(ident):
                     if refused:
-                        raise ProxyRefuses(refused_said("nothing was sent, as this computer isn't joined yet", refused, of, BY_FILE % n))
-                    raise Fail("nothing was sent, as this computer isn't joined yet: the computer of whoever invited you hasn't been reached. "
+                        raise ProxyRefuses(refused_said("nothing was sent, not connected yet", refused, of, BY_FILE % n))
+                    raise Fail("nothing was sent, not connected yet: the computer of whoever invited you hasn't answered. "
                                "Run your join line again, when that computer is on: %s. What is in the way: currents check" % JOIN_AGAIN)
-                raise Fail("%s is let in, but there is no key to seal a letter for them: they haven't been here yet, or have ended "
-                           "their key. Nothing was sent. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
+                raise Fail("nothing was sent: %s is let in, but their computer hasn't been reached yet, or they have ended their key, so there "
+                           "is none to seal a letter with. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
                            % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
+            if _addr(n) in names_of_open_invites():
+                raise Fail("nothing was sent: %s hasn't used the invite yet. Once they have, %s shows them" % (
+                    n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
             raise Fail("nobody named %s is known here, so nothing was sent.%s %s lists everybody you can write to" % (
                 n, to_be_asked(ident, [n]) or did_you_mean(n, known), "The tool who" if _in_tools or env_var("TOOLS") else "currents who"))
 
@@ -5296,7 +5315,7 @@ def cmd_join(a):
                        "https://github.com/SauersML/currents/blob/main/docs/exchange.md" % path)
         except (Fail, ValueError, OSError, TypeError, KeyError):  # an older node, or nobody to write to
             by_file = ""
-        raise ProxyRefuses(refused_said("not joined yet", refused, relays, by_file))
+        raise ProxyRefuses(refused_said("not connected yet", refused, relays, by_file))
     for line in notes:
         sys.stderr.write("currents: %s\n" % line)
     if fresh or made:  # made: the first try was cut off before it came to this
@@ -5318,13 +5337,13 @@ def cmd_join(a):
                        "its UDP port. This hasn't used up your invite: run the same command again when that is solved")
         if out["unreachable"] == NO_RELAY:
             # Whoever invited is not to blame. The reply line is printed all the same: it helps two computers with a direct way.
-            sys.stderr.write("currents: the computer of whoever invited you can't be reached now, and that is no sign that it is off: "
+            sys.stderr.write("currents: not connected yet: the computer of whoever invited you can't be reached now, and that is no sign that it is off: "
                              "%s. This hasn't used up your invite. On another network, run the same command again. Where web pages open only "
                              "through a web proxy, set HTTPS_PROXY to its address first. What is in the way: currents check. To set up trust for "
                              "a direct connection or file exchange, send them the line below and have them run: currents accept REPLY\n"
                              % no_relay_said())
         else:
-            sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
+            sys.stderr.write("currents: not connected yet: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                              "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\". Whether it's "
                              "their computer or your network: currents check\n" % (why, names, url, who))
         print(out["reply"])
@@ -6141,7 +6160,10 @@ def read_new(ident, as_json=False):
         if _behind:
             print("No other computer could be reached, so there may be mail for you that isn't here yet: %s" % _behind, file=out)
         return True
-    if _behind:
+    waits = not_connected(ident)
+    if waits:
+        print(waits[0].upper() + waits[1:])
+    elif _behind:
         print("No other computer could be reached, so there may be mail for you that isn't here yet: %s" % _behind)
     elif not found and not more:
         print("Nothing new to you. The last letters to you: currents read --to-me. Your currents: currents list" if rows else none_here(ident, None))
@@ -6398,6 +6420,9 @@ def show_welcome(ident, inviter=""):
         text = api(ident, "GET", "/api/welcome?" + urllib.parse.urlencode({"inviter": inviter}), timeout=30)["text"]
     except (Fail, OSError, HTTPException, KeyError):
         return False
+    waits = not_connected(ident)
+    if waits:
+        print(waits[0].upper() + waits[1:] + "\n")
     print("\n".join(map(_one_line, text.split("\n"))))
     if MAIL != "http://127.0.0.1:8787":
         print("Your node is not at the usual address: put CURRENTS_URL=%s before these commands" % MAIL if os.name != "nt" else
@@ -6416,7 +6441,7 @@ def cmd_who(a):
         print("Only this computer. Nobody outside can reach you until you invite someone: currents invite --name NAME")
     q = "?prefix=" + urllib.parse.quote(a.prefix) if a.prefix else ""
     book, key = read_book(), this_session()[0]
-    here, rows = {_addr(n) for n in identities_here()}, reading(own_letters(ident))
+    here, rows, shown = {_addr(n) for n in identities_here()}, reading(own_letters(ident)), set(map(_addr, identities_here()))
     for n in api(ident, "GET", "/api/names" + q)["names"]:
         h = holder(book, n["name"]) if _addr(n["name"]) in here else None
         said = ["you" if n["name"] == ident["name"] else "" if not h else
@@ -6428,6 +6453,16 @@ def cmd_who(a):
             said.append("new mail doesn't wake it: " + _one_line(why) if why else "")
         said = "; ".join(filter(None, said))
         print(who_line(n) + ("  " + said if said else ""))
+        shown.add(_addr(n["name"]))
+    t = _trust_file()
+    # Beside the list, not in it: scripts take each of its lines for somebody who can be written to.
+    away = sorted({n for x in (t[1]["nodes"] if t else []) for n in x.get("names") or [] if not n.endswith(".") and _addr(n) not in shown
+                   and n.startswith(a.prefix or "")})
+    if away:
+        sys.stderr.write("currents: let in, but not connected yet, so no letters to them until then: %s\n" % name_list(away))
+    waits = not_connected(ident)
+    if waits:
+        sys.stderr.write("currents: %s\n" % waits)
 
 
 # ---- people in one private current: find each other, ask, agree (people.rs in the node) ----

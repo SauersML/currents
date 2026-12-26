@@ -79,7 +79,7 @@ why() {  # its last line, when it failed; with the line before it, when the last
 
 look_here() { say "what works on this computer and what doesn't, with what helps: $TYPED check"; }   # `check` is there from 0.5.6 on
 refused() {  # the client's lines on a web proxy that refuses the relays, if this run met one
-    tail -n "+$((lines + 1))" "$LOG" | awk '/not joined yet: the web proxy of this network refuses/ {on = 1} on'
+    tail -n "+$((lines + 1))" "$LOG" | awk '/not connected yet: the web proxy of this network refuses/ {on = 1} on'
 }
 failed() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; look_here >&2; exit 1; }   # for a join that failed
 
@@ -318,7 +318,7 @@ else
         # instructions that the client wrote on this attempt, without printing the log.
         handoff=$(tail -n "+$((lines + 1))" "$LOG" | sed -n '/^currents: for mail without a relay, /p')
         if [ -n "$handoff" ]; then
-            printf "The inviting computer can't be reached now. This has not used up your invite. %s\n" "$handoff" >&2
+            printf "Not connected yet: the inviting computer can't be reached now. This has not used up your invite. %s\n" "$handoff" >&2
             printf 'If they have a version before v0.5.9, send them the line below instead of the file. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$(printf '%s\n' "$jout" | grep '^imr1' || printf '%s\n' "$jout")" >&2
             case "$(tail -n "+$((lines + 1))" "$LOG")" in *"reaches none of its relays"*)
                 printf 'This computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company'\''s, blocks them. On another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT   the same command may go through at once.\n' >&2 ;; esac
@@ -326,7 +326,7 @@ else
             exit 1
         fi
         case "$(tail -n "+$((lines + 1))" "$LOG")" in *"reaches none of its relays"*)
-            failed "not joined yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's or a hotel's before the login, blocks them. Whoever invited you may well be on, and this has not used up your invite. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
+            failed "not connected yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's or a hotel's before the login, blocks them. Whoever invited you may well be on, and this has not used up your invite. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
         printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. This has not used up your invite: run your command again when that computer is on. If the two of you are never on together, send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
         look_here >&2
         exit 1

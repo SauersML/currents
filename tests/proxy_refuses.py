@@ -103,16 +103,16 @@ def main():
         invites = {n: re.search("im1[A-Za-z0-9]{20,}", go("moss", "invite", "--name", n)[1])[0] for n in ("biscuit", "fern")}
 
         rc, out, took = go("biscuit", "join", invites["biscuit"])
-        check("join says that the proxy refuses the relays, which hosts to allow and who can", rc == 1 and told(out, "currents: not joined yet: "), out)
+        check("join says that the proxy refuses the relays, which hosts to allow and who can", rc == 1 and told(out, "currents: not connected yet: "), out)
         check("  in less than a minute", took < 60, took)
-        check("  and the reason stands first", len(out.partition("not joined yet")[0].splitlines()) <= 3, out)
+        check("  and the reason stands first", len(out.partition("not connected yet")[0].splitlines()) <= 3, out)
         asked = {host for host, _ in refuses.asked if not host.startswith("http://")}   # that is iroh's look for a hotel's login page
         check("the proxy was asked for the relays by the names that a list of hosts has, without a dot at the end", {h + ":443" for h in hosts} <= asked
               and not [h for h in asked if ".:" in h], sorted(asked))
         check("  always with the name and password of its address", all(status == 403 for _, status in refuses.asked), refuses.asked[:5])
 
         rc, out, took = go("biscuit", "send", "--to", "moss", "hello")
-        check("send says why nothing was sent, and doesn't wait", rc == 1 and told(out, "currents: nothing was sent, as this computer isn't joined yet: ")
+        check("send says why nothing was sent, and doesn't wait", rc == 1 and told(out, "currents: nothing was sent, not connected yet: ")
               and took < 40, "%.0f s\n%s" % (took, out))
         rc, out, _ = go("biscuit", "check", "--json")
         rows = {c["what"]: c for c in json.loads(out)["checks"]}
@@ -121,7 +121,7 @@ def main():
         with open(os.path.join(ROOT, "docs", "networks.md"), encoding="utf-8") as f:
             check("  and docs/networks.md has its code", "| O8 |" in f.read())
         rc, out, _ = go("biscuit", "join", invites["biscuit"])
-        check("the same line again says the same", rc == 1 and told(out, "currents: not joined yet: "), out)
+        check("the same line again says the same", rc == 1 and told(out, "currents: not connected yet: "), out)
 
         rc, out, _ = go("fern", "join", invites["fern"], "--wait", "5", proxy=other)
         # A computer that gets out without the proxy, too, isn't kept from anything by it.
@@ -134,7 +134,7 @@ def main():
         check("a relay that can be reached past the proxy isn't refused, another one is", told_by[0] == "([], 1)" and told_by[1].startswith("(['127.0.0.1:"), told_by)
         check("a proxy that fails in another way isn't said to refuse them", "refuses the relays" not in out and "can't be reached now" in out, out)
         rc, out, _ = go("fern", "send", "--to", "moss", "hello", proxy=other)
-        check("  and send still says that it isn't joined", rc == 1 and "nothing was sent, as this computer isn't joined yet: the computer of whoever" in out, out)
+        check("  and send still says that it isn't joined", rc == 1 and "nothing was sent, not connected yet: the computer of whoever" in out, out)
 
         if os.name != "nt":   # join.sh, the line that people paste, with this build installed
             share, bins = at("biscuit", ".local", "share", "currents"), at("biscuit", ".local", "bin")
@@ -150,7 +150,7 @@ def main():
             p = subprocess.run(["bash", os.path.join(ROOT, "join.sh"), invites["biscuit"], "--no-service", "--no-test"], env=dict(
                 env("biscuit", refuses), PATH=bins + ":/usr/bin:/bin:/usr/sbin:/sbin"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, encoding="utf-8", timeout=300)
-            check("join.sh shows the same lines", p.returncode == 1 and told(p.stdout, "not joined yet: "), p.stdout)
+            check("join.sh shows the same lines", p.returncode == 1 and told(p.stdout, "not connected yet: "), p.stdout)
     finally:
         for who in ports:
             stop(who)

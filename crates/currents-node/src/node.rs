@@ -2367,7 +2367,7 @@ impl Node {
             if let Some(n) = currents_core::addr::items(to).find(|n| key_is_coming(members, n)) {
                 return Err(ApiError::new(409, format!("{n}{KEY_COMING}")));
             }
-            return Err(ApiError::new(400, "no trusted agent matches the private recipient (a new one is known here within a minute, once the nodes have synced)"));
+            return Err(ApiError::new(400, "nobody by that name is known here yet. Somebody who was let in is known as soon as their computer has been reached"));
         }
         Ok(members::private_keys(agents, to, from))
     }

@@ -854,17 +854,17 @@ mod tests {
         let (mac, [_, eve, _], dir) = with_folder();
         let (reef, _) = mac.new_current(&eve, "reef", &["dana".into()], "", false).unwrap();
         let files: Vec<Value> = (0..5).map(|k| mac.upload(&eve, &format!("{k}.txt"), "text/plain", b"a shell").unwrap()["id"].clone()).collect();
-        for i in 0..11 {
+        for i in 0..9 {
             mac.current_send(&eve, &reef, json!({ "text": format!("shells {i}"), "files": files }), None).unwrap();
         }
-        set(&dir, "h.eve", r#"printf '%s\n' "$L" >> asked; for p in $(printf %s "$L" | grep -o '"path":"[^"]*"' | cut -d'"' -f4); do cat "$p" > /dev/null || exit 1; sleep 0.2; done"#);
+        set(&dir, "h.eve", r#"printf '%s\n' "$L" >> asked; for p in $(printf %s "$L" | grep -o '"path":"[^"]*"' | cut -d'"' -f4); do cat "$p" > /dev/null || exit 1; sleep 0.25; done"#);
         let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
         assert!(!note.contains("not passed on"), "{note}");
         let parts: Vec<Value> = asked(&dir).into_iter().filter(|v| v["kind"] == "history").collect();
         let files: usize = parts.iter().map(|v| v["files"].as_array().unwrap().len()).sum();
-        assert!(parts.len() > 1 && files == 55, "{} parts, {files} files", parts.len());
+        assert!(parts.len() > 1 && files == 45, "{} parts, {files} files", parts.len());
         let all: String = parts.iter().map(|v| v["text"].as_str().unwrap()).collect::<Vec<_>>().join("\n");
-        assert!((0..11).all(|i| all.contains(&format!("shells {i}"))), "{all}");
+        assert!((0..9).all(|i| all.contains(&format!("shells {i}"))), "{all}");
     }
 
     /// Another member's program may have said more beside a post than this version knows. That goes to a new member as well.

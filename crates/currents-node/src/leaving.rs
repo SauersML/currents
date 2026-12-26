@@ -584,18 +584,22 @@ mod tests {
         // One whose attachment is not here can't be shown: it is kept from the new one, who gets the rest.
         let (reef, _) = mac.new_current(&eve, "cove", &["dana".into()], "", false).unwrap();
         let f = file(b"three shells");
-        let post = |text: &str, files: Value| mac.current_send(&eve, &reef, json!({ "text": text, "files": files }), None).unwrap().row.env_id.clone();
-        let (gone, there) = (post("a far shell", json!([f])), post("a near shell", json!([])));
-        mac.store.conn().execute("DELETE FROM blobs WHERE id = ?", [f.as_str().unwrap()]).unwrap();
+        let post = |text: &str, files: Value| {
+            let row = mac.post(&eve, &json!({ "to": currents_core::current::current_to(&reef), "thread": reef, "text": text, "mode": "private",
+                                              "meta": json!({ "room": reef }).to_string(), "files": files })).map_err(|e| e.message).unwrap().row.clone();
+            (row.env_id.clone(), serde_json::from_str::<Vec<Value>>(&row.files).unwrap())
+        };
+        let ((gone, files), (there, _)) = (post("a far shell", json!([f])), post("a near shell", json!([])));
+        // The letter has it under an id of its own.
+        assert_eq!(mac.store.conn().execute("DELETE FROM blobs WHERE id = ?", [files[0]["id"].as_str().unwrap()]).unwrap(), 1);
         set(&dir, "h.eve", PEARL);
         let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
         assert!(note.contains("1 earlier post was not passed on"), "{note}");
         let granted: Vec<String> = mac.store.query(&crate::store::Query { latest: Some(50), ..Default::default() }, &eve, 50).unwrap().0.iter()
             .filter_map(|r| Meta::parse(r.meta.as_deref()?).ok()).flat_map(|m| m.grant).map(|g| g.env).collect();
-        assert!(!granted.contains(&gone), "its key went out");
+        assert!(granted.contains(&there) && !granted.contains(&gone), "{granted:?}");
         let texts: Vec<String> = asked(&dir).iter().map(|v| v["text"].to_string()).collect();
         assert!(texts.iter().any(|t| t.contains("a near shell")) && !texts.iter().any(|t| t.contains("a far shell")), "{texts:?}");
-        let _ = there;
         let item = GrantItem { env: gone, ck: currents_core::b64u(&[7u8; 32]) };
         assert_eq!(mac.history_may_go(&eve, &reef, &["h.finn".into()], &[item]).err().map(|e| e.status), Some(409));
     }
@@ -880,6 +884,9 @@ mod tests {
             for sends in [true, false] {
                 let (mac, [_, eve, _], dir) = with_folder();
                 mac.new_current(&eve, "reef", &["dana".into()], "", false).unwrap();
+                // What a grant is for has to be here, or the guard can't be shown it.
+                let old = mac.send(&eve, &json!({ "to": "dana", "text": "an old shell" })).unwrap().row.env_id.clone();
+                let meta = &if *field == "grant" { meta.replace(&id, &old) } else { meta.clone() };
                 let mut body = json!({ "to": "dana", "text": "a shell", "mode": "private", "meta": meta });
                 if *field == "event" { (body["to"], body["thread"]) = (json!("room:h.eve/reef"), json!("h.eve/reef")); }
                 let go = || if sends { mac.send(&eve, &body) } else { mac.post(&eve, &body) };

@@ -363,7 +363,7 @@ struct JoinProto {
 struct Stranger {
     conn: Connection,
     node: [u8; 32],
-    address: String,
+    address: Option<String>,
 }
 
 const JOIN_READ: Duration = Duration::from_secs(10);
@@ -378,18 +378,33 @@ const MAX_JOINS_PER_INVITE: usize = 2;
 /// The close code of a join there is no place for now (HTTP's "429 Too Many Requests").
 const JOIN_BUSY: u32 = 429;
 
-/// Where a connection comes from: its IPv4 address, its IPv6 /64 (what one host is given), or its relay.
-fn address_of(conn: &Connection) -> String {
-    let paths = conn.paths();
-    let path = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
-    match path.as_ref().map(|p| p.remote_addr()) {
-        Some(iroh::TransportAddr::Ip(a)) => match a.ip().to_canonical() {
+/// Where a direct connection comes from: its IPv4 address or IPv6 /64 (what one host is given).
+/// Relayed connections share the relay's address across unrelated NAT'd peers, so they have none.
+fn remote_address(addr: Option<&iroh::TransportAddr>) -> Option<String> {
+    match addr {
+        Some(iroh::TransportAddr::Ip(a)) => Some(match a.ip().to_canonical() {
             std::net::IpAddr::V6(ip) => format!("{:x?}", &ip.segments()[..4]),
             ip => ip.to_string(),
-        },
-        Some(other) => format!("{other:?}"),
-        None => String::new(),
+        }),
+        Some(iroh::TransportAddr::Relay(_)) | None => None,
+        Some(other) => Some(format!("{other:?}")),
     }
+}
+
+fn address_of(conn: &Connection) -> Option<String> {
+    let paths = conn.paths();
+    let path = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
+    remote_address(path.as_ref().map(|p| p.remote_addr()))
+}
+
+/// Which stranger loses its place when a new one arrives from `node` and `address`, if any.
+fn evict_stranger<T>(list: &[T], node: [u8; 32], address: Option<&str>, key: impl Fn(&T) -> ([u8; 32], Option<&str>)) -> Option<usize> {
+    let too_many = |max: usize, of: &dyn Fn(&T) -> bool| {
+        if list.iter().filter(|s| of(s)).count() < max { None } else { list.iter().position(of) }
+    };
+    too_many(MAX_STRANGERS_PER_NODE, &|s| key(s).0 == node)
+        .or_else(|| address.and_then(|a| too_many(MAX_STRANGERS_PER_ADDRESS, &|s| key(s).1 == Some(a))))
+        .or_else(|| too_many(MAX_STRANGERS, &|_| true))
 }
 
 /// Takes its entry off a list when dropped.
@@ -419,13 +434,9 @@ fn join_busy(conn: &Connection) {
 fn among(strangers: &Arc<std::sync::Mutex<Vec<Stranger>>>, conn: &Connection) -> impl Send + use<> {
     let new = Stranger { conn: conn.clone(), node: *conn.remote_id().as_bytes(), address: address_of(conn) };
     let mut list = strangers.lock().unwrap();
-    let too_many = |max: usize, of: &dyn Fn(&Stranger) -> bool| {
-        if list.iter().filter(|s| of(s)).count() < max { None } else { list.iter().position(of) }
-    };
-    let gone = too_many(MAX_STRANGERS_PER_NODE, &|s| s.node == new.node)
-        .or_else(|| too_many(MAX_STRANGERS_PER_ADDRESS, &|s| s.address == new.address))
-        .or_else(|| too_many(MAX_STRANGERS, &|_| true));
-    if let Some(i) = gone { join_busy(&list.remove(i).conn); }
+    if let Some(i) = evict_stranger(&list, new.node, new.address.as_deref(), |s| (s.node, s.address.as_deref())) {
+        join_busy(&list.remove(i).conn);
+    }
     list.push(new);
     let id = conn.stable_id();
     Place(strangers.clone(), move |s: &Stranger| s.conn.stable_id() == id)
@@ -4932,5 +4943,52 @@ mod tests {
         });
         drop(node);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Relayed joiners share one relay URL across unrelated NAT'd machines, so they must not collide under
+    /// `MAX_STRANGERS_PER_ADDRESS`; per-node, direct-IP and total caps still apply.
+    #[test]
+    fn relayed_strangers_do_not_collide_under_per_address_cap() {
+        let relay: RelayUrl = "https://use1-1.relay.n0.iroh.link/".parse().unwrap();
+        let relayed = remote_address(Some(&iroh::TransportAddr::Relay(relay)));
+        assert_eq!(relayed, None, "a relay URL identifies the relay, not one peer's host");
+        assert_eq!(remote_address(None), None);
+        let direct = remote_address(Some(&iroh::TransportAddr::Ip("203.0.113.7:41234".parse().unwrap())));
+        assert_eq!(direct.as_deref(), Some("203.0.113.7"));
+
+        let key = |s: &([u8; 32], Option<String>)| (s.0, s.1.as_deref());
+        // 200 distinct relayed peers fit without triggering the 128 per-address eviction.
+        let mut list: Vec<([u8; 32], Option<String>)> = Vec::new();
+        for i in 0..200u16 {
+            let mut node = [0u8; 32];
+            node[..2].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(evict_stranger(&list, node, None, key), None, "relayed peer {i} should not evict");
+            list.push((node, None));
+        }
+        // Per-node cap (MAX_STRANGERS_PER_NODE = 4) still evicts for relayed peers.
+        let flood_node = [99u8; 32];
+        for _ in 0..MAX_STRANGERS_PER_NODE {
+            assert_eq!(evict_stranger(&list, flood_node, None, key), None);
+            list.push((flood_node, None));
+        }
+        assert_eq!(evict_stranger(&list, flood_node, None, key), Some(200));
+
+        // Total cap (MAX_STRANGERS = 256) still evicts oldest overall.
+        let mut full: Vec<([u8; 32], Option<String>)> = (0..MAX_STRANGERS as u16).map(|i| {
+            let mut node = [1u8; 32];
+            node[..2].copy_from_slice(&i.to_le_bytes());
+            (node, None)
+        }).collect();
+        assert_eq!(evict_stranger(&full, [255u8; 32], None, key), Some(0));
+        full.clear();
+
+        // Direct IP per-address cap (MAX_STRANGERS_PER_ADDRESS = 128) still evicts oldest from that IP.
+        for i in 0..MAX_STRANGERS_PER_ADDRESS as u16 {
+            let mut node = [2u8; 32];
+            node[..2].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(evict_stranger(&full, node, direct.as_deref(), key), None);
+            full.push((node, direct.clone()));
+        }
+        assert_eq!(evict_stranger(&full, [254u8; 32], direct.as_deref(), key), Some(0));
     }
 }

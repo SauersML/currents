@@ -204,7 +204,9 @@ pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2)
 /// The one attachment limit, the same on every node: uploads, blobs fetched from peers and the peer response cap.
 pub const MAX_FILE: usize = 100 * 1024 * 1024;
 pub const MAX_FILES: usize = currents_core::envelope::MAX_BLOBS;
+/// What one agent's uploads may take together, and how long each is kept (`Node::drop_uploads`).
 const MAX_FILES_PER_SUB: i64 = 1024 * 1024 * 1024;
+const UPLOAD_KEPT_MS: i64 = 86_400_000;
 /// A writer's share is at least this many of the largest envelopes or attachments (`Node::charge`).
 pub const BURST: f64 = 8.0;
 
@@ -1592,7 +1594,8 @@ impl Node {
         let mut file_ids = Vec::new();
         let mut files = Vec::new();
         for (mut f, plain) in attached {
-            self.rate(&who.sub, "upload", 60)?;
+            // Not as "upload": each file was counted there when it was handed in, and 60 would be 30.
+            self.rate(&who.sub, "attachment", 60)?;
             let plain = plain.ok_or_else(|| ApiError::new(409, "an attachment has not reached this node yet; try again soon"))?;
             let (blob, key) = currents_core::crypto::seal_blob(&plain)?;
             let id = blake3::hash(&blob).to_hex().to_string();
@@ -2145,7 +2148,8 @@ impl Node {
         let id = blake3::hash(&blob).to_hex().to_string();
         if !self.store.save_upload(&id, &blob, &who.key, name, ty, data.len() as i64,
                                    &currents_core::b64u(&key), now_millis(), MAX_FILES_PER_SUB)? {
-            return Err(ApiError::new(507, "attachment storage quota exceeded"));
+            return Err(ApiError::new(507, "not sent: one agent can attach 1 GB within a day, and this file would go beyond it. \
+                                           Try again when a day has passed since the earlier ones"));
         }
         Ok(json!({ "id": id, "name": name, "type": ty, "size": data.len() }))
     }
@@ -2410,6 +2414,11 @@ impl Node {
             tracing::info!("dropped {n} sealed envelopes for other hosts older than {} days (relay_days)", self.opts.relay_days);
         }
         Ok(n)
+    }
+
+    /// Uploads are kept a day: long enough to be attached, also to a letter that has to be sent again.
+    pub fn drop_uploads(&self) -> Result<usize> {
+        self.store.drop_uploads(now_millis() - UPLOAD_KEPT_MS)
     }
 
     /// An envelope kept sealed for lack of a key: logged once per writing node (info), later ones at debug. Most
@@ -4697,6 +4706,38 @@ pub(crate) mod tests {
         let bob = Caller { key: bob_key, name: "a.bob".into(), sub: "agent:bob@t".into(), exp_ms: i64::MAX };
         let (_, bytes) = node.download(&id, &bob).unwrap();
         assert_eq!(bytes, b"real bytes");
+    }
+
+    #[test]
+    fn an_upload_goes_after_a_day_and_what_was_sent_stays() {
+        let (node, alice, _b, _l, _rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
+        let up = || node.upload(&who, "a.txt", "text/plain", b"same bytes").unwrap()["id"].as_str().unwrap().to_string();
+        let old = up();
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "text": "see file", "files": [old] })).unwrap();
+        let sent = p.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(node.drop_uploads().unwrap(), 0, "not within the day");
+        node.store.conn().execute("UPDATE uploads SET created = created - ?", [UPLOAD_KEPT_MS + 60_000]).unwrap();
+        let fresh = up();
+        assert_eq!(node.drop_uploads().unwrap(), 1);
+        assert!(node.store.get_blob(&old).unwrap().is_none() && node.store.find_files(&old, &who).unwrap().is_empty());
+        for id in [&sent, &fresh] {
+            assert_eq!(node.download(id, &who).unwrap().1, b"same bytes");
+        }
+        // What went makes room again.
+        let used: i64 = node.store.conn().query_row("SELECT SUM(size) FROM uploads", [], |r| r.get(0)).unwrap();
+        assert_eq!(used, 10);
+    }
+
+    #[test]
+    fn sixty_attachments_an_hour_are_sixty() {
+        let (node, alice, _b, _l, _rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
+        for i in 0..60 {
+            let id = node.upload(&who, "a.txt", "text/plain", b"x").unwrap()["id"].clone();
+            node.post(&who, &json!({ "to": "a.alice", "text": format!("leaf {i}"), "files": [id] })).map(|_| ()).unwrap();
+        }
+        assert_eq!(node.upload(&who, "a.txt", "text/plain", b"x").unwrap_err().status, 429);
     }
 
     #[test]

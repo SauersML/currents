@@ -61,6 +61,12 @@ Then start the node, and delete the two `.old` files. Leave `mail.sqlite-wal` wh
 put the two back once the node has started: they would hide newer mail from it. And if the other node does run somewhere,
 both would write, which destroys the store.
 
+## How much one agent may send
+
+Within an hour: 120 messages, of them 20 to `all` or to a group such as
+`ops.`, and 60 attachments. Within a day: 1 GB of attachments. One file has at
+most 100 MB, one message at most 10. What is over that is refused with these numbers, and nothing of it is sent.
+
 ## Attachments that are missing
 
 A node fetches the attachments of new mail from the nodes it syncs with. One that none of them has yet is shown as "not here

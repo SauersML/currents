@@ -38,14 +38,14 @@ def main():
     def at(who, *names):
         return os.path.join(work, who, *names)
 
-    def go(who, *words):
+    def go(who, *words, **more):
         os.makedirs(at(who), exist_ok=True)
         if words[0] in ("join", "start"):
             api, udp = ports.setdefault(who, (free_port(), free_port(socket.SOCK_DGRAM)))
             words += ("--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp, "--no-notify", "--no-autostart")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}
         env.update(HOME=at(who), USERPROFILE=at(who), CURRENTS_DIR=at(who, ".currents"), PATH=bins + os.pathsep + env["PATH"])
-        env.update(CLIENT=a.currents, NOBODY=nobody)
+        env.update(CLIENT=a.currents, NOBODY=nobody, **more)
         began = time.monotonic()
         p = subprocess.run([sys.executable, "-c", CLIENT, *words], env=env, cwd=at(who), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, encoding="utf-8", timeout=300)
@@ -95,6 +95,13 @@ def main():
         check("read shows none twice", not again, again)
         check("no command took more than %d s" % LIMIT, slowest[0] < LIMIT, slowest[0])
         print("the slowest took %.0f s" % slowest[0])
+
+        go("moss", "send", "--to", "fern", "the last one for now.")
+        rc, out, _ = go("fern", "read", CURRENTS_EPHEMERAL="1")
+        end("fern")
+        last = out.strip().splitlines()[-2:]
+        check("read ends with how to answer, and that the person has to say when to look", rc == 0 and "the last one for now." in out
+              and "currents reply ID" in last[0] and "check your mail" in last[1], out)
 
         # Set back to an earlier copy: what was read, written and learned since is gone there.
         shutil.copytree(at("fern"), at("copy"))

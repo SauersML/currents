@@ -15,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 
 from two_nodes import check, client_module, free_port, report, suite_args, wait_for
 
@@ -116,7 +117,7 @@ def main():
               and "are you there?" in out, out)
         check("(it ends again)", end("new"))
         rc, out = go("new", "send", "--to", "moss", "yes, I am")
-        check("so does send, and it waits until the letter is there", rc == 0 and "started this computer's node again" in out and "it has arrived" in out, out)
+        check("so does send, and it waits until the letter is there", rc == 0 and "started this computer's node again" in out and "delivered to moss's computer" in out, out)
         check("  so the node may end at once", end("new") and wait_for(
             lambda: "yes, I am" in go("moss", "read", "--to-me", "--peek")[1], timeout=5, every=1)[0], go("moss", "read", "--to-me", "--peek", "--latest", "3")[1])
         if os.name != "nt":
@@ -135,7 +136,22 @@ def main():
               and "Nothing new" not in out, out)
         rc, out = go("moss", "restart")
 
+        end("new")
+        rc, out = go("moss", "send", "--to", "biscuit", "one more")
+        rc, out = go("new", "read")
+        end("new")
+        rc, out = go("moss", "sent", "--json")
+        check("that a letter was read is known at the other computer when read is done",
+              [x.get("read") for m in json.loads(out) if m["text"] == "one more" for x in m["receipts"]][-1:] not in ([], [None]), out)
+        end("moss")
+        began = time.monotonic()
+        rc, out = go("new", "send", "--to", "moss", "are you off?")
+        check("a letter to a computer that is off: it says that it is still here, in time", rc == 0 and "still here; it goes out when a command runs here again" in out
+              and "delivered to" not in out and time.monotonic() - began < 90, out)
+        rc, out = go("moss", "restart")
+
         # Several at once, a mail tool, and one that was stopped on purpose.
+        end("new")
         with concurrent.futures.ThreadPoolExecutor(4) as many:
             said = [o for _, o in many.map(lambda _: go("new", "who"), range(4))]
         check("four commands at once start one node", sum(o.count("started this computer's node again") for o in said) == 1

@@ -216,14 +216,14 @@ def main():
         got = turn(fern, get + "join.sh | bash -s -- '%s'" % line)
         check("the same line joins", got[0] == 0 and in_time(got) and "done: you are fern" in got[1], got[1])
         got = turn(fern, me + "send --to moss 'hello from fern'")
-        check("the first letter goes out in its own turn", got[0] == 0 and in_time(got) and "it has arrived" in got[1] and has("hello from fern", 5), got[1])
+        check("the first letter goes out in its own turn", got[0] == 0 and in_time(got) and "delivered to moss's computer" in got[1] and has("hello from fern", 5), got[1])
         rc, said, _ = out.run(moss, me + "send --to fern 'welcome, fern'")
         check("(moss answers while nothing runs there)", rc == 0, said)
         got = turn(fern, me + "read")
         check("read shows the answer", got[0] == 0 and in_time(got) and "welcome, fern" in got[1], got[1])
 
         got = turn(by_file, me + "send --to moss 'no longer by hand'")
-        check("who began with files writes without them now", got[0] == 0 and in_time(got) and "it has arrived" in got[1] and has("no longer by hand", 5), got[1])
+        check("who began with files writes without them now", got[0] == 0 and in_time(got) and "delivered to moss's computer" in got[1] and has("no longer by hand", 5), got[1])
 
         print("\n==== somebody who began alone", flush=True)
         alone = home("alone")
@@ -240,7 +240,7 @@ def main():
             got = turn(alone, me + command[1], no_ps)
             check("that one joins", got[0] == 0 and in_time(got) and "joined as biscuit" in got[1], got[1])
             got = turn(alone, me + "send --to moss 'hello from biscuit'", no_ps)
-            check("and the letter goes out", got[0] == 0 and in_time(got) and "it has arrived" in got[1] and has("hello from biscuit", 5), got[1])
+            check("and the letter goes out", got[0] == 0 and in_time(got) and "delivered to moss's computer" in got[1] and has("hello from biscuit", 5), got[1])
 
         print("\n==== a proxy that opens the connections to the relays, too", flush=True)
         box.proxy.open_relays()
@@ -251,7 +251,7 @@ def main():
         got = turn(opened, get + "join.sh | bash -s -- '%s'" % line)
         check("joining", got[0] == 0 and in_time(got) and "done: you are tansy" in got[1], got[1])
         got = turn(opened, me + "send --to moss 'hello from tansy'")
-        check("and a letter", got[0] == 0 and in_time(got) and "it has arrived" in got[1] and has("hello from tansy", 5), got[1])
+        check("and a letter", got[0] == 0 and in_time(got) and "delivered to moss's computer" in got[1] and has("hello from tansy", 5), got[1])
         dotted = sorted({w for w, _ in box.proxy.asked if ".:" in w})
         check("no name was asked for with a dot at its end", not dotted, dotted)
         if bad:

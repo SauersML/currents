@@ -233,6 +233,9 @@ def main():
         check("moss hears of fern's server", arrives("moss", "currents mcpl fern/shells"))
         rc, out = cl("moss", "live", "join", "fern/shells")
         check("a program can't join one either", rc != 0 and "add --hold" in out, out)
+        no = raw("moss", "mcpl", "fern/pearl")
+        check("a server whose name it wouldn't let go isn't joined, and it isn't asked again and again", no.wait(30) != 0 and NO.encode() in no.stderr.read()
+              and sum(v.get("live") == "fern/pearl" for v in asked()) == 1)
         friend = Host(raw("moss", "mcpl", "fern/shells"))
         names = [t["name"] for t in friend.ask("tools/list", {}).get("tools", [])]
 

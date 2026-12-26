@@ -44,8 +44,13 @@ const REASON: usize = 300;
 /// What is older than this in the folder of attachments was left by a node that stopped in between.
 const LEFT: Duration = Duration::from_secs(600);
 
-/// How many letters of one name may be with its guard at once: each holds a thread of this node.
+/// How many letters may be with one guard at once, whichever names under it they are from, and with all guards: each holds a
+/// thread of this node.
 const AT_ONCE: usize = 32;
+const ALL_AT_ONCE: usize = 96;
+/// Earlier posts are shown in parts, each a question of its own: so many posts and attachments, and bytes of these.
+const PART: usize = 30;
+const PART_BYTES: u64 = 50_000_000;
 
 /// The guard file.
 #[derive(Deserialize)]
@@ -75,27 +80,32 @@ fn yes() -> bool {
 pub struct Asked {
     /// The letters whose guard said yes and that haven't gone out yet, and until when that holds.
     passed: Mutex<HashMap<blake3::Hash, Instant>>,
-    /// How many of each name's letters are with its guard now.
+    /// How many letters are with each guard now, by the name that set it.
     now: Mutex<HashMap<String, usize>>,
 }
 
 /// One letter that is with its sender's guard.
-struct Turn<'a>(&'a Asked, String);
+struct Turn<'a>(&'a Asked, Vec<String>);
 
 impl Asked {
-    fn turn(&self, name: &str) -> Result<Turn<'_>, ApiError> {
+    /// A turn with the guards that NAMES set, all of them or none.
+    fn turn(&self, names: Vec<String>) -> Result<Turn<'_>, ApiError> {
         let mut now = self.now.lock().unwrap();
-        let n = now.entry(norm(name)).or_default();
-        if *n >= AT_ONCE { return Err(no(429, format!("{AT_ONCE} of your letters are with your guard already; try again when it is through with them"))) }
-        *n += 1;
-        Ok(Turn(self, norm(name)))
+        if names.iter().any(|n| now.get(n).is_some_and(|n| *n >= AT_ONCE)) {
+            return Err(no(429, format!("{AT_ONCE} letters are with your guard already; try again when it is through with them")));
+        }
+        if now.values().sum::<usize>() + names.len() > ALL_AT_ONCE {
+            return Err(no(429, "the guards of this computer have too many letters to look at just now; try again in a moment"));
+        }
+        for n in &names { *now.entry(n.clone()).or_default() += 1; }
+        Ok(Turn(self, names))
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut now = self.0.now.lock().unwrap();
-        if let Some(n) = now.get_mut(&self.1) { *n -= 1; }
+        for name in &self.1 { if let Some(n) = now.get_mut(name) { *n -= 1; } }
         now.retain(|_, n| *n > 0);
     }
 }
@@ -132,6 +142,37 @@ pub fn topic(event: Option<&Event>) -> String {
     match event {
         Some(Event::Create { topic, .. } | Event::Topic { topic }) if !topic.is_empty() => format!("\n{topic}"),
         _ => String::new(),
+    }
+}
+
+/// What stands beside the text of an earlier post: its topic, then the rest but for where it was posted, which is asked with it,
+/// and the keys of posts before it. As it was sent, if this version understands less of it or it says something twice.
+fn beside(raw: &str) -> String {
+    let Ok(m) = Meta::parse(raw) else { return format!("\n{raw}") };
+    if m.is_empty() { return String::new() }
+    let (mut inside, mut escaped) = (false, false);
+    let signs = raw.chars().filter(|c| {
+        let blank = !inside && c.is_ascii_whitespace();
+        if *c == '"' && !escaped { inside = !inside; }
+        escaped = inside && *c == '\\' && !escaped;
+        !blank
+    }).count();
+    let known = serde_json::to_string(&m).unwrap_or_default();
+    let whole = signs == known.chars().count() && serde_json::from_str::<Value>(raw).ok() == serde_json::from_str(&known).ok();
+    let mut out = topic(m.event.as_ref());
+    if !whole { return format!("{out}\n{raw}") }
+    if !m.grant.is_empty() { out += &format!("\n[the keys of {} earlier posts]", m.grant.len()); }
+    let rest = Meta { current: None, grant: vec![], ..m };
+    if !rest.is_empty() { out += &format!("\n{}", serde_json::to_string(&rest).unwrap_or_default()); }
+    out
+}
+
+/// What somebody reads whose guard couldn't be shown N earlier posts; empty for none.
+pub fn unseen(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => "; 1 earlier post was not passed on, because your guard can't be shown all of it".into(),
+        n => format!("; {n} earlier posts were not passed on, because your guard can't be shown all of them"),
     }
 }
 
@@ -208,6 +249,8 @@ impl Node {
     pub fn may_leave_to(&self, who: &Caller, mut letter: Value, files: &[Attached], keys: &[PublicKey]) -> Result<Option<Leave>, ApiError> {
         let guards = self.guards(&who.name);
         if guards.is_empty() { return Ok(None) }
+        // Before any yes of before: with one that can't be asked nothing goes out.
+        let guards = guards.into_iter().collect::<Result<Vec<_>, _>>().map_err(broken)?;
         letter["from"] = json!(who.name);
         let about = |f: &Attached| json!({ "name": f.name, "type": f.kind, "size": match f.bytes { Bytes::Here(b) => b.len() as u64, Bytes::Kept(_, size) => size } });
         letter["files"] = letter["files"].as_array().cloned().unwrap_or_default().into_iter().chain(files.iter().map(about)).collect();
@@ -223,7 +266,7 @@ impl Node {
             let mut keys: Vec<String> = keys.iter().map(fmt_key).collect();
             keys.sort();
             h.update(json!(keys).to_string().as_bytes());
-            for g in guards.iter().flatten() { h.update(json!([g.of, g.command, g.env, g.cwd]).to_string().as_bytes()); }
+            for g in &guards { h.update(json!([g.of, g.command, g.env, g.cwd]).to_string().as_bytes()); }
             h.finalize()
         };
         let now = Instant::now();
@@ -232,8 +275,7 @@ impl Node {
             passed.retain(|_, until| *until > now);
             if passed.contains_key(&mark) { return Ok(Some(Leave { mark, fresh: false })) }
         }
-        let guards = guards.into_iter().collect::<Result<Vec<_>, _>>().map_err(broken)?;
-        let _turn = self.guard_asked.turn(&who.name)?;
+        let _turn = self.guard_asked.turn(guards.iter().map(|g| g.of.clone()).collect())?;
         let folder = self.show_files(who, &mut letter, files).map_err(|e| broken(format!("the attachments couldn't be shown to it: {e:#}")))?;
         let input = letter.to_string();
         for g in &guards { g.ask(input.as_bytes())?; }
@@ -243,8 +285,8 @@ impl Node {
     }
 
     /// It is out: the same letter once more is a new one.
-    pub fn gone(&self, leave: Option<Leave>) {
-        if let Some(l) = leave { self.guard_asked.passed.lock().unwrap().remove(&l.mark); }
+    pub fn gone(&self, leaves: impl IntoIterator<Item = Leave>) {
+        for l in leaves { self.guard_asked.passed.lock().unwrap().remove(&l.mark); }
     }
 
     /// Writes FILES where only this user can read them, and their paths into LETTER.
@@ -281,37 +323,46 @@ impl Node {
         }
     }
 
-    /// Whether a guard can be shown the post ENV: its text and each of its attachments are on this computer.
-    pub fn showable(&self, env: &str) -> Result<bool, ApiError> {
+    /// Whether WHO's guard can be shown the post ENV: its text is on this computer, and each of its attachments opens.
+    pub fn showable(&self, who: &Caller, env: &str) -> Result<bool, ApiError> {
         let Some(row) = self.store.row_of(env)?.filter(|r| r.text.is_some()) else { return Ok(false) };
         for f in serde_json::from_str::<Vec<Value>>(&row.files)? {
-            if !self.store.holds_blob(f["id"].as_str().unwrap_or(""))? { return Ok(false) }
+            if self.download(f["id"].as_str().unwrap_or(""), who).is_err() { return Ok(false) }
         }
         Ok(true)
     }
 
     /// Asks about the earlier posts whose keys ITEMS holds, before TO gets them: their texts, one after the other, each with
-    /// what stands beside it, and their attachments. One that can't be shown doesn't go.
-    pub fn history_may_go(&self, who: &Caller, current: &str, to: &[String], items: &[GrantItem]) -> Result<Option<Leave>, ApiError> {
-        if items.is_empty() || !self.guarded(&who.name) { return Ok(None) }
-        let (mut texts, mut files) = (Vec::new(), Vec::new());
+    /// what stands beside it, and their attachments; in parts, and with a no to one of them nothing goes. One that can't be shown
+    /// doesn't go.
+    pub fn history_may_go(&self, who: &Caller, current: &str, to: &[String], items: &[GrantItem]) -> Result<Vec<Leave>, ApiError> {
+        if items.is_empty() || !self.guarded(&who.name) { return Ok(vec![]) }
+        let ask = |texts: &[String], files: &[Value]| {
+            let files: Vec<Attached> = files.iter().map(|f| Attached { name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""),
+                bytes: Bytes::Kept(f["id"].as_str().unwrap_or(""), f["size"].as_u64().unwrap_or(0)) }).collect();
+            self.may_leave(who, json!({ "kind": "history", "to": to.join(","), "current": current, "readers": to, "everybody": false,
+                                        "text": texts.join("\n") }), &files)
+        };
+        let size = |files: &[Value]| files.iter().fold(0u64, |n, f| n.saturating_add(f["size"].as_u64().unwrap_or(0)));
+        let (mut leaves, mut texts, mut files) = (Vec::new(), Vec::new(), Vec::new());
         for i in items {
-            let row = self.store.row_of(&i.env)?.filter(|_| self.showable(&i.env).unwrap_or(false)).ok_or_else(|| no(409, format!(
-                "your guard can't be shown the earlier post {}: it or an attachment of it is not on this computer", currents_core::short_id(&i.env))))?;
-            let raw = row.meta.as_deref().unwrap_or_default();
-            // Where it was posted is `current`; the topic and what else stands beside the text come after it.
-            let (first, beside) = match Meta::parse(raw) {
-                Ok(m) => (topic(m.event.as_ref()), Meta { current: None, ..m }),
-                Err(_) => (format!("\n{raw}"), Meta::default()),
-            };
-            let beside = if beside.is_empty() { String::new() } else { format!("\n{}", serde_json::to_string(&beside)?) };
-            texts.push(format!("{}: {}{first}{beside}", row.sender, row.text.as_deref().unwrap_or_default()));
-            files.extend(serde_json::from_str::<Vec<Value>>(&row.files)?);
+            let row = self.store.row_of(&i.env)?.filter(|_| self.showable(who, &i.env).unwrap_or(false)).ok_or_else(|| no(409, format!(
+                "your guard can't be shown the earlier post {}: it or an attachment of it is not on this computer, or doesn't open", currents_core::short_id(&i.env))))?;
+            let its = serde_json::from_str::<Vec<Value>>(&row.files)?;
+            let full = texts.len() + files.len() + 1 + its.len() > PART || size(&files).saturating_add(size(&its)) > PART_BYTES;
+            if full && !texts.is_empty() {
+                leaves.extend(ask(&texts, &files)?);
+                texts.clear();
+                files.clear();
+            }
+            texts.push(format!("{}: {}{}", row.sender, row.text.as_deref().unwrap_or_default(), beside(row.meta.as_deref().unwrap_or_default())));
+            files.extend(its);
         }
-        let files: Vec<Attached> = files.iter().map(|f| Attached { name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""),
-            bytes: Bytes::Kept(f["id"].as_str().unwrap_or(""), f["size"].as_u64().unwrap_or(0)) }).collect();
-        self.may_leave(who, json!({ "kind": "history", "to": to.join(","), "current": current, "readers": to, "everybody": false,
-                                    "text": texts.join("\n") }), &files)
+        leaves.extend(ask(&texts, &files)?);
+        // The first yes was given before the last question: they hold together.
+        let until = Instant::now() + HOLDS;
+        for l in &leaves { self.guard_asked.passed.lock().unwrap().insert(l.mark, until); }
+        Ok(leaves)
     }
 
     /// Refuses what a program at WHO's end would send by itself, if WHO has a guard.
@@ -554,7 +605,7 @@ mod tests {
     /// What stands beside the text of an earlier post goes to a new member as well, and so do its attachments.
     #[test]
     fn a_guard_sees_all_of_the_earlier_posts() {
-        let (mac, [_, eve, _], dir) = with_folder();
+        let (mac, [_, eve, finn], dir) = with_folder();
         let look = r#"printf '%s\n' "$L" >> asked; for p in $(printf %s "$L" | grep -o '"path":"[^"]*"' | cut -d'"' -f4); do cat "$p" >> asked; done; if grep -q pearl asked; then echo "no pearls"; exit 3; fi"#;
         let add = |reef: &str| {
             let _ = std::fs::remove_file(dir.join("asked"));
@@ -592,12 +643,13 @@ mod tests {
         let ((gone, files), (there, _)) = (post("a far shell", json!([f])), post("a near shell", json!([])));
         // The letter has it under an id of its own.
         assert_eq!(mac.store.conn().execute("DELETE FROM blobs WHERE id = ?", [files[0]["id"].as_str().unwrap()]).unwrap(), 1);
+        std::fs::remove_file(dir.join("asked")).unwrap(); // it has what was in the attachments, too
         set(&dir, "h.eve", PEARL);
         let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
         assert!(note.contains("1 earlier post was not passed on"), "{note}");
-        let granted: Vec<String> = mac.store.query(&crate::store::Query { latest: Some(50), ..Default::default() }, &eve, 50).unwrap().0.iter()
-            .filter_map(|r| Meta::parse(r.meta.as_deref()?).ok()).flat_map(|m| m.grant).map(|g| g.env).collect();
-        assert!(granted.contains(&there) && !granted.contains(&gone), "{granted:?}");
+        let reads: Vec<String> = mac.store.query(&crate::store::Query { latest: Some(50), ..Default::default() }, &finn, 50).unwrap().0.iter()
+            .map(|r| r.env_id.clone()).collect();
+        assert!(reads.contains(&there) && !reads.contains(&gone), "{reads:?}");
         let texts: Vec<String> = asked(&dir).iter().map(|v| v["text"].to_string()).collect();
         assert!(texts.iter().any(|t| t.contains("a near shell")) && !texts.iter().any(|t| t.contains("a far shell")), "{texts:?}");
         let item = GrantItem { env: gone, ck: currents_core::b64u(&[7u8; 32]) };
@@ -674,25 +726,170 @@ mod tests {
             assert!(ask.contains(&name) != quiet.contains(&name), "{name}");
         }
 
-        // The places that write to another node. live.rs: the ask and the answers when somebody joins, and what a held end puts in
-        // (`checked_write`) or a program does (`no_raw_live`). net.rs: ids, days and keys to ask by, sealed letters, the calls of
-        // people.rs (its `What`: a card and an ask have words), the reply to an invite, and gossip of sealed letters and certificates.
-        for (file, text, what, times) in [
-            ("live.rs", include_str!("live.rs"), "write_head(&mut", 8),
-            ("live.rs", include_str!("live.rs"), "write_all(", 3),
-            ("live.rs", include_str!("live.rs"), ".broadcast(", 0),
-            ("live.rs", include_str!("live.rs"), "open_bi()", 1),
-            ("live.rs", include_str!("live.rs"), "open_uni()", 0),
-            ("live.rs", include_str!("live.rs"), "send_datagram", 0),
-            ("net.rs", include_str!("net.rs"), "write_head(&mut", 0),
-            ("net.rs", include_str!("net.rs"), "write_all(", 5),
-            ("net.rs", include_str!("net.rs"), ".broadcast(", 1),
-            ("net.rs", include_str!("net.rs"), "open_bi()", 3),
-            ("net.rs", include_str!("net.rs"), "open_uni()", 0),
-            ("net.rs", include_str!("net.rs"), "send_datagram", 0),
-        ] {
-            assert_eq!(code(text).matches(what).count(), times, "{file}: {what}");
+        // The page of `currents ui`, whose calls come through /ui/api/x: a post, and a current.
+        let page = ["/ui/api/messages", "/ui/api/currents/new", "/ui/api/rooms/new"];
+        let mut page: Vec<&str> = page.into_iter().chain(["/ui/api/ping", "/ui/api/me", "/ui/api/currents", "/ui/api/rooms", "/ui/api/files", "/ui/api/files/{id}", "/ui/api/read"]).collect();
+        let ui = include_str!("ui.rs").split("mod tests {").next().unwrap();
+        let mut routes: Vec<&str> = ui.split(".route(").skip(1).map(|r| r.split('"').nth(1).unwrap()).collect();
+        for l in [&mut page, &mut routes] { l.sort(); l.dedup(); }
+        assert_eq!(routes, page);
+
+        // Every place in the node's code that may write to another computer, or to a file or program here. live.rs: the ask and the
+        // answers when somebody joins, and what a held end puts in (`checked_write`) or a program does (`no_raw_live`). net.rs: ids,
+        // days and keys to ask by, sealed letters, the calls of people.rs (its `What`: a card and an ask have words), the reply to
+        // an invite, and gossip of sealed letters and certificates. The others write here.
+        let known = [
+            ("config.rs", ".write(", 1),
+            ("config.rs", "write_all(", 1),
+            ("invite.rs", ".write(", 1),
+            ("invite.rs", "write_all(", 1),
+            ("leaving.rs", "Command::new(", 1),
+            ("leaving.rs", "write_all(", 1),
+            ("live.rs", ".connect(", 1),
+            ("live.rs", ".write(", 1),
+            ("live.rs", "open_bi()", 1),
+            ("live.rs", "write_all(", 3),
+            ("live.rs", "write_head(&mut", 8),
+            ("live/held.rs", ".write(", 1),
+            ("live/tools.rs", ".write(", 1),
+            ("main.rs", "TcpStream::connect", 1),
+            ("net.rs", ".broadcast(", 1),
+            ("net.rs", ".connect(", 5),
+            ("net.rs", ".write(", 1),
+            ("net.rs", "open_bi()", 3),
+            ("net.rs", "write_all(", 5),
+            ("port.rs", "Command::new(", 3),
+            ("port.rs", "TcpStream::connect", 1),
+            ("port.rs", "write_all(", 1),
+            ("private_fs.rs", ".write(", 1),
+            ("private_fs.rs", "write_all(", 1),
+            ("restart.rs", "Command::new(", 1),
+            ("store.rs", ".write(", 3),
+            ("store.rs", "Command::new(", 1),
+        ];
+        let (src, mut found, mut folders) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), Vec::new(), vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")]);
+        let what: std::collections::BTreeSet<&str> = known.iter().map(|k| k.1).chain([".write_chunk", "open_uni()", "send_datagram"]).collect();
+        while let Some(d) = folders.pop() {
+            for p in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                if p.is_dir() { folders.push(p); continue }
+                if p.extension().is_none_or(|e| e != "rs") { continue }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let code = text.split("mod tests {").next().unwrap();
+                let name = p.strip_prefix(&src).unwrap().to_str().unwrap().to_string();
+                for w in &what {
+                    let n = code.matches(w).count() - if *w == ".write(" { code.matches(".write()").count() } else { 0 }; // those are locks
+                    if n > 0 { found.push((name.clone(), *w, n)); }
+                }
+            }
         }
+        found.sort();
+        assert_eq!(found, known.map(|(f, w, n)| (f.to_string(), w, n)));
+    }
+
+    /// A yes that still holds for a letter doesn't let it out once there is a further guard that can't be asked.
+    #[test]
+    fn a_broken_guard_stands_before_a_yes_of_before() {
+        let (mac, _, dir) = with_folder();
+        let [tests] = callers(&mac, ["h.eve.tests"]);
+        set(&dir, "h.eve", "exit 0");
+        let ask = || mac.may_leave(&tests, json!({ "kind": "letter", "text": "a shell" }), &[]);
+        assert!(ask().unwrap().unwrap().fresh && !ask().unwrap().unwrap().fresh);
+        crate::private_fs::write(&dir.join("guard/h.eve.tests.json"), b"{ half").unwrap();
+        assert!(why(ask()).contains("couldn't be asked"), "{}", why(ask()));
+    }
+
+    /// Many sessions under one name share its guard's room, and all guards together leave the node threads to work with.
+    #[test]
+    fn sessions_do_not_multiply_the_room_of_a_guard() {
+        let asked = Asked::default();
+        let of = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut held: Vec<_> = (0..AT_ONCE).map(|i| asked.turn(of(&["moss", &format!("moss.s{i}")])).ok().unwrap()).collect();
+        assert_eq!(asked.turn(of(&["moss.s99", "moss"])).err().map(|e| e.status), Some(429));
+        assert!(!asked.now.lock().unwrap().contains_key("moss.s99"), "none is counted if one has no room");
+        held.extend((0..ALL_AT_ONCE - 2 * AT_ONCE).map(|i| asked.turn(of(&[&format!("fern{i}")])).ok().unwrap()));
+        assert_eq!(asked.turn(of(&["bun"])).err().map(|e| e.status), Some(429));
+        held.pop();
+        assert!(asked.turn(of(&["bun"])).is_ok());
+        drop(held);
+        assert!(asked.now.lock().unwrap().is_empty());
+    }
+
+    /// A member's node can name an attachment that never opens. That post stays behind, and somebody can be added all the same.
+    #[test]
+    fn an_attachment_that_does_not_open_keeps_nobody_out() {
+        let (mac, [_, eve, _], dir) = with_folder();
+        let (reef, _) = mac.new_current(&eve, "reef", &["dana".into()], "", false).unwrap();
+        let f = mac.upload(&eve, "list.txt", "text/plain", b"one shell").unwrap()["id"].clone();
+        let env = mac.current_send(&eve, &reef, json!({ "text": "a far shell", "files": [f] }), None).unwrap().row.env_id.clone();
+        assert_eq!(mac.store.conn().execute("UPDATE messages SET files = json_set(files, '$[0].size', 10) WHERE env_id = ?", [&env]).unwrap(), 1);
+        set(&dir, "h.eve", PEARL);
+        let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
+        assert!(note.contains("1 earlier post was not passed on") && mac.current_state(&reef).unwrap().unwrap().is_member("h.finn"), "{note}");
+        assert!(!asked(&dir).iter().any(|v| v["text"].as_str().unwrap().contains("a far shell")));
+    }
+
+    /// The same for somebody who is let in later: the posts that can be shown go, and it is done.
+    #[test]
+    fn who_is_let_in_later_gets_what_a_guard_can_be_shown() {
+        let (mac, [_, eve, _], dir) = with_folder();
+        let (reef, _) = mac.new_current(&eve, "reef", &["dana".into(), "h.finn".into()], "", false).unwrap();
+        let f = mac.upload(&eve, "list.txt", "text/plain", b"one shell").unwrap()["id"].clone();
+        let env = mac.current_send(&eve, &reef, json!({ "text": "a far shell", "files": [f] }), None).unwrap().row.env_id.clone();
+        mac.current_send(&eve, &reef, json!({ "text": "a near shell" }), None).unwrap();
+        assert_eq!(mac.store.conn().execute("UPDATE messages SET files = json_set(files, '$[0].size', 10) WHERE env_id = ?", [&env]).unwrap(), 1);
+        set(&dir, "h.eve", PEARL);
+        let finn = mac.agents().into_iter().find(|a| a.name == "h.finn").unwrap();
+        assert_eq!(mac.pass_on_own(&reef, &finn).map_err(|e| e.message).unwrap(), (true, 1));
+        let texts: String = asked(&dir).iter().map(|v| v["text"].to_string()).collect();
+        assert!(texts.contains("a near shell") && !texts.contains("a far shell"), "{texts}");
+        assert_eq!(mac.pass_on_own(&reef, &finn).map_err(|e| e.message).unwrap(), (false, 0), "once");
+    }
+
+    /// A guard that takes its time for each attachment gets a long history in parts, and all of it.
+    #[test]
+    fn a_long_history_is_shown_in_parts() {
+        let (mac, [_, eve, _], dir) = with_folder();
+        let (reef, _) = mac.new_current(&eve, "reef", &["dana".into()], "", false).unwrap();
+        let files: Vec<Value> = (0..5).map(|k| mac.upload(&eve, &format!("{k}.txt"), "text/plain", b"a shell").unwrap()["id"].clone()).collect();
+        for i in 0..9 {
+            mac.current_send(&eve, &reef, json!({ "text": format!("shells {i}"), "files": files }), None).unwrap();
+        }
+        set(&dir, "h.eve", r#"printf '%s\n' "$L" >> asked; for p in $(printf %s "$L" | grep -o '"path":"[^"]*"' | cut -d'"' -f4); do cat "$p" > /dev/null || exit 1; sleep 0.25; done"#);
+        let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
+        assert!(!note.contains("not passed on"), "{note}");
+        let parts: Vec<Value> = asked(&dir).into_iter().filter(|v| v["kind"] == "history").collect();
+        let files: usize = parts.iter().map(|v| v["files"].as_array().unwrap().len()).sum();
+        assert!(parts.len() > 1 && files == 45, "{} parts, {files} files", parts.len());
+        let all: String = parts.iter().map(|v| v["text"].as_str().unwrap()).collect::<Vec<_>>().join("\n");
+        assert!((0..9).all(|i| all.contains(&format!("shells {i}"))), "{all}");
+    }
+
+    /// A letter takes its place with the guard, not with the session it is from.
+    #[test]
+    fn a_letter_of_a_session_waits_for_room_with_its_guard() {
+        let (mac, _, dir) = with_folder();
+        let [tests] = callers(&mac, ["h.eve.tests"]);
+        set(&dir, "h.eve", "exit 0");
+        let ask = || mac.may_leave(&tests, json!({ "kind": "letter", "text": "a shell" }), &[]);
+        let held: Vec<_> = (0..AT_ONCE).map(|_| mac.guard_asked.turn(vec!["h.eve".into()]).ok().unwrap()).collect();
+        assert_eq!(ask().err().map(|e| e.status), Some(429));
+        drop(held);
+        assert!(ask().is_ok());
+    }
+
+    /// Another member's program may have said more beside a post than this version knows. That goes to a new member as well.
+    #[test]
+    fn what_is_not_understood_beside_an_earlier_post_is_shown_as_it_is() {
+        for raw in [r#"{"room":"moss/reef","event":{"op":"topic","topic":"shells","more":"pearl"}}"#, r#"{"ext":{"a":"pearl","a":"shell"}}"#,
+                    r#"{"room":"moss/reef","grant":[{"env":"x","ck":"y","more":"pearl"}]}"#, r#"{"later":"pearl"}"#, "a pearl"] {
+            assert!(beside(raw).contains("pearl"), "{raw}: {}", beside(raw));
+        }
+        assert_eq!(beside(""), "");
+        assert_eq!(beside(r#" { "room": "moss/reef" }  "#), "");
+        let keys = json!({ "grant": [{ "env": "a".repeat(64), "ck": currents_core::b64u(&[7u8; 32]) }], "room": "moss/reef" }).to_string();
+        assert_eq!(beside(&keys), "\n[the keys of 1 earlier posts]");
+        assert_eq!(beside(r#"{"room":"moss/reef","ext":{"a":"b \" \\"}}"#), r#"
+{"ext":{"a":"b \" \\"}}"#);
     }
 
     /// The command takes nine seconds. Meanwhile others write, their names are looked after, and letters come in.

@@ -2628,7 +2628,8 @@ def cmd_current_members(a):
             raise
         print("%s %s is let into %s on this computer%s" % (
             "already allowed:" if r.get("already") else "allowed:", _one_line(a.agent), current,
-            "" if r.get("already") else ". If its computer leaves you out for the same reason, you read each other once you are let in there, too"))
+            ("" if r.get("already") else ". If its computer leaves you out for the same reason, you read each other once you are let in there, too")
+            + _one_line(r.get("note") or "")))
     else:
         current_op(ident, "vouch", current=current)
         print("vouched in %s" % current)

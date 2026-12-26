@@ -1601,12 +1601,12 @@ impl Node {
             if files.len() < attached.len() {
                 return refuse(ApiError::new(409, "an attachment has not reached this node yet; try again soon"));
             }
-            let earlier = if meta.grant.is_empty() { Ok(None) } else {
+            let earlier = if meta.grant.is_empty() { Ok(vec![]) } else {
                 let readers: Vec<String> = letter["readers"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
                 self.history_may_go(who, &thread, &readers, &meta.grant)
             };
-            match earlier.and_then(|e| Ok([e, self.may_leave_to(who, letter, &files, &recipients)?])) {
-                Ok(yes) => leaves.extend(yes.into_iter().flatten()),
+            match earlier.and_then(|e| Ok((e, self.may_leave_to(who, letter, &files, &recipients)?))) {
+                Ok((earlier, this)) => leaves.extend(earlier.into_iter().chain(this)),
                 Err(e) => return refuse(e),
             }
             if leaves.iter().any(|l| l.fresh) {
@@ -1781,7 +1781,7 @@ impl Node {
             }
         };
         drop(sending);
-        for l in leaves { self.gone(Some(l)); }
+        self.gone(leaves);
         if !meta.grant.is_empty() {
             self.apply_grant(&env, &o.header, &meta, &agents)?;
         }
@@ -2290,10 +2290,16 @@ impl Node {
         // Before the add, so that a no leaves the current as it is.
         let looks = plan.mode == Mode::Private && self.guarded(&who.name);
         // What it can't be shown is not passed on.
-        let earlier = || -> Result<(Vec<GrantItem>, usize), ApiError> {
+        let mut can: HashMap<String, bool> = HashMap::new(); // each is opened once for this
+        let mut earlier = || -> Result<(Vec<GrantItem>, usize), ApiError> {
             let all: Vec<GrantItem> = self.current_keys(who, current)?.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
             let (mut items, before) = (Vec::new(), all.len());
-            for i in all { if self.showable(&i.env)? { items.push(i); } }
+            for i in all {
+                let known = can.get(&i.env).copied();
+                let ok = match known { Some(ok) => ok, None => self.showable(who, &i.env)? };
+                if known.is_none() { can.insert(i.env.clone(), ok); }
+                if ok { items.push(i); }
+            }
             let unseen = before - items.len();
             Ok((items, unseen))
         };
@@ -2302,7 +2308,7 @@ impl Node {
             let (items, _) = earlier()?;
             seen.extend(items.iter().map(|i| i.env.clone()));
             self.history_may_go(who, current, names, &items)?
-        } else { None };
+        } else { vec![] };
         let text = format!("added {}", names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", "));
         self.post(who, &json!({ "to": plan.to, "thread": current, "text": text, "mode": plan.mode.as_str(), "room": current, "event": ev })).map(|p| seen.insert(p.row.env_id.clone()))?;
         self.gone(leaves);
@@ -2315,10 +2321,7 @@ impl Node {
                 Ok(l) => { self.gone(l); seen.extend(new.into_iter().map(|i| i.env)); }
                 Err(e) => kept_back = Some(format!("; what was posted there just now was not passed on to them: {}", e.message)),
             }
-            if unseen > 0 {
-                let (posts, them) = if unseen == 1 { ("post was", "it or an attachment of it is") } else { ("posts were", "they or their attachments are") };
-                kept_back.get_or_insert_default().push_str(&format!("; {unseen} earlier {posts} not passed on to them, because your guard can't be shown it: {them} not on this computer"));
-            }
+            kept_back.get_or_insert_default().push_str(&crate::leaving::unseen(unseen));
         }
         let mut note = String::new();
         if plan.mode == Mode::Private {
@@ -3736,7 +3739,8 @@ impl Node {
         let (taken, left) = self.vouched_sides(current, &members)?;
         let Some((a, _)) = left.iter().find(|l| is(&l.0)) else {
             if let Some(a) = taken.iter().find(|a| is(a) && fmt_key(&a.key) == key) {
-                return Ok(json!({ "already": !self.pass_on_own(current, a)? }));
+                let (now, unseen) = self.pass_on_own(current, a)?;
+                return Ok(json!({ "already": !now, "note": crate::leaving::unseen(unseen) }));
             }
             return Err(ApiError::new(404, "nobody of that name is left out of this current here for the name"));
         };
@@ -3749,28 +3753,35 @@ impl Node {
         self.trust.send_modify(|g| *g += 1);
         self.resync.notify_one();
         // Refused while their ML-KEM key is on its way: tried again (`awaiting_kem`), and then they are let in already.
-        self.pass_on_own(current, a)?;
-        Ok(json!({ "already": false }))
+        let (_, unseen) = self.pass_on_own(current, a)?;
+        Ok(json!({ "already": false, "note": crate::leaving::unseen(unseen) }))
     }
 
     /// Once: what the agents here posted in the private `current` since `a` is in it, and what was not sealed to `a`
     /// while it was left out here, it gets the keys of now. They go to the current, as a vouched member takes them nowhere
     /// else: where history starts with one's own join, only for posts that every member of now may read.
-    /// Whether that was still to be done.
-    fn pass_on_own(&self, current: &str, a: &Agent) -> Result<bool, ApiError> {
+    /// Whether that was still to be done, and how many posts a guard couldn't be shown, which stay here.
+    pub(crate) fn pass_on_own(&self, current: &str, a: &Agent) -> Result<(bool, usize), ApiError> {
         let done = format!("passed_on:{current} {}", vouched_id(a));
-        if self.store.has_setting(&done)? { return Ok(false) }
+        if self.store.has_setting(&done)? { return Ok((false, 0)) }
         let state = self.current_state(current)?.filter(|s| s.private());
         let Some((state, since)) = state.as_ref().and_then(|s| Some((s, s.members.get(&norm(&a.name))?))) else {
             self.store.set_mark(&done)?;
-            return Ok(true);
+            return Ok((true, 0));
         };
         let since = if state.history == currents_core::current::History::Full { since } else { state.members.values().max().unwrap_or(since) };
-        let mut held = Vec::new();
+        let (mut held, mut unseen) = (Vec::new(), 0);
         for who in self.local_agents().iter().filter(|w| state.is_member(&w.name)) {
             let own = self.store.posted_by(current, &who.name, &fmt_key(&self.me()), since)?;
-            let items: Vec<GrantItem> = self.store.current_keys(current, who, false)?.into_iter().filter(|(env, _)| own.contains(env))
+            let mut items: Vec<GrantItem> = self.store.current_keys(current, who, false)?.into_iter().filter(|(env, _)| own.contains(env))
                 .map(|(env, ck)| GrantItem { env, ck }).collect();
+            if self.guarded(&who.name) {
+                let all = items.len();
+                let mut can = Vec::new();
+                for i in items { if self.showable(who, &i.env)? { can.push(i); } }
+                items = can;
+                unseen += all - items.len();
+            }
             // Each one's own posts, so each one's own guard. The others' go all the same.
             match self.history_may_go(who, current, std::slice::from_ref(&a.name), &items) {
                 Ok(mark) => self.gone(mark),
@@ -3781,7 +3792,7 @@ impl Node {
         // Without the mark: `allow` again tries again.
         if !held.is_empty() { return Err(ApiError::new(422, format!("{} is let in, but {}", a.name, held.join("; ")))) }
         self.store.set_mark(&done)?;
-        Ok(true)
+        Ok((true, unseen))
     }
 
     /// Tells the members of each current at this computer, once per key and quietly, who is left out of it here for the name.
@@ -5290,9 +5301,9 @@ pub(crate) mod tests {
         let mut under_way: Vec<_> = (0..100).map_while(|_| node.charge_blob(&blob, full).ok()).collect();
         assert_eq!(under_way.len(), BURST as usize);
         assert!(node.charge_blob(&blob, full).err().unwrap().downcast_ref::<Deferred>().is_some());
-        under_way.pop().unwrap().came(100);
-        assert!(node.charge_blob(&blob, full).is_err(), "it did cost its 100 bytes");
-        assert!(node.charge_blob(&blob, full - 200.0).is_ok(), "a 100-byte attachment frees the rest of its reservation");
+        under_way.pop().unwrap().came(MAX_BLOB / 2);
+        assert!(node.charge_blob(&blob, full).is_err(), "half of it came and is paid for");
+        assert!(node.charge_blob(&blob, full / 3.0).is_ok(), "the rest of the reservation is free again");
     }
 
     #[test]

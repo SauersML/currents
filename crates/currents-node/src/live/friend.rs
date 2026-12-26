@@ -22,7 +22,7 @@ use currents_core::now_ts;
 use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
 
-use super::{carry, joining, of, socket_only, valid_name, Program, Times, Upgrade, CLOSED, OTHER_KEY};
+use super::{carry, join_may_go, joining, of, socket_only, valid_name, Program, Times, Upgrade, CLOSED, OTHER_KEY};
 use crate::api::AppState;
 use crate::mcpl::{Host, EXPIRED};
 use crate::node::{break_tags, one_line, plain_name, ApiError, Caller, Node};
@@ -54,6 +54,8 @@ const MAX_PUSH: usize = 4000;
 /// Pieces of content in an answer, and in a push.
 const MAX_BLOCKS: usize = 100;
 const MAX_PUSH_BLOCKS: usize = 10;
+/// The versions of MCP this one knows of, the newest last.
+const MCP: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const VERSION: &str = concat!("currents-node-", env!("CARGO_PKG_VERSION"));
 
 /// GET /api/live/mcpl?of=OPENER/NAME: MCP on this WebSocket, one JSON message a line.
@@ -62,6 +64,8 @@ pub async fn handler(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQ
     // Said here, once: `run` would go on trying.
     let (_, name) = id.split_once('/').ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
     valid_name(name)?;
+    // Once for as long as this program runs. With a no it doesn't start, until its host starts it again.
+    join_may_go(&s.node, &who, &id).await?;
     let replaced = s.sockets.register(&format!("{} {id}", who.sub))?;
     Ok(ws.on_upgrade(move |socket| run(socket, s.node, who, id, replaced)))
 }
@@ -382,7 +386,10 @@ impl Between {
     async fn checked(&mut self, node: &Arc<Node>, who: &Caller, mut m: Value) -> Option<Value> {
         if m["method"] != "tools/call" {
             let said = |m: &Value| ["params", "result"].into_iter().find(|k| m[k]["reason"].is_string());
-            if let Some(k) = said(&m).filter(|_| node.guarded(&who.name)) { m[k].as_object_mut()?.remove("reason"); }
+            if !node.guarded(&who.name) { return Some(m) }
+            if let Some(k) = said(&m) { m[k].as_object_mut()?.remove("reason"); }
+            // A day can say something, too. Without a guard a newer one than these goes through.
+            if m["method"] == "initialize" && !MCP.iter().any(|v| m["params"]["protocolVersion"] == *v) { m["params"]["protocolVersion"] = json!(MCP[MCP.len() - 1]); }
             return Some(m);
         }
         let call = &m["params"];
@@ -853,6 +860,24 @@ mod tests {
     /// The id of what the server was asked last.
     fn last(b: &Between) -> Value {
         b.to_server.last().unwrap()["id"].clone()
+    }
+
+    #[tokio::test]
+    async fn with_a_guard_only_a_known_version_of_mcp_goes_out() {
+        let (mut node, _, _, _, _rx) = crate::node::tests::setup();
+        let dir = std::env::temp_dir().join(format!("currents-friend-guard-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        crate::private_fs::create_dir(&dir.join("guard")).unwrap();
+        crate::private_fs::write(&dir.join("guard/a.bob.json"), json!({ "command": ["/bin/sh", "-c", "exit 0"], "cwd": dir }).to_string().as_bytes()).unwrap();
+        node.opts.identities_dir = vec![dir.join("identities")];
+        let node = Arc::new(node);
+        for (who, said, goes) in [("a.bob", "4711-08-15", "2025-11-25"), ("a.bob", "2025-03-26", "2025-03-26"), ("a.fern", "2027-01-01", "2027-01-01")] {
+            let who = Caller { key: String::new(), name: who.into(), sub: String::new(), exp_ms: 0 };
+            let mut b = Between::new("alice/tools");
+            b.from_host(&json!({ "id": 0, "method": "initialize", "params": { "protocolVersion": said } }));
+            b.joined();
+            let hello = b.to_server.remove(0);
+            assert_eq!(b.checked(&node, &who, hello).await.unwrap()["params"]["protocolVersion"], goes);
+        }
     }
 
     /// Whatever the host says, and wherever: the server gets a tool's arguments, which the agent's guard sees, and a reason,

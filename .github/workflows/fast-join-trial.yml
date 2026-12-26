@@ -3,6 +3,7 @@ name: fast-join-trial
 on:
   push:
     branches: [fast-join]
+    paths: [.github/fast-join-go]
 permissions:
   contents: read
 concurrency:

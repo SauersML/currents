@@ -817,36 +817,48 @@ mod tests {
     /// However many reactions that do not count come after one that does, it stays, whether the removal comes before or after them.
     #[test]
     fn no_number_of_reactions_that_do_not_count_replaces_one_that_does() {
+        let (mac, pod, ops, moss) = sealed_net();
+        let carol = Seed::generate();
+        hold(&ops, "ops.carol", &carol);
+        ops.certify_identities();
+        let nodes = [&mac, &pod, &ops];
+        for a in nodes {
+            for b in nodes {
+                for c in a.store.certs_at(None, i64::MAX).unwrap() { b.take_cert(&c).unwrap(); }
+                for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
+            }
+        }
+        let seed = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
+        let dana = pod.verify(&token(&seed, "dana", &pod)).unwrap();
+        let written = |n: &Node| -> Vec<currents_core::envelope::Envelope> {
+            let ids: Vec<String> = n.store.read().prepare("SELECT env_id FROM messages WHERE day != 'local' AND node = ? ORDER BY id").unwrap()
+                .query_map([fmt_key(&n.me())], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            n.store.envelopes(&ids).unwrap().iter().map(|e| serde_json::from_str(e).unwrap()).collect()
+        };
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+        mac.new_current(&moss, "plan", &["dana".into(), "ops.carol".into()], "", false).unwrap();
+        let letter = mac.current_send(&moss, "h.bob/plan", json!({ "text": "one" }), None).unwrap().row.env_id;
+        sync(&mac, &pod);
+        let made = written(&mac);
+        wait();
+        pod.react(&dana, &letter, Some("thanks")).unwrap();
+        wait();
+        mac.current_op(&moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+        let removal: Vec<_> = written(&mac).into_iter().filter(|e| !made.iter().any(|m| m.id == e.id)).collect();
+        wait();
+        for i in 0..45 { pod.react(&dana, &letter, Some(&format!("no {i}"))).unwrap(); }
+        let reactions = written(&pod);
+        assert!(!removal.is_empty() && reactions.len() == 46);
         for removal_first in [true, false] {
-            let n = net();
-            n.mac.new_current(&n.moss, "plan", &["dana".into()], "", false).unwrap();
-            let letter = n.mac.current_send(&n.moss, "h.bob/plan", json!({ "text": "one" }), None).unwrap().row.env_id;
-            sync(&n.mac, &n.pod);
-            let remove = || {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            };
-            n.pod.react(&n.dana, &letter, Some("thanks")).unwrap();
-            remove();
-            for i in 0..45 { n.pod.react(&n.dana, &letter, Some(&format!("no {i}"))).unwrap(); }
-            // A second computer of the same agents, which hears of the removal first or last.
             let path = std::env::temp_dir().join(format!("currents-reactions-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
-            let opts = crate::node::Opts { identities: std::sync::RwLock::new(n.mac.held()), ..Default::default() };
-            let list = n.mac.members.read().unwrap().clone();
-            let other = Node::new(Store::open(&path).unwrap(), list, n.mac.seed.clone(), opts, tokio::sync::mpsc::channel(32).0);
-            for c in n.mac.store.certs_at(None, i64::MAX).unwrap() { other.take_cert(&c).unwrap(); }
-            let of = |node: &Node| -> Vec<currents_core::envelope::Envelope> {
-                let raw: Vec<String> = node.store.conn().prepare("SELECT e.env FROM messages m JOIN envelopes e ON e.id = m.id WHERE m.day != 'local' AND m.node = ? ORDER BY m.id")
-                    .unwrap().query_map([fmt_key(&node.me())], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-                raw.iter().map(|e| serde_json::from_str(e).unwrap()).collect()
-            };
-            let (mut all, reactions) = (of(&n.mac), of(&n.pod));
-            let removal = all.iter().rposition(|e| n.mac.store.row_of(&e.id).unwrap().unwrap().kind == "event").unwrap();
-            let last = if removal_first { None } else { Some(all.remove(removal)) };
-            for e in all.into_iter().chain(reactions).chain(last) { let _ = other.ingest(e); }
-            assert!(!other.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
-            assert_eq!(beside(&other, &n.moss, &letter), ["dana: thanks"], "removal first: {removal_first}");
+            let opts = crate::node::Opts { identities: std::sync::RwLock::new(ops.held()), ..Default::default() };
+            let list = ops.members.read().unwrap().clone();
+            let third = Node::new(Store::open(&path).unwrap(), list, ops.seed.clone(), opts, tokio::sync::mpsc::channel(32).0);
+            for c in ops.store.certs_at(None, i64::MAX).unwrap() { third.take_cert(&c).unwrap(); }
+            let parts = if removal_first { [&made, &removal, &reactions] } else { [&made, &reactions, &removal] };
+            for e in parts.into_iter().flatten() { third.ingest(e.clone()).unwrap(); }
+            let carol = third.verify(&token(&carol, "ops.carol", &third)).unwrap();
+            assert_eq!(beside(&third, &carol, &letter), ["dana: thanks"], "removal first: {removal_first}");
         }
     }
 }

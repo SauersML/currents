@@ -1581,6 +1581,14 @@ impl Store {
         Ok(ids)
     }
 
+    /// The posts of a thread by id: who wrote each, when, and what it names as its parents.
+    pub fn posts_in(&self, thread: &str) -> Result<HashMap<String, (String, String, Vec<String>)>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id, sender, ts, parents FROM messages WHERE thread = ?")?;
+        let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|(id, from, ts, parents)| Ok((id, (from, ts, serde_json::from_str(&parents)?)))).collect()
+    }
+
     /// Anti-entropy: BLAKE3 over the sorted envelope ids of each day (the day is the envelope's ts date).
     pub fn day_hashes(&self) -> Result<BTreeMap<String, String>> {
         self.day_hashes_for(None)

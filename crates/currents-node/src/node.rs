@@ -1748,18 +1748,23 @@ impl Node {
             make a new current", if still.len() == 1 { format!("{} is", still[0]) } else { format!("{} are", still.join(", ")) })))
     }
 
-    /// The fields of a creator's removal in a private current, with the adds that this node has of those it removes
-    /// (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
+    /// The fields of a creator's removal in a private current, and of whoever leaves one, with the adds and topics that this node
+    /// has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
     fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
         use currents_core::current::{creator_of, Event, Meta, KNOWN_ADDS, MAX_KNOWN_ADDS};
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
-        let (Some(current), Some(Event::Remove { members })) = (&meta.current, &meta.event) else { return Ok(raw) };
-        if !creator_of(current).is_some_and(|c| currents_core::addr::same(c, by)) { return Ok(raw) }
+        let Some(current) = &meta.current else { return Ok(raw) };
+        let Some(creator) = creator_of(current).map(|c| currents_core::addr::same(c, by)) else { return Ok(raw) };
+        let out: HashSet<String> = match &meta.event {
+            Some(Event::Remove { members }) if creator => members.iter().map(|m| norm(m)).collect(),
+            Some(Event::Remove { .. } | Event::Leave {}) => HashSet::from([norm(by)]),
+            _ => return Ok(raw),
+        };
         let Some(state) = self.current_state(current)?.filter(|s| s.private()) else { return Ok(raw) };
-        let out: HashSet<String> = members.iter().map(|m| norm(m)).collect();
         let mut adds: Vec<(bool, String)> = self.store.event_steps(current)?.into_iter().filter(|r| out.contains(&norm(&r.2)))
             .filter_map(|r| match Meta::parse(&r.3).ok()?.event {
                 Some(Event::Add { members }) => Some((!members.iter().any(|m| state.is_member(m)), r.0)),
+                Some(Event::Topic { topic }) => Some((topic != state.topic, r.0)),
                 _ => None,
             }).collect();
         adds.sort_by_key(|(idle, _)| *idle);

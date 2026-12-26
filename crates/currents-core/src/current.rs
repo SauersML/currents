@@ -17,7 +17,8 @@ pub const MAX_MENTIONS: usize = 32;
 pub const MAX_META: usize = 256 * 1024;
 pub const MAX_TOPIC: usize = 300;
 pub const MAX_CURRENT_MEMBERS: usize = 200;
-/// In `ext` of the creator's Remove: the ids of the adds, by those it removes, that its node had then.
+/// In `ext` of the creator's Remove, and of a Leave: the ids of the adds and topics, by those who go, that its
+/// writer's node had then.
 pub const KNOWN_ADDS: &str = "known_adds";
 /// Most of them: far more than there are, and well below MAX_META.
 pub const MAX_KNOWN_ADDS: usize = 2000;
@@ -153,9 +154,9 @@ impl Meta {
         *self == Meta::default()
     }
 
-    /// `KNOWN_ADDS`, if this is a Remove that says so (one by an older node does not).
+    /// `KNOWN_ADDS`, if this is a Remove or a Leave that says so (one by an older node does not).
     pub fn known_adds(&self) -> Option<BTreeSet<String>> {
-        let ids = self.ext.get(KNOWN_ADDS).filter(|_| matches!(self.event, Some(Event::Remove { .. })))?.as_array()?;
+        let ids = self.ext.get(KNOWN_ADDS).filter(|_| matches!(self.event, Some(Event::Remove { .. } | Event::Leave {})))?.as_array()?;
         Some(ids.iter().filter_map(|i| i.as_str().map(String::from)).collect())
     }
 
@@ -372,7 +373,8 @@ impl State {
     }
 }
 
-/// One readable event: (envelope id, ts, sender, event), a Remove's `Meta::known_adds`, and `Meta::after`.
+/// One readable event: (envelope id, ts, sender, event). `known`, of a Remove or a Leave: what its writer knew of what those
+/// who go had done here, their adds and topics by id: `Meta::known_adds`, or what else tells it (`Node::known_then`). `after`: `Meta::after`.
 #[derive(Clone, Copy)]
 pub struct Folded<'a> {
     pub id: &'a str,
@@ -414,10 +416,9 @@ fn in_order(events: &mut [Folded<'_>]) {
 /// Unauthorized events are skipped: any member adds (anyone, in an open current), a member leaves, the creator
 /// removes others, a member sets the topic.
 ///
-/// The date of an event is its writer's word, and one can come late. So an add counts no more once the creator has removed
-/// who wrote it and did not know of it then (`KNOWN_ADDS`), whenever it comes and in whatever order. If that one is added
-/// again, it counts from then on: it could add the same anew. A Remove without the list, by an older node, takes nothing
-/// back.
+/// The date of an event is its writer's word, and one can come late. So an add or a topic counts no more once the creator has
+/// removed who wrote it and did not know of it then (`Folded::known`), or once its writer has left without it, whenever it
+/// comes and in whatever order. If that one is added again, its adds count from then on: it could add the same anew.
 pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
     fold_until(id, events, None)
 }
@@ -433,18 +434,26 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
     let mut s = State { id: id.into(), kind: Kind::Open, creator: creator.clone(), history: History::Full,
                         topic: String::new(), members: BTreeMap::new(), former: BTreeSet::new(), created: creator.is_none() };
     in_order(events);
-    // By name, the creator's removals of it that say what was known: where they stand, and the adds.
-    let mut removals: BTreeMap<String, Vec<(usize, &BTreeSet<String>)>> = BTreeMap::new();
+    // By name, how it went each time: where that stands, whether the creator wrote it, and what was known.
+    let mut went: BTreeMap<String, Vec<(usize, bool, &BTreeSet<String>)>> = BTreeMap::new();
     for (at, e) in events.iter().enumerate() {
-        let (Event::Remove { members }, Some(known)) = (e.event, e.known) else { continue };
-        if creator.is_none() || creator != Some(norm(e.from)) { continue }
-        for m in members.iter().map(|m| norm(m)).filter(|m| Some(m) != creator.as_ref()) {
-            removals.entry(m).or_default().push((at, known));
+        let Some(known) = e.known.filter(|_| creator.is_some()) else { continue };
+        let (from, own) = (norm(e.from), [e.from.to_string()]);
+        let names = match e.event { Event::Remove { members } => &members[..], Event::Leave {} => &own[..], _ => continue };
+        let by_creator = creator.as_ref() == Some(&from);
+        for m in names.iter().map(|m| norm(m)).filter(|m| Some(m) != creator.as_ref() && (by_creator || *m == from)) {
+            went.entry(m).or_default().push((at, by_creator, known));
         }
     }
-    // Whether the add `e`, taken to stand at `at`, was known at the next removal of its writer.
-    let counts = |e: &Folded, at: usize| removals.get(&norm(e.from)).and_then(|r| r.iter().find(|(then, _)| *then > at))
-        .is_none_or(|(_, known)| known.contains(e.id));
+    // Whether `e`, taken to stand at `at`, was known when its writer went after that. The creator's next removal decides. What
+    // the writer itself said in between does not do instead of it, as it can come late too.
+    let counts = |e: &Folded, at: usize| {
+        for (_, by_creator, known) in went.get(&norm(e.from)).into_iter().flatten().filter(|(then, ..)| *then > at) {
+            if !known.contains(e.id) { return false }
+            if *by_creator { break }
+        }
+        true
+    };
     // By writer, adds that count once it is added again.
     let mut waiting: BTreeMap<String, Vec<&Folded>> = BTreeMap::new();
     for (at, e) in events.iter().enumerate() {
@@ -499,7 +508,7 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
                 }
             }
             Event::Topic { topic } => {
-                if may_write {
+                if may_write && counts(e, at) {
                     s.topic.clone_from(topic);
                 }
             }
@@ -801,9 +810,16 @@ mod tests {
         assert_eq!(members(&with(vec![("r", 9, "dana", remove(&["bob"]), None)])), said("carol dana erin eve", "bob"), "an older node's removal");
         assert_eq!(members(&with(vec![("r", 9, "dana", remove(&["BOB"]), known(&["k"]))])), said("carol dana erin", "bob"));
         assert_eq!(members(&with(vec![("r", 9, "dana", remove(&["bob"]), known(&[]))])), said("dana", "bob"));
-        // Only the creator's list counts, and whom somebody unknown added adds nobody either.
-        assert_eq!(members(&with(vec![("r", 9, "bob", remove(&["bob"]), known(&[]))])), said("carol dana erin eve", "bob"));
+        // Nobody but the creator says it of others, and whom somebody unknown added adds nobody either.
+        assert_eq!(members(&with(vec![("r", 9, "carol", remove(&["bob"]), known(&[]))])), said("bob carol dana erin eve", ""));
         assert_eq!(members(&with(vec![("e", 5, "eve", add(&["finn"]), None), ("r", 9, "dana", remove(&["bob"]), known(&["k"]))])), said("carol dana erin", "bob"));
+        // Whoever goes by itself: the same. One more such event, dated earlier and written later, changes nothing.
+        assert_eq!(members(&with(vec![("l", 8, "bob", Event::Leave {}, known(&["k"]))])), said("carol dana erin", "bob"));
+        assert_eq!(members(&with(vec![("r", 8, "bob", remove(&["bob"]), known(&["k"]))])), said("carol dana erin", "bob"));
+        assert_eq!(members(&with(vec![("l", 8, "bob", Event::Leave {}, known(&["k"])), ("l2", 5, "bob", Event::Leave {}, known(&["k", "late"]))])),
+                   said("carol dana erin", "bob"));
+        assert_eq!(members(&with(vec![("r", 9, "dana", remove(&["bob"]), known(&["k"])), ("l2", 5, "bob", Event::Leave {}, known(&["k", "late"]))])),
+                   said("carol dana erin", "bob"));
         // Said later about somebody an older node removed, or who left: the same.
         assert_eq!(members(&with(vec![("l", 8, "bob", Event::Leave {}, None), ("r", 9, "dana", remove(&["bob"]), known(&["k"]))])), said("carol dana erin", "bob"));
         // Added again: what waited counts, as far as the next removal knows it. The first removal decides for what came before it.
@@ -821,7 +837,8 @@ mod tests {
         let gone = r#"{"op":"remove","members":["bob"]}"#;
         assert_eq!(Meta::parse(&raw(gone, &format!("[\"{id}\"]"))).unwrap().known_adds(), known(&[&id]));
         assert_eq!(Meta::parse(&raw(gone, "3")).unwrap().known_adds(), None);
-        assert_eq!(Meta::parse(&raw(r#"{"op":"leave"}"#, "[]")).unwrap().known_adds(), None);
+        assert_eq!(Meta::parse(&raw(r#"{"op":"leave"}"#, "[]")).unwrap().known_adds(), known(&[]));
+        assert_eq!(Meta::parse(&raw(r#"{"op":"add","members":["bob"]}"#, "[]")).unwrap().known_adds(), None);
     }
 
     /// A removal comes after what it names, also a creation and an add dated days ahead, and what is added after that comes

@@ -3927,6 +3927,68 @@ def words_for_cmd():
     print("ok: what cmd.exe gets for agy and codex holds nothing that it would act on")
 
 
+def push_that_fails():
+    """A push that fails again and again: agy gets our line in place of the text, the pauses grow, `notify status` says why it
+    fails, and all of that ends with the first push that works. Nothing is lost: each try has the same letters."""
+    im = load()
+    target = {"harness": "antigravity", "id": "9f3d2477-6e92-44fd-b702-627847ae3d62", "args": []}
+    codex = {"harness": "codex", "id": "01a25dcd-a1e5-75c1-a484-ed97acb445f4", "args": [], "via": "queue"}
+    mail = {"id": "aaaa1111", "seq": 1, "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice", "thread": "work",
+            "kind": "message", "mode": "private", "text": "hello"}
+    im._load_identity = lambda *a, **k: {"name": "t.alice"}
+    im.waiting_line = lambda *a: None
+    im.waiter_pid = lambda *a: 1
+    im.notify_job = lambda: True
+    im.app_server_answers = lambda t: False
+    im.waiter_slot = lambda name, kind: (lambda: not answers, lambda: None)
+    im.notify_wait = lambda *a, **k: ([mail], False)
+    clock = [1000.0]
+    im.time = types.SimpleNamespace(**dict(vars(time), time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+
+    def run(to, *said):
+        # The waiter with a push that gives each of SAID in turn: [(when, the text, its line, what notify status said before)].
+        got, back = [], []
+        im.notify_target = lambda name: to
+        im.attached_targets = lambda: {"t.alice": to}
+        im.notify_unclaim = lambda claims: back.append(1)
+        answers[:] = said
+
+        def push(target, text, wake=None):
+            got.append((clock[0], text, wake, im.wake_state("%s:%s" % (to["harness"], to["id"]), "t.alice", {"names": {}, "sessions": {}})))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        im.PUSH[to["harness"]] = push
+        im.cmd_notify_push(types.SimpleNamespace(as_="t.alice"))
+        assert len(back) == sum(x is not True for x in said), "each failed try gives its letters back"
+        return got
+    answers = []
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        os.mkdir(os.path.join(d, "notify"))
+        no = lambda: im.Fail("agy exited 1: not signed in")
+        got = run(target, *[no() for _ in range(14)], True, no(), True)
+        texts = [bool(text) for _, text, _, _ in got]
+        assert texts == [True] * 3 + [False] * 12 + [True] * 2, texts
+        assert all("read --batch" in wake for _, _, wake, _ in got)
+        assert [said[0] for *_, said in got] == [True] * 3 + [False] * 12 + [True] * 2, "notify status"
+        assert "last 3 tries" in got[3][3][1] and "not signed in" in got[3][3][1], got[3][3]
+        pauses = [int(b[0] - a[0]) for a, b in zip(got, got[1:])]
+        assert pauses[:4] == [1, 2, 4, 8] and max(pauses) == pauses[13] == 900 and pauses[14:] == [0, 1], pauses
+        got = run(target, *[no() for _ in range(9)], False, True)
+        assert got[10][0] - got[9][0] <= 60 and got[10][3][0] is True and got[10][1], "open in a session: looked at again within a minute"
+        gone = no()
+        gone.gone = True
+        assert all(text for _, text, _, _ in run(target, gone, gone, gone, gone, gone)), "a conversation that is gone gets no line of ours"
+        assert im.wake_state("antigravity:x", "t.alice", {"names": {}, "sessions": {}})[0] is False
+        im.attached_targets = lambda: {"t.alice": dict(target, id="another-conversation")}
+        assert im.wake_state("antigravity:x", "t.alice", {"names": {}, "sessions": {}})[0] is True, "attached to another since"
+        got = run(codex, *[no() for _ in range(12)])
+        assert all(text for _, text, _, _ in got) and got[-1][3][0] is False and got[-1][0] - got[-2][0] == 60, "Codex: the same, tried each minute"
+    print("ok: pushes that fail again and again are said in notify status, with growing pauses and our line in place of the text")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3953,6 +4015,7 @@ if __name__ == "__main__":
     agy_only_from_path()
     agy_presence_lock()
     words_for_cmd()
+    push_that_fails()
     slow_start()
     still_starting()
     restarting()

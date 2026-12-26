@@ -86,7 +86,8 @@ headless turn in it. agy reads `hooks.json` for every session on the host, so on
 speak only in the attached conversation (agy names it in each event as `conversationId`). Extra agy arguments given to attach, such as a permission mode, go on that command line.
 The letters' text never does: agy since 1.1.15 gets the notice as one JSON line on its stdin (`--input-format stream-json`), and
 its exit code and its `result` event say whether the turn ran. An older agy, one that doesn't say its version and one that
-cmd.exe starts (`agy.cmd`) get a fixed line with `-p` instead, which says how to read exactly those letters. agy's
+cmd.exe starts (`agy.cmd`) get a fixed line with `-p` instead, which says how to read exactly those letters.
+After three failed tries in a row the waiter tries that line too, its pauses grow to 15 minutes, and `notify status` says why it fails. agy's
 `--remote-control` could reach an idle open session, but only through a hosted service, so it is not used.
 
 Nothing outside an open session can start a turn in it: its hooks run only inside turns, and its language server's

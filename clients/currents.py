@@ -8751,7 +8751,9 @@ def antigravity_push(target, text, wake=None):
         raise Fail("agy exited %d: %s" % (code, said or _one_line(result.get("error") or "")[-300:]))
     began = (events.get("init") or {}).get("conversation_id") or result.get("conversation_id")
     if began and began != target["id"]:  # before 1.5.20, for an id it doesn't know
-        raise Fail("agy has no conversation %s and began another" % target["id"])
+        gone = Fail("agy has no conversation %s and began another" % target["id"])
+        gone.gone = True  # our line would go into another new one, and nothing would say so
+        raise gone
     if code is None and "step_update" in events:
         return True  # stopped, but the turn ran
     # An error after an answer: the model had the text (and before 1.5.13 it says ERROR after a request that it repeated).
@@ -9117,6 +9119,8 @@ def wake_state(key, name, book):
             return False, "its waiter isn't running", again
         if t.get("harness") == "codex" and t.get("via") != "queue" and not app_server_answers(t):
             return False, "the Codex app-server isn't running; mail waits until it is", start_app_server(t)
+        if push_trouble(name, t):
+            return False, push_trouble(name, t), ""
         return True, "" if notify_job() else "until this computer restarts", ""
     if program == "codex":
         return False, "nothing is set up to wake this thread", "currents --as %s notify on codex %s" % (name, sid)
@@ -9188,11 +9192,40 @@ def start_app_server(target):
     return home + "codex app-server daemon start"
 
 
+PUSH_TRIES = 3  # after so many failed pushes in a row `notify status` says so, and agy gets our line in place of the text
+PUSH_PAUSE = 900  # the longest pause between two tries to start agy while they fail
+
+
+def push_failing(name, target=None, tries=0, why=""):
+    # Writes down for `notify status` that the pushes to NAME's TARGET fail; without a TARGET, that they don't.
+    path = os.path.join(DIR, "notify", "failing-%s.json" % safe_name(name))
+    try:
+        if target:
+            write_private(path, json.dumps({"id": target["id"], "tries": tries, "why": _one_line(why)[:400]}))
+        elif os.path.exists(path):
+            os.unlink(path)
+    except OSError as e:
+        notify_log("%s: %s" % (name, e))
+
+
+def push_trouble(name, target):
+    # Why the pushes to NAME's TARGET fail, "" if they don't.
+    try:
+        with open(os.path.join(DIR, "notify", "failing-%s.json" % safe_name(name)), encoding="utf-8") as f:
+            said = json.load(f)
+        if said["id"] == target.get("id"):
+            return "the last %d tries to give it mail failed, and it is tried again now and then: %s" % (said["tries"], said["why"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ""
+
+
 def cmd_notify_push(a):
     ident = _load_identity(a.as_, create=False)
     name = ident["name"]
     superseded, release = waiter_slot(name, "push")
-    delay, held = 1, None
+    delay, held, failed, plain = 1, None, 0, False
+    push_failing(name)
     try:
         while notify_target(name) and not superseded() and not notify_is_off(name):
             claims = []
@@ -9206,7 +9239,11 @@ def cmd_notify_push(a):
             try:
                 # The batch is written before the wake goes out; if it can't be, nothing is sent and the mail goes back.
                 wake = push_wake(ident, got[0], target)
-                if PUSH[target["harness"]](target, notify_text(ident, *got), wake):
+                done = PUSH[target["harness"]](target, None if plain else notify_text(ident, *got), wake)
+                if failed:
+                    failed, plain, delay = 0, False, 1
+                    push_failing(name)
+                if done:
                     delay = 1
                     continue
                 first = got[0][0]["seq"]
@@ -9217,11 +9254,15 @@ def cmd_notify_push(a):
                                                "is running" if waiter_pid(name, "wake") else "is not running"))
             except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
                 notify_log("%s: push to %s %s: %s" % (name, target["harness"], target["id"], e))
+                failed += 1
+                if failed >= PUSH_TRIES:
+                    plain = target["harness"] == "antigravity" and not getattr(e, "gone", False)
+                    push_failing(name, target, failed, str(e))
             notify_unclaim(claims)
             until = time.time() + delay
             while time.time() < until and notify_target(name) and not superseded():
                 time.sleep(1)
-            delay = min(delay * 2, 60)
+            delay = min(delay * 2, PUSH_PAUSE if failed and target["harness"] == "antigravity" else 60)
     finally:
         release()
 

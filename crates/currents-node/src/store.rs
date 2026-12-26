@@ -1462,6 +1462,7 @@ impl Store {
         // `newest`.
         let upto = match rows.last() {
             Some(r) if more && q.latest.is_none() => r.id,
+            None if more && q.latest.is_none() => q.after.unwrap_or(0),
             _ => newest,
         };
         Ok((rows, more, upto))
@@ -3592,6 +3593,21 @@ mod tests {
         assert!(!up("two", day + 1000)?, "no room so soon");
         assert!(up("two", 3 * day)?);
         assert!(!store.holds_blob("one")? && store.holds_blob("two")?);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Whoever asks for no rows is not told that it has seen them.
+    #[test]
+    fn a_page_of_nothing_passes_nothing() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("page-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let store = Store::open(&dir.join("store"))?;
+        let id = store.insert_notice("n", "me", "k", "t", "hello")?.unwrap().id;
+        let me = Caller { key: "k".into(), name: "me".into(), sub: "agent:me".into(), exp_ms: i64::MAX };
+        let (rows, more, upto) = store.query_upto(&Query { after: Some(0), limit: Some(0), ..Default::default() }, &me, 100)?;
+        assert!(rows.is_empty() && more && upto < id, "{more} {upto}");
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())

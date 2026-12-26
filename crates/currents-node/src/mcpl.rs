@@ -1014,7 +1014,11 @@ impl Conn {
                         n.rules_change(me, &body)?
                     }
                 };
-                let unknown = if v["seen"] == json!(false) { "Nobody here has heard of that name; look at the spelling with who.\n" } else { "" };
+                let ours = [currents_core::wire::NOTICE_SHOWN, currents_core::wire::NOTICE_SENDER].iter()
+                    .any(|n| args["name"].as_str().is_some_and(|a| currents_core::addr::same(a.trim_start_matches('@'), n)));
+                let unknown = if ours && matches!(name, "mute" | "block") {
+                    "The notices of this computer's own node, shown as from Currents, go on: no such rule holds for them.\n"
+                } else if v["seen"] == json!(false) { "Nobody here has heard of that name; look at the spelling with who.\n" } else { "" };
                 Ok(format!("{unknown}{}", v["text"].as_str().unwrap_or_default()))
             }
             "readers" => Ok(format!("{}\n{}", crate::node::UNTRUSTED, n.readers(me)?["text"].as_str().unwrap_or_default())),
@@ -2044,6 +2048,10 @@ mod tests {
                     && !t.contains("islandmail"), "{t}");
         }
         assert!(!called(&c, "threads", &json!({})).map_err(|e| e.message).unwrap().contains("islandmail"));
+        for (name, said) in [("currents", true), ("h.eve", false)] {
+            let text = called(&c, "mute", &json!({ "name": name })).map_err(|e| e.message).unwrap();
+            assert_eq!(text.contains("shown as from Currents, go on"), said, "{text}");
+        }
         // By either name the notice is found; by the old one it alone.
         for (from, n) in [("currents", 2), ("Currents", 2), ("islandmail", 1), ("h.eve", 0)] {
             let q = Query { from: Some(from.into()), ..Default::default() };

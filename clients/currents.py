@@ -7459,7 +7459,10 @@ def cmd_rule(a):
     else:
         print("%s: %s %s" % (me, who, "is no longer %s" % {"unmute": "muted", "unblock": "blocked"}[a.cmd] if r.get("changed")
                              else "was not %s" % {"unmute": "muted", "unblock": "blocked"}[a.cmd]))
-    if r.get("seen") is False and a.cmd in ("mute", "block"):
+    if a.cmd in ("mute", "block") and _addr(a.name.lstrip("@")) in ("currents", NOTICE_SENDER):
+        print("The notices of this computer's own node, shown as from Currents, go on: no such rule holds for them. For a current you "
+              "set to never they wake nobody: currents notify current NAME never")
+    elif r.get("seen") is False and a.cmd in ("mute", "block"):
         print("Nobody here has heard of that name yet; exact names: currents who")
 
 

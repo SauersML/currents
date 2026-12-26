@@ -78,6 +78,9 @@ def main():
         text, wrong = mcpl_tool(net.api["a"], net.token("a", "moss"), "inbox", {})
         check("a host's inbox tool shows it as from Currents", not wrong and OURS in text and "islandmail" not in text, text[:400])
 
+        rc, out = cl("moss", "mute", "currents")
+        check("mute says that no rule holds for the notices", rc == 0 and "shown as from Currents, go on" in out, out)
+
         # Nobody new gets such a name.
         for name in ("currents", "curr3nts", "bob,current", "island-mail"):
             rc, out = cl("moss", "invite", "--name", name, "--config", os.path.join(work, "a.json"))

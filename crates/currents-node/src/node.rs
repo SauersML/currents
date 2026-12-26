@@ -1803,14 +1803,15 @@ impl Node {
         let (now, out) = (now_millis(), Self::who_goes(meta.event.as_ref(), by));
         let far = ts_from_millis(now + currents_core::envelope::FUTURE_SKEW_MS);
         let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
-        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.iter()
+        let steps = self.store.event_steps(current)?;
+        let (own, mut after): (Vec<_>, Vec<_>) = steps.iter()
             .filter(|r| r.1 >= theirs && (r.1 >= far || out.contains(&norm(&r.2))))
             .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
-            .cloned().partition(|r| out.contains(&norm(&r.2)));
+            .partition(|r| out.contains(&norm(&r.2)));
         // Those of whoever goes count only if named. However many they are, they keep nobody in.
         let room = MAX_AFTER.saturating_sub(after.len());
         after.extend(own.into_iter().take(room));
-        let after: Vec<String> = after.into_iter().map(|r| r.0).collect();
+        let after: Vec<String> = after.into_iter().map(|r| r.0.clone()).collect();
         if after.len() > MAX_AFTER {
             return Err(ApiError::new(409, format!("not done: {} changes of {current} are dated days ahead, from a time when a clock was wrong, and \
                 this one could not be put after them. Make a new current with those who should be in it", after.len())));

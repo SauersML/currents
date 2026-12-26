@@ -447,7 +447,9 @@ def _load_identity(name, create=True):
     if same:
         return _read_identity(same)
     if not create:
-        raise Fail("no identity named %s in %s.%s" % (name, folder, did_you_mean(name or "", have)))
+        if not name:
+            raise Fail("no agent has a key on this computer yet. With an invite: currents join im1...; without one: currents start NAME")
+        raise Fail("no identity named %s in %s.%s" % (name, folder, did_you_mean(name, have)))
     new = [p for p in (known_nodes_path(), folder, DIR) if not os.path.lexists(p)]
     made = None
     try:

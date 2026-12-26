@@ -189,6 +189,11 @@ def full_disk(net):
     check("one that fails with room on the disk: not the disk", rc == 1 and "server error" in out and "disk" not in out, out)
 
 
+def no_key_yet(net):
+    rc, out = run_client(net.currents, client_env(os.path.join(net.work, "nobody"), free_port()), "identity", "show")
+    check("identity show before there is any: no agent called None", rc == 1 and "None" not in out and "currents join" in out, out)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -205,6 +210,7 @@ def main():
         ctrl_c(net)
         bytes_that_are_no_text(net)
         full_disk(net)
+        no_key_yet(net)
     finally:
         net.stop()
     report(work)

@@ -494,6 +494,22 @@ def held_by_others(h):
     h.whole("the other program has ended: the next restart brings it over")
 
 
+def no_note(h):
+    # Started in a terminal: nothing says which process it is.
+    h.fresh(run=False)
+    kw = {"creationflags": 0x8 | 0x200} if WINDOWS else {"start_new_session": True}
+    subprocess.Popen([h.nodes[0], "run", os.path.join(h.old, "node", "config.json")], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, env=h.env, **kw)
+    try:
+        os.unlink(os.path.join(h.old, "node", "node.pid"))
+    except FileNotFoundError:
+        pass
+    wait_for(lambda: h.cl("--as", "moss", "whoami")[0] == 0, timeout=60, every=0.5)
+    rc, out = h.cl("restart")
+    check("a node started in a terminal: restart finds it", rc == 0 and "under Currents" in out, out[-500:])
+    h.whole("a node started in a terminal: all of it is there")
+
+
 def own_service(h):
     h.fresh(run=False)
     if h.by == "launchd":
@@ -602,6 +618,7 @@ def main():
         killed(h, [s for s in STEPS if not (WINDOWS and s in ("held", "linked"))] + ["renamed"])
         goes_wrong(h)
         held_by_others(h)
+        no_note(h)
         if h.by in ("launchd", "systemd"):
             own_service(h)
         other_ways(h)

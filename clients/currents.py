@@ -2760,7 +2760,7 @@ def runs_node(config):
     if not proc_start(pid):
         return False
     if os.name == "nt":
-        return bool(node_processes(config))
+        return pid in node_processes(config)
     try:
         said = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
@@ -3529,6 +3529,23 @@ def autostart_after(a, config):
         sys.stderr.write("currents: %s\n" % set_autostart(config, a.keep_proxy_password, a.bin))
 
 
+def windows_nodes(config):
+    # The same on Windows, by the command lines of what runs.
+    try:
+        said = subprocess.run(["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+                               "Get-CimInstance Win32_Process -Filter \"Name LIKE '%-node.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"],
+                              capture_output=True, timeout=30).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return []
+    wanted = {os.path.normcase(os.path.abspath(c)) for c in config_names(config) + [os.path.realpath(config)]}
+    found = []
+    for line in said.splitlines():
+        m = re.match(r'(\d+) .*\b(?:currents|islandmail)-node(?:\.exe)?"? run "?([^"]+?)"?\s*$', line.strip(), re.I)
+        if m and os.path.normcase(os.path.abspath(m[2])) in wanted:
+            found.append(int(m[1]))
+    return found
+
+
 def node_processes(config):
     # The processes of this user that run the node of CONFIG.
     if os.name == "nt":
@@ -3539,7 +3556,9 @@ def node_processes(config):
                                   ).stdout.decode("ascii", "replace") if pid and pid > 0 else ""
         except (OSError, subprocess.SubprocessError):
             return []
-        return [pid] if pid and pid > 0 and re.match(r'(?i)"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()) else []
+        if pid and pid > 0 and re.match(r'(?i)"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()):
+            return [pid]
+        return windows_nodes(config)  # there is no note of one that was started by hand
     found = []
     for line in _quiet("ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args=").stdout.splitlines():
         pid, _, args = line.strip().partition(" ")

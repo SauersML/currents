@@ -3629,7 +3629,7 @@ def agy_through_cmd():
     def check(what, right, seen=None):
         assert right, "%s: %r" % (what, seen)
     evil = 'hi" & calc.exe & echo %PATH% ^| more > x !a!'
-    ran, was = [], (im.DIR, im.shutil.which, im.subprocess.run, im.notify_wait, im.notify_target, im.notify_unclaim,
+    ran, was = [], (im.DIR, im.program_on_path, im.subprocess.run, im.notify_wait, im.notify_target, im.notify_unclaim,
                     im.waiter_slot, im._load_identity, im.waiting_line, os.environ.get("HOME"))
     mail = {"id": "aaaa1111", "seq": 1, "from": "t.bob", "sub": "agent:t.bob", "to": "t.alice", "thread": "work",
             "kind": "message", "mode": "private", "text": evil}
@@ -3644,7 +3644,7 @@ def agy_through_cmd():
 
             def pushed(agy):
                 left = [([mail], False)]
-                im.shutil.which = lambda name, **k: agy if name == "agy" else None
+                im.program_on_path = lambda name, **k: agy if name == "agy" else None
                 im.waiter_slot = lambda name, kind: (lambda: not left, lambda: None)
                 im.notify_target = lambda name: target
                 im.notify_wait = lambda *a, **k: left.pop()
@@ -3665,7 +3665,7 @@ def agy_through_cmd():
             args = pushed("/usr/local/bin/agy")
             check("a program of its own gets the text", args[-2] == "-p" and args[-1].startswith(im.UNTRUSTED)
                   and "calc.exe" in args[-1], args)
-            im.shutil.which = lambda name, **k: "agy.cmd"
+            im.program_on_path = lambda name, **k: "agy.cmd"
             for wake in (None, evil):
                 del ran[:]
                 try:
@@ -3674,13 +3674,48 @@ def agy_through_cmd():
                 except im.Fail as e:
                     check("without our line nothing is started", not ran and "cmd.exe" in str(e), str(e))
         finally:
-            (im.DIR, im.shutil.which, im.subprocess.run, im.notify_wait, im.notify_target, im.notify_unclaim,
+            (im.DIR, im.program_on_path, im.subprocess.run, im.notify_wait, im.notify_target, im.notify_unclaim,
              im.waiter_slot, im._load_identity, im.waiting_line) = was[:-1]
             if was[-1] is None:
                 os.environ.pop("HOME", None)
             else:
                 os.environ["HOME"] = was[-1]
     print("ok: an agy that cmd.exe starts gets our line and no sender's words")
+
+
+def agy_only_from_path():
+    """The agy that is started is the one in a folder of PATH: never one that lies in the current folder."""
+    im, end = load(), ".exe" if os.name == "nt" else ""
+    here, path = os.getcwd(), os.environ.get("PATH")
+    ran, was = [], im.subprocess.run
+    target = {"harness": "antigravity", "id": "9f3d2477-6e92-44fd-b702-627847ae3d62", "args": []}
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        for folder in ("repository", "programs"):
+            os.mkdir(os.path.join(d, folder))
+        for name in ("agy" + end, "agy.EXE"):
+            with open(os.path.join(d, "repository", name), "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(f.name, 0o755)
+        try:
+            os.chdir(os.path.join(d, "repository"))
+            im.subprocess.run = lambda args, **k: ran.append(args) or subprocess.CompletedProcess(args, 0, b"", b"")
+            for entry in ("", ".", os.path.join("..", "repository"), os.path.join(d, "programs")):
+                os.environ["PATH"] = os.pathsep.join([entry, os.path.join(d, "programs")])
+                try:
+                    im.antigravity_push(target, "text", "line")
+                    raise AssertionError("with %r on PATH it started %r" % (entry, ran))
+                except im.Fail as e:
+                    assert not ran and "not on PATH" in str(e), (entry, ran, e)
+            assert im.program_on_path("agy", windows=True) is None, "nor as Windows looks for it"
+            right = os.path.join(d, "programs", "agy" + end)
+            shutil.copy(os.path.join(d, "repository", "agy" + end), right)
+            assert os.path.normcase(im.program_on_path("agy")) == os.path.normcase(right), im.program_on_path("agy")
+        finally:
+            os.chdir(here)
+            im.subprocess.run = was
+            os.environ.pop("PATH", None) if path is None else os.environ.update(PATH=path)
+    print("ok: agy is started from a folder of PATH, never from the current folder")
 
 
 if __name__ == "__main__":
@@ -3705,6 +3740,7 @@ if __name__ == "__main__":
     pace()
     codex_queue()
     agy_through_cmd()
+    agy_only_from_path()
     slow_start()
     still_starting()
     restarting()

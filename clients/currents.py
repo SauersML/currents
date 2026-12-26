@@ -8605,9 +8605,25 @@ def through_cmd(program):
     return program.endswith((".cmd", ".bat")) or os.name == "nt" and bool(program) and not program.endswith(".exe")
 
 
+def program_on_path(name, path=None, windows=os.name == "nt"):
+    # The program NAME in the folders of PATH and nowhere else. shutil.which looks in the current folder first on Windows, whatever
+    # PATH it is given, and an empty or relative entry means that folder everywhere: the waiter runs in whatever folder it was
+    # started from, somebody else's repository perhaps.
+    ends = [e for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";") if e] if windows else [""]
+    for folder in (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep):
+        folder = folder.strip('"') if windows else folder
+        if not os.path.isabs(folder) or (os.name == "nt" and not os.path.splitdrive(folder)[0]):
+            continue
+        for end in ends:
+            found = os.path.join(folder, name + end)
+            if os.path.isfile(found) and os.access(found, os.X_OK):
+                return found
+    return None
+
+
 def push_wake(ident, msgs, target):
     # The fixed line for a program that must not get a sender's words as an argument, None for the others.
-    if target.get("via") == "queue" or target["harness"] == "antigravity" and through_cmd(shutil.which("agy")):
+    if target.get("via") == "queue" or target["harness"] == "antigravity" and through_cmd(program_on_path("agy")):
         return codex_wake_text(ident, msgs, target)
     return None
 
@@ -8636,7 +8652,7 @@ def antigravity_push(target, text, wake=None):
             return False
         finally:
             os.close(fd)
-    agy = shutil.which("agy")
+    agy = program_on_path("agy")
     if not agy:
         raise Fail("agy is not on PATH")
     if through_cmd(agy):  # looked at here, too: agy may have been put in another way since the line was made

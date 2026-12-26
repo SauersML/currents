@@ -2,7 +2,7 @@
 //! announce), accept a replicated envelope (verify, decrypt if we can, store), and expose local reads
 //! (names, reaches, addressed rows, message formatting).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
@@ -22,6 +22,23 @@ use crate::store::{Grant, Read, Row, Store, MAX_TEXT};
 pub const MAX_FIELD: usize = 120;
 const REPEAT_MS: i64 = 10 * 60 * 1000;
 const RATE_WINDOW_MS: i64 = 3_600_000;
+
+/// Most keys of vouched agents and their homes whose ML-KEM records a node keeps (`Node::known_in_order`).
+const VOUCHED_KEYS: usize = 20_000;
+
+/// The keys of each group in turn, one at a time, LIMIT at most, without those in SEEN, which it adds them to.
+fn by_turns(groups: impl IntoIterator<Item = Vec<PublicKey>>, seen: &mut HashSet<PublicKey>, limit: usize) -> Vec<PublicKey> {
+    let mut groups: std::collections::VecDeque<_> = groups.into_iter().map(Vec::into_iter).collect();
+    let mut out = Vec::new();
+    while out.len() < limit {
+        let Some(mut group) = groups.pop_front() else { break };
+        if let Some(k) = group.find(|k| seen.insert(*k)) {
+            out.push(k);
+            groups.push_back(group);
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
@@ -675,9 +692,7 @@ impl Node {
         let mut out = self.own_kem_records();
         out.retain(|r| parse_key(&r.key).is_ok_and(|k| wanted(&k)));
         let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
-        let mut known: Vec<String> = self.known_identities().iter().filter(|k| wanted(k)).map(fmt_key).filter(|k| !seen.contains(k)).collect();
-        known.sort();
-        known.truncate(crate::store::RELAYED_KEMS);
+        let known: Vec<String> = self.known_in_order().iter().filter(|k| wanted(k)).map(fmt_key).filter(|k| !seen.contains(k)).collect();
         match self.store.identity_kem_records(&known) {
             Ok(stored) => out.extend(stored.into_iter().filter(|r| seen.insert(r.key.clone()))),
             Err(e) => tracing::warn!("reading stored ML-KEM key records: {e:#}"),
@@ -862,15 +877,38 @@ impl Node {
     /// Identities this node may wrap mail to: the member list's agents and nodes, and the certified agents it knows.
     /// Only their ML-KEM records are kept and passed on.
     pub fn known_identities(&self) -> HashSet<PublicKey> {
-        let members = self.members.read().unwrap().clone();
-        let mut out: HashSet<PublicKey> = members.all_keys().into_iter().collect();
-        let mut agents = self.agents();
-        // Agents a current's creator vouched for, and their home nodes (mail in that current is wrapped to them).
-        agents.extend(self.vouched_agents(&members));
+        self.known_in_order().into_iter().collect()
+    }
+
+    /// `known_identities`, those first whose records matter most: the member list's, then the certified agents with their
+    /// homes, one of each home in turn, then `VOUCHED_KEYS` at most of the agents a current's creator vouched for and
+    /// their home nodes (mail in that current is wrapped to them). Those are taken in turn from each node whose agents
+    /// vouch, and of one node from each creator, so whoever names many keys takes no other's place.
+    fn known_in_order(&self) -> Vec<PublicKey> {
+        let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
+        let mut out = members.all_keys();
+        let mut seen: HashSet<PublicKey> = out.iter().copied().collect();
+        let mut certified: BTreeMap<Option<PublicKey>, Vec<PublicKey>> = BTreeMap::new();
+        let mut home: HashMap<String, PublicKey> = HashMap::new();
         for a in &agents {
-            out.insert(a.key);
-            out.extend(a.homes.iter().copied());
+            let first = a.homes.iter().min().copied();
+            if let Some(h) = first { home.insert(norm(&a.name), h); }
+            certified.entry(first).or_default().extend(std::iter::once(a.key).chain(a.homes.iter().copied()));
         }
+        out.extend(by_turns(certified.into_values(), &mut seen, usize::MAX));
+        let mut vouched: BTreeMap<Option<PublicKey>, BTreeMap<String, Vec<PublicKey>>> = BTreeMap::new();
+        let mut currents = self.store.vouch_currents().unwrap_or_default();
+        currents.sort();
+        for current in &currents {
+            let creator = currents_core::current::creator_of(current).map(norm).unwrap_or_default();
+            let keys = vouched.entry(home.get(&creator).copied()).or_default().entry(creator).or_default();
+            for a in self.current_vouched(current, &members).unwrap_or_default() {
+                keys.push(a.key);
+                keys.extend(a.homes);
+            }
+        }
+        let of_nodes = vouched.into_values().map(|creators| by_turns(creators.into_values(), &mut HashSet::new(), VOUCHED_KEYS));
+        out.extend(by_turns(of_nodes, &mut seen, VOUCHED_KEYS));
         out
     }
 

@@ -20,10 +20,10 @@ pub const PAGE: i64 = 1000;
 pub const PAGE_CHARS: usize = 4_000_000;
 pub const MAX_TEXT: i64 = 100_000;
 pub const MAX_CERTS_PER_NODE: i64 = 1000;
-/// Identity ML-KEM key records kept (agents and nodes this node may wrap to).
-pub const MAX_IDENTITY_KEMS: i64 = 100_000;
-/// Stored identity ML-KEM records a node passes on in one sync answer.
-pub const RELAYED_KEMS: usize = 2000;
+/// Identity ML-KEM key records of nobody known here that may stay (`keep_identity_kems`).
+const STALE_KEMS: usize = 10_000;
+/// Stored identity ML-KEM records a node passes on in one sync answer. The asker, of any version, looks at 4096 in all.
+pub const RELAYED_KEMS: usize = 4000;
 /// Most certificates (and revocations) one sync answer carries.
 pub const MAX_SYNC_CERTS: usize = 10_000;
 /// Default days to keep envelopes this node cannot open (config "relay_days"): as long as nodes keep the rotating
@@ -530,6 +530,8 @@ pub struct Store {
     undropped: std::sync::atomic::AtomicU64,
     /// How often a key record of another node or identity was stored or replaced.
     key_records: std::sync::atomic::AtomicU64,
+    /// How often `keep_identity_kems` deleted some.
+    kems_dropped: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -1037,7 +1039,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), kems_dropped: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -1943,7 +1945,6 @@ impl Store {
     /// same key replaces a v1 one. Ok(true) when new.
     pub fn put_identity_kem(&self, r: &currents_core::kem::IdentityKem, bound: bool) -> Result<bool> {
         let db = self.conn();
-        let held: i64 = db.query_row("SELECT count(*) FROM identity_kems", [], |row| row.get(0))?;
         let known: Option<String> = db.query_row("SELECT record->>'mlkem' FROM identity_kems WHERE key = ?", [&r.key],
                                                  |row| row.get(0)).optional()?;
         match known {
@@ -1956,7 +1957,6 @@ impl Store {
                 Ok(false)
             }
             None => {
-                anyhow::ensure!(held < MAX_IDENTITY_KEMS, "this node already holds {MAX_IDENTITY_KEMS} ML-KEM key records");
                 let changed = db.execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?, ?)",
                                          params![r.key, serde_json::to_string(r)?])?;
                 self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
@@ -1970,11 +1970,28 @@ impl Store {
         self.key_records.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// The stored identity ML-KEM records of `keys` (to pass on in sync).
+    /// Deletes the ML-KEM key records of identities that are not in `known` once they are more than `STALE_KEMS`, those an
+    /// older version kept too. Whoever is known again is asked for again (`kems_dropped`).
+    pub fn keep_identity_kems(&self, known: &HashSet<currents_core::keys::PublicKey>) -> Result<()> {
+        let db = self.conn();
+        let held: i64 = db.query_row("SELECT count(*) FROM identity_kems", [], |row| row.get(0))?;
+        if held as usize <= known.len() + STALE_KEMS { return Ok(()) }
+        let known: Vec<String> = known.iter().map(currents_core::keys::fmt_key).collect();
+        db.execute("DELETE FROM identity_kems WHERE key NOT IN (SELECT value FROM json_each(?))", [serde_json::to_string(&known)?])?;
+        for n in [&self.key_records, &self.kems_dropped] { n.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+        Ok(())
+    }
+
+    /// Differs once key records were deleted: what a peer gave before may be missing then.
+    pub fn kems_dropped(&self) -> u64 {
+        self.kems_dropped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The stored identity ML-KEM records of `keys` (to pass on in sync), in their order, `RELAYED_KEMS` at most.
     pub fn identity_kem_records(&self, keys: &[String]) -> Result<Vec<currents_core::kem::IdentityKem>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT record FROM identity_kems WHERE key IN (SELECT value FROM json_each(?)) ORDER BY key")?;
-        let rows = st.query_map([serde_json::to_string(keys)?], |r| r.get::<_, String>(0))?;
+        let mut st = db.prepare("SELECT k.record FROM json_each(?) j CROSS JOIN identity_kems k ON k.key = j.value ORDER BY j.key LIMIT ?")?;
+        let rows = st.query_map(params![serde_json::to_string(keys)?, RELAYED_KEMS as i64], |r| r.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 

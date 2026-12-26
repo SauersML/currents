@@ -1649,10 +1649,11 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             failed = true;
         }
     }
+    let dropped = had.as_ref().map_or_else(|| node.store.kems_dropped(), |h| h.dropped);
     let before = had.and_then(|h| h.unknown);
     let mark = trust.keys_mark.clone().filter(|m| m.len() <= 64);
     if trust.hybrid_keys.is_empty() && trust.kems.is_empty() {
-        return mark.filter(|_| !failed).map(|mark| Had { mark, unknown: before });
+        return mark.filter(|_| !failed).map(|mark| Had { mark, unknown: before, dropped });
     }
     // Every six-hour record before any identity's: `Node::wrap_targets` relies on this order, so that a message written
     // meanwhile does not go to a node's long-lived key.
@@ -1676,7 +1677,8 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
     let kems = take_kems(node, &trust.kems, &peer.fmt_short().to_string());
     (failed, unknown) = (failed || kems.0, unknown || kems.1);
     let mark = mark.filter(|_| !failed)?;
-    Some(Had { mark, unknown: before.or_else(|| unknown.then(|| key_records::known(&whom(node.known_identities(), &member_nodes)))) })
+    let unknown = before.or_else(|| unknown.then(|| key_records::known(&whom(node.known_identities(), &member_nodes))));
+    Some(Had { mark, unknown, dropped })
 }
 
 /// Only records of identities this node may wrap to: a member node minting identities cannot fill the table. Whether one
@@ -1685,6 +1687,7 @@ pub(crate) fn take_kems(node: &Node, kems: &[currents_core::kem::IdentityKem], f
     let (mut failed, mut unknown) = (false, false);
     let members = node.members.read().unwrap().clone();
     let known = node.known_identities();
+    if let Err(e) = node.store.keep_identity_kems(&known) { tracing::warn!("deleting ML-KEM key records of nobody known: {e:#}"); }
     for record in kems.iter().take(MAX_KEMS) {
         let key = parse_key(&record.key).ok();
         if key.is_some_and(|k| !known.contains(&k)) {
@@ -1717,7 +1720,7 @@ fn ask_trust(node: &Node, had: &mut Option<Had>) -> (Req, Option<Had>) {
         let nodes = node.members.read().unwrap().node_keys().into_iter().collect();
         *digest == key_records::known(&whom(node.known_identities(), &nodes))
     };
-    match had.take().filter(|h| h.unknown.as_ref().is_none_or(same)) {
+    match had.take().filter(|h| h.dropped == node.store.kems_dropped() && h.unknown.as_ref().is_none_or(same)) {
         Some(h) => (Req::CertsSince { mark: h.mark.clone() }, Some(h)),
         None => (Req::Certs, None),
     }
@@ -3785,7 +3788,7 @@ mod tests {
         assert_eq!(keys, None);
         assert!(matches!(ask_trust(&pod, &mut keys).0, Req::Certs));
         // One put back to an older build cannot answer: the mark is used up, so the next sync asks `certs`.
-        let mut keys = Some(Had { mark: "m".into(), unknown: None });
+        let mut keys = Some(Had { mark: "m".into(), unknown: None, dropped: 0 });
         assert!(matches!(ask_trust(&pod, &mut keys).0, Req::CertsSince { .. }));
         assert!(matches!(ask_trust(&pod, &mut keys).0, Req::Certs));
     }
@@ -3812,6 +3815,79 @@ mod tests {
         forged.sig = mac.seed.kem_record(None).sig;
         let r = Resp { keys_mark: Some("m".into()), kems: vec![forged], ..Default::default() };
         assert_eq!(take_keys(&pod, peer, &network, &r, currents_core::now_millis(), None), None);
+    }
+
+    /// The key records of trusted computers and agents come first in an answer, and what is left is shared among those who
+    /// vouch, however many keys one of them names. 500 newcomers fit in beside 5400 keys.
+    #[test]
+    fn trusted_keys_come_first_and_each_voucher_has_a_share() {
+        use currents_core::current::{Event, VouchEntry};
+        use currents_core::kem::IdentityKem;
+        let (mac, pod, ops, bob) = crate::node::tests::sealed_net();
+        let seed = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
+        let dana = pod.verify(&crate::node::tests::token(&seed, "dana", &pod)).unwrap();
+        // Keys in the order of FIRST, the first byte: only their form is looked at.
+        let keys = |first: u8, n: usize| -> Vec<String> {
+            (0u32..).map(|i| { let mut k = [0; 32]; k[0] = first; k[1..5].copy_from_slice(&i.to_be_bytes()); fmt_key(&k) })
+                .filter(|k| parse_key(k).is_ok()).take(n).collect()
+        };
+        let vouch = |at: &Node, who: &crate::node::Caller, with: &str, name: &str, keys: &[String], each: usize| {
+            for (c, part) in keys.chunks(200 * each).enumerate() {
+                let id = at.new_current(who, &format!("{name}{c}"), &[with.into()], "", false).unwrap().0;
+                let members = part.chunks(each).enumerate().map(|(i, k)| {
+                    let n = format!("{name}{c}x{i}");
+                    VouchEntry { sub: format!("agent:{n}"), name: n, key: k[0].clone(), nodes: k[1..].to_vec() }
+                }).collect();
+                at.current_send(who, &id, serde_json::json!({ "text": "vouched" }), Some(&Event::Vouch { members })).unwrap();
+            }
+        };
+        let (many, newcomers) = (keys(0, 5400), keys(0xf0, 1000));
+        vouch(&mac, &bob, "dana", "many", &many, 9);
+        vouch(&pod, &dana, "h.bob", "new", &newcomers, 2);
+        let sent: Vec<String> = pod.store.read().prepare("SELECT env_id FROM messages WHERE day != 'local' AND node = ? ORDER BY id").unwrap()
+            .query_map([fmt_key(&pod.me())], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        for e in pod.store.envelopes(&sent).unwrap() { mac.ingest(serde_json::from_str(&e).unwrap()).unwrap(); }
+        for key in many.iter().chain(&newcomers) {
+            mac.store.put_identity_kem(&IdentityKem { key: key.clone(), mlkem: "x".into(), sig: "x".into() }, false).unwrap();
+        }
+        mac.store.put_identity_kem(&seed.kem_record(None), false).unwrap();
+        let known = mac.known_identities();
+        assert!(many.iter().chain(&newcomers).all(|k| known.contains(&parse_key(k).unwrap())), "all are known");
+        let given: Vec<String> = mac.kem_records(None).into_iter().map(|r| r.key).collect();
+        assert!(given.len() <= MAX_KEMS, "{}: a peer looks at no more", given.len());
+        let at = |k: &String| given.iter().position(|g| g == k);
+        let first = given.iter().position(|k| many.contains(k) || newcomers.contains(k)).unwrap();
+        for k in [pod.me(), ops.me(), seed.public()] { assert!(at(&fmt_key(&k)).is_some_and(|i| i < first), "a trusted one: {}", at(&fmt_key(&k)).is_some()); }
+        assert_eq!(newcomers.iter().filter(|k| at(k).is_some()).count(), 1000);
+    }
+
+    /// Key records of nobody known here go once they are many, and there is room for a member's. Should one of them be
+    /// somebody's again, the peers are asked for all.
+    #[test]
+    fn key_records_of_nobody_known_make_room() {
+        let (mac, pod, ..) = crate::node::tests::sealed_net();
+        let fill = |from: i64, to: i64| mac.store.conn().execute("WITH RECURSIVE c(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM c WHERE i < ?2)
+            INSERT INTO identity_kems SELECT 'ed25519:x' || i, json_object('key', 'ed25519:x' || i, 'mlkem', 'x', 'sig', 'x') FROM c", [from, to]).unwrap();
+        let strangers = || -> i64 { mac.store.conn().query_row("SELECT count(*) FROM identity_kems WHERE key LIKE 'ed25519:x%'", [], |r| r.get(0)).unwrap() };
+        let mut keys = None;
+        for _ in 0..3 { trust_from(&pod, &mac, &mut keys); }
+        let newcomer = |name: &str| {
+            let s = Seed::generate();
+            mac.members.write().unwrap().members.push(currents_core::Member {
+                name: name.into(), sub: format!("agent:{name}"), key: fmt_key(&s.public()), aid: None, kel_sn: None });
+            take_kems(&mac, &[s.kem_record(None)], "pod");
+            let list = mac.members.read().unwrap().clone();
+            mac.store.identity_kem(&s.public(), &list, None).unwrap().is_some()
+        };
+        fill(1, 100);
+        assert!(newcomer("fern") && strangers() == 100, "a few stay");
+        keys.as_mut().unwrap().unknown = None;
+        assert!(matches!(ask_trust(&mac, &mut keys.clone()).0, Req::CertsSince { .. }));
+        fill(101, 100_000);
+        assert!(newcomer("moss"), "there is room for a member's");
+        assert_eq!(strangers(), 0);
+        assert!(matches!(ask_trust(&mac, &mut keys).0, Req::Certs));
+        assert!(newcomer("fig"));
     }
 
     /// A session that panics (or is stopped) leaves its peer free for the next one.

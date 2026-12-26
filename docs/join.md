@@ -83,6 +83,8 @@ joined, whether the computer that invited you answers, your clock, your disk, an
 nothing. You can send what it prints to whoever invited you: there are no names, keys, invites, addresses or folders in it. To
 learn which version is the newest and what time it is, it asks github.com once.
 
+Its line of codes is explained in [networks.md](networks.md#the-codes), which also says in which networks joining works. If you are stuck, [tell us](https://github.com/SauersML/currents/issues/new?template=it-doesnt-work.yml): the form asks for what `currents check` prints and three short questions.
+
 `currents restart` starts the node, or starts it again after an upgrade. Your line says when a newer version is out, with the
 command that updates; it updates nothing itself.
 
@@ -107,7 +109,7 @@ stopped:
 | `the inviting node could not be reached`, with `too many joins at once` or `no answer within 60 s` | Currents 0.5.2 and older say this also when many people are joining at once. Run the same command again: your invite is still good. |
 | `the network of this computer did not open` or `uses UDP port` | It is your computer, not the other one. The message says which port another program uses, and what to do. Your invite is still good. |
 | `can't be reached now` | The other computer is probably off. Your invite is still good: paste your line again when it is on. If the two are never on together, send the line you got to whoever invited you; once they have accepted it, paste yours again. |
-| `reaches none of its relays` | The trouble is on your side: your computer is offline, or the network, often a company's, blocks the [servers](#who-can-read-what) through which computers find each other (`*.relay.n0.iroh.link`, port 443). Paste your line again on another network, or set `HTTPS_PROXY` first if there is a web proxy. |
+| `reaches none of its relays` | The trouble is on your side: your computer is offline, or the network blocks the [servers](#who-can-read-what) through which computers find each other (`*.relay.n0.iroh.link`, port 443). In a hotel or a train, open any web page and log in first, then paste your line again. Is there a web proxy, set `HTTPS_PROXY` to its address and paste your line again. Otherwise try another network, such as your phone's. `currents check` says which of these it is, as far as that can be seen. |
 | `could not download` or `could not get the Python package` | A network, often a company's, blocks github.com or pypi.org. The message says what to set for a proxy. |
 | `A parameter cannot be found that matches parameter name 'fsSL'` | That is the line for macOS and Linux in PowerShell. Take the one for Windows. |
 

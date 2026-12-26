@@ -109,7 +109,9 @@ if [ -n "$CMD" ]; then
         split(this, t, "."); split(have, h, /[.-]/)
         for (i = 1; i <= 3; i++) if (t[i] + 0 != h[i] + 0) exit !(t[i] + 0 > h[i] + 0)
         exit !(have ~ /-/) }'; then
-        say "a newer version is out, $RELEASE. This goes on with the one that is here. To update: curl -fsSL https://github.com/$REPO/releases/latest/download/install.sh | bash && $(printf %q "$BIN_DIR/currents") restart"
+        how="curl -fsSL https://github.com/$REPO/releases/latest/download/install.sh | bash && $(printf %q "$BIN_DIR/currents") restart"
+        [ ! -f "$SHARE/check_release.py" ] || how="$(printf %q "$BIN_DIR/currents") update"   # from 0.5.9 on
+        say "a newer version is out, $RELEASE. This goes on with the one that is here. To update: $how"
     fi
 else
     CMD=currents
@@ -270,7 +272,7 @@ else
     fi
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as '; then
         case "$(tail -n "+$((lines + 1))" "$LOG")" in *"reaches none of its relays"*)
-            failed "not joined yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's, blocks them. Whoever invited you may well be on, and your invite is still good. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
+            failed "not joined yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's or a hotel's before the login, blocks them. Whoever invited you may well be on, and your invite is still good. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
         printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. Your invite is still good: run your command again when that computer is on. If the two of you are never on together, send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
         look_here >&2
         exit 1

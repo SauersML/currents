@@ -297,6 +297,11 @@ pub struct Node {
     kem_missing: Mutex<HashMap<PublicKey, i64>>,
     /// When this node last logged sealing v1 for want of a key's ML-KEM key (at most hourly per key).
     kem_warned: Mutex<HashMap<PublicKey, i64>>,
+    /// `current_state` by current, and the trust file it goes by.
+    pub(crate) states: Mutex<crate::store::Kept<Option<currents_core::current::State>>>,
+    pub(crate) states_by: Mutex<MemberList>,
+    /// `place` by agent and current.
+    pub(crate) places: Mutex<crate::store::Kept<crate::wake::Place>>,
     /// The time of the latest envelope this node wrote (`post`).
     last_written: Mutex<i64>,
     /// Held by a send from its repeat check until it is stored (`post`).
@@ -458,6 +463,9 @@ impl Node {
             openers: Mutex::new(HashMap::new()),
             kem_missing: Mutex::new(HashMap::new()),
             kem_warned: Mutex::new(HashMap::new()),
+            states: Default::default(),
+            states_by: Mutex::new(members.clone()),
+            places: Default::default(),
             last_written: Mutex::new(0),
             sending: Mutex::new(()),
             roster: RwLock::new(Vec::new()),
@@ -5451,6 +5459,35 @@ pub(crate) mod tests {
         not_sent(&node, &dana, answer("h.finn,h.eve"));
         // Any other thread is as it was.
         assert_eq!(node.send(&finn, &json!({ "to": "dana,h.eve", "thread": "elm", "text": "x" })).unwrap().row.kind, "mail");
+    }
+
+    /// The page asks for the list every few seconds: what is known of 30 currents is worked out once, and anew as soon as
+    /// something comes, is read, or changes in the trust file.
+    #[test]
+    fn a_list_of_currents_asked_for_again_costs_next_to_nothing() {
+        let (node, _, _, _) = homes();
+        let [dana, eve] = callers(&node, ["dana", "h.eve"]);
+        for i in 0..30 {
+            node.new_current(&eve, &format!("c{i}"), &["dana".into()], "tea", false).unwrap();
+            node.current_send(&eve, &format!("h.eve/c{i}"), json!({ "text": "hello" }), None).unwrap();
+        }
+        let list = || node.store.counts.of(|| node.currents(&dana).unwrap());
+        let (_, first) = list();
+        let (again, second) = list();
+        assert_eq!((first.len(), &first), (30, &second));
+        assert_eq!((again.statements, again.flushes), (0, 0), "{again:?}");
+        let unread = |l: &[Value], id: &str| l.iter().find(|r| r["id"] == id).unwrap()["unread"].as_i64().unwrap();
+        // Something comes, and is read.
+        let row = node.current_send(&eve, "h.eve/c3", json!({ "text": "one more" }), None).unwrap().row;
+        let (_, now) = list();
+        assert_eq!((now[0]["id"].as_str(), unread(&now, "h.eve/c3")), (Some("h.eve/c3"), unread(&first, "h.eve/c3") + 1));
+        node.store.mark_read(&dana, "h.eve/c3", row.id).unwrap();
+        assert_eq!(unread(&list().1, "h.eve/c3"), 0);
+        // Another trust file: nothing worked out with the old one is left.
+        node.current_state("h.eve/c3").unwrap();
+        node.members.write().unwrap().seq += 1;
+        let (work, _) = node.store.counts.of(|| node.current_state("h.eve/c3").unwrap());
+        assert!(work.statements > 0, "{work:?}");
     }
 
     /// Letters from an older node (here `post`, which takes any thread) that name a DM or a current they are not in.

@@ -257,9 +257,23 @@ impl Node {
         Ok(())
     }
 
+    /// What `states` and `places` go by: the agents that this node knows, the store, and the trust file, with which both
+    /// begin anew when it is another.
+    pub(crate) fn states_at(&self) -> (u64, u64) {
+        let at = (*self.trust.borrow(), self.store.now().0);
+        let (list, mut then) = (self.members.read().unwrap(), self.states_by.lock().unwrap());
+        if *then != *list {
+            *then = list.clone();
+            *self.states.lock().unwrap() = Default::default();
+            *self.places.lock().unwrap() = Default::default();
+        }
+        at
+    }
+
     /// What this node knows of a current: guests brought in none of our agents that they may not bring in.
     pub fn current_state(&self, id: &str) -> Result<Option<current::State>> {
-        Ok(self.fold_current(id, false)?.map(|(state, _)| state))
+        let at = self.states_at();
+        crate::store::Kept::get(&self.states, crate::store::KEPT, at, id, || Ok(self.fold_current(id, false)?.map(|(state, _)| state)))
     }
 
     /// `current_state` as it counts for a guest's post, and whether a guest made the current. In such a one it is without
@@ -350,8 +364,8 @@ impl Node {
     /// events count, and it is a member, only in currents it made itself or that somebody has added it to since. Also
     /// the names that such guests have and that are no members for that reason.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn counted_events(&self, id: &str, list: &MemberList) -> Result<(Vec<(String, String, String, String, String, i64, i64)>, Vec<String>)> {
-        let mut rows = self.store.event_steps(id)?;
+    pub(crate) fn counted_events(&self, id: &str, list: &MemberList) -> Result<(Vec<crate::store::Step>, Vec<String>)> {
+        let mut rows = self.store.event_steps(id)?.to_vec();
         let mut guests: Vec<(Scope, &str, i64)> = Vec::new();
         for s in &list.scoped {
             let key = parse_key(&s.key)?;

@@ -82,6 +82,8 @@ DROP INDEX IF EXISTS messages_day;
 CREATE INDEX IF NOT EXISTS messages_sender ON messages (sender_sub, ts);
 -- Whose inbox a message is in, newest last, so that looking for an agent's mail reads nobody else's (`Query::to_me`).
 CREATE INDEX IF NOT EXISTS messages_to ON messages (id, recipient, mentions, sender_sub);
+-- Who posted in a current, and when (`Store::posted_since`).
+CREATE INDEX IF NOT EXISTS messages_posters ON messages (thread, sender, ts) WHERE kind = 'post' AND text IS NOT NULL;
 -- The few that this node couldn't open (`prune_sealed`, `without_content_key`).
 CREATE INDEX IF NOT EXISTS messages_sealed ON messages (ts, received) WHERE mode = 'sealed' AND text IS NULL;
 CREATE INDEX IF NOT EXISTS messages_no_ck ON messages (ts) WHERE ck IS NULL AND mode != 'dup';
@@ -539,6 +541,82 @@ impl Drop for Reader<'_> {
     }
 }
 
+/// A membership event with the writing node and when it came here: (envelope, time, sender, meta, node, received ms, row).
+pub type Step = (String, String, String, String, String, i64, i64);
+
+thread_local! {
+    /// Whether this thread holds the connection that writes.
+    static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The connection that writes, in use until this is dropped (`Store::conn`).
+pub(crate) struct Writer<'a> {
+    db: std::sync::MutexGuard<'a, Connection>,
+    changed: &'a std::sync::atomic::AtomicU64,
+    before: u64,
+    /// It writes a note, which changes nothing that is kept.
+    note: bool,
+}
+
+impl std::ops::Deref for Writer<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.db
+    }
+}
+
+impl std::ops::DerefMut for Writer<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        if !self.note && self.db.total_changes() != self.before {
+            self.changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        WRITING.with(|w| w.set(false));
+    }
+}
+
+/// What was worked out from the store, for as long as nothing in it changes (`Store::now`): asked again meanwhile, it is
+/// not worked out again.
+pub(crate) struct Kept<T> {
+    at: (u64, u64),
+    of: HashMap<String, T>,
+}
+
+/// How many statements each connection keeps ready. Making one of `COLS` takes longer than finding a row with it.
+const STATEMENTS: usize = 64;
+
+/// How many currents are kept, and how many lists of currents: such a list can take half a megabyte.
+pub(crate) const KEPT: usize = 2000;
+const KEPT_LISTS: usize = 32;
+
+impl<T> Default for Kept<T> {
+    fn default() -> Kept<T> {
+        Kept { at: (0, 0), of: HashMap::new() }
+    }
+}
+
+impl<T: Clone> Kept<T> {
+    /// What is kept under KEY from AT, else what WORK gives. AT is read before the work, so a change while it goes on
+    /// leaves nothing old behind. A thread in the middle of its own write is given what the store says now.
+    pub(crate) fn get(kept: &Mutex<Kept<T>>, most: usize, at: (u64, u64), key: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        if WRITING.with(|w| w.get()) { return work(); }
+        {
+            let k = kept.lock().unwrap();
+            if let Some(found) = k.of.get(key).filter(|_| k.at == at) { return Ok(found.clone()); }
+        }
+        let new = work()?;
+        let mut k = kept.lock().unwrap();
+        if k.at != at || k.of.len() >= most { *k = Kept { at, of: HashMap::new() }; }
+        k.of.insert(key.into(), new.clone());
+        Ok(new)
+    }
+}
+
 pub struct Store {
     /// For methods that only read (`read`): in WAL mode a read sees the last commit, and neither waits for a write nor
     /// holds one up. Dropped before the writer, which then folds the WAL into the store as it closes.
@@ -551,6 +629,14 @@ pub struct Store {
     db: Mutex<Connection>,
     wal: std::path::PathBuf,
     wal_stuck: Mutex<(u64, Option<i64>)>,
+    /// How often `conn` was given back after a change: what was worked out from the store before is no longer known to hold.
+    /// Notes (`note`) don't count, but for those of what was read (`reads`).
+    changed: std::sync::atomic::AtomicU64,
+    reads: std::sync::atomic::AtomicU64,
+    /// `event_steps` by current, `current_rows` by viewer, and `receipt_nodes_first`.
+    kept_steps: Mutex<Kept<std::sync::Arc<Vec<Step>>>>,
+    kept_rows: Mutex<Kept<std::sync::Arc<Vec<serde_json::Value>>>>,
+    kept_firsts: Mutex<Kept<std::sync::Arc<HashMap<String, i64>>>>,
     /// How often a key grant undid a drop (`put_grant`).
     undropped: std::sync::atomic::AtomicU64,
     /// How often a key record of another node or identity was stored or replaced.
@@ -788,7 +874,7 @@ fn put_envelope(db: &Connection, json: &str) -> Result<()> {
 
 /// The row whose `clause` matches; the first parameter is the text cap.
 fn row_by(db: &Connection, clause: &str, args: impl rusqlite::Params) -> Result<Option<Row>> {
-    Ok(db.query_row(&format!("SELECT {COLS} FROM messages WHERE {clause}"), args, read_row).optional()?)
+    Ok(db.prepare_cached(&format!("SELECT {COLS} FROM messages WHERE {clause}"))?.query_row(args, read_row).optional()?)
 }
 
 /// Rows up to `limit` or PAGE_CHARS of text (at least one), and whether more were left; `latest`: `rows` came newest
@@ -1015,15 +1101,18 @@ impl Store {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
             r.execute_batch("PRAGMA trusted_schema=OFF")?;
+            r.set_prepared_statement_cache_capacity(STATEMENTS);
             add_functions(&r, &aliases, &consent)?;
             Ok(r)
         }).collect::<Result<Vec<_>>>()?;
+        db.set_prepared_statement_cache_capacity(STATEMENTS);
         let trust = free.pop().unwrap();
         trust.execute_batch("PRAGMA cache_size=-1024")?;
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock,
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), changed: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
+                                kept_firsts: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock,
                                 #[cfg(test)] counts: Box::leak(Box::default()) };
         #[cfg(test)]
         {
@@ -1073,9 +1162,12 @@ impl Store {
     }
 
     /// The connection to write with, its WAL emptied if it was full.
-    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> Writer<'_> {
         off_the_workers();
         let db = self.db.lock().unwrap();
+        let before = db.total_changes();
+        WRITING.with(|w| w.set(true));
+        let db = Writer { db, changed: &self.changed, before, note: false };
         let size = || std::fs::metadata(&self.wal).map_or(0, |m| m.len());
         let full = size();
         if full >= WAL_MAX {
@@ -1097,7 +1189,7 @@ impl Store {
     /// letter, or when the system writes them out by itself; a power cut before that takes them. So this is for nothing
     /// that somebody was told is kept: no letter, no key, no trust.
     pub(crate) fn note<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        struct Waits<'a>(std::sync::MutexGuard<'a, Connection>);
+        struct Waits<'a>(Writer<'a>);
         impl Drop for Waits<'_> {
             fn drop(&mut self) {
                 // It fails only within a transaction, and that is over. A letter must never go without it.
@@ -1105,6 +1197,7 @@ impl Store {
             }
         }
         let mut db = Waits(self.conn());
+        db.0.note = true;
         #[cfg(test)]
         let before = self.counts.commits();
         db.0.execute_batch("PRAGMA synchronous=NORMAL")?;
@@ -1114,6 +1207,12 @@ impl Store {
         #[cfg(test)]
         self.counts.noted(before);
         Ok(out)
+    }
+
+    /// Where the store stands: how often it changed, and how often somebody read on in a current.
+    pub(crate) fn now(&self) -> (u64, u64) {
+        let at = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::SeqCst);
+        (at(&self.changed), at(&self.reads))
     }
 
     /// A data directory belongs to one node and network. Keep the last accepted local revision across restarts.
@@ -2349,10 +2448,14 @@ impl Store {
         Ok(rows)
     }
 
-    /// `current_events` with the writing node and when each came here: (envelope, time, sender, meta, node, received ms, row).
-    pub fn event_steps(&self, thread: &str) -> Result<Vec<(String, String, String, String, String, i64, i64)>> {
+    /// `current_events` with the writing node and when each came here.
+    pub fn event_steps(&self, thread: &str) -> Result<std::sync::Arc<Vec<Step>>> {
+        Kept::get(&self.kept_steps, KEPT, (self.now().0, 0), thread, || self.event_steps_now(thread).map(std::sync::Arc::new))
+    }
+
+    fn event_steps_now(&self, thread: &str) -> Result<Vec<Step>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT env_id, ts, sender, meta, node, received, id FROM messages WHERE kind = 'event' AND thread = ? \
+        let mut st = db.prepare_cached("SELECT env_id, ts, sender, meta, node, received, id FROM messages WHERE kind = 'event' AND thread = ? \
                                  AND text IS NOT NULL AND meta IS NOT NULL")?;
         let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -2446,6 +2549,11 @@ impl Store {
     /// message, else the last membership event), the viewer's unread count (after its read cursor, not its own), and
     /// the distinct senders. Read from `room_vis` (the viewer's keys' entries), never by a scan of the rows.
     pub fn current_rows(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
+        let key = serde_json::to_string(&(&viewer.name, &viewer.sub, viewer.is_node_view(), self.keys_of(viewer)?, limit))?;
+        Ok(Kept::get(&self.kept_rows, KEPT_LISTS, self.now(), &key, || self.current_rows_now(viewer, limit).map(std::sync::Arc::new))?.to_vec())
+    }
+
+    fn current_rows_now(&self, viewer: &Caller, limit: i64) -> Result<Vec<serde_json::Value>> {
         if viewer.is_node_view() {
             return self.current_rows_scan(viewer, limit);
         }
@@ -2530,10 +2638,16 @@ impl Store {
 
     /// Whether `name` posted in the current `thread` after `ts` ("": ever).
     pub fn posted_since(&self, thread: &str, name: &str, ts: &str) -> Result<bool> {
+        // From one name in the index to the next, not over each post.
         let db = self.read();
-        let mut st = db.prepare("SELECT DISTINCT sender FROM messages WHERE thread = ? AND kind = 'post' AND text IS NOT NULL AND ts > ?")?;
-        let senders = st.query_map([thread, ts], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(senders.iter().any(|s| currents_core::addr::same(s, name)))
+        let mut next = db.prepare_cached("SELECT MIN(sender) FROM messages WHERE thread = ? AND kind = 'post' AND text IS NOT NULL AND sender > ?")?;
+        let mut later = db.prepare_cached("SELECT 1 FROM messages WHERE thread = ? AND kind = 'post' AND text IS NOT NULL AND sender = ? AND ts > ?")?;
+        let mut at = String::new();
+        while let Some(sender) = next.query_row([thread, at.as_str()], |r| r.get::<_, Option<String>>(0))? {
+            if currents_core::addr::same(&sender, name) && later.exists([thread, sender.as_str(), ts])? { return Ok(true); }
+            at = sender;
+        }
+        Ok(false)
     }
 
     /// Whether the agent `sub` posted, or changed the members, in the current `thread`.
@@ -2588,8 +2702,10 @@ impl Store {
     }
 
     pub fn mark_read(&self, viewer: &Caller, thread: &str, id: i64) -> Result<()> {
-        self.note(|db| Ok(db.execute("INSERT INTO room_reads (viewer, thread, last_id) VALUES (?, ?, ?) ON CONFLICT(viewer, thread)
-            DO UPDATE SET last_id = excluded.last_id WHERE excluded.last_id > last_id", params![viewer.key, thread, id]).map(|_| ())?))
+        let on = self.note(|db| Ok(db.execute("INSERT INTO room_reads (viewer, thread, last_id) VALUES (?, ?, ?) ON CONFLICT(viewer, thread)
+            DO UPDATE SET last_id = excluded.last_id WHERE excluded.last_id > last_id", params![viewer.key, thread, id])?))?;
+        if on > 0 { self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        Ok(())
     }
 
     /// Visible rows whose shared id starts with `prefix` (or whose envelope hash is `prefix`), at most `limit`.
@@ -3193,6 +3309,7 @@ impl Store {
         if n > 0 {
             let mut set = self.consent.write().unwrap();
             if consent { set.insert(norm(name)); } else { set.remove(&norm(name)); }
+            // `db` is given back after this, and with it all lists made before.
         }
         Ok(n > 0)
     }
@@ -3454,11 +3571,13 @@ impl Store {
     }
 
     /// Each node that sends receipts, with when it first said so (ms).
-    pub fn receipt_nodes_first(&self) -> Result<HashMap<String, i64>> {
-        let db = self.read();
-        let mut st = db.prepare("SELECT node, first FROM receipt_nodes_first")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+    pub fn receipt_nodes_first(&self) -> Result<std::sync::Arc<HashMap<String, i64>>> {
+        Kept::get(&self.kept_firsts, 1, (self.now().0, 0), "", || {
+            let db = self.read();
+            let mut st = db.prepare("SELECT node, first FROM receipt_nodes_first")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            Ok(std::sync::Arc::new(rows))
+        })
     }
 
     pub fn receipt_nodes(&self) -> Result<HashSet<String>> {

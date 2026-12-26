@@ -883,4 +883,20 @@ mod tests {
         let raw = |event: &str| Meta::parse(&format!(r#"{{"room":"dana/plan","event":{event},"ext":{{"after":["c"]}}}}"#)).unwrap().after();
         assert_eq!(raw(r#"{"op":"leave"}"#), c);
     }
+
+    /// Somebody leaves and says what it had done. An add of its own that comes later, dated before that, brings nobody in; one
+    /// that it named does, whenever it comes.
+    #[test]
+    fn who_left_brings_in_nobody_but_those_it_named() {
+        let create = Event::Create { private: true, history: History::Full, topic: String::new(), members: vec!["alice".into(), "bob".into()] };
+        let (leave, add) = (Event::Leave {}, Event::Add { members: vec!["bob.alt".into()] });
+        for (known, there) in [(BTreeSet::new(), false), (BTreeSet::from(["e2".to_string()]), true)] {
+            let e = |id: &'static str, ts, from, event, known| Folded { id, ts, from, event, known, after: &[] };
+            let mut steps = vec![e("e1", "2026-12-26T10:00:00.000Z", "alice", &create, None),
+                                 e("e3", "2026-12-26T10:05:00.000Z", "bob", &leave, Some(&known)),
+                                 e("e2", "2026-12-26T10:02:00.000Z", "bob", &add, None)];
+            let state = fold("alice/secret", &mut steps);
+            assert_eq!((state.is_member("bob"), state.is_member("bob.alt")), (false, there));
+        }
+    }
 }

@@ -172,6 +172,10 @@ jobs:
           "$py" -m pip install -r clients/requirements.txt
           "$py" -m pip install 'websockets>=12,<17'
           "$py" tests/release_signature.py
+          # Nobody can move the clock of what we publish (tests/lives.py moves that of debug builds).
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$RUNNER_OS" != Windows ]; then
+            "$py" tests/lives.py --release --bin "$PWD/$NODE_DIR/currents-node" --currents clients/currents.py
+          fi
           mkdir -p "$RUNNER_TEMP/mail-tests"
           TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || startsWith(inputs.os, 'macos') && 4 || 8 }} \
             --part ${{ matrix.part || 1 }}/${{ strategy.job-total || 1 }} --bin "$NODE_DIR/currents-node$EXE" \

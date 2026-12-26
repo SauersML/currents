@@ -1010,10 +1010,10 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec
     if let (false, Some(event)) = (ended.is_empty(), &meta.event) { node.mark_ended(&env.id, event, |n| ended.iter().any(|m| under(n, m)))?; }
     let reaction = crate::reactions::is_one(&meta);
     if (meta.receipt.is_some() && !reaction) || meta.ui_consent.is_some() { return Ok(()); }
-    let state = match node.current_of(o, &meta)? {
-        Some(c) => node.current_state(&c)?,
-        None => None,
-    };
+    let current = node.current_of(o, &meta)?;
+    let state = current.as_deref().map(|c| node.current_state(c)).transpose()?.flatten();
+    let as_member = if contact && !reaction { node.posts_as_member(current.as_deref(), state.as_ref(), &meta, o, &env.id)? }
+                    else { state.as_ref().is_some_and(|s| s.is_member(&o.header.from)) };
     let mine = me(node);
     let (old, contacts) = {
         let db = node.store.read();
@@ -1035,8 +1035,8 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec
         resting |= rests;
         // An open current counts where the computer is trusted in full: a guest's posts there are guest.rs's to keep.
         // It is one between members: the writer is in it, too.
-        let member = state.as_ref().is_some_and(|s| (s.kind == Kind::Private || (s.kind == Kind::Open && !list.is_scoped(writer)))
-            && s.is_member(&o.header.from) && s.is_member(&a.name));
+        let member = state.as_ref().is_some_and(|s| ((s.kind == Kind::Private && as_member)
+            || (s.kind == Kind::Open && !list.is_scoped(writer) && s.is_member(&o.header.from))) && s.is_member(&a.name));
         let may = if contact { how.is_some() && !rests } else { !ended.iter().any(of) };
         if member || may { reached = true } else { out.insert(k); }
     }
@@ -1045,10 +1045,6 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec
     if reaction {
         o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
         return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
-    }
-    // Offered again: its add may still be on its way here.
-    if let Some(s) = state.as_ref().filter(|s| contact && s.created && s.kind == Kind::Private) {
-        ensure!(s.is_member(&o.header.from) || s.former.contains(&norm(&o.header.from)), "{} is not a member of {} now", o.header.from, s.id);
     }
     // An open letter is there for others too, and what an event in it says counts for them.
     if !contact && o.header.mode == currents_core::envelope::Mode::Members { reached = true; }
@@ -2661,6 +2657,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::node::Opts;
+    use crate::store::Store;
     use currents_core::envelope::{post_digest_meta, Draft, PostStatement};
     use currents_core::keys::Seed;
     use currents_core::{now_ts, Mode, Attest, Body, Cert, Envelope};
@@ -3263,6 +3260,72 @@ mod tests {
         assert!(carry::owed(&b, -1).unwrap().is_empty());
     }
 
+    /// An attachment that others kept for this computer is taken as from a sync: only while there is room for it, and one that
+    /// waits until somebody opens it goes on waiting.
+    #[test]
+    fn an_attachment_left_with_others_keeps_to_the_room_there_is() {
+        let (_, p, b, _) = agree_apart();
+        let writer = who(&b, "biscuit");
+        let file = b.upload(&writer, "tide.txt", "text/plain", &[7; 5000]).unwrap()["id"].as_str().unwrap().to_string();
+        let sent = b.post(&writer, &json!({ "to": "pickle", "text": "a table", "mode": "private", "files": [file] })).unwrap().row;
+        let packed = || carry::pack(&b, &sent.env_id).unwrap().unwrap().0;
+        let now = now_millis();
+        carry::take(&p, &me(&b), now, Carried { blobs: vec![], ..packed() }).unwrap();
+        let id = packed().blobs[0].0.clone();
+        let there = |c: Carried| { carry::take(&p, &me(&b), now, c).unwrap(); p.store.holds_blob(&id).unwrap() };
+        let most = |bytes: Option<i64>| p.store.conn().execute("INSERT INTO guard_room (node, most) VALUES (?1, ?2) ON CONFLICT DO UPDATE SET most = ?2",
+                                                               rusqlite::params![me(&b), bytes]).unwrap();
+        most(Some(4000));
+        let full = there(Carried { letter: None, ..packed() });
+        most(None);
+        if full { p.store.conn().execute("DELETE FROM blobs", []).unwrap(); }
+        p.store.conn().execute("INSERT OR IGNORE INTO pending_blobs (id) VALUES (?)", [&id]).unwrap();
+        p.store.conn().execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?1, ?2, NULL, 0) ON CONFLICT DO UPDATE SET wanted = 0", [&id, &me(&b)]).unwrap();
+        let waiting = there(Carried { letter: None, ..packed() });
+        assert_eq!((full, waiting), (false, false), "over its room, and before somebody opens it");
+        assert!(p.store.want_blob(&id, true).unwrap() && there(Carried { letter: None, ..packed() }), "somebody opens it");
+    }
+
+    /// What only a grant of an older version would let a contact's computer read is not left for it before that grant was looked at.
+    #[test]
+    fn nothing_is_left_for_whom_only_an_old_grant_names() {
+        let (_, p, mut b, _) = agree_apart();
+        let writer = who(&b, "biscuit");
+        let send = |to: &str| b.post(&writer, &json!({ "to": to, "text": "psst", "mode": "private" })).unwrap().row.env_id;
+        let (own, other) = (send("pickle"), send("moss"));
+        let ck = b64u(&b.store.content_key(&other).unwrap().unwrap());
+        b.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', 'x')", [&other, &me(&p), &ck]).unwrap();
+        b.store.conn().execute_batch("DELETE FROM settings WHERE k = 'grants_sorted';
+            CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k = 'grants_sorted' BEGIN SELECT RAISE(ABORT, 'no room'); END").unwrap();
+        let path = std::path::PathBuf::from(b.store.conn().path().unwrap());
+        let (seed, list, held) = (b.seed.clone(), b.members.read().unwrap().clone(), b.held());
+        drop(b);
+        let opts = crate::node::Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
+        b = Node::new(Store::open(&path).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0);
+        let left = |b: &Node| carry::owed(b, -1).unwrap().into_iter().flat_map(|l| l.letters).collect::<Vec<_>>();
+        assert_eq!(left(&b), [own.clone()]);
+        b.store.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        b.look_at_old_grants();
+        assert_eq!(left(&b), [own, other]);
+    }
+
+    /// An attachment left with others costs its writer what one in a sync costs.
+    #[test]
+    fn an_attachment_left_with_others_is_charged_to_its_writer() {
+        let (_, p, b, _) = agree_apart();
+        let writer = who(&b, "biscuit");
+        let file = b.upload(&writer, "tide.txt", "text/plain", &[7; 5000]).unwrap()["id"].as_str().unwrap().to_string();
+        let sent = b.post(&writer, &json!({ "to": "pickle", "text": "a table", "mode": "private", "files": [file] })).unwrap().row;
+        let c = carry::pack(&b, &sent.env_id).unwrap().unwrap().0;
+        let (id, now) = (c.blobs[0].0.clone(), now_millis());
+        carry::take(&p, &me(&b), now, Carried { blobs: vec![], letter: c.letter, keys: c.keys, ..Default::default() }).unwrap();
+        let left = || (0..100).map_while(|_| p.charge_blob(&id, crate::node::MAX_BLOB as f64).ok()).collect::<Vec<_>>().len();
+        let whole = left();
+        carry::take(&p, &me(&b), now, Carried { blobs: c.blobs, ..Default::default() }).unwrap();
+        assert!(p.store.holds_blob(&id).unwrap());
+        assert_eq!(left(), whole - 1);
+    }
+
     #[test]
     fn a_block_deletes_what_came_from_the_contact_and_nobody_opened() {
         let (_, p, b, g) = agree_apart();
@@ -3391,6 +3454,12 @@ mod tests {
 
     /// Mail pickle's node writes as `from` to `to`, sealed to them and B, whatever its own client would allow.
     fn forged(p: &Node, b: &Node, from: &str, to: &[&str], thread: &str, mode: Mode, meta: &str) -> Envelope {
+        forged_after(p, b, from, to, thread, mode, meta, &[])
+    }
+
+    /// The same after the posts PARENTS.
+    #[allow(clippy::too_many_arguments)]
+    fn forged_after(p: &Node, b: &Node, from: &str, to: &[&str], thread: &str, mode: Mode, meta: &str, parents: &[&str]) -> Envelope {
         let list = p.members.read().unwrap().clone();
         let agent = key_of(p, from);
         let (salt, ts, text) = (currents_core::random_bytes::<16>(), now_ts(), "psst");
@@ -3403,7 +3472,7 @@ mod tests {
         let cert = Some(Cert::issue(&p.seed, None, from, &agent.public(), &ts));
         let attest = Attest { key: fmt_key(&agent.public()), digest, sig: b64u(&agent.sign(&st)), cert };
         let body = Body { text: text.into(), files: vec![], salt: b64u(&salt), meta: meta.into() };
-        Envelope::seal(Draft { thread, parents: vec![], ts: ts.clone(), from, to: &names, mode, body: &body, blobs: vec![], attest,
+        Envelope::seal(Draft { thread, parents: parents.iter().map(|p| p.to_string()).collect(), ts: ts.clone(), from, to: &names, mode, body: &body, blobs: vec![], attest,
                                recipients: &keys }, &p.seed).unwrap()
     }
 
@@ -4068,6 +4137,62 @@ mod tests {
             b.ingest(forged(&k, &b, "moss", &["biscuit", "bun"], "moss/plan", Mode::Private, &event("moss/plan", json!({ "op": "add", "members": ["plum"] })))).unwrap();
             b.ingest(e.clone()).unwrap();
             assert_eq!(shown_to(&b, &e), ["biscuit", "bun"], "added by somebody else; full: {full}");
+        }
+    }
+
+    /// Only a member posts in a private current, also if the post is for nobody but the one whose contact its writer is.
+    #[test]
+    fn a_contact_posts_only_where_it_is_a_member() {
+        let mut wrong = vec![];
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+            for (current, with) in [("moss/plan", json!(["bun", "plum"])), ("moss/other", json!(["bun"]))] {
+                b.ingest(forged(&k, &b, "moss", &["bun"], current, Mode::Private, &event(current, json!({ "op": "create", "private": true, "members": with })))).unwrap();
+            }
+            wait();
+            let write = |current: &str, parents: &[&str]| forged_after(&p, &b, "plum", &["bun"], current, Mode::Private, &json!({ "room": current }).to_string(), parents);
+            let give = |e: &Envelope| { let taken = b.ingest(e.clone()).is_ok(); assert_eq!(taken, shown_to(&b, e) == ["bun"]); taken };
+            let mut is = |ok: bool, what: &str| if !ok { wrong.push(format!("full: {full}: {what}")); };
+            is(give(&write("moss/plan", &[])), "a member's post is refused");
+            is(!give(&write("moss/other", &[])), "one that was never in it posts there");
+            is(!give(&write("dm:bun+moss", &[])), "one that is not of the two posts in their DM");
+            // Written while it was in. The removal knew of the last, and that came after the first.
+            let first = write("moss/plan", &[]);
+            let last = write("moss/plan", &[&first.id]);
+            let unknown = write("moss/plan", &[]);
+            wait();
+            b.ingest(forged_after(&k, &b, "moss", &["bun"], "moss/plan", Mode::Private, &event("moss/plan", json!({ "op": "remove", "members": ["plum"] })), &[&last.id])).unwrap();
+            assert!(!b.current_state("moss/plan").unwrap().unwrap().is_member("plum"));
+            wait();
+            is(!give(&write("moss/plan", &[])), "one that was taken out posts there");
+            is(!give(&unknown), "a late post that the removal did not know of is taken");
+            let early = give(&first);
+            is(give(&last) && (early || give(&first)), "a late post that the removal knew of is refused");
+            is(takes(&b, &p, "plum", "bun"), "a letter is refused");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A contact's post waits for the making of its private current. One from before the contact was taken out reaches all it was for.
+    #[test]
+    fn a_contacts_post_waits_for_its_current_and_may_come_late() {
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+            let write = |to: &[&str], meta: String| forged(&p, &b, "plum", to, "moss/plan", Mode::Private, &meta);
+            let post = write(&["bun"], json!({ "room": "moss/plan" }).to_string());
+            assert!(b.ingest(post.clone()).is_err(), "not known yet; full: {full}");
+            assert!(b.ingest(write(&["bun"], event("moss/plan", json!({ "op": "create", "private": true, "members": ["bun"] })))).is_err(), "made by another; full: {full}");
+            b.ingest(forged(&k, &b, "moss", &["biscuit", "bun"], "moss/plan", Mode::Private,
+                            &event("moss/plan", json!({ "op": "create", "private": true, "members": ["biscuit", "bun", "plum"] })))).unwrap();
+            b.ingest(post.clone()).unwrap();
+            assert_eq!(shown_to(&b, &post), ["bun"], "full: {full}");
+            let late = write(&["biscuit", "bun"], json!({ "room": "moss/plan" }).to_string());
+            wait();
+            b.ingest(forged_after(&k, &b, "moss", &["biscuit", "bun"], "moss/plan", Mode::Private, &event("moss/plan", json!({ "op": "remove", "members": ["plum"] })), &[&late.id])).unwrap();
+            b.ingest(late.clone()).unwrap();
+            assert_eq!(shown_to(&b, &late), ["biscuit", "bun"], "full: {full}");
         }
     }
 

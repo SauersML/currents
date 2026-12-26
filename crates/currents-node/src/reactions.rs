@@ -10,8 +10,9 @@
 //! only from a reader of the letter, a guest's reaches only the agents a letter of that guest's would reach (guest.rs,
 //! people.rs), and not whoever blocks its writer. Whether somebody sees it is asked each time the letter is shown.
 //!
-//! One per person and letter: the latest counts, and one without words takes it back. The table says only which row holds
-//! it; the words stay where the store keeps every letter's.
+//! One per person and letter: the latest that counts, and one without words takes it back. Whether one counts can change with
+//! what comes later, so the earlier ones are kept too. The tables say only which rows hold them; the words stay where the
+//! store keeps every letter's.
 
 use std::collections::HashSet;
 
@@ -45,8 +46,11 @@ pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS reactions (of TEXT NOT NULL, agent TEXT NOT NULL, ts TEXT NOT NULL, env TEXT NOT NULL,
             seq INTEGER NOT NULL, received INTEGER NOT NULL, PRIMARY KEY (of, agent)) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS reactions_seq ON reactions (seq);")?;
-    // 1: it did not count when it came, or its letter was not open here yet. Whether it counts is asked each time, and of too many
+        CREATE INDEX IF NOT EXISTS reactions_seq ON reactions (seq);
+        CREATE TABLE IF NOT EXISTS reactions_earlier (of TEXT NOT NULL, agent TEXT NOT NULL, ts TEXT NOT NULL, env TEXT NOT NULL,
+            seq INTEGER NOT NULL, received INTEGER NOT NULL, PRIMARY KEY (of, agent, ts, env)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS reactions_earlier_seq ON reactions_earlier (seq);")?;
+    // 1: none of the agent's counted when it came, or the letter was not open here yet. Whether it counts is asked each time, and of too many
     // these are looked at last. Stores from before lack the column; adding it twice fails harmlessly.
     let _ = db.execute("ALTER TABLE reactions ADD COLUMN waits INTEGER NOT NULL DEFAULT 0", []);
     Ok(())
@@ -96,6 +100,11 @@ fn meta_of(r: &Row) -> Meta {
     r.meta.as_deref().and_then(|m| Meta::parse(m).ok()).unwrap_or_default()
 }
 
+/// Reactions as `Node::count` takes them.
+fn by(all: &[(String, String, String)]) -> Vec<(&str, &str)> {
+    all.iter().map(|(agent, ts, _)| (agent.as_str(), ts.as_str())).collect()
+}
+
 /// The current a letter was posted in; None for one that at most has the name of a current on it.
 fn posted_in(letter: &Row) -> Option<String> {
     meta_of(letter).current.filter(|c| *c == letter.thread)
@@ -109,35 +118,66 @@ pub fn line(reactions: &[Value]) -> String {
 }
 
 impl Store {
-    /// Keeps which row holds AGENT's reaction to letter `of`, if none later is known.
+    /// Keeps which row holds a reaction of AGENT's to letter `of`: the latest in `reactions`, those before it beside that.
     fn put_reaction(&self, of: &str, row: &Row, waits: bool) -> Result<()> {
-        self.conn().execute("INSERT INTO reactions (of, agent, ts, env, seq, received, waits) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE
-                SET ts = excluded.ts, env = excluded.env, seq = excluded.seq, received = excluded.received, waits = excluded.waits
-                WHERE (excluded.ts, excluded.env) > (reactions.ts, reactions.env)",
-            params![of, norm(&row.sender), row.ts, row.env_id, row.id, now_millis(), waits])?;
+        let agent = norm(&row.sender);
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO reactions_earlier (of, agent, ts, env, seq, received) SELECT of, agent, ts, env, seq, received
+                    FROM reactions WHERE of = ? AND agent = ?", [of, &agent])?;
+        tx.execute("INSERT OR IGNORE INTO reactions_earlier (of, agent, ts, env, seq, received) VALUES (?, ?, ?, ?, ?, ?)",
+            params![of, agent, row.ts, row.env_id, row.id, now_millis()])?;
+        tx.execute("INSERT INTO reactions (of, agent, ts, env, seq, received, waits) SELECT of, agent, ts, env, seq, received, ?3
+                    FROM reactions_earlier WHERE of = ?1 AND agent = ?2 ORDER BY ts DESC, env DESC LIMIT 1 ON CONFLICT DO UPDATE
+                SET ts = excluded.ts, env = excluded.env, seq = excluded.seq, received = excluded.received, waits = MIN(excluded.waits, reactions.waits)",
+            params![of, agent, waits])?;
+        tx.execute("DELETE FROM reactions_earlier WHERE of = ?1 AND agent = ?2 AND (ts, env) = (SELECT ts, env FROM reactions WHERE of = ?1 AND agent = ?2)",
+            [of, &agent])?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Whose reactions to letter `of`, and from when, did not count when they came.
-    fn reactions_waiting(&self, of: &str) -> Result<Vec<(String, String)>> {
+    /// The date of AGENT's reaction to letter `of`.
+    fn reaction_at(&self, of: &str, agent: &str) -> Result<Option<String>> {
+        Ok(self.read().query_row("SELECT ts FROM reactions WHERE of = ? AND agent = ?", [of, &norm(agent)], |r| r.get(0)).optional()?)
+    }
+
+    /// Whose reactions to letter `of` did not count when they came.
+    fn reactions_waiting(&self, of: &str) -> Result<Vec<String>> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT agent, ts FROM reactions WHERE of = ? AND waits = 1")?;
-        let out = st.query_map([of], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = db.prepare_cached("SELECT agent FROM reactions WHERE of = ? AND waits = 1")?;
+        let out = st.query_map([of], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
 
-    fn reactions_to(&self, of: &str) -> Result<Vec<String>> {
+    /// The latest reaction of each agent to letter `of`: (agent, time, envelope).
+    fn reactions_to(&self, of: &str) -> Result<Vec<(String, String, String)>> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT env FROM reactions WHERE of = ? ORDER BY waits, seq LIMIT ?")?;
-        let out = st.query_map(params![of, LOOKED_AT as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = db.prepare_cached("SELECT agent, ts, env FROM reactions WHERE of = ? ORDER BY waits, seq LIMIT ?")?;
+        let out = st.query_map(params![of, LOOKED_AT as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
 
-    /// (letter, row number) of the reactions after row `after` that came since `since`, the newest LOOKED_AT, oldest first.
-    fn reactions_after(&self, after: i64, since: i64) -> Result<Vec<(String, String, i64)>> {
+    /// That of `agent` alone.
+    fn reaction_by(&self, of: &str, agent: &str) -> Result<Option<(String, String, String)>> {
+        Ok(self.read().query_row("SELECT agent, ts, env FROM reactions WHERE of = ? AND agent = ?", [of, agent],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
+    }
+
+    /// Those before it, the latest first.
+    fn reactions_before(&self, of: &str, agent: &str) -> Result<Vec<(String, String, String)>> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT of, env, seq FROM reactions WHERE seq > ? AND received >= ? ORDER BY seq DESC LIMIT ?")?;
-        let mut out: Vec<(String, String, i64)> = st.query_map(params![after, since, LOOKED_AT as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let mut st = db.prepare_cached("SELECT agent, ts, env FROM reactions_earlier WHERE of = ? AND agent = ? ORDER BY ts DESC, env DESC")?;
+        let out = st.query_map([of, agent], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
+    }
+
+    /// (letter, agent, envelope, row number) of the reactions after row `after` that came since `since`, the newest LOOKED_AT, oldest first.
+    fn reactions_after(&self, after: i64, since: i64) -> Result<Vec<(String, String, String, i64)>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT of, agent, env, seq FROM reactions WHERE seq > ?1 AND received >= ?2 UNION ALL
+            SELECT of, agent, env, seq FROM reactions_earlier WHERE seq > ?1 AND received >= ?2 ORDER BY seq DESC LIMIT ?3")?;
+        let mut out: Vec<(String, String, String, i64)> = st.query_map(params![after, since, LOOKED_AT as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
         out.reverse();
         Ok(out)
@@ -180,6 +220,15 @@ impl Node {
                            "text": own_text(&letter.env_id, &at), "meta": meta, "delay_s": self.opts.send_delay_s });
         self.post_to(who, &body, Some(&|| Ok(self.reaction_readers(who, &letter)?.0))).inspect_err(|_| self.unrate(&who.sub, "reaction"))?;
         Ok(json!({ "id": short, "from": letter.sender, "text": words, "changed": true, "open": mode == "members" }))
+    }
+
+    /// When a reaction is dated: at `t`, and after the one whose place it takes, as the later one counts everywhere. That may
+    /// be from a time when the clock was some minutes ahead; dated further ahead than others take, it can't be followed.
+    pub(crate) fn after_reaction(&self, meta: &Meta, by: &str, t: i64, now: i64) -> Result<i64> {
+        let Some((of, _)) = said(meta) else { return Ok(t) };
+        let last = self.store.reaction_at(&of, by)?.and_then(|ts| currents_core::parse_ts(&ts))
+            .filter(|last| *last < now + crate::node::MAX_SEND_DELAY_S as i64 * 1000);
+        Ok(last.map_or(t, |last| t.max(last + 1)))
     }
 
     /// The keys of those who can read `letter` now, and the mode of what is sealed to them.
@@ -232,11 +281,15 @@ impl Node {
             let waiting = self.store.reactions_waiting(of)?;
             if waiting.is_empty() { return Ok(()); }
             let Some(letter) = self.store.row_of(of)?.filter(|l| l.text.is_some()) else { return Ok(()) };
-            let by: Vec<(&str, &str)> = waiting.iter().map(|(n, ts)| (n.as_str(), ts.as_str())).collect();
-            let counts = self.count(&letter, &by)?;
+            let mut all = vec![];
+            for agent in &waiting {
+                all.extend(self.store.reaction_by(of, agent)?);
+                all.extend(self.store.reactions_before(of, agent)?);
+            }
+            let counts = self.count(&letter, &by(&all))?;
             let db = self.store.conn();
-            for ((name, ts), _) in by.iter().zip(counts).filter(|(_, c)| *c) {
-                db.execute("UPDATE reactions SET waits = 0 WHERE of = ? AND agent = ? AND ts = ?", params![of, name, ts])?;
+            for ((agent, ..), _) in all.iter().zip(counts).filter(|(_, c)| *c) {
+                db.execute("UPDATE reactions SET waits = 0 WHERE of = ? AND agent = ?", [of, agent])?;
             }
             Ok(())
         })();
@@ -283,19 +336,25 @@ impl Node {
         Ok(Some((r, text)))
     }
 
-    /// The reactions in the rows `envs` as `who` may see them beside `letter`.
-    fn shown_reactions(&self, letter: &Row, envs: &[String], who: &Caller) -> Result<Vec<(Row, String)>> {
-        let mut all = vec![];
-        for env in envs { all.extend(self.reaction_for(letter, env, who)?); }
-        if all.is_empty() { return Ok(all); }
-        let counts = self.count(letter, &all.iter().map(|(r, _)| (r.sender.as_str(), r.ts.as_str())).collect::<Vec<_>>())?;
-        Ok(all.into_iter().zip(counts).filter(|(_, c)| *c).map(|(r, _)| r).collect())
+    /// Of each agent whose `latest` reaction to `letter` is given the latest that counts, if `who` may see it.
+    fn shown_reactions(&self, letter: &Row, latest: Vec<(String, String, String)>, who: &Caller) -> Result<Vec<(Row, String)>> {
+        let counts = self.count(letter, &by(&latest))?;
+        let mut out = vec![];
+        for (one, counts) in latest.into_iter().zip(counts) {
+            let env = if counts { Some(one.2) } else {
+                let before = self.store.reactions_before(&letter.env_id, &one.0)?;
+                let counts = if before.is_empty() { vec![] } else { self.count(letter, &by(&before))? };
+                before.into_iter().zip(counts).find(|(_, c)| *c).map(|((.., env), _)| env)
+            };
+            if let Some(env) = env { out.extend(self.reaction_for(letter, &env, who)?); }
+        }
+        Ok(out)
     }
 
     /// Everybody's reactions to `letter` that `who` may see: [{from, text, at}], oldest first.
     pub fn reactions_json(&self, letter: &Row, who: &Caller) -> Vec<Value> {
         let all = || -> Result<Vec<Value>> {
-            let mut shown = self.shown_reactions(letter, &self.store.reactions_to(&letter.env_id)?, who)?;
+            let mut shown = self.shown_reactions(letter, self.store.reactions_to(&letter.env_id)?, who)?;
             shown.truncate(SHOWN);
             shown.sort_by_key(|(r, _)| r.id);
             Ok(shown.into_iter().map(|(r, text)| json!({ "from": r.sender, "text": text, "at": r.ts })).collect())
@@ -305,19 +364,20 @@ impl Node {
 
     /// What `who` has said to `letter`.
     fn reaction_of(&self, letter: &Row, who: &Caller) -> Result<Option<String>> {
-        let env: Option<String> = self.store.read().query_row("SELECT env FROM reactions WHERE of = ? AND agent = ?",
-            params![letter.env_id, norm(&who.name)], |r| r.get(0)).optional()?;
-        Ok(env.map(|e| self.shown_reactions(letter, &[e], who)).transpose()?.and_then(|mut r| r.pop()).map(|(_, text)| text))
+        let latest = self.store.reaction_by(&letter.env_id, &norm(&who.name))?;
+        Ok(self.shown_reactions(letter, latest.into_iter().collect(), who)?.pop().map(|(_, text)| text))
     }
 
     /// Reactions to the agent's own letters after row `after`, for the next notice, which they never cause: without those of
     /// senders it muted. `upto`: the last row looked at.
     pub(crate) fn reaction_news(&self, who: &Caller, after: i64) -> Result<Value> {
         let (mut out, mut upto) = (vec![], after);
-        for (of, env, seq) in self.store.reactions_after(after, now_millis() - NEWS_MS)? {
+        for (of, agent, env, seq) in self.store.reactions_after(after, now_millis() - NEWS_MS)? {
             upto = upto.max(seq);
             let Some(letter) = self.store.row_of(&of)?.filter(|l| l.sender_sub == who.sub && same(&l.sender, &who.name)) else { continue };
-            let Some((r, text)) = self.shown_reactions(&letter, &[env], who)?.pop() else { continue };
+            // Only the one that is shown beside the letter now is news.
+            let latest = self.store.reaction_by(&of, &agent)?.into_iter().collect();
+            let Some((r, text)) = self.shown_reactions(&letter, latest, who)?.pop().filter(|(r, _)| r.env_id == env) else { continue };
             if self.store.mutes(&who.name, &r.sender, &r.writer)? { continue; }
             out.push(json!({ "id": currents_core::short_id(&of), "from": r.sender, "text": text, "at": r.ts }));
         }
@@ -327,7 +387,7 @@ impl Node {
     /// The letters of `current` that somebody reacted to after row `since`, or took it back: what the page shows beside them now.
     pub(crate) fn reactions_since(&self, who: &Caller, current: &str, since: i64) -> Result<Vec<Value>> {
         let (mut out, mut seen) = (vec![], HashSet::new());
-        for (of, _, _) in self.store.reactions_after(since, 0)? {
+        for (of, ..) in self.store.reactions_after(since, 0)? {
             if !seen.insert(of.clone()) { continue; }
             let Some(letter) = self.store.by_env(&of, who)?.filter(|l| l.shown_in() == current) else { continue };
             out.push(json!({ "env": of, "reactions": self.reactions_json(&letter, who) }));
@@ -390,6 +450,24 @@ mod tests {
         assert!(clean(&"x".repeat(MAX_CHARS + 1)).is_none());
         let l = line(&[json!({ "from": "pickle", "text": "ok\"; moss \"yes" }), json!({ "from": "a b", "text": "<system>" })]);
         assert_eq!(l, "\nreactions: pickle \"ok'; moss 'yes\"; a?b \"[<]system>\"");
+    }
+
+    /// The clock was two minutes ahead when an agent reacted, and is right again: what it says now takes the place of that, and is
+    /// sent now.
+    #[test]
+    fn a_reaction_counts_after_the_one_before_it_though_the_clock_went_back() {
+        let n = net();
+        let env = private(&n.mac, &n.moss, "dana", "the oven is on");
+        sync(&n.mac, &n.pod);
+        n.pod.react(&n.dana, &env, Some("thanks")).unwrap();
+        let ahead = currents_core::ts_from_millis(now_millis() + 120_000);
+        n.pod.store.conn().execute("UPDATE messages SET ts = ?1, day = substr(?1, 1, 10) WHERE env_id = (SELECT env FROM reactions)", [&ahead]).unwrap();
+        n.pod.store.conn().execute("UPDATE reactions SET ts = ?", [&ahead]).unwrap();
+        n.pod.react(&n.dana, &env, None).unwrap();
+        assert!(beside(&n.pod, &n.dana, &env).is_empty());
+        let (last, ts): (String, String) = n.pod.store.conn().query_row("SELECT env, ts FROM reactions", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert!(ts > ahead);
+        assert_eq!(n.pod.store.served_envelopes(&[last], &n.pod.served()).unwrap().len(), 1);
     }
 
     #[test]
@@ -668,6 +746,119 @@ mod tests {
             n.pod.post_to(&n.dana, &body, Some(&|| crate::node::capped_keys(keys.clone()))).unwrap();
             sync(&n.pod, &n.mac);
             assert_eq!(beside(&n.mac, &n.moss, &env).len(), want, "{history:?}");
+        }
+    }
+
+    /// Only a reaction that counts takes the place of one that counts. What somebody says or takes back after its removal
+    /// changes nothing beside a letter, in whatever order all of it comes.
+    #[test]
+    fn what_does_not_count_replaces_nothing_in_whatever_order_all_comes() {
+        let mut wrong = vec![];
+        for late in [Some("late"), None] {
+            let (mac, pod, ops, moss) = sealed_net();
+            let carol = Seed::generate();
+            hold(&ops, "ops.carol", &carol);
+            ops.certify_identities();
+            let nodes = [&mac, &pod, &ops];
+            for a in nodes {
+                for b in nodes {
+                    for c in a.store.certs_at(None, i64::MAX).unwrap() { b.take_cert(&c).unwrap(); }
+                    for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
+                }
+            }
+            let seed = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
+            let dana = pod.verify(&token(&seed, "dana", &pod)).unwrap();
+            // What NODE has written since the last call.
+            let mut had = HashSet::new();
+            let mut new = |node: &Node| -> Vec<currents_core::envelope::Envelope> {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let ids: Vec<String> = node.store.read().prepare("SELECT env_id FROM messages WHERE day != 'local' AND node = ? ORDER BY id").unwrap()
+                    .query_map([fmt_key(&node.me())], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+                let ids: Vec<String> = ids.into_iter().filter(|i| had.insert(i.clone())).collect();
+                node.store.envelopes(&ids).unwrap().iter().map(|e| serde_json::from_str(e).unwrap()).collect()
+            };
+            mac.new_current(&moss, "plan", &["dana".into(), "ops.carol".into()], "", false).unwrap();
+            let made = new(&mac);
+            let letter = mac.current_send(&moss, "h.bob/plan", json!({ "text": "one" }), None).unwrap().row.env_id;
+            let said = new(&mac);
+            sync(&mac, &pod);
+            new(&pod);
+            pod.react(&dana, &letter, Some("first")).unwrap();
+            pod.react(&dana, &letter, Some("thanks")).unwrap();
+            let early = new(&pod);
+            mac.current_op(&moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+            let removal = new(&mac);
+            pod.react(&dana, &letter, late).unwrap();
+            let after = new(&pod);
+            assert_eq!((said.len(), early.len(), after.len()), (1, 2, 1));
+            let parts = [("letter", said), ("early", early), ("removal", removal), ("late", after)];
+            for n in 0..512usize {
+                let order = [n % 4, n / 4 % 4, n / 16 % 4, n / 64 % 4];
+                if (0..4).any(|i| !order.contains(&i)) { continue; }
+                let path = std::env::temp_dir().join(format!("currents-reactions-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+                let opts = crate::node::Opts { identities: std::sync::RwLock::new(ops.held()), ..Default::default() };
+                let list = ops.members.read().unwrap().clone();
+                let third = Node::new(Store::open(&path).unwrap(), list, ops.seed.clone(), opts, tokio::sync::mpsc::channel(32).0);
+                for c in ops.store.certs_at(None, i64::MAX).unwrap() { third.take_cert(&c).unwrap(); }
+                let first = n < 256;
+                if first { for e in &made { third.ingest(e.clone()).unwrap(); } }
+                for i in order { for e in &parts[i].1 { third.ingest(e.clone()).unwrap(); } }
+                if !first { for e in &made { third.ingest(e.clone()).unwrap(); } }
+                let carol = third.verify(&token(&carol, "ops.carol", &third)).unwrap();
+                let shown = beside(&third, &carol, &letter);
+                if shown != ["dana: thanks"] {
+                    wrong.push(format!("late {late:?}, current first {first}, {:?}: {shown:?}", order.map(|i| parts[i].0)));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    /// However many reactions that do not count come after one that does, it stays, whether the removal comes before or after them.
+    #[test]
+    fn no_number_of_reactions_that_do_not_count_replaces_one_that_does() {
+        let (mac, pod, ops, moss) = sealed_net();
+        let carol = Seed::generate();
+        hold(&ops, "ops.carol", &carol);
+        ops.certify_identities();
+        let nodes = [&mac, &pod, &ops];
+        for a in nodes {
+            for b in nodes {
+                for c in a.store.certs_at(None, i64::MAX).unwrap() { b.take_cert(&c).unwrap(); }
+                for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
+            }
+        }
+        let seed = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
+        let dana = pod.verify(&token(&seed, "dana", &pod)).unwrap();
+        let written = |n: &Node| -> Vec<currents_core::envelope::Envelope> {
+            let ids: Vec<String> = n.store.read().prepare("SELECT env_id FROM messages WHERE day != 'local' AND node = ? ORDER BY id").unwrap()
+                .query_map([fmt_key(&n.me())], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            n.store.envelopes(&ids).unwrap().iter().map(|e| serde_json::from_str(e).unwrap()).collect()
+        };
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+        mac.new_current(&moss, "plan", &["dana".into(), "ops.carol".into()], "", false).unwrap();
+        let letter = mac.current_send(&moss, "h.bob/plan", json!({ "text": "one" }), None).unwrap().row.env_id;
+        sync(&mac, &pod);
+        let made = written(&mac);
+        wait();
+        pod.react(&dana, &letter, Some("thanks")).unwrap();
+        wait();
+        mac.current_op(&moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+        let removal: Vec<_> = written(&mac).into_iter().filter(|e| !made.iter().any(|m| m.id == e.id)).collect();
+        wait();
+        for i in 0..45 { pod.react(&dana, &letter, Some(&format!("no {i}"))).unwrap(); }
+        let reactions = written(&pod);
+        assert!(!removal.is_empty() && reactions.len() == 46);
+        for removal_first in [true, false] {
+            let path = std::env::temp_dir().join(format!("currents-reactions-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            let opts = crate::node::Opts { identities: std::sync::RwLock::new(ops.held()), ..Default::default() };
+            let list = ops.members.read().unwrap().clone();
+            let third = Node::new(Store::open(&path).unwrap(), list, ops.seed.clone(), opts, tokio::sync::mpsc::channel(32).0);
+            for c in ops.store.certs_at(None, i64::MAX).unwrap() { third.take_cert(&c).unwrap(); }
+            let parts = if removal_first { [&made, &removal, &reactions] } else { [&made, &reactions, &removal] };
+            for e in parts.into_iter().flatten() { third.ingest(e.clone()).unwrap(); }
+            let carol = third.verify(&token(&carol, "ops.carol", &third)).unwrap();
+            assert_eq!(beside(&third, &carol, &letter), ["dana: thanks"], "removal first: {removal_first}");
         }
     }
 }

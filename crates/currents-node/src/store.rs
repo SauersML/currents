@@ -20,10 +20,10 @@ pub const PAGE: i64 = 1000;
 pub const PAGE_CHARS: usize = 4_000_000;
 pub const MAX_TEXT: i64 = 100_000;
 pub const MAX_CERTS_PER_NODE: i64 = 1000;
-/// Identity ML-KEM key records kept (agents and nodes this node may wrap to).
-pub const MAX_IDENTITY_KEMS: i64 = 100_000;
-/// Stored identity ML-KEM records a node passes on in one sync answer.
-pub const RELAYED_KEMS: usize = 2000;
+/// Identity ML-KEM key records of nobody known here that may stay (`keep_identity_kems`).
+const STALE_KEMS: usize = 10_000;
+/// Stored identity ML-KEM records a node passes on in one sync answer. The asker, of any version, looks at 4096 in all.
+pub const RELAYED_KEMS: usize = 4000;
 /// Most certificates (and revocations) one sync answer carries.
 pub const MAX_SYNC_CERTS: usize = 10_000;
 /// Default days to keep envelopes this node cannot open (config "relay_days"): as long as nodes keep the rotating
@@ -525,10 +525,13 @@ pub struct Store {
     db: Mutex<Connection>,
     wal: std::path::PathBuf,
     wal_stuck: Mutex<(u64, Option<i64>)>,
+    grants_count: GrantsCount,
     /// How often a key grant undid a drop (`put_grant`).
     undropped: std::sync::atomic::AtomicU64,
     /// How often a key record of another node or identity was stored or replaced.
     key_records: std::sync::atomic::AtomicU64,
+    /// How often `keep_identity_kems` deleted some.
+    kems_dropped: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -559,6 +562,11 @@ pub const LATE: &str = "arrived after a majority of nodes had anchored its day w
 
 type Aliases = std::sync::Arc<std::sync::RwLock<HashMap<String, HashSet<String>>>>;
 type Consent = std::sync::Arc<std::sync::RwLock<HashSet<String>>>;
+/// Whether the rows of `grants` count. Not as long as some of an older version are there that nobody looked at
+/// (`Node::sort_grants`): every query that lets somebody read by them asks this (`grants_count()`).
+type GrantsCount = std::sync::Arc<std::sync::atomic::AtomicBool>;
+/// In `settings`: those of an older version were looked at.
+pub const GRANTS_SORTED: &str = "grants_sorted";
 
 /// Whether `viewer` reads what was sealed to `key`: the same key, or one its key event log replaced.
 fn reads_as(aliases: &Aliases, key: &str, viewer: &str) -> bool {
@@ -586,7 +594,7 @@ const SHOWN: &str = "shown";
 const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode, substr(text, 1, ?) AS text, \
                     length(text) AS len, files, readers, \
                     (SELECT group_concat(k) FROM (SELECT value AS k FROM json_each(messages.audience) \
-                     UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id)), \
+                     UNION SELECT key FROM grants WHERE grants.env_id = messages.env_id AND grants_count())), \
                     kind, meta, mentions, reply_to, received, node, \
                     EXISTS (SELECT 1 FROM late WHERE late.env_id = messages.env_id)";
 
@@ -647,6 +655,10 @@ const SHOWN_IN: &str = "shown_in(kind, thread, sender, recipient, readers)";
 const VIS_SHOWN_IN: &str = "CASE WHEN rv.kind = 'mail' AND room_shaped(rv.thread) THEN shown_in(rv.kind, rv.thread, rv.sender, \
                             (SELECT recipient FROM messages WHERE id = rv.id), rv.readers) ELSE rv.thread END";
 
+/// Whether an entry `rv` of `room_vis` counts: until the grants of an older version were looked at, only one that the row's own
+/// audience gives (`grants_count`).
+const VIS_COUNTS: &str = "(grants_count() OR EXISTS (SELECT 1 FROM messages o, json_each(o.audience) a WHERE o.id = rv.id AND a.value = rv.key))";
+
 /// The rows shown in the thread ID: a condition on `messages` and its parameters.
 fn in_thread(id: &str) -> (String, Vec<Value>) {
     let text = |t: &str| Value::Text(t.to_string());
@@ -673,7 +685,7 @@ pub(crate) fn visible_sql(viewer: &Caller) -> &'static str {
     "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') \
       AND (mode = 'members' OR (mode = 'private' AND instr(readers, ?) > 0)) \
       AND (EXISTS (SELECT 1 FROM json_each(audience) WHERE reads_as(value, ?)) \
-           OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND reads_as(g.key, ?))))"
+           OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND grants_count() AND reads_as(g.key, ?))))"
 }
 
 /// What this node serves peers in sync. Once `relay_days` has dropped the envelopes it cannot open, the old ones it
@@ -702,7 +714,7 @@ pub struct Served {
 /// to a scoped node, `Node::recipients`), nor rows this node cannot open (their audience is unknown here).
 const SCOPE_SQL: &str = "(?5 IS NULL OR node = json_extract(?5, '$.node')
     OR EXISTS (SELECT 1 FROM json_each(audience) a, json_each(?5, '$.keys') k WHERE a.value = k.value)
-    OR env_id IN (SELECT g.env_id FROM grants g, json_each(?5, '$.keys') k WHERE g.key = k.value))";
+    OR env_id IN (SELECT g.env_id FROM grants g, json_each(?5, '$.keys') k WHERE g.key = k.value AND grants_count()))";
 
 impl Served {
     /// Whether a `replicated` row is served; ?1 to ?5 are `params`' own, a query's start at ?6.
@@ -779,13 +791,18 @@ fn row_by(db: &Connection, clause: &str, args: impl rusqlite::Params) -> Result<
     Ok(db.query_row(&format!("SELECT {COLS} FROM messages WHERE {clause}"), args, read_row).optional()?)
 }
 
+/// What a row counts toward PAGE_CHARS.
+fn weight(r: &Row) -> usize {
+    r.text.as_deref().map_or(0, str::len) + r.files.len() + 200
+}
+
 /// Rows up to `limit` or PAGE_CHARS of text (at least one), and whether more were left; `latest`: `rows` came newest
 /// first, and the page is returned oldest first.
 fn page(rows: impl IntoIterator<Item = rusqlite::Result<Row>>, limit: usize, latest: bool) -> Result<(Vec<Row>, bool)> {
     let (mut out, mut chars, mut more) = (Vec::new(), 0, false);
     for r in rows {
         let r = r?;
-        chars += r.text.as_deref().map_or(0, str::len) + r.files.len() + 200;
+        chars += weight(&r);
         if out.len() == limit || (!out.is_empty() && chars > PAGE_CHARS) {
             more = true;
             break;
@@ -882,6 +899,10 @@ impl Store {
         use rusqlite::OpenFlags;
         use crate::private_fs;
 
+        // The library sets itself up when the first database of a process is opened, and takes no key before that is done: a
+        // second one opened in that moment was refused.
+        static SET_UP: std::sync::Once = std::sync::Once::new();
+        SET_UP.call_once(|| drop(Connection::open_in_memory()));
         let mut options = private_fs::options();
         options.read(true).write(true);
         let secure = |file: &std::fs::File, path: &Path| -> Result<()> {
@@ -986,8 +1007,13 @@ impl Store {
             db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         }
         let (aliases, consent) = (Aliases::default(), Consent::default());
-        add_functions(&db, &aliases, &consent)?;
-        db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('receipts_since', ?)", [currents_core::now_millis().to_string()])?;
+        let grants = GrantsCount::default();
+        add_functions(&db, &aliases, &consent, &grants)?;
+        // A store that holds no mail yet has none from before: its receipts wait for no clock, which may have been ahead
+        // when the node first ran.
+        db.execute("INSERT OR IGNORE INTO settings (k, v)
+                    SELECT 'receipts_since', CASE WHEN EXISTS (SELECT 1 FROM messages) THEN ? ELSE '0' END",
+                   [currents_core::now_millis().to_string()])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) SELECT node, seen FROM receipt_nodes", [])?;
         {
             let mut st = db.prepare("SELECT name FROM ui_consent WHERE consent = 1")?;
@@ -999,11 +1025,13 @@ impl Store {
         crate::wake::init(&db)?;
         crate::guard::init(&db)?;
         crate::reactions::init(&db)?;
+        grants.store(db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE k = ?) OR NOT EXISTS (SELECT 1 FROM grants)", [GRANTS_SORTED], |r| r.get(0))?,
+                     std::sync::atomic::Ordering::Release);
         let mut free = (0..=READERS).map(|_| {
             let r = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
             set_key(&r, &keys)?;
             r.execute_batch("PRAGMA trusted_schema=OFF")?;
-            add_functions(&r, &aliases, &consent)?;
+            add_functions(&r, &aliases, &consent, &grants)?;
             Ok(r)
         }).collect::<Result<Vec<_>>>()?;
         let trust = free.pop().unwrap();
@@ -1011,7 +1039,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), kems_dropped: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -1336,6 +1364,7 @@ impl Store {
             let Some(id) = r[id_key].as_i64() else { continue };
             if let Some((sender, env_id)) = self.matches_rule(&re, id)? {
                 r["snippet"] = json!(withheld_stub(&viewer.name, &sender, &env_id));
+                if let Some(m) = r.get_mut("mentions") { *m = json!(""); } // they stand in its text
             }
         }
         Ok(())
@@ -1355,12 +1384,32 @@ impl Store {
     /// resumes after it does not read again the rows it may not see (others' mail, receipts), so a poll with nothing
     /// new reads next to nothing.
     pub fn query_upto(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool, i64)> {
-        let (mut rows, more, upto) = self.query_unscreened(q, viewer, text_cap)?;
-        let withheld = self.screen_rows(viewer, &mut rows)?;
-        // A search matched the text the viewer may not see: no hit, or the search would tell what it holds.
-        if q.q.is_some() || !q.words.is_empty() || q.asks {
-            rows.retain(|r| !withheld.contains(&r.id));
+        if self.rule_for(viewer).is_none() { return self.query_unscreened(q, viewer, text_cap); }
+        // A search matched the text the viewer may not see: no hit, or the search would tell what it holds. So the page is made
+        // of what is left, and its end and `more` say nothing of the others.
+        let (searches, latest) = (q.q.is_some() || !q.words.is_empty() || q.asks, q.latest.is_some());
+        let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE);
+        let some = Some((limit + 1).min(PAGE));
+        let mut next = Query { latest: q.latest.and(some), limit: some, ..q.clone() };
+        let (mut found, mut chars, mut upto): (Vec<Row>, _, _) = (Vec::new(), 0, None);
+        loop {
+            let (mut rows, more, to) = self.query_unscreened(&next, viewer, text_cap)?;
+            // Newest first, what came since the first read is not looked at.
+            upto = if latest { upto.or(Some(to)) } else { Some(to) };
+            if latest { next.before = rows.first().map(|r| r.id) } else { next.after = rows.last().map(|r| r.id) }
+            let ended = !more || rows.is_empty();
+            let withheld = self.screen_rows(viewer, &mut rows)?;
+            rows.retain(|r| !withheld.contains(&r.id) || !(searches || (q.to.is_some() && r.thread == WITHHELD_THREAD)));
+            if latest { rows.reverse(); }
+            chars += rows.iter().map(weight).sum::<usize>();
+            found.extend(rows);
+            if ended || found.len() as i64 > limit || (found.len() > 1 && chars > PAGE_CHARS) { break; }
         }
+        let (rows, more) = page(found.into_iter().map(Ok), limit as usize, latest)?;
+        let upto = match rows.last() {
+            Some(r) if more && !latest => r.id,
+            _ => upto.unwrap_or(0),
+        };
         Ok((rows, more, upto))
     }
 
@@ -1499,7 +1548,7 @@ impl Store {
             (format!("(SELECT {SHOWN_IN} AS shown, id FROM messages WHERE {})", visible_sql(viewer)), viewer.key.clone())
         } else {
             (format!("(SELECT DISTINCT {VIS_SHOWN_IN} AS shown, rv.id FROM json_each(?3) k JOIN room_vis rv ON rv.key = k.value
-               WHERE rv.readers IS NULL OR instr(rv.readers, ?1) > 0)"), self.keys_of(viewer)?)
+               WHERE (rv.readers IS NULL OR instr(rv.readers, ?1) > 0) AND {VIS_COUNTS})"), self.keys_of(viewer)?)
         };
         let db = self.read();
         let mut st = db.prepare(&format!(
@@ -1568,6 +1617,14 @@ impl Store {
         let ids = st.query_map(params![thread, currents_core::envelope::MAX_PARENTS as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(ids)
+    }
+
+    /// The posts of a thread by id: who wrote each, when, and what it names as its parents.
+    pub fn posts_in(&self, thread: &str) -> Result<HashMap<String, (String, String, Vec<String>)>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id, sender, ts, parents FROM messages WHERE thread = ?")?;
+        let rows = st.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|(id, from, ts, parents)| Ok((id, (from, ts, serde_json::from_str(&parents)?)))).collect()
     }
 
     /// Anti-entropy: BLAKE3 over the sorted envelope ids of each day (the day is the envelope's ts date).
@@ -1883,25 +1940,23 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    /// Keeps an identity's self-signed ML-KEM key (checked by the caller). The first one for a key stays: an identity
-    /// derives exactly one, so another record for the same key is refused; a network-bound record (`bound`) of the
-    /// same key replaces a v1 one. Ok(true) when new.
-    pub fn put_identity_kem(&self, r: &currents_core::kem::IdentityKem, bound: bool) -> Result<bool> {
+    /// Keeps an identity's self-signed ML-KEM key (checked by the caller, `Node::take_kem`). The first one for a key stays:
+    /// an identity derives exactly one, so a record with another is refused. With `replace` this record of the same one
+    /// takes the place of the one here. Ok(true) when new.
+    pub fn put_identity_kem(&self, r: &currents_core::kem::IdentityKem, replace: bool) -> Result<bool> {
         let db = self.conn();
-        let held: i64 = db.query_row("SELECT count(*) FROM identity_kems", [], |row| row.get(0))?;
         let known: Option<String> = db.query_row("SELECT record->>'mlkem' FROM identity_kems WHERE key = ?", [&r.key],
                                                  |row| row.get(0)).optional()?;
         match known {
             Some(k) => {
                 anyhow::ensure!(k == r.mlkem, "another ML-KEM key is already known for {}", r.key);
-                if bound {
+                if replace {
                     let changed = db.execute("UPDATE identity_kems SET record = ?1 WHERE key = ?2 AND record <> ?1", params![serde_json::to_string(r)?, r.key])?;
                     self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
                 }
                 Ok(false)
             }
             None => {
-                anyhow::ensure!(held < MAX_IDENTITY_KEMS, "this node already holds {MAX_IDENTITY_KEMS} ML-KEM key records");
                 let changed = db.execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?, ?)",
                                          params![r.key, serde_json::to_string(r)?])?;
                 self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
@@ -1915,11 +1970,28 @@ impl Store {
         self.key_records.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// The stored identity ML-KEM records of `keys` (to pass on in sync).
+    /// Deletes the ML-KEM key records of identities that are not in `known` once they are more than `STALE_KEMS`, those an
+    /// older version kept too. Whoever is known again is asked for again (`kems_dropped`).
+    pub fn keep_identity_kems(&self, known: &HashSet<currents_core::keys::PublicKey>) -> Result<()> {
+        let db = self.conn();
+        let held: i64 = db.query_row("SELECT count(*) FROM identity_kems", [], |row| row.get(0))?;
+        if held as usize <= known.len() + STALE_KEMS { return Ok(()) }
+        let known: Vec<String> = known.iter().map(currents_core::keys::fmt_key).collect();
+        db.execute("DELETE FROM identity_kems WHERE key NOT IN (SELECT value FROM json_each(?))", [serde_json::to_string(&known)?])?;
+        for n in [&self.key_records, &self.kems_dropped] { n.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+        Ok(())
+    }
+
+    /// Differs once key records were deleted: what a peer gave before may be missing then.
+    pub fn kems_dropped(&self) -> u64 {
+        self.kems_dropped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The stored identity ML-KEM records of `keys` (to pass on in sync), in their order, `RELAYED_KEMS` at most.
     pub fn identity_kem_records(&self, keys: &[String]) -> Result<Vec<currents_core::kem::IdentityKem>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT record FROM identity_kems WHERE key IN (SELECT value FROM json_each(?)) ORDER BY key")?;
-        let rows = st.query_map([serde_json::to_string(keys)?], |r| r.get::<_, String>(0))?;
+        let mut st = db.prepare("SELECT k.record FROM json_each(?) j CROSS JOIN identity_kems k ON k.key = j.value ORDER BY j.key LIMIT ?")?;
+        let rows = st.query_map(params![serde_json::to_string(keys)?, RELAYED_KEMS as i64], |r| r.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
@@ -2293,6 +2365,12 @@ impl Store {
         Ok(seen)
     }
 
+    /// Whether a node view may show every change of the current THREAD that this node can read (`ui_shown`).
+    pub fn events_shown(&self, thread: &str) -> Result<bool> {
+        Ok(!self.read().prepare_cached("SELECT 1 FROM messages WHERE kind = 'event' AND thread = ? AND text IS NOT NULL AND NOT ui_shown(sender, sender_sub, mode, readers)")?
+            .exists([thread])?)
+    }
+
     pub fn current_events(&self, thread: &str) -> Result<Vec<(String, String, String, String)>> {
         let db = self.read();
         let mut st = db.prepare("SELECT env_id, ts, sender, meta FROM messages WHERE kind = 'event' AND thread = ? \
@@ -2408,7 +2486,7 @@ impl Store {
         let mut st = db.prepare(&format!(
             "WITH v AS (SELECT DISTINCT {VIS_SHOWN_IN} AS thread, rv.id, rv.sender, rv.sender_sub, rv.kind, rv.mentions
                         FROM json_each(?1) k JOIN room_vis rv ON rv.key = k.value
-                        WHERE rv.readers IS NULL OR instr(rv.readers, ?2) > 0),
+                        WHERE (rv.readers IS NULL OR instr(rv.readers, ?2) > 0) AND {VIS_COUNTS}),
                   r AS (SELECT thread, MAX(last_id) AS last_id FROM room_reads WHERE reads_as(viewer, ?3) GROUP BY thread),
                   t AS (SELECT thread, COUNT(*) AS n, COALESCE(MAX(CASE WHEN kind != 'event' THEN id END), MAX(id)) AS last,
                                json_group_array(DISTINCT sender) AS senders,
@@ -2427,10 +2505,10 @@ impl Store {
     /// The posts of others in a current that the viewer has not read, without membership events.
     pub fn unread_posts(&self, viewer: &Caller, current: &str) -> Result<i64> {
         let keys = self.keys_of(viewer)?;
-        Ok(self.read().prepare_cached(
+        Ok(self.read().prepare_cached(&format!(
             "SELECT COUNT(DISTINCT rv.id) FROM json_each(?1) k JOIN room_vis rv ON rv.key = k.value
              WHERE rv.thread = ?2 AND rv.kind = 'post' AND rv.sender_sub != ?3 AND (rv.readers IS NULL OR instr(rv.readers, ?4) > 0)
-                   AND rv.id > COALESCE((SELECT MAX(last_id) FROM room_reads WHERE thread = ?2 AND reads_as(viewer, ?5)), 0)")?
+                   AND rv.id > COALESCE((SELECT MAX(last_id) FROM room_reads WHERE thread = ?2 AND reads_as(viewer, ?5)), 0) AND {VIS_COUNTS}"))?
             .query_row(params![keys, current, viewer.sub, format!(",{},", norm(&viewer.name)), viewer.key], |r| r.get(0))?)
     }
 
@@ -2597,10 +2675,18 @@ impl Store {
         self.content_keys("mode = 'members' AND kind = 'event' AND text IS NOT NULL", [thread])
     }
 
+    /// The ids of the membership events of a current that are here.
+    pub fn current_event_ids(&self, thread: &str) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id FROM messages WHERE thread = ? AND kind = 'event'")?;
+        let ids = st.query_map([thread], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
     fn content_keys(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<(String, String)>> {
         let db = self.read();
         let mut st = db.prepare(&format!(
-            "SELECT env_id, COALESCE(ck, (SELECT ck FROM grants g WHERE g.env_id = messages.env_id LIMIT 1)) AS k \
+            "SELECT env_id, COALESCE(ck, (SELECT ck FROM grants g WHERE g.env_id = messages.env_id AND grants_count() LIMIT 1)) AS k \
              FROM messages WHERE thread = ? AND {filter} AND k IS NOT NULL ORDER BY ts, env_id"))?;
         let rows: Vec<(String, String)> = st.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         // A row's own key is under the store key; a granted one is as the grant carried it.
@@ -2703,15 +2789,20 @@ impl Store {
     }
 
     /// Takes these out of `grants`, those marked true to wait for their letter, and writes down that `mark` is done.
-    pub fn sort_grants(&self, out: &[(String, Grant, bool)], mark: &str) -> Result<()> {
+    /// `unread`: (letter, name) of those whom only such a grant had made a reader.
+    pub fn sort_grants(&self, out: &[(String, Grant, bool)], unread: &[(String, String)], mark: &str) -> Result<()> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         for (env_id, g, waits) in out {
             tx.execute("DELETE FROM grants WHERE env_id = ? AND ck = ? AND thread = ? AND grant_env = ?", [env_id, &g.ck, &g.thread, &g.source])?;
             if *waits { due(&tx, env_id, g)?; }
         }
+        for (env_id, name) in unread {
+            tx.execute("UPDATE messages SET readers = replace(readers, ',' || ? || ',', ',') WHERE env_id = ?", [name, env_id])?;
+        }
         tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [mark])?;
         tx.commit()?;
+        self.grants_count.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -2730,7 +2821,7 @@ impl Store {
     /// The keys that a checked grant lets read an envelope.
     pub fn granted_keys(&self, env_id: &str) -> Result<Vec<String>> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT key FROM grants WHERE env_id = ? ORDER BY key")?;
+        let mut st = db.prepare_cached("SELECT key FROM grants WHERE env_id = ? AND grants_count() ORDER BY key")?;
         let rows = st.query_map([env_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -2950,8 +3041,10 @@ fn empty_wal(db: &Connection, wait: bool, before: Option<i64>) -> rusqlite::Resu
 }
 
 /// The SQL functions queries use.
-fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Result<()> {
+fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent, grants: &GrantsCount) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
+    let g = grants.clone();
+    db.create_scalar_function("grants_count", 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(g.load(std::sync::atomic::Ordering::Acquire)))?;
     db.create_scalar_function("room_shaped", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(c.get_raw(0).as_str_or_null()?.is_some_and(current_shaped)))?;
     db.create_scalar_function("shown_in", 5, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
@@ -3203,6 +3296,12 @@ impl Store {
         (r.sender_sub.starts_with("node:") || set.contains(&norm(&r.sender)))
             && (r.mode != "private"
                 || r.readers.as_deref().unwrap_or("").split(',').filter(|x| !x.is_empty()).all(|x| set.contains(x)))
+    }
+
+    /// Whether each of NAMES (normalized) consents to the node view.
+    pub fn all_consent<'a>(&self, mut names: impl Iterator<Item = &'a String>) -> bool {
+        let set = self.consent.read().unwrap();
+        names.all(|n| set.contains(n))
     }
 
     /// Records a signed consent (or its withdrawal) of `name`; a later statement replaces an earlier one.

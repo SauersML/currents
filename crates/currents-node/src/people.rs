@@ -4130,7 +4130,7 @@ mod tests {
     fn a_file_goes_only_between_two_who_may_write_to_each_other() {
         let mut wrong = vec![];
         for full in [false, true] {
-            let (_, _p, b) = invited_and_agreed(full, "yes");
+            let (k, p, b) = invited_and_agreed(full, "yes");
             let mut check = |when: &str, all: [(&str, &str, bool); 4]| for (mine, them, may) in all {
                 let goes = crate::exchange::exchange(&b, mine, them, "").is_ok();
                 if goes != may { wrong.push(format!("full: {full}, {when}, {mine} and {them}: {goes}")); }
@@ -4139,6 +4139,10 @@ mod tests {
             check("agreed", [("biscuit", "pickle", true), ("bun", "plum", true), ("biscuit", "plum", false), ("bun", "pickle", full)]);
             part(&b, &who(&b, "bun"), "plum", "end").unwrap();
             check("ended", [("biscuit", "pickle", true), ("bun", "plum", false), ("biscuit", "plum", false), ("bun", "pickle", full)]);
+            // pickle's computer stays known here when biscuit has ended it with pickle.
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+            check("ended by biscuit", [("biscuit", "pickle", false), ("bun", "plum", false), ("biscuit", "plum", false), ("bun", "pickle", full)]);
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

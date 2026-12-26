@@ -2241,8 +2241,9 @@ def cmd_whoami(a):
         t = n["minutes"]
         print("no sync with node %s has worked for %s: mail between it and this node may be waiting (this node keeps "
               "trying; its log has the last error)" % (_name(n["node"]), "%d min" % t if t < 120 else "%d h" % (t // 60)))
-    if owed_line(ident):
-        print(owed_line(ident))
+    owed = owed_line(ident)
+    if owed:
+        print(owed)
     if this_session()[0]:
         print(names_rule() + " To pick this session's name: currents name WORD")
 
@@ -4736,8 +4737,9 @@ def sent_waiting(ident, a):
         print("%s %sZ you asked %s, %s:\n%s> %s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["asked"]), where, title, _one_line(m["line"])))
         if receipt_line(m):
             print("  " + receipt_line(m).strip())
-    if owed_line(ident):
-        print("\n" + owed_line(ident))
+    owed = owed_line(ident)
+    if owed:
+        print("\n" + owed)
 
 
 def cmd_sent(a):
@@ -5054,7 +5056,9 @@ def cmd_download(a):
         print("> file: " + _one_line(name))
 
 
-def stream_messages(response):
+def stream_messages(response, comments=False):
+    # The messages of an open stream. COMMENTS: also what the node says beside them, as str: "ping" each STREAM_BEAT
+    # seconds, "rules" when this agent's rules changed (a node that says so begins with "connected, tells of rules").
     while line := response.readline(MAX_EVENT_LINE + 1):
         if len(line) > MAX_EVENT_LINE:
             raise Fail("watch event line exceeds 1 MiB")
@@ -5065,6 +5069,16 @@ def stream_messages(response):
             if not isinstance(message, dict) or type(message.get("seq")) is not int or not 0 < message["seq"] < 2**63:
                 raise Fail("invalid watch event id")
             yield message
+        elif comments and line.startswith(b": "):
+            yield line[2:].decode("utf-8", "replace").strip()
+
+
+def stream_over(said, tells, looked, end):
+    # Whether a waiter stops listening after the comment SAID, to look at its rules and at what waits: they changed, the
+    # last look (LOOKED) is long ago, or END is before the next ping. TELLS: the node says when the rules change; one from
+    # before 0.5.10 doesn't, so there each ping is a reason to look.
+    now = time.time()
+    return said == "rules" or said == "ping" and (not tells or now - looked >= NOTIFY_RECHECK or end - now <= STREAM_BEAT)
 
 
 def open_stream(ident, after, timeout):
@@ -5205,7 +5219,9 @@ NOTICE_OLDER = "(+%d older not listed; read them with your mail tool)"
 NOTIFY_MAX = 20
 # Seconds a list request may wait at the node for new mail (wait=; the node caps it at 25).
 LIST_WAIT = 25
-NOTIFY_RECHECK = 15  # seconds between checks that a newer waiter has not taken over
+NOTIFY_RECHECK = 300  # seconds after which a waiter looks at its rules and what waits though nothing told it to
+STREAM_BEAT = 26  # the node says "ping" in an open stream every 25 seconds
+STREAM_QUIET = 90  # a stream without even a ping for this long is dead
 NOTIFY_UNNAMED = 15  # how often the waiter of a session without a name looks whether it has one
 NOTIFY_LOOK = 900  # a wait is begun anew after this long
 # Claude Code (2.1.358) stops starting turns for a hook after 8 wakes in a row that came quickly, until somebody types. What
@@ -7145,18 +7161,24 @@ def notify_wait(ident, superseded, deadline, stop=None, claims=None):
                         gone.wait(1)
                         continue
                 pos = max(pos, read_cursor(path))
-                with open_stream(ident, pos, NOTIFY_QUIET if first else min(NOTIFY_RECHECK, max(1, due - now)) if due
-                                 else NOTIFY_RECHECK) as r:
+                end, tells = min(due or deadline, deadline), False
+                with open_stream(ident, pos, NOTIFY_QUIET if first else min(NOTIFY_RECHECK, STREAM_QUIET, max(1, end - now))) as r:
                     live["r"] = r
                     if gone.is_set():
                         return None
                     delay = 1
-                    for m in stream_messages(r):
+                    looked = time.time()
+                    for m in stream_messages(r, comments=True):
                         now = time.time()
                         if gone.is_set() or superseded() or notify_is_off(name) or now >= deadline:
                             return None
                         if first and (now - last >= NOTIFY_QUIET or now - first >= NOTIFY_QUIET_MAX):
                             break
+                        if isinstance(m, str):
+                            tells = tells or m == "connected, tells of rules"
+                            if stream_over(m, tells, looked, end):
+                                break
+                            continue
                         pos = max(pos, m["seq"])
                         if m["from"] == name:
                             continue
@@ -7493,7 +7515,7 @@ def cmd_notify_wake(a):
         print("currents: %s's mail waiter is already running (pid %d)" % (name, pid))
         return
     superseded, release = waiter_slot(name, "wake")
-    deadline, delay = time.time() + NOTIFY_WAIT, 1
+    deadline, delay, pos = time.time() + NOTIFY_WAIT, 1, 0
     quiet = set()  # posts in currents set to all that don't wake
     try:
         while time.time() < deadline and not superseded() and not notify_is_off(name):
@@ -7503,15 +7525,14 @@ def cmd_notify_wake(a):
                 accept_saved(ident, modes)
                 due = pace_held(ident, path, modes)
                 if due:
-                    time.sleep(min(5, max(0.2, due - time.time())))
-                    continue
-                direct, more = [], True
+                    after = max(after, pos)  # what is gathered already is no news
+                direct, more = [], not due
                 while more and not direct:  # what wakes nobody may fill pages before what does
                     got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % after, timeout=10).get("messages") or []
                     direct = that_wake(ident, [m for m in got if m.get("from") != name and notify_keeps(m, name, modes)])
                     after, more = max([after] + [m["seq"] for m in got]), len(got) >= 50
                 posts = {}
-                chatter, first = 0 if direct else currents_waiting(ident, modes, quiet, posts), time.time()
+                chatter, first = 0 if direct or due else currents_waiting(ident, modes, quiet, posts), time.time()
                 while chatter and time.time() - first < NOTIFY_QUIET_MAX:  # as the other waiters: once the current is quiet
                     time.sleep(NOTIFY_QUIET)
                     if superseded():
@@ -7524,9 +7545,18 @@ def cmd_notify_wake(a):
                     print("currents: new mail for %s; it is shown to you now. Then start `notify wake` again in "
                           "the background." % name)
                     return
-                with open_stream(ident, after, NOTIFY_RECHECK) as r:
+                end, tells, looked = min(due or deadline, deadline), False, time.time()
+                with open_stream(ident, after, min(NOTIFY_RECHECK, STREAM_QUIET, max(1, end - looked))) as r:
                     delay = 1
-                    for m in stream_messages(r):
+                    for m in stream_messages(r, comments=True):
+                        if isinstance(m, str):
+                            tells = tells or m == "connected, tells of rules"
+                            if superseded() or notify_is_off(name):
+                                return
+                            if stream_over(m, tells, looked, end):
+                                break
+                            continue
+                        pos = max(pos, m["seq"])
                         if m["from"] != name and for_me(m, name) and notify_keeps(m, name, modes):
                             break  # shown at the top of the loop, if no hook claimed it first
                         if m["from"] != name and modes.get(named_current(m)) == "all" and not is_event(m) \

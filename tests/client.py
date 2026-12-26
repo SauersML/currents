@@ -1080,6 +1080,31 @@ def current_wake():
     assert im.notify_wait(ident, lambda: False, time.time() + 60, stop=stop) is None
     assert in_time(time.time() - t0, 3, wrong=50), "a stopped waiter (stream) ended after %.1f s" % (time.time() - t0)
 
+    # a quiet stream stays open as long as the node says "ping": the waiter asks nothing meanwhile. When the node says that
+    # the rules changed it looks again at once; at a node that never says so, at each ping.
+    class Pinging(Stream):
+        def readline(self, n):
+            if not self.lines:
+                stop.set()
+            return self.lines.pop(0) if self.lines else b""
+    ping, api_was = b": ping\n", im.api
+    for lines, opens in (([b": connected, tells of rules\n"] + 11 * [ping], 1),
+                         ([b": connected, tells of rules\n", ping, b": rules\n"], 2), ([b": connected\n", ping], 2)):
+        stop, opened, asked, was = threading.Event(), [], [], im.NOTIFY_RECHECK
+        im.NOTIFY_RECHECK = 300
+        im.api = lambda *x, **k: asked.append(x[2]) or api_was(*x, **k)
+
+        def opening(ident, after, timeout):
+            opened.append((timeout, len(asked)))
+            return Pinging(lines if len(opened) == 1 else [])
+        im.open_stream = opening
+        try:
+            assert im.notify_wait(ident, lambda: False, time.time() + 3600, stop=stop) is None
+        finally:
+            im.api, im.NOTIFY_RECHECK = api_was, was
+        assert len(opened) == opens and opened[0][0] == im.STREAM_QUIET > im.STREAM_BEAT, (lines, opened)
+        assert len(asked) == opens * opened[0][1], "asked while it only listened: %s" % asked
+
     def down(ident, after, timeout):
         raise ConnectionRefusedError("node down")
     im.open_stream = down

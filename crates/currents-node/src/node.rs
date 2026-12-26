@@ -304,6 +304,8 @@ pub struct Node {
     pub seed: Seed,
     pub opts: Opts,
     pub events: broadcast::Sender<i64>,
+    /// The name of each agent here whose rules change (`rules_change`): what wakes it, whom it mutes. Its open streams say so.
+    pub rules_said: broadcast::Sender<String>,
     pub outbound: mpsc::Sender<Envelope>,
     /// Wakes the periodic sync early: a newly trusted peer, or a key grant for envelopes not here yet.
     pub resync: tokio::sync::Notify,
@@ -446,6 +448,7 @@ impl Node {
     ) -> Node {
         let (events, _) = broadcast::channel(4096);
         let (trust_out, _) = broadcast::channel(256);
+        let (rules_said, _) = broadcast::channel(256);
         let (receipt_tx, receipt_rx) = mpsc::unbounded_channel();
         let node = Node {
             store,
@@ -467,6 +470,7 @@ impl Node {
             seed: seed.clone(),
             opts,
             events,
+            rules_said,
             outbound,
             resync: tokio::sync::Notify::new(),
             net_wake: tokio::sync::Notify::new(),

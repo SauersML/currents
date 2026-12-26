@@ -727,6 +727,12 @@ impl Node {
     /// POST /api/rules {do, name, computer?, for_s?}: `do` is mute, unmute, block or unblock; or {do: "from", names}; or
     /// {do: "current", current, wakes} (`Node::choose`). Each agent decides this for itself alone.
     pub fn rules_change(&self, who: &Caller, body: &Value) -> Result<Value, ApiError> {
+        let done = self.change_rules(who, body)?;
+        let _ = self.rules_said.send(norm(&who.name));
+        Ok(done)
+    }
+
+    fn change_rules(&self, who: &Caller, body: &Value) -> Result<Value, ApiError> {
         if who.is_node_view() { return Err(ApiError::new(403, "an agent decides this for itself")); }
         let (agent, what_to) = (norm(&who.name), body["do"].as_str().unwrap_or(""));
         if what_to == "from" {

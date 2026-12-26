@@ -971,6 +971,7 @@ async fn stream(
     };
     let mut rx = s.node.events.subscribe();
     let mut trust = s.node.trust.subscribe();
+    let mut rules = s.node.rules_said.subscribe();
     let node = s.node.clone();
     let (tx, out) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     tokio::spawn(async move {
@@ -978,7 +979,7 @@ async fn stream(
         let mut after = after;
         let mut beat = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
         beat.tick().await;
-        let mut chunk = String::from("retry: 2000\n: connected\n\n");
+        let mut chunk = String::from("retry: 2000\n: connected, tells of rules\n\n");
         loop {
             // The caller's standing and the next rows, off the async workers (see Caller).
             let (n, w) = (node.clone(), who.clone());
@@ -1004,6 +1005,12 @@ async fn stream(
                 // A notification is only a wakeup. SQLite supplies committed messages in cursor order.
                 event = rx.recv() => if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; },
                 _ = beat.tick() => chunk.push_str(": ping\n\n"),
+                // A waiter looks at its rules when this says so, not every few seconds (`stream_over` in the client).
+                said = rules.recv() => match said {
+                    Ok(name) if !currents_core::addr::same(&name, &who.name) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => chunk.push_str(": rules\n\n"),
+                },
                 // A trust change (revocation, trust file edit): the loop re-checks the caller first.
                 _ = trust.changed() => {}
                 _ = tx.closed() => break,

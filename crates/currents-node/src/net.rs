@@ -1086,7 +1086,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Anchors { .. } | Req::DayIds { .. } if scope.is_some() => {}
         Req::Anchors { days } => for (day, digest) in days.into_iter().take(ANCHOR_DAYS_PER_REQ) {
             let held = node.store.anchors(&[day])?;
-            if currents_core::anchor::digest(&held) != digest {
+            if currents_core::anchor::digest(&held) != digest && currents_core::anchor::digest_with_ts(&held) != digest {
                 r.anchors.extend(held);
             }
         },
@@ -1146,7 +1146,8 @@ fn seen_by(node: &Node, trust: &Resp, at: &key_records::Id, served: &crate::stor
 /// and expect its delivery receipts), "fetches_receipts" (it fetches its agents' receipts with `receipts`; older builds
 /// take them as mail) and "day_anchors" (it takes the `anchors` and `dayids` requests).
 /// "pull" accepts a prompt to sync instead of waiting for the periodic timer.
-const CAPS: [&str; 4] = ["receipts", "fetches_receipts", "day_anchors", "pull"];
+/// "anchor_ts" understands `anchor::digest_with_ts` so earlier signing times for the same anchor converge.
+const CAPS: [&str; 5] = ["receipts", "fetches_receipts", "day_anchors", "pull", "anchor_ts"];
 
 impl Resp {
     /// Says `caps` at `now`: as the list and, before v1 closes, as the booleans builds before it read.
@@ -2055,6 +2056,7 @@ impl Ctx {
         }
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
+        let anchor_ts = trust.can("anchor_ts", now);
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         block_in_place(|| crate::people::heard(node, peer.as_bytes(), &trust.people));
         node.note_known_as(peer.as_bytes(), std::mem::take(&mut trust.known_as));
@@ -2159,7 +2161,7 @@ impl Ctx {
             let mut days: Vec<String> = recent.chain(differ.iter().cloned()).collect();
             days.sort();
             days.dedup();
-            self.take_anchors(&conn, &network, &days).await?;
+            self.take_anchors(&conn, &network, &days, anchor_ts).await?;
             for day in &days {
                 self.prove_day(&conn, &network, day, theirs.get(day)).await?;
             }
@@ -2337,14 +2339,18 @@ impl Ctx {
         }
     }
 
-    /// The peer's anchors for `days` where its set differs from this node's (`anchor::digest`).
-    async fn take_anchors(&self, conn: &Connection, network: &str, days: &[String]) -> Result<()> {
+    /// The peer's anchors for `days` where its set differs from this node's (`anchor::digest` or `digest_with_ts`).
+    async fn take_anchors(&self, conn: &Connection, network: &str, days: &[String], anchor_ts: bool) -> Result<()> {
         let trusted: std::collections::HashSet<String> =
             self.node.members.read().unwrap().full_node_keys().iter().map(currents_core::keys::fmt_key).collect();
         for chunk in days.chunks(ANCHOR_DAYS_PER_REQ) {
             let (n2, c) = (self.node.clone(), chunk.to_vec());
             let mine = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>> {
-                c.into_iter().map(|d| Ok((d.clone(), currents_core::anchor::digest(&n2.store.anchors(&[d])?)))).collect()
+                c.into_iter().map(|d| {
+                    let held = n2.store.anchors(&[d.clone()])?;
+                    let dig = if anchor_ts { currents_core::anchor::digest_with_ts(&held) } else { currents_core::anchor::digest(&held) };
+                    Ok((d, dig))
+                }).collect()
             }).await??;
             // A peer whose trust file lists more nodes sends their anchors too: only this trust file's count, and an
             // answer over two per node and day is cut, not the session (it carries mail too).

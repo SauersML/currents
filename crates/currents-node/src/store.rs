@@ -1731,19 +1731,40 @@ impl Store {
     }
 
     /// Stores a verified anchor. A node's first hybrid key is pinned; at most two hashes per node and day are kept
-    /// (two show that it equivocated). Ok(true) when new.
+    /// (two show that it equivocated). An earlier valid signing time for an existing (day, node, hash) replaces the
+    /// later one so every host converges on the earliest signing time. Ok(true) when new or updated.
     pub fn put_anchor(&self, a: &currents_core::anchor::Anchor) -> Result<bool> {
         let mut db = self.conn();
         let tx = db.transaction()?;
         tx.execute("INSERT OR IGNORE INTO anchor_keys (node, spec) VALUES (?, ?)", params![a.node, a.spec])?;
         let pinned: String = tx.query_row("SELECT spec FROM anchor_keys WHERE node = ?", [&a.node], |r| r.get(0))?;
         anyhow::ensure!(pinned == a.spec, "anchor key differs from the one pinned for node {}", a.node);
-        let held: i64 = tx.query_row("SELECT count(*) FROM anchors WHERE day = ? AND node = ? AND hash <> ?",
-                                     params![a.day, a.node, a.hash], |r| r.get(0))?;
-        let new = held < 2 && tx.execute("INSERT OR IGNORE INTO anchors (day, node, hash, ts, sig) VALUES (?, ?, ?, ?, ?)",
-                                         params![a.day, a.node, a.hash, a.ts, a.sig])? == 1;
+        let existing: Option<String> = tx.query_row(
+            "SELECT ts FROM anchors WHERE day = ? AND node = ? AND hash = ?",
+            params![a.day, a.node, a.hash], |r| r.get(0)).optional()?;
+        let new = if let Some(prev) = existing {
+            let earlier = match (currents_core::parse_ts(&a.ts), currents_core::parse_ts(&prev)) {
+                (Some(new_ms), Some(prev_ms)) => new_ms < prev_ms,
+                _ => a.ts < prev,
+            };
+            earlier && tx.execute(
+                "UPDATE anchors SET ts = ?, sig = ? WHERE day = ? AND node = ? AND hash = ?",
+                params![a.ts, a.sig, a.day, a.node, a.hash])? == 1
+        } else {
+            let held: i64 = tx.query_row("SELECT count(*) FROM anchors WHERE day = ? AND node = ? AND hash <> ?",
+                                         params![a.day, a.node, a.hash], |r| r.get(0))?;
+            held < 2 && tx.execute("INSERT OR IGNORE INTO anchors (day, node, hash, ts, sig) VALUES (?, ?, ?, ?, ?)",
+                                   params![a.day, a.node, a.hash, a.ts, a.sig])? == 1
+        };
         tx.commit()?;
         Ok(new)
+    }
+
+    /// Stored signing time of `(day, node, hash)`, if held.
+    pub fn anchor_ts(&self, day: &str, node: &str, hash: &str) -> Result<Option<String>> {
+        let db = self.read();
+        Ok(db.query_row("SELECT ts FROM anchors WHERE day = ?1 AND node = ?2 AND hash = ?3",
+                        params![day, node, hash], |r| r.get(0)).optional()?)
     }
 
     /// Whether `node` anchored `day` here (with `hash`, when given).

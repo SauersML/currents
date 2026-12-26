@@ -1253,8 +1253,9 @@ mod tests {
     async fn a_file_opened_in_the_page_is_fetched_and_counts_as_opened() {
         let (node, alice, b, _, _rx) = crate::node::tests::setup();
         let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
-        let id = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
-        node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [id] })).unwrap();
+        let up = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
+        let id = node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [up] })).unwrap().row
+            .to_message()["files"][0]["id"].as_str().unwrap().to_string(); // sealed anew for its letter
         let sealed_file = node.store.get_blob(&id).unwrap().unwrap();
         let guest = currents_core::keys::fmt_key(&b.public());
         {   // as if a guest had sent it and nobody had opened it yet

@@ -4655,7 +4655,7 @@ def cmd_react(a):
         r = api(ident, "POST", "/api/reactions", {"id": m["env"], "text": None if a.none else words})
     except Fail as e:
         if str(e).startswith("404 ") and "no such endpoint" in str(e):
-            raise Fail("nothing was sent: this computer's node is older than this client and knows no reactions. Update it: currents update")
+            raise Fail("nothing was sent: this computer's node is older than this client and knows no reactions. Run currents restart; if that doesn't help, first: " + INSTALL)
         raise
     letter = "%s from %s" % (_name(r["id"]), _name(r["from"]))
     if a.none:
@@ -5010,7 +5010,7 @@ def show_welcome(ident, inviter=""):
 
 def cmd_welcome(a):
     if not show_welcome(load_identity(a.as_), a.inviter or ""):
-        raise Fail("your node could not say it; it may be older than 0.5.6 (currents update) or not running")
+        raise Fail("your node could not say it; it may be older than 0.5.6 or not running. Run currents restart; if that doesn't help, first: " + INSTALL)
 
 
 def cmd_who(a):

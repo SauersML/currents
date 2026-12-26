@@ -235,7 +235,7 @@ def presence(push, home):
             check("another process has the file open without a lock: not open", im.agy_open(CONVERSATION) is False)
     if WINDOWS or os.geteuid():
         if WINDOWS:
-            subprocess.run(["icacls", lock, "/deny", "*S-1-1-0:(R)"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["icacls", lock, "/deny", "*S-1-1-0:(RD)"], check=True, stdout=subprocess.DEVNULL)  # the contents only: with (R) icacls itself is shut out
         else:
             os.chmod(lock, 0)
         said, got, _, _ = push("hello")

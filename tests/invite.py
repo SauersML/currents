@@ -145,7 +145,7 @@ def main():
 
         # Refused before anything is set up.
         rc, out, err = cl("a", "invite", "--name", "alice", "--config", a_cfg)
-        check("no invite for a name this node holds", rc != 0 and "409" in err, err[-200:])
+        check("no invite for a name this node holds", rc != 0 and "is taken" in err, err[-200:])
         rc, short, err = cl("a", "invite", "--name", "bob", "--ttl", "1", "--config", a_cfg)
         check("a one-second invite", rc == 0 and short.startswith("im1"), err[-200:])
         time.sleep(2)
@@ -162,7 +162,7 @@ def main():
         check("bound to a node key it is a few characters longer", rc == 0 and len(kbob) <= len(inv) + 8,
               "%d chars" % len(kbob))
         rc, out, err = join("b", flip(inv, "im1", NAME_AT))
-        check("join refuses a tampered invite", rc != 0 and "signature" in err, err[-200:])
+        check("join refuses a tampered invite", rc != 0 and "not whole" in err, err[-200:])
         check("and sets nothing up", not os.path.exists(fresh["b"][0]))
 
         # The current's name: what was meant, or nobody is invited.
@@ -351,7 +351,7 @@ def main():
         check("A's node is down meanwhile", True)
         check("node A restarts", node_a.start())
         rc, out, err = cl("a", "accept", flip(reply, "imr1", NAME_AT), "--config", a_cfg)
-        check("accept refuses a tampered reply", rc != 0 and "signature" in err, err[-200:])
+        check("accept refuses a tampered reply", rc != 0 and "not whole" in err, err[-200:])
         rc, out, err = cl("a", "accept", reply, "--config", a_cfg)
         check("accept trusts C's node for erin and the names under it", rc == 0 and "for erin and every name that begins with erin." in out, (out + err)[-300:])
         c_ent = [n for n in a_trust_now()["nodes"] if n["key"] not in (a_key, b_key)]

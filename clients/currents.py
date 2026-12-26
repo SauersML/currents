@@ -1554,6 +1554,9 @@ def check_known(ident, names):
 def never_reached(ident):
     # Whether this computer took an invite and has had no contact with whoever made it, nor invited anybody itself.
     try:
+        names = node_names() or []
+        if any(n + "." in names for n in names):  # it started the network (`start`)
+            return False
         net = api(ident, "GET", "/api/check")
         return not (net["joined"] or net["invited"] or net["directly"] + net["relayed"])
     except (Fail, OSError, HTTPException, ValueError, LookupError, TypeError):
@@ -4809,7 +4812,7 @@ def ident_names(names, under):
 
 
 def cmd_join(a):
-    a.invite = whole_invite(" ".join(a.invite))
+    a.invite = whole_invite(a.invite if isinstance(a.invite, str) else " ".join(a.invite))
     config = os.path.abspath(a.config or default_config())
     a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
     try:
@@ -4820,7 +4823,7 @@ def cmd_join(a):
         if not out:
             raise
         inv = {"names": out["names"], "network": out["network"]}
-    if has_config(config) and network_at(config) not in (None, inv["network"]) and "relay" in inv and left_alone(config):
+    if has_config(config) and network_at(config) not in (None, inv["network"]) and "relay" in inv and not never_joined(config) and left_alone(config):
         with setting_up(config):
             change_network(config, inv, a)
     if not a.reuse_identity:

@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use currents_core::addr::{addressed_to, is_broadcast, norm, same};
+use currents_core::current::{Event, Meta};
 use currents_core::envelope::{Envelope, Opened};
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::{now_millis, ts_from_millis, Agent, MemberList, Mode};
@@ -44,6 +45,12 @@ const KEPT_MS: i64 = 30 * 24 * HOUR_MS;
 pub const SMALL_FILE: usize = 1 << 20;
 const MIB: i64 = 1 << 20;
 pub const GUEST_ROOM: i64 = 256 * MIB;
+/// The part of a guest's room that changes of currents may take. A letter is read once; these are gone through each time that
+/// somebody looks at their current, and the currents of a guest whenever another one syncs. So each counts for at least
+/// EACH_CHANGE, and each current for EACH_CURRENT more.
+const CHANGES_PART: i64 = 16;
+const EACH_CHANGE: i64 = 4 << 10;
+const EACH_CURRENT: i64 = 32 << 10;
 /// All guests together.
 pub const GUESTS_ROOM: i64 = 5 * 1024 * MIB;
 /// The last of the disk is the person's: with less free, guests' mail waits, and attachments come only when opened.
@@ -394,6 +401,15 @@ impl Store {
         let mut st = db.prepare_cached("SELECT node, bytes, most FROM guard_room")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// What the changes of currents by the computer NODE count for (CHANGES_PART).
+    fn changes_by(&self, node: &str) -> Result<i64> {
+        let db = self.read();
+        // By the writer's index: what one guest wrote is little beside all changes there are.
+        let mut st = db.prepare_cached("SELECT coalesce(sum(octet_length(meta) + ?2), 0) + count(DISTINCT thread) * ?3
+            FROM messages WHERE node = ?1 AND +kind = 'event' AND meta IS NOT NULL")?;
+        Ok(st.query_row(params![node, EACH_CHANGE, EACH_CURRENT], |r| r.get(0))?)
     }
 
     /// The computers that are gone from here, and since when.
@@ -859,7 +875,35 @@ impl Node {
     pub(crate) fn room_for(&self, writer: &PublicKey, bytes: usize, members: &MemberList) -> Result<()> {
         if *writer == self.me() { return Ok(()); }
         if self.fits(writer, bytes as i64, members, false)? { return Ok(()); }
-        Err(Deferred(now_millis() + FULL_RETRY_MS).into())
+        Err(self.full())
+    }
+
+    pub(crate) fn full(&self) -> anyhow::Error { Deferred(now_millis() + FULL_RETRY_MS).into() }
+
+    /// Whether the change of a current in META, by `writer`, fits into what a guest's changes may take (CHANGES_PART). Whoever goes
+    /// or is taken out is out also when it is full, up to twice that.
+    pub(crate) fn change_fits(&self, writer: &PublicKey, raw: &str, meta: &Meta, members: &MemberList) -> Result<bool> {
+        let Some(event) = &meta.event else { return Ok(true) };
+        if !self.is_guest(members, writer) { return Ok(true); }
+        let (key, each, gone) = (fmt_key(writer), self.store.rooms()?, self.store.gone()?);
+        // Those that only a vouch brought in have one part together, as in `fits_in`.
+        let part = part_of(members, &key);
+        let of_part = each.keys().filter(|k| **k != key && part == OTHERS && part_of(members, k) == OTHERS && !gone.contains_key(*k))
+            .filter(|k| parse_key(k).is_ok_and(|k| self.is_guest(members, &k)));
+        let mut used = raw.len() as i64 + EACH_CHANGE;
+        for k in of_part.chain([&key]) { used += self.store.changes_by(k)?; }
+        let most = each.get(&key).and_then(|r| r.1).unwrap_or(GUEST_ROOM) / CHANGES_PART;
+        let goes = matches!(event, Event::Leave {} | Event::Remove { .. });
+        if used <= if goes { 2 * most } else { most } { return Ok(true); }
+        if self.store.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [format!("changes_full:{key}")])? > 0 {
+            let host = self.host_name(&key);
+            let word = if self.computer(&host).is_ok_and(|k| k == key) { &host } else { &key };
+            let room = each.get(&key).and_then(|r| r.1).unwrap_or(GUEST_ROOM);
+            self.tell_owner(&format!("The computer {host} has made so many currents, or changed them so often, that they take up the {} they may here. \
+                                      Its next ones wait on that computer; its letters still come. Nothing stored is deleted. To give more room: \
+                                      currents storage {word} {}", size(most), size(room * 2)))?;
+        }
+        Ok(false)
     }
 
     fn room(&self, members: &MemberList) -> Result<Rooms> {
@@ -1086,6 +1130,7 @@ impl Node {
         let key = if name == ALL || name == GUESTS { name.to_string() } else { self.computer(name)? };
         self.store.conn().execute("INSERT INTO guard_room (node, most) VALUES (?, ?) ON CONFLICT (node) DO UPDATE SET most = excluded.most, warned = 0",
                                   params![key, bytes]).map_err(anyhow::Error::from)?;
+        self.store.conn().execute("DELETE FROM settings WHERE k = ?", [format!("changes_full:{key}")]).map_err(anyhow::Error::from)?;
         // What waited for room is asked for at the next sync, not in ten minutes.
         self.forget_deferrals();
         self.resync.notify_one();

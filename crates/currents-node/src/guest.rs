@@ -156,6 +156,7 @@ impl Node {
         let mut guest = scope.unwrap_or(Scope { names: vec![], share: vec![] });
         crate::people::narrow(self, &key, &o.header.from, &mut guest)?;
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
+        if !self.change_fits(&writer, &o.body.meta, &meta, members)? { return Err(self.full()); }
         self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))?;
         if scoped { self.keep_to(&guest, false, env, o, &meta, granted) } else { Ok(()) }
     }
@@ -163,6 +164,7 @@ impl Node {
     /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
     /// members. It is a guest of the creator, so it may bring in the creator's sessions and who wrote to it.
     pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, meta: &Meta, granted: &mut Vec<String>) -> Result<()> {
+        if !self.change_fits(&parse_key(&env.node)?, &o.body.meta, meta, &self.members.read().unwrap().clone())? { return Err(self.full()); }
         // A reaction comes with the vouch of the current that its letter was posted in.
         let current = self.current_of(o, meta)?.unwrap_or_else(|| o.header.thread.clone());
         let of_creator = Scope { names: vec![], share: creator_of(&current).map(norm).into_iter().collect() };
@@ -714,6 +716,37 @@ mod tests {
         let checked = best(&|| for m in &all { Meta::parse(m).unwrap(); });
         let looked = best(&|| { n.mac.current_state("dana/tea").unwrap(); });
         assert!(looked < checked / 2, "a look takes {looked:?}, and checking all the keys {checked:?}");
+    }
+
+    /// What a guest changes in currents is gone through again and again, so it has a small part of the guest's room. When that is
+    /// full, more of it waits at the guest. Its letters come all the same, and so does who goes.
+    #[test]
+    fn a_guests_changes_of_currents_have_a_part_of_its_room() {
+        let n = net();
+        let key = fmt_key(&n.pod.me());
+        n.mac.room_change(&n.moss, &json!({ "computer": key, "bytes": 16 << 20 })).unwrap();
+        let put = |m: &str, thread: &str| n.mac.ingest(craft(&n, &["h.bob"], thread, m)).map(|r| assert!(r.is_some()));
+        put(&fields("dana/tea", created(vec!["h.bob".into(), "h.bob.tests".into()])), "dana/tea").unwrap();
+        // Any field may be long: one that this version doesn't know is kept, too.
+        let long = |event: Event| serde_json::to_string(&Meta { current: Some("dana/tea".into()), event: Some(event),
+            ext: [("later".to_string(), json!("x".repeat(200_000)))].into(), ..Default::default() }).unwrap();
+        let topic = || long(Event::Topic { topic: "tea".into() });
+        let taken = (0..12).take_while(|_| put(&topic(), "dana/tea").is_ok()).count();
+        assert_eq!(taken, 4, "a sixteenth of 16 MB");
+        let waits = |r: Result<()>| r.unwrap_err().downcast_ref::<crate::node::Deferred>().is_some();
+        assert!(waits(put(&topic(), "dana/tea")), "not refused");
+        let told = || n.mac.store.read().query_row("SELECT count(*) FROM messages WHERE thread = 'storage'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(told(), 1, "its owner hears of it once");
+        n.letter("h.bob").1.unwrap();
+        put(&fields("dana/tea", Event::Remove { members: vec!["h.bob.tests".into()] }), "dana/tea").unwrap();
+        assert!(!n.mac.current_state("dana/tea").unwrap().unwrap().is_member("h.bob.tests"));
+        // Its holder gives more room.
+        n.mac.room_change(&n.moss, &json!({ "computer": key, "bytes": 64 << 20 })).unwrap();
+        put(&topic(), "dana/tea").unwrap();
+        // Many small ones as well: each current counts, whatever it is called.
+        n.mac.room_change(&n.moss, &json!({ "computer": key, "bytes": 32 << 20 })).unwrap();
+        let made = (0..100).take_while(|i| { let c = format!("dana/c{i}"); put(&fields(&c, created(vec!["h.bob".into()])), &c).is_ok() }).count();
+        assert!((10..40).contains(&made), "{made}");
     }
 
     #[test]

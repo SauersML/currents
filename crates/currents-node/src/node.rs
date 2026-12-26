@@ -1945,7 +1945,7 @@ impl Node {
             let Some(letter) = self.private_letter_last(who, name)? else { return Ok(()) };
             let id = currents_core::short_id(&letter.env_id);
             return Err(ApiError::new(409, format!(
-                "not sent: \"{name}\" is an open thread that every trusted node and agent can read, and the last letter to you there, {id}, is \
+                "not sent: \"{name}\" is an open thread, which every agent on this computer and on those it trusts in full can read, and the last letter to you there, {id}, is \
                  private. To answer it, answer with replyTo {id} in the channel, or run: currents reply {id} TEXT. If this is for everyone, \
                  say so: \"open\": true with the post (the tool current_send), or currents send --open --to all --thread {name} TEXT")));
         }
@@ -1960,7 +1960,7 @@ impl Node {
         }
         let new = if used { "" } else { ", and you have not written there before" };
         Err(ApiError::new(409, format!(
-            "not sent: \"{name}\" is an open thread that every trusted node and agent can read{new}.{hint} If it is for everyone, say so: \
+            "not sent: \"{name}\" is an open thread, which every agent on this computer and on those it trusts in full can read{new}.{hint} If it is for everyone, say so: \
              \"open\": true with the post, or currents send --open --to all --thread {name} TEXT")))
     }
 
@@ -5475,7 +5475,7 @@ pub(crate) mod tests {
         assert!(e.message.contains("must be private too"), "{}", e.message);
         // Without a letter, or as an answer to a post that all may read, it is a post in the current.
         let e = node.channel_answer(eve, "elm", "to all", None).err().unwrap();
-        assert!(e.message.contains("open thread that every trusted"), "{}", e.message);
+        assert!(e.message.contains("open thread, which every agent on this computer"), "{}", e.message);
         let post = node.current_send(eve, "elm", json!({ "text": "to all", "open": true }), None).unwrap().row;
         assert_eq!(post.mode, "members");
         assert_eq!(node.channel_answer(dana, "elm", "seen", Some(&post.env_id)).unwrap().row.mode, "members");

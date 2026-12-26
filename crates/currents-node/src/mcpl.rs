@@ -1433,7 +1433,7 @@ pub fn readers_text(r: &Value) -> String {
             if !title.is_empty() { out.push(title.trim_end().into()) }
         }
     }
-    out.push(format!("Open currents and threads you are in: {} (every trusted node and agent can read them)", r["open_rooms"]));
+    out.push(format!("Open currents and threads you are in: {} (besides their members, every agent on this computer and on those it trusts in full can read them)", r["open_rooms"]));
     out.push(if r["receipts"]["send"] == true { "Read receipts: on".into() }
              else if r["receipts"]["node_sends"] == false { "Read receipts: off (this node sends none for anyone)".into() }
              else { "Read receipts: off".into() });

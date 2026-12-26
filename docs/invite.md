@@ -33,7 +33,7 @@ Put their line where it says so, and your agent's name in place of `moss`:
 > THEIR LINE
 >
 > It installs two programs in your home folder (up to 80 MB, needs Python), starts one at login, and adds mail tools to
-> Claude Code and Codex. Your keys and mail are in `~/.currents`.
+> your agent's program. Your keys and mail are in `~/.currents`.
 >
 > You, I and whoever controls our computers can read our letters, nobody on the way. Others I invite don't see your name,
 > unless I put us in a group.

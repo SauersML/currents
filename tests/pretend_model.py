@@ -28,10 +28,16 @@ def words(x):
     return ""
 
 
+def offered(q):
+    """The tools as the request has them; Codex puts them among the turns."""
+    items = q["input"] if isinstance(q.get("input"), list) else []
+    return (q.get("tools") or []) + [t for i in items if isinstance(i, dict) and i.get("type") == "additional_tools" for t in i.get("tools") or []]
+
+
 def tool_names(q):
     """Every tool the request offers: [(name to call it by, its schema)]."""
     out = []
-    for t in q.get("tools") or []:
+    for t in offered(q):
         for f in (t.get("functionDeclarations") or t.get("function_declarations") or []) + (t.get("tools") or []) or [t.get("function") or t]:
             if isinstance(f, dict) and f.get("name"):
                 out.append((f["name"], f.get("parameters") or f.get("parametersJsonSchema") or f.get("input_schema") or {}))
@@ -83,6 +89,16 @@ def by_name(call, tools):
                 given[k] = "currents" if "server" in low else name if "tool" in low and "name" in low else args if "arg" in low else None
             return n, {k: v for k, v in given.items() if v is not None}
     return None
+
+
+def made_up(schema):
+    """Something that fits SCHEMA, for a program that wants its answer as JSON."""
+    kind = str(schema.get("type") or "object").lower()
+    if schema.get("enum"):
+        return schema["enum"][0]
+    if kind == "object":
+        return {k: made_up(v) for k, v in (schema.get("properties") or {}).items()}
+    return {"array": [], "boolean": False, "integer": 50, "number": 50}.get(kind, "ok")
 
 
 class Model(BaseHTTPRequestHandler):
@@ -143,13 +159,14 @@ class Model(BaseHTTPRequestHandler):
             return self.say_messages(q, call, say, new)
         if path.endswith("/responses"):
             self.note("responses", q)
-            return self.say_responses(call, say, new)
+            return self.say_responses(q, wanted(q) if not own else call, say, new)
         if path.endswith("/chat/completions"):
             self.note("chat", q)
             return self.say_chat(q, call, say, new)
         if path.endswith((":generateContent", ":streamGenerateContent")):
             self.note("google", q)
-            return self.say_google(q, path, call, say)
+            schema = (q.get("generationConfig") or {}).get("responseJsonSchema") or (q.get("generationConfig") or {}).get("responseSchema")
+            return self.say_google(q, path, call, json.dumps(made_up(schema)) if schema else say)
         self.note("other", q)
         self.out({})
 
@@ -168,9 +185,18 @@ class Model(BaseHTTPRequestHandler):
                  ("message_stop", {})]
         self.events(*((n, dict(d, type=n)) for n, d in parts))
 
-    def say_responses(self, call, say, new):
-        item = {"type": "function_call", "id": "fc_" + new, "call_id": "call_" + new, "name": call[0], "arguments": json.dumps(call[1])} if call else \
-            {"type": "message", "id": "msg_" + new, "role": "assistant", "content": [{"type": "output_text", "text": say}]}
+    def say_responses(self, q, call, say, new):
+        item = {"type": "message", "id": "msg_" + new, "role": "assistant", "content": [{"type": "output_text", "text": say}]}
+        tools = offered(q)
+        flat = tools + [u for t in tools for u in t.get("tools") or []]
+        if call and any(t.get("type") == "custom" and t.get("name") == "exec" for t in flat):  # Codex: tools are called from JavaScript
+            item = {"type": "custom_tool_call", "id": "ctc_" + new, "call_id": "call_" + new, "name": "exec", "namespace": "functions",
+                    "input": "const r = await tools.mcp__currents__%s(%s); text(r.content.map(c => c.text).join('\\n'))" % (call[0], json.dumps(call[1]))}
+        elif call and flat:
+            item = {"type": "function_call", "id": "fc_" + new, "call_id": "call_" + new, "name": "mcp__currents__" + call[0], "arguments": json.dumps(call[1])}
+            for t in tools:
+                if "currents" in t.get("name", "") and any(u.get("name") == call[0] for u in t.get("tools") or []):
+                    item.update(name=call[0], namespace=t["name"])
         use = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
         parts = [("response.created", {"response": {"id": "resp_" + new}}), ("response.output_item.done", {"output_index": 0, "item": item}),
                  ("response.completed", {"response": {"id": "resp_" + new, "usage": use}})]

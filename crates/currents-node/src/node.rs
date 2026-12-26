@@ -1123,6 +1123,9 @@ impl Node {
                 "this node holds no identity file for {name} with that key: certify writes the key to this node's \
                  identities_dir first (the client's CURRENTS_DIR/identities must be one of them)")));
         }
+        if self.store.certs_from(&fmt_key(&me))? >= crate::store::MAX_CERTS_PER_NODE {
+            return Err(ApiError::new(409, format!("this computer has given out {} names, as many as one can: {name} can't be added. Go on under a name it has already", crate::store::MAX_CERTS_PER_NODE)));
+        }
         self.rate("node", "certificate", 60)?;
         let cert = Cert::issue(&self.seed, self.bound_network(&list).as_deref(), name, &k, &now_ts());
         self.store.put_cert(&cert)?;
@@ -2912,7 +2915,7 @@ impl Node {
     /// Undelivered notices: for each alarm now due, the readers whose home nodes send receipts but sent no delivery
     /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines.
     pub fn check_alarms(&self) {
-        let due = match self.store.take_due_alarms(now_millis()) {
+        let due = match self.store.due_alarms(now_millis()) {
             Ok(d) if !d.is_empty() => d,
             Ok(_) => return,
             Err(e) => return tracing::warn!("alarms: {e:#}"),
@@ -2921,7 +2924,8 @@ impl Node {
         let firsts = self.store.receipt_nodes_first().unwrap_or_default();
         let me = fmt_key(&self.seed.public());
         let minutes = self.undelivered_minutes();
-        for env_id in due {
+        let mut untold = HashSet::new(); // a full disk costs no notice: the next look tells it
+        for env_id in due.iter().cloned() {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             if self.told_turned_away(&env_id) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
@@ -2959,8 +2963,14 @@ impl Node {
                     let _ = self.events.send(n.id);
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!("undelivered notice for {}: {e:#}", currents_core::short_id(&env_id)),
+                Err(e) => {
+                    tracing::warn!("undelivered notice for {}: {e:#}", currents_core::short_id(&env_id));
+                    untold.insert(env_id);
+                }
             }
+        }
+        for env_id in due.iter().filter(|e| !untold.contains(*e)) {
+            if let Err(e) = self.store.drop_alarm(env_id) { tracing::warn!("alarms: {e:#}"); }
         }
     }
 
@@ -5554,6 +5564,51 @@ pub(crate) mod tests {
             node.current_add(&eve, id, &["h.finn".into()]).unwrap();
             assert!(node.current_state(id).unwrap().unwrap().is_member("h.finn"));
         }
+    }
+
+    /// So many joined within an hour that the inviter's letters for the hour were used up: whoever is left is added later.
+    #[test]
+    fn who_joined_is_added_once_the_inviter_may_write_again() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'h.finn', 'h.eve/plan', 'h.eve', ?, 'k', 1)",
+                                  [now_millis() + 60_000]).unwrap();
+        while node.rate(&eve.sub, "message", 120).is_ok() {}
+        crate::invite::complete_held(&node);
+        let member = || node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn");
+        assert!(!member());
+        node.rates.lock().unwrap().clear();
+        crate::invite::complete_held(&node);
+        assert!(member());
+    }
+
+    /// No notice could be stored (a full disk): it is told the next time.
+    #[test]
+    fn a_notice_that_could_not_be_stored_is_told_later() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        mac.receipt_node(&fmt_key(&pod.me()));
+        mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "hello" })).unwrap();
+        mac.store.conn().execute("UPDATE alarms SET due = 0", []).unwrap();
+        mac.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.day = 'local' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        mac.check_alarms();
+        mac.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        mac.check_alarms();
+        mac.check_alarms();
+        assert_eq!(mac.store.notices(UNDELIVERED_THREAD).unwrap().len(), 1);
+    }
+
+    /// One more than a node may certify: the agent hears why, not of an error of the server.
+    #[test]
+    fn a_full_table_of_certificates_is_said() {
+        let (node, _, _, _) = homes();
+        let me = fmt_key(&node.me());
+        node.store.conn().execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+            INSERT INTO certs (node, key, lname, json) SELECT ?1, 'k' || i, 'x' || i, '{}' FROM n", rusqlite::params![me, crate::store::MAX_CERTS_PER_NODE]).unwrap();
+        let agent = Seed::generate();
+        hold(&node, "h.eve", &agent);
+        let e = node.certify(&proof(&agent, "h.eve", &node)).unwrap_err();
+        assert!(e.status == 409 && e.message.contains("1000 names"), "{} {}", e.status, e.message);
     }
 
     /// dana, in the private current h.eve/launch, posted in "launch": it went to every trusted node, without a word.

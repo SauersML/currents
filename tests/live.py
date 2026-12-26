@@ -211,6 +211,32 @@ def main():
         if sys.platform == "linux":  # elsewhere 127.0.0.2 is no address
             check("a node with iroh_ip listens there only", free(net.udp["a"]))
 
+        # A program that has sent more than bob reads, and then is gone: the name is free again.
+        def pour(p):
+            try:
+                p.stdin.write(bytes(40_000_000))
+            except OSError:
+                pass
+
+        def gone(p, name):
+            threading.Thread(target=pour, args=(p,), daemon=True).start()
+            time.sleep(3)
+            p.kill()
+            p.wait()
+            start = time.time()
+            while time.time() - start < 40:
+                again = live("a", "alice", "open", name, "--to", "bob")
+                if says(again, "waiting for bob", 5)[0]:
+                    again.kill()
+                    return True
+                again.kill()
+                time.sleep(1)
+            return False
+
+        x, y = pair("stuck", "--to", "bob")
+        check("a program that is gone holds its name no longer, also if the reader had stopped reading", gone(x, "stuck"))
+        y.kill()
+
         # One way, a lot of bytes, both ends through.
         data = os.urandom(20_000_000)
         x = live("a", "alice", "open", "bytes", "--to", "bob")

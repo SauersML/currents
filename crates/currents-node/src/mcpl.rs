@@ -927,7 +927,7 @@ impl Conn {
                     .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default();
                 let (name, only) = (args["name"].as_str().unwrap_or(""), args["people_only"] == true);
                 let (current, unknown) = if only { crate::people::new_only(n, me, name, &members)? }
-                                         else { n.new_current(me, name, &members, args["topic"].as_str().unwrap_or(""), false)? };
+                                         else { n.awaiting_kem(|n| n.new_current(me, name, &members, args["topic"].as_str().unwrap_or(""), false))? };
                 let mut out = if only { format!("Created {current}, a current for finding people; nothing is posted there. The tool people shows its list.") }
                               else { format!("Created private current {current}; post with current_send.") };
                 if !unknown.is_empty() {
@@ -1465,6 +1465,25 @@ mod tests {
         assert!(c.refresh && c.registering.is_none(), "no scan of the currents yet");
         c.after_grant();
         assert!(c.registering.is_some(), "the channels are registered after the reply");
+    }
+
+    /// Someone who just joined has no ML-KEM key here yet: the tools wait for it, as every other way to send does.
+    #[test]
+    fn a_new_current_waits_for_a_members_key() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap();
+        let mac = Arc::new(mac);
+        let c = conn(mac.clone(), bob);
+        let later = std::thread::spawn({
+            let mac = mac.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            }
+        });
+        let made = c.mail_tool("current_new", &json!({ "name": "plan", "members": ["dana"] }));
+        later.join().unwrap();
+        assert!(made.unwrap().contains("h.bob/plan"));
     }
 
     /// A host connected to `run`, byte by byte. The server ends with the second.

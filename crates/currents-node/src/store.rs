@@ -246,6 +246,9 @@ const WAL_STEP: u64 = 1 << 20;
 const PRUNE_ROWS: usize = 200;
 const PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// How long an upload waits for a letter that attaches it.
+const UPLOAD_MS: i64 = 86_400_000;
+
 /// Default MiB of decrypted store pages kept in memory (config "cache_mb"), shared among the connections.
 pub const CACHE_MB: u64 = 128;
 
@@ -1672,6 +1675,7 @@ impl Store {
         // `newest`.
         let upto = match rows.last() {
             Some(r) if more && q.latest.is_none() => r.id,
+            None if more && q.latest.is_none() => q.after.unwrap_or(0),
             _ => newest,
         };
         Ok((rows, more, upto))
@@ -2183,6 +2187,11 @@ impl Store {
                       params![c.node, c.key, norm(&c.name), serde_json::to_string(c)?])? > 0)
     }
 
+    /// How many certificates of `node` are here, revoked ones too.
+    pub fn certs_from(&self, node: &str) -> Result<i64> {
+        Ok(self.read().query_row("SELECT count(*) FROM certs WHERE node = ?", [node], |r| r.get(0))?)
+    }
+
     fn trust_rows<T: serde::de::DeserializeOwned>(&self, table: &str, clause: &str, args: &[&dyn rusqlite::ToSql], limit: i64) -> Result<Vec<T>> {
         let db = self.read_trust();
         let mut st = db.prepare(&format!("SELECT json FROM {table} {clause} ORDER BY node, key LIMIT {limit}"))?;
@@ -2443,6 +2452,13 @@ impl Store {
                        key: &str, now: i64, quota: i64) -> Result<bool> {
         let mut db = self.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A letter takes its attachments along sealed anew, so an old upload is of no more use and gives its room back.
+        let old: Vec<String> = tx.prepare("DELETE FROM uploads WHERE owner = ? AND created < ? RETURNING id")?
+            .query_map(params![owner, now - UPLOAD_MS], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for id in old {
+            // Letters of the first versions name the upload itself.
+            tx.execute(&format!("DELETE FROM blobs WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM {NAMING} AND b.value = ?1)"), [id])?;
+        }
         let used: i64 = tx.query_row("SELECT COALESCE(SUM(size), 0) FROM uploads WHERE owner=?", [owner], |r| r.get(0))?;
         if size > quota - used { return Ok(false); }
         tx.execute("INSERT INTO blobs (id, data, size, created) VALUES (?, ?, ?, ?)", params![id, blob, blob.len() as i64, now])?;
@@ -3762,12 +3778,18 @@ impl Store {
         Ok(rows)
     }
 
-    /// Alarms due by `now_ms`, which are removed: each is checked once.
-    pub fn take_due_alarms(&self, now_ms: i64) -> Result<Vec<String>> {
-        let db = self.conn();
-        let mut st = db.prepare("DELETE FROM alarms WHERE due <= ? RETURNING env_id")?;
+    /// Alarms due by `now_ms`.
+    pub fn due_alarms(&self, now_ms: i64) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT env_id FROM alarms WHERE due <= ?")?;
         let rows = st.query_map([now_ms], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// One that was looked at: each is told once.
+    pub fn drop_alarm(&self, env_id: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM alarms WHERE env_id = ?", [env_id])?;
+        Ok(())
     }
 
     /// Whether `agent` had its first audience notice (`audience_notice`).
@@ -3913,6 +3935,38 @@ mod tests {
         drop(store);
         let store = Store::open(&path)?;
         assert_eq!((store.content_key(&a.id)?, store.content_key(&b.id)?), (Some(ka), Some(kb)));
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Uploads were counted for good: after 1 GiB in all, an agent could attach nothing any more.
+    #[test]
+    fn old_uploads_give_their_room_back() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("uploads-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let store = Store::open(&dir.join("store"))?;
+        let day = 86_400_000;
+        let up = |id: &str, at: i64| store.save_upload(id, id.as_bytes(), "me", "f", "t/t", 6, "k", at, 10);
+        assert!(up("one", day)?);
+        assert!(!up("two", day + 1000)?, "no room so soon");
+        assert!(up("two", 3 * day)?);
+        assert!(!store.holds_blob("one")? && store.holds_blob("two")?);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Whoever asks for no rows is not told that it has seen them.
+    #[test]
+    fn a_page_of_nothing_passes_nothing() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("page-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let store = Store::open(&dir.join("store"))?;
+        let id = store.insert_notice("n", "me", "k", "t", "hello")?.unwrap().id;
+        let me = Caller { key: "k".into(), name: "me".into(), sub: "agent:me".into(), exp_ms: i64::MAX };
+        let (rows, more, upto) = store.query_upto(&Query { after: Some(0), limit: Some(0), ..Default::default() }, &me, 100)?;
+        assert!(rows.is_empty() && more && upto < id, "{more} {upto}");
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())

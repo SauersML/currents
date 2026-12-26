@@ -1233,6 +1233,11 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
             Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) => {
                 tracing::debug!("adding {} to {current} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
             }
+            // The inviter's letters for this hour are used up, as when hundreds join at once: on a later pass.
+            Err(e) if e.status == 429 => {
+                tracing::debug!("adding {} to {current} for {from}: later ({})", names.join(", "), e.message);
+                return;
+            }
             // No room: whoever invited them has to know, or the current stays closed to them without a word.
             Err(e) if node.current_state(&current).ok().flatten()
                 .is_some_and(|s| currents_core::current::fits(&s, &names).is_err()) => {
@@ -1512,6 +1517,25 @@ pub(crate) mod tests {
             assert_eq!((one(&mut tries, &format!("kind{i}:key")), one(&mut tries, &format!("bare{i}"))), (5, 5), "{i}");
         }
         assert!(tries.0.len() <= MAX_KINDS + 1, "{} kinds", tries.0.len());
+    }
+
+    /// A used invite of a computer that was put out since lets nobody in, and doesn't say that it did.
+    #[test]
+    fn a_used_invite_of_a_computer_that_was_put_out_is_refused() {
+        let a = node_on([6u8; 32], &["alice"]);
+        let b = node_on([6u8; 32], &[]);
+        let reply = reply_of(&b, &week(&a, "moss"), "moss");
+        assert_eq!(admit(&a, &reply, None).unwrap()["ok"], true);
+        let key = fmt_key(&b.seed.public());
+        edit_trust(&a, |list, _, _| {
+            list.nodes.retain(|n| n.key != key);
+            list.scoped.retain(|s| s.key != key);
+            Ok(())
+        }).unwrap();
+        let e = admit(&a, &reply, None).unwrap_err();
+        assert!(e.status == 409 && e.message.contains("removed here since"), "{} {}", e.status, e.message);
+        assert!(answer(&a, &b, &reply)["error"].as_str().unwrap().contains("removed here since"));
+        assert!(a.members.read().unwrap().node_by_key(&b.seed.public()).is_none());
     }
 
     /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with

@@ -130,6 +130,55 @@ def as_user(home):
     ENV.update(HOME=home, USERPROFILE=home, HOMEPATH=os.path.splitdrive(home)[1])
 
 
+def path_kept():
+    """Windows: the variables in the user's own Path stay variables, and it stays the kind of setting that has them."""
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+        try:
+            before = winreg.QueryValueEx(k, "Path")
+        except FileNotFoundError:
+            before = None
+        winreg.SetValueEx(k, "Path", 0, winreg.REG_EXPAND_SZ, r"%USERPROFILE%\tools;%NOT_SET_NOW%\bin;")
+        code, _ = terminal("& %s -From %s" % (quote(os.path.join(REPO, "install.ps1")), quote(DIST)))
+        once = winreg.QueryValueEx(k, "Path")
+        terminal("& %s -From %s" % (quote(os.path.join(REPO, "install.ps1")), quote(DIST)))
+        twice = winreg.QueryValueEx(k, "Path")
+        if before:
+            winreg.SetValueEx(k, "Path", 0, before[1], before[0])
+    want = r"%USERPROFILE%\tools;%NOT_SET_NOW%\bin;" + os.path.join(HOME, ".local", "bin"), winreg.REG_EXPAND_SZ
+    check("the installer adds its folder to the user's Path once, and leaves the rest as it was", code == 0 and once == twice == want, (once, twice))
+
+
+def join_in_cmd():
+    """Windows: the invite in single quotes, as `currents check` and invites print it, typed into cmd, which leaves them on."""
+    invite = re.search(r"\bim1\w{16,}", terminal("currents invite --name wren")[1])
+    code, said = terminal("cmd /d /c \"currents join '%s'\"" % invite[0]) if invite else (1, "")
+    check("cmd: an invite in single quotes is read", code and "is not an invite" not in said and "own invite" in said or "made on this computer" in said, said[-600:])
+
+
+def join_in_cmd():
+    """Windows: the invite in single quotes, as `currents check` prints it, typed into cmd, which leaves them on."""
+    line = "cmd /d /s /c \"\"%s\" join 'im1abc'\"" % os.path.join(HOME, ".local", "bin", "currents.cmd")
+    said = subprocess.run(line, env=ENV, cwd=HOME, capture_output=True).stderr.decode("utf-8", "replace")
+    check("cmd: an invite in single quotes is taken for one", "an invite is cut short" in said, said[-600:])
+
+
+def held(install):
+    """Windows: a file that another program has open for a moment, as a virus scanner does, stops no install."""
+    import ctypes
+    import threading
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    for name in ("bin/currents-node.exe", "bin/islandmail-node.exe", "bin/currents.cmd", "share/currents/currents.py"):
+        handle = kernel.CreateFileW(os.path.join(HOME, ".local", *name.split("/")), 0x80000000, 1, None, 3, 0, None)  # others may read it, no more
+        freed = threading.Timer(12, lambda: kernel.CloseHandle(handle))
+        freed.start()
+        code, said = terminal(install)
+        check("the installer waits for a program that has %s open" % name, handle not in (None, ctypes.c_void_p(-1).value) and code == 0, said[-600:])
+        freed.join()
+
+
 def join_again():
     """The line for joining, pasted again after a first try that failed or was cut off, joins; after one that worked it
     says so and changes nothing; and another invite on a computer that has joined is a join of its own."""
@@ -230,6 +279,10 @@ def main():
     install = ("& %s -From %s" if WINDOWS else "bash %s --from %s") % (quote(os.path.join(REPO, "install.ps1" if WINDOWS else "install.sh")), quote(DIST))
     code, said = terminal(install)
     check("the installer runs", code == 0, code)
+    if WINDOWS:
+        path_kept()
+        held(install)
+        join_in_cmd()
     words.extend(re.findall(r"(?m)^  ([a-z-]+) ", terminal("currents --help")[1]) + ["unmute", "unblock"])
     try_all(said)
     if WINDOWS:  # there it prints this one without the folder

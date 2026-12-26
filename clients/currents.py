@@ -1797,8 +1797,17 @@ def no_relay_said():
             "network here, perhaps a company's, blocks them")
 
 
+def start_line(config, exe="currents-node"):
+    # The command that starts the node of CONFIG. On Windows a node typed into a terminal ends with its window; `restart` starts one apart.
+    if os.name != "nt":
+        return as_typed(exe, "run", config)
+    usual = os.path.normcase(os.path.abspath(config)) == os.path.normcase(os.path.abspath(default_config()))
+    return as_typed("currents", "restart", *([] if usual else ["--config", config]),
+                    *([] if exe == "currents-node" or os.path.normcase(exe) == os.path.normcase(installed_node()) else ["--bin", exe]))
+
+
 def start_again(config):
-    return "It may be restarting; if it stays away, start it with: " + as_typed("currents-node", "run", config)
+    return "It may be restarting; if it stays away, start it with: " + start_line(config)
 
 
 _node_info = {}
@@ -2992,7 +3001,7 @@ def first_run(config, inv, a):
                       os.path.join(folder, "node.log")))
     sys.stderr.write("currents: new node %s in %s (network %s, relay %s); started it (pid %d, log node.log). "
                      "If it doesn't run, for example after a reboot, start it with: %s\n"
-                     % (key, folder, inv["network"], json.dumps(inv["relay"]), pid, as_typed(exe, "run", config)))
+                     % (key, folder, inv["network"], json.dumps(inv["relay"]), pid, start_line(config, exe)))
 
 
 def has_config(config):
@@ -4136,6 +4145,8 @@ def ident_names(names, under):
 
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
+    a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
+    a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
     try:
         inv = read_invite(node_exe(a), a.invite)
     except Fail as e:
@@ -4281,7 +4292,7 @@ def cmd_join(a):
                              "end the node here (process %s), set HTTPS_PROXY to the proxy, start the node with: %s   and run the "
                              "same command again. To set up trust for a direct connection or file exchange, send them the line below "
                              "and have them run: currents accept REPLY\n"
-                             % (no_relay_said(), started_pid(config) or "currents-node", as_typed("currents-node", "run", config)))
+                             % (no_relay_said(), started_pid(config) or "currents-node", start_line(config)))
         else:
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                              "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\". Whether it's "

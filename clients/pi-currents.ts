@@ -241,6 +241,7 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 	// SIGTERM after 2 s and SIGKILL 2 s later; the stop does not wait past that, so Pi's shutdown never hangs on it.
 	return async () => {
 		stopped = true;
+		handed = undefined; // it goes back, and the handlers above, which Pi can't take off, have nothing left to do
 		clearInterval(unshown);
 		if (restart) clearTimeout(restart);
 		const proc = child;

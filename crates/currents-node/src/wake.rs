@@ -165,7 +165,7 @@ impl Node {
         let (here, creator, last) = (fmt_key(&self.me()), creator_of(current), self.rule_after()?);
         let mut s = Steps::default();
         for (env, ts, from, raw, node, received, id) in self.store.event_steps(current)? {
-            let Some(event) = Meta::parse(&raw).ok().and_then(|m| m.event) else { continue };
+            let Some(event) = Meta::stored(&raw).ok().and_then(|m| m.event) else { continue };
             let mine = same(&from, name);
             let names = |l: &[String]| l.iter().any(|m| same(m, name));
             match &event {

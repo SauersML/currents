@@ -302,7 +302,7 @@ impl Node {
         let mut metas: Vec<(String, String, String, Meta)> = Vec::new();
         let mut received = HashMap::new();
         for (e, ts, from, raw, node, at, _) in rows {
-            let Ok(m) = Meta::parse(&raw) else { continue };
+            let Ok(m) = Meta::stored(&raw) else { continue };
             nodes.insert(e.clone(), node);
             received.insert(e.clone(), at);
             metas.push((e, ts, from, m));
@@ -409,7 +409,7 @@ impl Node {
         let mut kept = Vec::new();
         for r in rows {
             let from = norm(&r.2);
-            let event = Meta::parse(&r.3).ok().and_then(|m| m.event);
+            let event = Meta::stored(&r.3).ok().and_then(|m| m.event);
             let by_creator = creator.as_ref() == Some(&from);
             if maker.is_none() && by_creator && matches!(event, Some(Event::Create { .. })) { maker = Some(r.4.clone()); }
             let since = guests.iter().find(|(_, node, _)| *node == r.4).map_or(0, |(_, _, since)| *since);
@@ -421,7 +421,7 @@ impl Node {
             if its_own { added.insert(from, r.6); }
             kept.push(r);
         }
-        let names: HashSet<String> = kept.iter().filter_map(|r| Meta::parse(&r.3).ok()?.event)
+        let names: HashSet<String> = kept.iter().filter_map(|r| Meta::stored(&r.3).ok()?.event)
             .flat_map(|e| e.added().iter().map(|n| norm(n)).collect::<Vec<_>>()).chain(creator).collect();
         let later = names.into_iter().filter(|n| {
             let mut holders = guests.iter().filter(|(g, ..)| g.names.iter().any(|e| entry_covers(e, n))).peekable();
@@ -618,6 +618,30 @@ mod tests {
         for e in raw { let _ = to.ingest(serde_json::from_str(&e).unwrap()); }
     }
 
+    /// A post by dana as any program could write it, sealed for READERS and both computers.
+    fn craft(n: &Net, readers: &[&str], thread: &str, meta: &str) -> Envelope {
+        use currents_core::envelope::{post_digest_meta, Attest, Body, Draft, Mode, PostStatement};
+        let seed = |node: &Node, name: &str| node.held().into_iter().find(|(n, _)| n == name).unwrap().1;
+        let dana = seed(&n.pod, "dana");
+        let recipients: Vec<PublicKey> = readers.iter().map(|r| seed(&n.mac, r).public()).chain([dana.public(), n.mac.me(), n.pod.me()]).collect();
+        let (to, salt, ts) = (current::current_to(thread), currents_core::random_bytes::<16>(), currents_core::now_ts());
+        let digest = post_digest_meta(&salt, "x", &[], meta).unwrap();
+        let st = PostStatement { from: "dana", sub: "agent:dana", to: &to, thread, mode: Mode::Private, ts: &ts, digest: &digest,
+                                 blobs: &[], recipients: &recipients }.signing_bytes(&n.pod.members.read().unwrap());
+        let attest = Attest { key: fmt_key(&dana.public()), digest, sig: currents_core::b64u(&dana.sign(&st)), cert: None };
+        let body = Body { text: "x".into(), files: vec![], salt: currents_core::b64u(&salt), meta: meta.into() };
+        Envelope::seal(Draft { thread, parents: vec![], ts, from: "dana", to: &to, mode: Mode::Private, body: &body, blobs: vec![],
+                               attest, recipients: &recipients }, n.pod.own_seed()).unwrap()
+    }
+
+    fn fields(current: &str, event: Event) -> String {
+        serde_json::to_string(&Meta { current: Some(current.into()), event: Some(event), ..Default::default() }).unwrap()
+    }
+
+    fn created(members: Vec<String>) -> Event {
+        Event::Create { private: true, history: Default::default(), topic: String::new(), members }
+    }
+
     impl Net {
         fn sees(&self, who: &Caller, p: &Posted) -> bool {
             self.mac.store.row_of(&p.row.env_id).unwrap().is_some_and(|r| self.mac.store.visible(&r, who))
@@ -668,6 +692,28 @@ mod tests {
         let (p, taken) = n.letter("h.pickle");
         taken.unwrap();
         assert_eq!(n.readers(&p), ["pickle"]);
+    }
+
+    /// A vouch names up to 200 agents with 8 computers each. Its keys are checked as it comes, not at each look at the current.
+    #[test]
+    fn the_keys_in_a_vouch_are_checked_once() {
+        let n = net();
+        n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", &fields("dana/tea", created(vec!["h.bob".into()])))).unwrap();
+        let mut all = Vec::new();
+        for i in 0..12 {
+            let keys: Vec<String> = (0..9).map(|_| fmt_key(&Seed::generate().public())).collect();
+            let members = (0..200).map(|m| current::VouchEntry { name: format!("v{i}.{m}"), sub: format!("agent:v{i}.{m}"),
+                key: keys[8].clone(), nodes: keys[..8].to_vec() }).collect();
+            all.push(fields("dana/tea", Event::Vouch { members }));
+            n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", all.last().unwrap())).unwrap().unwrap();
+        }
+        let list = n.mac.members.read().unwrap().clone();
+        assert_eq!(n.mac.current_vouched("dana/tea", &list).unwrap().len(), 200, "the latest one counts");
+        assert!(n.mac.current_state("dana/tea").unwrap().unwrap().is_member("h.bob"));
+        let best = |f: &dyn Fn()| (0..5).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed() }).min().unwrap();
+        let checked = best(&|| for m in &all { Meta::parse(m).unwrap(); });
+        let looked = best(&|| { n.mac.current_state("dana/tea").unwrap(); });
+        assert!(looked < checked / 2, "a look takes {looked:?}, and checking all the keys {checked:?}");
     }
 
     #[test]

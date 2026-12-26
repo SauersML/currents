@@ -913,6 +913,11 @@ impl Node {
         self.roster.read().unwrap().clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn own_seed(&self) -> &Seed {
+        &self.seed
+    }
+
     pub(crate) fn me(&self) -> PublicKey {
         self.seed.public()
     }
@@ -1717,7 +1722,7 @@ impl Node {
         let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
         let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.into_iter()
             .filter(|r| r.1 >= theirs && (r.1 >= far || out.contains(&norm(&r.2))))
-            .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
+            .filter(|r| !matches!(Meta::stored(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
             .partition(|r| out.contains(&norm(&r.2)));
         // Those of whoever goes count only if named. However many they are, they keep nobody in.
         let room = MAX_AFTER.saturating_sub(after.len());
@@ -1762,7 +1767,7 @@ impl Node {
         let Some(state) = self.current_state(current)?.filter(|s| s.private()) else { return Ok(raw) };
         let out: HashSet<String> = members.iter().map(|m| norm(m)).collect();
         let mut adds: Vec<(bool, String)> = self.store.event_steps(current)?.into_iter().filter(|r| out.contains(&norm(&r.2)))
-            .filter_map(|r| match Meta::parse(&r.3).ok()?.event {
+            .filter_map(|r| match Meta::stored(&r.3).ok()?.event {
                 Some(Event::Add { members }) => Some((!members.iter().any(|m| state.is_member(m)), r.0)),
                 _ => None,
             }).collect();
@@ -1780,7 +1785,7 @@ impl Node {
         use currents_core::current::{Event, Meta};
         let out = Self::who_goes(Some(event), by);
         let last = self.store.event_steps(current)?.into_iter()
-            .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
+            .filter(|r| !matches!(Meta::stored(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
             .filter_map(|r| Some((currents_core::parse_ts(&r.1)?, out.contains(&norm(&r.2)))))
             .filter(|(ts, theirs)| *ts < now + if *theirs { THEIRS_AHEAD_MS } else { currents_core::envelope::FUTURE_SKEW_MS })
             .map(|(ts, _)| ts).max();
@@ -3631,15 +3636,12 @@ impl Node {
         use currents_core::current::{creator_of, Event, Meta};
         let Some(creator) = creator_of(current).map(norm) else { return Ok(vec![]) };
         let mut latest: Option<(String, String, Vec<currents_core::current::VouchEntry>)> = None;
-        for (id, ts, from, raw, ..) in self.counted_events(current, members)?.0 {
+        for (id, ts, from, raw, node, ..) in self.counted_events(current, members)?.0 {
             if norm(&from) != creator || latest.as_ref().is_some_and(|(t, i, _)| (t, i) >= (&ts, &id)) {
                 continue;
             }
-            let Ok(Meta { event: Some(Event::Vouch { members: entries }), .. }) = Meta::parse(&raw) else { continue };
-            let Some(raw_env) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { continue };
-            let trusted = serde_json::from_str::<Envelope>(&raw_env).ok()
-                .and_then(|e| parse_key(&e.node).ok()).is_some_and(|k| members.is_node(&k));
-            if trusted {
+            let Ok(Meta { event: Some(Event::Vouch { members: entries }), .. }) = Meta::stored(&raw) else { continue };
+            if parse_key(&node).is_ok_and(|k| members.is_node(&k)) {
                 latest = Some((ts, id, entries));
             }
         }
@@ -4015,7 +4017,7 @@ impl Node {
     fn added_by(&self, current: &str, name: &str) -> Option<String> {
         use currents_core::current::{Event, Meta};
         self.store.current_events(current).unwrap_or_default().into_iter()
-            .filter(|(_, _, _, raw)| matches!(Meta::parse(raw).ok().and_then(|m| m.event),
+            .filter(|(_, _, _, raw)| matches!(Meta::stored(raw).ok().and_then(|m| m.event),
                 Some(Event::Create { members, .. }) | Some(Event::Add { members }) if members.iter().any(|m| norm(m) == name)))
             .max_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)))
             .map(|(_, _, from, _)| from)
@@ -4049,7 +4051,7 @@ impl Node {
         use currents_core::current::{creator_of, Event, Meta};
         let me = norm(name);
         let listed = self.store.current_events(id).unwrap_or_default().iter().any(|(_, _, _, raw)| {
-            match Meta::parse(raw).ok().and_then(|m| m.event) {
+            match Meta::stored(raw).ok().and_then(|m| m.event) {
                 Some(Event::Create { members, .. }) | Some(Event::Add { members }) => members.iter().any(|m| norm(m) == me),
                 Some(Event::Vouch { members }) => members.iter().any(|v| norm(&v.name) == me),
                 _ => false,

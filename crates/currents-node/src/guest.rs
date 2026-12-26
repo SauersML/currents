@@ -22,6 +22,7 @@
 //! reaches that current's members alone, and brings none of the agents here into it but those that wrote to it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{ensure, Result};
 use currents_core::addr::{norm, same};
@@ -343,7 +344,7 @@ impl Node {
     }
 
     /// The same, and as it was at each of the times `then`.
-    pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<current::State>)>> {
+    pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<Arc<current::State>>)>> {
         Ok(self.fold_current(id, false, then)?.map(|(state, _, then)| (state, then)))
     }
 
@@ -354,10 +355,10 @@ impl Node {
     }
 
     #[allow(clippy::type_complexity)]
-    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, bool, Vec<current::State>)>> {
+    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, bool, Vec<Arc<current::State>>)>> {
         if current::dm_pair(id).is_some() {
             let state = current::fold(id, &mut []);
-            return Ok(Some((state.clone(), false, vec![state; then.len()])));
+            return Ok(Some((state.clone(), false, vec![Arc::new(state); then.len()])));
         }
         let list = self.members.read().unwrap().clone();
         let (rows, later) = self.counted_events(id, &list)?;
@@ -448,8 +449,14 @@ impl Node {
             .filter_map(|((id, ts, from, m), after)| m.event.as_ref()
                 .map(|event| current::Folded { id, ts, from, event, known: known.get(id), after })).collect();
         let mut state = current::fold(id, &mut events);
-        let mut then: Vec<_> = then.iter().map(|t| current::fold_until(id, &mut events, Some(*t))).collect();
-        for name in &later { for s in std::iter::once(&mut state).chain(&mut then) { s.members.remove(name); } }
+        for name in &later { state.members.remove(name); }
+        // Between two events it is the same.
+        let mut folded: HashMap<usize, Arc<current::State>> = HashMap::new();
+        let then = then.iter().map(|t| folded.entry(events.iter().filter(|e| e.ts <= *t).count()).or_insert_with(|| {
+            let mut s = current::fold_until(id, &mut events, Some(*t));
+            for name in &later { s.members.remove(name); }
+            Arc::new(s)
+        }).clone()).collect();
         Ok(Some((state, by_guest, then)))
     }
 

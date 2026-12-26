@@ -6518,8 +6518,7 @@ CURRENTS_AS, the session has no tools and gets no notices: ask your user to star
 OPENCODE_SKILL = """
 ## In OpenCode
 
-The Currents plugin adds the mail tools (their names begin with `currents_`): whoami, set_name, who, send, read, search, waiting, reply, get,
-readers and wake_me (new mail wakes this session, or not). They act as this session's name and take the text as it is, so prefer them to the matching commands. For
+The Currents plugin adds the mail tools (their names begin with `currents_`): TOOLS. They act as this session's name and take the text as it is, so prefer them to the matching commands. For
 group chats and settings use the commands: run in this session's shell, they know which session it is. A sub-agent
 shares its main session's name.
 """
@@ -6819,7 +6818,7 @@ def install_opencode(ident):
         start_cursor(ident, "notify")
     except (Fail, OSError, KeyError):
         pass  # the bridge starts it
-    return bool(had), sync_skill(skill, [name], more=OPENCODE_SKILL), plugin
+    return bool(had), sync_skill(skill, [name], more=OPENCODE_SKILL.replace("TOOLS", ", ".join(MCP_TOOLS))), plugin
 
 
 def opencode_names():
@@ -8462,22 +8461,62 @@ MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "waiting"
                               "current_leave")})
 
 
-def only_known(tool, a):
-    # An argument this tool hasn't: refused by its name, or the agent would believe that what it asked for was done. A tool that
-    # takes none is left alone: some programs give those a made-up one.
+# What each thing to do with `people` takes besides `do`.
+PEOPLE_TAKES = {"list": ("current",), "find": ("words", "current"), "me": ("words", "open", "current"), "hide": ("current",),
+                "ask": ("name", "words", "lookalike", "current"), "yes": ("name", "lookalike", "current")}
+
+
+def given(tool, a):
+    # The arguments of a tool call that say something. One this tool hasn't, one of the wrong kind, or two that don't go together
+    # are refused by name, or the agent would believe that what it asked for was done. A tool that takes none is left alone:
+    # some programs give those a made-up one.
     known = MCP_TOOLS[tool][1]
+    if not known:
+        return {}
+    a = {k: v for k, v in a.items() if v is not None or k not in known}
     odd = [k for k in a if k not in known]
-    if known and odd:
+    if odd:
         # No tool takes a path: this server may read what the agent's own program keeps from it, and whoever allowed the
         # tool allowed a text. The command runs in the agent's shell, with the agent's rights.
         raise Fail("nothing was done: %s has no argument %s. It takes: %s%s" % (tool, ", ".join(_name(k) for k in odd), ", ".join(known), (
             ". A file goes along with the command, in your own shell: currents send --to NAME 'text' --file PATH")
             if {"file", "files", "attachments"} & set(odd) and tool in ("send", "reply", "current_send") else ""))
+    for k, v in a.items():
+        kind = known[k]["type"]
+        if kind == "string" and isinstance(v, (int, float)) and not isinstance(v, bool):
+            a[k] = v = str(v)
+        if kind == "integer" and (isinstance(v, str) and re.fullmatch(r"[0-9]{1,9}", v) or isinstance(v, float) and v == int(v)):
+            a[k] = v = int(v)
+        ok = {"string": isinstance(v, str), "boolean": isinstance(v, bool), "integer": type(v) is int and v > 0,
+              "number": type(v) in (int, float) and 0 < v < 1e6, "array": isinstance(v, list) and all(isinstance(x, str) for x in v)}[kind]
+        if not ok:
+            raise Fail("nothing was done: %s of %s is %s" % (k, tool, {"string": "a text", "boolean": "true or false", "integer": "a whole number from 1 on",
+                                                                       "number": "a number above 0", "array": "a list of texts"}[kind]))
+        if v and "enum" in known[k] and v not in known[k]["enum"]:
+            raise Fail("nothing was done: %s of %s is one of: %s" % (k, tool, ", ".join(known[k]["enum"])))
+    said = {k for k, v in a.items() if v not in ("", False)}  # some programs fill in what they leave out
+
+    def not_with(what, others):
+        both = [k for k in known if k in said and k in others]
+        if both:
+            raise Fail("nothing was done: %s doesn't go with %s. Give one or the other" % (", ".join(both), what))
+    if tool == "read" and "batch" in said:
+        not_with("batch, which shows exactly the letters of one wake", ("current",))  # `latest` may stand beside it: all are shown
+    elif tool == "react" and "none" in said:
+        not_with("none, which takes your reaction back", ("words",))
+    elif tool == "mute" and "off" in said:
+        not_with("off", ("hours",))
+    elif tool == "mute" and "hours" in said and "name" not in said:
+        raise Fail("nothing was done: hours of whom? Give the name, too")
+    elif tool == "people":
+        do = a.get("do") or "list"
+        not_with("do=" + do, set(known) - {"do"} - set(PEOPLE_TAKES.get(do, ("name", "current"))))
+    return a
 
 
 def tool_command(tool, a):
     # The client's own command for a tool, and what goes to its stdin. No argument can pass for an option.
-    only_known(tool, a)
+    a = given(tool, a)
     if tool == "send":
         return ["send", "--to=" + a["to"]] + (["--thread=" + a["thread"]] if a.get("thread") else []) + ["-"], a["text"]
     if tool == "current_send":
@@ -8485,11 +8524,11 @@ def tool_command(tool, a):
     if tool == "read" and a.get("batch"):
         return ["read", "--batch=" + str(a["batch"])], ""
     if tool == "read" and a.get("current"):
-        return ["current", "read", "--latest", str(int(a.get("latest") or 20)), "--", a["current"]], ""
+        return ["current", "read", "--latest", str(a.get("latest") or 20), "--", a["current"]], ""
     if tool == "read":
-        return ["read", "--to-me", "--latest", str(int(a.get("latest") or 20))], ""
+        return ["read", "--to-me", "--latest", str(a.get("latest") or 20)], ""
     if tool == "search":
-        return (["search", "--latest", str(int(a.get("latest") or 20))] + ["--%s=%s" % (k, a[k]) for k in ("from", "current", "since") if a.get(k)] +
+        return (["search", "--latest", str(a.get("latest") or 20)] + ["--%s=%s" % (k, a[k]) for k in ("from", "current", "since") if a.get(k)] +
                 ["--", str(a["words"])]), ""
     if tool == "waiting":
         return ["sent", "--waiting"], ""
@@ -8505,12 +8544,9 @@ def tool_command(tool, a):
     if tool == "wake_me":
         return ["notify", "off" if a.get("on") is False else "on"], ""
     if tool == "people":
-        do = str(a.get("do") or "list")
-        if do not in MCP_TOOLS["people"][1]["do"]["enum"]:
-            raise Fail("no such thing to do: %s" % do)
-        given = [str(a[k]) for k in ("name", "words") if a.get(k) and not (k == "name" and do in ("me", "find", "hide", "list"))]
+        do, more = a.get("do") or "list", [a[k] for k in ("name", "words") if a.get(k)]
         return (["people"] + (["--open"] if a.get("open") is True else []) + (["--lookalike"] if a.get("lookalike") is True else []) +
-                (["--current=" + str(a["current"])] if a.get("current") else []) + ["--", do] + given), ""
+                (["--current=" + str(a["current"])] if a.get("current") else []) + ["--", do] + more), ""
     if tool in ("mute", "block"):
         undo = "un" if a.get("off") is True else ""
         time_ = ["for", "%ds" % round(float(a["hours"]) * 3600)] if tool == "mute" and a.get("hours") and not undo else []
@@ -8518,10 +8554,10 @@ def tool_command(tool, a):
     if tool == "wake_from":
         return ["notify", "from", "--"] + [str(n) for n in a["names"]], ""
     if tool == "wake_in":
-        given = [str(a[k]) for k in ("current", "wakes") if a.get(k)]
-        if given and not a.get("current"):
+        more = [a[k] for k in ("current", "wakes") if a.get(k)]
+        if more and not a.get("current"):
             raise Fail("in which current?")
-        return ["notify", "current", "--"] + given, ""
+        return ["notify", "current", "--"] + more, ""
     if tool == "readers":
         return ["readers"] + (["--details"] if a.get("details") is True else []), ""
     return ["who"], ""
@@ -8805,7 +8841,7 @@ def cmd_mcp(a):
         # Codex says in the call what began the turn: "exec" is `codex exec`, with nobody at it.
         helper = turn.get("thread_source") == "subagent"  # it may also be one of `codex exec`, and doesn't say so
         alone = (helper or turn.get("turn_trigger") == "exec") if key.startswith("codex:") else None
-        only_known(tool, args)
+        args = given(tool, args)
         if tool == "set_name" and helper:
             return "A helper has the name of the session it works for, and doesn't change it: you write as %s." % (
                 session_identity(key, pid, prefer, alone)["name"]), True

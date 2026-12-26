@@ -3,7 +3,7 @@
 CURRENTS_DIR, no node) holding alice's rotation keys.
 
 - The standby makes a rotation key (identity next) and alice at a incepts against its commitment; the witnesses
-  proposed by default are the other trusted nodes, b and c.
+  proposed by default are the other nodes trusted in full, b and c. A guest is no witness.
 - Rotation, standby flow: a builds the rotation (K, P) with the revealed key the standby names; the standby adds R
   (sign-rotation) and refuses a second, different rotation at the same sn; a submits it, b and c receipt it, and
   alice's client moves to the new key. Mail she then sends reaches bob at b, also once a's owner has revoked the old key.
@@ -17,11 +17,12 @@ CURRENTS_DIR, no node) holding alice's rotation keys.
 """
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
 
-from two_nodes import Network, check, client_env, free_port, report, req, suite_args, wait_for, write_private_json
+from two_nodes import Network, check, client_env, free_port, report, req, run, suite_args, wait_for, write_private_json
 
 
 def main():
@@ -66,12 +67,26 @@ def main():
         check("a rotation key in the identities folder is refused", rc != 0 and "must not go in" in err, err[-200:])
         check("and nothing was sent", state("a") is None)
 
+        # A computer let in with an invite: it is told nothing of key events, so as a witness it would hold up every rotation.
+        guest = run(a.bin, "keygen", os.path.join(work, "keys", "guest.seed"))
+        trust = net.trust("a", hosts, seq=2)
+        with open(trust) as f:
+            body = json.load(f)
+        body["nodes"].append({"name": "g", "key": guest, "addrs": ["127.0.0.1:%d" % free_port(socket.SOCK_DGRAM)], "names": ["dan"]})
+        body["scoped"] = [{"key": guest}]
+        with open(trust + ".tmp", "w") as f:
+            json.dump(body, f)
+        os.replace(trust + ".tmp", trust)
+        rc, out, err = cl("a", "identity", "incept", "--no-rotation-key", "--witness", net.pub["b"], "--witness", guest)
+        check("a guest is refused as a witness", rc != 0 and "is a guest here" in err, out + err)
+        check("and no log is begun with it", state("a") is None)
+
         rc, c1, err = cl("standby", "identity", "next", "--for", "alice")
         check("the standby makes a rotation key and prints only its commitment", rc == 0 and len(c1) == 43, c1 + err)
         rc, out, err = cl("a", "identity", "incept", "--next=" + c1)
         s = state("a")
         check("alice incepts against the standby's commitment", rc == 0 and s and s["sn"] == 0, out + err)
-        check("the default witnesses are the other trusted nodes",
+        check("the default witnesses are the other nodes trusted in full",
               s and sorted(s["witnesses"]) == sorted([net.pub["b"], net.pub["c"]]) and s["tr"] == 2 and s["tv"] == 2, s and s["witnesses"])
         entry = ident().get("kel", {}).get(net.id, {})
         check("the identity records its log under the network", entry.get("aid") == s["aid"] and entry.get("sn") == 0, entry)

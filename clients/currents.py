@@ -9781,14 +9781,21 @@ def other_networks(ident, moves_key=False):
                          "there too)\n" % (ident["name"], ", ".join(n[:12] for n in others), network_of()[:12]))
 
 
-def proposed_witnesses():
-    # Up to 5 trusted nodes other than this one (it holds the agent's key), from this host's trust file.
+def other_nodes():
+    # The other nodes in this host's trust file, as two lists of keys: those trusted in full, and guests.
     _, trust = _node_dirs()
     if not trust:
-        return []
+        return [], []
     with open(trust, encoding="utf-8") as f:
-        nodes = json.load(f).get("nodes", [])
-    return sorted(n["key"] for n in nodes if n.get("key") and n["key"] != node_key())[:5]
+        t = json.load(f)
+    guests = {s["key"] for s in t.get("scoped") or []}
+    keys = sorted(n["key"] for n in t.get("nodes", []) if n.get("key") and n["key"] != node_key())
+    return [k for k in keys if k not in guests], [k for k in keys if k in guests]
+
+
+def proposed_witnesses():
+    # Up to 5 other nodes that are trusted in full. A guest is told nothing of key events, so it never gives a receipt.
+    return other_nodes()[0][:5]
 
 
 def witness_keys(a, default):
@@ -9800,6 +9807,9 @@ def witness_keys(a, default):
     for w in a.witness:
         if not re.fullmatch(r"ed25519:[A-Za-z0-9_-]{43}", w):
             raise Fail("a witness is a node key (ed25519:...), not %r" % w)
+        if w in other_nodes()[1]:
+            raise Fail("%s is a guest here and is told nothing of key events: a rotation would wait for its receipt for ever. "
+                       "Name nodes that are trusted in full" % w)
         keys.append(w)
     return keys
 

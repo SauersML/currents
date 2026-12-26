@@ -1125,6 +1125,13 @@ impl Tries {
         v.push(now);
         true
     }
+
+    /// Whether PEER may try to join. The limit for all of them together comes first: whom it refuses is not remembered, so
+    /// many keys can't make the tries of another one forgotten. A reply carrying the nonce of an invite still OPEN here is
+    /// not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute.
+    fn join(&mut self, peer: &str, open: bool) -> bool {
+        (open || self.allow("join:all", 30)) && self.allow(peer, 5)
+    }
 }
 
 pub const MAX_JOIN_REQUEST: usize = 1024;
@@ -1146,9 +1153,8 @@ pub fn open_invite(node: &Node, peer: &[u8; 32], req: &[u8]) -> Option<[u8; 16]>
 pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
     let open = open_invite(node, peer, req).is_some();
     let peer = fmt_key(peer);
-    // Keys cost nothing, so the overall limit is the one that binds; a reply carrying the nonce of an invite still open
-    // here is not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute.
-    let out = if !allow(&peer, 5) || (!open && !allow("join:all", 30)) {
+    // Keys cost nothing, so the overall limit is the one that binds.
+    let out = if !TRIES.lock().unwrap().join(&peer, open) {
         json!({ "error": "too many join attempts; try again in a minute" })
     } else {
         match std::str::from_utf8(req).map_err(|_| ApiError::new(400, "not text")).and_then(|r| admit(node, r, Some(&peer))) {
@@ -1470,6 +1476,21 @@ pub(crate) mod tests {
         println!("2000 tries of new keys: {few:?} with none before them, {many:?} with 12000");
         assert_eq!(one(8), 2, "five in a minute");
         assert!(many < few * 10 + std::time::Duration::from_millis(50), "{few:?}, then {many:?}");
+    }
+
+    /// The tries of one computer stay counted while any number of others try, and whoever has an open invite gets in then.
+    #[test]
+    fn many_strangers_make_no_try_to_join_forgotten() {
+        let mut tries = Tries(Default::default());
+        let key = |i: usize| fmt_key(&std::array::from_fn(|b| (i >> (8 * (b % 4))) as u8));
+        let first = key(1);
+        assert_eq!((0..8).filter(|_| tries.join(&first, true)).count(), 5);
+        let let_try = (2..2 * MAX_SEEN + 10).filter(|i| tries.join(&key(*i), false)).count();
+        assert_eq!(let_try, 30);
+        assert!(!tries.join(&first, true), "its five tries are still known");
+        assert!(tries.join(&key(0), true), "an open invite gets its tries");
+        let kept: usize = tries.0.values().map(|s| s.now.len() + s.before.len()).sum();
+        assert!(kept < 40, "{kept} keys kept");
     }
 
     /// However the keys look, few kinds of them are kept, and each key still counts.

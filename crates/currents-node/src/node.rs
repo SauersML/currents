@@ -5315,6 +5315,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// So many joined within an hour that the inviter's letters for the hour were used up: whoever is left is added later.
+    #[test]
+    fn who_joined_is_added_once_the_inviter_may_write_again() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'h.finn', 'h.eve/plan', 'h.eve', ?, 'k', 1)",
+                                  [now_millis() + 60_000]).unwrap();
+        while node.rate(&eve.sub, "message", 120).is_ok() {}
+        crate::invite::complete_held(&node);
+        let member = || node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn");
+        assert!(!member());
+        node.rates.lock().unwrap().clear();
+        crate::invite::complete_held(&node);
+        assert!(member());
+    }
+
     /// dana, in the private current h.eve/launch, posted in "launch": it went to every trusted node, without a word.
     #[test]
     fn a_word_for_a_private_current_never_goes_to_everybody() {

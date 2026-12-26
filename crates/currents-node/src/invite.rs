@@ -1172,6 +1172,11 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
             Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) => {
                 tracing::debug!("adding {} to {current} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
             }
+            // The inviter's letters for this hour are used up, as when hundreds join at once: on a later pass.
+            Err(e) if e.status == 429 => {
+                tracing::debug!("adding {} to {current} for {from}: later ({})", names.join(", "), e.message);
+                return;
+            }
             // No room: whoever invited them has to know, or the current stays closed to them without a word.
             Err(e) if node.current_state(&current).ok().flatten()
                 .is_some_and(|s| currents_core::current::fits(&s, &names).is_err()) => {

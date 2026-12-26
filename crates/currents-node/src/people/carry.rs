@@ -95,7 +95,7 @@ pub fn owed(node: &Node, age: i64) -> Result<Vec<Load>> {
     node.store.conn().execute("DELETE FROM people_carried WHERE next < ?", [now - TRIED_FOR_MS])?;
     let db = node.store.read();
     let mut st = db.prepare_cached("SELECT DISTINCT p.node, m.env_id, m.id FROM people_nodes p JOIN row_keys k ON k.key = p.node JOIN messages m ON m.id = k.id
-        WHERE m.node = ?1 AND m.day != 'local' AND m.ts > ?2 AND m.ts <= ?3 AND m.received < ?4
+        WHERE (grants_count() OR EXISTS (SELECT 1 FROM json_each(m.audience) a WHERE a.value = p.node)) AND m.node = ?1 AND m.day != 'local' AND m.ts > ?2 AND m.ts <= ?3 AND m.received < ?4
           AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.of = m.env_id AND r.node = p.node)
           AND NOT EXISTS (SELECT 1 FROM people_carried c WHERE c.node = p.node AND c.what = m.env_id AND c.next > ?5) ORDER BY m.id")?;
     let rows = st.query_map(params![mine, ts_from_millis(now - TRIED_FOR_MS), ts_from_millis(now), now - age, now],

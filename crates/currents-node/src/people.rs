@@ -3283,6 +3283,29 @@ mod tests {
         assert!(p.store.want_blob(&id, true).unwrap() && there(Carried { letter: None, ..packed() }), "somebody opens it");
     }
 
+    /// What only a grant of an older version would let a contact's computer read is not left for it before that grant was looked at.
+    #[test]
+    fn nothing_is_left_for_whom_only_an_old_grant_names() {
+        let (_, p, mut b, _) = agree_apart();
+        let writer = who(&b, "biscuit");
+        let send = |to: &str| b.post(&writer, &json!({ "to": to, "text": "psst", "mode": "private" })).unwrap().row.env_id;
+        let (own, other) = (send("pickle"), send("moss"));
+        let ck = b64u(&b.store.content_key(&other).unwrap().unwrap());
+        b.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', 'x')", [&other, &me(&p), &ck]).unwrap();
+        b.store.conn().execute_batch("DELETE FROM settings WHERE k = 'grants_sorted';
+            CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k = 'grants_sorted' BEGIN SELECT RAISE(ABORT, 'no room'); END").unwrap();
+        let path = std::path::PathBuf::from(b.store.conn().path().unwrap());
+        let (seed, list, held) = (b.seed.clone(), b.members.read().unwrap().clone(), b.held());
+        drop(b);
+        let opts = crate::node::Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
+        b = Node::new(Store::open(&path).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0);
+        let left = |b: &Node| carry::owed(b, -1).unwrap().into_iter().flat_map(|l| l.letters).collect::<Vec<_>>();
+        assert_eq!(left(&b), [own.clone()]);
+        b.store.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        b.look_at_old_grants();
+        assert_eq!(left(&b), [own, other]);
+    }
+
     #[test]
     fn a_block_deletes_what_came_from_the_contact_and_nobody_opened() {
         let (_, p, b, g) = agree_apart();

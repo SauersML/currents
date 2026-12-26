@@ -8,6 +8,7 @@ import base64
 import http.client
 import os
 import re
+import select
 import socket
 import ssl
 import subprocess
@@ -25,10 +26,10 @@ def certificate(folder, name, *names):
     ec = "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"
     if not os.path.exists(os.path.join(folder, "issuer.crt")):
         openssl("req", "-x509", *ec, "-days", "30", "-keyout", "issuer.key", "-out", "issuer.crt", "-subj", "/CN=sandbox",
-                "-addext", "basicConstraints=critical,CA:TRUE")
+                "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
     openssl("req", *ec, "-keyout", name + ".key", "-out", name + ".req", "-subj", "/CN=" + name)
     with open(os.path.join(folder, name + ".ext"), "w") as f:
-        f.write("subjectAltName=%s\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n" % ",".join("DNS:" + n for n in names))
+        f.write("subjectAltName=%s\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n" % ",".join("DNS:" + n for n in names))
     openssl("x509", "-req", "-in", name + ".req", "-CA", "issuer.crt", "-CAkey", "issuer.key", "-CAcreateserial", "-days", "29", "-extfile", name + ".ext",
             "-out", name + ".crt")
     path = os.path.join(folder, name + ".pem")
@@ -60,18 +61,39 @@ def pump(a, b):
     t.join()
 
 
+def pump_opened(a, b):
+    """As pump, for two TLS connections: in one thread, as one of them can't be read and written at the same time."""
+    while True:
+        ready = [s for s in (a, b) if s.pending()] or select.select([a, b], [], [])[0]
+        for s in ready:
+            s.setblocking(False)
+            try:
+                d = s.recv(65536)
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                continue
+            finally:
+                s.settimeout(30)
+            if not d:
+                return
+            (b if s is a else a).sendall(d)
+
+
 class Proxy:
     def __init__(self, folder, address, password, served=None, relays=None):
         """SERVED: {path at github.com: bytes}, instead of what GitHub has. RELAYS: {name: (host, port)}, the ones that are allowed."""
         self.folder, self.password, self.served, self.relays = folder, password, served or {}, relays or {}
-        self.opens = False   # whether it opens the connections to the relays, too
         self.asked = []      # (what, status)
         self.github = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.github.load_cert_chain(certificate(folder, "github-%d" % address[1], "github.com"))
-        self.relay = None
+        self.relay = None    # set: it opens the connections to the relays, too
         self.door = socket.create_server(address, backlog=100)
         self.url = "http://%s@%s:%d" % (password, address[0], self.door.getsockname()[1])
         threading.Thread(target=self.serve, daemon=True).start()
+
+    def open_relays(self):
+        relay = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        relay.load_cert_chain(certificate(self.folder, "opened", *self.relays))
+        self.relay = relay
 
     def serve(self):
         while True:
@@ -112,14 +134,11 @@ class Proxy:
             out.settimeout(None)
             c.settimeout(None)
             self.say(c, to, 200, b"x: y\r\n")
-            if host in self.relays and self.opens:
-                if not self.relay:
-                    self.relay = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                    self.relay.load_cert_chain(certificate(self.folder, "relays", *self.relays))
+            if host in self.relays and self.relay:
                 there = ssl.create_default_context()
                 there.check_hostname, there.verify_mode = False, ssl.CERT_NONE
                 with self.relay.wrap_socket(c, server_side=True) as s, there.wrap_socket(out, server_hostname=host) as o:
-                    return pump(s, o)
+                    return pump_opened(s, o)
             pump(c, out)
 
     def page(self, s):

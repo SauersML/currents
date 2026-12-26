@@ -3236,7 +3236,7 @@ def cmd_start(a):
             up = there and (came_up if os.path.exists(ident_path(name)) else lambda c: bring_up(c, a))(config)
     # A node that is for NAME alone and lacks only the key (its first start took too long, say): go on from there.
     if there and not (up and node_info().get("names") in ([name], [name, name + "."]) and not os.path.exists(ident_path(name))):
-        raise Fail("this computer already has a node (%s); nothing was changed. You were sent an invite? currents join 'im1...'. %s" % (config,
+        raise Fail("this computer already has a node (%s); nothing was changed. %s\nYou were sent an invite? currents join 'im1...'" % (config,
                    "It is running; to let somebody in: " + invite("THEIR-NAME") if node_up() else
                    "It is not running. " + start_again(config)))
     if os.path.exists(ident_path(name)):
@@ -4331,6 +4331,17 @@ def check_joined(info, net, ident, book):
             "until it expires. When that computer is on", JOIN_AGAIN)
 
 
+def check_refused():
+    # This can be seen without the node, too: in a sandbox that ends all programs after each command it never runs when somebody looks.
+    refused, of = relays_refused()
+    if not refused or len(refused) != of:
+        return None
+    public = ", ".join(h for h in refused if h in PUBLIC_RELAYS)
+    return "wrong", ("the web proxy of this network refuses the relays, the servers through which computers find each other. A person has to "
+                     "allow these hosts there, in claude.ai under Settings > Capabilities, else whoever runs the network: %s. Then look again"
+                     % (public or "those of your network's own relays")), "currents check"
+
+
 def check_reach(info, net, web, newest=True):
     # WEB: something answered as github.com; NEWEST: and it was GitHub, as it knew the newest release.
     if info.get("this_computer_only"):
@@ -4349,19 +4360,13 @@ def check_reach(info, net, web, newest=True):
     if net["refused"]:
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":
-        refused, of = relays_refused()
-        if refused and len(refused) == of:
-            public = ", ".join(h for h in refused if h in PUBLIC_RELAYS)
-            return "wrong", ("the web proxy of this network refuses the relays, the servers through which computers find each other. A person has to "
-                             "allow these hosts there, in claude.ai under Settings > Capabilities, else whoever runs the network: %s. Then look again"
-                             % (public or "those of your network's own relays")), "currents check"
-        return "wrong", (
+        return check_refused() or ("wrong", (
             "nothing on the internet can be reached from here. Connect this computer. If web pages do open in your browser, this network wants "
             "a web proxy: set HTTPS_PROXY to its address, then join again" if not web else
             "something in this network answers in place of the web page that was asked for. In a hotel or a train, open any web page and log in "
             "first. In a company it may be opening what passes through: try another network" if not newest else
             "web pages can be reached, but no relay, the servers through which computers find each other. Your network blocks them, or they are "
-            "off just now. Try another network, such as your phone's; if it's the same there, wait") + ". Then look again", "currents check"
+            "off just now. Try another network, such as your phone's; if it's the same there, wait") + ". Then look again", "currents check")
     says = ("your network is fine, but " if net["relay"] == "connected" else "") + (
         "none of the computers you let in answers" if net["invited"] else "%s %s answer" % (who, "doesn't" if tried == 1 else "don't")) + (
         "; probably off" if net["relay"] == "connected" else "; it's off, or one of the two networks blocks the way") + (
@@ -4506,7 +4511,7 @@ def cmd_check(a):
     row("program", lambda: check_program(newest, version_of((info or {}).get("build"))))
     off = "unknown", "can't be seen until the node works", None
     row("joined", lambda: off if closed else check_joined(info, net, ident, book))
-    row("others", lambda: off if closed else check_reach(info, net, reached, bool(newest)))
+    row("others", lambda: (has_config(default_config()) and check_refused() or off) if closed else check_reach(info, net, reached, bool(newest)))
     row("clock", lambda: check_clock(ahead))
     row("disk", check_disk)
     row("waking", lambda: check_waking(book, key))

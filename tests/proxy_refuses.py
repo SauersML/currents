@@ -132,7 +132,7 @@ def main():
             told_by = [subprocess.run([sys.executable, "-c", sees % n], env=dict(env("fern", refuses), CLIENT=a.currents, TRUST=at("trust.json")),
                                       capture_output=True, encoding="utf-8", timeout=60).stdout.strip() for n in (port, free_port())]
         check("a relay that can be reached past the proxy isn't refused, another one is", told_by[0] == "([], 1)" and told_by[1].startswith("(['127.0.0.1:"), told_by)
-        check("a proxy that fails in another way isn't said to refuse them", "refuses" not in out and "can't be reached now" in out, out)
+        check("a proxy that fails in another way isn't said to refuse them", "refuses the relays" not in out and "can't be reached now" in out, out)
         rc, out, _ = go("fern", "send", "--to", "moss", "hello", proxy=other)
         check("  and send still says that it isn't joined", rc == 1 and "nothing was sent, as this computer isn't joined yet: the computer of whoever" in out, out)
 

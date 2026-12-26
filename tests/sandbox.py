@@ -215,7 +215,7 @@ def main():
             check("and the letter goes out", got[0] == 0 and in_time(got) and "it has arrived" in got[1] and has("hello from biscuit", 5), got[1])
 
         print("\n==== a proxy that opens the connections to the relays, too", flush=True)
-        box.proxy.opens = True
+        box.proxy.open_relays()
         opened = home("opened")
         line = invite("tansy")
         turn(opened, get + "install.sh | bash -s -- --tag " + tag)

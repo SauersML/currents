@@ -335,6 +335,8 @@ def main():
         check("the earlier time ends it at both sides", done == (1, 1) and all("the time set for it is over" in p.said for p in (x, y))
               and 3 < time.time() - start and in_time(time.time() - start, 15, wrong=600, starts=2), "%s %.1fs %r %r" % (done, time.time() - start, x.said, y.said))
         z = live("a", "alice", "open", "brief", "--to", "bob", "--for", "soon")
+        code, out = net.client("a", "live", "open", "nobody", "--with", "", "--hold")
+        check("no name for the other agent is said plainly", code == 1 and "name the other agent" in out and "Traceback" not in out, out[-300:])
         check("a time that is none is refused", ended(z) == 1 and "90s, 30m, 2h or 3d" in str(z.said), str(z.said))
 
         # Two agents without programs: their nodes hold the ends.
@@ -463,6 +465,23 @@ def main():
         out = json.loads(bo("read", "alice/half", "--json"))["text"]
         check("half a character waits for its other half", r["text"] == "" and r["unread"] == 1 and out == "\u00e9\n", "%r then %r" % (r, out))
         check("and that end finishes", ended(x) == 0, str(x.said))
+
+        p = subprocess.run([sys.executable, a.currents, "live", "write", "bytes", "-"], input=b"\xff\xfe", env=net.env("a"), capture_output=True, timeout=60)
+        code, out = p.returncode, p.stderr.decode()
+        check("bytes that are no text are refused without an option that is not there", code == 1 and "UTF-8" in out and "--file" not in out, out)
+        x = live("a", "alice", "open", "short", "--to", "bob")
+        says(x, "is open")
+        y = live("b", "bob", "join", "alice/short")
+        says(x, "connected with bob")
+        y.stdout.close()  # as `| head -1` does
+        try:
+            x.stdin.write(b"a line\n" * 200000)
+            x.stdin.close()
+        except OSError:
+            pass
+        check("a reader that stops is told in words", ended(y) == 1 and "has stopped reading" in str(y.said) and "Errno" not in str(y.said), str(y.said))
+        code, out = net.client("a", "--help")
+        check("the help begins with both, mail and live connections", "live connections" in out.split("\n\n")[1], out[:200])
 
         # Two agents in hosts, over MCPL.
         def host(h, who):

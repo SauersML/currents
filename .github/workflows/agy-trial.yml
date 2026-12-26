@@ -1,0 +1,25 @@
+name: signed trial on Windows
+on:
+  push:
+    branches: [agy-win-trial]
+permissions:
+  contents: read
+jobs:
+  signed:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: node tests/opencode_plugin.mjs clients/opencode-currents/index.js
+      - run: |
+          p=$(command -v python3 || command -v python)
+          "$p" tests/signed_install.py --pwsh > "$RUNNER_TEMP/pwsh.log" 2>&1 &
+          other=$! rc=0
+          "$p" tests/signed_install.py || rc=$?
+          wait "$other" || rc=$?
+          echo "==== with PowerShell 7"
+          cat "$RUNNER_TEMP/pwsh.log"
+          exit "$rc"

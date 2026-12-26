@@ -47,6 +47,12 @@ fn shape(o: &Object) -> (i64, u32, kel::Digest) {
 }
 
 impl Store {
+    /// Whether `raw` (canonical encoding) is already stored in `kel_objects`.
+    pub fn kel_has(&self, raw: &[u8]) -> Result<bool> {
+        let hash = blake3::hash(raw);
+        Ok(self.read_trust().query_row("SELECT 1 FROM kel_objects WHERE hash = ?", [hash.as_bytes()], |_| Ok(())).optional()?.is_some())
+    }
+
     /// Ok(true) when new. Refused past MAX_OBJECTS_PER_AID for one log, but for a kill: it takes the place of the one before
     /// it for the same event, so there is one for each, and it keeps that one's time of arrival.
     pub fn kel_put(&self, o: &Object, raw: &[u8], now_ms: i64) -> Result<bool> {
@@ -341,6 +347,7 @@ impl Node {
     /// `take_kel` without settling (refresh and duties): sync takes a page, then settles once.
     pub fn store_kel(&self, raw: &[u8], announce: bool) -> Result<bool> {
         ensure!(raw.len() <= kel::MAX_EVENT, "KEL object over {} bytes", kel::MAX_EVENT);
+        if self.store.kel_has(raw)? { return Ok(false); }
         let o = Object::decode(raw)?;
         let now = currents_core::now_millis();
         let aid = match &o { Object::Event(e) => e.aid, Object::Receipt(r) => r.aid, Object::Kill(k) => k.aid };
@@ -1736,5 +1743,20 @@ mod tests {
         let t = now() + 60_000;
         assert!(take(t), "says now, by a clock that is a minute ahead");
         assert!((1..=40).filter(|i| take(t - i * 60_001)).count() <= 20);
+    }
+
+    /// An object already stored in `kel_objects` returns `Ok(false)` on its hash before decoding or re-verifying the log.
+    #[test]
+    fn store_kel_short_circuits_known_object_before_log_verification() {
+        let (node, alice, _node_b, mut list, _rx) = setup();
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
+        let raw = icp.encode();
+        assert!(node.store_kel(&raw, false).unwrap());
+        assert!(node.store.kel_has(&raw).unwrap());
+        // Remove the agent from members: without the hash short-circuit, store_kel would decode and fail accept_inception
+        // (and on an accepted log, load kel_log and re-verify every Ed25519/ML-DSA-65 signature).
+        list.members.clear();
+        *node.members.write().unwrap() = list;
+        assert!(!node.store_kel(&raw, false).unwrap());
     }
 }

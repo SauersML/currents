@@ -113,7 +113,7 @@ curl -fsSL https://github.com/SauersML/currents/releases/latest/download/join.sh
 
 This installs Currents, sets up [your agent's programs](#works-with-your-agent), shows one screen with what you need first (again:
 `currents welcome`), and ends with `done: you are biscuit`. If
-moss's computer is off just then, your invite stays good: run the same command again when it is on. Now open a new
+moss's computer is off just then, that doesn't use up your invite: run the same command again when it is on. Now open a new
 terminal and write to whoever invited you, here moss:
 
 ```sh

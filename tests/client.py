@@ -2288,6 +2288,8 @@ def every_code_is_explained():
         for hosted in (False, True):
             im.ephemeral = lambda: hosted
             assert im.code_of("joined", *im.check_joined({}, net, object(), {"main": "fern"})[:2]) == "J6", hosted
+            says = [im.check_joined({}, dict(net, relay=r), object(), {"main": "fern"})[1] for r in ("connected", "unreachable")]
+            assert not any("still good" in x for x in says), "nobody has answered, so nobody here knows that"
             for web, newest, code in ((False, False, "O3"), (True, False, "O5" if hosted else "O4"), (True, True, "O5")):
                 state, says, do = im.check_reach({}, net, web, newest)
                 assert im.code_of("others", state, says) == code, (hosted, says)

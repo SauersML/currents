@@ -29,7 +29,7 @@ fn a_node_that_is_alone_opens_nothing_to_the_outside() {
     assert!(a.log().contains("this computer only"), "{}", a.log());
     assert!(!a.log().contains("ERROR") && !a.log().contains("WARN"), "{}", a.log());
 
-    // An invite that is not used: the network opens. Once it is revoked, whoever comes with it is still told so for an hour
+    // An invite that is not used: the network opens. Once it is revoked, whoever comes with it is still told so for 15 minutes
     // (`invite::any_awaited` has the end of that; that a network closes is in the next test).
     a.owner("/api/invites", "invite", "dan||ada|0|", json!({ "name": "dan", "from": "ada" }));
     a.until("an open invite opens the network", || a.outside().iter().any(|s| s.starts_with("UDP")));

@@ -3280,6 +3280,17 @@ def listen_port(a):
     return port, addrs
 
 
+def own_address(listen):
+    # The IPv4 address in LISTEN, IP:PORT, if this computer has it itself: behind a router it is the router's.
+    ip = listen.rpartition(":")[0]
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((ip, 0))
+        return ip
+    except OSError:
+        return None
+
+
 def first_run(config, inv, a):
     # A fresh host: node key, trust file (this node only, for the invited names) and config, then start the node.
     folder = os.path.dirname(config)
@@ -3296,6 +3307,10 @@ def first_run(config, inv, a):
            "identities_dir": os.path.join(DIR, "identities")}  # the node signs posts with these keys
     if system_proxy():
         cfg["proxy"] = system_proxy()
+    # Without a relay the others come to the address in --listen or not at all: so the node listens there and nowhere else.
+    only = own_address(a.listen) if a.listen and not inv["relay"] else None
+    if only:
+        cfg["iroh_ip"] = only
     # Whatever is here without a config is of a try that was cut off. The config comes last and whole, so with it all is there;
     # the 0 says that no program was started yet. Owner-only whatever the umask: the node refuses files others can write.
     set_aside(config)
@@ -3445,6 +3460,23 @@ def invited_names(names, exact):
     return ",".join(n.strip()[:-1] if n.strip().endswith(".") else n.strip() for n in names.split(","))
 
 
+def relays_of(cfg, trust):
+    # The relays a node uses: those in its config CFG and those in its trust file TRUST.
+    with open(trust, encoding="utf-8") as f:
+        return list(cfg.get("relay") or []) + list(json.load(f).get("relays") or [])
+
+
+def said_of_reach(config):
+    # For who invites from a node that listens on this computer alone.
+    try:
+        _, cfg, _, trust = node_config(config)
+        alone = ipaddress.ip_address(cfg.get("iroh_ip") or "0.0.0.0").is_loopback and not relays_of(cfg, trust)
+    except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    return ("currents: Nobody on another computer can use this invite: your node listens at %s alone, which is this computer, and uses no "
+            "relay. How to change that: https://github.com/SauersML/currents/blob/main/docs/node.md#one-computer-alone\n" % cfg["iroh_ip"]) if alone else ""
+
+
 def said_of_sessions(out):
     # Whom an invite lets in beside the names it is for.
     alone = out.get("alone") or []
@@ -3533,6 +3565,7 @@ def cmd_invite(a):
     if out.get("full") is False:  # an invited node fetches its mail at each sync
         sys.stderr.write("currents: their computer gets only the mail between %s and the agents here (--full: everything). "
                          "It can take half a minute to arrive\n" % a.name)
+    sys.stderr.write(said_of_reach(a.config))
 
 
 def invited_into(ident, a):
@@ -3633,7 +3666,8 @@ def invite_each(a):
     if a.full and len(left) < len(names):
         sys.stderr.write(FULL_TRUST % "NAME")
     sys.stderr.write("currents: whoever uses a line first has that name, so send each person only their own row. Leave this computer "
-                     "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n")
+                     "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n"
+                     + said_of_reach(a.config))
     if left:
         raise Fail("%d of %d names left out, for the reasons above" % (len(left), len(names)))
 
@@ -4306,7 +4340,19 @@ def ask_github():
         return None, None, True
 
 
-def check_program(newest, running):
+def may_ask():
+    # Whether `check` asks GitHub: not where this computer's network uses no relay, so that nothing leaves it unless somebody says so.
+    try:
+        _, cfg, _, trust = node_config(None)
+        return bool(relays_of(cfg, trust))
+    except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+
+
+NOT_ASKED = "%s: this network uses no relay, so nothing outside is asked. To ask GitHub all the same"
+
+
+def check_program(newest, running, asked=True):
     ours = version_of(VERSION)
     try:
         there = version_of(_quiet(node_exe(None), "--version").stdout)
@@ -4320,6 +4366,8 @@ def check_program(newest, running):
         return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if by_installer() else INSTALL
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)), "currents restart"
+    if not asked:
+        return "unknown", NOT_ASKED % (version_text(ours) + "; whether that is the newest can't be seen"), "currents check --web"
     if not newest:
         return "unknown", "%s; whether that is the newest can't be seen from here" % version_text(ours), None
     return "good", "%s, the newest" % version_text(ours), None
@@ -4434,7 +4482,9 @@ def check_reach(info, net, web, newest=True):
     return "note" if net["invited"] else "wrong", says, "currents check"
 
 
-def check_clock(ahead):
+def check_clock(ahead, asked=True):
+    if not asked:
+        return "unknown", NOT_ASKED % "there is nothing to compare it with", "currents check --web"
     if ahead is None:
         return "unknown", "there is nothing to compare it with from here", None
     if abs(ahead) < 120:
@@ -4548,7 +4598,8 @@ def cmd_check(a):
             rows[what] = ask()
         except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
             rows[what] = ("unknown", "this could not be looked at", None)
-    asking = threading.Thread(target=lambda: web.__setitem__(0, ask_github()), daemon=True)
+    ask = a.web or may_ask()
+    asking = threading.Thread(target=lambda: web.__setitem__(0, ask_github()) if ask else None, daemon=True)
     asking.start()
     rows["node"], info = check_node()
     try:
@@ -4575,11 +4626,11 @@ def cmd_check(a):
                 pass
     asking.join(25)
     newest, ahead, reached = web[0]
-    row("program", lambda: check_program(newest, version_of((info or {}).get("build"))))
+    row("program", lambda: check_program(newest, version_of((info or {}).get("build")), ask))
     off = "unknown", "can't be seen until the node works", None
     row("joined", lambda: off if closed else check_joined(info, net, ident, book))
     row("others", lambda: off if closed else check_reach(info, net, reached, bool(newest)))
-    row("clock", lambda: check_clock(ahead))
+    row("clock", lambda: check_clock(ahead, ask))
     row("disk", check_disk)
     row("waking", lambda: check_waking(book, key))
     row("waiting", lambda: off if closed or not ident else check_waiting(ident))
@@ -11983,6 +12034,7 @@ def main():
     p = sub.add_parser("check", help="something doesn't work? a line for each thing: good, or what is wrong and the command that helps. "
                                      "Changes nothing, and is safe to pass on")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--web", action="store_true", help="ask GitHub for the newest version and the time also where no relay is used")
     p.set_defaults(fn=cmd_check)
     p = sub.add_parser("exchange", description="Exchange signed key records and recent one-to-one sealed text letters with a trusted peer. "
                                                "Both computers need the updated node and client. Files show names and public keys.")

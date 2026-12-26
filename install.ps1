@@ -985,7 +985,8 @@ try {
     if ((Wait-Beside $help) -ne 0) { Die "the installed currents client does not run" }
 
     Write-Host ""
-    $nodes = @(Get-Process -Name currents-node, islandmail-node -ErrorAction SilentlyContinue)
+    # Those that run from this folder: another installation's nodes don't change with this one.
+    $nodes = @(Get-Process -Name currents-node, islandmail-node -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Split-Path -Parent $_.Path) -eq $BinDir })
     if ($nodes.Count -gt 0) {
         # An upgrade: a running node goes on with the program it was started with. A command is printed only for the
         # only node, by its process number, so that it never stops one it does not start again.

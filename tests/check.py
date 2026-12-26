@@ -150,8 +150,8 @@ def main():
 
     def look(host, *args, **more):
         before = files(host)
-        rc, out = cl(host, "check", *args, **more)
-        rc2, js = cl(host, "check", "--json", *args, **more)
+        rc, out = cl(host, "check", "--web", *args, **more)
+        rc2, js = cl(host, "check", "--web", "--json", *args, **more)
         printed.extend([out, js])
         rows = {r["what"]: r for r in json.loads(js)["checks"]}
         wrong = [w for w, r in rows.items() if r["state"] == "wrong"]
@@ -368,7 +368,7 @@ def main():
             by_hand = pid("a")
             rc, out = cl("a", "restart", **under)
             check("with a service, the service runs it, and the one started by hand is gone", rc == 0 and im.proc_start(service())
-                  and not im.proc_start(by_hand) and pid("a") == by_hand, out)
+                  and not im.proc_start(by_hand) and pid("a") == service() != by_hand, out)
             first = service()
             rc, out = cl("a", "restart", **under)
             check("again: the service alone is asked", rc == 0 and service() != first and im.proc_start(service()) and not im.proc_start(first), out)

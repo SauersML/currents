@@ -148,7 +148,7 @@ def main():
         rc, out = cl("update")
         check("again: the newest", rc == 0 and out == "%s is installed, the newest" % new, out)
         GitHub.newest = "99.0.0"
-        rc, out = cl("check")
+        rc, out = cl("check", "--web")
         check("check names the update", "99.0.0 is out: currents update" in out, out)
         GitHub.newest = new
 

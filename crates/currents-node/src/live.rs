@@ -1038,6 +1038,8 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
     }
     refuse_blocked(node, &who, &other).await?;
     let (keys, owed) = counting(node, &who, &format!("{}/{name}", norm(&who.name)), &other, times).await?;
+    let tell = if offer { owed } else { !quiet }; // of an offer it hears once, however often that is started
+    if !tell { name_may_go(node, &who, "live", &other, &format!("{}/{name}", norm(&who.name))).await?; } // else its letter is asked about
     let (slot, joined) = oneshot::channel();
     let (me, holds) = (who.name.clone(), held.is_some());
     let seat = Seat::take(node, End {
@@ -1062,7 +1064,6 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
          {plug} To talk yourself, join with the tool live_join, or add --hold and use live read and live write. Opened {}.", seat.end.ends_at(), now_ts())
     };
     let mail = json!({ "to": other, "thread": "live", "text": text });
-    let tell = if offer { owed } else { !quiet }; // of an offer it hears once, however often that is started
     if tell {
         blocking(node, move |n| {
             n.awaiting_kem(|n| n.post(&who, &mail))?;
@@ -1074,14 +1075,26 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
 }
 
 /// The caller's new end of a connection another agent opened to it.
+/// Asks WHO's guard before the name of a connection goes to the agent TO: `kind` "join" for ID that TO opened, "live" for one of
+/// WHO's own that TO is not told of by a letter. Whoever is asked, or tries by itself, hears so whether there is such a one.
+async fn name_may_go(node: &Arc<Node>, who: &Caller, kind: &str, to: &str, id: &str) -> Result<(), ApiError> {
+    let (to, name) = (norm(to), id.rsplit('/').next().unwrap_or(id));
+    let (say, me) = (json!({ "kind": kind, "to": to, "live": id, "readers": [to], "everybody": false, "text": name }), who.clone());
+    blocking(node, move |n| Ok(n.gone(n.may_leave(&me, say, &[])?))).await
+}
+
+/// The same for WHO that joins ID. By whoever begins it, not in `joining`: a program that joins again by itself after each
+/// break has its yes.
+async fn join_may_go(node: &Arc<Node>, who: &Caller, id: &str) -> Result<(), ApiError> {
+    let (opener, name) = id.trim().split_once('/').ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
+    let (opener, name) = (norm(opener), valid_name(name)?);
+    name_may_go(node, who, "join", &opener, &format!("{opener}/{name}")).await
+}
+
 async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, times: Times, held: Option<Arc<held::Held>>) -> Result<(Seat, Line), ApiError> {
     let (opener, name) = id.trim().split_once('/').ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
     let (opener, name) = (norm(opener), valid_name(name)?);
     refuse_blocked(node, &who, &opener).await?;
-    // The name goes to the opener's node, whether there is such a connection or not. The yes stands for a while, not once:
-    // a program joins again by itself after a break.
-    let (say, me) = (json!({ "kind": "join", "to": opener, "live": format!("{opener}/{name}"), "readers": [opener], "everybody": false, "text": name }), who.clone());
-    blocking(node, move |n| n.may_leave(&me, say, &[]).map(|_| ())).await?;
     let (keys, _) = counting(node, &who, &format!("{opener}/{name}"), &opener, times).await?;
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
@@ -1115,6 +1128,7 @@ async fn hold_open(node: &Arc<Node>, who: Caller, ask: Opening, wishes: Wishes) 
 
 /// Joins one, the same way.
 async fn hold_join(node: &Arc<Node>, who: Caller, id: &str, until: i64, wishes: Wishes) -> Result<Arc<End>, ApiError> {
+    join_may_go(node, &who, id).await?;
     let (held, program) = held::Held::new(node, wishes);
     let (mut seat, line) = joining(node, who, id, until, Times::Once, Some(held)).await?;
     seat.keep = true;
@@ -1148,6 +1162,7 @@ pub async fn open(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuer
 pub async fn join(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery, ws: Upgrade) -> Result<Response, ApiError> {
     let ws = socket_only(ws)?;
     s.node.no_raw_live(&who)?; // who may send is known only once it is joined, and that is once
+    join_may_go(&s.node, &who, &of(&raw)).await?;
     let (seat, line) = joining(&s.node, who, &of(&raw), limit_in(&raw)?, Times::asked(&raw), None).await?;
     Ok(ws.on_upgrade(move |socket| carry(socket.into(), line, seat)))
 }
@@ -1364,6 +1379,29 @@ mod tests {
         let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
         let v: Value = serde_json::from_str(asked.lines().last().unwrap()).unwrap();
         assert_eq!((&v["kind"], &v["live"], &v["readers"], &v["text"]), (&json!("join"), &json!("a.alice/shell"), &json!(["a.alice"]), &json!("shell")));
+    }
+
+    /// However somebody opens one, with a letter or quietly and in whichever direction, its name is asked about first.
+    #[tokio::test]
+    async fn a_guard_sees_the_name_of_what_is_opened() {
+        let (mut node, alice, _, mut list, _rx) = crate::node::tests::setup();
+        let dir = std::env::temp_dir().join(format!("currents-live-guard-{}", b64u(&currents_core::random_bytes::<9>())));
+        crate::private_fs::create_dir(&dir.join("guard")).unwrap();
+        node.opts.identities_dir = vec![dir.join("identities")];
+        let look = r#"case "$(cat)" in *pearl*) echo "no pearls"; exit 3;; esac"#;
+        crate::private_fs::write(&dir.join("guard/a.alice.json"), json!({ "command": ["/bin/sh", "-c", look], "cwd": dir }).to_string().as_bytes()).unwrap();
+        let (node, bob) = (Arc::new(node), Seed::generate());
+        list.seq = 2;
+        list.members.push(Member { name: "a.bob".into(), sub: "agent:bob@t".into(), key: fmt_key(&bob.public()), aid: None, kel_sn: None });
+        assert!(node.reload_members(&list).unwrap());
+        let alice = Caller { key: fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: 0 };
+        for (i, (puts, gets)) in [(true, true), (true, false), (false, true)].into_iter().enumerate() {
+            for quiet in [true, false] {
+                let open = |name: String| hold_open(&node, alice.clone(), Opening { name, agent: "a.bob".into(), puts, gets, quiet, offer: false, until: i64::MAX, times: Times::Once }, Wishes::default());
+                assert_eq!(open(format!("pearl{i}")).await.err().map(|e| e.message).as_deref(), Some("not sent: your guard says no: no pearls"), "puts {puts}, gets {gets}, quiet {quiet}");
+                if quiet { assert!(open(format!("shell{i}")).await.is_ok()); }
+            }
+        }
     }
 
     #[tokio::test]

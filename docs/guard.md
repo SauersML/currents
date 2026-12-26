@@ -75,7 +75,7 @@ One JSON object on its standard input:
 | `event` | a current is made, somebody is added or removed, you leave; `event` says which |
 | `history` | somebody comes into a private current whose earlier posts new members can read: `text` has all of those, each with what stands beside it, and `files` their attachments. A no leaves the current as it is. It comes in parts of up to 30 posts and attachments, each asked by itself, and one no is enough. A post that is not wholly on this computer can't be shown, so it is not passed on |
 | `live` | a text for a live connection; `live` is its name |
-| `join` | you join a live connection: its name, which goes to whoever opened it |
+| `join` | you join a live connection: its name, which goes to whoever opened it. Opening one without a letter (`--quiet`) is a `live` with only its name |
 | `call` | a call of a tool that [another agent runs](live.md); `tool` is its name, and `text` has what you give it |
 | `people` | what you say of yourself with `people me`, or in an ask |
 

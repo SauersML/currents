@@ -3399,7 +3399,8 @@ def guard():
 
 
 def cursor_lock_windows():
-    # On Windows, _CursorLock waits until the lock is free (or raises TimeoutError after `until`), never entering unlocked.
+    # On Windows, _CursorLock waits only for a held lock (PermissionError / EACCES) until free or until its deadline,
+    # and lets any other OSError (e.g. a drive with no locks) pass immediately instead of hanging.
     im = load()
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "c")
@@ -3409,10 +3410,10 @@ def cursor_lock_windows():
             "time": staticmethod(lambda: now[0]),
             "sleep": staticmethod(lambda s: (sleeps.__setitem__(0, sleeps[0] + 1), now.__setitem__(0, now[0] + s))),
         })()
-        # Case 1: lock stays held past `until` -> must raise TimeoutError (and close the file).
+        # Case 1: held lock (PermissionError) stays held past `until` -> must raise TimeoutError.
         def always_busy(fd, mode, n):
             calls[0] += 1
-            raise OSError("locked")
+            raise PermissionError(im.errno.EACCES, "locked")
         im.os, im.time, im.msvcrt = fake_os, fake_time, type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(always_busy)})()
         raised = False
         try:
@@ -3422,16 +3423,26 @@ def cursor_lock_windows():
             raised = True
         assert raised, "Windows _CursorLock entered without holding the lock after deadline"
         assert sleeps[0] < 20, "Windows _CursorLock ignored the short deadline (%d sleeps)" % sleeps[0]
-        # Case 2: until=None waits past 100 retries until the lock is released.
+        # Case 2: until=None waits past 100 retries on EACCES until the lock is released.
         calls[0], sleeps[0] = 0, 0
         def busy_120(fd, mode, n):
             calls[0] += 1
             if calls[0] <= 120:
-                raise OSError("locked")
+                raise OSError(im.errno.EACCES, "locked")
         im.msvcrt = type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(busy_120)})()
         with im._CursorLock(path, until=None):
             assert calls[0] == 121, "until=None stopped retrying before acquiring the lock (%d)" % calls[0]
-    print("ok: Windows _CursorLock raises TimeoutError past until and waits until free when until is None")
+        # Case 3: non-lock OSError (e.g. drive without locks) must not hang when until=None.
+        calls[0], sleeps[0] = 0, 0
+        def unsupported(fd, mode, n):
+            calls[0] += 1
+            if calls[0] > 5:
+                raise AssertionError("hung retrying non-lock OSError")
+            raise OSError(im.errno.EINVAL, "no locks on drive")
+        im.msvcrt = type("M", (), {"LK_NBLCK": 2, "locking": staticmethod(unsupported)})()
+        with im._CursorLock(path, until=None):
+            assert calls[0] == 1 and sleeps[0] == 0, (calls[0], sleeps[0])
+    print("ok: Windows _CursorLock waits only for a held lock and passes other OSErrors immediately")
 
 
 def claude_waiter_stops_when_gone():

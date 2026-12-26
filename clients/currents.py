@@ -6661,7 +6661,9 @@ class _CursorLock:
                         self.f.seek(0)
                         msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
                         break
-                    except OSError:
+                    except OSError as e:
+                        if not isinstance(e, PermissionError) and e.errno != errno.EACCES:
+                            raise
                         if self.until is not None and time.time() >= self.until:
                             self.f.close()
                             raise TimeoutError("%s is held by another program" % self.path) from None

@@ -185,7 +185,8 @@ def main():
             check("start %s where a node runs: refused, and says how to invite" % name,
                   rc == 1 and "already has a node" in out and "It is running" in out and "currents invite" in out, out)
         stop("a")
-        says = "It may be restarting; if it stays away, start it with: currents-node run " + path("a", "node", "config.json")
+        says = "It may be restarting; if it stays away, start it with: " + (
+            "currents restart" if os.name == "nt" else "currents-node run " + path("a", "node", "config.json"))
         check("any command says how to start a node that is not running", wait_for(lambda: says in cl("a", "who")[1])[0])
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         took = []  # whoever waits for a node does so for 15 s: one try that is shorter didn't, however slow the machine is

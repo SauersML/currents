@@ -148,8 +148,8 @@ def main():
 
     def look(host, *args, **more):
         before = files(host)
-        rc, out = cl(host, "check", *args, **more)
-        rc2, js = cl(host, "check", "--json", *args, **more)
+        rc, out = cl(host, "check", "--web", *args, **more)
+        rc2, js = cl(host, "check", "--web", "--json", *args, **more)
         printed.extend([out, js])
         rows = {r["what"]: r for r in json.loads(js)["checks"]}
         wrong = [w for w, r in rows.items() if r["state"] == "wrong"]

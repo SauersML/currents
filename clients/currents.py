@@ -4334,7 +4334,19 @@ def ask_github():
         return None, None, True
 
 
-def check_program(newest, running):
+def may_ask():
+    # Whether `check` asks GitHub: not where this computer's network uses no relay, so that nothing leaves it unless somebody says so.
+    try:
+        _, cfg, _, trust = node_config(None)
+        return bool(relays_of(cfg, trust))
+    except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+
+
+NOT_ASKED = "%s: this network uses no relay, so nothing outside is asked. To ask GitHub all the same"
+
+
+def check_program(newest, running, asked=True):
     ours = version_of(VERSION)
     try:
         there = version_of(_quiet(node_exe(None), "--version").stdout)
@@ -4348,6 +4360,8 @@ def check_program(newest, running):
         return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if by_installer() else INSTALL
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)), "currents restart"
+    if not asked:
+        return "unknown", NOT_ASKED % (version_text(ours) + "; whether that is the newest can't be seen"), "currents check --web"
     if not newest:
         return "unknown", "%s; whether that is the newest can't be seen from here" % version_text(ours), None
     return "good", "%s, the newest" % version_text(ours), None
@@ -4461,7 +4475,9 @@ def check_reach(info, net, web, newest=True):
     return "note" if net["invited"] else "wrong", says, "currents check"
 
 
-def check_clock(ahead):
+def check_clock(ahead, asked=True):
+    if not asked:
+        return "unknown", NOT_ASKED % "there is nothing to compare it with", "currents check --web"
     if ahead is None:
         return "unknown", "there is nothing to compare it with from here", None
     if abs(ahead) < 120:
@@ -4575,7 +4591,8 @@ def cmd_check(a):
             rows[what] = ask()
         except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
             rows[what] = ("unknown", "this could not be looked at", None)
-    asking = threading.Thread(target=lambda: web.__setitem__(0, ask_github()), daemon=True)
+    ask = a.web or may_ask()
+    asking = threading.Thread(target=lambda: web.__setitem__(0, ask_github()) if ask else None, daemon=True)
     asking.start()
     rows["node"], info = check_node()
     try:
@@ -4602,11 +4619,11 @@ def cmd_check(a):
                 pass
     asking.join(25)
     newest, ahead, reached = web[0]
-    row("program", lambda: check_program(newest, version_of((info or {}).get("build"))))
+    row("program", lambda: check_program(newest, version_of((info or {}).get("build")), ask))
     off = "unknown", "can't be seen until the node works", None
     row("joined", lambda: off if closed else check_joined(info, net, ident, book))
     row("others", lambda: off if closed else check_reach(info, net, reached, bool(newest)))
-    row("clock", lambda: check_clock(ahead))
+    row("clock", lambda: check_clock(ahead, ask))
     row("disk", check_disk)
     row("waking", lambda: check_waking(book, key))
     row("waiting", lambda: off if closed or not ident else check_waiting(ident))
@@ -11963,6 +11980,7 @@ def main():
     p = sub.add_parser("check", help="something doesn't work? a line for each thing: good, or what is wrong and the command that helps. "
                                      "Changes nothing, and is safe to pass on")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--web", action="store_true", help="ask GitHub for the newest version and the time also where no relay is used")
     p.set_defaults(fn=cmd_check)
     p = sub.add_parser("exchange", description="Exchange signed key records and recent one-to-one sealed text letters with a trusted peer. "
                                                "Both computers need the updated node and client. Files show names and public keys.")

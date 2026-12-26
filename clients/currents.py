@@ -406,6 +406,9 @@ def _load_identity(name, create=True):
     same = next((h for h in have if name and _addr(h) == _addr(name)), None)
     if same:
         return _read_identity(same)
+    if moving():  # its folder may be on its way: nothing is made anew beside it
+        let_it_move()
+        return _load_identity(name, create)
     if not create:
         raise Fail("no identity named %s in %s.%s" % (name, folder, did_you_mean(name or "", have)))
     new = [p for p in (known_nodes_path(), folder, DIR) if not os.path.lexists(p)]
@@ -1683,12 +1686,14 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
     except urllib.error.HTTPError as e:
         raise http_error(e)
     except HTTPException as e:
-        raise Fail("incomplete HTTP response") from e
+        raise (Cut(CUT) if moving() else Fail("incomplete HTTP response")) from e
     except urllib.error.URLError as e:
         # The node may be restarting, and another process may take its port meanwhile: prove it again next time.
         _node_info.clear()
         at = urllib.parse.urlsplit(url).netloc
         refused = isinstance(e.reason, ConnectionRefusedError)
+        if moving():
+            raise (Refused(MOVING) if refused else Cut(CUT)) from None
         raise (Refused if refused else Fail)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
     except (TimeoutError, socket.timeout) as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
@@ -1699,18 +1704,67 @@ class Refused(Fail):
     """Nothing listens at the node's address, so nothing of the request went out."""
 
 
+class Cut(Fail):
+    """The node went away for the move while it was asked."""
+
+
+# While `currents restart` brings an installation over to the new name, the node is away for some seconds, or for minutes where a new
+# version first works through a large store. What is asked meanwhile waits, and is told this if that takes long.
+MOVING = "not done: Currents is moving to its new name on this computer. Nothing was sent, and nothing is lost. Try again in a moment"
+CUT = ("Currents is moving to its new name on this computer, and the answer to this was cut off, so it may be done or not. Before you do it "
+       "again, look in a moment: currents sent")
+MOVE_WAIT = 0  # seconds; main sets it
+_mover = False  # this very program does the move
+
+
+def moving():
+    # Whether a move is at work now: its journal is there, and somebody holds its lock. After a kill nobody does.
+    if _mover or not os.path.exists(moving_path()) or os.path.realpath(DIR) not in map(os.path.realpath, old_and_new()):
+        return False
+    try:
+        with open(moving_path() + ".lock", "a+" if os.name == "nt" else "r") as f:
+            if os.name == "nt":
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def let_it_move():
+    # Waits for the end of a move, so that no command sees a folder on its way or makes a second one.
+    until = time.monotonic() + MOVE_WAIT
+    while moving():
+        if time.monotonic() >= until:
+            raise Fail(MOVING)
+        time.sleep(0.25)
+
+
 REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for: systemd starts a node again after 10
 
 
-def when_back(ask):
+def when_back(ask, twice=False):
     # What ASK gets from the node. A node this computer has had before may be restarting: while its address refuses, ASK
     # runs again, for REFUSED_WAIT seconds. Only then: a request that went out is never sent twice. A node that is off,
     # as far as can be told at the first refusal, is not waited for; one that ends after that is restarting.
+    # A move is waited for as long as it works, MOVE_WAIT seconds at most. TWICE: asking again does nothing a second time.
     until, may = time.monotonic() + REFUSED_WAIT, None
     while True:
         try:
             return ask()
-        except Refused:
+        except (Refused, Cut) as e:
+            if str(e) in (MOVING, CUT) and (twice or isinstance(e, Refused)):
+                let_it_move()
+                until, may = time.monotonic() + max(REFUSED_WAIT, 1), True
+                continue
+            if isinstance(e, Cut) and not twice:
+                raise
             if may is None:
                 may = REFUSED_WAIT > 0 and MAIL in known_nodes() and own_may_return()
             if not may or time.monotonic() >= until:
@@ -1879,7 +1933,7 @@ def node_info():
         plain = url.scheme == "http"  # an HTTPS server is known by its certificate, and may be at another address than its node
         nonce = proof_nonce(("127.0.0.1" if url.hostname == "localhost" else url.hostname, url.port or 80) if plain else None)
         try:
-            info = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce))
+            info = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce), True)
         except Fail as e:
             if plain and str(e).startswith("403 "):
                 raise not_its_address() from None
@@ -1962,7 +2016,7 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
         return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
     for attempt in (0, 1):
         try:
-            return when_back(ask)
+            return when_back(ask, method == "GET")
         except Fail as e:
             try:
                 again = not attempt and certify_missing(ident, e)
@@ -3948,7 +4002,8 @@ def moving_path():
 @contextlib.contextmanager
 def moving_lock():
     # One at a time. The file is beside the folder, as Windows moves no folder in which a file is open.
-    path = moving_path() + ".lock"
+    global _mover
+    path, until = moving_path() + ".lock", time.monotonic() + 2
     while True:
         f = open(path, "a+")
         try:
@@ -3959,6 +4014,9 @@ def moving_lock():
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             f.close()
+            if time.monotonic() < until:  # `moving` holds it for an instant, to look
+                time.sleep(0.05)
+                continue
             raise Fail("another `currents restart` is at work; wait until it has ended") from None
         try:
             if os.name == "nt" or os.stat(path).st_ino == os.fstat(f.fileno()).st_ino:
@@ -3966,9 +4024,11 @@ def moving_lock():
         except FileNotFoundError:
             pass
         f.close()  # the one before took its file away with it
+    _mover = True
     try:
         yield
     finally:
+        _mover = False
         if os.name != "nt":
             os.unlink(path)
         f.close()
@@ -11731,7 +11791,7 @@ def help_text():
 
 
 def main():
-    global MAIL, _take, REFUSED_WAIT
+    global MAIL, _take, REFUSED_WAIT, MOVE_WAIT
     # Pipes are UTF-8 everywhere (the views of currents use · and ↳; Pi's tools pipe text in); a Windows pipe would
     # otherwise be cp1252 and fail.
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -12229,7 +12289,10 @@ def main():
     _take = a.take
     # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.
     REFUSED_WAIT = 0 if a.cmd in ("notify", "mcp", "mcpl", "check", "restart", "update", "forget") else 15
+    MOVE_WAIT = 0 if a.cmd == "notify" else 20 if a.cmd == "mcp" else 120
     try:
+        if a.cmd not in ("notify", "check", "restart", "update", "forget"):
+            let_it_move()
         MAIL = checked_node_url(MAIL)
         own_node()
         mail_command(a)

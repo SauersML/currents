@@ -16,6 +16,10 @@ that does, what goes on by the old name, and what keeps it for good.
   OpenCode. What you wrote there yourself stays, also which tools you allowed. Sessions that are open go on. If one of the
   programs can't be changed, a line says so, and the rest is done all the same.
 
+While the node is away, a command or a mail tool of the new version waits for it. If that takes longer than two minutes (a mail tool: 20
+seconds), it says that Currents is moving, that nothing was sent, and to try again in a moment. A program of an older version says that
+the node may be restarting.
+
 Then the node starts, and `currents restart` looks whether the same node answers. If anything fails before that, everything
 is put back and the node runs as before. If the computer goes off halfway, the next `currents restart` finishes it or
 puts it back.

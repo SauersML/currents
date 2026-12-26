@@ -2,7 +2,7 @@
 """An installation from when Currents was called islandmail, brought over by `currents restart`: pretend homes as v0.4.4, v0.5.0 and
 v0.5.8 left them, with mail in the store and the node started by launchd (macOS), systemd or cron (Linux), or by hand. Killed at every
 step and run again, twice in a row, with a full disk, with a node that hangs, with its mail held by somebody else, with the start
-refused, and set up by hand (own service file, a link for the folder, CURRENTS_DIR, two folders). After each all mail is there, the
+refused, with letters sent while the node is away, and set up by hand (own service file, a link for the folder, CURRENTS_DIR, two folders). After each all mail is there, the
 key is the same, the old paths lead to the new folder, and exactly one node runs.
 
 launchctl, systemctl, crontab and claude are stand-ins on PATH: the system's own would act on the real user's home.
@@ -20,8 +20,10 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
+from names import Tools
 from two_nodes import check, free_port, report, suite_args, wait_for
 
 WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
@@ -152,6 +154,37 @@ def broken(*a, **k):
     if calls[0] == n: raise OSError(errno.ENOSPC, "No space left on device")
     return real(*a, **k)
 setattr(im, what, broken)
+im.main()
+'''
+
+# A `restart` that stands still at the step STEP until the file GO is there; with FAILS the start after it goes wrong once.
+SLOW = r'''
+import importlib.util, os, sys, time
+s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
+step, go, fails = sys.argv[2:5]
+del sys.argv[1:5]
+real, start = im.move_step, im.start_moved
+def slow(name):
+    real(name)
+    if name == step:
+        open(go + ".there", "w").close()
+        while not os.path.exists(go): time.sleep(0.05)
+def fail(m, exe, back=False):
+    if not back: raise im.Fail("the kettle fell over")
+    return start(m, exe, back)
+im.move_step = slow
+if fails == "fails": im.start_moved = fail
+im.main()
+'''
+HURRIED = r'''
+import importlib.util, sys
+s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
+del sys.argv[1]
+wait = im.let_it_move
+def hurried():
+    im.MOVE_WAIT = 1
+    wait()
+im.let_it_move = hurried
 im.main()
 '''
 
@@ -587,6 +620,45 @@ def other_ways(h):
     check("two folders: restart starts the new one and leaves the other", sorted(os.listdir(h.old)) == was and not os.path.islink(h.old) and len(h.running()) == 1, out)
 
 
+def letters_meanwhile(h):
+    # What programs send while the node is away arrives once, or they are told to try again: also where the move is undone.
+    for i, (step, ends) in enumerate((("stopped", ""), ("config", ""), ("renamed", ""), ("stopped", "fails"))):
+        what = "letters sent when %s%s" % (step, " and the move goes wrong" if ends else "")
+        if step == "renamed" and not WINDOWS:
+            continue  # a step that only Windows has: elsewhere the folder gets its new name in one
+        h.fresh()
+        tools = Tools(h.a.currents, dict(h.env, CURRENTS_AS="moss"), h.work, args=("--as", "moss"))
+        ok, said = tools.call("send", to="moss.tea", text="before %d" % i)
+        check("%s: the mail tools work before it" % what, ok, said)
+        go = os.path.join(h.state, "go-%d" % i)
+        kw = dict(env=h.env, cwd=h.work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        move = subprocess.Popen([sys.executable, "-c", SLOW, h.a.currents, step, go, ends or "works", "restart"], **kw)
+        there = wait_for(lambda: os.path.exists(go + ".there") or move.poll() is not None, timeout=90)[0]
+        check("%s: the node is away" % what, there and move.poll() is None and not h.running(), h.running())
+        send = ("--take", "--as", "moss", "send", "--to", "moss.tea")
+        command = subprocess.Popen([sys.executable, h.a.currents, *send, "by command %d" % i], **kw)
+        answer = []
+        tool = threading.Thread(target=lambda: answer.append(tools.call("send", to="moss.tea", text="by tool %d" % i)))
+        tool.start()
+        p = subprocess.run([sys.executable, "-c", HURRIED, h.a.currents, *send, "in a hurry %d" % i], timeout=60, **kw)
+        check("%s: who can't wait is told to try again" % what, p.returncode == 1 and "Nothing was sent, and nothing is lost. Try again in a moment" in p.stdout
+              and "cannot reach" not in p.stdout, p.stdout)
+        check("%s: the others wait" % what, command.poll() is None and not answer, answer)
+        open(go, "w").close()
+        out = move.communicate(timeout=300)[0]
+        check("%s: the restart ends well" % what, move.returncode == 0 and (("Everything is as it was" in out) if ends else "under Currents" in out), out[-500:])
+        out = command.communicate(timeout=120)[0]
+        check("%s: the command has sent its letter" % what, command.returncode == 0, out[-500:])
+        tool.join(120)
+        check("%s: the mail tool too" % what, answer and answer[0][0], answer)
+        tools.end()
+        rc, out = h.cl("--as", "moss.tea", "read", "--latest", "50", "--json")
+        texts = [m["text"] for m in json.loads(out)] if rc == 0 else []
+        check("%s: each is there once" % what, all(texts.count(t % i) == 1 for t in ("before %d", "by command %d", "by tool %d")) and "in a hurry %d" % i not in texts,
+              texts or out[-500:])
+        h.whole("%s: and all the rest" % what, folder=h.old if ends else None)
+
+
 def two_at_once(h):
     h.fresh()
     ps = [subprocess.Popen([sys.executable, h.a.currents, "restart"], env=h.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True) for _ in range(3)]
@@ -622,6 +694,7 @@ def main():
         if h.by in ("launchd", "systemd"):
             own_service(h)
         other_ways(h)
+        letters_meanwhile(h)
         two_at_once(h)
     finally:
         for h in homes:

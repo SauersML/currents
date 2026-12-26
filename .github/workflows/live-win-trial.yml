@@ -1,0 +1,30 @@
+name: live-win-trial
+on:
+  push:
+    branches: [live-win-trial]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The node of the last release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.5.8 -R "$GITHUB_REPOSITORY" -p '*windows*' -D dl; ls -la dl; mkdir n; cp dl/currents-node*windows*.exe n/currents-node.exe; n/currents-node.exe --version
+          python -m venv v; v/Scripts/python -m pip -q install -r clients/requirements.txt
+      - name: By hand
+        shell: bash
+        env: {PYTHONUTF8: "1"}
+        run: v/Scripts/python walk_live.py n/currents-node.exe
+      - name: The live suite
+        if: ${{ !cancelled() }}
+        shell: bash
+        env: {PYTHONUTF8: "1"}
+        run: v/Scripts/python tests/live.py --bin n/currents-node.exe --currents clients/currents.py

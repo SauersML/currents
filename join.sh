@@ -70,7 +70,8 @@ mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
 by_hand() {  # of a step's output: the settings files it couldn't change, what to add to each, and the command that follows
-    awk '/was left as it is/ {on = 1} on {print} !on && done && /^Then run: / {print} {done = 0} on && /^}/ {on = 0; done = 1}'
+    awk '/was left as it is/ {on = 1; done = 0; print; next} /^currents: / {on = 0} on {print} !on && done && /^Then run: / {print}
+         {done = 0} on && /^}/ {on = 0; done = 1}'
 }
 why() {  # its last line, when it failed; with the line before it, when the last one quotes what another computer said
     grep -v '^$' "$LOG" | tail -n 2 | sed -E 's/^currents( install)?: //' | awk '{was = last; last = $0} END {print (last ~ /^> / ? was " " : "") last}'

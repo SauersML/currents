@@ -380,6 +380,11 @@ pub struct Folded<'a> {
 /// again, it counts from then on: it could add the same anew. A Remove without the list, by an older node, takes nothing
 /// back.
 pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
+    fold_until(id, events, None)
+}
+
+/// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
+pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> State {
     if let Some((a, b)) = dm_pair(id) {
         let members = [(a, String::new()), (b, String::new())].into_iter().collect();
         return State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),
@@ -404,6 +409,7 @@ pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
     // By writer, adds that count once it is added again.
     let mut waiting: BTreeMap<String, Vec<&Folded>> = BTreeMap::new();
     for (at, e) in events.iter().enumerate() {
+        if until.is_some_and(|t| e.ts > t) { break }
         let from = norm(e.from);
         let member = s.members.contains_key(&from);
         let may_write = member || s.kind == Kind::Open;
@@ -635,6 +641,9 @@ mod tests {
                               ev("2", "2026-01-01T00:00:02.000Z", "dana", &remove_bob)];
         let s = fold("dana/plan", &mut events);
         assert_eq!(s.members.keys().collect::<Vec<_>>(), ["dana"]);
+        for (until, there) in [("2026-01-01T00:00:00.999Z", false), ("2026-01-01T00:00:01.999Z", true), ("2026-01-01T00:00:02.000Z", false)] {
+            assert_eq!(fold_until("dana/plan", &mut events, Some(until)).is_member("bob"), there, "{until}");
+        }
         // A create by someone other than the id's creator is ignored.
         let mut events = vec![ev("1", "2026-01-01T00:00:01.000Z", "eve", &create)];
         assert!(!fold("dana/plan", &mut events).created);

@@ -872,9 +872,15 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             }
         }
         match list.nodes.iter_mut().find(|n| n.key == inv.node.key) {
-            Some(n) => *n = inv.node.clone(),
+            Some(n) => {
+                let had = std::mem::replace(n, inv.node.clone());
+                // Whom agents here have agreed to write to stays.
+                for them in crate::people::agreed(db, &had.key)? { if had.covers(&them) && !n.covers(&them) { n.names.push(them); } }
+            }
             None => list.nodes.push(inv.node.clone()),
         }
+        // Trusted in full, like any computer whose invite is used.
+        list.scoped.retain(|s| s.key != inv.node.key);
         crate::people::invited(db, list, &inv.node.key, &inv.node.names, &names)?;
         if let Some(h) = &host {
             let others = invited_others(db, &[]).map_err(anyhow::Error::from)?;
@@ -1358,17 +1364,21 @@ pub(crate) mod tests {
         assert_eq!(names(&h), ["hugo"]);
         let contact = joins("iris", false, &|| { a.store.conn().execute("UPDATE join_invites SET exact = NULL WHERE name = 'iris'", []).unwrap(); }).0;
         a.store.conn().execute("INSERT INTO people_nodes (node) VALUES (?)", [fmt_key(&contact.seed.public())]).unwrap();
+        // A name that a contact added on an invited computer is for the one contact as well.
+        let bobs = fmt_key(&b.seed.public());
+        edit_trust(&a, |list, _, _| { list.nodes.iter_mut().find(|n| n.key == bobs).unwrap().names.push("plum".into()); Ok(()) }).unwrap();
+        a.store.conn().execute("INSERT INTO people_added (node, what, entry) VALUES (?, 'name', 'plum')", [&bobs]).unwrap();
 
         let step = |what: &str| {
             let v = widen(&a, &signed(&a, "widen", what, json!({ "do": what }))).unwrap();
             v["guests"].as_array().unwrap().iter().map(|g| format!("{} {}", g["name"].as_str().unwrap(), g["state"].as_str().unwrap())).collect::<Vec<_>>()
         };
-        let said = ["bob already", "erin exact", "fern no", "gus no", "hugo can"];
+        let said = ["bob already", "plum exact", "erin exact", "fern no", "gus no", "hugo can"];
         assert_eq!(step("list"), said);
         assert_eq!(names(&h), ["hugo"], "the list changes nothing");
         assert_eq!(step("allow"), said);
         assert_eq!((names(&h), names(&e), names(&contact)), (vec!["hugo".to_string(), "hugo.".into()], vec!["erin".to_string()], vec!["iris".to_string()]));
-        assert_eq!(step("list")[4], "hugo already");
+        assert_eq!(step("list")[5], "hugo already");
     }
 
     #[test]
@@ -1927,5 +1937,28 @@ pub(crate) mod tests {
         let s2 = make("dave", "");
         assert_eq!(read_invite(&s2, now).unwrap().relay, vec!["n0".to_string(), "https://relay.example.org".into()]);
         println!("invite {} chars with a current, {plain} without; reply {} chars", s.len(), rs.len());
+    }
+
+    /// Joining by the invite of a computer that is known here by a contact: it is trusted like any that invites, and the
+    /// contact stays.
+    #[test]
+    fn joining_where_a_contact_is_leaves_the_contact() {
+        let (a, j) = (node_on([3u8; 32], &["alice"]), node_on([3u8; 32], &["carol"]));
+        let inv = make(&a, "carol.x", "");
+        let key = fmt_key(&a.seed.public());
+        edit_trust(&j, |list, _, db| {
+            list.nodes.push(NodeEntry { name: "bob".into(), key: key.clone(), addrs: vec![], names: vec!["bob".into()] });
+            list.scoped.push(currents_core::ScopedNode { key: key.clone(), share: vec!["carol".into()] });
+            db.execute("INSERT INTO people_nodes (node) VALUES (?)", [&key]).map_err(anyhow::Error::from)?;
+            db.execute("INSERT INTO people_contacts (node, them, me, grp, how, since, mark, seen) VALUES (?, 'bob', 'carol', '', 'yes', 0, '', 0)", [&key]).map_err(anyhow::Error::from)?;
+            Ok(())
+        }).unwrap();
+        join(&j, &inv).unwrap();
+        let list = j.members.read().unwrap().clone();
+        let names = &list.nodes.iter().find(|n| n.key == key).unwrap().names;
+        assert!(names.contains(&"alice".to_string()) && names.contains(&"bob".to_string()), "{names:?}");
+        assert!(!list.is_scoped(&a.seed.public()), "like any computer whose invite was used");
+        let added = crate::people::added(&j.store.read(), &key, "name").unwrap();
+        assert_eq!(added, std::collections::HashSet::from(["bob".to_string()]), "still between the two");
     }
 }

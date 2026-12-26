@@ -1507,9 +1507,12 @@ impl Store {
 
     fn thread_causal_unscreened(&self, thread: &str, viewer: &Caller, q: &Query, text_cap: i64) -> Result<(Vec<Row>, bool)> {
         let db = self.read();
-        let mut graph = db.prepare("SELECT id, env_id, ts, received, reply_to FROM messages WHERE thread IN (?, ?)")?;
+        let name = format!(",{},", norm(&viewer.name));
+        // Only of what the viewer can see: where a message stands, and where a page begins or ends, says nothing of any other.
+        let mut graph = db.prepare(&format!("SELECT id, env_id, ts, received, reply_to FROM messages WHERE thread IN (?, ?) AND {SHOWN_IN} = ? AND {}",
+                                            visible_sql(viewer)))?;
         let mut nodes = Vec::new();
-        let mut records = graph.query([thread, letters_of(thread).unwrap_or(thread)])?;
+        let mut records = graph.query(params![thread, letters_of(thread).unwrap_or(thread), thread, name, viewer.key, viewer.key])?;
         while let Some(r) = records.next()? {
             let ts: String = r.get(2)?;
             let at = currents_core::order::display_ms(currents_core::parse_ts(&ts).unwrap_or(0), r.get(3)?);
@@ -1519,21 +1522,15 @@ impl Store {
             .map(|(_, id, at, reply_to)| currents_core::order::Item { id, at: *at, reply_to: reply_to.as_deref() })
             .collect();
         let mut order = currents_core::order::current_order(&items);
-        let name = format!(",{},", norm(&viewer.name));
-        // A page begins or ends at a message the viewer can see; any other is like one that isn't here.
-        let mut seen = db.prepare(&format!("SELECT 1 FROM messages WHERE id = ? AND {}", visible_sql(viewer)))?;
-        let mut position = |id: i64| -> Result<Option<usize>> {
-            if !seen.exists(params![id, name, viewer.key, viewer.key])? { return Ok(None); }
-            Ok(order.iter().position(|&i| nodes[i].0 == id))
-        };
-        let start = match q.after.filter(|&id| id != 0) { Some(id) => position(id)?.map_or(order.len(), |i| i + 1), None => 0 };
-        let end = match q.before { Some(id) => position(id)?.unwrap_or(0), None => order.len() };
+        let position = |id: i64| order.iter().position(|&i| nodes[i].0 == id);
+        let start = match q.after.filter(|&id| id != 0) { Some(id) => position(id).map_or(order.len(), |i| i + 1), None => 0 };
+        let end = match q.before { Some(id) => position(id).unwrap_or(0), None => order.len() };
         let window = &mut order[start.min(end)..end];
         if q.latest.is_some() { window.reverse(); }
         let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE) as usize;
-        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=? AND {SHOWN_IN} = ? AND {}", visible_sql(viewer)))?;
+        let mut read = db.prepare(&format!("SELECT {COLS} FROM messages WHERE id=?"))?;
         page(window.iter().filter_map(|&i| {
-            read.query_row(params![text_cap, nodes[i].0, thread, name, viewer.key, viewer.key], read_row).optional().transpose()
+            read.query_row(params![text_cap, nodes[i].0], read_row).optional().transpose()
         }), limit, q.latest.is_some())
     }
 

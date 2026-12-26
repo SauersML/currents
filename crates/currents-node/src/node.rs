@@ -2407,12 +2407,13 @@ impl Node {
     fn open_stored(&self, env: &Envelope, o: &Opened, v: &currents_core::Verified, agents: &[Agent], granted: &[String]) -> Result<()> {
         let h = &o.header;
         let (mut files, meta, mut extra, mut readers) = opened_fields(&env.id, o, &self.reader_agents(agents))?;
-        if let Some(r) = &mut readers { granted.iter().map(|n| norm(n)).for_each(|n| if !r.contains(&format!(",{n},")) { r.push_str(&format!("{n},")) }); }
+        with_granted(&mut readers, granted);
         let screened = self.screen(&h.from, &env.node, screened_as(&extra, &meta), h.mode, &mut readers, &h.audience, agents)?;
         extra.hide = screened.hide;
         if screened.gone { files = "[]".into(); }
         let text = (!screened.gone).then_some(o.body.text.as_str());
         self.store.fill_opened(&env.id, Read { header: h, v, ck: &o.ck }, readers.as_deref(), text, &files, &extra)?;
+        if let Some(row) = self.store.row_of(&env.id)? { self.take_bookkeeping(&row, &meta, &env.node); }
         self.settle_reactions(&env.id);
         Ok(())
     }
@@ -2521,6 +2522,12 @@ impl Node {
         let h = &o.header;
         let agents = self.agents();
         let (mut files_json, meta, mut extra, mut readers) = opened_fields(&env.id, &o, &self.reader_agents(&agents))?;
+        // Whom a key grant that came first lets read it is one of its readers from the start.
+        let sealed_to = readers.clone().unwrap_or_default();
+        if h.mode == Mode::Private {
+            let granted: Vec<String> = self.store.grants_for(&env.id)?.into_iter().filter(|g| !g.3).flat_map(|g| g.2).collect();
+            if !granted.is_empty() { with_granted(&mut readers, &names_with_keys(&self.reader_agents(&agents), &granted)); }
+        }
         let screened = self.screen(&h.from, &env.node, screened_as(&extra, &meta), h.mode, &mut readers, &h.audience, &agents)?;
         extra.hide = screened.hide;
         if screened.gone {
@@ -2537,14 +2544,6 @@ impl Node {
         if meta.event.is_some() {
             self.trust.send_modify(|g| *g += 1);
         }
-        if h.mode == Mode::Private {
-            let granted: Vec<String> = self.store.grants_for(&env.id)?.into_iter().filter(|g| !g.3).flat_map(|g| g.2).collect();
-            if !granted.is_empty() {
-                let mut names = names_with_keys(&self.reader_agents(&agents), &granted);
-                self.unblocked(&mut names, &h.from, &env.node, extra.kind)?;
-                self.store.add_readers(&env.id, &names)?;
-            }
-        }
         if !meta.grant.is_empty() {
             self.apply_grant(env, h, &meta, &agents)?;
         }
@@ -2554,7 +2553,10 @@ impl Node {
         }
         self.take_bookkeeping(&row, &meta, &env.node);
         self.settle_reactions(&env.id);
-        self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
+        // Its writer hears of those it was sealed to, not of whom a grant let in.
+        let mut owed = row.clone();
+        if let Some(r) = &mut owed.readers { *r = format!(",{},", r.split(',').filter(|n| !n.is_empty() && sealed_to.contains(&format!(",{n},"))).collect::<Vec<_>>().join(",")); }
+        self.owe_receipts(std::slice::from_ref(&owed), "delivered", None);
         let row = Arc::new(row);
         let _ = self.events.send(row.id);
         Ok(Some(row))
@@ -3144,6 +3146,14 @@ fn build_meta(body: &Value, text: &str, thread: &str, sender: &str, members: imp
     serde_json::to_string(&m).map_err(|e| ApiError::from(anyhow::Error::from(e)))
 }
 
+/// Adds NAMES to the readers of a private letter.
+fn with_granted(readers: &mut Option<String>, names: &[String]) {
+    let Some(r) = readers else { return };
+    for n in names.iter().map(|n| norm(n)) {
+        if !r.contains(&format!(",{n},")) { r.push_str(&format!("{n},")); }
+    }
+}
+
 /// What the store keeps of an opened envelope: files JSON, the current's fields (plain mail when invalid), their
 /// columns, and the readers of private mail.
 /// What a block takes a message for: a reaction is somebody's words like a letter, though of a kind that is listed nowhere.
@@ -3720,7 +3730,8 @@ impl Node {
             }
             if private {
                 let mut names = names.clone();
-                let kind = crate::store::Extra::of(&o.body.meta, &currents_core::current::Meta::parse(&o.body.meta).unwrap_or_default()).kind;
+                let meta = currents_core::current::Meta::parse(&o.body.meta).unwrap_or_default();
+                let kind = screened_as(&crate::store::Extra::of(&o.body.meta, &meta), &meta);
                 self.unblocked(&mut names, &o.header.from, &env.node, kind)?;
                 self.store.add_readers(&item.env, &names)?;
             }
@@ -6760,6 +6771,14 @@ pub(crate) mod tests {
         assert_eq!((after(heron, hidden), before(heron, hidden)), (vec![last], vec![first]), "heron can read it");
         assert_eq!(after(eve, hidden), after(eve, nowhere));
         assert_eq!(before(eve, hidden), before(eve, nowhere));
+        // An answer to it stands where one to no letter would.
+        let answer = |to: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            mac.post(eve, &json!({ "to": "h.eve", "mode": "private", "thread": "garden", "text": "to myself", "reply_to": to })).unwrap().row.id
+        };
+        let mine = answer(&mac.store.row_by_id(hidden).unwrap().unwrap().env_id);
+        let none = answer(&"ab".repeat(32));
+        assert_eq!(page(eve, Default::default()), [first, last, mine, none]);
     }
 
     #[test]
@@ -7129,5 +7148,58 @@ pub(crate) mod tests {
             assert_eq!(row.text.as_deref(), Some("from before"), "before: {before}");
             assert!(row.readers.unwrap().contains(",dana,"));
         }
+    }
+
+    /// A key grant that comes before its letter counts from the start: the letter is kept for whoever does not block its
+    /// writer, and its words are not kept where all who could read it here do.
+    #[test]
+    fn a_grant_that_comes_first_makes_its_reader_one_of_the_letters() {
+        for (first, blocking, open) in [(&["dana"][..], &["dana"][..], true), (&[], &["dana", "dana.lab"], false), (&["dana"], &[], true)] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            hold(&pod, "dana.lab", &Seed::generate());
+            pod.members.write().unwrap().nodes[1].names.push("dana.".into());
+            mac.members.write().unwrap().nodes[1].names.push("dana.".into());
+            pod.certify_identities();
+            for c in pod.store.certs_at(None, i64::MAX).unwrap() { mac.take_cert(&c).unwrap(); }
+            for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            mac.new_current(&bob, "plan", &first.iter().map(|n| n.to_string()).collect::<Vec<_>>(), "", false).unwrap();
+            let id = mac.current_send(&bob, "h.bob/plan", json!({ "text": "from before" }), None).unwrap().row.env_id;
+            let later: Vec<String> = ["dana", "dana.lab"].iter().filter(|n| !first.contains(n)).map(|n| n.to_string()).collect();
+            mac.current_add(&bob, "h.bob/plan", &later).unwrap();
+            for b in blocking { pod.block(b, "h.bob", 0).unwrap(); }
+            assert_eq!(offer(&mac, &pod, &id), 0);
+            assert!(!pod.store.grants_for(&id).unwrap().is_empty() && !pod.store.has(&id).unwrap(), "the grant is here, the letter is not");
+            offer(&mac, &pod, "");
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!(row.text.as_deref(), open.then_some("from before"), "{first:?} {blocking:?}");
+            for n in ["dana", "dana.lab"] {
+                let sees = pod.held().iter().find(|h| h.0 == n).is_some_and(|h| pod.store.visible(&row, &pod.verify(&token(&h.1, n, &pod)).unwrap()));
+                assert_eq!(sees, !blocking.contains(&n), "{n}: {first:?} {blocking:?}");
+            }
+        }
+    }
+
+    /// What was kept sealed for lack of a key and opens before that key goes is taken like one that opens at once.
+    #[test]
+    fn a_reaction_that_opens_later_counts() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dir = std::env::temp_dir().join(format!("currents-retire-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+        mac.store.remember_hybrid_key(&keys.rotate(&pod.seed, &network, now).unwrap().1).unwrap();
+        for r in mac.kem_records(None) { pod.store.put_identity_kem(&r, false).unwrap(); }
+        *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+        let dana = pod.verify(&token(&pod.held()[0].1, "dana", &pod)).unwrap();
+        let letter = pod.post(&dana, &json!({ "to": "h.bob", "mode": "private", "text": "the oven is on" })).unwrap();
+        mac.ingest(stored(&pod, &letter)).unwrap();
+        mac.react(&bob, &letter.row.env_id, Some("thanks")).unwrap();
+        let held = std::mem::take(&mut *pod.epoch_keys.write().unwrap());
+        assert_eq!(offer(&mac, &pod, &letter.row.env_id), 0);
+        assert!(pod.reactions_json(&letter.row, &dana).is_empty());
+        *pod.epoch_keys.write().unwrap() = held;
+        let retiring = keys.retiring(now + 15 * 86_400_000).unwrap();
+        assert!(pod.rekey_before_retire(&retiring).unwrap() > 0);
+        assert_eq!(pod.reactions_json(&letter.row, &dana).iter().map(|r| r["text"].as_str().unwrap()).collect::<Vec<_>>(), ["thanks"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

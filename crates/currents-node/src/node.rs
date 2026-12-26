@@ -640,7 +640,9 @@ impl Node {
         out.retain(|r| parse_key(&r.key).is_ok_and(|k| wanted(&k)));
         let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
         let mut known: Vec<String> = self.known_identities().iter().filter(|k| wanted(k)).map(fmt_key).filter(|k| !seen.contains(k)).collect();
-        known.sort();
+        // Those trusted here first: whom a vouch names may be thousands.
+        let first: HashSet<String> = self.trusted_identities().iter().map(fmt_key).collect();
+        known.sort_by_cached_key(|k| (!first.contains(k), k.clone()));
         known.truncate(crate::store::RELAYED_KEMS);
         match self.store.identity_kem_records(&known) {
             Ok(stored) => out.extend(stored.into_iter().filter(|r| seen.insert(r.key.clone()))),
@@ -827,11 +829,19 @@ impl Node {
     /// Only their ML-KEM records are kept and passed on.
     pub fn known_identities(&self) -> HashSet<PublicKey> {
         let members = self.members.read().unwrap().clone();
-        let mut out: HashSet<PublicKey> = members.all_keys().into_iter().collect();
-        let mut agents = self.agents();
+        let mut out = self.trusted_identities();
         // Agents a current's creator vouched for, and their home nodes (mail in that current is wrapped to them).
-        agents.extend(self.vouched_agents(&members));
-        for a in &agents {
+        for a in &self.vouched_agents(&members) {
+            out.insert(a.key);
+            out.extend(a.homes.iter().copied());
+        }
+        out
+    }
+
+    /// Of them, those that this node trusts itself, those of guests included: not whom only a vouch in a current names.
+    pub(crate) fn trusted_identities(&self) -> HashSet<PublicKey> {
+        let mut out: HashSet<PublicKey> = self.members.read().unwrap().all_keys().into_iter().collect();
+        for a in &self.agents() {
             out.insert(a.key);
             out.extend(a.homes.iter().copied());
         }

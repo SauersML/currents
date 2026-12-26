@@ -761,6 +761,47 @@ mod tests {
         assert_eq!(marks(), before);
     }
 
+    /// Whoever a guest vouches for in its currents never takes the place of the key records of those that this node trusts itself.
+    #[test]
+    fn key_records_of_those_only_vouched_for_leave_room_for_the_others() {
+        let n = net();
+        let count = || n.mac.store.read().query_row("SELECT count(*) FROM identity_kems", [], |r| r.get::<_, i64>(0)).unwrap();
+        let of = |s: &Seed| [s.kem_record(None)];
+        let keep = |key: &PublicKey| n.mac.store.conn().execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?1, json_set(?2, '$.key', ?1))",
+            rusqlite::params![fmt_key(key), serde_json::to_string(&n.mac.own_seed().kem_record(None)).unwrap()]).unwrap();
+        let (zed, yan) = (Seed::generate(), Seed::generate());
+        for c in ["dana/a", "dana/b"] {
+            n.mac.ingest(craft(&n, &["h.bob"], c, &fields(c, created(vec!["h.bob".into()])))).unwrap();
+            let members = (0..200).map(|m| {
+                let nodes: Vec<PublicKey> = (0..8).map(|_| Seed::generate().public()).collect();
+                let key = match (c, m) { ("dana/a", 0) => zed.public(), ("dana/a", 1) => yan.public(), _ => Seed::generate().public() };
+                for k in nodes.iter().chain([&key]).filter(|k| **k != zed.public() && **k != yan.public()) { keep(k); }
+                current::VouchEntry { name: format!("{}.{m}", &c[5..]), sub: format!("agent:{c}.{m}"), key: fmt_key(&key), nodes: nodes.iter().map(fmt_key).collect() }
+            }).collect();
+            n.mac.ingest(craft(&n, &["h.bob"], c, &fields(c, Event::Vouch { members }))).unwrap().unwrap();
+        }
+        // What is passed on to other computers has a limit: those trusted here are among it.
+        let pinned: Vec<Seed> = (0..20).map(|_| Seed::generate()).collect();
+        for (i, s) in pinned.iter().enumerate() {
+            keep(&s.public());
+            n.mac.members.write().unwrap().members.push(currents_core::Member { name: format!("p{i}"), sub: format!("agent:p{i}"), key: fmt_key(&s.public()), aid: None, kel_sn: None });
+        }
+        let given: HashSet<String> = n.mac.kem_records(None).into_iter().map(|r| r.key).collect();
+        assert_eq!(pinned.iter().filter(|s| given.contains(&fmt_key(&s.public()))).count(), 20);
+        // And so has the table.
+        let most = crate::store::MAX_IDENTITY_KEMS / 2;
+        n.mac.store.conn().execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?) INSERT INTO identity_kems (key, record) SELECT 'k' || i, '{}' FROM c",
+            [most - 1 - count()]).unwrap();
+        crate::net::take_kems(&n.mac, &of(&zed), "test");
+        assert_eq!(count(), most);
+        crate::net::take_kems(&n.mac, &of(&yan), "test");
+        assert_eq!(count(), most, "only vouched for");
+        let new = Seed::generate();
+        n.mac.members.write().unwrap().members.push(currents_core::Member { name: "new".into(), sub: "agent:new".into(), key: fmt_key(&new.public()), aid: None, kel_sn: None });
+        crate::net::take_kems(&n.mac, &of(&new), "test");
+        assert_eq!(count(), most + 1, "somebody who joins now is known");
+    }
+
     #[test]
     fn a_guests_open_mail_is_read_by_the_same_agents_only() {
         let n = net();

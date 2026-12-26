@@ -1684,7 +1684,7 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
 pub(crate) fn take_kems(node: &Node, kems: &[currents_core::kem::IdentityKem], from: &str) -> (bool, bool) {
     let (mut failed, mut unknown) = (false, false);
     let members = node.members.read().unwrap().clone();
-    let known = node.known_identities();
+    let (known, trusted) = (node.known_identities(), node.trusted_identities());
     for record in kems.iter().take(MAX_KEMS) {
         let key = parse_key(&record.key).ok();
         if key.is_some_and(|k| !known.contains(&k)) {
@@ -1694,6 +1694,8 @@ pub(crate) fn take_kems(node: &Node, kems: &[currents_core::kem::IdentityKem], f
         let hybrid = key.and_then(|k| node.kel_view().hybrid_key(&k));
         let checked = record.verify(&members, hybrid.as_ref()).and_then(|(key, _, bound)| {
             anyhow::ensure!(known.contains(&key), "not an identity this node knows");
+            // Whom only a vouch names gets no more than half of the table.
+            if !trusted.contains(&key) && node.store.kems_held()? >= crate::store::MAX_IDENTITY_KEMS / 2 { return Ok(false); }
             node.store.put_identity_kem(record, bound)
         });
         if let Err(e) = checked {

@@ -1910,6 +1910,10 @@ impl Store {
         }
     }
 
+    pub(crate) fn kems_held(&self) -> Result<i64> {
+        Ok(self.read().query_row("SELECT count(*) FROM identity_kems", [], |r| r.get(0))?)
+    }
+
     /// Differs once a key record of another node or identity has changed here.
     pub fn key_records_version(&self) -> u64 {
         self.key_records.load(std::sync::atomic::Ordering::Acquire)

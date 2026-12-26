@@ -1669,6 +1669,44 @@ pub(crate) mod tests {
         assert!(invite(&n, &req(Some(&net), "bob")).is_ok());
     }
 
+    /// Who may come in here is for the owner of this computer to say: with this node's key, for this one step, and now.
+    #[test]
+    fn every_step_of_the_owners_needs_this_nodes_signature() {
+        let (n, other) = (node_on([7u8; 32], &["alice"]), node_on([7u8; 32], &["dan"]));
+        let (theirs, guest) = (week(&other, "alice"), node_on([7u8; 32], &[]));
+        let (reply, key) = (reply_of(&guest, &week(&n, "bob"), "bob"), fmt_key(&guest.seed.public()));
+        type Step = fn(&Node, &Value) -> Result<(), ApiError>;
+        let steps: [(&str, String, Value, Step); 6] = [
+            ("widen", "allow".into(), json!({ "do": "allow" }), |n, b| widen(n, b).map(|_| ())),
+            ("invites", String::new(), json!({}), |n, b| open_invites(n, b).map(|_| ())),
+            ("join", theirs.clone(), json!({ "invite": theirs }), |n, b| join_prepare(n, b).map(|_| ())),
+            ("join", theirs.clone(), json!({ "invite": theirs }), |n, b| joined_already(n, b).map(|_| ())),
+            ("accept", reply.clone(), json!({ "reply": reply }), |n, b| accept(n, b).map(|_| ())),
+            ("revoke", "bob".into(), json!({ "name": "bob" }), |n, b| revoke(n, b).map(|_| ())),
+        ];
+        let at = |ms: i64, action: &str, arg: &str, mut body: Value| {
+            let ts = currents_core::ts_from_millis(now_millis() + ms);
+            let st = currents_core::statement(OPERATOR, Some(&n.members.read().unwrap().network), &[action, &fmt_key(&n.seed.public()), &ts, arg]);
+            body["ts"] = ts.into();
+            body["sig"] = b64u(&n.seed.sign(&st)).into();
+            body
+        };
+        for (action, arg, body, step) in &steps {
+            for (why, b) in [("no signature", body.clone()), ("another node's", signed(&other, action, arg, body.clone())),
+                             ("for another step", signed(&n, "invite", arg, body.clone())), ("for something else", signed(&n, action, "x", body.clone())),
+                             ("from before", at(-SKEW_MS - 60_000, action, arg, body.clone())), ("from later on", at(SKEW_MS + 60_000, action, arg, body.clone()))] {
+                assert_eq!(step(&n, &b).expect_err(why).status, 401, "{action}: {why}");
+            }
+        }
+        assert!(n.members.read().unwrap().nodes.iter().all(|x| x.key != key), "nobody was let in");
+        // "accept" before "revoke": the invite is still open after all that was refused.
+        for (action, arg, body, step) in &steps {
+            if *action == "revoke" { continue; }
+            step(&n, &at(0, action, arg, body.clone())).unwrap_or_else(|e| panic!("{action}: {}", e.message));
+        }
+        assert!(n.members.read().unwrap().nodes.iter().any(|x| x.key == key));
+    }
+
     /// The inviting side refuses such a pair, and so does the one who joins, unless its owner names the other.
     #[test]
     fn an_inviter_with_a_name_like_one_here_is_taken_only_by_name() {

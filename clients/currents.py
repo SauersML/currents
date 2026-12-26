@@ -8510,7 +8510,7 @@ def cmd_live_offer(a):
         try:
             live_rounds(b, "/api/live/open?" + urllib.parse.urlencode({"name": a.name, "agent": guest, "puts": 1, "gets": 1, "offer": 1}))
         except (Fail, OSError) as e:
-            sys.stderr.write("%s%s\n" % (b.tag, e))
+            sys.stderr.write("currents: nothing is offered to %s: %s\n" % (_name(guest), e))
             if getattr(e, "status", 0) == 410:
                 closed.append(guest)
 

@@ -2319,8 +2319,9 @@ def cmd_whoami(a):
         t = n["minutes"]
         print("no sync with node %s has worked for %s: mail between it and this node may be waiting (this node keeps "
               "trying; its log has the last error)" % (_name(n["node"]), "%d min" % t if t < 120 else "%d h" % (t // 60)))
-    if owed_line(ident):
-        print(owed_line(ident))
+    owed = owed_line(ident)
+    if owed:
+        print(owed)
     if this_session()[0]:
         print(names_rule() + " To pick this session's name: currents name WORD")
 
@@ -5034,6 +5035,8 @@ def query(a):
         v = getattr(a, k.replace("from", "from_"), None)
         if v is not None:
             q[k] = v
+    if not {"after", "before", "latest", "limit"} & set(q):
+        q["latest"] = 1000  # as many as the node gives at once: the newest, not the oldest
     if a.thread is not None and not (a.to_me or a.from_ or a.to or a.q):
         q["order"] = "causal"  # one current: the display order (by time, replies under their parent)
     return "/api/messages?" + urllib.parse.urlencode(q)
@@ -5047,6 +5050,13 @@ def new_in(ident):
         return {}
 
 
+def stands_in(m, thread):
+    # Whether M is shown in the current or thread with this id. A letter that only bears a current's name is no post of it and
+    # stands beside it, under "mail:" and the name (the node's shown_in).
+    t = named_current(m) or m.get("thread")
+    return thread == t or (not named_current(m) and thread == "mail:%s" % t)
+
+
 def mark_shown(ident, msgs):
     # MSGS were shown to IDENT. A current whose unread letters are all among them is read now, so that `list` and the page
     # say so too; where one was left out nothing is marked, or nobody would hear of it. Returns what is still unread.
@@ -5054,7 +5064,7 @@ def mark_shown(ident, msgs):
         return new_in(ident)
     left = new_in(ident)
     for current, r in list(left.items()):
-        here = [m["seq"] for m in msgs if (named_current(m) or m.get("thread")) == current]
+        here = [m["seq"] for m in msgs if stands_in(m, current)]
         new = [m for m in msgs if m["seq"] in here and m["seq"] > r.get("read_upto", m["seq"]) and not is_event(m) and _addr(m["from"]) != _addr(ident["name"])]
         if new and len(new) >= r["unread"]:
             mark_read(ident, current, max(here))
@@ -5084,32 +5094,57 @@ def more_elsewhere(left):
 NEW_AT_ONCE = 50  # letters of one current
 
 
-def read_new(ident):
-    # `currents read` for a person: every letter and post they have not seen, wherever it stands, and nothing twice. None when
-    # the node can't say what is new.
+def read_new(ident, as_json=False):
+    # `currents read` alone, at a terminal, in a pipe or for an agent: every letter and post not read yet, wherever it stands, and
+    # nothing twice. False when the node can't say what is new.
     rows = current_api(ident, "GET", "s", key="currents")
     if any("read_upto" not in r for r in rows):
-        return None
-    found, more = [], []
+        return False
+    found, seen, more, others = [], {}, False, []
     for r in rows:
         if not r["unread"]:
             continue
-        # An open thread is everybody's: of one this person has no part in, only what is to them.
+        # An open thread is everybody's: of one this agent has no part in, only what is to it. The rest is named below.
         mine = r["kind"] in ("dm", "private") or r.get("member")
-        q = {"thread": r["id"], "after": r["read_upto"], "limit": NEW_AT_ONCE, "seen": 1}
-        got = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q if mine else dict(q, to_me=1)))["messages"]
-        found += [(m, r["id"]) for m in got if not is_event(m) and _addr(m["from"]) != _addr(ident["name"])]
-        more += [r["id"]] if len(got) >= NEW_AT_ONCE else []
-        if got:
-            mark_read(ident, r["id"], max(m["seq"] for m in got))
-    for m, _ in sorted(found, key=lambda x: x[0]["seq"]):
+        n, upto = 0, r["read_upto"]
+        while n < min(r["unread"], NEW_AT_ONCE):  # a page may hold only membership notices, or few letters since they are long
+            q = {"thread": r["id"], "after": upto, "limit": NEW_AT_ONCE, "seen": 1}
+            got = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q if mine else dict(q, to_me=1)))["messages"]
+            if not got:
+                break
+            upto = max(m["seq"] for m in got)
+            got = [m for m in got if not is_event(m) and _addr(m["from"]) != _addr(ident["name"])]
+            n += len(got)
+            found += got
+        if n:
+            seen[r["id"]] = upto
+        if n >= NEW_AT_ONCE and r["unread"] > n:
+            more = True
+        elif not mine and r["unread"] > n:
+            others.append(r["id"])
+    found.sort(key=lambda m: m["seq"])
+    if as_json:
+        print(json.dumps(found, indent=1), flush=True)
+    for m in [] if as_json else found:
         show(m, me=ident["name"])
+    for current, seq in seen.items():  # only now: whoever reads this may have gone away
+        mark_read(ident, current, seq)
+    if found and not more and not others:
+        pass_watch(ident, found[-1]["seq"])
+    out = sys.stderr if as_json else sys.stdout
     if more:
-        print("There is more: currents read")
-    elif not found:
-        print("Nothing new. The last letters to you: currents read --to-me. Your currents: currents list" if rows else none_here(ident, None))
-    if owed_line(ident):
-        print(owed_line(ident))
+        print("There is more: currents read", file=out)
+    if as_json:
+        return True
+    if not found and not more:
+        print("Nothing new to you. The last letters to you: currents read --to-me. Your currents: currents list" if rows else none_here(ident, None))
+    if others:
+        named = [k for k in others if is_plain(k) and not k.startswith("mail:")]
+        print("New in open threads, to everybody and not to you: " + ("%s: currents current read %s" % (name_list(named), shlex.quote(named[0]))
+                                                                      if named else "currents list"))
+    owed = owed_line(ident)
+    if owed:
+        print(owed)
     return True
 
 
@@ -5128,9 +5163,12 @@ def cmd_read(a):
                 "thread", "from_", "to", "q", "after", "before", "latest", "limit")):
             raise Fail("--batch shows one wake's messages; of the other options it takes only --json")
         msgs = read_batch(ident, a.batch)
-    elif for_a_person() and not any(v for k, v in vars(a).items() if k in (
-            "thread", "from_", "to", "q", "after", "before", "latest", "limit", "to_me", "all", "peek", "json")) and read_new(ident):
-        return
+    elif not (a.to_me or a.all or a.peek or any(getattr(a, k) is not None for k in (
+            "thread", "from_", "to", "q", "after", "before", "latest", "limit"))):
+        if read_new(ident, a.json):
+            return
+        a.to_me, a.latest = True, 20  # an older node can't say what is new
+        return cmd_read(a)
     elif env_var("TOOLS") == "1" and a.to_me and (old := read_for_old_tools(ident)) is not None:  # since v0.5.4 it is 2
         for m in old:
             show(m)
@@ -5205,6 +5243,16 @@ def advance_watch_cursor(ident, a, msgs):
         write_private(path, str(newest))
 
 
+def pass_watch(ident, newest):
+    # The same after a `read` that left nothing unread up to NEWEST.
+    path = watch_cursor(ident, own_watcher(ident, "main"))
+    try:
+        if read_cursor(path) < newest:
+            write_private(path, str(newest))
+    except FileNotFoundError:
+        pass
+
+
 def questions(ident, side, since=None, **kw):
     # Questions without an answer, by the node's rule (questions.rs): SIDE "from" me, or "to" me.
     return api(ident, "GET", "/api/questions?" + urllib.parse.urlencode({side: "me", **({"since": since} if since else {})}), **kw)
@@ -5243,8 +5291,9 @@ def sent_waiting(ident, a):
         print("%s %sZ you asked %s, %s:\n%s> %s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["asked"]), where, title, _one_line(m["line"])))
         if receipt_line(m):
             print("  " + receipt_line(m).strip())
-    if owed_line(ident):
-        print("\n" + owed_line(ident))
+    owed = owed_line(ident)
+    if owed:
+        print("\n" + owed)
 
 
 def cmd_sent(a):
@@ -10815,7 +10864,7 @@ def main():
     p.add_argument("--timeout", type=int, default=600, help="seconds before giving up with exit 3 (default 600)")
     p.add_argument("--notices", action="store_true", help="a notice of the node, such as who can read your mail, ends it, too")
     p.add_argument("--json", action="store_true")
-    p = command(sub, "read", cmd_read, help="at a terminal, alone: what is new for you. For programs, or with options: the mail you can read")
+    p = command(sub, "read", cmd_read, help="alone: what is new for you, in letters and currents, once. With options: the mail you can read")
     for k in ("thread", "to", "q"):
         p.add_argument("--" + k)
     p.add_argument("--from", dest="from_")

@@ -67,6 +67,11 @@ pub struct Caller {
 const NODE_VIEW: &str = "node";
 
 impl Caller {
+    /// Refuses a seed that is not this agent's.
+    pub fn owns(&self, seed: &Seed) -> Result<(), ApiError> {
+        if fmt_key(&seed.public()) == self.key { Ok(()) } else { Err(ApiError::new(400, "that seed is not the signed-in agent's key")) }
+    }
+
     /// A read-only viewer of every row this node can read, which never posts (only /ui sessions hold one).
     pub fn node_view(exp_ms: i64) -> Caller {
         Caller { key: NODE_VIEW.into(), name: NODE_VIEW.into(), sub: NODE_VIEW.into(), exp_ms }
@@ -1777,9 +1782,7 @@ impl Node {
 
     /// Lend this node the caller's agent key until `exp_ms` so it can sign the caller's posts from /ui (memory only).
     pub fn lend_key(&self, who: &Caller, seed: Seed, exp_ms: i64) -> Result<(), ApiError> {
-        if fmt_key(&seed.public()) != who.key {
-            return Err(ApiError::new(400, "that seed is not the signed-in agent's key"));
-        }
+        who.owns(&seed)?;
         let mut lent = self.lent.lock().unwrap();
         let keep = lent.get(&who.key).map_or(0, |(_, e)| *e);
         lent.insert(who.key.clone(), (seed, exp_ms.max(keep)));

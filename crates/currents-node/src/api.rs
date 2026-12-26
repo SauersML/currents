@@ -851,7 +851,9 @@ async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
     };
     let seed = if post {
         let hex = v["seed"].as_str().ok_or_else(|| ApiError::new(400, "a posting key needs the agent's seed"))?;
-        Some(currents_core::keys::Seed::from_hex(hex).map_err(|_| ApiError::new(400, "seed must be 64 hex digits"))?)
+        let seed = currents_core::keys::Seed::from_hex(hex).map_err(|_| ApiError::new(400, "seed must be 64 hex digits"))?;
+        who.owns(&seed)?; // before a view is opened for it
+        Some(seed)
     } else {
         None
     };
@@ -1288,6 +1290,25 @@ mod tests {
         let opened = || node.store.conn().query_row("SELECT opened FROM guard_blobs WHERE id = ?", [&id], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!((sealed(addr, &key, &look, None).await.0, opened()), (200, 0));
         assert_eq!((sealed(addr, &key, &click, None).await.0, opened()), (200, 1));
+    }
+
+    /// A page key that is refused leaves no view behind.
+    #[tokio::test]
+    async fn a_seed_of_somebody_else_opens_no_view() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let me = node.seed.public();
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let ask = |seed: &currents_core::keys::Seed| {
+            let mut h = host("127.0.0.1:8787");
+            h.insert(header::AUTHORIZATION, format!("Bearer {}", crate::node::tests::agent_token(&alice, &me)).parse().unwrap());
+            let hex: String = seed.bytes().iter().map(|b| format!("{b:02x}")).collect();
+            ui_session(State(state.clone()), h, Bytes::from(json!({ "post": true, "seed": hex }).to_string()))
+        };
+        assert_eq!(ask(&currents_core::keys::Seed::generate()).await.unwrap_err().status, 400);
+        assert_eq!(state.ui.count(), 0);
+        assert_eq!(ask(&alice).await.unwrap().status(), 201);
+        assert_eq!(state.ui.count(), 1);
     }
 
     /// POST /ui/api/x with `body`: the status and the answer's bytes.

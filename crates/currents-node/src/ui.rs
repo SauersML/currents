@@ -117,6 +117,9 @@ impl Default for Sessions {
 
 impl Sessions {
     /// Whether a live view has this id. Whoever sends one knows the link, or has seen a request of its page.
+    #[cfg(test)]
+    pub fn count(&self) -> usize { self.open.lock().unwrap().len() }
+
     fn knows(&self, id: &[u8]) -> bool {
         <[u8; 16]>::try_from(id).is_ok_and(|id| self.open.lock().unwrap().get(&id).is_some_and(|v| v.auth.who.exp_ms > now_millis()))
     }

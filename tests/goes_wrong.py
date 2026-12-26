@@ -192,6 +192,8 @@ def full_disk(net):
 def no_key_yet(net):
     rc, out = run_client(net.currents, client_env(os.path.join(net.work, "nobody"), free_port()), "identity", "show")
     check("identity show before there is any: no agent called None", rc == 1 and "None" not in out and "currents join" in out, out)
+    whole, asked = (run_client(net.currents, client_env(os.path.join(net.work, "nobody"), free_port()), w) for w in ("--help", "help"))
+    check("currents help, as docs/harnesses.md has it, is currents --help", asked == whole and whole[0] == 0, asked[1])
 
 
 def main():

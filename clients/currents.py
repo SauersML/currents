@@ -12956,7 +12956,7 @@ def main():
     if words in (["--version"], ["version"], ["-V"]):
         print("currents " + VERSION)
         return
-    if len(words) > 1 and words[0] == "help":
+    if words[:1] == ["help"]:
         argv = argv[:len(argv) - len(words)] + words[1:] + ["--help"]
         words = words[1:] + ["--help"]
     asked = words[0] if words else ""

@@ -1024,10 +1024,13 @@ function fileNode(f, stem) {
   return box;
 }
 const fileBytes = f => fileData(f.id, null, true);
+// Safari gives no focus to a button that the mouse pressed.
+let pressed = null;
+document.addEventListener('click', ev => { pressed = ev.target.closest('button'); }, true);
 function modal(title, wide) {
   const wrap = el('div', 'reader'), sheet = el('div', 'sheet' + (wide ? ' wide' : '')), head = el('div', 'rh'), body = el('div', 'body');
   // Whoever goes by keyboard or by ear is in the file while it is open, and afterwards where they were.
-  const from = document.activeElement;
+  const from = document.activeElement === document.body ? pressed : document.activeElement;
   sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-modal', 'true'); sheet.setAttribute('aria-label', shown(title)); sheet.tabIndex = -1;
   head.append(el('b', null, title)); sheet.append(head, body); wrap.append(sheet);
   const shut = () => {

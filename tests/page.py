@@ -669,8 +669,24 @@ def asks_somebody(d):
     check("no line says who vouched for computers", "vouched" not in d.js("listEl.innerText"))
 
 
+def as_in_safari(d):
+    """Safari gives a button that the mouse pressed no focus; a file that was opened so still gives it back there."""
+    seed = os.path.join(d.work, "seed.txt")
+    with open(seed, "w", encoding="utf-8") as f:
+        f.write("beans")
+    d.cl("heron", "send", "--to", "moss", "--thread", d.new("safari"), "see this", "--file", seed)
+    d.open()
+    d.thread(d.new("safari"), "see this")
+    d.js("document.addEventListener('mousedown', ev => ev.preventDefault(), true); document.activeElement.blur(); 1")
+    d.click("document.querySelector('#main .fcard')")
+    d.until("!!document.querySelector('.reader')")
+    d.key("Escape", 27)
+    got = d.js("[!document.querySelector('.reader'), document.activeElement.className]")
+    check("after a file is closed the focus is on what opened it", got == [True, "fcard"], got)
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody]
+              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari]
 
 
 def no_mail_yet(chrome, cl, at):

@@ -1722,15 +1722,15 @@ mod tests {
         assert_eq!((a.key, a.homes), (k1.public(), vec![pod.me()]));
     }
 
-    /// However many kills dated ahead came before, the agent's own is taken, also where its clock is a little ahead of this
-    /// node's. After it, so many an hour are taken, however far apart their times are.
+    /// However many kills dated more than 5 minutes ahead came before, the agent's own is taken, also where its clock is a
+    /// little ahead of this node's. After it, so many an hour are taken, however far apart their times are.
     #[test]
     fn the_agents_own_kill_is_taken_and_not_endlessly_many_after_it() {
         let (node, alice, _node_b, _list, _rx) = setup();
         let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
         node.take_kel(&icp.encode(), true).unwrap();
         let key = KeyPair::ed25519(alice.clone());
-        let take = |cutoff: u64| node.take_kel(&Kill::sign(&key, &icp, now(), cutoff).unwrap().encode(), true).unwrap();
+        let take = |cutoff: u64| node.take_kel(&Kill::sign(&key, &icp, cutoff.max(now()), cutoff).unwrap().encode(), true).unwrap();
         let far = 4_070_908_800_000u64;
         assert_eq!((0..40).filter(|i| take(far - i)).count(), 1 + 20);
         let t = now() + 60_000;

@@ -786,18 +786,15 @@ mod tests {
         assert_eq!(found, known.map(|(f, w, n)| (f.to_string(), w, n)));
     }
 
-    /// A yes that still holds for a letter doesn't let it out once one of the guards can't be asked any more.
+    /// A yes that still holds for a letter doesn't let it out once there is a further guard that can't be asked.
     #[test]
     fn a_broken_guard_stands_before_a_yes_of_before() {
         let (mac, _, dir) = with_folder();
         let [tests] = callers(&mac, ["h.eve.tests"]);
         set(&dir, "h.eve", "exit 0");
-        set(&dir, "h.eve.tests", "exit 0");
         let ask = || mac.may_leave(&tests, json!({ "kind": "letter", "text": "a shell" }), &[]);
         assert!(ask().unwrap().unwrap().fresh && !ask().unwrap().unwrap().fresh);
-        let path = dir.join("guard/h.eve.json");
-        std::fs::remove_file(&path).unwrap();
-        crate::private_fs::write(&path, b"{ half").unwrap();
+        crate::private_fs::write(&dir.join("guard/h.eve.tests.json"), b"{ half").unwrap();
         assert!(why(ask()).contains("couldn't be asked"), "{}", why(ask()));
     }
 

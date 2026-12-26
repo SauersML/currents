@@ -455,6 +455,23 @@ pub fn small(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
+/// Whether TEXT has each of WORDS (in small letters, a space between them) as `small` writes it. A search asks this of
+/// letter after letter, so a text of plain ASCII, as most are, is made small as a whole, in memory that is used again.
+fn has_words(text: &str, words: &str) -> bool {
+    thread_local! { static SMALL: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    if !text.is_ascii() {
+        let text = small(text);
+        return words.split(' ').all(|w| text.contains(w));
+    }
+    SMALL.with_borrow_mut(|buf| {
+        buf.clear();
+        buf.extend_from_slice(text.as_bytes());
+        buf.make_ascii_lowercase();
+        let text = std::str::from_utf8(buf).unwrap_or("");
+        words.split(' ').all(|w| text.contains(w))
+    })
+}
+
 /// Whom a read is for (`Store::read`): an agent waiting for an answer (an API request, an MCPL tool call), or work in
 /// the background (pushes, sync, receipts, alarms) and searches, which every thread does unless `in_lane` says otherwise. A request
 /// gets the next connection that comes free before any background read, and background reads hold at most
@@ -3079,8 +3096,7 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent) -> Resul
     db.create_scalar_function("asks", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |c| Ok(crate::questions::asking(c.get_raw(0).as_str()?).is_some()))?;
     db.create_scalar_function("has_words", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
-        let text = small(c.get_raw(0).as_str()?);
-        Ok(c.get_raw(1).as_str()?.split(' ').all(|w| text.contains(w)))
+        Ok(has_words(c.get_raw(0).as_str()?, c.get_raw(1).as_str()?))
     })?;
     let a = aliases.clone();
     db.create_scalar_function("reads_as", 2, FunctionFlags::SQLITE_UTF8, move |c| {
@@ -4198,6 +4214,17 @@ mod tests {
         drop(s);
         std::fs::remove_dir_all(path.parent().unwrap())?;
         Ok(())
+    }
+
+    #[test]
+    fn words_are_found_as_small_writes_them() {
+        let texts = ["The HARBOUR model", "harbour", "", "K\u{212a} Stra\u{df}e \u{130}stanbul", "\u{39f}\u{394}\u{39f}\u{3a3} x", "a  b", "naïve Café"];
+        for text in texts {
+            for words in ["harbour", "model the", "kk", "stra\u{df}e", "a b", "caf\u{e9} na\u{ef}ve", "\u{3bf}\u{3b4}\u{3bf}\u{3c3}", "zebra", "the zebra"] {
+                assert_eq!(has_words(text, words), words.split(' ').all(|w| small(text).contains(w)), "{text:?} {words:?}");
+            }
+        }
+        assert!(has_words("The HARBOUR model", "model harb"));
     }
 
     /// Looking for the few letters that this node couldn't open reads none of the others.

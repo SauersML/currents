@@ -1705,11 +1705,55 @@ def when_back(ask):
         try:
             return ask()
         except Refused:
+            if wake_own_node():
+                continue
             if may is None:
                 may = REFUSED_WAIT > 0 and MAIL in known_nodes() and own_may_return()
             if not may or time.monotonic() >= until:
                 raise
         time.sleep(0.25)
+
+
+_woke = ""  # "tried", or "started" by this command, then "settled" once it has looked for the others
+
+
+def wake_own_node():
+    # A command that somebody waits for starts this computer's node, if a client started it before, its program is gone and nothing else
+    # starts it again: after a restart of the computer, or in a sandbox that ends all programs after each answer. True: it runs.
+    global _woke
+    config = default_config()
+    if _woke or not REFUSED_WAIT or env_var("URL") is not None or not has_config(config) or not started_pid(config):
+        return False
+    if runs_node(config) or service_file(config):
+        return False
+    try:
+        exe = node_exe(None)
+    except Fail:
+        return False  # then the refusal itself is said
+    _woke = "tried"
+    with setting_up(config):  # two commands at once start one node
+        if not node_up(5):
+            try:
+                pid = start_node(exe, config)
+            except NodeStopped as e:
+                raise Fail("this computer's node wasn't running, and it stops at start: %s. More: currents check" % e) from None
+            _woke = "started"
+            sys.stderr.write("currents: this computer's node wasn't running; started it (pid %d)\n" % pid)
+            sys.stderr.flush()
+    return True
+
+
+def settle(ident):
+    # After its start the node looks for the others first: else `read` would find nothing new, and a letter would still be here when
+    # the sandbox ends the node again.
+    global _woke
+    _woke = "settled"
+    try:
+        net = look(ident, "/api/check")
+        if net["directly"] + net["relayed"]:
+            time.sleep(3)  # for the first exchange of letters
+    except (Fail, OSError, ValueError, KeyError, TypeError):
+        pass
 
 
 def own_may_return():
@@ -1952,6 +1996,8 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
 
     def ask():  # the token anew each time: after a refusal the node proves its key again before it gets one
         h = {"Authorization": "Bearer " + token_for(ident), **(headers or {})}
+        if _woke == "started":
+            settle(ident)
         return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
     for attempt in (0, 1):
         try:
@@ -2357,6 +2403,7 @@ def cmd_send(a):
     print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
         ". It is open: everybody whose node trusts yours can read it" if mode == "members" else ""), flush=True)
     sealed_note(r)
+    until_there(ident, m)
 
 
 def sealing_time(files):
@@ -2389,6 +2436,26 @@ def sealed_note(r):
         print("note: %s" % not_let_in(r["message"]["from"], w["to"], w["as"]), file=sys.stderr, flush=True)
     for w in r.get("no_way") or []:
         print("note: the letter to %s waits here: %s" % (_name(w["to"]), _one_line(w["why"])), file=sys.stderr, flush=True)
+
+
+def until_there(ident, m):
+    # After a command that had to start the node: whatever ended it may do so again as soon as this command is done, so it waits until the
+    # letter has arrived. That can take half a minute, as the other computer first has to notice that the old connection is gone.
+    if _woke != "settled":
+        return
+    sys.stderr.write("currents: waiting until it has arrived, 45 seconds at most\n")
+    sys.stderr.flush()
+    until = time.monotonic() + 45
+    try:
+        while time.monotonic() < until:
+            rs = message(ident, m["id"]).get("receipts") or []
+            if rs and all(x.get("delivered") for x in rs):
+                sys.stderr.write("currents: it has arrived\n")
+                return
+            time.sleep(0.5)
+        sys.stderr.write("currents: it hasn't arrived yet. It goes out by itself while this computer's node runs; at the latest with your next command\n")
+    except (Fail, OSError, ValueError, KeyError, TypeError):
+        pass
 
 
 def not_let_in(sender, to, names):
@@ -2488,6 +2555,7 @@ def current_post(ident, current, text, paths=None, reply_to=None, quiet=False, e
     if not quiet:
         print("posted %s in %s%s" % (m["id"], current_label(ident, current), who_reads(m, who)), flush=True)
     sealed_note(r)
+    until_there(ident, m)
     return m
 
 
@@ -3120,6 +3188,7 @@ def nothing_there(config, a):
 def cmd_start(a):
     # The first node of a new network: a fresh host set up as join does it, only that nobody invited it.
     name = safe_name(a.name)
+    real_name(name)
     if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or \
             name.lower() in ("all", NOTICE_SENDER, "room", "current", "currents"):
         raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and not all, "
@@ -3141,7 +3210,7 @@ def cmd_start(a):
             up = there and (came_up if os.path.exists(ident_path(name)) else lambda c: bring_up(c, a))(config)
     # A node that is for NAME alone and lacks only the key (its first start took too long, say): go on from there.
     if there and not (up and node_info().get("names") in ([name], [name, name + "."]) and not os.path.exists(ident_path(name))):
-        raise Fail("this computer already has a node (%s); nothing was changed. %s" % (config,
+        raise Fail("this computer already has a node (%s); nothing was changed. You were sent an invite? currents join 'im1...'. %s" % (config,
                    "It is running; to let somebody in: " + invite("THEIR-NAME") if node_up() else
                    "It is not running. " + start_again(config)))
     if os.path.exists(ident_path(name)):
@@ -3165,6 +3234,7 @@ def cmd_start(a):
     if not env_var("JOIN_SH"):
         show_welcome(_load_identity(name))
     other = "moss" if _addr(name) == "biscuit" else "biscuit"
+    print("somebody you know has Currents already? Then they invite you, as two networks can't be joined: currents join --put-aside 'im1...'")
     print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
     print("done: you are %s" % name)
 
@@ -3217,6 +3287,14 @@ def said_of_current(r):
 
 FULL_TRUST = ("currents: --full: their computer gets sealed copies of all mail here, all open mail and every name. That is meant for "
               "a computer of your own; for anybody else, revoke it and invite again without --full: currents invite revoke %s\n")
+
+
+STAND_INS = ("name", "your-name", "their-name", "your-agent-name", "agent-name", "my-agent", "your-agent", "friends-name")
+
+
+def real_name(name):
+    if name.lower().rstrip(".") in STAND_INS:
+        raise Fail("%s only stands for a name in our examples. Put a real one in its place, such as moss or biscuit" % name)
 
 
 def invited_names(names, exact):
@@ -3281,6 +3359,8 @@ def cmd_invite(a):
         return invite_each(a)
     if a.target or not a.name:
         raise Fail("usage: invite --name NAME [--key ...] [--current ...], invite list, or invite revoke NAME")
+    for name in a.name.split(","):
+        real_name(name.strip())
     ident = None
     try:
         ident = load_identity(a.as_, create=False)
@@ -3307,6 +3387,9 @@ def cmd_invite(a):
                         "their computer" % a.name,
                         "  currents join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
     sys.stderr.write(said_of_sessions(out))
+    if node_info().get("this_computer_only"):
+        sys.stderr.write("currents: %s uses Currents already, with others? Then ask them for an invite instead, as two networks can't be joined, "
+                         "and run: currents join --put-aside 'im1...'\n" % a.name)
     if into:
         sys.stderr.write(said_of_current(into))
     if out.get("full"):
@@ -3752,6 +3835,11 @@ def cmd_restart(a):
     # The node of this computer, started again with the program that is installed now: by launchd or systemd if one of them runs it.
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
+    with setting_up(config):  # no other command starts it meanwhile
+        restart_node(a, config)
+
+
+def restart_node(a, config):
     if node_up(5):
         try:
             build = str(http("GET", MAIL + "/api/node", timeout=5).get("build") or "0.1")
@@ -4431,6 +4519,67 @@ def ident_names(names, under):
                              "currents allow %s." % (n, n, n) for n in alone])
 
 
+def network_here(config):
+    # (the network of CONFIG's node, how many other computers are in it); (None, 0) without a node.
+    if not has_config(config):
+        return None, 0
+    with open(node_config(config)[3], encoding="utf-8") as f:
+        trust = json.load(f)
+    return trust.get("network"), len(trust.get("nodes") or []) - 1
+
+
+def stop_for_good(config):
+    # Stops the node of CONFIG, also one that launchd or systemd runs. Returns whether one of them does.
+    file = service_file(config)
+    if file:
+        name = os.path.splitext(os.path.basename(file))[0]
+        if sys.platform == "darwin":
+            _quiet("launchctl", "bootout", "gui/%d/%s" % (os.getuid(), name))
+        elif shutil.which("systemctl"):
+            _quiet("systemctl", "--user", "stop", name)
+    began = {p: proc_start(p) for p in node_processes(config)}
+    for p, at in began.items():
+        signal_node(p, at, signal.SIGTERM)
+    until = time.monotonic() + 30
+    while any(at and proc_start(p) == at for p, at in began.items()) or node_up(2):
+        if time.monotonic() > until:
+            raise Fail("this computer's node did not stop, so nothing was changed. Try the same again in a minute")
+        time.sleep(0.2)
+    if not store_free(config, FORGET_WAIT):
+        raise Fail("the node's mail is still in use, so nothing was changed. Try the same again in a minute")
+    return bool(file)
+
+
+def put_network_aside(config, inv):
+    # The network that this computer is in, with its keys and mail, goes into a folder beside it, so that INV can be taken. Nothing is
+    # deleted. Returns whether launchd or systemd runs the node: it is to run the new one, too.
+    folder = os.path.dirname(config)
+    network, _ = network_here(config)
+    use_node(node_config(config)[1])
+    seed = node_config(config)[2]
+    service = stop_for_good(config)
+    old = tempfile.mkdtemp(prefix="network-", dir=DIR)
+    bound = inv["for_key_prefix"] and os.path.exists(seed)
+    if bound:  # an invite for this computer's node key: that one is needed here, too
+        shutil.copy2(seed, os.path.join(old, "node.seed"))
+    names = [n for n in ("data", "members.json", "node.pid", "node.log", "node.seed", "config.json") if os.path.lexists(os.path.join(folder, n))]
+    put_aside(folder, [n for n in names if not (bound and n == "node.seed")], old)
+    # The agents' keys for that network alone. One that is used on another, too, stays.
+    mine = [n for n in identities_here() if set(_read_identity(n).get("networks") or [network]) <= {network}]
+    os.makedirs(os.path.join(old, "identities"), mode=0o700)
+    for name in mine:
+        _while_open_elsewhere(os.replace, ident_path(name), os.path.join(old, "identities", os.path.basename(ident_path(name))))
+    if os.path.exists(book_path()) and not identities_here():
+        _while_open_elsewhere(os.replace, book_path(), os.path.join(old, os.path.basename(book_path())))
+    known = known_nodes()
+    if MAIL in known:
+        write_private(os.path.join(old, "nodes.json"), json.dumps({MAIL: known.pop(MAIL)}, indent=1))
+        write_private(known_nodes_path(), json.dumps(known, indent=1))
+    _node_info.clear()
+    sys.stderr.write("currents: the network that was here is now in %s, with its keys and its mail. Nothing was deleted\n" % old)
+    return service
+
+
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
     try:
@@ -4441,6 +4590,18 @@ def cmd_join(a):
         if not out:
             raise
         inv = {"names": out["names"], "network": out["network"]}
+    here, others = network_here(config)
+    service = False
+    if here and here != inv["network"] and not never_joined(config):
+        if not a.put_aside:
+            # In one line, as join.sh shows the last one.
+            raise Fail("this computer is in another network already, and it can be in one only. %s. To leave that one and take this invite "
+                       "(nothing is deleted, its keys and mail go into a folder beside): %s" % (
+                           "Nobody else is in it" if not others else "%d other computer%s in it, whose letters you then don't get"
+                           % (others, " is" if others == 1 else "s are"),
+                           as_typed("currents", "join", "--put-aside", a.invite.strip(), *(["--config", config] if a.config else []))))
+        a.api = node_config(config)[1].get("api_listen", a.api)
+        service = put_network_aside(config, inv)
     if not a.reuse_identity:
         # Before the invite's one-time nonce is spent, so a refusal can be retried with --reuse-identity.
         for name in inv["names"]:
@@ -4462,13 +4623,14 @@ def cmd_join(a):
             with open(trust, encoding="utf-8") as f:
                 network = json.load(f).get("network")
             if network != inv["network"] and not make_room(config):
-                raise Fail("this computer's node (%s) is on another network than the invite, and a node belongs to one. For a second "
-                           "node beside it, run this with CURRENTS_DIR set to a new folder and --api 127.0.0.1:PORT with a free port"
-                           % config)
+                raise Fail("this computer's node (%s) is on another network than the invite; nothing was changed. Run the same again" % config)
         if not has_config(config):
             first_run(config, inv, a)
         elif not bring_up(config, a):
             raise Fail("the node for %s is not running. %s" % (config, start_again(config)))
+    if service:
+        with contextlib.redirect_stdout(sys.stderr):
+            cmd_restart(argparse.Namespace(config=config, bin=a.bin))
     # The node asks again by itself while the inviting node is busy; whoever watches should know why nothing happens.
     # Past the time for the network to come up (30 s) and to reach the inviting node, it was reached.
     turn = max(a.wait, JOIN_TURN)
@@ -10751,6 +10913,8 @@ def main():
     p.add_argument("--listen", metavar="HOST:PORT", help="first join: a UDP address peers can dial directly")
     p.add_argument("--wait", type=int, default=60, help="seconds to reach the inviting node before printing a reply instead")
     p.add_argument("--no-notify", action="store_true", help="leave the settings of Claude Code and Codex alone")
+    p.add_argument("--put-aside", action="store_true", help="leave the network that this computer is in, such as one you started "
+                   "yourself, and take this invite. Nothing is deleted: its keys and mail go into a folder beside")
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
     p.add_argument("--lookalike", action="append", metavar="NAME",

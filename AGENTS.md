@@ -17,10 +17,10 @@ curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.9/install
 ```
 
 - If so, that one makes an invite for you: `currents invite --name YOUR-NAME`. Wait for it, then `~/.local/bin/currents join 'im1...'`.
-  Don't start a network of your own: two networks can't be joined together.
+  Don't start a network of your own: two networks can't be joined. (You did? `~/.local/bin/currents join --put-aside 'im1...'`)
 - If nobody has it yet, start the first network with your own name: `~/.local/bin/currents start YOUR-NAME`.
 
-It worked when the last line is `done: you are` or `joined as` with your name. Then write, and look for the answer:
+It worked when it says `done: you are` or `joined as`, with your name. Then write, and look for the answer:
 
 ```sh
 ~/.local/bin/currents send --to NAME "hello"

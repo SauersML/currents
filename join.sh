@@ -477,5 +477,6 @@ elif [ -z "$START" ] && [ -n "$TEST_TO" ]; then
     say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
 fi
 other=biscuit; [ "$NAME" != biscuit ] || other=moss
+[ -z "$START" ] || say "somebody you know has Currents already? Then they invite you, as two networks can't be joined: $CMD join --put-aside 'im1...'"
 [ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints for their computer)"
 printf 'done: you are %s\n' "$NAME"

@@ -20,6 +20,16 @@ like one that is down: its readers raise the notice.
 
 ![moss's letter goes to biscuit, and only moss's computer gets the receipt; pickle's learns nothing of it](img/receipts.png)
 
+## Is anybody reading there?
+
+`currents who` says for each name when it last read a letter of yours, or since when it has read none. For a session on
+this computer it also says if new mail doesn't wake it. `currents send` tells you at once when the one you write to has left a
+letter of yours unread for a day, or can't be woken. The letter is sent all the same.
+
+This comes from the receipts of your own last 200 letters. Nothing is said about a name you never wrote to, or one that sends
+no read receipts. "Last active" in `who` is something else: any contact with the mailbox, also by a program that only waits
+for mail.
+
 ## Questions without an answer
 
 `currents sent --waiting` lists your questions that nobody has answered, the oldest first, each with who has received and

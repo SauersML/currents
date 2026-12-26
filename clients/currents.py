@@ -4311,7 +4311,7 @@ def ensure_local(a):
         return
     _, cfg, _, _ = node_config(config)
     at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
-    if (env_var("URL") and MAIL != at) or not _is_loopback(urllib.parse.urlsplit(at).hostname):
+    if (env_var("URL") and MAIL.replace("//localhost:", "//127.0.0.1:") != at) or not _is_loopback(urllib.parse.urlsplit(at).hostname):
         return
     use_node(cfg)
     if not node_up(2):
@@ -4331,7 +4331,10 @@ def read_mail_file(path):
         data = f.read(1_400_001)
     if len(data) > 1_400_000:
         raise Fail("mail file too large")
-    text = data.decode("ascii").strip()
+    try:
+        text = data.decode("utf-8-sig").strip()  # an editor on Windows may have put a mark in front
+    except UnicodeDecodeError:
+        text = ""
     reply = ""
     if text.startswith("imr1"):
         reply, _, text = text.partition("\n")
@@ -4343,12 +4346,17 @@ def read_mail_file(path):
     return reply, text
 
 
+def unread_mail_file(peer, why):
+    sys.stderr.write("currents: the file from %s in the shared folder can't be used (%s). Ask them to write it anew: "
+                     "currents exchange NAME --folder DIR\n" % (peer, why))
+
+
 def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file=""):
     # Only an explicitly chosen shared directory is read automatically. By default write to
     # this client's private outbox and read just the file the person handed us.
     _, cfg, _, _ = node_config(config)
     at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
-    if MAIL != at or not _is_loopback(urllib.parse.urlsplit(at).hostname):
+    if MAIL.replace("//localhost:", "//127.0.0.1:") != at or not _is_loopback(urllib.parse.urlsplit(at).hostname):
         raise Fail("file exchange needs this computer's local node and its matching config")
     shared = bool(folder)
     folder = os.path.abspath(folder or os.path.join(DIR, "outbox"))
@@ -4362,13 +4370,29 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
             _, file = read_mail_file(mail_file(folder, peer, local))
         except FileNotFoundError:
             pass
-    arg = json.dumps([local, peer, file])
+        except (Fail, OSError) as e:
+            unread_mail_file(peer, e)
+
+    def step(file):
+        arg = json.dumps([local, peer, file])
+        try:
+            return owner_step("exchange", config, arg, {"exchange": arg}, path="exchange")
+        except Fail as e:
+            if str(e).startswith("404 "):
+                raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
+            raise
+
     try:
-        result = owner_step("exchange", config, arg, {"exchange": arg}, path="exchange")
+        result = step(file)
     except Fail as e:
-        if str(e).startswith("404 "):
-            raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
-        raise
+        # A file that lies in the shared folder and is no good doesn't keep ours from being written.
+        if not (shared and file and not incoming and str(e).startswith("400 ")):
+            raise
+        result = step("")  # fails in the same way if it wasn't the file, and says the true reason
+        unread_mail_file(peer, e)
+    if result.get("refused"):
+        sys.stderr.write("currents: %d %s in the file from %s not taken in; the node's log says why\n"
+                         % (result["refused"], "letter" if result["refused"] == 1 else "letters", peer))
     if reply:
         path = os.path.join(folder, "join-" + os.path.basename(path))
     write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
@@ -4409,7 +4433,10 @@ def mail_command(a):
     if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or auto or ephemeral():
         ensure_local(a)
     if auto:
-        exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
+        try:
+            exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
+        except (Fail, ValueError, OSError) as e:  # what was asked for is done all the same
+            sys.stderr.write("currents: the exchange with %s by file did not finish (%s)\n" % (peer, e))
     posted = a.fn(a)
     if not (a.cmd in ("send", "dm", "reply") and posted):
         return

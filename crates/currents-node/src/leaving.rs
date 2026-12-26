@@ -864,6 +864,19 @@ mod tests {
         assert!((0..9).all(|i| all.contains(&format!("shells {i}"))), "{all}");
     }
 
+    /// A letter takes its place with the guard, not with the session it is from.
+    #[test]
+    fn a_letter_of_a_session_waits_for_room_with_its_guard() {
+        let (mac, _, dir) = with_folder();
+        let [tests] = callers(&mac, ["h.eve.tests"]);
+        set(&dir, "h.eve", "exit 0");
+        let ask = || mac.may_leave(&tests, json!({ "kind": "letter", "text": "a shell" }), &[]);
+        let held: Vec<_> = (0..AT_ONCE).map(|_| mac.guard_asked.turn(vec!["h.eve".into()]).ok().unwrap()).collect();
+        assert_eq!(ask().err().map(|e| e.status), Some(429));
+        drop(held);
+        assert!(ask().is_ok());
+    }
+
     /// Another member's program may have said more beside a post than this version knows. That goes to a new member as well.
     #[test]
     fn what_is_not_understood_beside_an_earlier_post_is_shown_as_it_is() {

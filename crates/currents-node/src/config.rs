@@ -59,6 +59,10 @@ pub struct Config {
     /// Whether a relay may also have a certificate from an issuer that only this computer's system knows (relay_tls.rs).
     #[serde(default = "default_true")]
     pub system_certificates: bool,
+    /// A web proxy, `http://HOST:PORT`, taken when no relay is reached without it (ways.rs). The client writes in the one that is
+    /// set in the system.
+    #[serde(default)]
+    pub proxy: Option<String>,
     /// Days this node keeps envelopes it cannot open (mail for other hosts, kept to pass on to peers that missed it);
     /// 0 keeps them for good. Default 14, the life of a node's rotating encryption keys.
     #[serde(default = "default_relay_days")]
@@ -90,9 +94,9 @@ pub struct Config {
     pub cache_mb: u64,
 }
 
-const KEYS: [&str; 23] = ["data_dir", "api_listen", "api_also", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
+const KEYS: [&str; 24] = ["data_dir", "api_listen", "api_also", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "live_pace_s", "receipts", "relay_days",
-                          "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb", "system_certificates"];
+                          "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb", "system_certificates", "proxy"];
 
 /// Whether env var `CURRENTS_<name>` (or its old name) is set to a true value (1, true, yes, on).
 pub fn env_on(name: &str) -> bool {

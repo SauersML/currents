@@ -2950,6 +2950,8 @@ def first_run(config, inv, a):
     cfg = {"data_dir": "data", "api_listen": a.api, "iroh_port": port, "relay": ["n0"] if "n0" in inv["relay"] else [],
            "node_key_file": "node.seed", "members_file": "members.json",
            "identities_dir": os.path.join(DIR, "identities")}  # the node signs posts with these keys
+    if system_proxy():
+        cfg["proxy"] = system_proxy()
     # Whatever is here without a config is of a try that was cut off. The config comes last and whole, so with it all is there;
     # the 0 says that no program was started yet. Owner-only whatever the umask: the node refuses files others can write.
     set_aside(config)
@@ -3296,6 +3298,39 @@ def proxies(old=None):
     return found or dict(old or {}), [n for n, v in found.items() if "@" in v]
 
 
+def system_proxy():
+    # The web proxy in this system's settings, http://HOST:PORT; None if there is none, or this session names one itself. A script
+    # that picks one (PAC) is not read. One with a password isn't taken: it would stand in the config.
+    if any(os.environ.get(n) for n in PROXIES):
+        return None
+    try:
+        if sys.platform == "darwin" or os.name == "nt":
+            found = urllib.request.getproxies()
+            at = found.get("https") or found.get("http") or ""
+        elif shutil.which("gsettings"):  # GNOME
+            ask = lambda what, key: _quiet("gsettings", "get", "org.gnome.system.proxy" + what, key).stdout.strip().strip("'")
+            hosts = [(ask("." + w, "host"), ask("." + w, "port")) for w in ("https", "http")] if ask("", "mode") == "manual" else []
+            at = next(("%s:%s" % h for h in hosts if h[0] and h[1] not in ("", "0")), "")
+        else:
+            at = ""
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    m = re.fullmatch(r"(?:https?://)?([A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:]+\]):(\d{1,5})/?", at)
+    return "http://%s:%s" % m.groups() if m else None
+
+
+def note_proxy(config):
+    # Writes the system's web proxy into the node's config, which takes it when no relay is reached without. True: it is new there.
+    found = system_proxy()
+    if not found or not has_config(config):
+        return False
+    cfg = node_config(config)[1]
+    if cfg.get("proxy") == found:
+        return False
+    write_private(config, json.dumps(dict(cfg, proxy=found), indent=1))
+    return True
+
+
 def windows_setting(name):
     import winreg
     for root, path in ((winreg.HKEY_CURRENT_USER, "Environment"),
@@ -3526,6 +3561,7 @@ def cmd_restart(a):
                        "https://github.com/SauersML/currents/blob/main/docs/upgrade-before-2027-01-15.md")
         if not build:
             raise Fail("what answers at the node's address is not a node; nothing was changed")
+    note_proxy(config)
     file = service_file(config)
     service = os.path.splitext(os.path.basename(file))[0] if file else None
     pids = node_processes(config)
@@ -3905,7 +3941,7 @@ def check_reach(info, net, web, newest=True):
     who = "a computer you let in" if net["invited"] else "the computer that invited you" if tried == 1 else "the other computers"
     if there:
         way = "directly" if not net["relayed"] else "through a relay" if not net["directly"] else "some directly, some through a relay"
-        return "good", "%s %s, %s" % (who if tried == 1 else "%d of %d other computers" % (there, tried), "answers" if tried == 1 else "answer", way) + (
+        return "good", "%s %s, %s" % (who if tried == 1 else "%d of %d other computers" % (there, tried), "answers" if tried == 1 else "answer", way + (" and this network's web proxy" if net.get("proxy") and net["relayed"] else "")) + (
             ". This network opens what goes to the relay, with a certificate your computer trusts: it sees which computers talk, no letters"
             if net.get("relay_opened") else ""), None
     if net["refused"]:
@@ -4146,9 +4182,10 @@ def cmd_join(a):
                           timeout=turn + 45)
     try:
         out = ask()
-        if out.get("unreachable") == NO_RELAY and not fresh and any(os.environ.get(n) for n in PROXIES):
-            # The node of an earlier try, from before the proxy was set in this terminal.
-            sys.stderr.write("currents: no relay was reached. Starting the node here again, now with the web proxy that is set in this terminal\n")
+        if out.get("unreachable") == NO_RELAY and not fresh and (any(os.environ.get(n) for n in PROXIES) or note_proxy(config)):
+            # The node of an earlier try, from before the proxy was set.
+            sys.stderr.write("currents: no relay was reached. Starting the node here again, now with the web proxy that is set %s\n"
+                             % ("in this terminal" if any(os.environ.get(n) for n in PROXIES) else "in this system"))
             with contextlib.redirect_stdout(sys.stderr):
                 cmd_restart(argparse.Namespace(config=config, bin=a.bin))
             out = ask()

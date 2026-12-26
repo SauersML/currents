@@ -285,6 +285,8 @@ pub struct Node {
     pub net_wake: tokio::sync::Notify,
     /// Until when a join under way needs the network, before any other node is on the trust file.
     pub net_wanted: Mutex<Option<std::time::Instant>>,
+    /// The way to the relays that the network is opened with (ways.rs).
+    pub(crate) net_way: Mutex<crate::ways::Ways>,
     /// Why the network could not be opened the last time, for whoever waits for it (`net::why_shut`).
     pub net_fault: Mutex<Option<String>>,
     /// A peer can ask us to pull from itself, never to dial a third party.
@@ -445,6 +447,7 @@ impl Node {
             resync: tokio::sync::Notify::new(),
             net_wake: tokio::sync::Notify::new(),
             net_wanted: Mutex::new(None),
+            net_way: Mutex::default(),
             net_fault: Mutex::new(None),
             pull: Mutex::new(HashSet::new()),
             pull_due: tokio::sync::Notify::new(),

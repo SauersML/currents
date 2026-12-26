@@ -2122,6 +2122,45 @@ print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_out
     print("ok: a suite's signal reaches one process")
 
 
+def the_systems_proxy():
+    # The web proxy in the system's settings goes into the node's config, unless this session names one; one with a password doesn't.
+    im = load()
+    was = {n: os.environ.pop(n) for n in im.PROXIES if n in os.environ}
+    kept = im.urllib.request.getproxies, im.sys, im._quiet, im.shutil
+    try:
+        im.sys = type("sys", (), {"platform": "darwin"})
+        for found, want in (({}, None), ({"https": "http://proxy.work:3128"}, "http://proxy.work:3128"), ({"https": "proxy.work:3128", "http": "x:1"}, "http://proxy.work:3128"),
+                            ({"http": "http://10.0.0.1:80/"}, "http://10.0.0.1:80"), ({"https": "http://me:secret@proxy.work:3128"}, None),
+                            ({"https": "http://proxy.work:3128/x y"}, None), ({"https": "http://[fd00::1]:3128"}, "http://[fd00::1]:3128")):
+            im.urllib.request.getproxies = lambda: found
+            assert im.system_proxy() == want, (found, im.system_proxy())
+        im.urllib.request.getproxies = lambda: {"https": "http://proxy.work:3128"}
+        os.environ["HTTPS_PROXY"] = "http://mine:1"
+        assert im.system_proxy() is None, "this session's own comes first"
+        del os.environ["HTTPS_PROXY"]
+        with tempfile.TemporaryDirectory() as d:
+            config = os.path.join(d, "config.json")
+            assert im.note_proxy(config) is False and not os.path.exists(config), "no config: nothing is made"
+            im.write_private(config, json.dumps({"api_listen": "127.0.0.1:1", "node_key_file": "k", "members_file": "m"}), create=True)
+            assert (im.note_proxy(config), im.note_proxy(config)) == (True, False), "new once"
+            with open(config) as f:
+                assert json.load(f) == {"api_listen": "127.0.0.1:1", "node_key_file": "k", "members_file": "m", "proxy": "http://proxy.work:3128"}
+            im.urllib.request.getproxies = lambda: {}
+            assert im.note_proxy(config) is False and "proxy.work" in open(config).read(), "at home it stays: the node tries both ways"
+        if os.name != "nt":  # GNOME
+            im.sys = type("sys", (), {"platform": "linux"})
+            im.shutil = type("shutil", (), {"which": lambda n: n})
+            said = {("", "mode"): "'manual'", (".https", "host"): "'gate.work'", (".https", "port"): "8080", (".http", "host"): "''", (".http", "port"): "0"}
+            im._quiet = lambda *a: type("p", (), {"stdout": said[a[2].removeprefix("org.gnome.system.proxy"), a[3]] + "\n"})
+            assert im.system_proxy() == "http://gate.work:8080"
+            said["", "mode"] = "'none'"
+            assert im.system_proxy() is None
+    finally:
+        im.urllib.request.getproxies, im.sys, im._quiet, im.shutil = kept
+        os.environ.update(was)
+    print("ok: the system's web proxy is found, and handed to the node")
+
+
 def the_view_can_be_read():
     # Its faintest words stand out from what is behind them (4.5 to 1), in light and dark, and commas part what stands in one line.
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "currents-node", "src", "ui.html"), encoding="utf-8") as f:
@@ -3408,6 +3447,7 @@ if __name__ == "__main__":
     quiet_commands()
     one_key_for_a_name()
     one_process_only()
+    the_systems_proxy()
     the_view_can_be_read()
     limits_allow_for_the_machine()
     every_command_in_help()

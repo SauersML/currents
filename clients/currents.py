@@ -3905,7 +3905,9 @@ def check_reach(info, net, web, newest=True):
     who = "a computer you let in" if net["invited"] else "the computer that invited you" if tried == 1 else "the other computers"
     if there:
         way = "directly" if not net["relayed"] else "through a relay" if not net["directly"] else "some directly, some through a relay"
-        return "good", "%s %s, %s" % (who if tried == 1 else "%d of %d other computers" % (there, tried), "answers" if tried == 1 else "answer", way), None
+        return "good", "%s %s, %s" % (who if tried == 1 else "%d of %d other computers" % (there, tried), "answers" if tried == 1 else "answer", way) + (
+            ". This network opens what goes to the relay, with a certificate your computer trusts: it sees which computers talk, no letters"
+            if net.get("relay_opened") else ""), None
     if net["refused"]:
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":

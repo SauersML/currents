@@ -191,8 +191,10 @@ pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// `pq_transport_only`, refuse classical peers; otherwise accept them with a warning). Relays are reached through the
 /// HTTP(S) proxy that HTTPS_PROXY / HTTP_PROXY name, if any: in a sandbox whose only way out is such a proxy (many
 /// cloud agent workspaces), that is the only way the node meets a relay and so any other node.
-pub fn endpoint_builder(strict: bool) -> iroh::endpoint::Builder {
+/// `system_certs`: config `system_certificates` (relay_tls.rs).
+pub fn endpoint_builder(strict: bool, system_certs: bool) -> iroh::endpoint::Builder {
     Endpoint::builder(presets::Minimal).crypto_provider(crypto_provider())
+        .ca_tls_config(crate::relay_tls::config(system_certs))
         .proxy_from_env()
         .hooks(PostQuantumGate { strict, warned: Default::default() })
 }
@@ -708,6 +710,7 @@ pub async fn check(node: &Node) -> serde_json::Value {
     if configured {
         let connected = iroh::Watcher::get(&mut d.endpoint.home_relay_status()).iter().any(|r| r.is_connected());
         out["relay"] = if connected { "connected" } else { "unreachable" }.into();
+        if connected && crate::relay_tls::by_system() { out["relay_opened"] = true.into(); }
     }
     out
 }
@@ -2537,7 +2540,7 @@ fn why_shut(cfg: &Config) -> String {
 }
 
 async fn open(cfg: &Config, node: Arc<Node>, outbound: Outbound) -> Result<Net> {
-    let mut builder = endpoint_builder(cfg.pq_only());
+    let mut builder = endpoint_builder(cfg.pq_only(), cfg.system_certificates);
     if cfg.iroh_ip.is_some() { builder = builder.clear_ip_transports(); }
     builder = builder.bind_addr(SocketAddrV4::new(cfg.iroh_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), cfg.iroh_port))?;
     open_with(builder, cfg, node, outbound).await
@@ -2982,7 +2985,7 @@ mod tests {
     use crate::invite::{tests as invites, Outcome};
 
     async fn local_endpoint(key: Option<&Seed>) -> Result<Endpoint> {
-        let b = endpoint_builder(false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled);
+        let b = endpoint_builder(false, false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled);
         Ok(match key { Some(k) => b.secret_key(SecretKey::from_bytes(k.bytes())), None => b }.bind().await?)
     }
 
@@ -3193,11 +3196,11 @@ mod tests {
             b.bind_addr(local)?.relay_mode(RelayMode::Disabled).bind().await.map_err(anyhow::Error::from)
         };
         let (tx, mut rx) = mpsc::channel(4);
-        let server = bind(endpoint_builder(true)).await?;
+        let server = bind(endpoint_builder(true, false)).await?;
         let router = Router::builder(server.clone()).accept(ALPN, Seen(tx)).spawn();
         let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
 
-        let client = bind(endpoint_builder(true)).await?;
+        let client = bind(endpoint_builder(true, false)).await?;
         let conn = client.connect(addr.clone(), ALPN).await?;
         assert_eq!(key_exchange(&conn), Some(rustls::NamedGroup::X25519MLKEM768), "dialer side");
         let at_server = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?.context("server saw no connection")?;
@@ -3225,7 +3228,7 @@ mod tests {
 
         // The default (not strict) accepts the older node both ways, over classical key exchange.
         let (lax_tx, mut lax_rx) = mpsc::channel(4);
-        let lax = bind(endpoint_builder(false)).await?;
+        let lax = bind(endpoint_builder(false, false)).await?;
         let lax_router = Router::builder(lax.clone()).accept(ALPN, Seen(lax_tx)).spawn();
         let lax_addr = EndpointAddr::new(lax.id()).with_ip_addr(lax.bound_sockets()[0]);
         let in_conn = tokio::time::timeout(Duration::from_secs(10), old.connect(lax_addr, ALPN)).await??;
@@ -3307,7 +3310,7 @@ mod tests {
             let start = if i == 0 { with_relay.clone() } else { list.clone() };
             let node = Arc::new(Node::new(Store::open(&dir.join(format!("{i}.sqlite")))?, start, key, opts, tx));
             node.certify_identities();
-            let net = start_with(endpoint_builder(false).clear_ip_transports(), &cfg, node.clone(), rx).await?;
+            let net = start_with(endpoint_builder(false, false).clear_ip_transports(), &cfg, node.clone(), rx).await?;
             hosts.push((node, net));
         }
         std::fs::write(&file, serde_json::to_vec(&with_relay)?)?;
@@ -3373,7 +3376,7 @@ mod tests {
         let page = call(&peer, &network, &Req::CertsFor { issuer: issuer.clone() }).await?;
         assert!(!page.more_trust && page.certs.len() == 1 && page.certs[0].node == issuer);
 
-        let outsider = endpoint_builder(false).clear_ip_transports()
+        let outsider = endpoint_builder(false, false).clear_ip_transports()
             .relay_mode(relay_mode(std::slice::from_ref(&url))?).bind().await?;
         let attempt = tokio::time::timeout(Duration::from_secs(10), async {
             let conn = outsider.connect(at_relay, SYNC_ALPN).await?;
@@ -3483,7 +3486,7 @@ mod tests {
         let mut nets = Vec::new();
         for (node, addr, cfg, rx) in nodes {
             until("the port is free", || is_free(addr)).await;
-            let net = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, node.clone(), rx).await?;
+            let net = start_with(endpoint_builder(false, false).bind_addr(addr)?, &cfg, node.clone(), rx).await?;
             nets.push((node, net));
         }
         Ok(nets)
@@ -4105,7 +4108,7 @@ mod tests {
         net_c.shutdown().await?;
         net_a.sync.asked.lock().unwrap().clear();
         until("the port is free again", || is_free(addr)).await;
-        let net_c = start_with(endpoint_builder(false).bind_addr(addr)?, &cfg, nc.clone(), mpsc::channel(32).1).await?;
+        let net_c = start_with(endpoint_builder(false, false).bind_addr(addr)?, &cfg, nc.clone(), mpsc::channel(32).1).await?;
         until("quiet after a restart", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         assert!(net_a.sync.asked.lock().unwrap().iter().any(|(_, what)| what == "Days"));
         net_a.shutdown().await?;
@@ -4289,7 +4292,7 @@ mod tests {
         na.ingest(c_old.clone())?.context("old mail at a")?;
         na.store.conn().execute("UPDATE messages SET received = ?1 WHERE env_id = ?2", rusqlite::params![old, c_old.id])?;
         assert!(na.store.served_envelopes(&[c_old.id.clone()], &na.served_for(&c.public()))?.is_empty(), "too old to be served");
-        let endpoint = endpoint_builder(false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+        let endpoint = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
         let (tx, mut asked) = mpsc::unbounded_channel();
         let router = Router::builder(endpoint).accept(SYNC_ALPN, Listen { node: nc, asked: tx }).spawn();
@@ -4357,7 +4360,7 @@ mod tests {
         assert!(nodes[0].0.needs_proof(&day)?);
         let mut peers = Vec::new();
         for (s, addr) in [(&b, &addrs[1]), (&c, &addrs[2])] {
-            let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+            let peer = endpoint_builder(false, false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
                 .secret_key(SecretKey::from_bytes(s.bytes())).bind().await?;
             let (tx, asked) = mpsc::unbounded_channel();
             peers.push((Router::builder(peer).accept(SYNC_ALPN, Peer { day: day.clone(), hash: hash.clone(), asked: tx }).spawn(), asked));
@@ -4443,7 +4446,7 @@ mod tests {
         for id in [&whole, &damaged] {
             node.store.conn().execute("INSERT INTO pending_blobs VALUES (?1)", [id])?;
         }
-        let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+        let peer = endpoint_builder(false, false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
         let (tx, mut asked) = mpsc::unbounded_channel();
         let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx)).spawn();
@@ -4531,7 +4534,7 @@ mod tests {
         let refused: Vec<_> = (0..=IDS_PER_GET).map(|i| envelope_dated(&writer, &olga, "olga", &format!("{i}, from an agent not known yet"), None, at(noon))).collect();
         let new = envelope_dated(&writer, &pat, "pat", "written later that day", None, at(noon + 1000));
         let mail = Arc::new(std::sync::Mutex::new(refused.clone()));
-        let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+        let peer = endpoint_builder(false, false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
         let (tx, mut asked) = mpsc::unbounded_channel();
         let router = Router::builder(peer).accept(SYNC_ALPN, Peer { mail: mail.clone(), asked: tx }).spawn();
@@ -4632,7 +4635,7 @@ mod tests {
         let mut nodes = stopped(&[list.clone(), list.clone()], &[a, c.clone()], std::slice::from_ref(&cert))?;
         let (writer, addr, ..) = nodes.pop().unwrap();
         let m = envelope_dated(&writer, &olga, "olga", "fetched before it broke off", Some(cert), currents_core::now_ts());
-        let peer = endpoint_builder(false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+        let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
         let router = Router::builder(peer).accept(SYNC_ALPN, BreaksOff(m.clone())).spawn();
         let nodes = running(nodes).await?;

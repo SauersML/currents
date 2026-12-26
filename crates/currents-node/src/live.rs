@@ -1395,7 +1395,7 @@ mod tests {
     }
 
     async fn endpoint(key: &Seed) -> Result<Endpoint> {
-        Ok(crate::net::endpoint_builder(false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled)
+        Ok(crate::net::endpoint_builder(false, false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(key.bytes())).bind().await?)
     }
 

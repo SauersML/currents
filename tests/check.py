@@ -237,6 +237,12 @@ def main():
         im.node_exe = was
         check("a node that still runs an older program", r[0] == "wrong" and "still runs 0.0.9" in r[1] and r[2] == "currents restart", str(r))
 
+        # A network that opens TLS with a certificate which this computer's system trusts.
+        net = dict(joined=True, network="up", relay="connected", peers=1, invited=False, tried=1, directly=0, relayed=1, refused=0)
+        plain, opened = im.check_reach({}, net, True), im.check_reach({}, dict(net, relay_opened=True), True)
+        check("a network that opens the way to the relay is named, and is no fault", plain == ("good", "the computer that invited you answers, through a relay", None)
+              and opened[0] == "good" and opened[1].startswith(plain[1] + ". This network opens") and "no letters" in opened[1], str(opened))
+
         # The disk.
         said("a full disk", "b", "disk", "100M free", "currents storage", FREE=str(100 << 20))
         rc, out = cl("b", "storage")

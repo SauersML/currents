@@ -720,10 +720,15 @@ pub fn fits(node: &Node, current: &str, names: &[String]) -> Result<(), ApiError
     fits(&state, names).map_err(|e| refused(e, " (counted with those who have open invites into it: currents invite list)"))
 }
 
-/// Whether somebody could still join with an invite of this node.
-pub fn any_open(node: &Node) -> anyhow::Result<bool> {
-    Ok(node.store.read().query_row("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NULL AND exp > ?)",
-                                   [now_millis()], |r| r.get(0))?)
+/// How long after an invite was revoked this node still answers whoever comes with it, so that they hear that, and not that this
+/// computer can't be reached.
+pub const REVOKED_ANSWERED_MS: i64 = 3_600_000;
+
+/// Whether somebody may still come with an invite of this node: to join, or to hear that it was revoked a short time ago.
+pub fn any_awaited(node: &Node) -> anyhow::Result<bool> {
+    let now = now_millis();
+    Ok(node.store.read().query_row("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NULL AND (exp > ?1 OR revoked_ms BETWEEN ?2 AND ?1))",
+                                   [now, now - REVOKED_ANSWERED_MS], |r| r.get(0))?)
 }
 
 /// A join on its way: the checked invite and the reply this node presents to the inviting node.
@@ -1676,6 +1681,20 @@ pub(crate) mod tests {
         let c = node_on([5u8; 32], &[]);
         a.members.read().unwrap().validate().unwrap();
         assert_eq!(answer(&a, &c, &reply_of(&c, &issue(&a, "lark", "", "alice", 0, "").unwrap(), "lark"))["scoped"], true, "others are guests as before");
+    }
+
+    /// The network stays open for an hour, also across a restart: the time is in the store.
+    #[test]
+    fn who_comes_with_an_invite_just_revoked_is_still_answered() {
+        let a = node_on([5u8; 32], &["alice"]);
+        assert!(a.is_alone().unwrap());
+        make(&a, "bob", "alice/plan");
+        assert!(!a.is_alone().unwrap());
+        revoke(&a, &signed(&a, "revoke", "bob", json!({ "name": "bob" }))).unwrap();
+        assert!(!a.is_alone().unwrap(), "revoked just now");
+        let ago = |ms: i64| { a.store.conn().execute("UPDATE join_invites SET revoked_ms = ?1, exp = ?1", [now_millis() - ms]).unwrap(); a.is_alone().unwrap() };
+        assert!(!ago(REVOKED_ANSWERED_MS - 60_000));
+        assert!(ago(REVOKED_ANSWERED_MS + 1000));
     }
 
     #[test]

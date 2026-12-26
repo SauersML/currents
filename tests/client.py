@@ -3001,6 +3001,25 @@ def opencode():
         p.stdin.close()
         assert p.wait(20) == 0
 
+        # Two windows with the same session: the one somebody wrote in last has its mail, however often they wrote in the other.
+        here, there = bridge(), bridge()
+        for _ in range(3):
+            tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
+            assert line(here, "state", session="ses_two", state="owner")
+            for _ in range(2):  # written in again, while it has the mail
+                tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
+            tell(here, type="child", session="ses_kid", of="ses_two", n=8)
+            assert line(here, "done", n=8), "it has read them"
+            tell(there, type="open", session="ses_two", dir=d, take=False, front=True)
+            assert line(there, "state", session="ses_two", state="owner")
+            e = line(here, "state", session="ses_two")
+            assert e and e["state"] == "standby", ("it stands by, and takes nothing back", e)
+            assert line(there, "state", 3, session="ses_two") is None
+            here, there = there, here
+        for p in (here, there):
+            p.stdin.close()
+            assert p.wait(20) == 0
+
         # A session's own wish leaves the plugin to the others, and to its own mail tools; one in a terminal takes it away.
         rc, out = cl("off", CURRENTS_SESSION="opencode:ses_one")
         assert rc == 0 and os.path.exists(plugin) and im.notify_is_off("moss"), out

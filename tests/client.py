@@ -3008,9 +3008,9 @@ def opencode():
 
         # Two windows with the same session: the one somebody wrote in last has its mail, however often they wrote in the other.
         here, there = bridge(), bridge()
+        tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
+        assert line(here, "state", session="ses_two", state="owner")
         for _ in range(3):
-            tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
-            assert line(here, "state", session="ses_two", state="owner")
             for _ in range(2):  # written in again, while it has the mail
                 tell(here, type="open", session="ses_two", dir=d, take=False, front=True)
             tell(here, type="child", session="ses_kid", of="ses_two", n=8)
@@ -3831,7 +3831,7 @@ def agy_only_from_path():
         d = os.path.realpath(d)
         for folder in ("repository", "programs"):
             os.mkdir(os.path.join(d, folder))
-        for name in ("agy" + end, "codex" + end):
+        for name in ("agy" + end, "agy.EXE"):
             with open(os.path.join(d, "repository", name), "w") as f:
                 f.write("#!/bin/sh\n")
             os.chmod(f.name, 0o755)
@@ -3845,18 +3845,28 @@ def agy_only_from_path():
                     raise AssertionError("with %r on PATH it started %r" % (entry, ran))
                 except im.Fail as e:
                     assert not ran and "not on PATH" in str(e), (entry, ran, e)
-                try:
-                    raise AssertionError("with %r on PATH it found %s" % (entry, im.codex_program({})))
-                except im.Fail as e:
-                    assert "not on PATH" in str(e), e
+            assert im.program_on_path("agy", windows=True) is None, "nor as Windows looks for it"
             right = os.path.join(d, "programs", "agy" + end)
             shutil.copy(os.path.join(d, "repository", "agy" + end), right)
             assert os.path.normcase(im.program_on_path("agy")) == os.path.normcase(right), im.program_on_path("agy")
+            # Every program that the client starts by its name, and one that a person names: a path says which one is meant.
+            for name in ("currents-node", "codex", "claude", "opencode"):
+                shutil.copy(right, os.path.join(d, "repository", name + end))
+            os.environ["PATH"] = os.pathsep + os.path.join(d, "programs")
+            for start in (lambda: im.node_exe(im.argparse.Namespace(bin=None)), lambda: im.codex_program({})):
+                try:
+                    raise AssertionError("it takes %s" % start())
+                except im.Fail as e:
+                    assert "not on PATH" in str(e), e
+            assert not im.opencode_is_1() and not ran, ran
+            assert im.typed_program("codex") is None and im.typed_program(os.path.join(".", "codex" + end)), "a path that was typed is taken"
+            shutil.copy(right, os.path.join(d, "programs", "agy.CMD"))
+            assert im.program_on_path("agy.CMD", windows=True) == os.path.join(d, "programs", "agy.CMD"), "a name with its ending"
         finally:
             os.chdir(here)
             im.subprocess.run = was
             os.environ.pop("PATH", None) if path is None else os.environ.update(PATH=path)
-    print("ok: agy and codex are started from a folder of PATH, never from the current folder")
+    print("ok: agy and the others are started from a folder of PATH, never from the current folder")
 
 
 def agy_presence_lock():

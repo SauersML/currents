@@ -53,8 +53,8 @@ def main():
                 f.write('#!/bin/sh\nexec %s "$@"\n' % " ".join(map(shlex.quote, words)))
             os.chmod(path, 0o755)
 
-    def run(who, *argv, also=None, **more):
-        p = subprocess.run(argv, env=dict(env(who), **(also or {})), cwd=home(who), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    def run(who, *argv, also=None, cwd=None, **more):
+        p = subprocess.run(argv, env=dict(env(who), **(also or {})), cwd=cwd or home(who), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, timeout=600, **more)
         return p.returncode, p.stdout
 
@@ -67,13 +67,13 @@ def main():
     with open(os.path.join(ROOT, "join.sh"), encoding="utf-8") as f:
         script = f.read()
 
-    def paste(who, invite, *more, release="", also=None):
+    def paste(who, invite, *more, release="", also=None, cwd=None):
         # RELEASE: the one that the script came with, as the release job writes it in.
         text = script.replace('RELEASE="" INSTALL_SHA256=""', "RELEASE=%s INSTALL_SHA256=%s" % (release, "0" * 64)) if release else script
         path = os.path.join(work, "join%s.sh" % release)
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-        return run(who, "bash", path, invite, *fresh(who), "--no-service", *more, also=also)
+        return run(who, "bash", path, invite, *fresh(who), "--no-service", *more, also=also, cwd=cwd)
 
     def invite(name):
         out = currents("moss", "invite", "--name", name)[1]
@@ -140,6 +140,16 @@ def main():
         proxy.server_close()
         check("behind a web proxy the node starts, and the same line goes on", rc == 0 and "already joined as fern" in out, out)
         check("and the proxy hears nothing of this computer's node", not [x for x in asked if "127.0.0.1" in x or "localhost" in x], asked[:5])
+
+        # In somebody else's repository, with an empty entry in PYTHONPATH, which is the current folder.
+        there, marks = os.path.join(work, "repository"), os.path.join(work, "marks")
+        os.mkdir(there)
+        for m in ("json", "ssl", "argparse", "os", "site", "encodings"):
+            with open(os.path.join(there, m + ".py"), "w") as f:
+                f.write("open(%r, 'a').write(%r)\n" % (marks, m + " "))
+        rc, out = paste("fern", line, "--no-test", also={"PYTHONPATH": ":/nowhere"}, cwd=there)
+        check("in a strange folder the line does the same", rc == 0 and "already joined as fern" in out, out)
+        check("and runs nothing of it", not os.path.exists(marks), os.path.exists(marks) and open(marks).read()[:200])
 
         # Removed.
         check("moss removes fern", currents("moss", "remove", "fern")[0] == 0)

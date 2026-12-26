@@ -18,6 +18,18 @@ Each session on a computer has its own name (docs/names.md); --as NAME uses anot
 Node: CURRENTS_URL (default http://127.0.0.1:8787); the first key seen at that URL is kept in nodes.json and checked
 on every later use.
 """
+import os
+import sys
+
+if __name__ == "__main__" and os.environ.get("PYTHONPATH"):
+    # An empty or relative entry there (PYTHONPATH=:/a/folder) is the current folder, which may be anybody's repository: nothing
+    # is imported from it. Hooks and agent programs start this file without python's -I.
+    try:
+        _here = {os.path.abspath(p) for p in os.environ["PYTHONPATH"].split(os.pathsep) if not os.path.isabs(p)}
+        sys.path[:] = [p for p in sys.path if os.path.abspath(p) not in _here]
+    except OSError:  # the current folder is gone
+        pass
+
 import argparse
 import base64
 import contextlib
@@ -30,7 +42,6 @@ from http.client import HTTPConnection, HTTPException, HTTPResponse
 import ipaddress
 import json
 import mimetypes
-import os
 import queue
 import re
 import shlex
@@ -39,7 +50,6 @@ import signal
 import socket
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -2677,7 +2687,7 @@ def owner_step(action, config, arg, body, timeout=60, path=None):
 
 
 def node_exe(a):
-    exe = getattr(a, "bin", None) or shutil.which("currents-node") or shutil.which("islandmail-node")  # the old name
+    exe = getattr(a, "bin", None) or program_on_path("currents-node") or program_on_path("islandmail-node")  # the old name
     if not exe:
         raise Fail("currents-node is not on PATH. The installer puts it there: https://github.com/SauersML/currents#install "
                    "(for one you built yourself: --bin PATH)")
@@ -3466,7 +3476,8 @@ def node_processes(config):
         pid = started_pid(config)
         try:
             # Bytes: what it says when there is none is in the system's language and code page.
-            said = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "PID eq %d" % pid], capture_output=True, timeout=30
+            tasklist = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "tasklist.exe")
+            said = subprocess.run([tasklist, "/FO", "CSV", "/NH", "/FI", "PID eq %d" % pid], capture_output=True, timeout=30
                                   ).stdout.decode("ascii", "replace") if pid and pid > 0 else ""
         except (OSError, subprocess.SubprocessError):
             return []
@@ -6171,7 +6182,10 @@ def opencode_options(name):
 def opencode_is_1():
     # Its config names plugins in another way than OpenCode 2's. Without an answer: 2.
     try:
-        out = subprocess.run([shutil.which("opencode") or "opencode", "--version"], capture_output=True, encoding="utf-8",
+        program = program_on_path("opencode")
+        if not program:
+            return False
+        out = subprocess.run([program, "--version"], capture_output=True, encoding="utf-8",
                              errors="replace", stdin=subprocess.DEVNULL, timeout=20).stdout
     except (OSError, subprocess.SubprocessError):
         return False
@@ -7297,7 +7311,7 @@ def cmd_guard(a):
         return
     if not a.program:
         raise Fail("which command? currents guard set -- COMMAND ...")
-    program = shutil.which(a.program[0])
+    program = typed_program(a.program[0])
     if not program:
         raise Fail("there is no program %s here" % a.program[0])
     command = [os.path.abspath(program)] + a.program[1:]
@@ -8150,7 +8164,7 @@ def set_up_tools():
             done.append(what + ("" if fn(*args) else " (they were there already)"))
         except Fail as e:
             sys.stderr.write("currents: %s\n" % e)
-    claude = shutil.which("claude")
+    claude = program_on_path("claude")
     if claude:
         here = True
         for folder in claude_dirs():
@@ -8335,7 +8349,7 @@ def live_program(a):
     if a.program:
         if a.hold:
             raise Fail("either --hold or a program after --, not both")
-        if not shutil.which(a.program[0]):
+        if not typed_program(a.program[0]):
             raise Fail("there is no program %s here" % a.program[0])
         shell = os.path.splitext(os.path.basename(a.program[0]))[0].lower() in SHELLS and a.program[1:2] in ([], ["-i"], ["-l"], ["-s"])
         if shell and not a.let_them_type and not getattr(a, "to", None):
@@ -8498,7 +8512,8 @@ def live_pipe(a, path):
                 a.ways = ways
                 say("connected with %s%s" % (_one_line(m["joined"]), _live_ends(m)))
                 if a.program:
-                    program = subprocess.Popen(a.program, env={**os.environ, "CURRENTS_WITH": m["joined"], "ISLANDMAIL_WITH": m["joined"]},
+                    argv = [typed_program(a.program[0]) or a.program[0]] + a.program[1:] if os.name == "nt" else a.program
+                    program = subprocess.Popen(argv, env={**os.environ, "CURRENTS_WITH": m["joined"], "ISLANDMAIL_WITH": m["joined"]},
                                                stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
                     out, source = program.stdin, program.stdout
                 if m["puts"] or program:
@@ -8622,13 +8637,15 @@ def for_cmd(program, target):
                        "quotation mark, and ( ) , ; only in one with a space" % (program, ascii(word)))
 
 
-def program_on_path(name, path=None):
+def program_on_path(name, path=None, windows=os.name == "nt"):
     # The program NAME in the folders of PATH and nowhere else. shutil.which looks in the current folder first on Windows, whatever
     # PATH it is given, and an empty or relative entry means that folder everywhere: the waiter runs in whatever folder it was
     # started from, somebody else's repository perhaps.
-    ends = [e for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";") if e] if os.name == "nt" else [""]
+    ends = [e for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";") if e] if windows else [""]
+    if windows and os.path.splitext(name)[1].upper() in map(str.upper, ends):
+        ends = [""]
     for folder in (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep):
-        folder = folder.strip('"') if os.name == "nt" else folder
+        folder = folder.strip('"') if windows else folder
         if not os.path.isabs(folder) or (os.name == "nt" and not os.path.splitdrive(folder)[0]):
             continue
         for end in ends:
@@ -8636,6 +8653,11 @@ def program_on_path(name, path=None):
             if os.path.exists(found) and not os.path.isdir(found) and os.access(found, os.X_OK):
                 return found
     return None
+
+
+def typed_program(name):
+    # The same for one that a person named, with a path perhaps: that is taken as it stands.
+    return shutil.which(name) if os.path.dirname(name) else program_on_path(name)
 
 
 def agy_args(args):

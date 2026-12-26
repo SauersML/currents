@@ -55,7 +55,7 @@ copyFileSync(source, extension);
 const log = join(work, "client.log");
 const client = join(work, "fake-client.mjs");
 writeFileSync(client, `
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 const record = (entry) => appendFileSync(process.env.FAKE_LOG, JSON.stringify(entry) + "\\n");
@@ -65,7 +65,10 @@ if (args[2] === "notify" && args[3] === "bridge") {
 		process.stderr.write(process.env.FAKE_STDERR);
 		process.exit(Number(process.env.FAKE_EXIT));
 	}
-	const notices = JSON.parse(process.env.FAKE_NOTICES || "[]");
+	// FAKE_KILLED: killed once that file is there; the next bridge has nothing, as the real one's cursor is past the notice.
+	const killed = process.env.FAKE_KILLED, again = killed && existsSync(killed);
+	if (killed && !again) setInterval(() => existsSync(killed) && process.kill(process.pid, "SIGKILL"), 20);
+	const notices = again ? [] : JSON.parse(process.env.FAKE_NOTICES || "[]");
 	const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
 	emit({ type: "state", state: "owner" });
 	const lines = createInterface({ input: process.stdin });
@@ -113,7 +116,9 @@ function load(as, oldName) {
 		tools: new Map(), handlers: {}, sent: [],
 		registerTool(tool) { this.tools.set(tool.name, tool); },
 		// Every handler for an event runs, as in Pi: also those of an earlier session_start.
+		listeners: 0,
 		on(event, handler) {
+			this.listeners++;
 			const earlier = this.handlers[event];
 			this.handlers[event] = earlier ? (...args) => (earlier(...args), handler(...args)) : handler;
 		},
@@ -279,7 +284,7 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	process.env.FAKE_NOTICES = JSON.stringify(["for either"]);
 	const pi = load("bob");
 	pi.busy = true;
-	const first = tui(), second = tui();
+	const first = tui(), second = tui(), listeners = pi.listeners;
 	first.idle = false;
 	await pi.handlers.session_start({}, first);
 	await until(() => pi.sent.length === 1);
@@ -295,8 +300,32 @@ const bridgeRuns = () => entries().filter((e) => e.args?.[3] === "bridge");
 	await until(replies);
 	const sent = pi.sent.map(({ message, options }) => `${message.content}:${options.triggerTurn}`).join();
 	check("the next session gets a notice from its own bridge only", sent === "for either:true,for either:true" && replies() === "ack", JSON.stringify([sent, replies()]));
+	check("a session adds no listeners to Pi, which can't take one off", pi.listeners === listeners, `${listeners}, then ${pi.listeners}`);
 	await pi.handlers.session_shutdown({}, second);
 	delete process.env.FAKE_NOTICES;
+}
+
+// A bridge that is killed puts nothing back, so the notice it handed over is still the session's to show.
+{
+	process.env.FAKE_NOTICES = JSON.stringify(["handed over"]);
+	process.env.FAKE_KILLED = join(work, "killed");
+	const pi = load("bob");
+	pi.busy = true;
+	const ctx = tui();
+	ctx.idle = false;
+	const before = bridgeRuns().length;
+	await pi.handlers.session_start({}, ctx);
+	await until(() => pi.sent.length === 1);
+	pi.handlers.agent_settled({ aborted: true });
+	writeFileSync(process.env.FAKE_KILLED, "");
+	await until(() => bridgeRuns().length === before + 2 && ctx.statuses.at(-1) === "mail bob");
+	pi.handlers.before_agent_start();
+	pi.handlers.before_agent_start();
+	const sent = pi.sent.map(({ message, options }) => `${message.content}:${options.triggerTurn}`).join();
+	check("after Escape and a killed bridge the notice still goes in, once", sent === "handed over:true,handed over:false", sent);
+	await pi.handlers.session_shutdown({}, ctx);
+	delete process.env.FAKE_NOTICES;
+	delete process.env.FAKE_KILLED;
 }
 
 // A bridge exit with code 2: an argument error means a client without the bridge, anything else is shown as it is;

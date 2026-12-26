@@ -1255,8 +1255,9 @@ mod tests {
     async fn a_file_opened_in_the_page_is_fetched_and_counts_as_opened() {
         let (node, alice, b, _, _rx) = crate::node::tests::setup();
         let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
-        let id = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
-        node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [id] })).unwrap();
+        let up = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
+        let id = node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [up] })).unwrap().row
+            .to_message()["files"][0]["id"].as_str().unwrap().to_string(); // sealed anew for its letter
         let sealed_file = node.store.get_blob(&id).unwrap().unwrap();
         let guest = currents_core::keys::fmt_key(&b.public());
         {   // as if a guest had sent it and nobody had opened it yet
@@ -1290,6 +1291,24 @@ mod tests {
         let opened = || node.store.conn().query_row("SELECT opened FROM guard_blobs WHERE id = ?", [&id], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!((sealed(addr, &key, &look, None).await.0, opened()), (200, 0));
         assert_eq!((sealed(addr, &key, &click, None).await.0, opened()), (200, 1));
+    }
+
+    /// A request with a date that no clock has gets the answer of a stale one, and the page goes on.
+    #[tokio::test]
+    async fn a_request_with_an_impossible_date_is_a_stale_one() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        for (i, t) in [i64::MIN, currents_core::now_millis().wrapping_add(i64::MIN), i64::MAX].into_iter().enumerate() {
+            let (_, body) = raw(addr, &crate::ui::client::seal_request(&key, t, &format!("{i:032}"), "/ui/api/me", None)).await;
+            assert_eq!(crate::ui::client::open_answer(&key, &body).unwrap().0["s"], 409, "{t}");
+        }
+        assert_eq!(sealed(addr, &key, "/ui/api/me", None).await.0, 200);
     }
 
     /// A page key that is refused leaves no view behind.

@@ -235,6 +235,11 @@ async fn take_body(s: &AppState, body: Body, full: bool) -> Result<(Vec<u8>, Opt
     match refused { Some(e) => Err(e), None => Ok((out, permit)) }
 }
 
+/// Whether a request dated `t`, any number at all, is of about `now`.
+fn fresh(now: i64, t: i64) -> bool {
+    now.abs_diff(t) <= FRESH_MS as u64
+}
+
 /// POST /ui/api/x. Anything that does not open under a live view's key gets the same 401; a stale or repeated request
 /// gets a sealed 409 carrying the node's time.
 pub async fn exchange(s: AppState, body: Body, full: bool) -> Response {
@@ -258,7 +263,7 @@ pub async fn exchange(s: AppState, body: Body, full: bool) -> Response {
     let taken = match s.ui.open.lock().unwrap().get_mut(&id) {
         Some(v) => {
             v.seen.retain(|_, at| *at >= now - FRESH_MS);
-            let ok = (now - t).abs() <= FRESH_MS && (16..=64).contains(&rid.len()) && v.seen.len() < MAX_SEEN;
+            let ok = fresh(now, t) && (16..=64).contains(&rid.len()) && v.seen.len() < MAX_SEEN;
             !(ok && v.seen.insert(rid.clone(), t).is_none())
         }
         None => return expired().into_response(),
@@ -561,7 +566,14 @@ pub(crate) mod client {
 
 #[cfg(test)]
 mod tests {
-    use super::{derive, frame, mask, open, seal, unframe, MIN_ANSWER};
+    use super::{derive, frame, fresh, mask, open, seal, unframe, FRESH_MS, MIN_ANSWER};
+
+    #[test]
+    fn a_request_is_of_now_or_it_is_not_whatever_number_it_is_dated() {
+        let now = currents_core::now_millis();
+        for t in [now, now - FRESH_MS, now + FRESH_MS] { assert!(fresh(now, t), "{}", t - now); }
+        for t in [now - FRESH_MS - 1, now + FRESH_MS + 1, 0, i64::MAX, i64::MIN, now.wrapping_add(i64::MIN)] { assert!(!fresh(now, t), "{t}"); }
+    }
 
     #[test]
     fn sealed_frames_pad_to_a_power_of_two_and_open_only_under_their_key_and_id() {

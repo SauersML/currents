@@ -59,6 +59,7 @@ function Wait-Download($d, [string]$what) {
         if (Test-Path $d.To) { Remove-Item -Force $d.To }
         if ($why -is [Net.WebException] -and $why.Response -and [int]$why.Response.StatusCode -eq 404) { return $false }
         if ($try -eq 3) { Die "could not download $($d.Url): $($why.Message). Does github.com open in a browser here? Nothing was changed" }
+        Write-Host "  trying again to download $($d.Url): $($why.Message)"
         Start-Sleep -Seconds 1
         $d = Start-Download $d.Url $d.To
     }
@@ -108,7 +109,7 @@ function New-Venv([string]$venv, [string[]]$what) {
 }
 # A program that runs beside this script; its exit code comes from Wait-Beside. Its words go to files in $tmp.
 function Start-Beside([string]$exe, [string[]]$rest, [string]$name) {
-    $p = Start-Process -FilePath $exe -ArgumentList (($rest | ForEach-Object { '"' + $_ + '"' }) -join " ") -NoNewWindow -PassThru `
+    $p = Start-Process -FilePath $exe -ArgumentList (($rest | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join " ") -NoNewWindow -PassThru `
         -RedirectStandardOutput (Join-Path $tmp "$name.out") -RedirectStandardError (Join-Path $tmp "$name.err")
     $null = $p.Handle   # else it forgets the exit code
     $p
@@ -823,6 +824,7 @@ try {
             [IO.File]::WriteAllText($with, "import runpy, sys`nsys.path.insert(0, sys.argv[1])`nsys.argv = sys.argv[2:]`nrunpy.run_path(sys.argv[0], run_name='__main__')`n")
             $checker = @($python) + @("-I", "-B", $with, (Join-Path $tmp "packages"))
         } else {
+            if ($fetching) { Write-Host "  the Python packages come through pip: $(Get-Content (Join-Path $tmp "packages.err") -ErrorAction SilentlyContinue | Select-Object -Last 1)" }
             New-Venv (Join-Path $tmp "venv") @("-r", $needed)
             $checker = @((Join-Path $tmp "venv\Scripts\python.exe"), "-I", "-B")
         }

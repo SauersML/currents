@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Settings files that belong to somebody else (Claude Code's settings.json, Antigravity's hooks.json): joining puts only
+"""Settings files that belong to somebody else (Claude Code's, Gemini CLI's settings.json, Antigravity's hooks.json): joining puts only
 our entries in, every other byte stays, and `notify off` gives the very file from before. What can't be changed for sure
 is left alone, and the entry to add is shown. No node needed.
 
@@ -80,12 +80,13 @@ def main():
     a, work = suite_args("currents")
     im = client_module()
     claude, agy = os.path.join(work, "claude"), os.path.join(work, "antigravity")
+    gemini = os.path.join(work, "gemini", ".gemini", "settings.json")
     im.DIR = os.path.join(work, "client")
-    for d in (claude, agy, os.path.join(im.DIR, "identities")):
+    for d in (claude, agy, os.path.dirname(gemini), os.path.join(work, "codex-of-setup"), os.path.join(im.DIR, "identities")):
         os.makedirs(d)
-    for n in ("bob", "bob.antigravity", "bob.pi", "carol"):
+    for n in ("bob", "bob.antigravity", "bob.gemini", "bob.pi", "carol"):
         write(os.path.join(im.DIR, "identities", n + ".json"), json.dumps({"name": n}))
-    os.environ.update(ANTIGRAVITY_CONFIG_DIR=agy, PI_CODING_AGENT_DIR=os.path.join(work, "pi"), CLAUDE_CONFIG_DIR=claude)
+    os.environ.update(ANTIGRAVITY_CONFIG_DIR=agy, GEMINI_CLI_HOME=os.path.join(work, "gemini"), PI_CODING_AGENT_DIR=os.path.join(work, "pi"), CLAUDE_CONFIG_DIR=claude)
     im.claude_dirs = lambda: [claude]
     im.start_cursor = lambda *_: None
     im.this_session = lambda: (None, None)
@@ -108,7 +109,8 @@ def main():
     def ours(path):
         return (load(path) or b"").count(b"notify hook")
     programs = (("Claude Code", os.path.join(claude, "settings.json"), lambda n: im.install_claude_code({"name": n})),
-                ("Antigravity", os.path.join(agy, "hooks.json"), lambda n: im.install_antigravity({"name": n})))
+                ("Antigravity", os.path.join(agy, "hooks.json"), lambda n: im.install_antigravity({"name": n})),
+                ("Gemini CLI", gemini, lambda n: im.change_settings(gemini, n, im.gemini_entries, im.gemini_piece(n))))
 
     for program, path, install in programs:
         for what, text in list(FILES.items()) + [("no file", None)]:
@@ -150,7 +152,7 @@ def main():
             write(path, text)
             told = quiet(install, "bob")
             check("%s, %s: nothing changes, and the entry to add is shown" % (program, what), load(path) == text.encode() and "left as it is" in told
-                  and "To add by hand" in told and "notify hook" in told and '"Stop"' in told, told)
+                  and "To add by hand" in told and "notify hook" in told and ('"AfterAgent"' if program == "Gemini CLI" else '"Stop"') in told, told)
         write(path, b'{"a": "\xff"}')
         told = quiet(install, "bob")
         check("%s, not UTF-8: nothing changes" % program, load(path) == b'{"a": "\xff"}' and "left as it is" in told, told)
@@ -241,31 +243,66 @@ def main():
     off(everything=True)
     check("a name that isn't this computer's stays", load(agy_file) == b'{"currents-somebody": {"enabled": true}}')
 
-    # join.sh on a computer that has joined already: Antigravity is set up when it isn't yet, or it is said what to add.
+    # `currents setup`, which join and start do: every program found here, each beside what its files hold, and out again.
     im.this_session = lambda: (None, None)
     im.own_prefix = lambda book=None: "bob."
+    im.main_name = lambda book=None: "bob"
     im._load_identity = lambda name, create=True: {"name": name}
-    which = im.shutil.which
-    im.shutil.which = lambda program, *more: "/x/agy" if program == "agy" else None
-    others = lambda: quiet(im.cmd_notify_others, argparse.Namespace(as_="bob"))
-    os.unlink(agy_file)
-    told = others()
-    check("notify others keeps an earlier `notify off`", not os.path.exists(agy_file) and not told, told)
+    im.find_program = lambda program: "/x/" + program if program != "claude" else None
+    im.sync_skill = lambda *_, **__: None
+    os.environ["CODEX_HOME"] = os.path.join(work, "codex-of-setup")
+    os.environ["OPENCODE_CONFIG_DIR"] = os.path.join(work, "opencode-of-setup")
+    os.environ.pop("CLAUDECODE", None)
+    im.claude_dir = lambda: os.path.join(work, "no-claude-here")
+    which, im.shutil.which = im.shutil.which, lambda program, *_, **__: "/x/" + program if program not in ("claude", "currents-node") else None
+    tools, toml = os.path.join(agy, "mcp_config.json"), os.path.join(os.environ["CODEX_HOME"], "config.toml")
+
+    def setup(remove=False):
+        try:
+            return quiet(im.cmd_setup, argparse.Namespace(as_=None, remove=remove))
+        except SystemExit as e:
+            return said.getvalue() + "exit %s" % e.code
+    theirs = {agy_file: '{"mine": {"enabled": true}}', tools: '{\n  "mcpServers": {"other": {"command": "x"}}\n}\n', toml: "a = 1\n",
+              gemini: '{"theme": "dark",\n "mcpServers": {"other": {"command": "x"}},\n "hooks": {"AfterAgent": [{"matcher": "*", "hooks": []}]}}'}
+    for path, text in theirs.items():
+        write(path, text)
+    off("bob.antigravity")
+    told = setup()
+    check("setup keeps an earlier `notify off`: the mail tools, but no hooks", ours(agy_file) == 0 and b'"bob.antigravity"' in load(tools)
+          and "Antigravity: set up; as bob.antigravity; its waking is turned off" in told, told)
     im.change_notify_state(lambda s: s.pop("agents"))
-    told = others()
-    check("else it sets up Antigravity, and says so", ours(agy_file) == 3 and "Antigravity is here: its sessions are bob.antigravity" in told, told)
-    now = load(agy_file)
-    check("a second time does nothing", not others() and load(agy_file) == now)
-    write(agy_file, REFUSED["comments"])
-    told = others()
-    check("a file it can't change is named, with what to add", load(agy_file) == REFUSED["comments"].encode() and agy_file in told and "notify hook" in told, told)
+    told = setup()
+    check("else it sets up every program, and says so", all(re.search("(?m)^%s: set up; " % p, told) for p in (
+        "Codex", "OpenCode", "Antigravity", "Gemini CLI", "Pi")) and "Claude Code:" not in told and "exit" not in told, told)
+    check("  the hooks and the mail tools are in", ours(agy_file) == 3 and ours(gemini) == 3 and im.tools_of(tools) == "bob.antigravity"
+          and im.tools_of(gemini) == "bob.gemini" and b"[mcp_servers.currents]" in load(toml), load(gemini))
+    check("  beside theirs", all(json.loads(load(f))["mcpServers"]["other"] == {"command": "x"} for f in (tools, gemini)), load(tools))
+    now = {f: load(f) for f in theirs}
+    setup()
+    check("  a second time changes nothing", now == {f: load(f) for f in theirs})
+    told = setup(remove=True)
+    check("  setup --remove gives back the very files", {f: load(f) for f in theirs} == {f: t.encode() for f, t in theirs.items()}
+          and "exit" not in told and not os.path.exists(im.opencode_paths()[0]) and not os.path.exists(im.pi_paths()[0]), told)
+    setup()
+    check("  and setup puts it in again", now == {f: load(f) for f in theirs}, load(gemini))
+    setup(remove=True)
+    write(tools, '{"mcpServers": {"currents": {"command": "/their/own"}}}')
+    write(gemini, REFUSED["comments"])
+    told = setup()
+    check("somebody's own entry for Currents stays", json.loads(load(tools)) == {"mcpServers": {"currents": {"command": "/their/own"}}}, load(tools))
+    check("a file it can't change is left, and named with what to add", load(gemini) == REFUSED["comments"].encode() and "exit 1" in told
+          and "Gemini CLI: found, but not set up in full: %s was left as it is" % gemini in told and "--harness gemini" in told, told)
+    check("  and the others are set up all the same", ours(agy_file) == 3 and "Pi: set up; " in told, told)
+    setup(remove=True)
     im.shutil.which = which
     if os.name != "nt":
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "join.sh"), encoding="utf-8") as f:
             by_hand = f.read().partition("\nby_hand() {")[2].partition("\n}\n")[0]
-        shown = subprocess.run(["bash", "-c", "by_hand() {" + by_hand + "\n}\nby_hand"], input="before\n" + told + "after\n" + told + "Then run: no\n",
+        write(agy_file, REFUSED["comments"])
+        told = quiet(im.install_antigravity, {"name": "bob.antigravity"}) + "\n"
+        shown = subprocess.run(["bash", "-c", "by_hand() {" + by_hand + "\n}\nby_hand"], input="before\n" + told + "after\n",
                                capture_output=True, text=True, timeout=60).stdout
-        check("join.sh shows just that of a step's output", shown == told + told and "Then run: currents --as bob notify on antigravity" in told, shown)
+        check("join.sh shows just that of a step's output", shown == told, shown)
 
     # Codex: what join.sh appends goes out again, and nothing else.
     codex = os.path.join(work, "codex")

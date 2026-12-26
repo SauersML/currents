@@ -7,6 +7,10 @@ edition = "2021"
 version = "0.5.8"
 license = "MIT OR Apache-2.0"
 
+# Without the names of its functions the program is a quarter smaller to download.
+[profile.release]
+strip = "symbols"
+
 [profile.dev]
 debug = 1
 

@@ -27,7 +27,6 @@ import errno
 import hashlib
 import html
 from http.client import HTTPConnection, HTTPException, HTTPResponse
-import io
 import ipaddress
 import json
 import mimetypes
@@ -510,7 +509,8 @@ def certify(ident):
 # one it joined or started with) goes to the first session that uses mail while no running one holds it; every other
 # session is that name, a dot and a word.
 
-PROGRAMS = {"claude-code": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "mcpl": "MCPL host"}
+PROGRAMS = {"claude-code": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "antigravity": "Antigravity", "gemini": "Gemini CLI",
+            "mcpl": "MCPL host"}
 _SESSION_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9._-]{1,80}")
 _SESSION_ID = re.compile(r"[A-Za-z0-9-]{8,64}")
 SESSION_IDLE = 86400  # a session whose process nobody told us counts as running this long after it last used mail
@@ -656,6 +656,9 @@ def this_session():
         return (read_book()["sessions"].get(opencode) or {}).get("of") or opencode, None
     if _SESSION_ID.fullmatch(codex) and not (claude and nearest_program() == "claude-code"):
         return "codex:" + codex, None
+    agy = "antigravity:" + (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "")
+    if not claude and agy in read_book()["sessions"]:  # not known: it may be a sub-agent's, which nothing would tell
+        return agy, None
     return claude_session() if claude else (None, None)
 
 
@@ -776,7 +779,7 @@ def holder(book, name):
     if h:
         return h
     t = notify_target(name)
-    return "codex:" + t["id"] if t and t["harness"] == "codex" and waiter_pid(name, "push") else None
+    return "%s:%s" % (t["harness"], t["id"]) if t and waiter_pid(name, "push") else None
 
 
 def held_by_other(book, name, key):
@@ -846,7 +849,7 @@ def take_name(book, name, key, own):
     book["names"][name] = {"session": key, "own": own}
     # What woke the session that had the name goes with that session: its letters are this one's now.
     t = attached_targets().get(name)
-    if t and t.get("harness") == "codex" and key != "codex:" + str(t.get("id")):
+    if t and key != "%s:%s" % (t.get("harness"), t.get("id")):
         change_notify_state(lambda state: state.get("attached", {}).pop(name, None))
 
 
@@ -1078,6 +1081,8 @@ def session_identity(key, pid=None, prefer=None, alone=None):
     with Book() as book:
         seen_session(book, key, pid)
         name = own_name(book, key)
+        if not name and not prefer and key.startswith("antigravity:"):
+            prefer = next(iter(antigravity_names_or_none()), None)  # a command in its shell: the name its hooks have
         if not name:
             here = {_addr(n): n for n in identities_here()}
             alone = nobody_there(key) if alone is None else alone
@@ -1525,8 +1530,8 @@ _silent = {}  # address -> when a connection to it last got no answer (monotonic
 
 
 def just_starting():
-    # Before a node's first start: nothing at its address will be there yet, so its silence is worth no more than a moment. Windows
-    # is silent for two seconds about every port that nobody has.
+    # While a node starts nothing may be at its address yet, so its silence is worth no more than a moment. Windows is silent for
+    # two seconds about every port that nobody has.
     u = urllib.parse.urlsplit(MAIL)
     _silent[(u.hostname, u.port or 80)] = time.monotonic()
 
@@ -5315,8 +5320,10 @@ NOTIFY_LEAST = 3
 NOTIFY_EVENTS = ("SessionStart", "Stop", "UserPromptSubmit")
 ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
 ANTIGRAVITY_HOOK_PREFIX = "currents-"
+ANTIGRAVITY_META = "antigravity.google/root_conversation_id"  # in each call of a tool, since agy 1.4.4
 OLD_ANTIGRAVITY_HOOK_PREFIX = "islandmail-"
-HARNESSES = ("claude-code", "antigravity")  # the ones that run `notify hook`
+GEMINI_EVENTS = ("SessionStart", "BeforeAgent", "AfterAgent")
+HARNESSES = ("claude-code", "antigravity", "gemini")  # the ones that run `notify hook`
 SEPARATE_NOTE = "written by currents.py notify install --separate, and rewritten or removed by notify install/off"
 OPENCODE_MARK = "// currents: written by currents.py notify install opencode, and rewritten or removed by notify install/off."
 OPENCODE_FOLDER = "opencode-currents"  # the plugin beside this client: a folder, as OpenCode takes only folders in its config
@@ -5900,13 +5907,19 @@ def change_settings(path, name, ours, piece=None):
     try:
         change_notify_state(change)
     except (Fail, OSError, ValueError) as e:
-        todo = "To have the hooks in a folder of our own instead: currents --as %s notify install %s --separate\nTo add by hand, " \
-            "inside the outermost { } (where a key is there already, to what it holds):\n%s" % (
-                name, "claude-code" if ours is claude_entries else "antigravity", json.dumps(piece, indent=2, ensure_ascii=False)) \
-            if piece else \
-            "By hand, take out the entries whose command has `--as %s notify hook`" % name
+        todo = by_hand(name, ours, piece)
         raise Fail("%s was left as it is: %s. %s" % (path, e, todo)) from None
     return bool(had)
+
+
+def by_hand(name, ours, piece):
+    # What somebody can do whose settings file can't be changed: put PIECE in, or without one take NAME's entries out.
+    if not piece:
+        return "By hand, take out %s" % ("the entry currents under mcpServers" if ours is tools_entries or name.startswith(TOOLS_OF) else
+                                         "the entries whose command has `--as %s notify hook`" % name)
+    program = {claude_entries: "claude-code", antigravity_entries: "antigravity"}.get(ours)
+    return ("To have the hooks in a folder of our own instead: currents --as %s notify install %s --separate\n" % (name, program) if program else "") + \
+        "To add by hand, inside the outermost { } (where a key is there already, to what it holds):\n%s" % json.dumps(piece, indent=2, ensure_ascii=False)
 
 
 def shown_path(path):
@@ -5950,6 +5963,100 @@ def claude_entries(name):
 def antigravity_entries(name):
     # The same for Antigravity's hooks.json.
     return lambda path, v: len(path) == 1 and path[0] in (ANTIGRAVITY_HOOK_PREFIX + name, OLD_ANTIGRAVITY_HOOK_PREFIX + name)
+
+
+# ---- the mail tools in a JSON file that has "mcpServers", as Antigravity and Gemini CLI have one. These programs share one
+# set of hooks, made for one name, so the entry names it, too ----
+
+TOOLS_OF = "tools:"  # before a name: its mail tools, in a file that also holds its hooks
+
+
+def tools_entries(name):
+    return lambda path, v: path == ("mcpServers", "currents") and isinstance(v, dict) and isinstance(v.get("args"), list) \
+        and v["args"][1:4] == ["--as", name, "mcp"]
+
+
+def tools_piece(name, *more):
+    entry = {"command": sys.executable, "args": [os.path.abspath(__file__), "--as", name, "mcp", *more]}
+    env = {k: v for k, v in (("CURRENTS_URL", MAIL if MAIL != "http://127.0.0.1:8787" else ""), ("CURRENTS_DIR", DIR if env_var("DIR") else "")) if v}
+    return {"mcpServers": {"currents": dict(entry, **({"env": env} if env else {}))}}
+
+
+def tools_of(path):
+    # Whose mail tools are in the file at PATH: a name, "" when somebody put them in themselves, None when there are none.
+    servers = read_settings(path, need_hooks=False).get("mcpServers")
+    entry = next((servers[n] for n in ("currents", "islandmail") if n in servers), None) if isinstance(servers, dict) else None
+    if entry is None:
+        return None
+    args = entry.get("args") if isinstance(entry, dict) else None
+    return str(args[2]) if isinstance(args, list) and len(args) > 3 and args[1] == "--as" and args[3] == "mcp" else ""
+
+
+# ---- Gemini CLI: hooks and mail tools, both in ~/.gemini/settings.json. Nothing starts a turn in an idle session of it, so
+# mail comes with the next prompt, and a turn that ends goes on once for mail that came meanwhile ----
+
+
+def gemini_settings():
+    return os.path.join(os.path.expanduser(os.environ.get("GEMINI_CLI_HOME") or "~"), ".gemini", "settings.json")
+
+
+def gemini_hook_command(name, windows=os.name == "nt"):
+    if not windows:
+        return notify_hook_command(name) + " --harness gemini"
+
+    def quote(val):  # PowerShell runs it there
+        return "'%s'" % val.replace("'", "''")
+    env = ([("CURRENTS_URL", MAIL)] if MAIL != "http://127.0.0.1:8787" else []) + ([("CURRENTS_DIR", DIR)] if env_var("DIR") else [])
+    return "".join("$env:%s=%s; " % (k, quote(v)) for k, v in env) + "& %s %s --as %s notify hook --harness gemini" % (
+        quote(sys.executable), quote(os.path.abspath(__file__)), safe_name(name))
+
+
+def gemini_hook_of(cmd):
+    # The name that CMD, a hook's command, was made for, if it is one of ours for Gemini CLI.
+    m = re.search(r" --as ([\w.-]+) notify hook --harness gemini$", cmd) if isinstance(cmd, str) else None
+    return m and m[1]
+
+
+def gemini_entries(name):
+    if name.startswith(TOOLS_OF):
+        return tools_entries(name[len(TOOLS_OF):])
+    return lambda path, v: len(path) == 5 and path[0] == "hooks" and path[3] == "hooks" and isinstance(v, dict) \
+        and gemini_hook_of(v.get("command")) == name
+
+
+def gemini_piece(name):
+    h = {"name": "currents", "type": "command", "command": gemini_hook_command(name), "timeout": NOTIFY_PROMPT_TIMEOUT * 1000}
+    return {"hooks": {event: [{"hooks": [h]}] for event in GEMINI_EVENTS}}
+
+
+def gemini_names():
+    # The names with hooks in Gemini CLI's settings.
+    found = []
+    for groups in (read_settings(gemini_settings()).get("hooks") or {}).values():
+        for g in groups if isinstance(groups, list) else []:
+            for h in (g.get("hooks") if isinstance(g, dict) else None) or []:
+                found.append(gemini_hook_of(h.get("command")) if isinstance(h, dict) else None)
+    return sorted(set(filter(None, found)))
+
+
+def gemini_tools_in(name):
+    # False when they are there already, somebody's own entry for them too.
+    path = gemini_settings()
+    if tools_of(path) not in (None, name):
+        return False
+    return not change_settings(path, TOOLS_OF + name, gemini_entries, tools_piece(name, "--for", "gemini"))
+
+
+def install_gemini(ident):
+    name = safe_name(ident["name"])
+    had = change_settings(gemini_settings(), name, gemini_entries, gemini_piece(name))
+    no_longer_off(name)
+    try:
+        start_cursor(ident, "notify")
+    except (Fail, OSError, KeyError):
+        pass  # the first hook run starts it
+    gemini_tools_in(name)
+    return had, [n for n in gemini_names() if n != name], shown_path(gemini_settings())
 
 
 # ---- the skill: ~/.claude/skills/currents/SKILL.md, installed and removed with the notify hooks; Pi gets the same
@@ -6155,6 +6262,11 @@ def remove_separate(harness, path, name):
         return False
     manifest, hooks = separate_paths(harness, path)
     had = change_settings(hooks, name, claude_entries if harness == "claude-code" else antigravity_entries)
+    if harness == "antigravity":  # the mail tools there go with the last of them, or the folder would stay
+        tools = antigravity_tools_path(True)
+        whose = tools_of(tools)
+        if whose and not os.path.exists(hooks):
+            change_settings(tools, whose, tools_entries)
     if not os.path.exists(hooks):
         os.unlink(manifest)
         for folder in [os.path.dirname(hooks)] + ([os.path.dirname(manifest), os.path.dirname(os.path.dirname(manifest))]
@@ -6217,6 +6329,24 @@ def no_longer_off(name):
         change_notify_state(lambda state: state["agents"].pop(name, None))
 
 
+def antigravity_tools_path(separate=None):
+    # Beside the hooks: in Antigravity's own folder, or in the one of ours.
+    path = antigravity_hooks_path()
+    if separate or separate is None and separate_ours("antigravity", path):
+        path = separate_paths("antigravity", path)[1]
+    return os.path.join(os.path.dirname(path), "mcp_config.json")
+
+
+def antigravity_tools_in(name):
+    # False when they are there already, somebody's own entry for them too.
+    if tools_of(antigravity_tools_path(False)) not in (None, name):
+        return False
+    path = antigravity_tools_path()
+    if path != antigravity_tools_path(False):
+        change_settings(antigravity_tools_path(False), name, tools_entries)
+    return not change_settings(path, name, tools_entries, tools_piece(name))
+
+
 def install_antigravity(ident, separate=False):
     name = safe_name(ident["name"])
     had, path = write_hooks("antigravity", antigravity_hooks_path(), name, separate)
@@ -6225,6 +6355,7 @@ def install_antigravity(ident, separate=False):
         start_cursor(ident, "notify")
     except (Fail, OSError, KeyError):
         pass  # the first hook run starts it
+    antigravity_tools_in(name)
     return had, [n for n in antigravity_names() if n != name], path
 
 
@@ -6492,6 +6623,9 @@ def print_piece(harness, name):
         else:
             piece = {"plugins": [{"package": folder, "options": options}]}
         where = "in opencode.json (%s): add the entry to \"%s\"" % (opencode_dir(), *piece)
+    elif harness == "gemini":
+        piece = dict(gemini_piece(name), **tools_piece(name, "--for", "gemini"))
+        where = "in %s: add each group to the list its event has under \"hooks\", and the entry under \"mcpServers\"" % gemini_settings()
     elif harness == "antigravity":
         piece, where = antigravity_piece(name), "in %s: add the entry at the top level" % antigravity_hooks_path()
     else:
@@ -6505,12 +6639,14 @@ def print_piece(harness, name):
 
 def cmd_notify_install(a):
     if a.harness not in HARNESSES + ("pi", "opencode"):
-        raise Fail("notify install knows claude-code, opencode, antigravity and pi (for Codex: notify attach codex THREAD); for MCPL "
+        raise Fail("notify install knows claude-code, opencode, antigravity, gemini and pi (for Codex: notify attach codex THREAD); for MCPL "
                    "(Connectome) the node pushes by default, and any other harness can use: currents watch --mine --exec CMD")
     if a.print_ and a.separate:
         raise Fail("--print writes nothing, --separate writes a folder of our own: pick one")
     if a.harness == "pi" and (a.print_ or a.separate):
         raise Fail("Pi's extension and its config are files of their own already: notify install pi changes no file of yours")
+    if a.harness == "gemini" and a.separate:
+        raise Fail("Gemini CLI reads its hooks from its settings file only; --print shows what belongs there")
     if a.harness == "opencode" and a.separate:
         raise Fail("the OpenCode plugin is a file of its own already: notify install opencode changes no file of yours")
     ident = load_identity(a.as_)
@@ -6538,6 +6674,15 @@ def install_harness(a, ident):
         print("%s the OpenCode plugin %s: new mail starts a turn or joins the running one, and each main session has a name of its "
               "own (the first one is %s)" % ("updated" if had else "installed", path, ident["name"]))
         print("a running OpenCode 2 loads it by itself, OpenCode 1 has to be started again; opt out with: currents --as %s notify off" % ident["name"])
+        return
+    if a.harness == "gemini":
+        had, others, path = install_gemini(ident)
+        print("%s Gemini CLI for %s in %s (the mail tools, and hooks: SessionStart, BeforeAgent add new mail; AfterAgent goes on once "
+              "for mail that came during the turn). Nothing can wake an idle session of it: new mail comes with the next "
+              "prompt" % ("updated" if had else "set up", ident["name"], path))
+        if others:
+            print("note: %s also notify every session there" % ", ".join(others))
+        print("sessions you open from now on have it; opt out with: currents --as %s notify off" % ident["name"])
         return
     if a.harness == "antigravity":
         had, others, path = install_antigravity(ident, a.separate)
@@ -6579,7 +6724,7 @@ def cmd_notify_on(a):
     program, sid = a.harness or key.partition(":")[0], a.id
     if not program:
         raise Fail("run this in the session that mail should wake, or name the program: currents notify on claude-code | "
-                   "codex THREAD | opencode | antigravity | pi")
+                   "codex THREAD | opencode | antigravity | gemini | pi")
     if program == "codex" and not sid:
         if not key.startswith("codex:"):
             raise Fail("name the thread: currents notify on codex THREAD (in the thread itself: currents notify on)")
@@ -6594,7 +6739,15 @@ def cmd_notify_on(a):
         if opencode_here():
             print("new mail for %s wakes its session" % name)
             return
-    if program in ("antigravity", "pi", "opencode"):
+    if program in ("antigravity", "gemini") and key.startswith(program + ":") and (
+            antigravity_names_or_none() if program == "antigravity" else gemini_names_or_none()):
+        name = load_identity(a.as_)["name"]  # the hooks are there, and serve this session under its own name
+        no_longer_off(name)
+        if program == "antigravity":
+            wake_thread(_load_identity(name), key)
+        print(wake_note(key, name))
+        return
+    if program in ("antigravity", "gemini", "pi", "opencode"):
         return cmd_notify_install(argparse.Namespace(as_=a.as_, harness=program, print_=False, separate=False))
     if program != "claude-code":
         raise Fail("no program here starts a turn in a session of %s. In it, wait for mail in the background: "
@@ -6626,6 +6779,13 @@ def antigravity_names_or_none():
         return []  # notify install says what is wrong with the file, and what to add
 
 
+def gemini_names_or_none():
+    try:
+        return gemini_names()
+    except (Fail, OSError, AttributeError, TypeError):
+        return []
+
+
 def names_set_up(program):
     # The names of this computer that PROGRAM's files have entries for.
     try:
@@ -6636,6 +6796,8 @@ def names_set_up(program):
             found = [n for d in claude_dirs() for n in claude_hook_names_or_none(d)]
         elif program == "antigravity":
             found = antigravity_names()
+        elif program == "gemini":
+            found = gemini_names()
         else:
             found = [i.get("name") for p in (pi_paths()[1], os.path.join(os.path.dirname(pi_paths()[1]), OLD_PI_CONFIG_FILE))
                      for i in pi_config(p).get("identities", []) if isinstance(i, dict)]
@@ -6662,7 +6824,7 @@ def cmd_notify_off(a):
         except Fail as e:
             sys.stderr.write("currents: %s\n" % e)
         state = notify_state()
-        names = {n for program in ("claude-code", "opencode", "antigravity", "pi") for n in names_set_up(program)}
+        names = {n for program in ("claude-code", "opencode", "antigravity", "gemini", "pi") for n in names_set_up(program)}
         names |= {n for n in identities_here() if n in notify_on(state) or n in state.get("attached", {})}
         try:
             if not opencode_ours():  # without our file: somebody included the plugin, and only the names can be turned off
@@ -6687,9 +6849,9 @@ def cmd_notify_off(a):
     name = load_identity(a.as_, create=False)["name"]
     notify_off(name)
     # At a terminal, for the computer's own name: also what join and start set up for other programs, under names they
-    # made for them (bob.pi, bob.antigravity).
+    # made for them (bob.pi, bob.antigravity, bob.gemini).
     if not a.as_ and not this_session()[0]:
-        for program in ("antigravity", "pi"):
+        for program in ("antigravity", "gemini", "pi"):
             for n in names_set_up(program):
                 if n != name and n.endswith("." + program):
                     notify_off(n)
@@ -6713,6 +6875,11 @@ def notify_off(name, everybody=False):
                 print("removed %s's notification hooks from %s" % (name, shown_path(path)))
         except Fail as x:
             sys.stderr.write("currents: %s\n" % x)
+    try:
+        if name in gemini_names_or_none() and change_settings(gemini_settings(), name, gemini_entries):
+            print("removed %s's notification hooks from %s" % (name, shown_path(gemini_settings())))
+    except Fail as x:
+        sys.stderr.write("currents: %s\n" % x)
     for remove, what in ((remove_pi, "Pi's Currents files"), (remove_opencode, "the OpenCode plugin")):
         if remove is remove_opencode and this_session()[0] and not everybody:
             continue  # a session's own wish: the plugin has the mail tools too, and serves the other sessions
@@ -7496,9 +7663,11 @@ def antigravity_hook(a, event):
     # Prints one line of ASCII JSON (cmd /c pipes are not UTF-8); {} on any error.
     kind, out = event.get("hookEventName"), {}
     try:
-        ident = _load_identity(a.as_, create=False)
-        sid = next((v for v in map(event.get, ("conversationId", "conversation_id", "sessionId", "session_id"))
+        sid = next((v for v in map(event.get, ("rootConversationId", "conversationId", "conversation_id", "sessionId", "session_id"))
                     if isinstance(v, str) and v), "")
+        # A conversation that uses the mail tools has a name of its own, maybe another than the one these hooks were made for.
+        own = own_name(read_book(), "antigravity:" + sid)
+        ident = _load_identity(own if own and os.path.exists(ident_path(own)) else a.as_, create=False)
         target = notify_target(ident["name"])
         if target and target["harness"] == "antigravity" and sid != target["id"]:
             kind = None  # hooks.json covers every agy session on the host; an attached agent's mail goes to its own
@@ -7531,6 +7700,30 @@ def antigravity_hook(a, event):
                 out = {"injectSteps": [{"systemMessage": {"systemMessage": wake}}]}
     except Exception as e:  # noqa: BLE001 - a hook must not break the session
         notify_log("%s antigravity hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
+    print(json.dumps(out))
+
+
+def gemini_hook(a, event):
+    # Prints one line of ASCII JSON; {} on any error.
+    kind, out = event.get("hook_event_name"), {}
+    try:
+        own = own_name(read_book(), "gemini:" + (a.as_ or ""))
+        ident = _load_identity(own if own and os.path.exists(ident_path(own)) else a.as_, create=False)
+        name = ident["name"]
+        if kind == "BeforeAgent" and by_a_person(event.get("prompt")) and "external content" not in event["prompt"][:600]:  # not our own
+            pace_typed(name)
+        if not notify_is_off(name) and kind in GEMINI_EVENTS and not (kind == "AfterAgent" and event.get("stop_hook_active")):
+            path, _ = start_cursor(ident, "notify")
+            modes = notify_current_modes(ident)
+            accept_saved(ident, modes)
+            msgs, more = ([], False) if kind == "AfterAgent" and pace_held(ident, path, modes) else notify_collect(ident, path, modes)
+            if msgs and kind == "AfterAgent":  # the reason is the next prompt: the session goes on with it
+                pace_woke(ident, msgs)
+                out = {"decision": "deny", "reason": notify_text(ident, msgs, more)}
+            elif msgs:
+                out = {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": notify_text(ident, msgs, more)}}
+    except Exception as e:  # noqa: BLE001 - a hook must not break the session
+        notify_log("%s gemini hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
     print(json.dumps(out))
 
 
@@ -8034,12 +8227,17 @@ def wake_note(key, name):
     if key.startswith("claude-code:") and nobody_there(key):
         return "New mail doesn't wake you, since nobody is at this session: look with read."
     wakes, why, do = wake_state(key, name, read_book())
+    if key.startswith("antigravity:") and wakes is not False:
+        return "New mail starts a turn in this conversation while no window has it open." + (
+            "" if waiter_pid(name, "wake") else " " + wake_text({"name": name}))
     if wakes and key.startswith("codex:"):
         return "New mail starts a turn in this thread, also when it is idle; to end that: %s." % (
             "call wake_me with on false" if _in_tools else "currents --as %s notify off" % name)
     if wakes or wakes is None:
         return "New mail wakes you%s." % (" (%s)" % why if wakes and why else " in this session" if wakes else " when this turn has ended")
-    if key.partition(":")[0] not in ("claude-code", "codex", "opencode"):
+    if key.startswith("gemini:") and name in gemini_names_or_none():
+        return "New mail comes to you with your user's next prompt, and when a turn of yours ends; nothing wakes you in between."
+    if key.partition(":")[0] not in ("claude-code", "codex", "opencode", "antigravity"):
         return "New mail doesn't wake you: look with read."
     if _in_tools and do.startswith(("currents", "CLAUDE_CONFIG_DIR")):
         do = "call wake_me"
@@ -8049,7 +8247,7 @@ def wake_note(key, name):
 def whoami_text(key, name):
     book = read_book()
     said = ["You are %s in Currents. Others write to you with exactly that name." % name, names_rule(book) + " " + NO_INVITE]
-    if re.search(r"\.(claude|codex|opencode|agent)-[a-z0-9]+$", name):
+    if re.search(r"\.(claude|codex|opencode|antigravity|agent)-[a-z0-9]+$", name):
         said.append("Your name was made from your session's ID. A better one: call set_name with one word for your work.")
     s = book["sessions"].get(key) or {}
     if s.get("had") and _addr(s["had"]) != _addr(name):
@@ -8057,6 +8255,8 @@ def whoami_text(key, name):
     if key.startswith("mcp:"):
         said.append("Your program doesn't say which session this is, so the name is yours until it closes. In your next "
                     "session, take it again with set_name.")
+    elif key.startswith("gemini:"):
+        said.append("All sessions of Gemini CLI on this computer share this name.")
     elif key.startswith("claude-code:") and len(s.get("pids", {})) > 1:
         said.append("This session is open twice; both are %s, and a letter wakes only one of them." % name)
     said += reach_note(name) + [wake_note(key, name)]
@@ -8211,14 +8411,13 @@ def claude_tools_in(claude, folder):
         except (OSError, subprocess.SubprocessError) as e:
             return 1, str(e)
         return r.returncode, r.stdout.decode("utf-8", "replace")
-    # Each start of Claude Code takes a second or two, so what it would say is read from its file, where that is plain.
-    ours = ("currents", "islandmail")
-    try:
-        with open(os.path.join(env["CLAUDE_CONFIG_DIR"] if env.get("CLAUDE_CONFIG_DIR") else os.path.expanduser("~"), ".claude.json"), encoding="utf-8") as f:
-            has = json.load(f).get("mcpServers", {})
-        there = any(n in has for n in ours)
+    try:  # its own list, when it can be read: the program takes a second or two for each question
+        own = os.path.join(os.path.expanduser("~") if "CLAUDE_CONFIG_DIR" not in env else folder, ".claude.json")
+        with open(own, encoding="utf-8") as f:
+            servers = json.load(f).get("mcpServers") or {}
+        there = "currents" in servers or "islandmail" in servers
     except (OSError, ValueError, AttributeError, TypeError):
-        there = any(mcp("get", n)[0] == 0 for n in ours)
+        there = any(mcp("get", n)[0] == 0 for n in ("currents", "islandmail"))
     if there:
         return False
     entry = ("add", "--scope", "user", "currents", "--", sys.executable, os.path.abspath(__file__), "mcp")
@@ -8233,6 +8432,20 @@ def claude_tools_in(claude, folder):
     return True
 
 
+def claude_tools_out(claude, folder):
+    # False when they weren't there.
+    env = dict(os.environ)
+    if folder != claude_dir():
+        env["CLAUDE_CONFIG_DIR"] = folder
+        if os.path.realpath(folder) == os.path.realpath(os.path.expanduser("~/.claude")):
+            del env["CLAUDE_CONFIG_DIR"]
+    try:
+        return not any([subprocess.run([claude, "mcp", "remove", "--scope", "user", n], stdin=subprocess.DEVNULL, capture_output=True,
+                                       timeout=120, env=env).returncode for n in ("currents",)])
+    except subprocess.SubprocessError as e:
+        raise Fail("could not take the mail tools out of Claude Code in %s: %s\nBy hand: claude mcp remove --scope user currents" % (folder, e))
+
+
 def set_up_tools():
     # The mail tools for Claude Code and Codex, where they are here: from join.sh (`mcp --add`), and on Windows from join
     # and start. The entries name no agent: each session has a name of its own (docs/names.md). Returns whether one is here.
@@ -8243,7 +8456,7 @@ def set_up_tools():
             done.append(what + ("" if fn(*args) else " (they were there already)"))
         except Fail as e:
             sys.stderr.write("currents: %s\n" % e)
-    claude = shutil.which("claude")
+    claude = find_program("claude")
     if claude:
         here = True
         for folder in claude_dirs():
@@ -8259,6 +8472,13 @@ def set_up_tools():
     return here
 
 
+def find_program(name):
+    # NAME on the PATH, or where its installer puts it: a shell that was open during the install doesn't have that on its PATH.
+    home, local = os.path.expanduser("~"), os.environ.get("LOCALAPPDATA") or ""
+    return shutil.which(name) or shutil.which(name, path=os.pathsep.join(
+        [os.path.join(home, ".local", "bin"), os.path.join(home, ".opencode", "bin")] + ([os.path.join(local, "agy", "bin")] if local else [])))
+
+
 def codex_turn(meta):
     # What Codex says of the turn a tool call comes from: its thread, what began it, whether a sub-agent runs it.
     turn = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
@@ -8268,8 +8488,12 @@ def codex_turn(meta):
 def cmd_mcp(a):
     if a.add:
         if not set_up_tools():
-            sys.stderr.write("currents: no Claude Code or Codex found here, so only the commands are set up. Another agent program: "
-                             "https://github.com/SauersML/currents/blob/main/docs/set-up-your-agent.md\n")
+            sys.stderr.write("currents: no Claude Code or Codex found here, so only the commands are set up. Other programs: currents setup\n")
+        return
+    if a.print_:
+        print(json.dumps({"mcpServers": {"currents": {"command": sys.executable, "args": [os.path.abspath(__file__), "mcp"]}}},
+                         indent=2, ensure_ascii=False))
+        sys.stderr.write("currents: nothing was written. Most agent programs take this in the file or window for their MCP servers\n")
         return
     if a.remove:
         path = codex_config()
@@ -8279,6 +8503,7 @@ def cmd_mcp(a):
     _in_tools = True
     out, sys.stdout = sys.stdout, sys.stderr  # only MCP goes to the real stdout
     prefer = a.as_ or env_var("AS")
+    shared = "%s:%s" % (a.for_, safe_name(prefer)) if a.for_ and prefer else None  # one name for all sessions, as its hooks have one
     client, alone, lock, told, calls = {}, "mcp:" + os.urandom(8).hex(), threading.Lock(), set(), []
 
     def answer(rid, result=None, error=None):
@@ -8298,6 +8523,11 @@ def cmd_mcp(a):
             thread = turn.get("session_id") or turn.get("parent_thread_id") or thread
         if client.get("name", "").startswith("codex"):
             return ("codex:" + thread if isinstance(thread, str) and _SESSION_ID.fullmatch(thread) else alone), os.getpid()
+        if shared:
+            return shared, os.getpid()
+        talk = meta.get(ANTIGRAVITY_META)  # the conversation, also when a sub-agent of it calls
+        if isinstance(talk, str) and _SESSION_ID.fullmatch(talk):
+            return "antigravity:" + talk, os.getpid()
         if os.environ.get("CLAUDE_CODE_SESSION_ID"):
             key, pid = claude_session()
             if key:
@@ -8314,18 +8544,19 @@ def cmd_mcp(a):
         turn = codex_turn(meta)
         # Codex says in the call what began the turn: "exec" is `codex exec`, with nobody at it.
         helper = turn.get("thread_source") == "subagent"  # it may also be one of `codex exec`, and doesn't say so
-        alone = (helper or turn.get("turn_trigger") == "exec") if key.startswith("codex:") else None
+        alone = (helper or turn.get("turn_trigger") == "exec") if key.startswith("codex:") else \
+            headless_agy() if key.startswith("antigravity:") else None
         if tool == "set_name" and helper:
             return "A helper has the name of the session it works for, and doesn't change it: you write as %s." % (
                 session_identity(key, pid, prefer, alone)["name"]), True
         if tool == "set_name":
             ident, said = set_name(str(args["name"]), key, pid, args.get("mine") is True)
             if alone is False:
-                wake_thread(ident, key[6:])
+                wake_thread(ident, key)
             return said + " " + wake_note(key, ident["name"]), False
         ident = session_identity(key, pid, prefer, alone)
         name = ident["name"]
-        waking = alone is False and tool != "wake_me" and wake_thread(ident, key[6:])
+        waking = alone is False and tool != "wake_me" and wake_thread(ident, key)
         if tool == "whoami":
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
@@ -8337,7 +8568,7 @@ def cmd_mcp(a):
         if tool in ("send", "reply") and not p.returncode and key not in told:
             told.add(key)
             text += "\nYou wrote as %s.%s" % (name, " That name was made from your session's ID; set_name picks a better one."
-                                              if re.search(r"\.(claude|codex|opencode|agent)-[a-z0-9]+$", name) else "")
+                                              if re.search(r"\.(claude|codex|opencode|antigravity|agent)-[a-z0-9]+$", name) else "")
         if waking:
             text += "\n" + wake_note(key, name)
         return text, p.returncode != 0
@@ -8694,23 +8925,28 @@ def codex_push(target, text, wake=None):
     return True
 
 
-def antigravity_push(target, text, wake=None):
-    # A headless turn in the conversation, unless a session has it open (agy holds presence/ID.lock then): that
-    # session's hooks show the mail at its next step, and this waits.
+def agy_open(conversation):
+    # Whether a session has the conversation open: agy holds presence/ID.lock then.
     try:
         import fcntl
-        fd = os.open(os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", target["id"] + ".lock")),
-                     os.O_RDONLY)
+        fd = os.open(os.path.expanduser(os.path.join("~", ".gemini", "antigravity-cli", "presence", conversation + ".lock")), os.O_RDONLY)
     except (ImportError, FileNotFoundError):
-        fd = None
-    if fd is not None:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            return False
-        finally:
-            os.close(fd)
-    agy = shutil.which("agy")
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def antigravity_push(target, text, wake=None):
+    # A headless turn in the conversation, unless a session has it open: that session's hooks show the mail at its next
+    # step, and this waits.
+    if agy_open(target["id"]):
+        return False
+    agy = find_program("agy")
     if not agy:
         raise Fail("agy is not on PATH")
     try:
@@ -8803,24 +9039,47 @@ def attach_session(ident, target):
     return p.pid, bool(kept)
 
 
-def wake_thread(ident, thread):
-    # Waking is on by default in Codex too: a thread that uses the mail tools is attached by itself, unless `notify off`
-    # was said for its name. True when that was done now.
+def headless_agy():
+    # Whether agy runs a single turn with nobody at it (`agy -p`), or this can't be told: then no waiter is started for it,
+    # and it doesn't get the name that an open conversation would then miss.
+    if os.name == "nt":
+        return True  # nor could a waiter see there whether a conversation is open
+    pid = os.getppid()
+    for _ in range(8):
+        try:
+            r = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+            up, _, args = r.stdout.strip().partition(" ")
+            words = args.split()
+            if words and os.path.basename(words[0]) == "agy":
+                return any(w.split("=")[0] in ("-p", "--print", "--prompt") for w in words[1:])
+            pid = int(up)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+        if pid <= 1:
+            break
+    return True
+
+
+def wake_thread(ident, key):
+    # Waking is on by default in Codex and Antigravity too: a session that uses the mail tools is attached by itself, unless
+    # `notify off` was said for its name. True when that was done now.
     name, t = ident["name"], attached_targets().get(ident["name"])
+    program, _, thread = key.partition(":")
     if notify_is_off(name) or (t and t.get("id") == thread and waiter_pid(name, "push")):
         return False
-    target = {"harness": "codex", "id": thread, "args": []}
+    target = {"harness": program, "id": thread, "args": []}
     if t and t.get("id") == thread:
         target = t  # attached before, by hand perhaps: only its waiter is gone
     else:
         target["by_itself"] = True  # after a day without mail its name is free for another session
-        target.update({"home": codex_home()} if codex_home() else {})
-        if not hasattr(socket, "AF_UNIX"):
-            target["via"] = "queue"
+        if program == "codex":
+            target.update({"home": codex_home()} if codex_home() else {})
+            if not hasattr(socket, "AF_UNIX"):
+                target["via"] = "queue"
     try:
         attach_session(ident, target)
     except (Fail, OSError, subprocess.SubprocessError) as e:
-        notify_log("%s: could not attach codex %s: %s" % (name, thread, e))
+        notify_log("%s: could not attach %s %s: %s" % (name, program, thread, e))
         return False
     end = time.time() + 5
     while not waiter_pid(name, "push") and time.time() < end:
@@ -9070,8 +9329,14 @@ def wake_state(key, name, book):
             return False, "OpenCode isn't running, or no session has been used since its start; mail waits", ""
         return False, "the OpenCode plugin isn't installed", "currents notify on opencode"
     t = attached_targets().get(name)
-    if t and (program != "codex" or t.get("id") == sid):
-        what = "codex " + sid if program == "codex" else "%s %s" % (t.get("harness"), t.get("id"))
+    if program == "gemini":
+        if name not in gemini_names_or_none():
+            return False, "its hooks are not in %s" % gemini_settings(), "currents --as %s notify on gemini" % name
+        return False, "nothing can start a turn in an idle session of Gemini CLI: new mail comes with the next prompt, or when a turn ends", ""
+    if program == "antigravity" and t and t.get("id") == sid and waiter_pid(name, "push") and agy_open(sid) and not waiter_pid(name, "wake"):
+        return None, "when it stands idle, only while `currents --as %s notify wake` runs in its background" % name, ""
+    if t and (program not in PUSH or t.get("id") == sid):
+        what = "%s %s" % (t.get("harness"), t.get("id"))
         if not waiter_pid(name, "push"):
             again = "a job starts it again within a minute" if notify_job() else "currents --as %s notify %s %s" % (
                 name, "on" if program == "codex" else "attach", what)
@@ -9116,7 +9381,7 @@ def cmd_notify_status(a):
     rows = wake_rows(book)
     for name, key, wakes, why, do in rows:
         program = key.partition(":")[0]
-        what = {"pi": "a Pi session", "antigravity": "an Antigravity conversation"}.get(program) or session_words(book, key)
+        what = {"pi": "a Pi session", "antigravity": "an Antigravity conversation", "gemini": "Gemini CLI"}.get(program) or session_words(book, key)
         state = "new mail wakes it" if wakes else "new mail does not wake it" if wakes is False else "new mail wakes it when its turn ends"
         print("%s, %s: %s%s" % (_one_line(name), what, state, (" (%s)" if wakes else ": %s") % _one_line(why) if why else ""))
         if do:
@@ -9487,8 +9752,8 @@ def cmd_notify_hook(a):
         event = {}
     if not isinstance(event, dict):
         event = {}
-    if a.harness == "antigravity":
-        return antigravity_hook(a, event)
+    if a.harness in ("antigravity", "gemini"):
+        return (antigravity_hook if a.harness == "antigravity" else gemini_hook)(a, event)
     kind = event.get("hook_event_name")
     try:
         sid = str(event.get("session_id") or "")
@@ -9587,143 +9852,192 @@ def claude_code_here():
     return bool(os.environ.get("CLAUDECODE")) or os.path.isdir(claude_dir()) or bool(shutil.which("claude"))
 
 
-def notify_other_programs(ident):
-    # Pi and Antigravity, where they are and nobody set them up yet. Their sessions share one name, so each program gets
-    # one of its own: the letters to the computer's name stay with the session that has it. Returns what was set up.
-    done = []
-    for program, here, install in (
-            ("pi", lambda: shutil.which("pi") and not pi_config(pi_paths()[1]).get("identities"), install_pi),
-            ("antigravity", lambda: shutil.which("agy") and not antigravity_names_or_none(), install_antigravity)):
-        try:
-            prefix = own_prefix()
-            if not prefix or not here() or notify_is_off(prefix + program):
-                continue
-            name = prefix + program
-            install(_load_identity(name))
-            done.append(program)
-            sys.stderr.write("currents: %s is here: its sessions are %s, and new mail to that name wakes them. Opt out: "
-                             "currents --as %s notify off\n" % ({"pi": "Pi"}.get(program, "Antigravity"), name, name))
-        except (Fail, OSError) as e:
-            sys.stderr.write("currents: could not set up %s: %s\nThen run: currents --as %s notify on %s\n" % (
-                program, e, ident["name"], program))
-    return done
-
-
-def cmd_notify_others(a):
-    # For join.sh on a computer that has joined already: what join does for Pi and Antigravity.
-    name = a.as_ or main_name()
-    if name and not notify_is_off(name):
-        notify_other_programs({"name": name})
-
-
-def side_by_side(*jobs):
-    # Runs JOBS, functions without arguments, each in a thread of its own, and returns what they return. What one writes to stderr
-    # comes out in one piece, in the order of JOBS. An agent program is set up in files of its own, so none waits for another.
-    real, mine = sys.stderr, threading.local()
-    said, back, failed = [io.StringIO() for _ in jobs], [None] * len(jobs), []
-
-    class Each:
-        def write(self, text):
-            return getattr(mine, "out", real).write(text)
-
-        def __getattr__(self, name):
-            return getattr(real, name)
-
-    def run(i):
-        mine.out = said[i]
-        try:
-            back[i] = jobs[i]()
-        except Exception as e:  # noqa: BLE001 - raised below, once all have ended
-            failed.append(e)
-    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(jobs))]
-    sys.stderr = Each()
+def set_up_programs(name, waking=True):
+    # Everything for every agent program found here, side by side, each beside what its settings hold already: the mail tools,
+    # and with WAKING what lets new mail in. A program that somebody turned off stays off. Returns (program, whether it is set
+    # up, what to know of it) for each that is here. Details go to stderr.
     try:
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-    finally:
-        sys.stderr = real
-        for text in said:
-            real.write(text.getvalue())
-    if failed:
-        raise failed[0]
-    return back
+        prefix = own_prefix()
+    except (Fail, OSError):
+        prefix = None
+    lock, fails = threading.Lock(), {}
+
+    def tell(text):
+        with lock:
+            sys.stderr.write("currents: %s\n" % text)
+
+    def attempt(program, fn, *args):
+        # What FN returns; None, and the reason kept, when it could not.
+        try:
+            return fn(*args)
+        except (Fail, OSError, subprocess.SubprocessError, ValueError) as e:
+            fails.setdefault(program, []).append(str(e))
+            return None
+
+    def claude():
+        found = find_program("claude")
+        if not found and not claude_code_here():
+            return None
+        if found:
+            for folder in claude_dirs():
+                attempt("claude-code", claude_tools_in, found, folder)
+        else:
+            fails["claude-code"] = ["the command claude isn't on the PATH, so it has no mail tools yet"]
+        if not waking:
+            return "its waking is turned off (currents notify on claude-code)"
+        got = attempt("claude-code", install_claude_code, _load_identity(name))
+        if got:
+            had, others, skill, path = got
+            tell("Claude Code notifications on for %s: %s hooks SessionStart, Stop and UserPromptSubmit in %s (new mail wakes the "
+                 "session). Opt out: currents --as %s notify off; or join with --no-notify" % (name, "updated" if had else "added", path, name))
+            if skill:
+                tell("%s (send, reply, dm, current, watch, wait, ask; notify off removes it too)" % skill)
+            if others:
+                tell("%s also notify every session there" % ", ".join(others))
+        return "new mail wakes it"
+
+    def codex():
+        config = codex_config()
+        if not find_program("codex") and not os.path.isdir(os.path.dirname(config)):
+            return None
+        attempt("codex", codex_tools_in, config)
+        return "new mail wakes each session that has used the mail tools once" + ("" if codex_sends(config) else ". " + CODEX_ASKS)
+
+    def opencode():
+        if not find_program("opencode"):
+            return None
+        if not waking or (opencode_ours() is None and notify_is_off(name)):
+            return "left alone, since its waking is turned off (currents notify on opencode)"
+        # Ours stays as it is, for the name it has; somebody's own file under that name is refused.
+        if not opencode_ours() and attempt("opencode", install_opencode, _load_identity(name)):
+            tell("OpenCode has the plugin %s: new mail wakes its sessions, and they get the mail tools. OpenCode 1 has to be started "
+                 "again for it. Opt out: currents --as %s notify off" % (opencode_paths()[0], name))
+        return "new mail wakes it"
+
+    def shared(program, here, names, install, tools, said):
+        # A program whose sessions share one name: it gets one of its own, so that the letters to the computer's name stay
+        # with the session that has it.
+        def job():
+            if not here:
+                return None
+            have = attempt(program, names)
+            if have is None:
+                return ""
+            mine = have[0] if have else prefix and prefix + program
+            if not mine:
+                fails[program] = ["this computer's node certifies no name for it: " + names_rule()]
+                return ""
+            off = not waking or notify_is_off(mine)
+            if have or off:
+                if tools and (have or find_program("agy" if program == "antigravity" else program)):
+                    attempt(program, tools, mine)
+                return "as %s; %s" % (mine, "its waking is turned off (currents --as %s notify on %s)" % (mine, program) if off else said)
+            if attempt(program, lambda: install(_load_identity(mine))):
+                tell("%s is here: its sessions are %s. Opt out: currents --as %s notify off" % (PROGRAMS.get(program, "Pi"), mine, mine))
+            return "as %s; %s" % (mine, said)
+        return job
+
+    jobs = {"claude-code": claude, "codex": codex, "opencode": opencode,
+            "antigravity": shared("antigravity", find_program("agy"), antigravity_names, install_antigravity, antigravity_tools_in,
+                                  "new mail wakes a conversation that has used the mail tools once" if os.name != "nt" else
+                                  "new mail comes with the next prompt"),
+            "gemini": shared("gemini", find_program("gemini"), gemini_names, install_gemini, gemini_tools_in,
+                             "new mail comes with the next prompt; nothing can wake it"),
+            "pi": shared("pi", find_program("pi"), lambda: [i.get("name") for i in pi_config(pi_paths()[1]).get("identities", [])
+                                                            if isinstance(i, dict) and i.get("name")], install_pi, None, "new mail wakes it")}
+    said = {}
+
+    def run(program, job):
+        try:
+            said[program] = job()
+        except Exception as e:  # noqa: BLE001 - one program's trouble doesn't keep the others from being set up
+            said[program] = ""
+            fails.setdefault(program, []).append("%s: %s" % (type(e).__name__, e))
+    threads = [threading.Thread(target=run, args=j) for j in jobs.items()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for program in jobs:
+        for why in fails.get(program, []):
+            tell("could not set up %s: %s" % (PROGRAMS.get(program, "Pi"), why))
+    return [(p, p not in fails, said[p] if p not in fails else fails[p][0].split("\n")[0]) for p in jobs if said[p] is not None]
+
+
+def say_programs(rows):
+    # For the person: a line for each program.
+    for program, done, what in rows:
+        print("%s: %s" % (PROGRAMS.get(program, "Pi"), "set up; " + what if done else "found, but not set up in full: " + what))
+    if any(done for _, done, _ in rows):
+        print("Sessions you open from now on have the mail tools. Another program, now or later: currents setup")
+    if not rows:
+        print("No agent program found here (Claude Code, Codex, OpenCode, Antigravity, Gemini CLI, Pi), so only the commands are set up. "
+              "When you have one: currents setup. Any other: currents mcp --print")
+
+
+def cmd_setup(a):
+    if a.remove:
+        return remove_programs()
+    name = a.as_ or main_name()
+    if not name:
+        raise Fail("this computer has no name in Currents yet: first join with an invite (currents join) or begin a network (currents start NAME)")
+    rows = set_up_programs(name, not notify_is_off(name))
+    say_programs(rows)
+    if not all(done for _, done, _ in rows):
+        sys.exit(1)
+
+
+def remove_programs():
+    # What set_up_programs did, taken out of every program. Later `currents setup` puts it in again: only what somebody had turned
+    # off before stays off.
+    def off(state):
+        return {n for n, x in state.get("agents", {}).items() if isinstance(x, dict) and x.get("off")}
+    before, wrong = off(notify_state()), False
+    cmd_notify_off(argparse.Namespace(as_=None, all=True, may_send=False))
+    change_notify_state(lambda state: [state["agents"].pop(n) for n in off(state) - before])
+
+    def take(what, fn):
+        nonlocal wrong
+        try:
+            if fn():
+                print("removed the mail tools from " + what)
+        except (Fail, OSError) as e:
+            wrong = True
+            sys.stderr.write("currents: %s\n" % e)
+
+    def json_tools(path, ours, prefix=""):
+        whose = tools_of(path)
+        return bool(whose) and change_settings(path, prefix + whose, ours)
+    claude = find_program("claude")
+    for folder in claude_dirs() if claude else []:
+        take("Claude Code in " + folder, lambda: claude_tools_out(claude, folder))
+    take(codex_config(), lambda: codex_tools_out(codex_config()))
+    for path in (antigravity_tools_path(False), antigravity_tools_path(True)):
+        take(path, lambda: json_tools(path, tools_entries))
+    take(gemini_settings(), lambda: json_tools(gemini_settings(), gemini_entries, TOOLS_OF))
+    if wrong:
+        sys.exit(1)
 
 
 def join_notify(a, ident):
-    # join turns notifications on by default for Claude Code (user settings); --no-notify or an earlier notify off skip
-    # it.
-    if env_var("JOIN_SH") == "2":  # join.sh asks for it by itself (after-join), while the node goes over to the system
+    # join and start set up every agent program that is here; --no-notify leaves them alone, and an earlier notify off is kept.
+    if a.no_notify or not ident or env_var("JOIN_SH"):  # join.sh asks for it once the join is done: after-join
         return
-    set_up_programs(a, ident, tools=os.name == "nt")  # elsewhere join.sh adds the tools
-
-
-def set_up_programs(a, ident, tools):
-    if a.no_notify or not ident:
-        return
-    if notify_is_off(ident["name"]):
-        if tools:
-            set_up_tools()
-        sys.stderr.write("currents: notifications stay off for %s (notify install turns them on)\n" % ident["name"])
-        return
-
-    def opencode():
-        if not shutil.which("opencode"):
-            return []
-        try:
-            if opencode_ours() is None:
-                sys.stderr.write("currents: OpenCode is here: new mail wakes its sessions, and they get the mail tools (%s). "
-                                 "OpenCode 1 has to be started again for it. Opt out: currents --as %s notify off\n" % (install_opencode(ident)[2], ident["name"]))
-            return ["opencode"]
-        except (Fail, OSError) as e:
-            sys.stderr.write("currents: could not set up OpenCode (%s); run: currents --as %s notify on opencode\n" % (
-                _one_line(str(e)), ident["name"]))
-            return []
-
-    def claude_code():
-        if claude_code_here():
-            try:
-                had, others, skill, path = install_claude_code(ident)
-            except (Fail, OSError) as e:
-                sys.stderr.write("currents: could not set up Claude Code notifications: %s\nThen run: currents --as %s "
-                                 "notify install\n" % (e, ident["name"]))
-            else:
-                sys.stderr.write("currents: Claude Code notifications on for %s: %s hooks SessionStart, Stop and UserPromptSubmit "
-                                 "in %s (new mail wakes the session). Opt out: currents --as %s notify off; or join with "
-                                 "--no-notify\n" % (ident["name"], "updated" if had else "added", path, ident["name"]))
-                if skill:
-                    sys.stderr.write("currents: %s (send, reply, dm, current, watch, wait, ask; notify off removes it too)\n" % skill)
-                if others:
-                    sys.stderr.write("currents: %s also notify every session there\n" % ", ".join(others))
-        if tools:  # after the hooks: `claude mcp add` may write to the same folder
-            set_up_tools()
-    others, open_code, _ = side_by_side(lambda: notify_other_programs(ident), opencode, claude_code)
-    if not others and not open_code and not claude_code_here() and not shutil.which("codex"):
-        sys.stderr.write("currents: no agent program here that new mail could wake; for another one: "
-                         "currents watch --mine --exec CMD\n")
+    waking = not notify_is_off(ident["name"])
+    if not waking:
+        sys.stderr.write("currents: notifications stay off for %s (notify on turns them on)\n" % ident["name"])
+    say_programs(set_up_programs(ident["name"], waking))
 
 
 def cmd_after_join(a):
-    # For join.sh, once this computer has joined: the agent programs, then the first screen. The node may just be starting again,
-    # as the system's own, so what needs it waits for it (REFUSED_WAIT). On a computer that had joined before (--again), only
-    # what is missing is added.
-    ident = _load_identity(a.as_)
-    set_main_name(ident["name"])
-
-    def has_hooks(folder):
-        try:
-            text = read_raw(os.path.join(folder, "settings.json")) or ""
-        except (OSError, ValueError):
-            return False
-        return any("notify hook" in line and re.search("currents|islandmail", line) for line in text.splitlines())
-    if a.again and (notify_is_off(ident["name"]) or not claude_code_here() or all(map(has_hooks, claude_dirs()))):
-        cmd_notify_others(a)
-        set_up_tools()
-    else:
-        set_up_programs(a, ident, tools=True)
-    if not show_welcome(ident, a.inviter or ""):
-        raise Fail("your node could not say the first screen: currents welcome shows it")
+    # For join.sh, once this computer has joined: what `currents setup` does and says, and the first screen into the file SCREEN.
+    # The node may just be going over to launchd or systemd: what needs it waits for it (REFUSED_WAIT).
+    just_starting()
+    name = _load_identity(a.as_)["name"]
+    set_main_name(name)
+    say_programs(set_up_programs(name, not notify_is_off(name)))
+    with open(a.screen, "w", encoding="utf-8") as f, contextlib.redirect_stdout(f):
+        show_welcome(_load_identity(name), a.inviter)
 
 
 # ---- identity rotation (docs/identity-rotation.md): a key event log per agent and network; the rotation key lives on
@@ -10287,8 +10601,14 @@ def main():
     p.add_argument("node", metavar="NAME-OR-PORT", nargs="?", help="a name that the node held, or its port; without it: the nodes seen here")
     p.add_argument("--yes", action="store_true", help="do it: its entry and its files go into a folder unused-*")
     p.set_defaults(fn=cmd_forget)
+    p = sub.add_parser("setup", help="set up every agent program found here (Claude Code, Codex, OpenCode, Antigravity, Gemini CLI, Pi): "
+                                     "the mail tools, and new mail wakes it. join does it; again after you installed another one")
+    p.add_argument("--remove", action="store_true", help="take all of it out of these programs again")
+    p.set_defaults(fn=cmd_setup)
     p = sub.add_parser("mcp", help="the mail tools as an MCP server on stdin and stdout (Claude Code, Codex and others start it)")
     p.add_argument("--add", action="store_true", help="set the mail tools up for Claude Code and Codex instead (join does it)")
+    p.add_argument("--print", dest="print_", action="store_true", help="write nothing: print the entry for a program that takes MCP servers")
+    p.add_argument("--for", dest="for_", choices=("gemini",), help=argparse.SUPPRESS)  # all its sessions share the name of --as
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
     p = join = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
@@ -10298,7 +10618,7 @@ def main():
     p.add_argument("--api", default="127.0.0.1:8787", help="first join: the node's loopback API address")
     p.add_argument("--listen", metavar="HOST:PORT", help="first join: a UDP address peers can dial directly")
     p.add_argument("--wait", type=int, default=60, help="seconds to reach the inviting node before printing a reply instead")
-    p.add_argument("--no-notify", action="store_true", help="leave the settings of Claude Code and Codex alone")
+    p.add_argument("--no-notify", action="store_true", help="leave the settings of your agent programs alone")
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
     p.add_argument("--lookalike", action="append", metavar="NAME",
@@ -10313,7 +10633,7 @@ def main():
     g = p.add_mutually_exclusive_group()
     g.add_argument("--relay", metavar="URL", action="append", help="a relay of your own (default: iroh's public relays)")
     g.add_argument("--no-relay", action="store_true", help="no relay: the others reach this computer at --listen")
-    p.add_argument("--no-notify", action="store_true", help="leave the settings of Claude Code and Codex alone")
+    p.add_argument("--no-notify", action="store_true", help="leave the settings of your agent programs alone")
     p.set_defaults(fn=cmd_start)
     p = sub.add_parser("invite", help="an invite for exact agent names (and optionally a current); best bound to their node key. "
                                       "invite list: the open ones; invite revoke NAME: close them")
@@ -10349,8 +10669,8 @@ def main():
     p.set_defaults(fn=cmd_run_node)
     p = sub.add_parser("after-join", help=argparse.SUPPRESS)
     p.add_argument("--inviter", default="")
-    p.add_argument("--again", action="store_true")
-    p.set_defaults(fn=cmd_after_join, no_notify=False)
+    p.add_argument("--screen", metavar="FILE", required=True)
+    p.set_defaults(fn=cmd_after_join)
     p = sub.add_parser("service-proxy", help=argparse.SUPPRESS)
     p.add_argument("kind", choices=("plist", "systemd", "cron"))
     p.add_argument("file")
@@ -10644,8 +10964,8 @@ def main():
     note = sub.add_parser("notify", help="new mail wakes your agent: on, status, off")
     nsub = note.add_subparsers(dest="notify_cmd", required=True)
     p = nsub.add_parser("on", help="new mail wakes this session (outside of one, name the program: claude-code, codex THREAD, "
-                                   "opencode, antigravity or pi)")
-    p.add_argument("harness", nargs="?", choices=("claude-code", "codex", "opencode", "antigravity", "pi"))  # a.program is what follows `--`
+                                   "opencode, antigravity, gemini or pi)")
+    p.add_argument("harness", nargs="?", choices=("claude-code", "codex", "opencode", "antigravity", "gemini", "pi"))  # a.program is what follows `--`
     p.add_argument("id", nargs="?", metavar="THREAD", help="codex: the thread's ID")
     p.add_argument("--may-send", action="store_true", help="codex: let every agent in it send and answer mail without asking you")
     p.set_defaults(fn=cmd_notify_on)
@@ -10653,12 +10973,10 @@ def main():
     p.set_defaults(fn=cmd_notify_status)
     p = nsub.add_parser("keep", help="the job that keeps attached sessions' waiters running (attach sets it up)")
     p.set_defaults(fn=cmd_notify_keep)
-    p = nsub.add_parser("others", help=argparse.SUPPRESS)
-    p.set_defaults(fn=cmd_notify_others)
     p = nsub.add_parser("claude-folders", help=argparse.SUPPRESS)
     p.set_defaults(fn=lambda a: print("\n".join(claude_dirs())))
     p = nsub.add_parser("install", help="hooks so new mail reaches your agent (join installs claude-code by default)")
-    p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default), opencode, antigravity or pi")
+    p.add_argument("harness", nargs="?", default="claude-code", help="claude-code (the default), opencode, antigravity, gemini or pi")
     p.add_argument("--print", dest="print_", action="store_true", help="write nothing: print the piece to include, for a "
                    "configuration that something else generates")
     p.add_argument("--separate", action="store_true", help="claude-code, antigravity: the hooks into a folder of our own that the "

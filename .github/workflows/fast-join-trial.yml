@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15-intel, windows-latest]
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel, windows-latest]
         uv: [uv, no-uv]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -44,4 +44,4 @@ jobs:
       - name: Log
         if: always()
         shell: bash
-        run: sleep 5; grep -v '^+' ~/.currents/join.log | sed -E 's/im1[A-Za-z0-9]+/im1.../g' | tail -40; ls -la ~/.currents ~/.local/share/currents
+        run: sleep 5; cat ~/.currents/join.log 2>/dev/null | grep -v '^+' ~/.currents/join.log | sed -E 's/im1[A-Za-z0-9]+/im1.../g' | tail -40; ls -la ~/.currents ~/.local/share/currents || true

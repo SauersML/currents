@@ -184,11 +184,11 @@ node_url() {  # wherever this host's node listens
 }
 node_up() {  # a port that is taken but not open yet is silent on a Mac: not waited for
     [ -n "$NODE_AT" ] || node_url >/dev/null
-    [ -n "$NODE_AT" ] && curl -fs -o /dev/null --noproxy '*' --connect-timeout 1 --max-time 2 "http://$NODE_AT/api/node" 2>/dev/null
+    [ -n "$NODE_AT" ] && curl -fs -o /dev/null --noproxy '*' --connect-timeout 0.3 --max-time 2 "http://$NODE_AT/api/node" 2>/dev/null
 }
 up_within() {  # SECONDS: true as soon as the node answers
     local until=$((SECONDS + $1))
-    until node_up; do [ "$SECONDS" -lt "$until" ] || return 1; sleep 0.05; done
+    until node_up; do [ "$SECONDS" -lt "$until" ] || return 1; sleep 0.1; done
 }
 about_invite() {  # who the self-test mails, the inviting agent, else the inviting host's first exact name; then the invite's
     local i           # names, one per line (the node checks its signature and expiry)
@@ -243,7 +243,7 @@ stop_bg_node() {  # the node join started by hand, so the service can take its p
     case "$comm" in *currents-node*|*islandmail-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
     # Until it has ended: it stops answering a few seconds before it lets go of its store, and a new one needs that.
     local until=$((SECONDS + 30))
-    while [ "$SECONDS" -lt "$until" ]; do case "$(ps -p "$pid" -o stat= 2>/dev/null || true)" in ""|*Z*) return 0 ;; esac; sleep 0.05; done
+    while [ "$SECONDS" -lt "$until" ]; do case "$(ps -p "$pid" -o stat= 2>/dev/null || true)" in ""|*Z*) return 0 ;; esac; sleep 0.1; done
 }
 knows() {  # NAME AGENT: whether NAME's node knows AGENT; an inviting agent's key comes only from a computer that has let this one in
     [ -n "$1" ] && [ -n "$2" ] || return 1
@@ -253,7 +253,6 @@ lines=$(wc -l <"$LOG")
 CLIENT="$SHARE/currents.py"
 [ -f "$CLIENT" ] || CLIENT="$SHARE/$CMD.py"
 export CURRENTS_JOIN_SH=2   # join and start leave the agent programs (from v0.5.9 on) and the first screen to this script
-AGAIN_HERE=--again          # not the first time: what is set up already stays as it is
 step "joining"
 if [ -n "$NAME" ] && [ -z "$INVITE" ]; then
     say "there is a node here already, for $NAME"
@@ -261,7 +260,6 @@ if [ -n "$NAME" ] && [ -z "$INVITE" ]; then
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
 elif [ -n "$START" ]; then
     say "making the first node of a new network, for $START"
-    AGAIN_HERE=""
     run "$IMC" start "$START" ${API:+--api "$API"} ${LISTEN:+--listen "$LISTEN"} || die "$(why)"
     NAME="$START"
     say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
@@ -308,11 +306,9 @@ else
     NAME=""
     if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); fi
     [ -n "$NAME" ] || NAME=$(printf '%s\n' "$jout" | sed -n -E 's/^(already )?joined as ([^;,]*).*/\2/p' | head -n 1)
-    case "$jout" in "already joined as "*) say "already joined as $NAME; nothing was changed" ;; *) AGAIN_HERE="" ;; esac
+    case "$jout" in "already joined as "*) say "already joined as $NAME; nothing was changed" ;; esac
 fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
-shown=$(tail -n "+$((lines + 1))" "$LOG" | by_hand)
-[ -z "$shown" ] || printf '%s\n' "$shown"
 # Every client call below talks to this host's node, wherever its API listens.
 NODE_AT=""   # as it is in the config now
 node_url >/dev/null
@@ -323,7 +319,7 @@ export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the 
 NEW="" REST=""
 if grep -q 'add_parser("after-join"' "$CLIENT"; then
     NEW=1
-    "$IMC" --as "$NAME" after-join --inviter="$TEST_TO" $AGAIN_HERE >"$WORK/screen" 2>"$WORK/said" </dev/null &
+    "$IMC" --as "$NAME" after-join --inviter="$TEST_TO" --screen "$WORK/screen" >"$WORK/programs" 2>"$WORK/details" </dev/null &
     REST=$!
 fi
 
@@ -437,53 +433,23 @@ up_within 20 || { start_node_bg || die "the node is not running; see $IM/node/no
 
 # 4. The mail tools: the client is an MCP server too (currents mcp), for Claude Code and Codex. The entries name no agent:
 # each session has a name of its own (docs/names.md), and the first one gets this computer's.
-older_client() {  # what `after-join` does, one after the other, with a client from before it (one that was installed already)
-    local folders folder missing hooks others tools
+older_client() {  # the same with a client from before `after-join`, one that was installed already
     pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
-m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && grep -q 'add_parser("mcp"' "$CLIENT" \
-        || die "the currents here is older than this script: run the installer (https://github.com/$REPO#install), restart the node, then run this again"
-    if command -v claude >/dev/null; then
-        # Wake hooks: join adds them when Claude Code was here at join time; a later run adds them unless notify is off.
-        # Claude Code may have several config folders (CLAUDE_CONFIG_DIR): the hooks and the mail tools go into each.
-        folders=$("$PY" "$CLIENT" notify claude-folders 2>>"$LOG") || folders="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-        missing=0
-        while IFS= read -r folder; do
-            grep -sE 'currents|islandmail' "$folder/settings.json" | grep -q 'notify hook' || missing=1
-        done <<<"$folders"
-        if [ "$missing" = 1 ]; then
-            if pyq 'import importlib.util,sys
-s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
-sys.exit(0 if m.notify_is_off(sys.argv[2]) else 1)' "$CLIENT" "$NAME" 2>>"$LOG"; then
-                say "Claude Code wake hooks stay off ($CMD --as $NAME notify install turns them on)"
-            elif hooks=$("$IMC" --as "$NAME" notify install 2>&1); then
-                printf '%s\n' "$hooks" >>"$LOG"
-                say "Claude Code wake hooks: added (new mail wakes the session)"
-                printf '%s\n' "$hooks" | by_hand
-            else
-                printf '%s\n' "$hooks" >>"$LOG"
-                say "could not add Claude Code wake hooks (see the log)"
-                [ -n "$shown" ] || printf '%s\n' "$hooks" | by_hand   # join has just said the same
-            fi
-        fi
-    fi
-    # Antigravity and Pi, when they came after joining, or an older version joined and didn't know them.
-    others=$("$IMC" --as "$NAME" notify others 2>&1) || true
-    if [ -n "$others" ]; then
-        printf '%s\n' "$others" >>"$LOG"
-        printf '%s\n' "$others" | grep ' is here: ' || true
-        [ -n "$shown" ] || printf '%s\n' "$others" | by_hand
-    fi
-    tools=$("$PY" "$CLIENT" mcp --add 2>&1) || true
-    printf '%s\n' "$tools" | tee -a "$LOG"
+m.set_main_name(sys.argv[2]); sys.exit(3 if m.notify_is_off(sys.argv[2]) else 0)' "$CLIENT" "$NAME" 2>>"$LOG" || return 0
+    ! command -v claude >/dev/null || "$IMC" --as "$NAME" notify install || true
+    "$IMC" --as "$NAME" notify others || true
+    "$IMC" --as "$NAME" mcp --add || true
 }
 step "setting up the agent programs that are here"
 if [ -n "$NEW" ]; then
-    wait "$REST" || rm -f "$WORK/screen"
-    tee -a "$LOG" <"$WORK/said"
+    wait "$REST" || true
 else
-    older_client
+    older_client >"$WORK/programs" 2>"$WORK/details"
 fi
+cat "$WORK/details" "$WORK/programs" >>"$LOG"
+cat "$WORK/programs"
+by_hand <"$WORK/details"
 
 # 5. Self-test, once all is done and nobody waits for it: the test address must be known here (the nodes have synced), then one
 # mail to it.

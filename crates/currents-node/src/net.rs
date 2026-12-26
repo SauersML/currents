@@ -2512,9 +2512,9 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
                 Ok(Ok(_)) => {}
             }
             let n = pruning.clone();
-            match tokio::task::spawn_blocking(move || n.prune_relayed().and_then(|_| n.guard_upkeep()).and_then(|_| n.drop_uploads())).await {
-                Ok(Err(e)) => tracing::error!("dropping old sealed envelopes and uploads: {e:#}"),
-                Err(e) => tracing::error!("dropping old sealed envelopes and uploads: {e}"),
+            match tokio::task::spawn_blocking(move || n.prune_relayed().and_then(|_| n.guard_upkeep())).await {
+                Ok(Err(e)) => tracing::error!("dropping old sealed envelopes: {e:#}"),
+                Err(e) => tracing::error!("dropping old sealed envelopes: {e}"),
                 Ok(Ok(_)) => {}
             }
         }

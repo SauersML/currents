@@ -2187,23 +2187,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Drops the uploads from before `cutoff_ms`, and their blobs, save one that a message names. A letter doesn't need
-    /// them: it carries copies of its own (`Node::post_once`). Each goes in its own transaction, as it can be large.
-    pub fn drop_uploads(&self, cutoff_ms: i64) -> Result<usize> {
-        let ids: Vec<String> = self.read().prepare("SELECT id FROM uploads WHERE created < ?")?
-            .query_map([cutoff_ms], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        for id in &ids {
-            let mut db = self.conn();
-            let tx = db.transaction()?;
-            tx.execute("DELETE FROM uploads WHERE id = ?", [id])?;
-            tx.execute(&format!("DELETE FROM blobs WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM {NAMING} AND b.value = ?1)"), [id])?;
-            tx.commit()?;
-            drop(db);
-            std::thread::sleep(PRUNE_PAUSE);
-        }
-        Ok(ids.len())
-    }
-
     /// File references {id, name, type, size, key} the viewer may use: its own upload first, then the attachments with
     /// this id of messages it can read, oldest first. Several messages can name one blob, and a member node can write
     /// one naming someone else's blob with a wrong key, so callers use the first whose key opens the blob.

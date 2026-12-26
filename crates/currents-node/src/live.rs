@@ -67,6 +67,8 @@ const QUIET: Duration = Duration::from_secs(25);
 const BEAT: Duration = Duration::from_secs(1);
 /// Requests to join one node may have open here at once.
 const MAX_ASKS: usize = 8;
+/// How often a program that hears nothing is sent an empty sign, which shows whether it is still there.
+const STILL_THERE: Duration = Duration::from_secs(5);
 const DIAL_WAIT: Duration = Duration::from_secs(20);
 /// How long a close waits for what a held end's agent wrote before it.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
@@ -788,12 +790,19 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             }
             false
         };
-        // What the other agent puts in: whether it came to its end, or None when this agent's program left.
+        // What the other agent puts in; `ended` hears whether it came to its end. Ends when this agent's program left. That
+        // shows here alone while `put` is held up. The sign is a pong, as nobody has to answer one: a program that is
+        // held up itself could not.
+        let (ends, ended) = oneshot::channel();
         let get = async {
             let mut buf = vec![0u8; CHUNK];
             let whole = loop {
                 if !end.gets { break true; }
-                match recv.read(&mut buf).await {
+                let read = tokio::select! {
+                    r = recv.read(&mut buf) => r,
+                    _ = tokio::time::sleep(STILL_THERE) => { sink.send(Message::Pong(Bytes::new())).await.ok()?; continue }
+                };
+                match read {
                     Ok(n) if n > 0 => {
                         end.moved(&end.received, &buf[..n]);
                         sink.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.ok()?;
@@ -806,10 +815,14 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             if whole {
                 sink.send(note(json!({ "eof": true }))).await.ok()?;
             }
-            Some(whole)
+            let _ = ends.send(whole);
+            loop {
+                tokio::time::sleep(STILL_THERE).await;
+                if sink.send(Message::Pong(Bytes::new())).await.is_err() { break None::<()> }
+            }
         };
         let (closed, more, expired, flushed) = (conn.closed(), conn.misused(), at(line.until), tokio::time::sleep(CLOSE_WAIT));
-        tokio::pin!(put, get, closed, more, expired, flushed);
+        tokio::pin!(put, get, ended, closed, more, expired, flushed);
         let shut = || (format!("{} closed it", end.who.name), ENDED);
         let left = || (format!("{} left", end.who.name), ENDED);
         // SENT: the other node has all of this side's bytes. GOT: the other side's are through (whole or cut off).
@@ -827,7 +840,8 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
             tokio::select! {
                 guarded = &mut put => break if guarded { (format!("{} has set a guard, which can't look at what a program sends", end.who.name), ENDED) } else { left() },
                 r = &mut *arrived, if waiting => { waiting = false; sent = r; }
-                r = &mut get, if got.is_none() => match r { Some(whole) => got = Some(whole), None => break left() },
+                r = &mut ended, if got.is_none() => got = Some(r.unwrap_or(false)),
+                _ = &mut get => break left(),
                 code = &mut closed, if over.is_none() => over = Some(told(code, &end.other)),
                 _ = &mut more => break (format!("{}'s node broke the rules of live connections", end.other), NOT_TRUSTED),
                 _ = end.stop.notified() => {
@@ -869,6 +883,11 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
                 Some(Message::Text(t)) => { early.push(Message::Text(t)); continue }
                 Some(_) => continue,
             },
+            // What it sends is not read any more, so only this shows that it is gone.
+            _ = tokio::time::sleep(STILL_THERE), if bytes >= EARLY => {
+                if program.sink.send(Message::Pong(Bytes::new())).await.is_err() { return }
+                continue
+            }
             _ = seat.end.stop.notified() => (format!("{} closed it before {} joined", seat.end.who.name, seat.end.other), ENDED),
             _ = &mut expired => (TIME_UP.to_string(), OVERDUE),
             _ = &mut alone => (format!("{} did not join within a day", seat.end.other), UNJOINED),

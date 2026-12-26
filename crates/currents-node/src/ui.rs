@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use axum::body::{Body, Bytes};
@@ -78,7 +78,17 @@ fn unframe(framed: &[u8]) -> Option<&[u8]> {
     framed.get(4..4usize.checked_add(n)?)
 }
 
+/// More than this is worked on beside the async workers, which carry the network (`beside`).
+const MUCH: usize = 64 * 1024;
+
+/// F, which works on N bytes: off the async workers when these are many.
+async fn beside<T: Send + 'static>(n: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+    if n <= MUCH { return f(); }
+    match tokio::task::spawn_blocking(f).await { Ok(out) => out, Err(e) => std::panic::resume_unwind(e.into_panic()) }
+}
+
 fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8], min: usize) -> Vec<u8> {
+    if plain.len() > MUCH { crate::store::off_the_workers(); }
     let nonce = currents_core::random_bytes::<NONCE_LEN>();
     let mut buf = frame(plain, min);
     aead(key).seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).expect("seal");
@@ -86,6 +96,7 @@ fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8], min: usize) -> Vec<u8> {
 }
 
 fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() > MUCH { crate::store::off_the_workers(); }
     let nonce = sealed.get(..NONCE_LEN)?.try_into().ok()?;
     let mut buf = sealed[NONCE_LEN..].to_vec();
     let plain = aead(key).open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).ok()?;
@@ -109,10 +120,15 @@ pub struct Sessions {
     open: Mutex<HashMap<[u8; 16], View>>,
     /// Requests over SMALL that are read or worked on now.
     large: Arc<Semaphore>,
+    /// What `waiting` said last, by viewer: for which list of threads, and when.
+    waits: Mutex<HashMap<(String, String), (u64, Instant, serde_json::Value)>>,
 }
 
+/// How long `waiting` holds while the list of threads stays the same.
+const WAITS: Duration = Duration::from_secs(60);
+
 impl Default for Sessions {
-    fn default() -> Self { Sessions { open: Mutex::default(), large: Arc::new(Semaphore::new(LARGE_AT_ONCE)) } }
+    fn default() -> Self { Sessions { open: Mutex::default(), large: Arc::new(Semaphore::new(LARGE_AT_ONCE)), waits: Mutex::default() } }
 }
 
 impl Sessions {
@@ -240,6 +256,18 @@ fn fresh(now: i64, t: i64) -> bool {
     now.abs_diff(t) <= FRESH_MS as u64
 }
 
+/// The sealed answer to request RID of the live view ID.
+async fn reply((id, answer): ([u8; 16], Key), rid: &str, status: u16, kind: &str, data: Bytes) -> Response {
+    let head = serde_json::to_vec(&json!({ "r": rid, "s": status, "t": now_millis(), "type": kind })).unwrap();
+    let sealed = beside(head.len() + 4 + data.len(), move || {
+        seal(&answer, &id, &[&(head.len() as u32).to_be_bytes()[..], &head, &data].concat(), MIN_ANSWER)
+    }).await;
+    let mut r = Response::new(Body::from(sealed));
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
 /// POST /ui/api/x. Anything that does not open under a live view's key gets the same 401; a stale or repeated request
 /// gets a sealed 409 carrying the node's time.
 pub async fn exchange(s: AppState, body: Body, full: bool) -> Response {
@@ -248,18 +276,13 @@ pub async fn exchange(s: AppState, body: Body, full: bool) -> Response {
     let Some(id) = body.get(..16).and_then(|b| <[u8; 16]>::try_from(b).ok()) else { return expired().into_response() };
     let Some((auth, request, answer)) = s.ui.open.lock().unwrap().get(&id).filter(|v| v.auth.who.exp_ms > now)
         .map(|v| (v.auth.clone(), v.request.clone(), v.answer.clone())) else { return expired().into_response() };
-    let Some(req) = open(&request, &id, &body[16..]).and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).ok())
-    else { return expired().into_response() };
-    let rid = req["r"].as_str().unwrap_or("").to_string();
-    let reply = |status: u16, kind: &str, data: &[u8]| {
-        let head = serde_json::to_vec(&json!({ "r": rid, "s": status, "t": now_millis(), "type": kind })).unwrap();
-        let plain = [&(head.len() as u32).to_be_bytes()[..], &head, data].concat();
-        let mut r = Response::new(Body::from(seal(&answer, &id, &plain, MIN_ANSWER)));
-        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        r
-    };
-    let t = req["t"].as_i64().unwrap_or(0);
+    // The request, and what it posts as JSON.
+    let opened = beside(body.len(), move || {
+        let req = serde_json::from_slice::<serde_json::Value>(&open(&request, &id, &body[16..])?).ok()?;
+        let posts = (!req["b"].is_null()).then(|| req["b"].to_string());
+        Some((req["r"].as_str().unwrap_or("").to_string(), req["t"].as_i64().unwrap_or(0), req["p"].as_str().unwrap_or("").to_string(), posts))
+    }).await;
+    let Some((rid, t, path, posts)) = opened else { return expired().into_response() };
     let taken = match s.ui.open.lock().unwrap().get_mut(&id) {
         Some(v) => {
             v.seen.retain(|_, at| *at >= now - FRESH_MS);
@@ -269,22 +292,21 @@ pub async fn exchange(s: AppState, body: Body, full: bool) -> Response {
         None => return expired().into_response(),
     };
     if taken {
-        return reply(409, "application/json", br#"{"error":"stale or repeated request"}"#);
+        return reply((id, answer), &rid, 409, "application/json", Bytes::from_static(br#"{"error":"stale or repeated request"}"#)).await;
     }
-    let inner = match &req["b"] {
-        serde_json::Value::Null => axum::http::Request::get(req["p"].as_str().unwrap_or("")).body(Body::empty()),
-        b => axum::http::Request::post(req["p"].as_str().unwrap_or(""))
-            .header(header::CONTENT_TYPE, "application/json").body(Body::from(b.to_string())),
+    let inner = match posts {
+        None => axum::http::Request::get(&path).body(Body::empty()),
+        Some(b) => axum::http::Request::post(&path).header(header::CONTENT_TYPE, "application/json").body(Body::from(b)),
     };
-    let Ok(mut inner) = inner else { return reply(400, "application/json", br#"{"error":"bad path"}"#) };
+    let Ok(mut inner) = inner else { return reply((id, answer), &rid, 400, "application/json", Bytes::from_static(br#"{"error":"bad path"}"#)).await };
     inner.extensions_mut().insert(auth);
     let Ok(res) = tower::ServiceExt::oneshot(data_routes(s.clone(), full), inner).await;
     let status = res.status().as_u16();
     let kind = res.headers().get("x-file-type").or_else(|| res.headers().get(header::CONTENT_TYPE))
         .and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
     match axum::body::to_bytes(res.into_body(), crate::node::MAX_FILE + (1 << 20)).await {
-        Ok(data) => reply(status, &kind, &data),
-        Err(_) => reply(500, "application/json", br#"{"error":"answer too large"}"#),
+        Ok(data) => reply((id, answer), &rid, status, &kind, data).await,
+        Err(_) => reply((id, answer), &rid, 500, "application/json", Bytes::from_static(br#"{"error":"answer too large"}"#)).await,
     }
 }
 
@@ -323,9 +345,11 @@ const UI_EXCHANGE_BODY: usize = UI_UPLOAD_BODY.next_power_of_two() + 64;
 /// POST /ui/api/files {name, type, data}: store a file for a post of the key's agent; data is base64url. Answers {file}
 /// as POST /api/files does, whose id then goes in /ui/api/messages' files.
 async fn upload_file(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
-    let v = parse_json(&body)?;
-    let data = v["data"].as_str().and_then(currents_core::b64u_decode)
-        .ok_or_else(|| ApiError::new(400, "data must be the file in base64url"))?;
+    let (v, data) = beside(body.len(), move || {
+        let v = parse_json(&body)?;
+        let data = v["data"].as_str().and_then(currents_core::b64u_decode).ok_or_else(|| ApiError::new(400, "data must be the file in base64url"))?;
+        Ok::<_, ApiError>((json!({ "name": v["name"], "type": v["type"] }), data))
+    }).await?;
     if data.is_empty() {
         return Err(ApiError::new(400, "the file is empty"));
     }
@@ -377,7 +401,7 @@ async fn new_current(State(s): State<AppState>, Poster(who): Poster, body: Bytes
         _ => Vec::new(),
     };
     let topic = v["topic"].as_str().unwrap_or("").to_string();
-    let (current, unknown) = blocking(&s.node, move |n| n.new_current(&who, &name, &members, &topic, false)).await?;
+    let (current, unknown) = blocking(&s.node, move |n| n.awaiting_kem(|n| n.new_current(&who, &name, &members, &topic, false))).await?;
     Ok(json_resp(json!({ "current": current, "room": current, "unknown": unknown }), 201))
 }
 
@@ -394,13 +418,44 @@ async fn mark_read(State(s): State<AppState>, Viewer(who): Viewer, body: Bytes) 
 }
 
 async fn currents(State(s): State<AppState>, Viewer(who): Viewer, key: &'static str) -> Result<Response, ApiError> {
-    let node_view = who.is_node_view();
-    let mut out = json!({ key: blocking(&s.node, move |n| n.currents(&who)).await? });
-    if node_view {
-        mask_json(&mut out);
-    }
-    out["names"] = names(s.node.opts.ui_names.as_deref());
+    let ui = s.ui.clone();
+    let out = blocking(&s.node, move |n| {
+        let mut out = json!({ key: n.currents(&who)? });
+        if who.is_node_view() { mask_json(&mut out); } else { out["waiting"] = ui.waiting(n, &who, &out)?; }
+        out["names"] = names(n.opts.ui_names.as_deref());
+        Ok(out)
+    }).await?;
     Ok(json_resp(out, 200))
+}
+
+impl Sessions {
+    /// `waiting`, counted again only when LIST, which the page asks for every few seconds, has changed, or after WAITS (for
+    /// what doesn't show in it, such as somebody muted): it reads two weeks of letters.
+    fn waiting(&self, n: &crate::node::Node, who: &Caller, list: &serde_json::Value) -> Result<serde_json::Value, ApiError> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let (mut h, whose) = (DefaultHasher::new(), (who.key.clone(), who.name.clone()));
+        list.to_string().hash(&mut h);
+        let list = h.finish();
+        if let Some((_, _, v)) = self.waits.lock().unwrap().get(&whose).filter(|(of, at, _)| *of == list && at.elapsed() < WAITS) { return Ok(v.clone()); }
+        let v = waiting(n, who)?;
+        let mut kept = self.waits.lock().unwrap();
+        kept.retain(|_, (_, at, _)| at.elapsed() < WAITS);
+        kept.insert(whose, (list, Instant::now(), v.clone()));
+        Ok(v)
+    }
+}
+
+/// Who is asked something and hasn't answered, by thread, as `currents whoami` and `sent --waiting` count it (questions.rs):
+/// the viewer, and those the viewer asked.
+fn waiting(n: &crate::node::Node, who: &Caller) -> Result<serde_json::Value, ApiError> {
+    use crate::questions::Side;
+    let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+    for (side, me) in [(Side::ToMe, Some(currents_core::addr::norm(&who.name))), (Side::Mine, None)] {
+        for q in n.questions(who, side, None)? {
+            out.entry(q.row.shown_in().into_owned()).or_default().extend(me.clone().map_or(q.asked, |me| vec![me]));
+        }
+    }
+    Ok(json!(out))
 }
 
 /// The operator's names file (config "ui_names"), as it is now: {} when there is none or it does not parse.
@@ -433,8 +488,7 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
         (None, Some(after)) => Query { after: Some(after), limit: Some(limit), ..Default::default() },
         (None, None) => Query { before: num("before"), latest: Some(limit), ..Default::default() },
     };
-    let node_view = who.is_node_view();
-    let mut out = blocking(&s.node, move |n| {
+    let out = blocking(&s.node, move |n| {
         let (rows, more) = if since.is_some() { n.store.query(&q, &who, MAX_TEXT)? }
                            else { n.store.thread_causal(&current, &who, &q, MAX_TEXT)? };
         let info = n.current_view(&who, &current)?;
@@ -448,11 +502,9 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
                 out["letter"] = m;
             }
         }
+        if who.is_node_view() { mask_json(&mut out); }
         Ok(out)
     }).await?;
-    if node_view {
-        mask_json(&mut out);
-    }
     Ok(json_resp(out, 200))
 }
 
@@ -615,6 +667,23 @@ mod tests {
         }
     }
 
+    /// Someone who just joined has no ML-KEM key here yet: a group made in the page waits for it, as a letter does.
+    #[tokio::test]
+    async fn a_new_group_waits_for_a_members_key() {
+        use super::{AppState, Bytes, Poster, State};
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap();
+        let mac = std::sync::Arc::new(mac);
+        let s = AppState { node: mac.clone(), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        });
+        let made = super::new_current(State(s), Poster(bob), Bytes::from_static(br#"{"name":"plan","members":["dana"]}"#)).await;
+        later.join().unwrap();
+        assert_eq!(made.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(201));
+    }
+
     /// A large request is known by its first 16 bytes, however they are cut into pieces on the way.
     #[tokio::test]
     async fn a_large_request_is_known_by_its_id_however_it_is_cut() {
@@ -636,6 +705,25 @@ mod tests {
             other[0] ^= 1;
             assert_eq!(take_body(&s, send(&other), true).await.map(|_| ()).unwrap_err().status, 401, "cut after {cut}");
         }
+    }
+
+    /// Large requests and answers of the page are opened and sealed beside the async workers: on one, a debug build stops.
+    #[tokio::test]
+    async fn a_large_request_keeps_no_worker_busy() {
+        use super::{exchange, AppState, Body, Caller, MUCH};
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let s = AppState { node: std::sync::Arc::new(node), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
+        let (key, _) = s.ui.open(who, true);
+        let (id, request, answer) = derive(&currents_core::b64u_decode(&key).unwrap());
+        let data = currents_core::b64u(&vec![7u8; 8 * MUCH]);
+        let ask = serde_json::json!({ "r": "0123456789abcdef", "t": currents_core::now_millis(), "p": "/ui/api/files", "b": { "name": "a.txt", "type": "text/plain", "data": data } });
+        let sealed = tokio::task::spawn_blocking(move || seal(&request, &id, ask.to_string().as_bytes(), MIN_ANSWER)).await.unwrap();
+        let r = exchange(s, Body::from([&id[..], &sealed].concat()), true).await;
+        assert_eq!(r.status(), 200);
+        let bytes = axum::body::to_bytes(r.into_body(), 1 << 24).await.unwrap();
+        let plain = open(&answer, &id, &bytes).unwrap();
+        assert!(String::from_utf8_lossy(&plain).contains("\"s\":201"), "{}", String::from_utf8_lossy(&plain));
     }
 
     #[test]

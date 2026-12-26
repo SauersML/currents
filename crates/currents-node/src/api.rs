@@ -18,7 +18,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::mcpl;
 use crate::node::{ApiError, Caller, Node};
 use crate::questions::Side;
-use crate::store::{Query, MAX_TEXT};
+use crate::store::{in_lane, Lane, Query, MAX_TEXT};
 
 const HEARTBEAT_MS: u64 = 25_000;
 /// The longest a list request waits for new mail (`wait=`), under clients' usual 30 s HTTP timeouts.
@@ -389,10 +389,11 @@ fn for_another_address(nonce: &str, own: &[std::net::SocketAddr]) -> Option<ApiE
 /// The domain of what a node signs to show a client it holds its key (GET /api/node?nonce=).
 pub const NODE_PROOF: &str = currents_core::wire::NODE_PROOF;
 
+/// Runs F, which somebody waits for, off the async workers: its reads come before those of the background (`Lane`).
 pub async fn blocking<T: Send + 'static>(node: &Arc<Node>, f: impl FnOnce(&Node) -> Result<T, ApiError> + Send + 'static)
                                         -> Result<T, ApiError> {
     let node = node.clone();
-    tokio::task::spawn_blocking(move || f(&node)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
+    tokio::task::spawn_blocking(move || in_lane(Lane::Request, || f(&node))).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
 }
 
 pub fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
@@ -574,7 +575,9 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
             }).await?
         } else {
             let (qq, w) = (q.clone(), who.clone());
-            blocking(&s.node, move |n| Ok(n.store.query_upto(&qq, &w, MAX_TEXT)?)).await?
+            // Looking for a text reads letter after letter: as `Store::search`, it leaves connections to the others.
+            let lane = if qq.q.is_some() { Lane::Background } else { Lane::Request };
+            blocking(&s.node, move |n| in_lane(lane, || Ok(n.store.query_upto(&qq, &w, MAX_TEXT)?))).await?
         };
         if !rows.is_empty() || causal || q.latest.is_some() || q.before.is_some() || wait.is_zero() {
             break (rows, more, upto);
@@ -626,6 +629,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
     let mut places = HashMap::new();
+    let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
     rows.iter().map(|r| {
         let mut m = r.to_message();
         // Absent: it may. The client wakes nobody for a message that has it.
@@ -647,8 +651,10 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
             && r.received >= since && !node.receipt_readers(r).is_empty() {
             m["receipts"] = node.receipts_json(r);
         }
-        let reactions = node.reactions_json(r, who);
-        if !reactions.is_empty() { m["reactions"] = json!(reactions); }
+        if reacted.contains(&r.env_id) {
+            let reactions = node.reactions_json(r, who);
+            if !reactions.is_empty() { m["reactions"] = json!(reactions); }
+        }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
             let text: String = q.text.as_deref().unwrap_or_default().chars().take(280).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
@@ -983,6 +989,7 @@ async fn stream(
     };
     let mut rx = s.node.events.subscribe();
     let mut trust = s.node.trust.subscribe();
+    let mut rules = s.node.rules_said.subscribe();
     let node = s.node.clone();
     let (tx, out) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     tokio::spawn(async move {
@@ -990,7 +997,7 @@ async fn stream(
         let mut after = after;
         let mut beat = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
         beat.tick().await;
-        let mut chunk = String::from("retry: 2000\n: connected\n\n");
+        let mut chunk = String::from("retry: 2000\n: connected, tells of rules\n\n");
         loop {
             // The caller's standing and the next rows, off the async workers (see Caller).
             let (n, w) = (node.clone(), who.clone());
@@ -1016,6 +1023,12 @@ async fn stream(
                 // A notification is only a wakeup. SQLite supplies committed messages in cursor order.
                 event = rx.recv() => if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; },
                 _ = beat.tick() => chunk.push_str(": ping\n\n"),
+                // A waiter looks at its rules when this says so, not every few seconds (`stream_over` in the client).
+                said = rules.recv() => match said {
+                    Ok(name) if !currents_core::addr::same(&name, &who.name) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => chunk.push_str(": rules\n\n"),
+                },
                 // A trust change (revocation, trust file edit): the loop re-checks the caller first.
                 _ = trust.changed() => {}
                 _ = tx.closed() => break,
@@ -1131,6 +1144,23 @@ mod tests {
             c.write_all(&body).await.expect("the closing node still reads");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Five reads in the background hold all the connections it may have, for as long as this takes.
+    #[tokio::test]
+    async fn a_request_does_not_wait_for_reads_in_the_background() {
+        let (node, ..) = crate::node::tests::setup();
+        let node = Arc::new(node);
+        let (held, all_held) = std::sync::mpsc::channel();
+        let ends: Vec<_> = (0..crate::store::BACKGROUND_READERS).map(|_| {
+            let (n, held, (end, ended)) = (node.clone(), held.clone(), std::sync::mpsc::channel::<()>());
+            std::thread::spawn(move || { let _db = n.store.read(); held.send(()).unwrap(); let _ = ended.recv(); });
+            end
+        }).collect();
+        for _ in &ends { all_held.recv().unwrap(); }
+        let got = tokio::time::timeout(Duration::from_secs(60), blocking(&node, |n| Ok(n.store.last_id()?))).await;
+        drop(ends);
+        assert!(got.is_ok_and(|r| r.is_ok()), "a request waits while connections are free");
     }
 
     #[tokio::test]

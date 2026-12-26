@@ -2,6 +2,8 @@
 
 pub mod api;
 pub mod config;
+#[cfg(test)]
+pub(crate) mod counted;
 pub mod encryption_keys;
 pub mod exchange;
 pub mod guard;
@@ -28,3 +30,4 @@ pub mod ui;
 pub mod wake;
 pub(crate) mod ways;
 pub mod welcome;
+pub mod words;

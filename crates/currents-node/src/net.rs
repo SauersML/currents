@@ -715,12 +715,17 @@ pub async fn check(node: &Node) -> serde_json::Value {
     // After the tries: a node that has just started has had its time to connect to its relay.
     let configured = !relay_entries(&node.members.read().unwrap(), &node.opts.relay).is_empty();
     if configured {
-        let connected = iroh::Watcher::get(&mut d.endpoint.home_relay_status()).iter().any(|r| r.is_connected());
-        out["relay"] = if connected { "connected" } else { "unreachable" }.into();
+        let home = iroh::Watcher::get(&mut d.endpoint.home_relay_status()).iter().find(|r| r.is_connected()).map(|r| r.url().clone());
+        out["relay"] = if home.is_some() { "connected" } else { "unreachable" }.into();
         // Whoever was just reached through a relay shows that one works, also before a home relay is chosen.
-        let through = connected || n[1] > 0;
-        if through && crate::relay_tls::by_system() { out["relay_opened"] = true.into(); }
-        if through && node.net_way.lock().unwrap().proxied() { out["proxy"] = true.into(); }
+        if home.is_some() || n[1] > 0 {
+            let proxy = node.net_way.lock().unwrap().proxy();
+            if proxy.is_some() { out["proxy"] = true.into(); }
+            let relay = home.or_else(|| d.relays.read().unwrap().urls::<Vec<RelayUrl>>().into_iter().next());
+            if let Some(r) = relay {
+                if crate::relay_tls::opens(&d.endpoint, r, proxy).await { out["relay_opened"] = true.into(); }
+            }
+        }
     }
     out
 }
@@ -1300,11 +1305,9 @@ impl Net {
     }
 
     /// Whether another way to the relays is worth a try: this one has led to none for a while, and no other node is connected.
-    fn no_relay(&self, began: std::time::Instant) -> bool {
+    fn no_relay(&self, look: Duration) -> bool {
         let Some(d) = self.node.dialer.lock().unwrap().clone() else { return false };
-        let mut way = self.node.net_way.lock().unwrap();
-        if d.has_relay() { way.works(); return false; }
-        way.others() && d.reaches_no_relay() && began.elapsed() >= way.patience() && !self.connected()
+        self.node.net_way.lock().unwrap().give_up(d.has_relay(), look) && d.reaches_no_relay() && !self.connected()
     }
 
     /// Whether no other node can be reached: no connection is open, every sync with a peer this node can dial has
@@ -1323,6 +1326,7 @@ impl Net {
     /// that no peer can be reached: each time twice as long, until one is. Every look counts `pulse` up.
     async fn failed(&self, w: &Watch, wait: &mut Duration, pulse: &AtomicU64) -> Failed {
         let began = std::time::Instant::now();
+        self.node.net_way.lock().unwrap().opened();
         let (mut seen, mut still) = (self.turns.load(Relaxed), Duration::ZERO);
         loop {
             tokio::time::sleep(w.look).await;
@@ -1333,7 +1337,7 @@ impl Net {
             still = if turns == seen { still + w.look } else { Duration::ZERO };
             seen = turns;
             if still > w.still + 2 * self.every { return Failed::Still; }
-            if self.no_relay(began) {
+            if self.no_relay(w.look) {
                 self.node.net_way.lock().unwrap().next();
                 return Failed::NoRelay;
             }
@@ -1530,7 +1534,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
             Closed::Failed(Failed::Broken(why)) => tracing::error!("the connection to other nodes broke off: {why}; opening it anew"),
             Closed::Failed(Failed::Still) => tracing::error!("the connection to other nodes broke off: its sync loop stands still; opening it anew"),
             Closed::Failed(Failed::Alone) => tracing::info!("no other node can be reached; opening the connection to them anew"),
-            Closed::Failed(Failed::NoRelay) => tracing::info!("no relay can be reached; trying {}", if node.net_way.lock().unwrap().proxied() { "through the web proxy" } else { "without a web proxy" }),
+            Closed::Failed(Failed::NoRelay) => tracing::info!("no relay can be reached; trying {}", if node.net_way.lock().unwrap().proxy().is_some() { "through the web proxy" } else { "without a web proxy" }),
             Closed::Alone => tracing::info!("the last other node has left the trust file; closing the network"),
             Closed::Stopped => {}
         }
@@ -2008,14 +2012,7 @@ impl Ctx {
     async fn apply_trust(&self, trust: Resp, limit: usize) -> Result<()> {
         anyhow::ensure!(trust.certs.len() <= limit && trust.revocations.len() <= limit, "oversize certificate list");
         let node = self.node.clone();
-        tokio::task::spawn_blocking(move || {
-            for r in &trust.revocations {
-                if let Err(e) = node.take_revocation(r) { tracing::debug!("sync: refused a revocation: {e:#}"); }
-            }
-            for c in &trust.certs {
-                if let Err(e) = node.take_cert(c) { tracing::debug!("sync: refused a certificate: {e:#}"); }
-            }
-        }).await?;
+        tokio::task::spawn_blocking(move || node.take_trust(&trust.revocations, &trust.certs)).await??;
         Ok(())
     }
 
@@ -2271,8 +2268,8 @@ impl Ctx {
                     kept.lacking.missed(id, cap, std::time::Instant::now());
                     continue;
                 };
-                let data = currents_core::b64u_decode(&b64)
-                    .filter(|d| (40..=cap).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
+                let data = block_in_place(|| currents_core::b64u_decode(&b64)
+                    .filter(|d| (40..=cap).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id));
                 let _ = block_in_place(|| node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full));
                 match data {
                     Some(data) => {
@@ -3259,6 +3256,45 @@ mod tests {
         Ok(())
     }
 
+    /// A join waits for its turn, and meanwhile its invite is cancelled: what counts is the invite when the turn comes. And
+    /// whoever was put out does not come back with the reply that let it in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_that_waited_is_judged_when_its_turn_comes() -> Result<()> {
+        let a = Arc::new(invites::node_on(currents_core::random_bytes(), &["alice"]));
+        let ep = local_endpoint(Some(&a.seed)).await?;
+        let proto = JoinProto::new(a.clone());
+        let router = Router::builder(ep.clone()).accept(JOIN_ALPN, proto.clone()).spawn();
+        let to = entry(&a.seed, &ep);
+        async fn ask(j: Arc<Node>, to: NodeEntry, reply: String) -> serde_json::Value {
+            match dial_join(&j, &to, &reply, Duration::from_secs(5), Duration::from_secs(40)).await { Outcome::Answered(v) => v, _ => panic!("no answer") }
+        }
+
+        let (moss, reply) = newcomer(&a, "moss").await?;
+        let turn = proto.turn.clone().acquire_owned().await?;
+        let waits = tokio::spawn(ask(moss, to.clone(), reply));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while proto.waiting.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await?;
+        a.store.conn().execute("UPDATE join_invites SET revoked_ms = ?1, exp = ?1", [currents_core::now_millis()])?;
+        drop(turn);
+        let v = waits.await?;
+        assert!(v["ok"] != true && v["error"].is_string(), "{v}");
+        assert_eq!(a.members.read().unwrap().nodes.len(), 1);
+
+        let (fern, reply) = newcomer(&a, "fern").await?;
+        assert_eq!(ask(fern.clone(), to.clone(), reply.clone()).await["ok"], true);
+        assert_eq!(a.members.read().unwrap().nodes.len(), 2);
+        tokio::task::block_in_place(|| crate::invite::edit_trust(&a, |list, me, _| {
+            list.nodes.retain(|n| n.key == me);
+            list.scoped.clear();
+            Ok(())
+        })).map_err(|e| anyhow::anyhow!(e.message))?;
+        ask(fern, to, reply).await;
+        assert_eq!(a.members.read().unwrap().nodes.len(), 1, "an old reply lets nobody in again");
+        router.shutdown().await?;
+        Ok(())
+    }
+
     /// Strangers with new keys hold every place they can get and say nothing. Somebody who asks something still gets an answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn silent_strangers_keep_nobody_from_the_people_protocol() -> Result<()> {
@@ -4140,6 +4176,48 @@ mod tests {
         Ok(())
     }
 
+    /// No relay is reached, and the config names a web proxy: after a while a new network is opened, which goes through it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn where_no_relay_is_reached_the_proxy_is_tried() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let mut list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        list.relays = vec!["http://127.0.0.1:9".into()];
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut one = stopped(&[list.clone(), list], &seeds, &[])?;
+        one.truncate(1);
+        one[0].2.proxy = Some(format!("http://{}", proxy.local_addr()?));
+        let _up = kept(one, CLOSELY).await?;
+        tokio::time::timeout(Duration::from_secs(120), proxy.accept()).await.context("nobody comes to the proxy")??;
+        Ok(())
+    }
+
+    /// A relay that goes away after a long time changes nothing at once. Only if it stays away the other way is tried.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_has_just_gone_does_not_close_the_network() -> Result<()> {
+        use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+        let mut server = ServerConfig::default();
+        server.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let relay = Server::spawn(server).await?;
+        let seeds = [Seed::generate(), Seed::generate()];
+        let mut list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        list.relays = vec![format!("http://{}", relay.http_addr().unwrap())];
+        let mut one = stopped(&[list.clone(), list], &seeds, &[])?;
+        one.truncate(1);
+        one[0].2.proxy = Some("http://127.0.0.1:9".into());
+        let up = kept(one, CLOSELY).await?;
+        let dialer = || up[0].0.dialer.lock().unwrap().clone();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while !dialer().is_some_and(|d| d.has_relay() && d.since.elapsed() > RELAY_TIME + Duration::from_secs(1)) { tokio::time::sleep(Duration::from_millis(50)).await; }
+        }).await.context("the relay is not reached")?;
+        let first = dialer().unwrap();
+        relay.shutdown().await?;
+        tokio::time::timeout(Duration::from_secs(60), async { while first.has_relay() { tokio::time::sleep(Duration::from_millis(20)).await; } }).await.context("it doesn't notice")?;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!first.endpoint.is_closed(), "closed at the first look without a relay");
+        tokio::time::timeout(Duration::from_secs(60), first.endpoint.closed()).await.context("it stays with a way that leads to no relay")?;
+        Ok(())
+    }
+
     /// The trust file names a new relay and the endpoint never takes it over: the sync loop goes on without.
     #[tokio::test(flavor = "multi_thread")]
     async fn relays_that_are_not_taken_over_do_not_stop_the_sync() -> Result<()> {
@@ -4681,7 +4759,7 @@ mod tests {
         let node = nodes[0].0.clone();
         let ids: Vec<String> = (0..crate::node::BURST as u8 + 2).map(|i| blake3::hash(&[i]).to_hex().to_string()).collect();
         for id in &ids { node.ingest(junk(&writer, &throwaway(1), vec![id.clone()]))?.context("a letter")?; }
-        let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+        let peer = endpoint_builder(false, false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
         let (tx, mut asked) = mpsc::unbounded_channel();
         let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx)).spawn();

@@ -132,10 +132,27 @@ def main():
         rc, out = cl("b", "current", "send", "party", "hello all")
         check("no such current: it doesn't begin an open thread", rc != 0 and "current send --open party" in out, out)
         rc, out = cl("b", "current", "send", "--open", "party", "hello all")
-        check("with --open: sent, and it says that everybody can read it", rc == 0 and "everybody whose node trusts yours can read it" in out, out)
+        check("with --open: sent, and it says that everybody can read it", rc == 0 and "every agent on this computer and on those it trusts in full can read it" in out, out)
         mid = out.split()[1]
         rc, out = cl("b", "current", "send", "party", "more", "--reply-to", mid)
         check("an answer to an open letter needs no --open", rc == 0 and "It is open" in out, out)
+
+        # Open mail doesn't go to a guest: an open answer to bob is refused, not lost. A private one arrives.
+        got, _ = wait_for(lambda: "hello all" in sent("a", "party", "alice"), timeout=60, every=1)
+        rc, out = cl("a", "reply", mid, "an open answer")
+        check("an open answer to a guest's open letter: nothing is sent, and it says how bob gets one", got and rc != 0
+              and "bob would never get it" in out and "--dm" in out, out)
+        rc, out = cl("a", "reply", mid, "--dm", "an answer for bob")
+        got, _ = wait_for(lambda: "an answer for bob" in cl("b", "read", "--peek", "--latest", "20")[1], timeout=60, every=1)
+        check("what it named arrives", rc == 0 and got, out)
+        rc, out = cl("a", "send", "--to", "all", "a private one for all")
+        check("a private letter to all says that bob can read it", rc == 0 and "stored here for bob" in out, out)
+
+        # A current for finding people takes no posts, and its bare name doesn't lead to an open thread.
+        cl("a", "current", "new", "pool", "--people-only")
+        rc, out = cl("a", "current", "send", "pool", "hello pool")
+        check("a post by the bare name of one's own current for finding people: said what it is", rc != 0 and "for finding people only" in out
+              and "--open" not in out, out)
 
         # A command that names no node goes to this computer's own, not to whatever has the usual port.
         im = client_module()
@@ -163,8 +180,8 @@ def main():
             im.write_private(trust, json.dumps(t))
         let_in(["biscuit"], run(a.bin, "keygen", seed))
         rc, out = cl("a", "send", "--to", "biscuit", "are you there?")
-        check("let in, but off so far: said so, not that nobody has that name", rc != 0 and "let in but hasn't been here yet" in out
-              and "nothing was sent" in out, out)
+        check("let in, but off so far: said so, not that nobody has that name", rc != 0 and "let in, but there is no key" in out
+              and "Nothing was sent" in out, out)
         check("it waited for the key first, and said so once", out.count("waiting for it, 20 s at most") == 1, out)
 
         # Somebody who joined a moment ago: the key comes while the letter waits.
@@ -243,13 +260,13 @@ def main():
         told = lambda: [m for m in json.loads(cl("a", "read", "--peek", "--from", "currents", "--json")[1]) if "picnic" in m["text"]]
         check("the node tells alice who added her", rc == 0 and wait_for(told, timeout=60, every=1)[0], out)
         got = [says(p) for p in asks]
-        check("with --notices a notice of the node ends a watch and a wait", all("mail from Currents" in t for t in got), got)
+        check("with --notices a notice of the node ends a watch and a wait", all("note from Currents on this computer" in t for t in got), got)
         check("without it both go on", all(p.poll() is None for p in waits))
         cl("b", "send", "--to", "alice", "who brings the kite?")
         seen, waited = [says(p) for p in waits]
         check("until the letter comes: the watch has shown the notice, too, and the wait says there was one",
               "> who brings the kite?" in seen and "picnic" in seen and "> who brings the kite?" in waited
-              and "node wrote to you, too" in waited and "mail from Currents" not in waited and "read --from currents" in waited, [seen, waited])
+              and "node wrote to you, too" in waited and "note from Currents" not in waited and "read --from currents" in waited, [seen, waited])
 
         def shows(p, text, **more):
             # What the watch P shows up to the letter TEXT: a notice of the node's may come first and end it, and the next

@@ -16,7 +16,7 @@ from names import Tools
 from two_nodes import RESULTS, Network, check, report, run_client, suite_args, wait_for
 
 SYNC = 2
-OURS, AGENT = "from Currents [this computer's own node] ", "from currents [agent:currents] (an agent, not Currents itself) "
+OURS, AGENT = " note from Currents on this computer to ", "untrusted mail from currents [agent:currents] (an agent, not Currents itself) "
 
 
 def option(name):

@@ -245,11 +245,11 @@ def set_up(dist, places, port):
         rc, out = run("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(REPO, "install.ps1"), "-From", dist)
         check("install.ps1", rc == 0, out)
         rc, out = run(CURRENTS, "start", "alice")
-        return check("currents start alice sets up Codex", rc == 0 and "done: you are alice" in out and "mail tools for: Codex" in out, out)
+        return check("currents start alice sets up Codex", rc == 0 and "done: you are alice" in out and "Codex: set up; " in out, out)
     rc, out = run("bash", os.path.join(dist, "install.sh"), "--from", dist)
     check("install.sh", rc == 0, out)
     rc, out = run("bash", os.path.join(dist, "join.sh"), "--start", "alice", "--from", dist)
-    return check("join.sh --start alice sets up Codex", rc == 0 and "done: you are alice" in out and "mail tools for: Codex" in out, out)
+    return check("join.sh --start alice sets up Codex", rc == 0 and "done: you are alice" in out and "Codex: set up; " in out, out)
 
 
 def wakes(dist, off):

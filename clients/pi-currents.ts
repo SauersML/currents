@@ -18,6 +18,8 @@ const STDERR_LIMIT = 4_096;
 interface Mailbox {
 	name: string;
 	python: string;
+	/** What Python is given before the client, so that it need not compile it each time. */
+	start?: string[];
 	client: string;
 	url: string;
 	dir: string;
@@ -74,7 +76,7 @@ function selectMailbox(mailboxes: Mailbox[]): Mailbox | undefined {
 
 /** Start the mailbox's client with its own node and key folder, whatever the session's environment says. */
 function spawnClient(mailbox: Mailbox, args: string[], stdin: "pipe" | "ignore", signal?: AbortSignal): ChildProcessWithoutNullStreams {
-	return spawn(mailbox.python, [mailbox.client, "--as", mailbox.name, ...args], {
+	return spawn(mailbox.python, [...(mailbox.start ?? []), mailbox.client, "--as", mailbox.name, ...args], {
 		// Under both names: the client set up here may be from before the rename.
 		env: { ...process.env, CURRENTS_URL: mailbox.url, CURRENTS_DIR: mailbox.dir, ISLANDMAIL_URL: mailbox.url, ISLANDMAIL_DIR: mailbox.dir },
 		signal,
@@ -249,6 +251,7 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 	// SIGTERM after 2 s and SIGKILL 2 s later; the stop does not wait past that, so Pi's shutdown never hangs on it.
 	const stop = async () => {
 		stopped = true;
+		handed = undefined; // it goes back, and the handlers above, which Pi can't take off, have nothing left to do
 		clearInterval(unshown);
 		if (restart) clearTimeout(restart);
 		const proc = child;

@@ -1384,6 +1384,8 @@ def cmd_remove(a):
     # Puts another computer out: its names leave the currents that agents here made, then its entry leaves the trust file.
     # In this order, so that the creator's vouch no longer names it when the trust file stops doing so.
     want = _addr(a.name).lstrip("@")
+    if a.config:
+        use_node(node_config(a.config)[1])
     t = _trust_file(a.config)
     if not t:
         raise Fail("this node's trust file is not in the usual place (%s); name the node's config with --config" % default_config())

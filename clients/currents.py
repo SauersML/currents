@@ -3607,8 +3607,9 @@ def cmd_restart(a):
     by_hand = getattr(a, "bring_over", False)
     if by_hand and a.config:
         raise Fail("--bring-over is for the folder of this user, not for a --config")
-    if not a.config and finish_move():
-        print("the node runs again, in ~/.currents")
+    cut_off = finish_move() if not a.config else False
+    if cut_off is not False:
+        print("the node runs again" + (", in ~/.currents" if cut_off else ""))
         return renew_programs()
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
@@ -4003,13 +4004,55 @@ def prepare_move(m):
 
 
 def clean_move(m):
+    # The journal's new name says that all is done, forward or back: a kill from here on leaves only files to delete.
+    with contextlib.suppress(FileNotFoundError):
+        _while_open_elsewhere(os.replace, moving_path(), moving_path() + "-done")
+    move_step("cleaning")
     config = moving_config(m)
     for path in [config] + [p for s in m["starts"] for p in (s["from"], s["to"]) if p]:
         for end in (".currents-old", ".currents-new"):
             with contextlib.suppress(FileNotFoundError):
                 _while_open_elsewhere(os.unlink, path + end)
     with contextlib.suppress(FileNotFoundError):
-        _while_open_elsewhere(os.unlink, moving_path())
+        _while_open_elsewhere(os.unlink, moving_path() + "-done")
+
+
+def put_file(source, to):
+    # A copy of the prepared file SOURCE takes the place of TO in one step. SOURCE stays until clean_move: after a kill anywhere, the
+    # way forward and the way back both still have all they need.
+    with open(source, "rb") as f:
+        data = f.read()
+    with contextlib.suppress(FileNotFoundError):
+        with open(to, "rb") as f:
+            if f.read() == data:
+                return
+    try:
+        write_private(to, data)
+        shutil.copymode(source, to)
+    except OSError:  # a full disk: another name for the same file needs no room
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(source + ".link")
+        os.link(source, source + ".link")
+        _while_open_elsewhere(os.replace, source + ".link", to)
+
+
+def config_over(m, back=False):
+    config = moving_config(m)
+    mine, other = [config + e for e in ((".currents-old", ".currents-new") if back else (".currents-new", ".currents-old"))]
+    if not os.path.lexists(mine):
+        return
+    with open(config, "rb") as f, open(other, "rb") as g:
+        now, before = f.read(), g.read()
+    with open(mine, "rb") as f:
+        wanted = f.read()
+    if now == before:
+        put_file(mine, config)
+    elif now != wanted:  # somebody has changed it since: that stays, and only the paths in it are renamed
+        out = renamed_config(now, *((m["new"], m["old"]) if back else (m["old"], m["new"])))
+        if out:
+            mode = os.stat(config).st_mode & 0o777
+            write_private(config, out)
+            os.chmod(config, mode)
 
 
 def service_name(path):
@@ -4091,12 +4134,14 @@ def start_files_over(m, back=False):
             continue
         ctl = s["kind"] == "systemd" and shutil.which("systemctl")
         source, to, leave = (s["from"] + ".currents-old", s["from"], s["to"]) if back else (s["to"] + ".currents-new", s["to"], s["from"])
-        if leave != to and os.path.lexists(leave) and (not back or os.path.lexists(source)):
-            if ctl:
-                _quiet("systemctl", "--user", "disable", service_name(leave))
-            os.unlink(leave)
         if os.path.lexists(source):
-            os.replace(source, to)
+            put_file(source, to)
+            move_step("back-put" if back else "put")
+            # Only now, with TO in its place: one of the two is there at any time.
+            if leave != to and os.path.lexists(leave) and os.path.isfile(to):
+                if ctl:
+                    _quiet("systemctl", "--user", "disable", service_name(leave))
+                os.unlink(leave)
         if ctl:
             _quiet("systemctl", "--user", "daemon-reload")
 
@@ -4161,9 +4206,7 @@ def go_forward(m, exe):
         if m["folder"]:
             link_folder(m, m["old"], m["new"])
             DIR = m["new"]
-        config = moving_config(m)
-        if os.path.lexists(config + ".currents-new"):
-            _while_open_elsewhere(os.replace, config + ".currents-new", config)
+        config_over(m)
         move_step("config")
         start_files_over(m)
         move_step("login")
@@ -4177,26 +4220,31 @@ def go_forward(m, exe):
 def go_back(m, exe, start=True):
     # Everything as it was.
     global DIR
-    stop_for_move(m)
-    start_files_over(m, back=True)
-    config = moving_config(m)
-    if os.path.lexists(config + ".currents-old"):
-        _while_open_elsewhere(os.replace, config + ".currents-old", config)
     move_step("back")
+    stop_for_move(m)
+    move_step("back-stopped")
+    start_files_over(m, back=True)
+    move_step("back-login")
+    config_over(m, back=True)
+    move_step("back-config")
     if m["folder"]:
         if os.path.isdir(m["new"]):
             keeper = stop_keeper()
-            if os.name != "nt" and os.path.islink(m["old"]) and exchange(m["old"], m["new"]):
+            if os.name != "nt" and os.path.islink(m["old"]) and os.environ.get("CURRENTS_TEST_KILL_AT") != "back-unlinked" \
+                    and exchange(m["old"], m["new"]):
                 pass
             else:
                 unlink_folder(m["old"], m["new"])
+                move_step("back-unlinked")
                 _while_open_elsewhere(os.rename, m["new"], m["old"])
             DIR = m["old"]
+            move_step("back-moved")
             if keeper:
                 start_keeper()
         unlink_folder(m["new"], m["old"])
         DIR = m["old"]
     clean_move(m)
+    move_step("back-done")
     if start:
         start_moved(m, exe, back=True)
 
@@ -4232,11 +4280,15 @@ def start_keeper():
 
 
 def finish_move():
-    # What an earlier `restart` was cut off in: finished when the folder had moved, else undone. True when the node runs under the new name.
+    # What an earlier `restart` was cut off in: finished when the folder had moved, else undone. True when the node runs under the new
+    # name, None when that failed, so that all is as it was before and the node runs; False when the restart is still to do.
     if not os.path.exists(moving_path()):
-        if os.path.lexists(moving_path() + ".lock"):
-            with moving_lock():
-                pass  # it goes, unless somebody is at work
+        if os.path.lexists(moving_path() + ".lock") or os.path.lexists(moving_path() + "-done"):
+            with moving_lock():  # which goes with it, unless somebody is at work
+                with contextlib.suppress(FileNotFoundError):
+                    with open(moving_path() + "-done", encoding="utf-8") as f:
+                        m = json.load(f)
+                    clean_move(m)
         return False
     with moving_lock():
         try:
@@ -4248,7 +4300,7 @@ def finish_move():
             go_back(m, None, start=False)
             return False
         sys.stderr.write("currents: an earlier restart was cut off while it brought your folder over; finishing that\n")
-        return move_over(m, None)
+        return move_over(m, None) or None
 
 
 def move_over(m, exe):
@@ -4464,17 +4516,21 @@ def renewals():
         return names and (lambda: [write_hooks("antigravity", antigravity_hooks_path(), n) for n in names])
     look("Antigravity", antigravity)
 
+    def old_dir(entry):
+        # It names this folder by its old name: made while a move had failed, or before one.
+        return from_before("%s/" % entry.get("dir")) and not from_before(DIR + "/")
+
     def pi():
         path = pi_paths()[1]
         old = os.path.join(os.path.dirname(path), OLD_PI_CONFIG_FILE)
         names = [i["name"] for p in (path, old) for i in pi_config(p).get("identities", []) if isinstance(i, dict)
-                 and (p == old or from_before(i.get("client"))) and i.get("name") in identities_here()]
+                 and (p == old or from_before(i.get("client")) or old_dir(i)) and i.get("name") in identities_here()]
         return names and (lambda: [install_pi(_load_identity(n, create=False)) for n in names])
     look("Pi", pi)
 
     def opencode():
         config = opencode_ours() and read_settings(opencode_paths()[1], need_hooks=False)
-        return config and from_before(config.get("client")) and config.get("name") in identities_here() and (
+        return config and (from_before(config.get("client")) or old_dir(config)) and config.get("name") in identities_here() and (
             lambda: install_opencode(_load_identity(config["name"], create=False)))
     look("OpenCode", opencode)
 
@@ -9937,7 +9993,8 @@ def job_paths():
 
 
 def _quiet(*argv, **more):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=30, **more)
+    # Any program's command line, or a line of the crontab, may hold bytes that are no text: they are kept, and written back as they were.
+    return subprocess.run(argv, **dict({"capture_output": True, "text": True, "timeout": 30, "errors": "surrogateescape"}, **more))
 
 
 def _run_key(change):

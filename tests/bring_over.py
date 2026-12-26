@@ -26,7 +26,8 @@ from two_nodes import check, free_port, report, suite_args, wait_for
 
 WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
 LETTERS = ["the kettle sings at %d" % n for n in range(1, 6)]
-STEPS = ["planned", "prepared", "stopped", "held", "linked", "moved", "config", "login", "started", "done"]
+STEPS = ["planned", "prepared", "stopped", "held", "linked", "moved", "config", "put", "login", "started", "cleaning", "done"]
+BACK = ["back", "back-stopped", "back-put", "back-login", "back-config", "back-unlinked", "back-moved", "cleaning", "back-done"]  # when it doesn't start
 KIND = {True: "launchd"}.get(MAC, "systemd")
 
 # One program under three names. A service is a small process that starts its program again whenever it ends.
@@ -149,7 +150,7 @@ del sys.argv[1:4]
 real, calls = getattr(im, what), [0]
 def broken(*a, **k):
     calls[0] += 1
-    if calls[0] == n: raise OSError(errno.ENOSPC, "No space left on device")
+    if calls[0] == n or n < 0 and calls[0] >= -n: raise OSError(errno.ENOSPC, "No space left on device")
     return real(*a, **k)
 setattr(im, what, broken)
 im.main()
@@ -302,7 +303,7 @@ class Home:
             out = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name LIKE '%-node.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"],
                                  capture_output=True, text=True, errors="replace").stdout
         else:
-            out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,stat=,args="], capture_output=True, text=True).stdout
+            out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,stat=,args="], capture_output=True, text=True, errors="replace").stdout
         return [int(line.split()[0]) for line in out.splitlines() if self.dir in line and re.search(r'(?i)-node(\.exe)?"? run ', line) and (WINDOWS or line.split()[1][0] != "Z")]
 
     def stop_all(self):
@@ -432,15 +433,88 @@ def killed(h, steps):
         real = [d for d in (h.old, h.new) if os.path.isdir(d) and os.path.realpath(d) == d]
         line = h.old_line()
         check("killed when %s: one folder, and check names the way" % step, len(real) == 1 and len(h.running()) <= 1
-              and (step == "done" or line and line["do"] == "currents restart"), (real, h.running(), line))
+              and (step in ("cleaning", "done") or line and line["do"] == "currents restart"), (real, h.running(), line))
         rc, out = h.cl("restart")
         check("killed when %s: the next restart does it" % step, rc == 0, out[-600:])
         h.whole("killed when %s: all of it is there" % step)
         h.renewed("killed when %s: login and programs have the new name" % step)
 
 
+def login_files(h):
+    # The files that start the node at login, by their content. What was only prepared has another ending.
+    return {k: v for k, v in h.picture().items() if k.startswith(("Library", ".config")) and k.endswith((".plist", ".service"))}
+
+
+def config_text(h, folder):
+    with open(os.path.join(folder, "node", "config.json"), encoding="utf-8") as f:
+        return f.read()
+
+
+def killed_back(h, steps):
+    """The node doesn't start in its new place, and the way back is cut off at each step. The next restart does it, or fails in the
+    same way and undoes all of it."""
+    for step in steps:
+        for again in (False, True):
+            what = "killed when %s%s" % (step, ", and it fails once more" if again else "")
+            h.fresh()
+            login, config = login_files(h), config_text(h, h.old)
+            rc, out = h.cl("restart", broken=("start_moved", 1), CURRENTS_TEST_KILL_AT=step)
+            check(what, rc == 9, "exit %d: %s" % (rc, out[-400:]))
+            real = [d for d in (h.old, h.new) if os.path.isdir(d) and os.path.realpath(d) == d]
+            check("%s: one folder, and a start at login" % what, len(real) == 1 and len(h.running()) <= 1 and len(login_files(h)) >= len(login), (real, login_files(h)))
+            if again:
+                rc, out = h.cl("restart", broken=("start_moved", 1))
+                check("%s: said, and everything is as it was" % what, rc == 0 and "Everything is as it was" in out, out[-600:])
+                h.whole("%s: all of it is there, in the old folder" % what, folder=h.old)
+                check("%s: the start at login and the config are as they were" % what, login_files(h) == login and config_text(h, h.old) == config,
+                      (login, login_files(h), config_text(h, h.old)))
+            rc, out = h.cl("restart")
+            check("%s: the next restart does it" % what, rc == 0, out[-600:])
+            h.whole("%s: all of it is there" % what)
+            h.renewed("%s: login and programs have the new name" % what)
+
+
+def changed_meanwhile(h):
+    # Between the kill and the next restart somebody writes into the config.
+    for step, broken in (("moved", None), ("config", None), ("back-config", ("start_moved", 1))):
+        h.fresh()
+        h.cl("restart", broken=broken, CURRENTS_TEST_KILL_AT=step)
+        at = os.path.join(h.new, "node", "config.json")
+        with open(at, encoding="utf-8") as f:
+            value = json.load(f)
+        value["max_blob_mb"] = 7
+        with open(at, "w", encoding="utf-8") as f:
+            json.dump(value, f, indent=1)
+        h.cl("restart")
+        value = json.loads(config_text(h, h.new))
+        check("config changed after a kill when %s: the change stays, and the paths are renamed" % step,
+              value.get("max_blob_mb") == 7 and ".islandmail" not in json.dumps(value), value)
+
+
+def only_login(h):
+    # The folder has the new name already, and the start at login the old one.
+    if h.by not in ("launchd", "systemd"):
+        return
+    for step in (None, "prepared", "stopped", "put", "login", "cleaning"):
+        h.fresh(run=False)
+        os.rename(h.old, h.new)
+        os.symlink(".currents", h.old)
+        h.run_old()
+        if step:
+            h.cl("restart", CURRENTS_TEST_KILL_AT=step)
+        rc, out = h.cl("restart")
+        what = "only the start at login is old" + (", killed when %s" % step if step else "")
+        h.whole("%s: all of it is there" % what)
+        check("%s: one file, with the new name" % what, rc == 0 and [os.path.basename(k) for k in login_files(h)] in (["org.currents.node.plist"], ["currents-node.service"]),
+              (out[-300:], login_files(h)))
+
+
 def goes_wrong(h):
-    for n in (1, 2, 3, 4):
+    h.fresh()
+    rc, out = h.cl("restart", broken=("write_private", -6 if h.by in ("launchd", "systemd") else -4))
+    check("a disk that is full from the swap on: it comes over all the same", rc == 0 and "under Currents" in out, out[-600:])
+    h.whole("a disk that is full from the swap on: all of it is there")
+    for n in (1, 2, 3):
         h.fresh()
         before = h.picture()
         rc, out = h.cl("restart", broken=("write_private", n))
@@ -505,7 +579,14 @@ def no_note(h):
     except FileNotFoundError:
         pass
     wait_for(lambda: h.cl("--as", "moss", "whoami")[0] == 0, timeout=60, every=0.5)
-    rc, out = h.cl("restart")
+    # Beside it runs a program with a command line that is no text.
+    other = None if WINDOWS else subprocess.Popen([os.fsencode(sys.executable), b"-c", b"import time; time.sleep(600)", b"caf\xe9"])
+    try:
+        rc, out = h.cl("restart")
+    finally:
+        if other:
+            other.kill()
+            other.wait()
     check("a node started in a terminal: restart finds it", rc == 0 and "under Currents" in out, out[-500:])
     h.whole("a node started in a terminal: all of it is there")
 
@@ -615,7 +696,11 @@ def main():
             ordinary(homes[-1], "v0.4.4, by cron")
             homes[-1].stop_all()
         h = homes[0]
-        killed(h, [s for s in STEPS if not (WINDOWS and s in ("held", "linked"))] + ["renamed"])
+        login = h.by in ("launchd", "systemd")
+        killed(h, [s for s in STEPS if not (WINDOWS and s in ("held", "linked")) and (login or s != "put")] + ["renamed"])
+        killed_back(h, [s for s in BACK if login or s != "back-put"])
+        changed_meanwhile(h)
+        only_login(h)
         goes_wrong(h)
         held_by_others(h)
         no_note(h)

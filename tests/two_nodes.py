@@ -162,6 +162,10 @@ class Node:
                                      env=dict(os.environ, RUST_LOG=os.environ.get("CURRENTS_NODE_LOG", "currents_node=info,islandmail_node=info,iroh=warn,iroh_gossip=warn"),
                                               **self.env))
         ok, _ = wait_for(lambda: self._up(), timeout=30)
+        if not ok:  # what it says itself: its folder may be gone when somebody looks
+            with open(log.name, encoding="utf-8", errors="replace") as f:
+                print("node %s is not up after 30 s, %s. Its log ends:\n%s" % (self.name, "and runs" if self.proc.poll() is None else
+                                                                             "and ended with %s" % self.proc.poll(), f.read()[-2500:]), flush=True)
         return ok
 
     def _up(self):

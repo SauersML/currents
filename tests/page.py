@@ -157,10 +157,10 @@ def files(chrome, work, letters):
     # A picture of 2 x 2, a table, a page that would like to run a script, and more than a small call may have.
     picture = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4siQBiBggFAA5fgfhdg73uAAAAABJRU5ErkJggg==")
     # Whoever loads something from here is seen.
-    asked, there = [], http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Seen", (http.server.BaseHTTPRequestHandler,), {
+    asked, web = [], http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Seen", (http.server.BaseHTTPRequestHandler,), {
         "do_GET": lambda self: (asked.append(self.path), self.send_error(404)), "log_message": lambda self, *a: None}))
-    threading.Thread(target=there.serve_forever, daemon=True).start()
-    at = "http://127.0.0.1:%d/" % there.server_port
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    at = "http://127.0.0.1:%d/" % web.server_port
     page = ("<h1>The beds</h1><style>h1 { color: red; background: url(%scss) }</style><link rel=stylesheet href='%slink'><img src='%simg'>"
             "<iframe src='%sframe'></iframe><script src='%ssrc'></script><script>parent.reached = 1; top.document.title = 'reached'; "
             "fetch('%sfetch')</script>" % ((at,) * 6)).encode()
@@ -213,7 +213,7 @@ def files(chrome, work, letters):
           and "beans, tall" in chrome.js("document.querySelector('.reader .body').innerText"), steps)
     chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
     time.sleep(2)
-    there.shutdown()
+    web.shutdown()
     check("the page in the file ran no script", chrome.js("window.reached") is None and chrome.js("document.title") != "reached")
     check("and loaded nothing", not asked, asked)
     # What that file wanted was refused in its own frame, and Chrome says so.

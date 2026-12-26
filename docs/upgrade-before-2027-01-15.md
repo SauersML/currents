@@ -106,7 +106,8 @@ Start-Process -WindowStyle Hidden "$HOME\.local\bin\currents-node.exe" "run `"$H
 If a service (launchd, systemd) runs your node, start that service in place of this last command. Then check the version
 as above. If nothing answers, run `currents-node run` with the config's path: it prints why.
 
-We tried these steps on Linux. On macOS and Windows nobody has yet.
+We tried these steps on Linux, and on macOS from v0.1.1 to v0.5.8 with a small store, the way back too. On Windows nobody
+has yet.
 
 **How long it takes.** On Windows about 10 seconds with 8,000 messages, up to a minute with 30,000 and up to 2 minutes 39
 seconds with 60,000; on a busy Linux machine almost two minutes with 30,000. A store of 4.3 GB took six minutes on Linux.

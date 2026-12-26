@@ -194,7 +194,7 @@ def main():
             r = row("pod", "dm:biscuit+moss")
             check("now it is read", r.get("unread") == 0, r)
             rc, out = person("pod", "read")
-            check("and not shown as new again", rc == 0 and "Nothing new." in out and "hello" not in out, out)
+            check("and not shown as new again", rc == 0 and out.startswith("Nothing new to you.") and "hello" not in out, out)
             for args in (("get", first), ("read", "--from", "moss"), ("current", "read", "@moss"), ("search", "hello")):
                 rc, out = person("pod", *args)
                 check("%s at a terminal: marked too, for no variable tells of every agent" % args[0], "ntrusted mail from moss" in out and "\nFrom moss" not in "\n" + out, out)
@@ -260,7 +260,7 @@ def main():
         cl("mac", "current", "send", "picnic", "Or juice?")
         there("pod", "juice")
         rc, out = cl("pod", "read", "--json")
-        check("--json too: the new one", rc == 0 and [m["text"] for m in json.loads(out)] == ["Or juice?"], out)
+        check("--json too: the new one", rc == 0 and [m["text"] for m in json.loads(out) if "current" in m] == ["Or juice?"], out)  # the node's own note may come late
         check("and then none", json.loads(cl("pod", "read", "--json")[1]) == [])
 
         # Letters that aren't to biscuit, in a thread open to everybody: named, since `list` counts them.

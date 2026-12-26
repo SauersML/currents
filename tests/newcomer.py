@@ -267,6 +267,21 @@ def main():
             check("which shows them, marked", ok and "> Then I bring tea" in out and "untrusted mail from moss" in out, out)
             ok, out = tools.call("read", current="nonsense")
             check("a current that isn't there", not ok and "there is no current nonsense" in out, out)
+            for tool, args, says in (
+                    ("read", {"batch": "b1", "current": "moss/picnic", "latest": 5}, "current doesn't go with batch"),
+                    ("read", {"latest": 0}, "latest of read is a whole number from 1 on"), ("read", {"latest": "abc"}, "latest of read is a whole number"),
+                    ("read", {"latest": True}, "latest of read is a whole number"),
+                    ("react", {"id": first, "words": "thanks", "none": True}, "words doesn't go with none"),
+                    ("mute", {"name": "moss", "hours": 2, "off": True}, "hours doesn't go with off"), ("mute", {"hours": 2}, "hours of whom?"),
+                    ("mute", {"name": "moss", "off": "true"}, "off of mute is true or false"),
+                    ("people", {"do": "me", "name": "moss", "words": "hi"}, "name doesn't go with do=me"),
+                    ("people", {"do": "dance"}, "do of people is one of: list, find"),
+                    ("wake_in", {"current": "moss/picnic", "wakes": "loudly"}, "wakes of wake_in is one of: all"),
+                    ("wake_from", {"names": "known"}, "names of wake_from is a list of texts")):
+                ok, out = tools.call(tool, **args)
+                check("%s %s: refused, and says why" % (tool, json.dumps(args)), not ok and says in out, out)
+            ok, out = tools.call("read", latest="3", batch=None, current="")
+            check("what a program fills in for nothing is nothing, and a number may be a text", ok and "> " in out, out)
             ok, out = tools.call("whoami", random_string="x")
             check("a program that has to send something with every call can", ok, out)
         finally:

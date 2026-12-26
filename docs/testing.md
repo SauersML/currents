@@ -22,7 +22,8 @@ gh workflow run signed-trial.yml -f tag=TAG
 It takes the signed files from that run, the same bytes as in the draft, and uses them on Linux (both processors), macOS (both) and
 Windows as people would: an update from each older version, by the steps of the release notes; invites, joining, the same line pasted
 again while the inviting computer is off and on; somebody who is removed and takes the old line; `currents forget`; a file through the
-page; names, private and open words. About 17 minutes, two of them Macs. It publishes nothing.
+page; names, private and open words; on Windows, new mail that wakes `agy` and `codex`. Publish only when the whole run is green: nothing
+else holds the draft back. About 17 minutes, two of them Macs. It publishes nothing.
 
 - `-f old="TAG TAG"`: the versions to update from, at most five, the newest first. Without it, the three releases before the tag.
 - `-f short=true`: only the installer, its signature and one join.

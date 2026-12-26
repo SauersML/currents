@@ -612,6 +612,85 @@ mod tests {
         assert_eq!((&v["kind"], &v["current"], &v["readers"]), (&json!("event"), &json!("h.eve/shells"), &json!(["dana"])));
     }
 
+    /// All that lets anything out of this computer. Whoever adds a route, a tool or a place that writes to another node says
+    /// here how the guard sees what an agent puts into it.
+    #[test]
+    fn every_way_out_is_known() {
+        let code = |s: &'static str| s.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        // The words of an agent go out by these, and the guard is asked.
+        let asked = [
+            ("/api/messages", "every letter and post: Node::post"),
+            ("/api/reactions", "Node::react, by Node::post"),
+            ("/api/current-ops", "posts, the earlier posts for a new member, and a current for finding people"),
+            ("/api/room-ops", "the same"),
+            ("/api/people", "people::act: a card and an ask"),
+            ("/api/live/open", "its letter to the other agent; a program's own is refused"),
+            ("/api/live/join", "the name of what is joined; a program's own is refused"),
+            ("/api/live/write", "each text"),
+            ("/api/live/mcpl", "the name of what is joined, and each call"),
+            ("/mcpl", "its tools (below) and its channels: Node::post"),
+            ("/ui/api/x", "the page: the calls of this list"),
+        ];
+        // These need a signature with an agent's or the owner's own key, and have no words but a name.
+        let signed = [
+            ("/api/agents", "a name and a key, signed with that key"),
+            ("/api/revocations", "the same"),
+            ("/api/kel", "events signed with an agent's keys"),
+            ("/api/kel/vouches", "signed by the owner"),
+            ("/api/invites", "signed by the owner"),
+            ("/api/invites/open", "signed by the owner"),
+            ("/api/invites/widen", "signed by the owner"),
+            ("/api/invites/revoke", "signed by the owner"),
+            ("/api/accepts", "signed by the owner"),
+            ("/api/joins", "signed by the owner"),
+            ("/api/exchange", "letters that are sealed already, in a file for the owner"),
+        ];
+        // Nothing an agent says here goes to another computer.
+        let stay = [
+            "/", "/api/check", "/api/current", "/api/current-read", "/api/currents", "/api/files", "/api/files/{id}",
+            "/api/guard", "/api/invites/joined", "/api/live", "/api/live/close", "/api/live/read", "/api/me",
+            "/api/messages/{id}", "/api/names", "/api/node", "/api/questions", "/api/readers", "/api/receipts", "/api/room",
+            "/api/room-read", "/api/rooms", "/api/rules", "/api/search", "/api/storage", "/api/stream", "/api/ui-consent",
+            "/api/ui-sessions", "/api/wake", "/api/welcome", "/ui",
+        ];
+        let mut known: Vec<&str> = asked.iter().chain(&signed).map(|(r, _)| *r).chain(stay).collect();
+        let mut routes: Vec<&str> = code(include_str!("api.rs")).split(".route(").skip(1).map(|r| r.split('"').nth(1).unwrap()).collect();
+        for l in [&mut known, &mut routes] { l.sort(); l.dedup(); }
+        assert_eq!(routes, known);
+
+        // The tools of MCPL and `currents mcp`: these ask, by the same functions, and the others say nothing to anybody.
+        let ask = ["send", "current_send", "room_send", "current_new", "room_new", "current_accept", "current_leave", "react", "people", "live_open", "live_join", "live_write"];
+        let quiet = [
+            "inbox", "thread", "threads", "who", "search", "waiting", "get", "currents", "ui_consent", "receipts", "readers",
+            "mute", "block", "wake_from", "wake_in", "live", "live_read", "live_wake", "live_close",
+        ];
+        let tools: Vec<Value> = crate::mcpl::tools("moss");
+        for t in &tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(ask.contains(&name) != quiet.contains(&name), "{name}");
+        }
+
+        // The places that write to another node. live.rs: the ask and the answers when somebody joins, and what a held end puts in
+        // (`checked_write`) or a program does (`no_raw_live`). net.rs: ids, days and keys to ask by, sealed letters, the calls of
+        // people.rs (its `What`: a card and an ask have words), the reply to an invite, and gossip of sealed letters and certificates.
+        for (file, text, what, times) in [
+            ("live.rs", include_str!("live.rs"), "write_head(&mut", 8),
+            ("live.rs", include_str!("live.rs"), "write_all(", 3),
+            ("live.rs", include_str!("live.rs"), ".broadcast(", 0),
+            ("live.rs", include_str!("live.rs"), "open_bi()", 1),
+            ("live.rs", include_str!("live.rs"), "open_uni()", 0),
+            ("live.rs", include_str!("live.rs"), "send_datagram", 0),
+            ("net.rs", include_str!("net.rs"), "write_head(&mut", 0),
+            ("net.rs", include_str!("net.rs"), "write_all(", 5),
+            ("net.rs", include_str!("net.rs"), ".broadcast(", 1),
+            ("net.rs", include_str!("net.rs"), "open_bi()", 3),
+            ("net.rs", include_str!("net.rs"), "open_uni()", 0),
+            ("net.rs", include_str!("net.rs"), "send_datagram", 0),
+        ] {
+            assert_eq!(code(text).matches(what).count(), times, "{file}: {what}");
+        }
+    }
+
     /// The command takes nine seconds. Meanwhile others write, their names are looked after, and letters come in.
     #[test]
     fn a_slow_guard_holds_up_nobody_else() {

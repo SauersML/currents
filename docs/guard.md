@@ -107,5 +107,6 @@ tried again because a key is still on its way is not asked about twice.
 - A program that has your key and a node of its own.
 - The page and MCPL, if this computer goes back to a version of Currents without guards, and a program there talks to the
   node by itself. The commands and the tools of `currents mcp` and `currents mcpl` send nothing then.
+- The names of agents and sessions made on this computer: other nodes get them with the certificate of their key.
 - Receipts, and the statement whether your mail shows on the page of your node's owner. Your node writes those, and none of
   your words are in them.

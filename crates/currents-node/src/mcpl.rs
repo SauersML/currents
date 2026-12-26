@@ -71,7 +71,7 @@ fn manifest() -> Value {
     })
 }
 
-fn tools(me: &str) -> Vec<Value> {
+pub(crate) fn tools(me: &str) -> Vec<Value> {
     let Value::Array(mut all) = json!([
         { "name": "send", "description": "Send mail as yourself. Use the thread the conversation is in; start a new thread only for a new topic. In a DM's thread, to the other one alone, it is a post in that DM; to post in a current use current_send.",
           "inputSchema": { "type": "object", "properties": {

@@ -221,7 +221,7 @@ class OpenCode(Program):
 
 
 class Antigravity(Program):
-    title, command = "Antigravity", "agy"
+    title, command, wakes = "Antigravity", "agy", not WINDOWS
     files = (home(".gemini", "config", "mcp_config.json"), home(".gemini", "config", "hooks.json"))
     enter = ["--dangerously-skip-permissions"]
 
@@ -241,7 +241,9 @@ class Antigravity(Program):
         for step in range(12):
             now = w.screen()
             print("     agy, step %d:\n%s" % (step, now), flush=True)
-            if "Choose your color scheme" in now or "trust" in now.lower() and "Yes" in now:
+            if "? for shortcuts" in now:
+                break
+            elif "Choose your color scheme" in now or "trust" in now.lower() and "Yes" in now:
                 w.write(b"\r")
             elif "Terms of Service" in now:
                 for key in (b"\x1b[B", b"\x1b[C", b"\r"):  # down to [Previous], right to [Done]
@@ -299,15 +301,24 @@ def model(q):
 
 
 def background(q):
-    """What a model does that is told to keep `notify wake` running (Antigravity): it runs it as a background command."""
-    from pretend_model import tool_names, turns
+    """What a model does that is told to keep `notify wake` running (Antigravity): it runs it as a background command, and again
+    after each mail notice."""
+    from pretend_model import tool_names, wanted, words
     tools = dict(tool_names(q))
-    talk = turns(q)
-    asks = [i for i, (who, text) in enumerate(talk) if who == "user" and "Start it now (background" in text]
-    if "run_command" not in tools or not asks or any(who == "tool" for who, _ in talk[asks[-1]:]):
+    if "run_command" not in tools or wanted(q):
         return None
-    line = re.search(r"wakes you\): (.+ notify wake)", talk[asks[-1]][1])
-    if not line:
+    line, ran = None, False
+    for m in q.get("contents") or []:
+        for part in m.get("parts") or []:
+            call = part.get("functionCall") or {}
+            if call.get("name") == "run_command" and "notify wake" in words(call.get("args")):
+                ran = True
+                continue
+            text = words(part)
+            line = re.search(r"wakes you\): (.+? notify wake)", text) or line
+            if "new message for" in text or "new mail for" in text:
+                ran = False
+    if not line or ran:
         return None
     args = {}
     for k, v in (tools["run_command"].get("properties") or {}).items():
@@ -316,7 +327,7 @@ def background(q):
             args[k] = line[1]
         elif "cwd" in low or "dir" in low:
             args[k] = HOME
-        elif "wait" in low or "ms" in low:
+        elif low.startswith("wait"):
             args[k] = 500
         elif k in (tools["run_command"].get("required") or []):
             args[k] = False if kind == "boolean" else 500 if kind in ("integer", "number") else "x"
@@ -350,6 +361,9 @@ def session(p):
     check("%s: it sends a letter" % p.title, until(came, 60), w.shown()[-1500:])
     w.still(8)
     since = len(Model.asked)
+    time.sleep(5)
+    check("%s: the session stands idle now" % p.title, len(Model.asked) == since)
+    since = len(Model.asked)
     word = letter(name)
     start = time.time()
     line = r"\[Currents\] 1 new message for %s; not shown here" % re.escape(name)  # what Codex gets on Windows: how to read it
@@ -375,7 +389,7 @@ def session(p):
         check("%s: one that comes during a turn is shown when that turn ends, nothing typed" % p.title, until(lambda: seen(word, since), 60), w.shown()[-1500:])
     rc, out = run(CURRENTS, "notify", "status")
     print("     notify status: " + "; ".join(line for line in out.splitlines() if line.startswith(name + ",")))
-    if p.command == "agy":
+    if p.command == "agy" and p.wakes:
         w.end()
         time.sleep(5)
         since = len(Model.asked)

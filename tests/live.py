@@ -457,7 +457,7 @@ def main():
         e = hb.told("> and so on") or {"origin": {}, "tags": []}
         o = e["origin"]
         check("what arrives is pushed whole, with who it is from", "You are tuned in" in out and o.get("from") == "alice" and str(o.get("fromId")).startswith("agent:alice")
-              and o.get("whole") is True and o.get("lines") == 1 and "islandmail:live" in e["tags"], str(e))
+              and o.get("whole") is True and o.get("lines") == 1 and {"islandmail:live", "currents:live"} <= set(e["tags"]), str(e))
         out = hb.call("live_read", **desk)
         check("and counts as read", out == "Nothing new from alice.", out)
         ha.call("live_write", text="second", **desk)

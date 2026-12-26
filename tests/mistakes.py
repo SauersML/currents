@@ -240,16 +240,16 @@ def main():
                 script("wait", "--notices", "--timeout", "90"))
         time.sleep(4)
         rc, out = cl("b", "current", "new", "picnic", "@alice")
-        told = lambda: [m for m in json.loads(cl("a", "read", "--peek", "--from", "islandmail", "--json")[1]) if "picnic" in m["text"]]
+        told = lambda: [m for m in json.loads(cl("a", "read", "--peek", "--from", "currents", "--json")[1]) if "picnic" in m["text"]]
         check("the node tells alice who added her", rc == 0 and wait_for(told, timeout=60, every=1)[0], out)
         got = [says(p) for p in asks]
-        check("with --notices a notice of the node ends a watch and a wait", all("mail from islandmail" in t for t in got), got)
+        check("with --notices a notice of the node ends a watch and a wait", all("mail from Currents" in t for t in got), got)
         check("without it both go on", all(p.poll() is None for p in waits))
         cl("b", "send", "--to", "alice", "who brings the kite?")
         seen, waited = [says(p) for p in waits]
         check("until the letter comes: the watch has shown the notice, too, and the wait says there was one",
               "> who brings the kite?" in seen and "picnic" in seen and "> who brings the kite?" in waited
-              and "node wrote to you, too" in waited and "mail from islandmail" not in waited, [seen, waited])
+              and "node wrote to you, too" in waited and "mail from Currents" not in waited and "read --from currents" in waited, [seen, waited])
 
         def shows(p, text, **more):
             # What the watch P shows up to the letter TEXT: a notice of the node's may come first and end it, and the next

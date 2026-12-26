@@ -294,9 +294,11 @@ def main():
         agy = Tools(a.currents, env("a"), work, client="antigravity-client", args=("--as", "alice.antigravity"))
         c1, c2 = ({"antigravity.google/root_conversation_id": str(uuid.uuid4())} for _ in range(2))
         n1, n2 = me(agy, c1), me(agy, c2)
-        # The second one gets the computer's own name if that is free and somebody may be at it, which can't be told on Windows.
-        check("each Antigravity conversation has a name of its own", n1 == "alice.antigravity" and n1 != n2 and
-              (n2.startswith("alice.antigravity-") or os.name == "nt" and n2 == "alice"), (n1, n2))
+        # No agy runs above this test, so elsewhere than on Windows nobody is taken to be at it, and both get a name from their ID. On
+        # Windows that can't be told: the first one has the name of the hooks, the second one the computer's own if that is free.
+        check("each Antigravity conversation has a name of its own", n1 != n2 and (
+              n1 == "alice.antigravity" and (n2 == "alice" or n2.startswith("alice.antigravity-")) if os.name == "nt" else
+              all(n.startswith("alice.antigravity-") for n in (n1, n2))), (n1, n2))
         ok, text = agy.call("set_name", c1, name="painter")
         check("and picks one", ok and me(agy, c1) == "alice.painter" and me(agy, c2) == n2, text)
         agy.end()

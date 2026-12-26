@@ -4349,7 +4349,8 @@ def check_reach(info, net, web, newest=True):
     if net is None:
         return "unknown", "this node can't tell; it's older than this command", None
     if net["network"] == "down":
-        return "wrong", "the node has no network. Perhaps another program has its UDP port; its node.log says which. End that program, then", "currents restart"
+        # Also for a moment whenever it tries another way out.
+        return check_refused() or ("wrong", "the node has no network. Perhaps another program has its UDP port; its node.log says which. End that program, then", "currents restart")
     there, tried = net["directly"] + net["relayed"], net["tried"]
     who = "a computer you let in" if net["invited"] else "the computer that invited you" if tried == 1 else "the other computers"
     if there:
@@ -4643,7 +4644,8 @@ def cmd_join(a):
             # In one line, as join.sh shows the last one.
             raise Fail("this computer is in another network already, and it can be in one only. %s. To leave that one and take this invite "
                        "(nothing is deleted, its keys and mail go into a folder beside): %s" % (
-                           "Nobody else is in it" if not others else "%d other computer%s in it, whose letters you then don't get"
+                           "Nobody else is in it" if not others else "%d other computer%s in it, whose letters you would no longer get. To be in both, set "
+                           "CURRENTS_DIR to a new folder for all commands of the second one, and join with --api 127.0.0.1:PORT, a free port"
                            % (others, " is" if others == 1 else "s are"),
                            as_typed("currents", "join", "--put-aside", a.invite.strip(), *(["--config", config] if a.config else []))))
         a.api = node_config(config)[1].get("api_listen", a.api)

@@ -6514,6 +6514,20 @@ pub(crate) mod tests {
         assert_eq!(receipt_rows(&ops), 0);
     }
 
+    /// A node that first ran while its clock was ahead sends receipts all the same once the clock is right: mail that
+    /// came before a time still ahead counted as mail from before receipts. A store with older mail keeps its date.
+    #[test]
+    fn a_new_node_owes_receipts_whatever_its_clock_said_first() {
+        let path = std::env::temp_dir().join(format!("currents-node-test-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.receipts_since().unwrap(), 0);
+        let (mac, _pod, _ops, bob) = sealed_net();
+        mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "from before"})).unwrap();
+        mac.store.conn().execute("DELETE FROM settings WHERE k = 'receipts_since'", []).unwrap();
+        let again = Store::open(std::path::Path::new(mac.store.conn().path().unwrap())).unwrap();
+        assert!(again.receipts_since().unwrap() > 0);
+    }
+
     /// A reader's node the sender's node never synced with (one met through a hub or a current's vouch) can deliver no
     /// receipt: none is held or mailed, and the sender sees "no receipts from its node" and gets no undelivered
     /// notice. Another node cannot take receipts held for the sender's node, by fetch or by acknowledging them.

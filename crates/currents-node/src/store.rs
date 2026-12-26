@@ -965,7 +965,11 @@ impl Store {
         }
         let (aliases, consent) = (Aliases::default(), Consent::default());
         add_functions(&db, &aliases, &consent)?;
-        db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('receipts_since', ?)", [currents_core::now_millis().to_string()])?;
+        // A store that holds no mail yet has none from before: its receipts wait for no clock, which may have been ahead
+        // when the node first ran.
+        db.execute("INSERT OR IGNORE INTO settings (k, v)
+                    SELECT 'receipts_since', CASE WHEN EXISTS (SELECT 1 FROM messages) THEN ? ELSE '0' END",
+                   [currents_core::now_millis().to_string()])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) SELECT node, seen FROM receipt_nodes", [])?;
         {
             let mut st = db.prepare("SELECT name FROM ui_consent WHERE consent = 1")?;

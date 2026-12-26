@@ -2322,6 +2322,20 @@ def every_code_is_explained():
     assert im.code_of("clock", *im.check_clock(5)[:2]) is None
     with open(os.path.join(here, "..", ".github", "ISSUE_TEMPLATE", im.REPORT.rpartition("=")[2]), encoding="utf-8") as f:
         assert "currents check" in f.read()
+    # No relay is reached: an ordinary computer and a hosted session both get a code, and both hear of the way by file.
+    net, was = {"network": "up", "relay": "unreachable", "directly": 0, "relayed": 0, "refused": 0, "tried": 1, "invited": False, "joined": False}, im.ephemeral
+    try:
+        for hosted in (False, True):
+            im.ephemeral = lambda: hosted
+            assert im.code_of("joined", *im.check_joined({}, net, object(), {"main": "fern"})[:2]) == "J6", hosted
+            says = [im.check_joined({}, dict(net, relay=r), object(), {"main": "fern"})[1] for r in ("connected", "unreachable")]
+            assert not any("still good" in x for x in says), "nobody has answered, so nobody here knows that"
+            for web, newest, code in ((False, False, "O3"), (True, False, "O5" if hosted else "O4"), (True, True, "O5")):
+                state, says, do = im.check_reach({}, net, web, newest)
+                assert im.code_of("others", state, says) == code, (hosted, says)
+                assert code != "O5" or "currents exchange NAME" in says + do, says
+    finally:
+        im.ephemeral = was
     print("ok: every code of check is explained")
 
 
@@ -2856,33 +2870,68 @@ def hosted_mail():
         im.ensure_local = lambda a: visits.append(a.cmd)
         letter = {"mode": "private", "from": "fern", "to": "moss", "id": "k3vq7d2a", "env": "a" * 64}
         packet = {"letters": [{"id": "b" * 64}]}
+        imports = []
 
         def export(*args, **kw):
+            imports.append(json.loads(args[2])[2])
             return {"file": "cm1." + im.b64u(json.dumps(packet).encode()) + ".sig",
                     "added": 0, "letters": len(packet["letters"]), "more": False}
 
-        def run(cmd):
+        def run(cmd, to="moss", opened=False):
             def command(a):
                 calls.append(a.cmd)
-                if cmd == "send":
-                    return letter
+                if cmd in ("send", "dm"):
+                    return dict(letter, to=to, mode="members" if opened else "private")
             with contextlib.redirect_stderr(io.StringIO()) as err:
-                im.mail_command(SimpleNamespace(cmd=cmd, fn=command, as_=None))
+                im.mail_command(SimpleNamespace(cmd=cmd, fn=command, as_=None, to=to, name=to, open=opened))
             return err.getvalue()
 
         im.owner_step = export
         out = run("send")
         assert "file exchange failed" in out and "pass this file" not in out and calls == ["send"], out
+        assert "--include " + letter["env"] in out and "--as fern" in out, out
+        retry = SimpleNamespace(config=None, as_="fern", peer="moss", file=None, folder=None, include=letter["env"])
+        with contextlib.redirect_stdout(io.StringIO()) as screen:
+            try:
+                im.cmd_exchange(retry)
+                assert False, "a retry must check the very same letter"
+            except im.Fail as e:
+                assert "does not include" in str(e) and not screen.getvalue()
         packet["letters"].append({"id": letter["env"]})
+        with contextlib.redirect_stdout(io.StringIO()) as screen:
+            im.cmd_exchange(retry)
+        assert "delivery unconfirmed" in screen.getvalue() and calls == ["send"]
         out = run("send")
         assert "pass this file" in out and "delivery unconfirmed" in out and "k3vq7d2a" in out, out
-        opts.update(EXCHANGE_DIR=os.path.join(root, "missing"), EXCHANGE_WITH="moss")
-        assert "local mail" in run("read") and calls[-1] == "read"
-        try:
-            run("send")
-            assert False, "never post after a failed incoming exchange"
-        except im.Fail:
-            assert calls.count("send") == 2
+        opts.update(EXCHANGE_DIR=os.path.join(root, "missing"), EXCHANGE_WITH="moss", EPHEMERAL="0")
+        for cmd in ("read", "get", "who"):
+            out = run(cmd)
+            assert "file exchange failed" in out and "local mail only" not in out and calls[-1] == cmd, out
+        for cmd in ("send", "dm"):
+            before = len(calls)
+            try:
+                run(cmd, "Moss")
+                assert False, "never post after a failed incoming exchange"
+            except im.Fail as e:
+                assert "nothing was sent" in str(e) and len(calls) == before, e
+            assert not run(cmd, "oak") and len(calls) == before + 1
+        assert not run("send", "moss,oak") and not run("send", opened=True)
+        opts["EPHEMERAL"] = "1"
+        out = run("send", "oak")
+        assert "pass this file privately to oak" in out and "updated the shared file" not in out, out
+        assert os.path.isfile(im.mail_file(os.path.join(root, "outbox"), "fern", "oak"))
+        assert not os.path.exists(opts["EXCHANGE_DIR"])
+        opts["EXCHANGE_DIR"] = root
+        incoming = im.mail_file(root, "moss", "fern")
+        with open(incoming, "wb") as f:
+            f.write(b"\xef\xbb\xbfimr1abc\r\n \r\ncm1.body.sig\r\n")
+        assert im.read_mail_file(incoming) == ("imr1abc", "cm1.body.sig")
+        assert "updated the shared file" in run("dm")
+        assert imports[-2:] == ["cm1.body.sig", ""], imports
+        with open(incoming, "w") as f:
+            f.write("imr1abc\njunk\ncm1.body.sig")
+        out = run("send")
+        assert out.count("can't be used") == 1 and "updated the shared file" in out, out
         for cmd in ("search", "wait", "watch"):
             run(cmd)
             assert visits[-1] == cmd

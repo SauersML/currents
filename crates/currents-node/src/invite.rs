@@ -725,7 +725,7 @@ pub fn fits(node: &Node, current: &str, names: &[String]) -> Result<(), ApiError
 
 /// How long after an invite was revoked this node still answers whoever comes with it, so that they hear that, and not that this
 /// computer can't be reached.
-pub const REVOKED_ANSWERED_MS: i64 = 3_600_000;
+pub const REVOKED_ANSWERED_MS: i64 = 15 * 60_000;
 
 /// Whether somebody may still come with an invite of this node: to join, or to hear that it was revoked a short time ago.
 pub fn any_awaited(node: &Node) -> anyhow::Result<bool> {
@@ -851,10 +851,10 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             crate::node::one_line(v["error"].as_str().unwrap_or("no reason given")).chars().take(300).collect::<String>()))),
         Outcome::Busy(s) => return Err(ApiError::new(503, format!(
             "the computer of whoever invited you is on, but busy: it did not get to you within {s} s, perhaps because many \
-             people are joining at once. Your invite is still good: run the same command again in a minute"))),
+             people are joining at once. This hasn't used up your invite: run the same command again in a minute"))),
         Outcome::Unreachable(why) => (false, Some(why)),
         Outcome::NoNetwork(why) => return Err(ApiError::new(503, format!(
-            "the network of this computer did not open: {why}. Nobody was asked yet, and your invite is still good: run the \
+            "the network of this computer did not open: {why}. Nobody was asked yet, and your invite isn't used up: run the \
              same command again when that is solved"))),
     };
     let (inv, meant) = (plan.inv, plan.meant);
@@ -1715,7 +1715,7 @@ pub(crate) mod tests {
         assert_eq!(answer(&a, &c, &reply_of(&c, &issue(&a, "lark", "", "alice", 0, "").unwrap(), "lark"))["scoped"], true, "others are guests as before");
     }
 
-    /// The network stays open for an hour, also across a restart: the time is in the store.
+    /// The network stays open for 15 minutes, also across a restart: the time is in the store.
     #[test]
     fn who_comes_with_an_invite_just_revoked_is_still_answered() {
         let a = node_on([5u8; 32], &["alice"]);

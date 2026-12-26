@@ -3623,7 +3623,7 @@ def invitation_rows(path, exact):
                     seen[key] = line
             except Fail as e:
                 raise Fail("%s, line %d: %s. No invites made" % (path, line, e))
-            rows.append(row)
+            rows.append((line, row))
     if not rows:
         raise Fail("%s: no names in it; nothing was done" % path)
     return rows
@@ -3642,6 +3642,12 @@ def invite_each(a):
         if a.current:
             raise
     into = invited_into(ident, a)
+    # The node counts bytes in the normalized list, current ID and inviter together.
+    # Check the whole batch before creating the table or issuing its first invite.
+    overhead = len((into["id"] if into else "").encode()) + len((ident["name"] if ident else "").encode())
+    for line, name in names:
+        if len(name.encode()) + overhead > 200:
+            raise Fail("%s, line %d: names, current and inviter together exceed 200 bytes. No invites made" % (a.each, line))
     if into and into["kind"] == "private":
         before_it_grows(into["id"], len(into.get("members") or []), len(names), into.get("people_only"))
     waiting = {_addr(n): i["exp"] for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]
@@ -3654,12 +3660,12 @@ def invite_each(a):
     with open(a.to, "a", encoding="utf-8", newline="") as f:
         table = csv.writer(f)
         table.writerow(["name", "until", "macOS or Linux", "Windows (PowerShell)"])
-        for name in names:
-            open_until = next((waiting[_addr(n)] for n in name.split(",") if _addr(n) in waiting), None)
+        for _, name in names:
+            pending = next((n for n in name.split(",") if _addr(n) in waiting), None)
             try:
-                if open_until:
+                if pending:
                     raise Fail("has an invite that nobody has used yet, until %s. For a new one, first: currents invite revoke %s"
-                               % (open_until, name.split(",")[0]))
+                               % (waiting[_addr(pending)], pending))
                 out = make_invite(ident, name, into and into["id"], a.config, a.ttl, "", a.full, a.exact)
             except Fail as e:
                 left.append(name)
@@ -4437,11 +4443,11 @@ def check_joined(info, net, ident, book):
     if net["joined"] or net["directly"] + net["relayed"]:
         return "good", "yes", None
     if net["relay"] == "unreachable" and ephemeral():
-        return "unknown", "no contact yet. If the reply was accepted, exchange keys by file", "currents exchange NAME"
+        return "unknown", "no contact yet, and the trouble is on this side. If the reply was accepted, exchange keys by file", "currents exchange NAME"
     if net["relay"] == "unreachable" or net["network"] == "down":  # nobody can be reached from here: that says nothing of the other one
-        return "wrong", "not yet, and the trouble is on this side: see the next line. Your invite is still good until it expires. When that is solved", JOIN_AGAIN
-    return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. Your invite is still good "
-            "until it expires. When that computer is on", JOIN_AGAIN)
+        return "wrong", "not yet, and the trouble is on this side: see the next line. This hasn't used up your invite. When that is solved", JOIN_AGAIN
+    return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. This hasn't used up your invite, "
+            "but only that computer knows whether it still counts. When it is on", JOIN_AGAIN)
 
 
 def check_reach(info, net, web, newest=True):
@@ -4463,14 +4469,15 @@ def check_reach(info, net, web, newest=True):
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":
         if ephemeral():
-            return "wrong", "the relays are unreachable. Exchange keys and private text by file", "currents exchange NAME"
+            return "wrong", ("nothing on the internet can be reached from here" if not web else "web pages can be reached, but no relay" if newest
+                             else "something answers here, but no relay can be reached") + ". Exchange keys and private text by file", "currents exchange NAME"
         return "wrong", (
             "nothing on the internet can be reached from here. Connect this computer. If web pages do open in your browser, this network wants "
             "a web proxy: set HTTPS_PROXY to its address, then join again" if not web else
             "something in this network answers in place of the web page that was asked for. In a hotel or a train, open any web page and log in "
             "first. In a company it may be opening what passes through: try another network" if not newest else
             "web pages can be reached, but no relay, the servers through which computers find each other. Your network blocks them, or they are "
-            "off just now. Try another network, such as your phone's; if it's the same there, wait") + ". Then look again", "currents check"
+            "off just now. Try another network, such as your phone's, or exchange letters by file: currents exchange NAME") + ". Then look again", "currents check"
     says = ("your network is fine, but " if net["relay"] == "connected" else "") + (
         "none of the computers you let in answers" if net["invited"] else "%s %s answer" % (who, "doesn't" if tried == 1 else "don't")) + (
         "; probably off" if net["relay"] == "connected" else "; it's off, or one of the two networks blocks the way") + (
@@ -4825,11 +4832,11 @@ def cmd_join(a):
             why = "the connection failed"
         if why == "the network is not up":  # a node before 0.5.6; later ones refuse, with the reason
             raise Fail("the network of this computer did not open, so nobody was asked. Its node.log says why; another program may have "
-                       "its UDP port. Your invite is still good: run the same command again when that is solved")
+                       "its UDP port. This hasn't used up your invite: run the same command again when that is solved")
         if out["unreachable"] == NO_RELAY:
             # Whoever invited is not to blame. The reply line is printed all the same: it helps two computers with a direct way.
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now, and that is no sign that it is off: "
-                             "%s. Your invite is still good. On another network, run the same command again. Where web pages open only "
+                             "%s. This hasn't used up your invite. On another network, run the same command again. Where web pages open only "
                              "through a web proxy, set HTTPS_PROXY to its address first. What is in the way: currents check. To set up trust for "
                              "a direct connection or file exchange, send them the line below and have them run: currents accept REPLY\n"
                              % no_relay_said())
@@ -4924,6 +4931,7 @@ def read_mail_file(path):
     if text.startswith("imr1"):
         reply, _, text = text.partition("\n")
         reply = reply.strip()
+        text = text.lstrip(" \t\r\n")
         if not re.fullmatch(r"imr1[A-Za-z0-9]{1,4096}", reply):
             raise Fail("invalid reply in mail file")
     if not text.startswith("cm1."):
@@ -4936,7 +4944,7 @@ def unread_mail_file(peer, why):
                      "currents exchange NAME --folder DIR\n" % (peer, why))
 
 
-def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file="", expected=None):
+def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file="", expected=None, outgoing_only=False):
     # Only an explicitly chosen shared directory is read automatically. By default write to
     # this client's private outbox and read just the file the person handed us.
     _, cfg, _, _ = node_config(config)
@@ -4950,7 +4958,7 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
         raise Fail("no shared mail directory at %s" % folder)
     if incoming:
         _, file = read_mail_file(incoming)
-    elif shared:
+    elif shared and not outgoing_only:
         try:
             _, file = read_mail_file(mail_file(folder, peer, local))
         except FileNotFoundError:
@@ -4991,7 +4999,7 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
             except (ValueError, TypeError, KeyError, AttributeError):
                 raise Fail("could not check the outgoing mail file")
             if not included:
-                raise Fail("the outgoing file does not include this letter")
+                raise Fail("the outgoing file does not include this letter. It may still be held or no longer fit")
         if reply:
             path = os.path.join(folder, "join-" + os.path.basename(path))
         write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
@@ -5003,8 +5011,14 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
 def cmd_exchange(a):
     if a.config:
         use_node(node_config(a.config)[1])
+    # Check the full envelope hash from the retry command. Looking up a short
+    # message ID would mark a letter read, even if it came from the other side.
+    if a.include is not None and not re.fullmatch(r"[0-9a-f]{64}", a.include):
+        raise Fail("--include needs the full envelope hash from the retry command")
     local = load_identity(a.as_, create=False)["name"]
-    path, added, count = exchange(local, a.peer, a.config, a.file, a.folder)
+    path, added, count = exchange(local, a.peer, a.config, a.file, a.folder, expected=a.include)
+    if a.include:
+        print("File includes the requested letter, delivery unconfirmed.")
     print("%d new %s here. Read with currents read --to-me" % (added, "letter" if added == 1 else "letters"))
     print("For %s, public keys and %d sealed %s in %s" % (a.peer, count, "letter" if count == 1 else "letters", path))
     if not a.folder:
@@ -5029,35 +5043,50 @@ def mail_command(a):
                      "search", "watch", "wait", "download", "react", "list", "current"):
         return a.fn(a)
     folder, peer = env_var("EXCHANGE_DIR"), env_var("EXCHANGE_WITH")
-    auto = folder and peer and a.cmd in ("read", "who", "send", "dm", "reply", "get")
-    if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or auto or ephemeral():
+    shared = folder and peer and a.cmd in ("read", "who", "send", "dm", "reply", "get")
+    if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or shared or ephemeral():
         ensure_local(a)
-    if auto:
+    # Only the pair using the folder depends on it. A reply's recipients are known
+    # after reading the original, which may itself arrive in this exchange.
+    if shared and a.cmd == "send":
+        shared = not a.open and _addr(a.to) == _addr(peer)
+    elif shared and a.cmd == "dm":
+        shared = _addr(a.name) == _addr(peer)
+    if shared:
         try:
             exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
         except (Fail, ValueError, OSError) as e:
-            if a.cmd not in ("read", "who", "get"):
-                raise
-            sys.stderr.write("currents: file exchange failed (%s). Showing local mail only.\n" % _one_line(str(e)))
+            failure = "file exchange failed (%s)" % _one_line(str(e))
+            if a.cmd in ("send", "dm"):
+                raise Fail("nothing was sent: " + failure)
+            if a.cmd == "reply":
+                a.failed_exchange = (peer, failure)
+            else:
+                sys.stderr.write("currents: %s. Showing what the node has now.\n" % failure)
     posted = a.fn(a)
     if not (a.cmd in ("send", "dm", "reply") and posted):
         return
     local, to = posted["from"], posted["to"]
     if posted["mode"] != "private" or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,47}", to) or to.endswith(".") \
-            or _addr(to) in ("all", _addr(local)) or (auto and _addr(to) != _addr(peer)):
+            or _addr(to) in ("all", _addr(local)):
         return
-    if not (auto or ephemeral() or os.path.isfile(mail_file(os.path.join(DIR, "outbox"), local, to))):
+    # Even with a shared folder, a different pair may have its own private outbox.
+    shared = shared and _addr(to) == _addr(peer)
+    if not (shared or ephemeral() or os.path.isfile(mail_file(os.path.join(DIR, "outbox"), local, to))):
         return
     if posted.get("files"):
         sys.stderr.write("currents: letters with attachments need a live connection and stay out of mail files\n")
         return
     try:
-        path, _, _ = exchange(local, to, folder=folder if auto else None, expected=posted["env"])
-        action = "updated the shared file" if auto else "pass this file privately to %s:" % to
+        # The incoming file was already processed before posting.
+        path, _, _ = exchange(local, to, folder=folder if shared else None, expected=posted["env"], outgoing_only=True)
+        action = "updated the shared file" if shared else "pass this file privately to %s:" % to
         sys.stderr.write("currents: letter %s ready, delivery unconfirmed. %s %s\n" % (posted["id"], action, path))
     except (Fail, ValueError, OSError) as e:
-        retry = as_typed("currents", "exchange", to, *(["--folder", folder] if auto else []))
-        sys.stderr.write("currents: letter stored here, file exchange failed (%s). Retry %s, not the send\n" % (e, retry))
+        retry = as_typed("currents", "--as", local, "exchange", to, "--include", posted["env"],
+                         *(["--folder", folder] if shared else []))
+        sys.stderr.write("currents: letter %s stored here, file exchange failed (%s). Retry only the exchange, "
+                         "do not send again:\n%s\n" % (posted["id"], _one_line(str(e)), retry))
 
 
 def cmd_accept(a):
@@ -5299,14 +5328,25 @@ def cmd_reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
     ident, m = which_letter(load_identity(a.as_, using="reply"), a)
-    text = typed(a.text)
+
+    def check_folder(to):
+        failed = getattr(a, "failed_exchange", None)
+        if failed and _addr(to) == _addr(failed[0]):
+            raise Fail("nothing was sent: " + failed[1])
+
+    def reply_text():
+        return typed(a.text)
+
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
             raise Fail("that is your own message; --dm answers its author")
-        return current_post(ident, dm_id(ident["name"], m["from"]), text, a.file, reply_to=m["env"])
+        check_folder(m["from"])
+        return current_post(ident, dm_id(ident["name"], m["from"]), reply_text(), a.file, reply_to=m["env"])
     # Only a post in a current answers in its current: plain mail can name any thread, a current's or a DM's included.
     if named_current(m):
-        return current_post(ident, m["thread"], text, a.file, reply_to=m["env"], everybody=a.open)
+        if m["thread"].startswith("dm:"):
+            check_folder(m["to"] if _addr(m["from"]) == _addr(ident["name"]) else m["from"])
+        return current_post(ident, m["thread"], reply_text(), a.file, reply_to=m["env"], everybody=a.open)
     if a.open and m["mode"] != "members":
         raise Fail("nothing was sent: %s is a private letter, and its answer is private too" % a.id)
     # Plain mail: back to the sender and the other recipients, in its thread and mode.
@@ -5321,7 +5361,9 @@ def cmd_reply(a):
     to = [x for x in [m["from"]] + named
           if _addr(x) != me and not (m["mode"] == "members" and _addr(x) in ("all", "*"))]
     to = ",".join({_addr(x): x for x in reversed(to)}[n] for n in dict.fromkeys(map(_addr, to))) or ident["name"]
-    r = post(ident, to, m["thread"], text, upload(ident, a.file), m["mode"], m["env"])["message"]
+    if m["mode"] == "private":
+        check_folder(to)
+    r = post(ident, to, m["thread"], reply_text(), upload(ident, a.file), m["mode"], m["env"])["message"]
     where, title = titled("thread", r["thread"])
     print("replied %s to %s in %s%s%s" % (r["id"], _names(r["to"]), where, who_reads(r, None), "\n" + title.rstrip("\n") if title else ""))
     if team:
@@ -6965,12 +7007,16 @@ def tools_piece(name, *more):
 
 def tools_of(path):
     # Whose mail tools are in the file at PATH: a name, "" when somebody put them in themselves, None when there are none.
-    servers = read_settings(path, need_hooks=False).get("mcpServers")
-    entry = next((servers[n] for n in ("currents", "islandmail") if n in servers), None) if isinstance(servers, dict) else None
-    if entry is None:
-        return None
-    args = entry.get("args") if isinstance(entry, dict) else None
-    return str(args[2]) if isinstance(args, list) and len(args) > 3 and args[1] == "--as" and args[3] == "mcp" else ""
+    return next(iter(all_tools_of(path)), None)
+
+
+def all_tools_of(path):
+    # The same for the entry under each name, `currents` first, then the one from before the new name.
+    servers, found = read_settings(path, need_hooks=False).get("mcpServers"), []
+    for entry in [servers[n] for n in ("currents", "islandmail") if n in servers] if isinstance(servers, dict) else []:
+        args = entry.get("args") if isinstance(entry, dict) else None
+        found.append(str(args[2]) if isinstance(args, list) and len(args) > 3 and args[1] == "--as" and args[3] == "mcp" else "")
+    return found
 
 
 # ---- Gemini CLI: hooks and mail tools, both in ~/.gemini/settings.json. Nothing starts a turn in an idle session of it, so
@@ -7640,6 +7686,8 @@ def cmd_notify_install(a):
     ident = load_identity(a.as_)
     if a.print_:
         return print_piece(a.harness, ident["name"])
+    if a.harness in (notify_state().get("only") or {}):  # by hand: from now on it shares this name's mail (name_elsewhere)
+        change_notify_state(lambda state: state["only"].pop(a.harness, None))
     return install_harness(a, ident)
 
 
@@ -8663,10 +8711,11 @@ def cmd_notify_current(a):
 
 
 def name_elsewhere(name, program):
-    # Whether a running session of another program has NAME, the computer's own: PROGRAM got it as the only one here, and leaves
-    # its mail to that session.
-    book = read_book()
-    held = held_by_other(book, name, "%s:%s" % (program, name)) if _addr(name) == _addr(main_name(book) or "") else None
+    # Whether a running session of another program has NAME, which setup gave PROGRAM as the only one here: then the mail is that
+    # session's. Two programs that somebody set up for one name go on sharing its mail.
+    if (notify_state().get("only") or {}).get(program) != name:
+        return False
+    held = held_by_other(read_book(), name, "%s:%s" % (program, name))
     return bool(held) and not held.startswith(program + ":")
 
 
@@ -10354,7 +10403,8 @@ def headless_agy():
             line = _quiet("ps", "-ww", "-o", "args=", "-p", str(pid)).stdout.strip()
             if "agy" in (os.path.basename(program.strip()), os.path.basename((line.split() or [""])[0])):
                 words = re.sub(r"^(?:.*?/)?agy(?=\s|$)", "", line).split()
-                return any(w.split("=")[0] in ("-p", "--print", "--prompt") for w in words)
+                # The second: a turn that antigravity_push starts. Its messages come on stdin, so nobody types there.
+                return any(w.split("=")[0] in ("-p", "--print", "--prompt") for w in words) or "--input-format stream-json" in " ".join(words).replace("=", " ")
             pid = int(up)
         except (OSError, ValueError, subprocess.SubprocessError):
             break
@@ -11296,6 +11346,8 @@ def set_up_programs(name, waking=True):
                     attempt(program, tools, mine)
                 return "as %s; %s" % (mine, "its waking is turned off (currents --as %s notify on %s)" % (mine, program) if off else said)
             if attempt(program, lambda: install(identity(mine))):
+                if not several:
+                    change_notify_state(lambda state: state.setdefault("only", {}).update({program: mine}))  # name_elsewhere
                 tell("%s is here: its sessions are %s. Opt out: currents --as %s notify off" % (PROGRAMS.get(program, "Pi"), mine, mine))
             return "as %s; %s" % (mine, said)
         return job
@@ -11371,11 +11423,8 @@ def remove_programs():
             sys.stderr.write("currents: %s\n" % e)
 
     def json_tools(path, ours, prefix=""):
-        had = False
-        for _ in range(2):  # an entry under each name, for two agents perhaps
-            whose = tools_of(path)
-            had = bool(whose) and change_settings(path, prefix + whose, ours) or had
-        return had
+        # An entry under each name, for two agents perhaps; one that somebody wrote themselves stays.
+        return any([change_settings(path, prefix + whose, ours) for whose in sorted(set(all_tools_of(path)) - {""})])
     claude = find_program("claude")
     for folder in claude_dirs() if claude else []:
         take("Claude Code in " + folder, lambda: claude_tools_out(claude, folder))
@@ -11994,6 +12043,7 @@ def main():
     p.add_argument("peer", metavar="NAME")
     p.add_argument("file", nargs="?", metavar="FILE", help="the mail file they gave you")
     p.add_argument("--folder", help="read their file and replace yours in this shared directory")
+    p.add_argument("--include", metavar="HASH", help="retry only if this letter fits in the file (full envelope hash)")
     p.add_argument("--config", help="the local node config")
     p.add_argument("--bin", help="node executable if stopped")
     p.set_defaults(fn=cmd_exchange)

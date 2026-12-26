@@ -959,7 +959,7 @@ impl Node {
         self.seed.public()
     }
 
-    /// Whether this node lets no other node in and has asked none to come, or not taken that back within the last hour: all its
+    /// Whether this node lets no other node in and has asked none to come, or not taken that back within the last 15 minutes: all its
     /// agents are on this computer.
     pub fn is_alone(&self) -> Result<bool> {
         let me = self.me();
@@ -3066,7 +3066,11 @@ impl Node {
                 }
                 _ = tick.tick() => {
                     let n = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || { n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); n.tell_left_out(); }).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); n.tell_left_out();
+                        // So that the first search doesn't have to.
+                        if let Err(e) = n.store.note_words().map(drop) { tracing::warn!("the words of the letters here: {e:#}"); }
+                    }).await;
                 }
             }
         }
@@ -7012,6 +7016,22 @@ pub(crate) mod tests {
         assert_eq!(receipt_rows(&ops), 0);
     }
 
+    /// A node that first ran while its clock was ahead sends receipts all the same once the clock is right: mail that
+    /// came before a time still ahead counted as mail from before receipts. A store with older mail keeps its date.
+    #[test]
+    fn a_new_node_owes_receipts_whatever_its_clock_said_first() {
+        let path = std::env::temp_dir().join(format!("currents-node-test-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.receipts_since().unwrap(), 0);
+        let (mac, _pod, _ops, bob) = sealed_net();
+        mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "from before"})).unwrap();
+        mac.store.conn().execute("DELETE FROM settings WHERE k = 'receipts_since'", []).unwrap();
+        let path = std::path::PathBuf::from(mac.store.conn().path().unwrap());
+        drop(mac);
+        let again = Store::open(&path).unwrap();
+        assert!(again.receipts_since().unwrap() > 0);
+    }
+
     /// A reader's node the sender's node never synced with (one met through a hub or a current's vouch) can deliver no
     /// receipt: none is held or mailed, and the sender sees "no receipts from its node" and gets no undelivered
     /// notice. Another node cannot take receipts held for the sender's node, by fetch or by acknowledging them.
@@ -7872,7 +7892,7 @@ pub(crate) mod tests {
                 (SELECT max(id) FROM messages WHERE kind = 'event' AND (meta LIKE '%\"add\"%' OR meta LIKE '%\"topic\"%') AND meta NOT LIKE '%\"create\"%')", [&ts]).unwrap(), 1);
             take_out(&mac, &bob, "dana");
             assert_eq!(in_plan(&mac).join(" "), there, "{what}");
-            let steps: Vec<_> = mac.store.event_steps("h.bob/plan").unwrap().into_iter().map(|r| { let m = Meta::parse(&r.3).unwrap(); let after = m.after(); (r.0, r.1, r.2, m, after) }).collect();
+            let steps: Vec<_> = mac.store.event_steps("h.bob/plan").unwrap().iter().cloned().map(|r| { let m = Meta::parse(&r.3).unwrap(); let after = m.after(); (r.0, r.1, r.2, m, after) }).collect();
             let removal = steps.iter().find(|r| matches!(r.3.event, Some(Event::Remove { .. }))).unwrap();
             assert_eq!(removal.4.len(), usize::from(what == "dana"), "{what}: it names only what concerns dana");
             let members = |until: &str, named: bool| {
@@ -7916,7 +7936,7 @@ pub(crate) mod tests {
         write(&Event::Add { members: vec!["dana".into()] });
         take_out(&mac, &bob, "dana");
         assert_eq!(in_plan(&mac), ["h.bob", "h.heron", "h.pickle"]);
-        let named = mac.store.event_steps("h.bob/plan").unwrap().into_iter().map(|r| Meta::parse(&r.3).unwrap())
+        let named = mac.store.event_steps("h.bob/plan").unwrap().iter().map(|r| Meta::parse(&r.3).unwrap())
             .find(|m| matches!(m.event, Some(Event::Remove { .. }))).unwrap().after();
         assert_eq!(named.len(), 1, "the add of dana");
     }

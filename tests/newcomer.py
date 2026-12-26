@@ -256,7 +256,9 @@ def main():
         check("read in a pipe: the new post and nothing old, marked", rc == 0 and "> And who the tea?" in out and "untrusted mail from moss" in out
               and "hello biscuit" not in out and "blanket" not in out, out)
         rc, out = cl("pod", "read")
-        check("and not twice", rc == 0 and out.startswith("Nothing new to you.") and "tea" not in out, out)
+        # The node's own note about the current may come late: then it is the only thing there.
+        check("and not twice", rc == 0 and "tea" not in out and "untrusted mail from moss" not in out and (
+              out.startswith("Nothing new to you.") or "> moss added you to moss/picnic." in out), out)
         cl("mac", "current", "send", "picnic", "Or juice?")
         there("pod", "juice")
         rc, out = cl("pod", "read", "--json")

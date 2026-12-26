@@ -137,6 +137,10 @@ def main():
     for what, path in (("agy", main_tools), ("Gemini CLI", gemini)):
         check("setup --remove takes the mail tools of %s out under the old name too" % what, json.loads(text_of(path)) == {"mcpServers": {"other": {"command": "x"}}},
               text_of(path))
+    write(main_tools, json.dumps({"mcpServers": {"currents": {"command": "/their/own"}, "islandmail": entry}}))
+    quiet(im.remove_programs)
+    check("  also beside an entry `currents` of their own, which stays", json.loads(text_of(main_tools)) == {"mcpServers": {"currents": {"command": "/their/own"}}},
+          text_of(main_tools))
     real_run, im.subprocess.run = im.subprocess.run, lambda argv, **more: real_run([sys.executable, *argv] if argv[0].endswith("claude.py") else argv, **more)
     try:
         claude = os.path.join(bin_, "claude.py")
@@ -182,6 +186,10 @@ def main():
             asked = False
         check("  a session of Claude Code has that name now: %s leaves it its mail" % program, rc == 0 and out == "{}" and not asked, out)
     port.close()
+    im.load_identity = lambda name=None, **_: {"name": name}
+    before = im.name_elsewhere("moss", "gemini")
+    quiet(im.cmd_notify_install, argparse.Namespace(harness="gemini", as_="moss", print_=False, separate=False))
+    check("  but set up by hand for that name, it shares the mail", before and not im.name_elsewhere("moss", "gemini"), before)
 
     # Several programs are set up at once, and a change of the trust file has the node asked anew meanwhile.
     real_info, answer = dict(im._node_info), {"node": "ed25519:x", "envelope_version": 1, "auth": ["agent-token"]}
@@ -209,6 +217,9 @@ def main():
         probe = ("import importlib.util, sys; s = importlib.util.spec_from_file_location('c', %r); m = importlib.util.module_from_spec(s); "
                  "s.loader.exec_module(m); print(m.headless_agy())" % a.currents)
         for what, more, want in (("a window", [], "False"), ("a single turn", ["-p", "hi"], "True"),
+                                 ("the turn that a letter starts", ["--input-format", "stream-json", "--output-format", "stream-json"], "True"),
+                                 ("the same in one word", ["--input-format=stream-json"], "True"),
+                                 ("a window with an option of no such turn", ["--input-format", "text", "--output-format", "stream-json"], "False"),
                                  ("one at the end of a long line", ["--conversation", "x" * 300, "-p", "hi"], "True")):
             # The stand-in is a shell under that name: what it runs is given to it first, the rest is for `ps` to see.
             p = subprocess.run([agy_program, "-c", '"$0" -c "$1"; exit $?', sys.executable, probe] + more, capture_output=True, text=True, timeout=60,

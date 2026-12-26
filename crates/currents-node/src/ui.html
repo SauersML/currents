@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="referrer" content="no-referrer">
 <title>Currents</title>
 <style>
@@ -38,7 +38,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .side { display: flex; flex-direction: column; min-height: 0; background: var(--paper); border-right: 1px solid var(--line); }
 .brand { display: flex; align-items: baseline; gap: 10px; padding: 18px 20px 4px; }
 .brand b { font: italic 500 23px/1.1 var(--serif); color: var(--sea); letter-spacing: .005em; }
-.brand span { font: 600 10.5px/1 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--soft);
+.brand span { font: 13.5px/1.2 var(--sans); color: var(--soft);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .side-top { display: flex; gap: 8px; padding: 12px 20px 10px; }
 .find, .who-pick, .to, .rname, .compose textarea { border: 1px solid var(--line); border-radius: 6px; outline: none; }
@@ -56,7 +56,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .conv, .alerts { display: block; width: 100%; text-align: left; }
 .conv { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px; padding: 9px 20px 10px 17px;
   border-left: 3px solid transparent; }
-.conv .av { grid-row: span 4; margin-top: 2px; }
+.conv .av { grid-row: span 5; margin-top: 2px; }
 .conv:hover { background: color-mix(in srgb, var(--sheet) 60%, transparent); }
 .conv.sel { background: var(--sheet); border-left-color: var(--sea); }
 .conv .top { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
@@ -67,6 +67,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
   overflow: hidden; overflow-wrap: anywhere; margin-top: 1px; }
 .conv .s b { font-weight: 600; color: var(--ink); }
 .conv .wait { color: var(--soft); font: italic 13.5px/1.4 var(--serif); margin-top: 2px; }
+.conv .draft { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conv .wait.you { color: var(--rust); }
 .conv.alert .n { font-weight: 500; }
 .conv .new { color: var(--on-sea); background: var(--sea); font: 700 11px/1 var(--sans); padding: 3px 7px; border-radius: 9px; }
@@ -89,10 +90,10 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .title { flex: 1; min-width: 0; }
 .title b { display: block; font-size: 21px; font-weight: 600; letter-spacing: .005em; }
 .title span { display: block; color: var(--soft); font: 13px/1.4 var(--sans); }
-.scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 6px 0 28px; }
+.scroll { flex: 1; min-height: 0; overflow: hidden auto; overflow-anchor: none; padding: 6px 0 28px; }
 .earlier { display: block; margin: 12px auto; color: var(--sea); font: 13px var(--sans); padding: 4px 12px; }
 
-.msg { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 14px; padding: 1px 32px; max-width: 860px; }
+.msg { position: relative; display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 14px; padding: 1px 32px; max-width: 860px; }
 .msg > * { grid-column: 2; }
 .msg > .av { grid-column: 1; grid-row: 1 / span 3; margin-top: 3px; }
 .msg > .day { grid-row: 1; }
@@ -101,22 +102,23 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .day { grid-column: 1 / -1 !important; display: flex; align-items: center; gap: 14px; color: var(--faint);
   font: 600 10.5px/1 var(--sans); letter-spacing: .18em; text-transform: uppercase; margin: 26px 0 4px; }
 .day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
-.who { font-weight: 600; margin-right: 9px; }
+.who { font-weight: 600; margin-right: 9px; overflow-wrap: anywhere; }
 .at { color: var(--faint); font: 12px var(--sans); }
-.text { overflow-wrap: anywhere; font-size: 17.5px; line-height: 1.58; }
-.text p { margin: 0 0 7px; white-space: pre-wrap; }
+.text { overflow-wrap: anywhere; font-size: 17.5px; line-height: 1.58; overflow-y: clip; }  /* piled-up accents stay in their letter */
+.text p { margin: 0 0 7px; white-space: pre-wrap; unicode-bidi: plaintext; }
 .text h3, .text h4 { margin: 12px 0 4px; font-size: 19.5px; font-weight: 600; }
 .text h4 { font-size: 17.5px; }
-.text ul, .text ol { margin: 0 0 7px; padding-left: 24px; }
+.text ul, .text ol { margin: 0 0 7px; padding: 0; padding-inline-start: 24px; }
 .text li::marker { color: var(--faint); }
-.text blockquote { margin: 0 0 7px; padding-left: 14px; border-left: 2px solid var(--rule); color: var(--soft); font-style: italic; white-space: pre-wrap; }
-.text code { font: 15px var(--mono); background: var(--code); border-radius: 4px; padding: 1px 5px; }
+.text blockquote { margin: 0 0 7px; padding-inline-start: 14px; border-inline-start: 2px solid var(--rule); color: var(--soft); font-style: italic; white-space: pre-wrap; }
+.text code { direction: ltr; unicode-bidi: isolate; font: 15px var(--mono); background: var(--code); border-radius: 4px; padding: 1px 5px; }
 .text pre { margin: 6px 0 10px; padding: 11px 14px; background: var(--code); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
-.text table { border-collapse: collapse; margin: 4px 0 10px; font-size: 16px; }
-.text th, .text td { border-bottom: 1px solid var(--line); padding: 4px 14px 4px 0; text-align: left; vertical-align: top; }
+.text .wide { overflow-x: auto; margin: 4px 0 10px; }
+.text table { border-collapse: collapse; font-size: 16px; overflow-wrap: break-word; }
+.text th, .text td { border-bottom: 1px solid var(--line); padding: 4px 0; padding-inline-end: 14px; text-align: start; vertical-align: top; }
 .text th { font: 600 12px var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--soft); border-bottom-color: var(--rule); }
-.text li.task { list-style: none; margin-left: -20px; }
-.text li.task .box { display: inline-block; width: 14px; height: 14px; border: 1.5px solid var(--soft); border-radius: 3px; margin-right: 8px;
+.text li.task { list-style: none; }
+.text li.task .box { display: inline-block; width: 14px; height: 14px; border: 1.5px solid var(--soft); border-radius: 3px; margin-inline: -20px 6px;
   vertical-align: -2px; position: relative; }
 .text li.task.done .box { background: var(--sea); border-color: var(--sea); }
 .text li.task.done .box::after { content: ""; position: absolute; left: 3.5px; top: 0; width: 4px; height: 8px; border: solid var(--on-sea);
@@ -131,20 +133,24 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .msg.reply > * { border-left: 2px solid var(--sea-wash); padding-left: 12px; }
 .msg.reply > .av, .msg.reply > .day { border-left: 0; padding-left: 0; }
 .quote { color: var(--soft); font: italic 13.5px/1.5 var(--serif); margin: 2px 0 3px; cursor: pointer; }
+button.quote { display: block; justify-self: start; max-width: 100%; text-align: start; }
 .quote:hover { color: var(--ink); }
-.rep { visibility: hidden; color: var(--sea); font: 12.5px var(--sans); margin-left: 10px; }
+.rep { opacity: 0; pointer-events: none; color: var(--sea); font: 12.5px var(--sans); margin-left: 10px; }
+.msg > .rep { position: absolute; top: 3px; right: 26px; margin: 0; padding: 2px 6px; background: var(--sheet); border-radius: 4px; }
 .reacts { display: flex; flex-wrap: wrap; gap: 4px 8px; margin: 4px 0 2px; }
 .reacts span { border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; background: var(--paper); color: var(--soft); font: 13px/1.5 var(--sans); overflow-wrap: anywhere; }
-.msg:hover .rep, .msg.tap .rep { visibility: visible; }
+.msg:hover .rep, .msg.tap .rep, .rep:focus-visible { opacity: 1; pointer-events: auto; }
 .files { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 4px; }
+.files > div { min-width: 0; max-width: 100%; }
 .fcard { display: inline-flex; gap: 10px; align-items: center; padding: 9px 13px; min-width: 200px; max-width: 100%;
   border: 1px solid var(--line); border-radius: 6px; background: var(--paper); text-align: left; color: var(--ink); }
 .fcard:hover { border-color: var(--sea); }
 .fcard .ic { font: 18px/1 var(--serif); color: var(--sea); width: 18px; text-align: center; }
+.fcard > div:last-child { min-width: 0; }
 .fcard .fn { font: 600 14px/1.3 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fcard .fm { font: 12px/1.3 var(--sans); color: var(--faint); }
 .pic { display: block; max-width: min(100%, 460px); max-height: 340px; margin: 6px 0 2px; border-radius: 4px; border: 1px solid var(--line); background: var(--code); }
-.pic:not([src]) { width: 220px; height: 120px; color: transparent; }  /* a quiet placeholder while the bytes arrive */
+.pic[aria-busy] { width: 220px; height: 120px; color: transparent; object-fit: cover; }  /* a quiet placeholder while the bytes arrive */
 
 .compose { padding: 12px 32px 18px; border-top: 1px solid var(--line); background: var(--sheet); }
 .compose .row { display: flex; gap: 10px; align-items: flex-end; }
@@ -156,7 +162,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .newform { padding: 18px 32px; display: grid; gap: 9px; }
 .to, .rname { padding: 9px 12px; font: 14.5px var(--sans); }
 .blank { flex: 1; display: grid; place-items: center; color: var(--faint); padding: 24px; text-align: center; font-style: italic; }
-.gate { position: fixed; inset: 0; display: grid; place-items: center; background: var(--paper); padding: 16px; }
+.gate { position: fixed; inset: 0; z-index: 20; overflow-y: auto; display: grid; place-items: center; background: var(--paper); padding: 16px; }
 .gate h2 { font: italic 500 28px var(--serif); color: var(--sea); margin: 0 0 6px; }
 .replying b { color: var(--ink); font-style: normal; }
 .gate p { color: var(--soft); max-width: 460px; }
@@ -175,7 +181,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 /* the viewer: one file at a time, the thread's others a step away */
 .reader .sheet.wide { width: min(1100px, 100%); }
 .reader .rh .nav { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
-.reader .sheet { min-width: 0; }
+.reader .sheet { min-width: 0; outline: none; }
 .reader .body { overflow: auto; }
 .reader .rh .meta { font: 12px var(--sans); color: var(--faint); white-space: nowrap; }
 .reader .body { padding: 18px 26px 26px; }
@@ -194,6 +200,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .reader .hbar button { font: 12.5px var(--sans); color: var(--sea); }
 .reader .hbar + .frame { height: calc(78vh - 34px); }
 .reader .info { color: var(--soft); font: 14px var(--sans); }
+.reader .flush .cut { padding: 10px 22px 0; }
 .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
 .gallery .tile { display: grid; grid-template-rows: 120px auto; text-align: left; border: 1px solid var(--line); border-radius: 6px;
   background: var(--paper); overflow: hidden; min-width: 0; }
@@ -217,6 +224,8 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .chip button:hover { color: var(--rust); }
 .main.drop { outline: 2px dashed var(--sea); outline-offset: -10px; }
 
+/* smaller, and an iPhone zooms into the field and leaves the page that way */
+@media (max-width: 700px), (pointer: coarse) { .find, .who-pick, .to, .rname { font-size: 16px; } }
 @media (max-width: 700px) {
   .reader .rh { flex-wrap: wrap; padding: 12px 16px; }
   .reader .rh b { flex-basis: 100%; }
@@ -232,6 +241,14 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
   .head, .msg, .compose, .newform { padding-left: 16px; padding-right: 16px; }
   .msg.reply { padding-left: 40px; }
   .head .stack { display: none; }
+  .side-top { gap: 6px; }
+  .find { padding-left: 9px; padding-right: 6px; }
+  .find:placeholder-shown::-webkit-search-cancel-button { display: none; }  /* Safari keeps its place free, and cuts the words off for it */
+  .who-pick { flex-basis: 104px; padding: 7px 2px; }
+  .side-top .btn { padding: 7px 10px; }
+}
+@media (max-width: 350px) { .side-top { padding-left: 12px; padding-right: 12px; } }
+@media (max-width: 700px) {
 }
 </style>
 </head>
@@ -241,10 +258,10 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
     <div class="brand"><b>Currents</b><span id="brandme"></span></div>
     <div class="side-top">
       <input class="find" id="find" type="search" placeholder="Find a thread" autocomplete="off" spellcheck="false" aria-label="Find a thread by name">
-      <select class="who-pick" id="who" aria-label="Only threads with this agent"><option value="">Everyone</option></select>
+      <select class="who-pick" id="who" aria-label="Only threads with this agent" title="Show only the threads with one of them"><option value="">Everyone</option></select>
       <button class="btn" id="new" type="button" hidden>New</button>
     </div>
-    <nav class="list" id="list"></nav>
+    <nav class="list" id="list" aria-label="Threads"></nav>
     <div class="foot" id="foot"></div>
   </aside>
   <main class="main" id="main"></main>
@@ -257,37 +274,53 @@ const PAGE = 200;
 const $ = id => document.getElementById(id);
 // Without the marks that turn the direction of the text after them, and characters nobody sees.
 const shown = s => String(s).replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]|\udb40[\udc00-\udc7f]/g, '');
+// Text of either direction: what is written from right to left begins at the right, and moves nothing around it.
+const block = tag => { const e = el(tag); e.dir = 'auto'; return e; };
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };
 const appEl = $('app'), listEl = $('list'), mainEl = $('main'), findEl = $('find'), whoEl = $('who');
 const S = { me: null, currents: [], currentsRaw: '', rows: new Map(), cur: null, info: null, infoRaw: '', msgs: [], byEnv: new Map(),
-  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, replyTo: null, readAt: '', okAt: 0, fault: '',
-  names: {}, alertsOpen: false };
+  nodes: new Map(), maxSeq: 0, more: false, loaded: false, token: 0, readAt: '', okAt: 0, fault: '',
+  names: {}, alike: new Set(), alertsOpen: false };
 let V = null; // the open conversation's elements
 
 /* ---------- key and requests ---------- */
 function ssSet(k, v) { try { if (v == null) sessionStorage.removeItem(k); else sessionStorage.setItem(k, v); } catch (e) {} }
 const hashParams = () => new URLSearchParams(location.hash.replace(/^#/, ''));
-const showCurrent = id => history.replaceState(null, '', location.pathname + location.search + (id ? '#current=' + encodeURIComponent(id) : ''));
+// The address names the open thread. What somebody opens is a step of its own, so the browser's Back leads to what was
+// there before: on a phone, to the list.
+function showCurrent(id, step) {
+  const at = location.pathname + location.search + (id ? '#current=' + encodeURIComponent(id) : '');
+  if (step) history.pushState({ step: true }, '', at); else history.replaceState(history.state, '', at);
+}
+const named = () => (p => p.get('current') || p.get('room'))(hashParams());  // "room": the old name, in a kept link
 const wide = () => window.matchMedia('(min-width: 701px)').matches;
 let KEY = null;
 (function () {
   const p = hashParams(), k = p.get('k');
   if (k) {
     KEY = k; ssSet('amui.k', k);
-    const current = p.get('current') || p.get('room');  // the old name, in a kept link
-    showCurrent(current);
+    showCurrent(named());
   } else try { KEY = sessionStorage.getItem('amui.k'); } catch (e) {}
 })();
 function gate(title, intro) {
   if (document.querySelector('.gate')) return;
   const g = el('div', 'gate'), c = el('div');
-  c.append(el('h2', null, title), el('p', null, intro), el('code', null, 'currents ui --node CONFIG'), el('code', null, 'currents ui'));
-  g.append(c); document.body.append(g);
+  const [me, writes, node] = ['currents ui', 'currents ui --post', 'currents ui --node CONFIG'];
+  const ways = !S.me ? [writes, me, node] : [S.me.node_view ? node : S.me.post ? writes : me];
+  c.append(el('h2', null, title), el('p', null, intro), ...ways.map(w => el('code', null, w)));
+  if ([...DRAFTS.values()].some(d => d.ta.value.trim())) c.append(el('p', null, 'What you wrote is kept if you open the new link in this tab.'));
+  g.append(c); document.body.append(g); appEl.inert = true; g.tabIndex = -1; g.focus();
 }
+addEventListener('beforeunload', ev => {  // files that wait here, and a letter on its way, do not outlive the page
+  if (C && [...DRAFTS.values(), ...(fresh ? [fresh.c] : [])].some(c => c.busy || c.files.length)) ev.preventDefault();
+});
 const expired = () => { ssSet('amui.k', null); C = null; idle(); gate('Link expired', 'This link expired. Get a new one on the host with:'); };
 
 /* The network sees only ciphertext (ui.rs), one padded call per TICK whether or not anyone is reading. */
-const TICK = 1500, MIN_REQUEST = 1024, Q = [];
+// First what somebody does here, then by turns what looks for news (POLLS) and what fetches pictures (PICS).
+const TICK = 1500, MIN_REQUEST = 1024, ACTS = [], POLLS = [], PICS = [];
+// How long an answer may take: a call that went nowhere, as when the computer slept, would keep all others waiting.
+let PATIENCE = 30000, FILE_PATIENCE = 600000;
 const te = new TextEncoder(), td = new TextDecoder();
 let C = null, SKEW = 0, ticks = 0;
 const b64uDec = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
@@ -309,22 +342,27 @@ async function exchange(q) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: C.id }, C.request,
                                                         frame(te.encode(JSON.stringify(inner)), MIN_REQUEST)));
-  const r = await fetch('/ui/api/x', { method: 'POST', body: new Blob([C.id, iv, ct]), cache: 'no-store', headers: { 'Content-Type': 'application/octet-stream' } });
-  if (r.status === 401) { expired(); throw new Error('link expired'); }
-  if (r.status === 503) { const e = new Error('the computer is busy with other files; try again in a moment'); e.busy = true; throw e; }
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const buf = new Uint8Array(await r.arrayBuffer());
-  const pt = unframe(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12), additionalData: C.id },
-                                                                C.response, buf.subarray(12))));
-  const head = unframe(pt), h = JSON.parse(td.decode(head));
-  if (h.r !== rid) throw new Error('mismatched answer');
-  SKEW = h.t - Date.now();
-  return { h, data: pt.subarray(4 + head.length) };
+  const stop = new AbortController(), late = setTimeout(() => stop.abort(), q.path.startsWith('/ui/api/files') ? FILE_PATIENCE : PATIENCE);
+  // Nobody there: every browser has other words for it.
+  const away = () => { throw Object.assign(new Error('the node does not answer'), { away: true }); };
+  try {
+    const r = await fetch('/ui/api/x', { method: 'POST', body: new Blob([C.id, iv, ct]), cache: 'no-store', signal: stop.signal, headers: { 'Content-Type': 'application/octet-stream' } }).catch(away);
+    if (r.status === 401) { expired(); throw new Error('link expired'); }
+    if (r.status === 503) { const e = new Error('the computer is busy with other files; try again in a moment'); e.busy = true; throw e; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const buf = new Uint8Array(await r.arrayBuffer().catch(away));
+    const pt = unframe(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12), additionalData: C.id },
+                                                                  C.response, buf.subarray(12))));
+    const head = unframe(pt), h = JSON.parse(td.decode(head));
+    if (h.r !== rid) throw new Error('mismatched answer');
+    SKEW = h.t - Date.now();
+    return { h, data: pt.subarray(4 + head.length) };
+  } finally { clearTimeout(late); }
 }
 async function send(q) {
   try {
     const out = await exchange(q);
-    if (out.h.s === 409 && !q.again) { q.again = true; Q.unshift(q); return; }
+    if (out.h.s === 409 && !q.again) { q.again = true; ACTS.unshift(q); return; }
     if (q.res) q.res(out);
   } catch (e) { if (q.rej) q.rej(e); }
 }
@@ -332,20 +370,27 @@ function tick() {
   if (!C) return;
   ticks++;
   if (S.me) { if (ticks % 2 === 0) pollCurrent(); else if (ticks % 4 === 1) pollCurrents(); }
-  send(Q.shift() || { path: '/ui/api/ping' });
+  const [a, b] = ticks % 2 ? [PICS, POLLS] : [POLLS, PICS];
+  send(ACTS.shift() || a.shift() || b.shift() || { path: '/ui/api/ping' });
 }
 function startTicks() {
   tick();
   try { new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), ' + TICK + ')']))).onmessage = tick; }
   catch (e) { setInterval(tick, TICK); }
 }
-const queue = (path, body) => new Promise((res, rej) => Q.push({ path, body, res, rej }));
-async function call(path, body) {
-  const { h, data } = await queue(path, body);
+const queue = (path, body, line) => new Promise((res, rej) => (line || ACTS).push({ path, body, res, rej }));
+// What a thread that was left still waits for: nobody needs it any more.
+function forget() {
+  const old = PICS.splice(0);
+  for (let i = ACTS.length - 1; i >= 0; i--) if (ACTS[i].path.startsWith('/ui/api/messages?')) old.push(...ACTS.splice(i, 1));
+  for (const q of old) if (q.rej) q.rej(new Error('left'));
+}
+async function call(path, body, line) {
+  const { h, data } = await queue(path, body, line);
   const raw = td.decode(data);
   let j = {}; try { j = JSON.parse(raw); } catch (e) {}
   if (h.s === 401) { expired(); throw new Error('link expired'); }
-  if (h.s < 200 || h.s >= 300) throw new Error(j.error || ('HTTP ' + h.s));
+  if (h.s < 200 || h.s >= 300) throw Object.assign(new Error(j.error || ('HTTP ' + h.s)), { status: h.s });
   return { j, raw };
 }
 const qs = o => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
@@ -353,16 +398,17 @@ const qs = o => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => k
 // Kept up to ~48 MB, oldest dropped first.
 const FCACHE = new Map(); let fcacheBytes = 0;
 // OPENS: somebody opens it. Then the node fetches it if it waited for that, and keeps it; one the page has already shows at once.
-function fileData(id, opens) {
+// LINE: the row it stands in at the channel (PICS, for what the page only shows).
+function fileData(id, line, opens) {
   if (!/^[0-9a-f]{64}$/i.test(id)) return Promise.reject(new Error('bad id'));
   const hit = FCACHE.get(id), path = '/ui/api/files/' + id;
   if (hit && opens && hit.here && !hit.opened) {
     hit.opened = true;
-    queue(path + '?open=1').then(({ h }) => { hit.opened = h.s === 200; }, () => { hit.opened = false; });
+    queue(path + '?open=1', undefined, POLLS).then(({ h }) => { hit.opened = h.s === 200; }, () => { hit.opened = false; });
   }
   if (hit && (!opens || hit.opened)) return hit.p;
   const ent = { p: null, n: 0, url: '', here: false, opened: !!opens };
-  ent.p = queue(path + (opens ? '?open=1' : '')).then(({ h, data }) => {
+  ent.p = queue(path + (opens ? '?open=1' : ''), undefined, line).then(({ h, data }) => {
     if (h.s !== 200) { let j = {}; try { j = JSON.parse(td.decode(data)); } catch (e) {} throw new Error(j.error || 'HTTP ' + h.s); }
     if (FCACHE.get(id) !== ent) return data;  // it was opened meanwhile: that one is kept
     ent.here = true; ent.n = data.byteLength; fcacheBytes += ent.n;
@@ -373,7 +419,7 @@ function fileData(id, opens) {
   FCACHE.set(id, ent); return ent.p;
 }
 function fileUrl(id) {
-  return fileData(id).then(data => {
+  return fileData(id, PICS).then(data => {
     const ent = FCACHE.get(id);
     if (ent && ent.url) return ent.url;
     const u = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
@@ -403,7 +449,9 @@ function dayLabel(d) {
   return dayKey(d) === dayKey(now) ? 'Today' : dayKey(d) === dayKey(y) ? 'Yesterday' : fDay.format(d);
 }
 const oneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
-const plain = s => oneLine(String(s || '').replace(/```/g, ' ').replace(/[*_`#>]+/g, ''));
+// What the client writes for somebody who joined, without the key of their computer.
+const joined = s => String(s || '').replace(/^(joined with your invite) \(node ed25519:[\w-]{43}\)$/, '$1');
+const plain = s => oneLine(joined(s).replace(/(^|\n)\s{0,3}(#{1,6}|>)\s+/g, '$1').replace(/`+|\*\*/g, '').replace(/(^|\s)\*([^*\s][^*]*)\*(?!\w)/g, '$1$2'));
 // An agent's disc: initials on one of a few ink colours, the same for a name everywhere.
 const INKS = ['#1b6670', '#9c3b25', '#5b4b8a', '#7a6420', '#2c5a86', '#3f6b3a', '#8a3c62', '#5a5550'];
 function avatar(name, cls) {
@@ -417,7 +465,8 @@ function avatar(name, cls) {
 const nameList = (a, max) => a.length > max ? a.slice(0, max).join(', ') + ' and ' + (a.length - max) + ' more' : a.join(', ');
 
 /* ---------- message text: a small Markdown subset, built as DOM nodes ---------- */
-const INLINE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g;
+// None of it reads on to the end of the line again and again: a letter made for that would stop the page.
+const INLINE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)|\[([^\[\]\n]+)\]\((https?:\/\/[^\s)]{1,4000})\)|https?:\/\/[^\s<>"'`]+|@[A-Za-z0-9][\w.\-\/:@]*/g;
 // A link says where it goes, where its text says something else; and which computer that is, as the browser reads it,
 // where the address itself doesn't begin with it (a name in front, letters of other alphabets).
 function goes(text, url) {
@@ -431,22 +480,24 @@ function link(text, url) {
   if (said == null) return document.createTextNode(text);
   const a = el('a', null, said); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a;
 }
+const cut = (s, marks) => { let n = s.length; while (n && marks.includes(s[n - 1])) n--; return s.slice(0, n); };
 function inline(box, text) {
   const re = new RegExp(INLINE.source, 'g');
   let i = 0, m;
   while ((m = re.exec(text))) {
     let at = m.index, node;
+    if (m[3] != null && /^\w+$/.test(m[3])) continue;  // a name: __init__
     if (m[1] != null) node = el('code', null, m[1]);
     else if (m[2] != null || m[3] != null) { node = el('strong'); inline(node, m[2] != null ? m[2] : m[3]); }
     else if (m[5] != null) { at += m[4].length; node = el('em'); inline(node, m[5]); }
     else if (m[6] != null) node = link(m[6], m[7]);
     else if (m[0][0] === '@') {
-      const nm = m[0].slice(1).replace(/[.\-:\/]+$/, '');
+      const nm = cut(m[0].slice(1), '.-:/');
       if (!isYou(nm) || (at > 0 && /[\w.]/.test(text[at - 1]))) continue;
       box.append(text.slice(i, at), el('span', 'mine', '@' + nm));
       i = at + 1 + nm.length; re.lastIndex = i; continue;
     } else {
-      let url = m[0].replace(/[.,;:!?'"\]}>]+$/, '');
+      let url = cut(m[0], '.,;:!?\'"]}>*');
       if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1);
       box.append(text.slice(i, at), link(url, url));
       i = at + url.length; re.lastIndex = i; continue;
@@ -458,8 +509,9 @@ function inline(box, text) {
 }
 function renderText(box, text) {
   const lines = shown(text).replace(/\r\n?/g, '\n').split('\n');
-  let para = [], list = null;
-  const flush = () => { if (para.length) { const p = el('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
+  let para = [], list = null, steps = [];
+  const row = s => { s = s.trim(); return s.length > 1 && s[0] === '|' && s.endsWith('|'); };
+  const flush = () => { if (para.length) { const p = block('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
   for (let k = 0; k < lines.length; k++) {
     const ln = lines[k], fence = ln.match(/^\s*```/);
     if (fence) {
@@ -471,30 +523,35 @@ function renderText(box, text) {
     let m;
     if (!ln.trim()) { flush(); continue; }
     // a table: a | row, then a |---| rule
-    if (/^\s*\|.*\|\s*$/.test(ln) && k + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[k + 1])) {
+    if (row(ln) && k + 1 < lines.length && /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(lines[k + 1].trim())) {
       flush();
       const cells = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
       const t = el('table'), hr = el('tr');
-      for (const c of cells(ln)) { const th = el('th'); inline(th, c); hr.append(th); }
+      for (const c of cells(ln)) { const th = block('th'); inline(th, c); hr.append(th); }
       const thead = el('thead'); thead.append(hr); const tb = el('tbody'); t.append(thead, tb);
       k++;
-      while (k + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[k + 1])) {
-        k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = el('td'); inline(td, c); tr.append(td); } tb.append(tr);
+      while (k + 1 < lines.length && row(lines[k + 1])) {
+        k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = block('td'); inline(td, c); tr.append(td); } tb.append(tr);
       }
-      box.append(t); continue;
+      const wide = el('div', 'wide'); wide.append(t); box.append(wide); continue;
     }
-    if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = el(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
-    if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = el('blockquote'); inline(q, m[1]); box.append(q); continue; }
+    if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = block(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
+    if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = block('blockquote'); inline(q, m[1]); box.append(q); continue; }
     if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/))) {
       const kind = /\d/.test(m[1]) ? 'ol' : 'ul';
       if (para.length) flush();
-      if (!list || list.tagName.toLowerCase() !== kind) { list = el(kind); box.append(list); }
+      if (!list || list.tagName.toLowerCase() !== kind) { list = block(kind); box.append(list); }
       const task = m[2].match(/^\[([ xX])\]\s+(.*)$/), li = el('li');
+      if (kind === 'ol') li.value = parseInt(m[1], 10);  // its own number, also after a gap or some code
+      const deep = ln.replace(/\t/g, '    ').search(/\S/);
+      while (steps.length && deep < steps[steps.length - 1]) steps.pop();
+      if (!steps.length || deep > steps[steps.length - 1]) steps.push(deep);
+      if (steps.length > 1) li.style.marginInlineStart = Math.min(steps.length - 1, 6) * 22 + 'px';
       if (task) { li.className = 'task' + (task[1] !== ' ' ? ' done' : ''); li.append(el('span', 'box')); inline(li, task[2]); }
       else inline(li, m[2]);
       list.append(li); continue;
     }
-    list = null;
+    list = null; steps = [];
     para.push(ln);
   }
   flush();
@@ -514,19 +571,34 @@ const squeeze = s => s.replace(/[01i3457]/g, c => ({ 0: 'o', 1: 'l', i: 'l', 3: 
 const OURS = ['currents', NOTICES].map(squeeze);
 const likeCurrents = a => norm(a).split(/[._-]/).some((_, i, parts) => OURS.includes(squeeze(parts.slice(0, i + 1).join(''))));
 const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
-function currentName(r) {
+// A current that the viewer's own agent made stands without the agent's name, unless another thread would read the same.
+const reads = s => oneLine(shown(s)).toLowerCase();
+function ownName(r) {
+  const own = !isNode() && S.me ? norm(S.me.name) + '/' : '', id = r.id || '';
+  return own && id.toLowerCase().startsWith(own) && id.length > own.length && fullName(r) === (r.label || id) ? id.slice(own.length) : null;
+}
+function findAlike() {
+  const seen = new Set(); S.alike = new Set();
+  for (const r of S.currents) { const n = reads(ownName(r) || fullName(r)); (seen.has(n) ? S.alike : seen).add(n); }
+}
+function currentName(r) { const own = ownName(r); return own && !S.alike.has(reads(own)) ? own : fullName(r); }
+function fullName(r) {
   const t = lookup(S.names.threads, r.id) || lookup(S.names.threads, r.label);
   if (t) return t;
   if (r.kind === 'dm' && isNode() && (r.members || []).length === 2) return r.members.map(dn).join(' and ');
   return r.kind === 'dm' ? dn(r.label || r.id) : r.label || r.id;
 }
+// Who is in it now. Where the node keeps no list (an open thread), whoever wrote there.
+const inside = r => r.members && !r.participants ? r.members : people(r);
 const people = r => [...new Set([...(r.members || []), ...(r.senders || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
 // An alert: a thread "automatic" names, or one where only automatic senders write.
 const automatic = a => norm(a) === NOTICES || listed('automatic', a);
 const isAlert = r => listed('automatic', r.id) || listed('automatic', r.label)
   || ((r.senders || []).length > 0 && r.senders.every(automatic));
-// Who the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
+// Who was asked something and hasn't answered, as the node counts it for `currents whoami`. In the view of a whole node, who
+// the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
 function waitingOn(r) {
+  if (S.waiting) return Object.hasOwn(S.waiting, r.id) ? S.waiting[r.id].filter(n => !automatic(n)) : [];
   const l = r.last; if (!l || l.kind === 'event') return [];
   let names = (l.mentions || []).slice();
   if (!names.length) names = String(l.to || '').split(/[\s,]+/).filter(n => n && !n.includes(':') && !n.endsWith('.') && n !== 'all' && n !== '*');
@@ -535,42 +607,51 @@ function waitingOn(r) {
 }
 function currentSig(r) {
   const l = r.last || {};
-  return [currentName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, people(r).join(','), r.id === S.cur, shortWhen(l.ts),
-          S.namesRaw].join('\u0001');
+  return [currentName(r), r.unread || 0, l.ts, l.from, l.snippet, l.kind, r.topic, inside(r).join(','), r.id === S.cur, shortWhen(l.ts),
+          S.namesRaw, waitingOn(r).join(','), r.id !== S.cur && unsent(r.id)].join('\u0001');
 }
 function fillRow(b, r) {
   const l = r.last, top = el('div', 'top'), unread = !isNode() && r.unread > 0 && r.id !== S.cur;
-  top.append(el('span', 'n', currentName(r)), el('span', 'w', l ? shortWhen(l.ts) : ''));
+  const name = el('span', 'n', currentName(r)); name.title = shown(fullName(r));
+  top.append(name, el('span', 'w', l ? shortWhen(l.ts) : ''));
   if (unread) top.append(el('span', 'new', r.unread > 99 ? '99+ new' : r.unread + ' new'));
-  const ppl = people(r), alert = isAlert(r);
-  const other = r.kind === 'dm' ? (ppl.find(x => !isYou(x)) || r.label || r.id) : currentName(r);
+  const ppl = inside(r), alert = isAlert(r);
+  const other = r.kind === 'dm' ? (ppl.find(x => !isYou(x)) || r.label || r.id) : fullName(r);
   const kids = [avatar(other), top];
   if (ppl.length && r.kind !== 'dm' && !alert) kids.push(el('div', 'p', nameList(ppl.map(dn), 6)));
-  if (l) {
+  // That somebody vouched for computers is no news to a person, and stands in the open thread neither (ingest).
+  if (l && !(l.kind === 'event' && /^vouched for /.test(l.snippet || ''))) {
     const s = el('div', 's');
     if (l.kind === 'event') s.append(shown(dn(l.from) + ' ' + plain(l.snippet)));
-    else s.append(el('b', null, dn(l.from) + ': '), shown(plain(l.snippet)));
+    else s.append(el('b', null, dn(l.from) + ': '), el('bdi', null, plain(l.snippet)));
     kids.push(s);
   } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
   const w = alert ? [] : waitingOn(r);
   if (w.length) kids.push(el('div', 'wait' + (w.some(isYou) ? ' you' : ''), 'Waiting on ' + nameList(w.map(x => isYou(x) ? 'you' : dn(x)), 4)));
+  const mine = r.id !== S.cur && unsent(r.id);
+  if (mine) kids.push(el('div', 'wait draft', 'Not sent yet: ' + mine.slice(0, 80)));
   b.className = 'conv' + (r.id === S.cur ? ' sel' : '') + (alert ? ' alert' : '');
+  if (r.id === S.cur) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current');
   b.replaceChildren(...kids);
 }
 function renderList() {
   const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
-  const match = S.currents.filter(r => (!q || currentName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+  const match = S.currents.filter(r => (!q || fullName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
     && (!who || people(r).some(p => norm(p) === who)));
   // Waiting on you first, then the other conversations; threads only automatic senders write in fold into one line.
   const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
   const mine = convs.filter(r => waitingOn(r).some(isYou)), rest = convs.filter(r => !mine.includes(r));
   const shown = (S.alertsOpen ? alerts : []).concat(mine, rest);
   secMine.hidden = !mine.length; secRest.hidden = !mine.length || !rest.length;
-  const live = new Set();
+  const live = new Set(), focus = document.activeElement;
   listEl.querySelectorAll('.empty').forEach(n => n.remove());
   let at = listEl.firstChild;
   alertsEl.hidden = !alerts.length;
-  alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + (alerts.length === 1 ? ' alert' : ' alerts');
+  alertsEl.setAttribute('aria-expanded', String(S.alertsOpen));
+  // Most often only what the node itself says; the names file can name other automatic senders.
+  const ofNode = alerts.every(r => (r.senders || []).every(p => SYSTEM.has(norm(p))));
+  const what = alerts.length === 1 ? (ofNode ? ' notice of this node' : ' automatic thread') : ofNode ? ' notices of this node' : ' automatic threads';
+  alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + what;
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
   for (const r of shown) {
     const sec = r === mine[0] ? secMine : r === rest[0] ? secRest : null;
@@ -578,7 +659,7 @@ function renderList() {
     live.add(r.id);
     let row = S.rows.get(r.id);
     if (!row) {
-      const b = el('button'); b.type = 'button'; b.onclick = () => openCurrent(r.id);
+      const b = el('button'); b.type = 'button'; b.onclick = () => { if (r.id !== S.cur || !S.loaded) openCurrent(r.id, r.id !== S.cur); };
       row = { b, sig: '' }; S.rows.set(r.id, row);
     }
     const sig = currentSig(r);
@@ -587,6 +668,7 @@ function renderList() {
   }
   for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.currents.some(r => r.id === id)) S.rows.delete(id); }
   for (const sec of [secMine, secRest]) if (sec.hidden && sec.isConnected) sec.remove();
+  if (focus !== document.activeElement && focus.isConnected) focus.focus({ preventScroll: true });  // a row that moved keeps it
   if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : nothing()));
 }
 const secMine = el('div', 'sec', 'Waiting on you'), secRest = el('div', 'sec', 'Conversations');
@@ -614,11 +696,12 @@ async function pollCurrents() {
   if (currentsBusy) return;
   currentsBusy = true;
   try {
-    const { j, raw } = await call('/ui/api/currents');
+    const { j, raw } = await call('/ui/api/currents', undefined, POLLS);
     S.okAt = Date.now(); S.fault = '';
     if (raw !== S.currentsRaw) {
-      S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {};
+      S.currentsRaw = raw; S.currents = j.currents || []; S.names = j.names || {}; S.waiting = j.waiting || null;
       const nr = JSON.stringify(S.names); if (nr !== S.namesRaw) { S.namesRaw = nr; if (V) fillHead(); }
+      findAlike(); if (V && currentName(meta()) !== V.name) { fillHead(); aim(); }
       fillWho();
     }
     renderList();
@@ -636,8 +719,7 @@ function nothing() {
   if (!S.okAt) return S.fault ? 'Could not load the mail: ' + S.fault + '. Trying again…' : 'Loading…';
   return isNode() ? 'No mail yet on this node.' : 'No mail yet for ' + S.me.name + '.';
 }
-// fetch throws a TypeError, with other words in every browser, when nobody answers.
-const failed = e => { S.fault = e instanceof TypeError ? 'the node does not answer' : e.message; };
+const failed = e => { S.fault = e.message; };
 // Keeps that text true, in the list (all that a narrow screen shows) and beside it while no thread is open. A new
 // conversation has more in it than the text, and stays.
 function idle() {
@@ -647,10 +729,15 @@ function idle() {
   const text = S.currents.length ? '' : nothing();
   if (only.textContent !== text) only.textContent = text;
 }
-function header(title, sub, members) {
+function header(title, sub, members, full) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
-  back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = closeCurrent;
-  t.append(el('b', null, title)); if (sub) t.append(el('span', null, sub));
+  back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = () => { if (history.state && history.state.step) history.back(); else closeCurrent(); };
+  const b = el('b', null, title); t.append(b);
+  if (full) {
+    b.title = shown(full);  // and whoever copies the short name gets the whole one
+    b.addEventListener('copy', ev => { if (String(getSelection()).trim() === b.textContent) { ev.preventDefault(); ev.clipboardData.setData('text/plain', b.title); } });
+  }
+  if (sub) t.append(el('span', null, sub));
   h.append(back, t);
   if (members && members.length > 1) { const st = el('div', 'stack'); for (const m of members.slice(0, 6)) st.append(avatar(m, 'sm')); h.append(st); }
   if (V && S.cur) {
@@ -660,14 +747,24 @@ function header(title, sub, members) {
   return h;
 }
 function fillHead() {
-  const r = meta(), ppl = people(r);
+  const r = meta(), ppl = inside(r);
   const sub = [r.topic, r.kind === 'dm' ? '' : nameList(ppl.map(dn), 8)].filter(Boolean).join(' – ');
-  const h = header(currentName(r), sub, r.kind === 'dm' ? [] : ppl);
+  const h = header(V.name = currentName(r), sub, r.kind === 'dm' ? [] : ppl, fullName(r));
+  const had = V.head.contains(document.activeElement) && document.activeElement.className;
   V.head.replaceWith(h); V.head = h;
+  const again = had && h.getElementsByClassName(had)[0]; if (again) again.focus();
 }
 // Files staged for the next message: chosen, dropped or pasted; uploaded when it's sent.
-const MAX_UPLOAD = 16 * 1024 * 1024;
-function composer(onSend, placeholder) {
+const MAX_UPLOAD = 16 * 1024 * 1024, MAX_FILES = 10;  // as the node takes them (ui.rs, envelope.rs)
+// What is written and not sent yet stays: the field of each thread with its files, and its text in this tab over a reload.
+const DRAFTS = new Map(); let composers = 0;
+const draftKey = id => 'amui.d ' + S.me.name + ' ' + id;
+function kept(id) { try { return JSON.parse(sessionStorage.getItem(draftKey(id))) || {}; } catch (e) { return {}; } }
+function unsent(id) {
+  const c = DRAFTS.get(id), text = c ? c.ta.value : kept(id).text || '';
+  return oneLine(text) || (c && c.files.length ? nameList(c.files.map(f => f.name), 3) : '');
+}
+function composer(onSend, placeholder, id) {
   const wrap = el('div', 'compose'), rep = el('div', 'replying'), row = el('div', 'row'), ta = el('textarea'), btn = el('button', 'btn', 'Send');
   const note = el('div', 'note'), staged = el('div', 'staged'), pick = el('input'), clip = el('button', 'attach');
   pick.type = 'file'; pick.multiple = true; pick.hidden = true;
@@ -679,51 +776,70 @@ function composer(onSend, placeholder) {
     svg.append(path); clip.append(svg);
   }
   clip.type = 'button'; clip.title = 'Attach files (or drop or paste them here)'; clip.setAttribute('aria-label', 'Attach files');
-  ta.rows = 1; ta.placeholder = placeholder; ta.setAttribute('aria-label', 'Message'); btn.type = 'button'; rep.hidden = true;
+  ta.rows = 1; ta.dir = 'auto'; ta.placeholder = placeholder; ta.setAttribute('aria-label', 'Message'); btn.type = 'button'; rep.hidden = true; rep.id = 'aim' + ++composers; ta.setAttribute('aria-describedby', rep.id); note.setAttribute('role', 'status');
   row.append(clip, ta, btn); wrap.append(rep, staged, row, note, pick);
   const files = [];
   const paint = () => staged.replaceChildren(...files.map((f, i) => {
-    const c = el('span', 'chip'), x = el('button', null, '×'); x.type = 'button'; x.setAttribute('aria-label', 'Remove ' + f.name);
-    x.onclick = () => { files.splice(i, 1); paint(); };
-    c.append(el('span', null, f.name + ', ' + size(f.size)), x); return c;
+    const chip = el('span', 'chip'), x = el('button', null, '×'); x.type = 'button'; x.setAttribute('aria-label', 'Remove ' + f.name);
+    x.disabled = c.busy; x.onclick = () => { files.splice(i, 1); paint(); };
+    const said = el('span'); said.append(el('bdi', null, f.name), ', ' + size(f.size)); chip.append(said, x); return chip;
   }));
   const add = list => {
+    const no = [];
     for (const f of list) {
-      if (f.size > MAX_UPLOAD) { note.replaceChildren(el('span', 'err', f.name + ' is over ' + size(MAX_UPLOAD) + ': send it with currents send --file')); continue; }
-      if (files.length >= 16) break;
-      files.push(f);
+      if (f.size > MAX_UPLOAD) no.push(f.name + ' is over ' + size(MAX_UPLOAD) + ': send it with currents send --file');
+      else if (!f.size) no.push(f.name + ' is empty');
+      else if (files.length >= MAX_FILES) no.push(f.name + ' is one too many: a letter takes ' + MAX_FILES + ' files');
+      else files.push(f);
     }
-    paint();
+    note.replaceChildren(...no.map(t => el('div', 'err', t)));
+    paint(); toEnd();
   };
-  const c = { wrap, ta, btn, rep, note, add };
   const grow = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 2 + 'px'; };
+  const c = { wrap, ta, btn, rep, note, add, files, grow, busy: false, replyTo: null, aim: null };
+  c.keep = () => { if (id) ssSet(draftKey(id), ta.value.trim() ? JSON.stringify({ text: ta.value, re: c.aim && c.aim.reply_to }) : null); };
   const go = async () => {
-    const text = ta.value.trim(); if ((!text && !files.length) || btn.disabled) return;
-    btn.disabled = true; note.replaceChildren();
+    // What is sent, and to whom, is what stands here now, whatever is opened, typed or added while it is on its way.
+    const raw = ta.value, text = raw.trim(), out = files.slice(), to = c.aim;
+    if ((!text && !out.length) || c.busy || ta.disabled) return;
+    c.busy = btn.disabled = true; note.replaceChildren(); paint();
     try {
       const ids = [];
-      for (let i = 0; i < files.length; i++) {
-        note.textContent = 'Sending ' + files[i].name + (files.length > 1 ? ' (' + (i + 1) + ' of ' + files.length + ')' : '') + '…';
-        const data = new Uint8Array(await files[i].arrayBuffer());
-        const file = { name: files[i].name, type: files[i].type || 'application/octet-stream', data: b64uBig(data) };
+      for (let i = 0; i < out.length; i++) {
+        note.textContent = 'Sending ' + out[i].name + (out.length > 1 ? ' (' + (i + 1) + ' of ' + out.length + ')' : '') + '…';
+        const data = new Uint8Array(await out[i].arrayBuffer().catch(() => { throw new Error(out[i].name + ' cannot be read here (a folder, or changed since)'); }));
+        const file = { name: out[i].name, type: out[i].type || 'application/octet-stream', data: b64uBig(data) };
         let r;
         for (let tries = 0; !r; tries++) {
           try { r = await call('/ui/api/files', file); }
-          catch (e) { if (!e.busy || tries > 5) throw e; await new Promise(go => setTimeout(go, 2000 + 3000 * Math.random())); }
+          catch (e) { if (!e.busy || tries > 5) throw new Error(out[i].name + ': ' + e.message); await new Promise(go => setTimeout(go, 2000 + 3000 * Math.random())); }
         }
         ids.push(r.j.file.id);
       }
-      await onSend(text, ids);
-      ta.value = ''; files.length = 0; paint(); note.replaceChildren(); grow();
-    } catch (e) { note.replaceChildren(el('span', 'err', 'Not sent: ' + e.message)); }
-    finally { btn.disabled = false; ta.focus(); }
+      await onSend(text, ids, to);
+      if (ta.value.startsWith(raw)) ta.value = ta.value.slice(raw.length).replace(/^\n+/, '');
+      files.splice(0, files.length, ...files.filter(f => !out.includes(f)));
+      c.replyTo = null; note.replaceChildren(); grow(); if (V && V.c === c) aim(true); c.keep();
+    } catch (e) {
+      note.replaceChildren(el('div', 'err', e.away ? 'The node does not answer. What you wrote is still here; before you send it again, look whether it went out.' : 'Not sent: ' + e.message));
+    }
+    finally {
+      c.busy = btn.disabled = false; paint(); renderList();
+      if (ta.isConnected && [document.body, btn].includes(document.activeElement)) ta.focus();
+    }
   };
-  ta.addEventListener('input', grow);
+  ta.addEventListener('input', () => { grow(); c.keep(); });
   ta.addEventListener('keydown', ev => {
-    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); go(); }
+    // 229: Safari's Enter that only takes a word its input method offers. A phone's keyboard has no Shift+Enter, so there
+    // Enter begins a new line, and the button sends.
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229 && !matchMedia('(hover: none) and (pointer: coarse)').matches) { ev.preventDefault(); go(); }
     if (ev.key === 'Escape') setReply(null);
   });
-  ta.addEventListener('paste', ev => { const fs = [...(ev.clipboardData && ev.clipboardData.files || [])]; if (fs.length) { ev.preventDefault(); add(fs); } });
+  ta.addEventListener('paste', ev => {
+    // Text out of a table or a document brings a picture of itself along: then the text is meant.
+    const b = ev.clipboardData, fs = [...(b && b.files || [])];
+    if (fs.length && !(b.types.includes('text/html') && b.getData('text/plain'))) { ev.preventDefault(); add(fs); }
+  });
   clip.onclick = () => pick.click();
   pick.onchange = () => { add([...pick.files]); pick.value = ''; };
   btn.onclick = go;
@@ -737,7 +853,7 @@ function b64uBig(b) {
 }
 function setReply(m) {
   if (!V || !V.c) return;
-  S.replyTo = m ? m.id : null; aim(true);
+  V.c.replyTo = m ? m.id : null; aim(true); V.c.keep();
   if (m) V.c.ta.focus();
 }
 // Who gets what is typed here, said above the field and on the button. A letter is no post: its answer goes to those who
@@ -753,14 +869,14 @@ function others(m) {
   return nameList([...new Set(all.length ? all : [m.from])].map(dn), 6) + (to.some(group) ? ' and everybody else who got it' : '');
 }
 function aim(chosen) {
-  if (!V || !V.c || !S.loaded || (!chosen && V.c.ta.value.trim())) return;
+  if (!V || !V.c || !S.loaded || (!chosen && V.c.aim && V.c.ta.value.trim())) return;
   const c = V.c, open = meta().kind === 'open', name = currentName(meta());
-  const picked = S.replyTo && S.msgs.find(m => m.id === S.replyTo);
+  const picked = c.replyTo && S.msgs.find(m => m.id === c.replyTo);
   // Of kind letters: those that only have the name of a DM or a current, and stand beside it. Nothing is posted there.
   const letters = meta().kind === 'letters' || (open && !S.cur.includes('/')) ? S.msgs.concat(S.letter || []).filter(letter) : [];
   const m = picked || letters.filter(x => !fromNode(x)).reduce((a, b) => (a && a.seq > b.seq ? a : b), null);
   const alone = m && letter(m), all = open && !alone, dead = m ? alone && fromNode(m) : letters.length > 0;
-  V.aim = { reply_to: m ? m.id : undefined, open: all };
+  c.aim = { reply_to: m ? m.id : undefined, open: all };
   c.rep.replaceChildren();
   if (dead) c.rep.append(el('b', null, 'A notice of this node: nobody reads an answer to it'));
   else if (alone) c.rep.append(el('b', null, 'Answer ' + others(m)), ' (nobody else gets it)');
@@ -777,16 +893,26 @@ function buildView() {
   scroll.append(more, msgs);
   msgs.addEventListener('click', onTap);
   V = { head: el('header'), scroll, more, msgs, c: null, pinned: true };
-  scroll.addEventListener('scroll', () => { V.pinned = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; }, { passive: true });
+  // Not while its height changes: then it is not the reader who left the end.
+  scroll.addEventListener('scroll', () => { if (V && V.scroll === scroll && scroll.clientHeight === V.tall) V.pinned = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; }, { passive: true });
   mainEl.replaceChildren(V.head, scroll);
+  new ResizeObserver(() => { if (V && V.scroll === scroll) { V.tall = scroll.clientHeight; toEnd(); } }).observe(scroll);  // a growing field or a phone's keyboard covers nothing
   fillHead();
   if (canPost()) {
-    V.c = composer(async (text, files) => {
-      await call('/ui/api/messages', { current: S.cur, text, ...V.aim, files: files.length ? files : undefined });
-      setReply(null); V.pinned = true; await pollCurrent(); pollCurrents();
-    }, 'Message ' + currentName(meta()));
-    V.c.ta.disabled = true; // until the letters are here, and with them who gets an answer
-    mainEl.append(V.c.wrap);
+    const id = S.cur, old = DRAFTS.get(id);
+    V.c = old || composer(async (text, files, to) => {
+      await call('/ui/api/messages', { current: id, text, ...to, files: files.length ? files : undefined });
+      if (S.cur === id && V) { V.pinned = true; await pollCurrent(); }
+      pollCurrents();
+    }, 'Message ' + currentName(meta()), id);
+    for (const [k, c] of DRAFTS) if (!c.busy && !c.files.length && !c.ta.value.trim()) DRAFTS.delete(k);
+    DRAFTS.set(id, V.c); mainEl.append(V.c.wrap);
+    if (!old) {
+      V.c.ta.disabled = true; // until the letters are here, and with them who gets an answer
+      const was = kept(id);
+      if (was.text) { V.c.ta.value = was.text; V.c.replyTo = was.re || null; }
+    }
+    V.c.grow();
   }
 }
 
@@ -821,15 +947,15 @@ function msgNode(m, newDay, first) {
     row.append(top);
   } else if (d) row.title = fFull.format(d);
   if (canPost()) {
-    const r = el('button', 'rep', 'Reply'); r.type = 'button';
+    const r = el('button', 'rep', 'Reply'); r.type = 'button'; r.setAttribute('aria-label', shown('Reply to ' + dn(m.from) + ': ' + plain(m.text).slice(0, 60)));
     r.onclick = ev => { ev.stopPropagation(); setReply(m); tapped(null); };
     top.append(r);
   }
   if (m.quote) {
-    const q = el('div', 'quote', dn(m.quote.from || '') + ': ' + plain(m.quote.text));
+    const q = el('button', 'quote', dn(m.quote.from || '') + ': '); q.type = 'button'; q.append(el('bdi', null, plain(m.quote.text)));
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
   }
-  if (m.text) { const x = el('div', 'text'); renderText(x, m.text); row.append(x); }
+  if (m.text) { const x = el('div', 'text'); renderText(x, joined(m.text)); if (joined(m.text) !== m.text) x.title = shown(m.text); row.append(x); }
   if ((m.reactions || []).length) {
     const r = el('div', 'reacts');
     for (const x of m.reactions) r.append(el('span', null, dn(x.from) + ': ' + oneLine(x.text)));
@@ -876,49 +1002,68 @@ const threadFiles = () => S.msgs.flatMap(m => (m.files || []).map((f, i) =>
   Object.assign({ from: m.from, ts: m.ts, stem: String(m.id).slice(0, 8) + '-' + (i + 1) }, f)));
 function fileNode(f, stem) {
   const name = f.name || 'file', box = el('div'), kind = kindOf(f);
+  const about = [f.size ? size(f.size) : '', KIND[kind][1]].filter(Boolean).join(', ');
   if (kind === 'image') {
     const img = el('img', 'pic'); img.loading = 'lazy'; img.setAttribute('aria-busy', 'true');
-    img.onload = () => { img.removeAttribute('aria-busy'); if (V && V.pinned) toBottom(); };
-    img.load = () => fileUrl(f.id).then(u => { img.alt = f.name || 'picture'; img.src = u; }).catch(() => img.remove());
-    img.onclick = () => openViewer(f); img.style.cursor = 'zoom-in';
+    img.onload = () => {
+      // Above what somebody reads it must not push that away.
+      img.done(); const was = img.getBoundingClientRect(); img.removeAttribute('aria-busy'); const now = img.getBoundingClientRect();
+      if (!V || !V.scroll.contains(img)) return;
+      if (V.pinned) toBottom(); else if (was.top < V.scroll.getBoundingClientRect().top) V.scroll.scrollTop += now.height - was.height;
+    };
+    // Until it is here the card below says so: its turn at the channel can take some seconds.
+    img.done = () => { const fm = box.querySelector('.fm'); if (fm) fm.textContent = about; };
+    img.onerror = () => { img.done(); img.remove(); };  // no picture, whatever it says: its card is still there
+    img.load = () => fileUrl(f.id).then(u => { img.alt = f.name || 'picture'; img.src = u; }).catch(img.onerror);
+    img.onclick = () => openViewer(f, stem); img.style.cursor = 'zoom-in';
     if (lazy) lazy.observe(img); else img.load();
     box.append(img);
   }
   const card = el('button', 'fcard'), info = el('div');
   card.type = 'button';
-  info.append(el('div', 'fn', name), el('div', 'fm', [f.size ? size(f.size) : '', KIND[kind][1]].filter(Boolean).join(', ')));
-  card.append(el('span', 'ic', KIND[kind][0]), info);
-  card.onclick = () => openViewer(f);
+  card.title = shown(name);
+  info.append(el('div', 'fn', name), el('div', 'fm', kind === 'image' ? [f.size ? size(f.size) : '', 'the picture is loading…'].filter(Boolean).join(', ') : about));
+  const sign = el('span', 'ic', KIND[kind][0]); sign.setAttribute('aria-hidden', 'true'); card.append(sign, info);
+  card.onclick = () => openViewer(f, stem);
   box.append(card);
   return box;
 }
-const fileBytes = f => fileData(f.id, true);
+const fileBytes = f => fileData(f.id, null, true);
+// Safari gives no focus to a button that the mouse pressed.
+let pressed = null;
+document.addEventListener('click', ev => { pressed = ev.target.closest('button'); }, true);
 function modal(title, wide) {
   const wrap = el('div', 'reader'), sheet = el('div', 'sheet' + (wide ? ' wide' : '')), head = el('div', 'rh'), body = el('div', 'body');
+  // Whoever goes by keyboard or by ear is in the file while it is open, and afterwards where they were.
+  const from = document.activeElement === document.body ? pressed : document.activeElement;
+  sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-modal', 'true'); sheet.setAttribute('aria-label', shown(title)); sheet.tabIndex = -1;
   head.append(el('b', null, title)); sheet.append(head, body); wrap.append(sheet);
-  const shut = () => { wrap.remove(); document.removeEventListener('keydown', keys); if (wrap.onshut) wrap.onshut(); };
-  const keys = ev => { if (ev.key === 'Escape') shut(); else if (wrap.onkey) wrap.onkey(ev); };
-  wrap.onclick = ev => { if (ev.target === wrap) shut(); };
-  document.addEventListener('keydown', keys); document.body.append(wrap);
+  const shut = () => {
+    wrap.remove(); document.removeEventListener('keydown', keys); if (wrap.onshut) wrap.onshut();
+    appEl.inert = false; if (from && from.isConnected) from.focus({ preventScroll: true });
+  };
+  const keys = ev => { if (ev.key === 'Escape') shut(); else if (wrap.onkey && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) wrap.onkey(ev); };
+  wrap.shut = shut; wrap.onclick = ev => { if (ev.target === wrap) shut(); };
+  document.addEventListener('keydown', keys); document.body.append(wrap); appEl.inert = true; sheet.focus({ preventScroll: true });
   return { wrap, sheet, head, body, shut };
 }
 // A file, shown as what it is. Everything from it goes in as text nodes, or into a frame sandboxed without scripts or
 // this page's origin (an HTML file can show itself there but reach nothing: not this page, its key, or the node).
-function openViewer(f) {
-  const all = threadFiles(), at = Math.max(0, all.findIndex(x => x.id === f.id && x.name === f.name));
+function openViewer(f, stem) {
+  const all = threadFiles(), at = Math.max(0, all.findIndex(x => x.id === f.id && x.name === f.name && (!stem || x.stem === stem)));
   const m = modal(f.name || 'file', true), nav = el('div', 'nav'), meta = el('span', 'meta');
   const prev = el('button', null, '‹ prev'), next = el('button', null, 'next ›'), dl = el('a', null, 'Download'), close = el('button', null, 'Close');
-  prev.type = next.type = close.type = 'button'; dl.href = '#';
+  prev.type = next.type = close.type = 'button'; prev.setAttribute('aria-label', 'Previous file'); next.setAttribute('aria-label', 'Next file');
   nav.append(meta, prev, next, dl, close); m.head.append(nav);
   close.onclick = m.shut;
   let urls = [], token = 0;
   const mk = (data, type) => { const u = URL.createObjectURL(new Blob([data], { type })); urls.push(u); return u; };
   const drop = () => { for (const u of urls) URL.revokeObjectURL(u); urls = []; };
-  m.wrap.onshut = drop;
+  m.wrap.onshut = () => { token++; drop(); };
   const show = i => {
-    const mine = ++token; drop(); dl.removeAttribute('download'); dl.href = '#';
+    const mine = ++token; drop(); dl.hidden = true; m.wrap.scrollTop = 0;
     const g = all[i] || f, kind = kindOf(g);
-    m.head.firstChild.textContent = g.name || 'file';
+    m.head.firstChild.textContent = m.head.firstChild.title = shown(g.name || 'file'); m.sheet.setAttribute('aria-label', shown(g.name || 'file'));
     meta.textContent = [dn(g.from || ''), g.size ? size(g.size) : '', all.length > 1 ? (i + 1) + ' of ' + all.length : ''].filter(Boolean).join(', ');
     prev.hidden = next.hidden = all.length < 2; prev.disabled = i <= 0; next.disabled = i >= all.length - 1;
     prev.onclick = () => show(i - 1); next.onclick = () => show(i + 1);
@@ -926,9 +1071,9 @@ function openViewer(f) {
     m.body.className = 'body'; m.body.replaceChildren(el('p', 'info', 'Opening…'));
     fileBytes(g).then(data => {
       if (mine !== token) return;
-      dl.href = mk(data, 'application/octet-stream'); dl.download = savedName(g.stem || 'file', g.name || 'file');
+      dl.href = mk(data, 'application/octet-stream'); dl.download = savedName(g.stem || 'file', g.name || 'file'); dl.hidden = false;
       const text = () => td.decode(data);
-      if (kind === 'image') { const img = el('img', 'full'); img.alt = g.name || ''; img.src = mk(data, g.type); m.body.replaceChildren(img); }
+      if (kind === 'image') { const img = el('img', 'full'); img.alt = g.name || ''; img.onerror = () => m.body.replaceChildren(el('p', 'info', 'This is not a picture that can be shown here. Download it to open it.')); img.src = mk(data, g.type); m.body.replaceChildren(img); }
       else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'); renderText(t, text()); m.body.append(t); }
       else if (kind === 'table') { m.body.replaceChildren(csvTable(text(), /\.tsv$/i.test(g.name || '') ? '\t' : ',')); }
       else if (kind === 'html') {
@@ -952,22 +1097,27 @@ function sourceView(text) {
   const pre = el('pre', 'src'), lines = text.replace(/\r\n?/g, '\n').split('\n');
   if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
   for (const ln of lines.slice(0, 20000)) pre.append(el('span', null, ln));
-  return pre;
+  if (lines.length <= 20000) return pre;
+  const all = el('div'); all.append(onlyFirst(20000, lines.length - 20000, 'line'), pre); return all;
 }
+const onlyFirst = (n, rest, what) => el('p', 'info cut', 'The first ' + n + ' ' + what + 's. ' + rest + (rest === 1 ? ' more ' + what + ' is' : ' more ' + what + 's are') + ' in the file: download it to see it all.');
 function csvTable(text, sep) {
   const rows = [], t = el('table', 'grid'), tb = el('tbody');
   let row = [], cell = '', q = false;
-  for (let i = 0; i < text.length && rows.length < 5000; i++) {
+  let i = 0;
+  for (; i < text.length && rows.length < 5000; i++) {
     const c = text[i];
     if (q) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') q = false; else cell += c; }
-    else if (c === '"') q = true;
+    else if (c === '"' && !cell) q = true;  // inside a cell it is only a sign: 5" wide
     else if (c === sep) { row.push(cell); cell = ''; }
     else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
     else cell += c;
   }
   if (cell || row.length) { row.push(cell); rows.push(row); }
   rows.forEach((r, k) => { const tr = el('tr'); for (const c of r) tr.append(el(k ? 'td' : 'th', null, c)); (k ? tb : t).append(tr); });
-  const wrap = el('div', 'text'); t.append(tb); wrap.append(t); return wrap;
+  const wrap = el('div', 'text'), rest = text.slice(i).split('\n').filter(Boolean).length;
+  if (rest) wrap.append(onlyFirst(5000, rest, 'row'));
+  t.append(tb); wrap.append(t); return wrap;
 }
 // Every file in the open thread, newest last.
 function openGallery() {
@@ -976,27 +1126,30 @@ function openGallery() {
   const g = el('div', 'gallery');
   for (const f of all) {
     const t = el('button', 'tile'), kind = kindOf(f), info = el('div');
-    t.type = 'button'; t.onclick = () => { m.shut(); openViewer(f); };
+    t.type = 'button'; t.onclick = () => { m.shut(); openViewer(f, f.stem); };
     if (kind === 'image') { const img = el('img', 'thumb'); img.alt = ''; fileUrl(f.id).then(u => { img.src = u; }).catch(() => img.remove()); t.append(img); }
-    else t.append(el('div', 'glyph', KIND[kind][0]));
+    else { const sign = el('div', 'glyph', KIND[kind][0]); sign.setAttribute('aria-hidden', 'true'); t.append(sign); }
     info.append(el('div', 'fn', f.name || 'file'), el('div', 'fm', [dn(f.from || ''), f.size ? size(f.size) : ''].filter(Boolean).join(', ')));
     t.append(info); g.append(t);
   }
   m.body.replaceChildren(all.length ? g : el('p', 'info', 'No files in this thread yet.'));
 }
 const size = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
-function jumpTo(id) {
-  const m = S.msgs.find(x => x.id === id), n = m && S.nodes.get(m.env);
+async function jumpTo(id) {
+  const find = () => { const m = S.msgs.find(x => x.id === id); return m && S.nodes.get(m.env); }, token = S.token;
+  for (let i = 0; !find() && S.more && i < 10 && token === S.token; i++) await loadEarlier();
+  const n = token === S.token && find();
   if (n) n.node.scrollIntoView({ block: 'center' });
 }
 // Bring the list in line with S.msgs, touching only nodes that are new, moved or whose day/grouping changed. The
 // message at the top of the view stays where it is unless the view follows the bottom.
 function sync() {
   const box = V.msgs, sc = V.scroll;
-  let anchor = null, anchorTop = 0;
+  // By its letter and its lower end: the row may be made anew, and lose the day above it when an older one comes.
+  let anchor = null, anchorAt = 0;
   if (!V.pinned) {
     const top = sc.getBoundingClientRect().top;
-    for (const n of box.children) { const b = n.getBoundingClientRect(); if (b.bottom > top) { anchor = n; anchorTop = b.top; break; } }
+    for (const n of box.children) { const b = n.getBoundingClientRect(); if (b.bottom > top) { anchor = n.dataset.env; anchorAt = b.bottom; break; } }
   }
   aim();
   let prev = null, at = box.firstChild;
@@ -1006,10 +1159,10 @@ function sync() {
     const newDay = !prev || dayKey(d) !== dayKey(pd);
     const first = m.kind !== 'event' && (newDay || !prev || prev.kind === 'event' || prev.from !== m.from || !!m.reply_to
       || !!prev.reply_to || (d && pd && d - pd > 5 * 60000));
-    const sig = (newDay ? 'd' : '') + (first ? 'f' : '') + (m.reactions ? JSON.stringify(m.reactions) : '');
+    const sig = (newDay ? 'd' + (d ? dayLabel(d) : '') : '') + (first ? 'f' : '') + (m.reactions ? JSON.stringify(m.reactions) : '');
     let n = S.nodes.get(m.env);
     if (!n || n.sig !== sig) {
-      const node = msgNode(m, newDay, first);
+      const node = msgNode(m, newDay, first); node.dataset.env = m.env;
       if (n) { if (n.node === at) at = node; n.node.replaceWith(node); }
       n = { node, sig }; S.nodes.set(m.env, n);
     }
@@ -1020,8 +1173,10 @@ function sync() {
   for (const [env, n] of S.nodes) if (!live.has(env)) { n.node.remove(); S.nodes.delete(env); }
   V.more.hidden = !S.more;
   if (V.pinned) toBottom();
-  else if (anchor && anchor.isConnected) sc.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+  else if (S.nodes.has(anchor)) sc.scrollTop += S.nodes.get(anchor).node.getBoundingClientRect().bottom - anchorAt;
+  S.day = dayKey(new Date());
 }
+const toEnd = () => { if (V && V.pinned) toBottom(); };
 const toBottom = () => { if (V) V.scroll.scrollTop = V.scroll.scrollHeight; };
 function ingest(arr) {
   let n = 0;
@@ -1049,27 +1204,36 @@ function setInfo(current) {
 }
 async function markRead() {
   if (isNode() || !S.cur || !S.maxSeq || document.hidden || S.readAt === S.cur + ':' + S.maxSeq) return;
-  S.readAt = S.cur + ':' + S.maxSeq;
+  const id = S.cur, at = S.readAt = id + ':' + S.maxSeq;
   try {
     await call('/ui/api/read', { current: S.cur, seq: S.maxSeq });
-    const r = S.currents.find(x => x.id === S.cur); if (r) r.unread = 0;
+    const r = S.currents.find(x => x.id === id); if (r) r.unread = 0;
     renderList();
-  } catch (e) {}
+  } catch (e) { if (S.readAt === at && !(e.status < 429)) S.readAt = ''; }  // a no stays a no: ui_listen marks nothing as read
 }
-async function openCurrent(id) {
+async function openCurrent(id, step) {
   if (!id) return;
-  const token = ++S.token;
+  const token = ++S.token; forget();
   Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false,
-                     loaded: false, replyTo: null, letter: null });
-  showCurrent(id);
+                     loaded: false, letter: null });
+  showCurrent(id, step);
   appEl.classList.add('open'); renderList(); buildView();
   V.msgs.append(el('div', 'blank', 'Loading…'));
   try {
-    const { j } = await call('/ui/api/messages?' + qs({ current: id, limit: PAGE }));
-    if (token !== S.token) return;
+    let j;
+    while (!j) {
+      try { ({ j } = await call('/ui/api/messages?' + qs({ current: id, limit: PAGE }))); } catch (e) {
+        if (token !== S.token) return;
+        if (!e.away) throw e;
+        V.msgs.replaceChildren(el('div', 'blank', 'Could not open this thread: ' + e.message + '. Trying again…'));
+        await new Promise(go => setTimeout(go, TICK));
+      }
+      if (token !== S.token) return;
+    }
     V.msgs.replaceChildren(); setInfo(j.current); ingest(j.messages); S.more = !!j.more; S.letter = j.letter || null; S.loaded = true;
     V.pinned = true; sync(); markRead();
-    if (V.c && wide()) V.c.ta.focus();
+    V.msgs.setAttribute('role', 'log'); V.msgs.setAttribute('aria-label', 'Letters');  // from here on, new ones are read out
+    if (V.c && wide() && !['INPUT', 'SELECT'].includes(document.activeElement.tagName) && !document.querySelector('.reader')) V.c.ta.focus();
   } catch (e) {
     if (token === S.token && V) V.msgs.replaceChildren(el('div', 'blank', 'Could not open this thread: ' + e.message));
   }
@@ -1092,53 +1256,83 @@ async function pollCurrent() {
   currentBusy = true; const token = S.token;
   try {
     for (let round = 0; round < 5; round++) {
-      const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }));
+      const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }), undefined, POLLS);
       if (token !== S.token) return;
       setInfo(j.current);
       const reacted = react(j.reactions);
-      if (ingest(j.messages)) { sync(); markRead(); } else if (reacted) sync();
+      if (ingest(j.messages) || reacted || S.day !== dayKey(new Date())) sync();  // after midnight, Today is Yesterday
+      markRead();  // also what came while the page was out of sight
       if (!j.more) break;
     }
   } catch (e) {} finally { currentBusy = false; }
 }
 
 /* ---------- new conversation ---------- */
+let fresh = null;  // the one that is begun and not sent yet: it is there again when somebody comes back to it
 function dmId(a, b) { a = a.trim().toLowerCase(); b = b.trim().toLowerCase(); return 'dm:' + (a <= b ? a + '+' + b : b + '+' + a); }
 function newConversation() {
-  leaveCurrent(true);
+  if (fresh && fresh.form.isConnected) return;
+  leaveCurrent(true); showCurrent(null, true);
+  if (!fresh) fresh = freshForm();
+  V = null;
+  mainEl.replaceChildren(header('New conversation', ''), fresh.form, el('div', 'blank'), fresh.c.wrap);
+  (fresh.to.value ? fresh.c.ta : fresh.to).focus();
+}
+function freshForm() {
   const form = el('div', 'newform'), to = el('input', 'to'), name = el('input', 'rname');
+  to.setAttribute('aria-label', 'To'); name.setAttribute('aria-label', 'Group name');
   to.placeholder = 'To: a name, or several for a group'; to.setAttribute('list', 'people'); to.autocomplete = 'off'; to.spellcheck = false;
   name.placeholder = 'Group name (letters, digits, - . _)'; name.hidden = true; name.autocomplete = 'off'; name.spellcheck = false;
   form.append(to, name);
   const names = () => to.value.split(/[\s,]+/).map(x => x.replace(/^@/, '')).filter(Boolean);
   to.addEventListener('input', () => { name.hidden = names().length < 2; });
+  let made = {};  // the group, when it was made and the letter to it did not go out
   const c = composer(async (text, files) => {
     const who = names();
     if (!who.length) throw new Error('say who it is for');
-    let current;
+    let current, missing = [];
     if (who.length === 1) current = dmId(S.me.name, who[0]);
     else {
-      const r = (await call('/ui/api/currents/new', { name: name.value.trim(), members: who })).j;
-      current = r.current;
-      if (r.unknown && r.unknown.length) alert('Not on this network yet: ' + r.unknown.join(', '));
+      const what = { name: name.value.trim(), members: who }, key = JSON.stringify(what);
+      if (made.key !== key) made = { key, ...(await call('/ui/api/currents/new', what)).j };
+      current = made.current; missing = made.unknown || [];
     }
     await call('/ui/api/messages', { current, text, files: files.length ? files : undefined });
-    S.currentsRaw = ''; await pollCurrents(); openCurrent(current);
+    fresh = null; S.currentsRaw = ''; await pollCurrents();
+    if (!form.isConnected) return;  // somebody reads elsewhere by now
+    openCurrent(current);
+    if (missing.length && V && V.c) V.c.note.textContent = 'Not on this network yet, so without this letter: ' + missing.join(', ');
   }, 'Message');
-  V = null;
-  mainEl.replaceChildren(header('New conversation', ''), form, el('div', 'blank'), c.wrap);
-  to.focus();
+  return { form, to, c };
 }
 
 /* ---------- boot ---------- */
-// Files dropped on the open thread go to its composer.
-mainEl.addEventListener('dragover', ev => { if (V && V.c && [...(ev.dataTransfer.types || [])].includes('Files')) { ev.preventDefault(); mainEl.classList.add('drop'); } });
-mainEl.addEventListener('dragleave', ev => { if (!mainEl.contains(ev.relatedTarget)) mainEl.classList.remove('drop'); });
-mainEl.addEventListener('drop', ev => { mainEl.classList.remove('drop'); if (!V || !V.c || !ev.dataTransfer.files.length) return; ev.preventDefault(); V.c.add([...ev.dataTransfer.files]); });
+// Where a phone's keyboard lies over the page instead of making it smaller (iPhone), the page ends above it.
+if (window.visualViewport) visualViewport.addEventListener('resize', () => {
+  const v = visualViewport, under = v.scale < 1.05 && innerHeight - v.height > 60;
+  appEl.style.height = under ? v.height + 'px' : '';
+  if (under) scrollTo(0, 0);
+});
+// Files dropped on the open thread go to its composer. Anywhere else nothing happens: a browser would leave the page and
+// show the file in its place.
+const field = () => V ? V.c : fresh && fresh.form.isConnected ? fresh.c : null;
+const brings = ev => [...(ev.dataTransfer.types || [])].includes('Files');
+document.addEventListener('dragover', ev => {
+  if (!brings(ev)) return;
+  const here = field() && mainEl.contains(ev.target);
+  ev.preventDefault(); ev.dataTransfer.dropEffect = here ? 'copy' : 'none'; mainEl.classList.toggle('drop', !!here);
+});
+document.addEventListener('dragleave', ev => { if (!mainEl.contains(ev.relatedTarget)) mainEl.classList.remove('drop'); });
+document.addEventListener('drop', ev => {
+  mainEl.classList.remove('drop'); if (!brings(ev)) return;
+  ev.preventDefault(); if (field() && mainEl.contains(ev.target)) field().add([...ev.dataTransfer.files]);
+});
 findEl.addEventListener('input', renderList);
 findEl.addEventListener('keydown', ev => { if (ev.key === 'Escape') { findEl.value = ''; renderList(); } });
 whoEl.addEventListener('change', renderList);
 $('new').onclick = newConversation;
+// A new link opened in this tab changes only what stands after the #, and a browser loads nothing for that.
+addEventListener('hashchange', () => { if (hashParams().get('k')) location.reload(); });
 async function boot() {
   if (!KEY) { gate('Currents', 'Open this page with the link printed on the host by:'); return; }
   if (!(window.crypto && crypto.subtle)) {
@@ -1156,10 +1350,17 @@ async function boot() {
     }
   }
   $('new').hidden = !canPost();
-  $('brandme').textContent = S.me.node_view ? 'all mail on ' + S.me.name : S.me.name;
+  $('brandme').textContent = $('brandme').title = document.title = shown((S.me.node_view ? 'All mail on ' : 'Mail of ') + S.me.name);
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
   while (!S.okAt) { await pollCurrents(); if (!C) return; if (!S.okAt) await new Promise(r => setTimeout(r, 200)); }
-  const want = (p => p.get('current') || p.get('room'))(hashParams());
+  addEventListener('popstate', () => {
+    if (hashParams().get('k')) return;
+    const file = document.querySelector('.reader');
+    if (file) { file.shut(); showCurrent(S.cur, true); return; }  // Back shuts an open file and stays in its thread
+    const id = named();
+    if (!id) closeCurrent(); else if (id !== S.cur) openCurrent(id);
+  });
+  const want = named();
   if (want) openCurrent(want);
   else if (S.currents.length && wide()) openCurrent(newest().id);
   else { blank(''); idle(); }

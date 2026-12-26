@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "currents-core"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "currents-node"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "aws-lc-rs",

@@ -210,7 +210,8 @@ def main():
         cl("b", "whoami")
         check("a key was made there", os.path.exists(path("b", "mail", "identities", "biscuit.json")))
         said("not joined, only a key", "b", "joined", "nobody let it in", im.JOIN_AGAIN)
-        rc, out = cl("b", "join", invite("biscuit"), "--bin", node)
+        used = invite("biscuit")
+        rc, out = cl("b", "join", used, "--bin", node)
         check("what it named, with a good invite, helps", rc == 0 and "joined as biscuit" in out, out)
         rows = well("joined", "b")
         check("the inviting computer answers directly", rows["others"]["state"] == "good" and "invited you answers, directly" in rows["others"]["says"], str(rows["others"]))
@@ -385,9 +386,14 @@ def main():
         rc, out = cl("a", "remove", "biscuit")
         check("moss puts biscuit out", rc == 0, out)
         said("put out", "b", "joined", "no longer: ", im.JOIN_AGAIN)
+        rc, out = cl("b", "join", used, "--bin", node)
+        check("the old line says that b is out, and to ask for a new invite", rc == 1 and "joined as" not in out and "has removed this computer" in out
+              and "Ask them for a new invite" in out and "/api/" not in out, out)
         rc, out = cl("b", "join", invite("biscuit"), "--bin", node)
         check("what it named helps", rc == 0 and "joined as biscuit" in out, out)
         well("in again", "b")
+        rc, out = cl("b", "join", used, "--bin", node)
+        check("then the old line is as good as before", rc == 0 and "already joined as biscuit" in out, out)
 
         # A join that found nobody: everything looks finished on c, and it is not joined.
         late = invite("pickle")

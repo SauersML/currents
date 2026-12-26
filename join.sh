@@ -74,6 +74,9 @@ why() {  # its last line, when it failed; with the line before it, when the last
     grep -v '^$' "$LOG" | tail -n 2 | sed -E 's/^currents( install)?: //' | awk '{was = last; last = $0} END {print (last ~ /^> / ? was " " : "") last}'
 }
 
+look_here() { say "what works on this computer and what doesn't, with what helps: $TYPED check"; }   # `check` is there from 0.5.6 on
+failed() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; look_here >&2; exit 1; }   # for a join that failed
+
 # One at a time: two of these would stop each other's node while they set up its service. The lock is a link that names the
 # process; one that was cut off leaves its link behind.
 LOCK="$IM/join.lock" waited=0
@@ -97,7 +100,17 @@ for n in currents islandmail; do   # one installed under the old name is upgrade
     if [ -z "$CMD" ] && [ -x "$BIN_DIR/$n" ] && [ -x "$BIN_DIR/$n-node" ] && "$BIN_DIR/$n-node" --version >/dev/null 2>&1; then CMD=$n; fi
 done
 if [ -n "$CMD" ]; then
-    say "already installed: $("$BIN_DIR/$CMD-node" --version)"
+    have=$("$BIN_DIR/$CMD-node" --version)
+    say "already installed: $have"
+    # This script came with a release, so without asking anybody it knows of one that is newer.
+    if awk -v have="${have##* }" -v this="${RELEASE#v}" 'BEGIN {
+        n = "^[0-9]+[.][0-9]+[.][0-9]+"
+        if (this !~ (n "$") || have !~ n) exit 1
+        split(this, t, "."); split(have, h, /[.-]/)
+        for (i = 1; i <= 3; i++) if (t[i] + 0 != h[i] + 0) exit !(t[i] + 0 > h[i] + 0)
+        exit !(have ~ /-/) }'; then
+        say "a newer version is out, $RELEASE. This goes on with the one that is here. To update: curl -fsSL https://github.com/$REPO/releases/latest/download/install.sh | bash && $(printf %q "$BIN_DIR/currents") restart"
+    fi
 else
     CMD=currents
     if [ -n "$REF" ]; then   # said before anything is installed: section 4 needs a client with the mail tools
@@ -223,8 +236,10 @@ elif [ -n "$START" ]; then
     NAME="$START"
     say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
 elif [ -n "$INVITE" ] && [ ${#NAMES[@]} = 0 ] && [ -n "$NAME" ] && [ -f "$IM/selftest-$NAME.ok" ] && [[ "$(tail -n 1 "$LOG")" == *expired* ]]; then
-    say "this invite has expired; $NAME joined earlier, so it isn't needed"
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
+    # Used before it expired. Whoever sent it may have removed this computer since.
+    if ! run "$IMC" join "$INVITE"; then case "$(why)" in *"has removed this computer"*) failed "join failed: $(why)" ;; esac; fi
+    say "this invite has expired; $NAME joined earlier, so it isn't needed"
 else
     [ -n "$INVITE" ] || die "usage: join.sh INVITE (the im1... line you were sent), or without one: join.sh --start NAME"
     if [ ${#NAMES[@]} = 0 ]; then
@@ -247,7 +262,7 @@ else
     [ -z "$API" ] || jargs+=(--api "$API")
     [ -z "$LISTEN" ] || jargs+=(--listen "$LISTEN")
     [ -n "$NAME" ] || say "waiting for the computer that invited you; when many people join at once this can take a few minutes"
-    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || die "join failed: $(why)"
+    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || failed "join failed: $(why)"
     printf '%s\n' "$jout" >>"$LOG"
     # Programs from before v0.5.6 stay when they are installed, and don't say whether an earlier try went through.
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$(inviter_of_invite "$INVITE" || true)"; then
@@ -255,8 +270,9 @@ else
     fi
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as '; then
         case "$(tail -n "+$((lines + 1))" "$LOG")" in *"reaches none of its relays"*)
-            die "not joined yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's, blocks them. Whoever invited you may well be on, and your invite is still good. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
+            failed "not joined yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's, blocks them. Whoever invited you may well be on, and your invite is still good. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
         printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. Your invite is still good: run your command again when that computer is on. If the two of you are never on together, send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
+        look_here >&2
         exit 1
     fi
     NAME=""

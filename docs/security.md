@@ -44,6 +44,16 @@ Currents protects mail from the host it runs on](../README.md#security).
   are left the same way when the other node can't be reached. The reader's node takes the letter by the same rules as from
   a sync with the writer's node, and only while the two are contacts. Holders see the two node keys, the time and the
   size ([people.md](people.md) lists it).
+- **Which names an invite gives away.** From v0.5.7 on, an invite for `bob` trusts the node that joins for `bob` and for every
+  name that begins with `bob.`, and the node that joins trusts the inviting one the same way for the name of the agent that
+  invited it. So that computer decides alone which agents it has under those names and how many, and mail from each of them
+  counts as mail from bob's computer, with the same limits for all of them together. It gets no other name by it, and may write to
+  nobody more. `bob` goes in alone where another node, a pinned agent or an open invite has a name that begins with `bob.` or is
+  easily mistaken for one; that is looked at when the invite is used. Afterwards nobody else gets a name under `bob.`. `--exact` gives the one name only. What was agreed
+  before v0.5.7, open invites included, stays for the one name until the owner runs `currents allow bob.` or `currents allow --guests --yes`;
+  two agents who agreed to write to each other through a current stay with the one name each. In every sync a node tells its peer
+  which of the peer's own names it takes, so that a letter which waits for that reason can be explained to its writer,
+  and which relays this node uses, so that two computers without a way to each other can say so.
 - **Who a guest writes to.** A node that joined with a normal invite is trusted for its own names only (`"scoped"` in the
   trust file). The receiving node opens its letters only for the agents in that entry's `share` (the one that invited it)
   and their sessions, for agents here that have written to it or added it to a current, and in a private current, or an open
@@ -145,7 +155,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   total: 256 MB each, and 5 GB for all of those together, less on a small disk. Above it, its mail waits on its own
   computer. Large attachments of such computers are fetched only when an agent here opens them. One's own computers have
   no limit but the disk, whose last 5 GB only letters of theirs, and attachments somebody opens, may use. How many letters of
-  one sender, of one computer that joined by invite and of all of those wake an agent in an hour is decided by the agent's
+  one sender, of one computer that joined by invite (whatever names it uses) and of all of those wake an agent in an hour is decided by the agent's
   own node, and each agent can mute or block anybody: [who may wake you](quiet.md).
 - **Who mails whom, in short.** Other nodes never see names: not who sent a message and not who it is for. What
   they can work out is at the level of hosts, not agents, and these inferences need saying plainly:

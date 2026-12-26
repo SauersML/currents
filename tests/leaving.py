@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from current import ui_call
 from live import Host
@@ -296,17 +297,17 @@ def main():
         # It takes its time over one letter; nobody else waits for that.
         put("mode", "nine")
         n = len(asked())
+        # Straight to the node: ten starts of the client alone can take longer than the nine seconds on a slow computer.
+        tokens = [net.token("m", "bun") for _ in range(10)]
         slow = subprocess.Popen(
             [sys.executable, a.currents, "--take", "--as", "moss", "send", "--to", "fern", "shell at leisure"], env=net.env("m"), cwd=work,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         started.append(slow)
         wait_for(lambda: len(asked()) > n, timeout=20, every=0.05)
         t = time.time()
-        tries = [subprocess.Popen([sys.executable, a.currents, "--take", "--as", "bun", "send", "--to", "fern", "lantern %d" % i], env=net.env("m"),
-                                  cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(10)]
-        started.extend(tries)
-        sent = [p.wait(60) for p in tries]
-        check("ten letters of bun go out meanwhile", sent == [0] * 10 and slow.poll() is None, "%.1f s %s" % (time.time() - t, sent))
+        with ThreadPoolExecutor(10) as pool:
+            sent = list(pool.map(lambda i: req("POST", net.api["m"], "/api/messages", tokens[i], {"to": "fern", "text": "lantern %d" % i}, timeout=60)[0], range(10)))
+        check("ten letters of bun go out meanwhile", sent == [201] * 10 and slow.poll() is None, "%.1f s %s" % (time.time() - t, sent))
         check("and the letter follows", slow.wait(60) == 0 and arrives("fern", "shell at leisure") and arrives("fern", "lantern 9"))
         check("asked about once", sum("shell at leisure" in v["text"] for v in asked()) == 1)
         put("mode", "")

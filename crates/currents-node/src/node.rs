@@ -83,6 +83,10 @@ pub struct Posted {
     pub repeated: bool,
     /// How the new envelope was sealed (None for mail already stored, which was not sealed again).
     pub sealed: Option<Sealed>,
+    /// Who of its readers does not get it yet, because their computer does not let in this sender, and whom it lets in.
+    pub waits: Vec<(String, Vec<String>)>,
+    /// Who of its readers it can't reach, and why (`net::no_way`).
+    pub no_way: Vec<(String, String)>,
 }
 
 /// How a message the caller just sent was sealed, so the sending agent learns of a downgrade (not only the log).
@@ -194,7 +198,7 @@ const KEM_GRACE_MS: i64 = 15_000;
 const KEM_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const KEM_RECHECK_MS: i64 = 3_600_000;
 /// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`awaiting_kem`).
-const KEY_COMING: &str = "'s key has not reached this node yet, and nothing was sent; it comes when their computer is on. Try again then";
+pub(crate) const KEY_COMING: &str = "'s key has not reached this node yet, and nothing was sent; it comes when their computer is on. Try again then";
 /// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
 pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
 /// The one attachment limit, the same on every node: uploads, blobs fetched from peers and the peer response cap.
@@ -287,6 +291,8 @@ pub struct Node {
     pub pull: Mutex<HashSet<PublicKey>>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
+    /// The names each peer takes from this node, as it said in the last sync.
+    pub(crate) known_as: Mutex<HashMap<PublicKey, Vec<String>>>,
     /// The peers whose last sync failed, until one works again.
     pub lost: Mutex<HashMap<PublicKey, crate::net::Lost>>,
     /// Row of the key grant that failed last in `retake_grants`.
@@ -443,6 +449,7 @@ impl Node {
             pull: Mutex::new(HashSet::new()),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
+            known_as: Mutex::default(),
             lost: Mutex::default(),
             grant_failed: Default::default(),
             guests: Mutex::default(),
@@ -671,8 +678,19 @@ impl Node {
                     self.resync.notify_one();
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
-                other => return other,
+                other => return other.map_err(|e| self.or_no_way(e)),
             }
+        }
+    }
+
+    /// E, but for a key that doesn't come although their computer may well be on, as the two have no way to each other.
+    pub(crate) fn or_no_way(&self, e: ApiError) -> ApiError {
+        let Some(name) = e.message.strip_suffix(KEY_COMING) else { return e };
+        let homes: Vec<PublicKey> = self.members.read().unwrap().nodes.iter().filter(|n| n.covers(name))
+            .filter_map(|n| parse_key(&n.key).ok()).filter(|k| *k != self.me()).collect();
+        match homes.iter().map(|h| crate::net::no_way(self, h)).collect::<Option<Vec<_>>>().and_then(|w| w.into_iter().next()) {
+            Some(why) => ApiError::new(409, format!("nothing was sent, as {name}'s key can't reach this computer: {why}")),
+            None => e,
         }
     }
 
@@ -864,7 +882,9 @@ impl Node {
         }
         let at = members.agents(&certs, &|_| None, ts);
         let at = self.kel_agents_at(members, at, &certs, ts, cut);
-        let v = env.verify_opened(o, members, &at)?;
+        let v = env.verify_opened(o, members, &at).inspect_err(|_| {
+            if let Err(e) = self.tell_not_let_in(env, o, members) { tracing::warn!("telling of a letter that waits: {e:#}"); }
+        })?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
         self.keep_to_invited(env, o, members)?;
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
@@ -1461,7 +1481,9 @@ impl Node {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
             if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text, meta.reply_to.as_deref())?
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
-                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub), row, repeated: true, sealed: None }));
+                // Often sent again because no answer came.
+                let no_way = self.without_way(&row, &agents);
+                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub), row, repeated: true, sealed: None, waits: vec![], no_way }));
             }
         }
         let mut hybrid = true;
@@ -1613,7 +1635,7 @@ impl Node {
                 let row = self.store.by_agent_sig(sig)?.ok_or_else(|| ApiError::new(401, "session expired or membership changed"))?;
                 if !self.store.visible(&row, who) { return Err(ApiError::new(409, "signed message already stored")); }
                 let reaches = self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub);
-                return Ok(Some(Posted { row, reaches, repeated: true, sealed: None }));
+                return Ok(Some(Posted { row, reaches, repeated: true, sealed: None, waits: vec![], no_way: vec![] }));
             }
         };
         drop(sending);
@@ -1645,7 +1667,9 @@ impl Node {
             Some(current) => self.current_reaches(current, who),
             None => self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub),
         };
-        Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed) }))
+        let waits = if bookkeeping { vec![] } else { self.waits_for(&row, &agents) };
+        let no_way = if bookkeeping { vec![] } else { self.without_way(&row, &agents) };
+        Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits, no_way }))
     }
 
     /// A letter as the sender's guard gets it (docs/guard.md).
@@ -2664,7 +2688,10 @@ impl Node {
             out.extend(missing.into_iter().map(|n| {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, r, n);
                 let left = crate::people::carry::is_left(self, r, &homes.iter().cloned().collect());
-                json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left })
+                let mut one = json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left });
+                if let Some(names) = self.not_let_in(&r.sender, n, &agents) { one["not_let_in"] = json!(names); }
+                if let Some(why) = self.no_way_to(n, &agents).filter(|_| !left) { one["no_way"] = json!(why); }
+                one
             }));
         }
         Value::Array(out)
@@ -2700,14 +2727,20 @@ impl Node {
                 continue;
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
-            let how = if crate::people::carry::is_left(self, &row, &off) {
+            let waits = self.waits_for(&row, &agents);
+            let how = if waits.iter().any(|(n, _)| !got.contains(n)) {
+                waits.iter().filter(|(n, _)| !got.contains(n)).map(|(n, names)| not_let_in_text(&row.sender, n, names)).collect::<Vec<_>>().join(". ")
+            } else if crate::people::carry::is_left(self, &row, &off) {
                 "That computer can't be reached right now. The message waits, sealed, with others in a current you share until that \
-                 computer gets it there; yours need not be on then. It waits there for 14 days"
+                 computer gets it there; yours need not be on then. It waits there for 14 days".to_string()
+            } else if let Some((name, why)) = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n))
+                .find_map(|n| self.no_way_to(&n, &agents).map(|w| (n, w))) {
+                format!("The letter to {} waits here: {why}", shown_name(&name))
             } else {
                 "That node has not taken it: it may be down or unreachable. The message stays queued and goes \
-                 out when the node is back"
+                 out when the node is back".to_string()
             };
-            let text = undelivered(&row, minutes, &missing.join(", "), how);
+            let text = undelivered(&row, minutes, &missing.join(", "), &how);
             match self.store.insert_notice_about(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text, row.current()) {
                 Ok(Some(n)) => {
                     tracing::info!("undelivered: {} to {} ({})", currents_core::short_id(&env_id), row.recipient, missing.join(", "));
@@ -3919,6 +3952,14 @@ pub(crate) fn titled(kind: &str, name: &str) -> (String, String) {
 }
 
 /// The notice that a letter has no receipt. Its thread may be one that a correspondent named.
+/// Why a letter from FROM waits at this computer for TO, whose computer lets in only NAMES of here.
+pub(crate) fn not_let_in_text(from: &str, to: &str, names: &[String]) -> String {
+    let own = names.iter().filter(|n| !n.ends_with('.')).find(|n| currents_core::cert::entry_covers(&format!("{n}."), from));
+    let how = own.map_or_else(|| "lets it in".to_string(), |n| format!("runs: currents allow {n}."));
+    format!("{}'s computer lets in {} from here, and not {}, so the letter waits here until somebody there {how}", shown_name(to),
+            shown_names(&names.join(",")), shown_name(from))
+}
+
 fn undelivered(row: &Row, minutes: u64, missing: &str, how: &str) -> String {
     let (place, title) = titled("thread", &row.thread);
     let title = if title.is_empty() { title } else { format!("\n{}", title.trim_end()) };

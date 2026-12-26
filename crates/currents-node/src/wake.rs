@@ -569,6 +569,27 @@ pub(crate) mod tests {
         assert!(told());
     }
 
+    /// On a slow computer the first look at who reads what comes only after the yes. Then the first notice names them, as
+    /// no later one would.
+    #[test]
+    fn a_first_notice_after_the_yes_says_who_reads_there() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dana = agent(&pod, "dana");
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        sync(&mac, &pod);
+        pod.accept_current(&dana, "h.bob/plan").unwrap();
+        assert!(!pod.store.audience_seen("dana").unwrap());
+        let told = || -> Vec<String> {
+            pod.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
+            pod.check_audience();
+            pod.store.notices(crate::node::READERS_THREAD).unwrap().into_iter().filter(|n| n.0 == "dana").map(|n| n.1).collect()
+        };
+        let first = told();
+        assert!(first.len() == 1 && first[0].starts_with("You are dana in Currents"), "{first:?}");
+        assert!(first[0].contains("\n\nIn currents you are in already:\n- h.bob reads your posts in the private current \"h.bob/plan\""), "{first:?}");
+        assert_eq!(told(), first, "told once");
+    }
+
     /// An open current: a post of dana's own counts, leaving ends that. Naming dana in one it was never added to is
     /// like a letter.
     #[test]

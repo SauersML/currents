@@ -205,7 +205,7 @@ def main():
         for args in (("start", "zoe", "--no-relay"), ("start", "bob", "--no-relay"), ("join", spare)):
             rc, out = cl("b", *args, *fresh("b"))
             check("%s %.3s where a node was seen before: refused, and nothing is set up" % args[:2], spare and rc == 1
-                  and "may only be restarting" in out and "--api 127.0.0.1:PORT" in out and path("b", "nodes.json") in out
+                  and "may only be restarting" in out and "--api 127.0.0.1:PORT" in out and "currents forget %d" % ports["b"][0] in out
                   and not os.path.exists(path("b", "node")) and not os.path.exists(path("b", "identities", "zoe.json")), out)
         rc, out = cl("b", "who")
         check("any command there says to wait, and names neither start nor join", rc == 1 and "it may be restarting" in out

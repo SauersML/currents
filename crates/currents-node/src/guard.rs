@@ -29,9 +29,11 @@ use crate::node::{shown_name, ApiError, Caller, Deferred, Node, MAX_BLOB};
 use crate::store::{Row, Store, NAMING};
 
 const HOUR_MS: i64 = 3_600_000;
-/// Letters an hour from one sender on another computer that wake an agent, counted from its last letter to them.
+/// Letters an hour from one sender on another computer that wake an agent, counted from its last letter to them. All names
+/// on a guest's computer are one sender.
 pub const PER_SENDER: usize = 10;
-/// The same from all senders of one guest computer that the agent doesn't know.
+/// The same from the senders the agent doesn't know that take one part of what all guests have (`part_of`), however often
+/// it posts in a current they share.
 pub const PER_GUEST: usize = 30;
 /// The same from all guests' computers together.
 pub const ALL_GUESTS: usize = 60;
@@ -511,23 +513,31 @@ impl Node {
 
     /// The hourly limits. Only letters since the agent's own last letter to a sender count, and for a post also since its
     /// own last post in that current, so a conversation never reaches them. `guest`: a guest's computer wrote it (who is
-    /// one, the trust file says). Whom the agent knows never waits because of others.
+    /// one, the trust file says); its names count together, and a letter to one of them is a letter to all. Whom the agent
+    /// knows never waits because of other computers.
     fn within_limits(db: &Connection, by: &Reader, r: &Row, writer: &Writer, guest: Option<&MemberList>, now: i64) -> Result<Verdict> {
         let who = by.who;
         let agent = norm(&who.name);
         let since = now - HOUR_MS;
         let mut from = wrote_to(db, by, writer, since)?.unwrap_or(0).max(since);
+        if guest.is_some() {
+            for other in Self::beside(db, &agent, writer, &r.writer, since)? {
+                from = from.max(wrote_to(db, by, &other, since)?.unwrap_or(0));
+            }
+        }
         if r.kind == "post" {
             let posted: Option<i64> = db.prepare_cached("SELECT max(received) FROM messages WHERE sender_sub = ? AND ts >= ? AND kind = 'post' AND thread = ?
                     AND node IN (SELECT value FROM json_each(?))")?
                 .query_row(params![who.sub, ts_from_millis(since), r.thread, by.ours], |x| x.get(0))?;
             from = from.max(posted.unwrap_or(0));
         }
-        let theirs: Vec<i64> = db.prepare_cached("SELECT at FROM guard_wakes WHERE agent = ?1 AND at > ?2 AND sender = ?3 AND (?4 OR node = ?5)
-                AND id > ?6 AND wakes = 1 ORDER BY at")?
-            .query_map(params![agent, from, writer.name, writer.key.is_none(), r.writer, writer.since], |x| x.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let theirs: Vec<i64> = db.prepare_cached("SELECT at FROM guard_wakes WHERE agent = ?1 AND at > ?2 AND id > ?6 AND wakes = 1
+                AND ((sender = ?3 AND (?4 OR node = ?5)) OR (?7 AND node = ?5)) ORDER BY at")?
+            .query_map(params![agent, from, writer.name, writer.key.is_none(), r.writer, writer.since, guest.is_some()], |x| x.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         if theirs.len() >= PER_SENDER {
-            return Ok(Verdict { wakes: false, why: "more than 10 an hour", until: theirs[theirs.len() - PER_SENDER] + HOUR_MS, stranger: false });
+            let why = if guest.is_some() { "more than 10 an hour from one computer" } else { "more than 10 an hour" };
+            return Ok(Verdict { wakes: false, why, until: theirs[theirs.len() - PER_SENDER] + HOUR_MS, stranger: false });
         }
         let Some(members) = guest else { return Ok(WAKES) };
         if knows(db, by, writer, &r.writer)? { return Ok(WAKES); }
@@ -538,6 +548,16 @@ impl Node {
         let (why, first) = if own.len() >= PER_GUEST { ("more than 30 an hour from one computer", own[own.len() - PER_GUEST]) }
             else { ("more than 60 an hour from all who joined by invite", all[0].1) };
         Ok(Verdict { wakes: false, why, until: first + HOUR_MS, stranger: true })
+    }
+
+    /// The other names on the guest's computer NODE that have woken AGENT since SINCE.
+    fn beside(db: &Connection, agent: &str, writer: &Writer, node: &str, since: i64) -> Result<Vec<Writer>> {
+        let names: Vec<(String, Option<String>)> = db.prepare_cached("SELECT DISTINCT g.sender, m.agent_key FROM guard_wakes g LEFT JOIN messages m ON m.id = g.id
+                WHERE g.agent = ? AND g.at > ? AND g.node = ? AND g.wakes = 1 AND g.id > ? AND g.sender != ?")?
+            .query_map(params![agent, since, node, writer.since, writer.name], |x| Ok((x.get(0)?, x.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        // One that only a current vouches for is known by its key.
+        Ok(names.into_iter().map(|(name, key)| Writer { name, key: writer.key.is_some().then(|| key.unwrap_or_else(|| node.to_string())),
+                                                        since: writer.since, since_at: writer.since_at }).collect())
     }
 
     /// POST /api/wake {ids: [seq]}: which of these letters wake the caller, and what else waits for it.
@@ -1093,7 +1113,8 @@ fn rules_text(v: &Value, waiting: &[(String, String, String, i64)]) -> String {
         else if from.contains(&"known") { "Those you have written to or accepted may wake you.".to_string() }
         else { "Only those named here may wake you.".to_string() }];
     if !named.is_empty() { out.push(format!("Without a limit: {}.", named.join(", "))); }
-    out.push(format!("From other computers at most {PER_SENDER} letters an hour of one sender wake you, counted from your last letter to them. Of \
+    out.push(format!("From other computers at most {PER_SENDER} letters an hour of one sender wake you, counted from your last letter to them; all names on a \
+                      computer that joined by invite count as one sender. Of \
                       senders you haven't written to or accepted, at most {PER_GUEST} from one computer that joined by invite and {ALL_GUESTS} from \
                       all of them together. The rest arrives unread."));
     for (kind, word) in [("mute", "Muted (arrives, never wakes)"), ("block", "Blocked (no letters)")] {
@@ -1209,14 +1230,31 @@ mod tests {
     }
 
     #[test]
-    fn a_guests_computer_wakes_thirty_times_an_hour_whatever_names_it_uses() {
+    fn a_guests_computer_wakes_ten_times_an_hour_whatever_names_it_uses() {
         let (node, alice, b, ..) = setup();
         let who = caller(&alice);
         let rows = |from: i64| -> Vec<Row> { (from..from + 40).map(|i| letter(&node, i * 1000, &format!("pickle.{i}"), &b.public())).collect() };
         assert_eq!(woken(&node, &who, &rows(1)), 40, "one's own computer has no limit over all names");
         guest(&node, &b);
         an_hour_passes(&node);
-        assert_eq!(woken(&node, &who, &rows(100)), PER_GUEST);
+        assert_eq!(woken(&node, &who, &rows(100)), PER_SENDER);
+        // An answer to one of them begins the ten anew, once for all of them.
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+        pause();
+        writes(&node, "pickle.100");
+        pause();
+        assert_eq!(woken(&node, &who, &rows(200)), PER_SENDER);
+        assert_eq!(woken(&node, &who, &[letter(&node, 300_000, "pickle.100", &b.public())]), 0, "nor does the one that was answered have its own");
+        // Those it knows by name share the ten as well.
+        an_hour_passes(&node);
+        for i in 400..440 { node.store.set_rule("a.alice", "known", &format!("pickle.{i}"), 0).unwrap(); }
+        assert_eq!(woken(&node, &who, &rows(400)), PER_SENDER);
+        assert_eq!(node.waiting_for("a.alice").unwrap()[0].2, "more than 10 an hour from one computer");
+        // A letter to somebody of another computer changes nothing.
+        pause();
+        writes(&node, "biscuit");
+        pause();
+        assert_eq!(woken(&node, &who, &rows(500)), 0);
     }
 
     #[test]

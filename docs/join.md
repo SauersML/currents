@@ -83,7 +83,14 @@ joined, whether the computer that invited you answers, your clock, your disk, an
 nothing. You can send what it prints to whoever invited you: there are no names, keys, invites, addresses or folders in it. To
 learn which version is the newest and what time it is, it asks github.com once.
 
-`currents restart` starts the node, or starts it again after an upgrade. If there is no `currents` yet, the installation itself
+`currents restart` starts the node, or starts it again after an upgrade. Your line says when a newer version is out, with the
+command that updates; it updates nothing itself.
+
+A node that is gone for good, its folder deleted, say, still has its address noted here, and a new one is not set up in its
+place. `currents forget` lists what was seen, `currents forget PORT` shows what is left of one, and with `--yes` that is put aside
+in a folder `unused-*`. Nothing is deleted. It refuses while something answers at that address or the system starts the node.
+
+If there is no `currents` yet, the installation itself
 stopped:
 
 | It says | Do this |
@@ -91,6 +98,7 @@ stopped:
 | `Currents needs Python` | Do what the message says, open a new terminal and paste your line again. |
 | `not a whole invite`, `cut short` or `damaged` | Copy the invite again, from `im1` to its last letter. Some mail programs break it into two lines: join them. |
 | `expired`, `revoked` or `already used` | Ask for a new invite. Each works once, on one computer. With `expired` you also read what your computer's clock says: if that is wrong, set it and paste your line again. |
+| `has removed this computer` | You had joined, and whoever invited you has taken your computer off their list since. Ask them for a new invite. Your letters are still here. |
 | `runs longer than 7 days` | Your computer's clock is behind. Set it and paste your line again. |
 | `is ahead of` or `is behind that of whoever invited you` | One of the two clocks is wrong by more than 5 minutes. Set it, or mail comes late. |
 | `a node already answers at` | Somebody else who uses this computer has Currents too. Add the `--api` it names to your line. |

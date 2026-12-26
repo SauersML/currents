@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/joins", axum::routing::post(join))
         .route("/api/invites/joined", get(joined).post(joined_seen))
         .route("/api/invites/open", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::open_invites)))
+        .route("/api/invites/widen", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::widen)))
         .route("/api/invites/revoke", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::revoke)))
         .route("/api/accepts", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::accept)))
         .route("/api/people", get(people).post(people_act))
@@ -504,7 +505,11 @@ async fn join(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Res
     // A client from before v0.5.4 names no turn_s, and hangs up soon after wait_s.
     let (wait, turn) = (secs("wait_s", 120), if v.get("turn_s").is_some() { secs("turn_s", 600) } else { Duration::ZERO });
     let asked = v.clone();
-    if let Some(done) = blocking(&s.node, move |n| crate::invite::joined_already(n, &asked)).await? { return Ok(json_resp(done, 200)); }
+    if let Some(done) = blocking(&s.node, move |n| crate::invite::joined_already(n, &asked)).await? {
+        // Used before, and since then perhaps put out: only the inviting node knows.
+        if crate::net::put_out_by(&s.node, done["inviter"]["key"].as_str().unwrap_or("")).await { return Err(crate::invite::put_out()); }
+        return Ok(json_resp(done, 200));
+    }
     let plan = blocking(&s.node, move |n| crate::invite::join_prepare(n, &v)).await?;
     let outcome = crate::net::dial_join(&s.node, &plan.inv.node, &plan.reply, wait, turn).await;
     Ok(json_resp(blocking(&s.node, move |n| crate::invite::join_finish(n, plan, outcome)).await?, 200))
@@ -523,7 +528,8 @@ async fn me(State(s): State<AppState>, who: Caller) -> Result<Response, ApiError
     let (island, seq) = { let m = s.node.members.read().unwrap(); (m.network.clone(), m.seq) };
     let last = blocking(&s.node, |n| Ok(n.store.last_id()?)).await?;
     let no_relay = s.node.dialer.lock().unwrap().as_ref().is_some_and(|d| d.reaches_no_relay());
-    Ok(json_resp(json!({ "name": who.name, "no_relay": no_relay, "sub": who.sub, "island": island, "last_seq": last,
+    let (closed, unsaid) = s.node.computers_without(&who.name);
+    Ok(json_resp(json!({ "name": who.name, "no_relay": no_relay, "not_let_in": closed, "unsaid": unsaid, "sub": who.sub, "island": island, "last_seq": last,
                          "node": currents_core::keys::fmt_key(&s.node.seed.public()), "members_seq": seq,
                          "unsynced": s.node.lost_peers(std::time::Instant::now()) }), 200))
 }
@@ -590,6 +596,12 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);
+    }
+    if !p.waits.is_empty() {
+        out["not_let_in"] = p.waits.iter().map(|(to, names)| json!({ "to": to, "as": names })).collect();
+    }
+    if !p.no_way.is_empty() {
+        out["no_way"] = p.no_way.iter().map(|(to, why)| json!({ "to": to, "why": why })).collect();
     }
     // How it was sealed, so the sender learns of a downgrade (v1, or no forward secrecy for some reader).
     if let Some(sealed) = &p.sealed {

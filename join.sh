@@ -450,12 +450,12 @@ EOF
                 grep '^@reboot ' "$table" | grep -qF " run $(printf %q "$CONFIG") " || { was=""; echo "$line" >>"$table"; }
                 proxy cron "$table"
                 if ! no_password "cron @reboot$( [ -n "$was" ] && echo "$was, but without the proxy" || echo " not set up")"; then
-                    if [ -z "$was" ] || [ "$PROXY" != same ]; then crontab "$table" || die "crontab refused the line; after a reboot run: $start"; fi
+                    if [ -z "$was" ] || [ "$PROXY" != same ]; then crontab "$table" || die "crontab refused the line; after a reboot run: $CMD restart"; fi
                     say "autostart: cron @reboot$was"; proxy_said
                 fi
                 rm -f "$table"
             else
-                say "autostart: no systemd --user or cron here; after a reboot run: $start"
+                say "autostart: no systemd --user or cron here; after a reboot run: $CMD restart"
             fi ;;
     esac
 fi

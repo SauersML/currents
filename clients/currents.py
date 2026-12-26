@@ -1954,9 +1954,7 @@ def no_relay_said():
 
 
 def start_line(config, exe="currents-node"):
-    # The command that starts the node of CONFIG. On Windows a node typed into a terminal ends with its window; `restart` starts one apart.
-    if os.name != "nt":
-        return as_typed(exe, "run", config)
+    # The command that starts the node of CONFIG, and comes back: `currents-node run` goes on until it is ended.
     usual = os.path.normcase(os.path.abspath(config)) == os.path.normcase(os.path.abspath(default_config()))
     return as_typed("currents", "restart", *([] if usual else ["--config", config]),
                     *([] if exe == "currents-node" or os.path.normcase(exe) == os.path.normcase(installed_node()) else ["--bin", exe]))

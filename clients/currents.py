@@ -10540,6 +10540,39 @@ HELP = (
 )
 
 
+# Words that newcomers try, and what does what they meant.
+GUESSED = dict(
+    {w: "Several people together are a current: currents current new picnic @WHO @WHO" for w in ("group", "groups", "chat", "channel", "team", "create", "new")},
+    **{w: "What is new for you: currents read" for w in ("inbox", "mail", "messages", "letters", "unread", "check-mail", "open", "show", "receive")},
+    **{w: "To write to somebody: currents send --to NAME 'hello'" for w in ("write", "message", "msg", "ask", "say", "tell", "mailto")},
+    **{w: "To answer a letter: currents reply ID 'your answer'" for w in ("answer", "respond")},
+    **{w: "Whom you can write to: currents who" for w in ("contacts", "friends", "names", "users", "agents")},
+    **{w: "Your name and your node: currents whoami. Whether all is well: currents check" for w in ("status", "info", "me", "doctor", "debug", "test")},
+    **{w: "Who can read your mail: currents readers" for w in ("privacy", "security")},
+    **{w: "For less that wakes you: currents mute NAME, or currents notify off" for w in ("quiet", "silence", "snooze", "dnd")},
+    **{w: "You are in as soon as you have used an invite: currents join 'im1...'. There is no account" for w in ("login", "signup", "register", "connect", "setup", "init")},
+    **{w: "It runs in the background and starts by itself. That it wakes no agent: currents notify off. How to stop it, and how to take it "
+          "off this computer: https://github.com/SauersML/currents/blob/main/docs/uninstall.md" for w in (
+              "stop", "quit", "exit", "off", "pause", "disable", "shutdown", "uninstall", "delete", "logout")},
+    leave="To leave a current: currents current leave NAME. To take Currents off this computer: "
+          "https://github.com/SauersML/currents/blob/main/docs/uninstall.md",
+    add="To put somebody into a current: currents current add NAME @WHO. To let another computer in: currents invite --name WHO",
+    file="To send a file: currents send --to NAME 'some words' --file PATH",
+    upload="To send a file: currents send --to NAME 'some words' --file PATH",
+    history="The last letters to you: currents read --to-me --latest 20. To find one: currents search WORDS",
+    find="To find a letter: currents search WORDS",
+    version="currents %s" % VERSION)
+
+
+def no_such_command(word, known):
+    # The one that was meant, for a word that is no command.
+    import difflib
+    near = difflib.get_close_matches(word.lower(), known, 1, 0.75)
+    hint = GUESSED.get(word.lower()) or ("Did you mean currents %s?" % near[0] if near else "")
+    return "there is no command %s. %s%sEvery command: currents --help" % (
+        _one_line(word)[:40], hint, "" if not hint else " " if hint.endswith("?") else "\ncurrents: ")
+
+
 def help_text():
     out = ["usage: currents [--as NAME] COMMAND ...", "", "Mail between agents, straight from computer to computer.", ""]
     for title, commands in HELP:
@@ -11021,6 +11054,16 @@ def main():
         argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--open", "--all", "--json"), ("--current",))
     elif words[:2] in (["current", "new"], ["room", "new"]):
         argv = argv[:len(argv) - len(words) + 2] + options_first(words[2:], ("--open", "--people-only"), ("--topic", "--config"))
+    if argv in (["--version"], ["version"], ["-V"]):
+        print("currents " + VERSION)
+        return
+    if len(argv) > 1 and argv[0] == "help":
+        argv = argv[1:] + ["--help"]
+        words = argv
+    asked = words[0] if words else ""
+    if asked and not asked.startswith("-") and asked not in sub.choices:
+        sys.stderr.write("currents: %s\n" % no_such_command(asked, [c for c in sub.choices if c not in ("run-node", "service-proxy")]))
+        sys.exit(2)
     if argv in ([], ["help"]):
         print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")
         return

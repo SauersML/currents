@@ -847,7 +847,8 @@ async fn ui_consents(State(s): State<AppState>, _who: Caller) -> Result<Response
 
 /// POST /api/ui-sessions: a key for the /ui page, bound to the caller, for at most 12 hours. Read-only by default;
 /// `{"post": true, "seed": HEX}` lends the node the caller's agent key so the page can post as the caller: it lives
-/// only in `Node::lent` (memory, never written to disk or logged; `Seed` does not print) until the view key expires.
+/// only in the page's session (memory, never written to disk or logged; `Seed` does not print), signs what that page posts
+/// and nothing else, and ends with it.
 /// `{"node": true}` with a node view token (signed by this node's own key, loopback Host only) opens a read-only view
 /// of all the mail this node holds.
 async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
@@ -871,10 +872,7 @@ async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
     } else {
         None
     };
-    let (key, exp) = s.ui.open(who.clone(), post);
-    if let Some(seed) = seed {
-        s.node.lend_key(&who, seed, exp)?;
-    }
+    let (key, exp) = s.ui.open(who, seed);
     Ok(json_resp(json!({ "key": key, "expires": currents_core::ts_from_millis(exp), "path": format!("/ui#k={key}") }), 201))
 }
 
@@ -1185,7 +1183,7 @@ mod tests {
 
         let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
-        let (key, _) = state.ui.open(who, false);
+        let (key, _) = state.ui.open(who, None);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(serve(l, ui_router(state), 8, std::future::pending()));
@@ -1257,8 +1255,8 @@ mod tests {
                            exp_ms: i64::MAX };
         let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
-        let (key, _) = state.ui.open(who.clone(), true);
-        let (view, _) = state.ui.open(who, false);
+        let (key, _) = state.ui.open(who.clone(), Some(alice.clone()));
+        let (view, _) = state.ui.open(who, None);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(serve(l, router(state), 8, std::future::pending()));
@@ -1308,7 +1306,7 @@ mod tests {
         let node = Arc::new(node);
         let state = AppState { node: node.clone(), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
-        let (key, _) = state.ui.open(who, false);
+        let (key, _) = state.ui.open(who, None);
         let (l, only_reads) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
         let (addr, tunnel) = (l.local_addr().unwrap(), only_reads.local_addr().unwrap());
         tokio::spawn(serve(only_reads, ui_router(state.clone()), 8, std::future::pending()));
@@ -1341,7 +1339,7 @@ mod tests {
         let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
         let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
-        let (key, _) = state.ui.open(who, false);
+        let (key, _) = state.ui.open(who, None);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(serve(l, router(state), 8, std::future::pending()));
@@ -1369,6 +1367,54 @@ mod tests {
         assert_eq!(state.ui.count(), 0);
         assert_eq!(ask(&alice).await.unwrap().status(), 201);
         assert_eq!(state.ui.count(), 1);
+    }
+
+    /// The key a posting page lends signs that page's own posts and nothing else, and ends with its session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lent_key_is_for_the_page_alone() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        node.opts.identities.write().unwrap().clear(); // alice's node is this one, but it does not hold her key
+        let me = node.seed.public();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &me)).unwrap();
+        let node = Arc::new(node);
+        let state = AppState { node: node.clone(), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let mut h = host("127.0.0.1:8787");
+        h.insert(header::AUTHORIZATION, format!("Bearer {}", crate::node::tests::agent_token(&alice, &me)).parse().unwrap());
+        let hex: String = alice.bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let r = ui_session(State(state.clone()), h, Bytes::from(json!({ "post": true, "seed": hex }).to_string())).await.unwrap();
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+        let key = v["key"].as_str().unwrap().to_string();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state.clone()), 8, std::future::pending()));
+        // The page posts and starts a current.
+        let (s, a) = sealed(addr, &key, "/ui/api/messages", Some(json!({ "current": "notes", "text": "low tide", "open": true }))).await;
+        assert_eq!(s, 201, "{}", String::from_utf8_lossy(&a));
+        let (s, a) = sealed(addr, &key, "/ui/api/currents/new", Some(json!({ "name": "plan", "members": [] }))).await;
+        assert_eq!(s, 201, "{}", String::from_utf8_lossy(&a));
+        // Nothing else is done with the key meanwhile.
+        let mut wrong = vec![];
+        let (n, w) = (node.clone(), who.clone());
+        if blocking(&node, move |_| n.room_change(&w, &json!({ "computer": "all", "bytes": 1i64 << 40 }))).await.map_err(|e| e.status).err() != Some(403) {
+            wrong.push("sets the room on the disk");
+        }
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mail = json!({ "to": "a.alice", "thread": "t", "mode": "private", "text": "x" }).to_string();
+        if post(State(state.clone()), who.clone(), h, Bytes::from(mail)).await.map_err(|e| e.status).err() != Some(400) { wrong.push("signs a letter from elsewhere"); }
+        let (n, w) = (node.clone(), who.clone());
+        if blocking(&node, move |_| Ok(n.local_key(&w).is_some())).await.unwrap() { wrong.push("counts as held"); }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        // Another page of the same agent, that only reads, does not post with it.
+        let (view, _) = state.ui.open(who.clone(), None);
+        assert_eq!(sealed(addr, &view, "/ui/api/messages", Some(json!({ "current": "notes", "text": "x", "open": true }))).await.0, 403);
+        // More pages than there may be end the one that would end first, and the key is gone with it.
+        for _ in 0..256 { state.ui.open(Caller { exp_ms: i64::MAX, ..who.clone() }, None); }
+        let ask = json!({ "current": "notes", "text": "after", "open": true });
+        let rid = currents_core::b64u(&currents_core::random_bytes::<16>());
+        let sent = crate::ui::client::seal_request(&key, currents_core::now_millis(), &rid, "/ui/api/messages", Some(ask));
+        assert_eq!(raw(addr, &sent).await.0, 401);
     }
 
     /// POST /ui/api/x with `body`: the status and the answer's bytes.

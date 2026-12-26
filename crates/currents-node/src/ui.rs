@@ -1,8 +1,9 @@
 //! The view of the currents at /ui. The page itself is public (it holds no data). An agent mints a view key with its
 //! own agent token (`currents.py ui`); a view reads what that agent may read and moves its read cursors, for at most 12
 //! hours. A posting key (`currents.py ui --post`) also posts, starts currents and replies as the agent: the node signs
-//! with the agent key lent for that session. A node view key (`currents.py ui --node`, minted with the node's own key)
-//! reads every current this node holds, never posts, and gets message text with secret-shaped strings masked (`mask`).
+//! with the agent key lent for that session, which it uses for nothing else and forgets with it. A node view key
+//! (`currents.py ui --node`, minted with the node's own key) reads every current this node holds, never posts, and gets
+//! message text with secret-shaped strings masked (`mask`).
 //!
 //! Whatever carries the page's calls sees only ciphertext. The key K stays in the link's fragment; page and node
 //! derive from it an id and one AES-256-GCM key per direction. Each call is `POST /ui/api/x` with
@@ -20,6 +21,7 @@ use axum::http::{header, request::Parts, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post as posted};
 use axum::Router;
+use currents_core::keys::Seed;
 use currents_core::now_millis;
 use futures::StreamExt;
 use serde_json::json;
@@ -117,7 +119,8 @@ fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
 #[derive(Clone)]
 struct Auth {
     who: Caller,
-    post: bool,
+    /// The agent's key, lent for what this page posts; none: the view is read-only.
+    lent: Option<Arc<Seed>>,
 }
 
 struct View {
@@ -198,8 +201,9 @@ impl Sessions {
         <[u8; 16]>::try_from(id).is_ok_and(|id| self.open.lock().unwrap().get(&id).is_some_and(|v| v.auth.who.exp_ms > now_millis()))
     }
 
-    /// A new view key for `who`, valid until the earlier of 12 hours and the agent token's own expiry.
-    pub fn open(&self, mut who: Caller, post: bool) -> (String, i64) {
+    /// A new view key for `who`, valid until the earlier of 12 hours and the agent token's own expiry. With its agent key it
+    /// posts, too.
+    pub fn open(&self, mut who: Caller, lent: Option<Seed>) -> (String, i64) {
         let now = now_millis();
         who.exp_ms = (now + SESSION_MS).min(who.exp_ms.max(now + 600_000));
         let k = Zeroizing::new(currents_core::random_bytes::<32>());
@@ -216,7 +220,7 @@ impl Sessions {
             if let Some(first) = first { open.remove(&first); }
         }
         let exp = who.exp_ms;
-        open.insert(id, View { auth: Auth { who, post }, request, answer, seen: HashMap::new() });
+        open.insert(id, View { auth: Auth { who, lent: lent.map(Arc::new) }, request, answer, seen: HashMap::new() });
         (currents_core::b64u(&k[..]), exp)
     }
 }
@@ -224,8 +228,8 @@ impl Sessions {
 /// The agent of the view a request came through, while it is still an active member here.
 pub struct Viewer(Caller);
 
-/// A view that may also post.
-pub struct Poster(Caller);
+/// A view that may also post, with the key it lent for that.
+pub struct Poster(Caller, Arc<Seed>);
 
 impl FromRequestParts<AppState> for Poster {
     type Rejection = ApiError;
@@ -233,7 +237,7 @@ impl FromRequestParts<AppState> for Poster {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let Viewer(who) = Viewer::from_request_parts(parts, state).await?;
         match parts.extensions.get::<Auth>() {
-            Some(Auth { post: true, .. }) => Ok(Poster(who)),
+            Some(Auth { lent: Some(seed), .. }) => Ok(Poster(who, seed.clone())),
             _ => Err(ApiError::new(403, "this link is read-only; for one that posts: currents ui --post")),
         }
     }
@@ -360,8 +364,12 @@ pub async fn exchange(s: AppState, body: Body, full: bool) -> Response {
     let (body, _large) = match take_body(&s, body, full).await { Ok(b) => b, Err(e) => return e.into_response() };
     let now = now_millis();
     let Some(id) = body.get(..16).and_then(|b| <[u8; 16]>::try_from(b).ok()) else { return expired().into_response() };
-    let Some((auth, request, answer)) = s.ui.open.lock().unwrap().get(&id).filter(|v| v.auth.who.exp_ms > now)
-        .map(|v| (v.auth.clone(), v.request.clone(), v.answer.clone())) else { return expired().into_response() };
+    let view = {
+        let mut open = s.ui.open.lock().unwrap();
+        open.retain(|_, v| v.auth.who.exp_ms > now); // and with each the key it lent
+        open.get(&id).map(|v| (v.auth.clone(), v.request.clone(), v.answer.clone()))
+    };
+    let Some((auth, request, answer)) = view else { return expired().into_response() };
     // The request, and what it posts as JSON.
     let opened = beside(body.len(), move || {
         let req = serde_json::from_slice::<serde_json::Value>(&open(&request, &id, &body[16..])?).ok()?;
@@ -415,7 +423,7 @@ pub async fn page() -> Response {
 }
 
 async fn me(State(s): State<AppState>, Viewer(who): Viewer, parts: axum::http::Extensions) -> Result<Response, ApiError> {
-    let post = parts.get::<Auth>().is_some_and(|a| a.post);
+    let post = parts.get::<Auth>().is_some_and(|a| a.lent.is_some());
     let agents: Vec<String> = s.node.agents().iter().map(|a| a.name.clone()).collect();
     let node = currents_core::keys::fmt_key(&s.node.seed.public());
     let name = if who.is_node_view() { s.node.host_name(&node) } else { who.name.clone() };
@@ -433,7 +441,7 @@ const UI_EXCHANGE_BODY: usize = UI_UPLOAD_BODY.next_power_of_two() + 64;
 
 /// POST /ui/api/files {name, type, data}: store a file for a post of the key's agent; data is base64url. Answers {file}
 /// as POST /api/files does, whose id then goes in /ui/api/messages' files.
-async fn upload_file(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
+async fn upload_file(State(s): State<AppState>, Poster(who, _): Poster, body: Bytes) -> Result<Response, ApiError> {
     let (v, data) = beside(body.len(), move || {
         let v = parse_json(&body)?;
         let data = v["data"].as_str().and_then(currents_core::b64u_decode).ok_or_else(|| ApiError::new(400, "data must be the file in base64url"))?;
@@ -454,7 +462,7 @@ async fn upload_file(State(s): State<AppState>, Poster(who): Poster, body: Bytes
 
 /// POST /ui/api/messages {current, text, reply_to?, open?, files?}: post in a current as the key's agent, or answer a
 /// letter; files are ids from /ui/api/files.
-async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
+async fn post(State(s): State<AppState>, Poster(who, seed): Poster, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let current = named_current(&v).ok_or_else(|| ApiError::new(400, "current is required"))?.to_string();
     let text = v["text"].as_str().unwrap_or("").to_string();
@@ -469,7 +477,7 @@ async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Re
     let reply_to = v["reply_to"].as_str().map(String::from);
     let open = v["open"] == true;
     let out = blocking(&s.node, move |n| {
-        let p = n.awaiting_kem(|n| n.page_answer_with(&who, &current, &text, reply_to.as_deref(), open, &files))?;
+        let p = n.awaiting_kem(|n| n.page_answer_with(&who, &current, &text, reply_to.as_deref(), open, &files, Some(&seed)))?;
         let mut out = json!({ "message": messages_json(n, &[p.row], &who).pop() });
         if let Some(sealed) = &p.sealed {
             out["sealed"] = sealed.json();
@@ -481,7 +489,7 @@ async fn post(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Re
 
 /// POST /ui/api/currents/new {name, members: [..], topic?}: a private current NAME of the key's agent with those
 /// members.
-async fn new_current(State(s): State<AppState>, Poster(who): Poster, body: Bytes) -> Result<Response, ApiError> {
+async fn new_current(State(s): State<AppState>, Poster(who, seed): Poster, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let name = v["name"].as_str().unwrap_or("").to_string();
     let members: Vec<String> = match &v["members"] {
@@ -490,7 +498,7 @@ async fn new_current(State(s): State<AppState>, Poster(who): Poster, body: Bytes
         _ => Vec::new(),
     };
     let topic = v["topic"].as_str().unwrap_or("").to_string();
-    let (current, unknown) = blocking(&s.node, move |n| n.awaiting_kem(|n| n.new_current(&who, &name, &members, &topic, false))).await?;
+    let (current, unknown) = blocking(&s.node, move |n| n.awaiting_kem(|n| n.new_current_with(&who, &name, &members, &topic, false, Some(&seed)))).await?;
     Ok(json_resp(json!({ "current": current, "room": current, "unknown": unknown }), 201))
 }
 
@@ -770,13 +778,14 @@ mod tests {
         use super::{AppState, Bytes, Poster, State};
         let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
         mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap();
+        let seed = std::sync::Arc::new(mac.local_key(&bob).unwrap().1);
         let mac = std::sync::Arc::new(mac);
         let s = AppState { node: mac.clone(), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
         let later = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
         });
-        let made = super::new_current(State(s), Poster(bob), Bytes::from_static(br#"{"name":"plan","members":["dana"]}"#)).await;
+        let made = super::new_current(State(s), Poster(bob, seed), Bytes::from_static(br#"{"name":"plan","members":["dana"]}"#)).await;
         later.join().unwrap();
         assert_eq!(made.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(201));
     }
@@ -788,7 +797,7 @@ mod tests {
         let (node, alice, _, _, _rx) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let s = AppState { node: std::sync::Arc::new(node), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
-        let (key, _) = s.ui.open(who, true);
+        let (key, _) = s.ui.open(who, Some(alice));
         let id = derive(&currents_core::b64u_decode(&key).unwrap()).0;
         let whole = [&id[..], &vec![7u8; SMALL + 100]].concat();
         for cut in [0, 1, 8, 15, 16, 17, 100] {
@@ -811,7 +820,7 @@ mod tests {
         let (node, alice, _, _, _rx) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let s = AppState { node: std::sync::Arc::new(node), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
-        let (key, _) = s.ui.open(who, true);
+        let (key, _) = s.ui.open(who, Some(alice));
         let (id, request, answer) = derive(&currents_core::b64u_decode(&key).unwrap());
         let data = currents_core::b64u(&vec![7u8; 8 * MUCH]);
         let ask = serde_json::json!({ "r": "0123456789abcdef", "t": currents_core::now_millis(), "p": "/ui/api/files", "b": { "name": "a.txt", "type": "text/plain", "data": data } });
@@ -826,15 +835,15 @@ mod tests {
     /// However many views one agent opens, everybody else's stay.
     #[test]
     fn no_agent_pushes_out_the_views_of_another() {
-        use super::{Caller, Sessions, MAX_SESSIONS, SESSIONS_EACH};
+        use super::{Caller, Seed, Sessions, MAX_SESSIONS, SESSIONS_EACH};
         let ui = Sessions::default();
         let who = |n: &str, exp: i64| Caller { key: format!("key of {n}"), name: n.into(), sub: format!("agent:{n}"), exp_ms: currents_core::now_millis() + exp };
         let id = |k: &str| derive(&currents_core::b64u_decode(k).unwrap()).0;
-        let bob = id(&ui.open(who("bob", 3_600_000), true).0);  // of all of them it ends first
-        let eves: Vec<_> = (0..300).map(|i| id(&ui.open(who("eve", 4_000_000 + i), true).0)).collect();
+        let bob = id(&ui.open(who("bob", 3_600_000), Some(Seed::generate())).0);  // of all of them it ends first
+        let eves: Vec<_> = (0..300).map(|i| id(&ui.open(who("eve", 4_000_000 + i), Some(Seed::generate())).0)).collect();
         assert!(ui.knows(&bob) && ui.count() == 1 + SESSIONS_EACH);
         assert!(!ui.knows(&eves[0]) && ui.knows(&eves[299]), "eve's own oldest make room");
-        for i in 0..MAX_SESSIONS { ui.open(who(&format!("guest{}", i / 20), 5_000_000), false); }
+        for i in 0..MAX_SESSIONS { ui.open(who(&format!("guest{}", i / 20), 5_000_000), None); }
         assert!(ui.knows(&bob) && ui.count() == MAX_SESSIONS, "{}", ui.count());
     }
 
@@ -845,7 +854,7 @@ mod tests {
         let (node, alice, _, _, _rx) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let s = AppState { node: std::sync::Arc::new(node), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
-        let id = derive(&currents_core::b64u_decode(&s.ui.open(who, true).0).unwrap()).0;
+        let id = derive(&currents_core::b64u_decode(&s.ui.open(who, Some(alice)).0).unwrap()).0;
         // FIRST, and then PIECES of N bytes, one each 100 ms.
         let slowly = |first: Vec<u8>, pieces: usize, n: usize| Body::from_stream(futures::stream::unfold((Some(first), pieces), move |(first, left)| async move {
             if let Some(f) = first { return Some((Ok::<_, std::io::Error>(Bytes::from(f)), (None, left))); }

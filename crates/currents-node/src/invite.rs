@@ -1194,7 +1194,7 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
 }
 
 /// The adds to currents this node can make itself: joins with an invite from an agent whose key it holds
-/// (identities_dir, or lent for a session, as for MCPL agents), once every joined name's agent is known here. The node
+/// (identities_dir), once every joined name's agent is known here. The node
 /// posts the add event and the history grants as that agent, as its client would, and marks the join seen. Others wait
 /// for the agent's own client.
 pub fn complete_held(node: &Node) {

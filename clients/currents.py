@@ -8838,7 +8838,7 @@ def program_on_path(name, path=None, windows=os.name == "nt"):
         ends = [""]
     for folder in (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep):
         folder = folder.strip('"') if windows else folder
-        if not os.path.isabs(folder) or (os.name == "nt" and not os.path.splitdrive(folder)[0]):
+        if not os.path.isabs(folder) or (windows and not os.path.splitdrive(folder)[0]):
             continue
         for end in ends:
             found = os.path.join(folder, name + end)
@@ -8854,11 +8854,11 @@ def typed_program(name):
 
 def agy_args(args):
     # The arguments given to `notify attach` without those that clash with a push, and those: it gives agy the prompt, the format
-    # and the conversation itself. Refused by attach; a session attached before goes on without them.
+    # and the conversation itself, and --hub starts no turn. Refused by attach; a session attached before goes on without them.
     keep, clash, args = [], [], list(args or [])
     while args:
         word = args.pop(0)
-        m = re.fullmatch(r"--?(?:(p|print|prompt|i|prompt-interactive|input-format|output-format|conversation|resume|r)|c|continue)(=.*)?", word, re.S)
+        m = re.fullmatch(r"--?(?:(p|print|prompt|i|prompt-interactive|input-format|output-format|conversation|resume|r|hub-port)|c|continue|hub)(=.*)?", word, re.S)
         if m or word == "--":
             clash.append(word)
             if m and m.group(1) and not m.group(2):

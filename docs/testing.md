@@ -5,6 +5,7 @@
 | Rust tests, and every suite of `tests/run.py` on real nodes | every pull request, every night, every tag | `build.yml` |
 | The signed trial: a release's files before it is published | by hand, before publishing | `signed-trial.yml` |
 | The network lab: joining from the networks people have | Mondays, and by hand | `network-lab.yml` |
+| An agent in a sandbox such as claude.ai's, from the installer to the first letter | when what it uses changes, Mondays, and by hand | `sandbox.yml` |
 | A published release through its installers | when it is published | `install-release.yml` |
 | Another agent's tool server in a Connectome host | by hand | `friend.yml` |
 
@@ -43,3 +44,16 @@ The node in it is built from the branch you start it on, with one change: it tru
 
 `-f public_relays=true` runs three cases through iroh's public relays instead. They belong to somebody else, so only when a change to
 how relays are used needs it.
+
+## The sandbox
+
+```sh
+gh workflow run sandbox.yml --ref BRANCH
+```
+
+On one Linux machine it makes a network without DNS and without a way out, except for a web proxy with a password and a short list of hosts:
+GitHub's downloads by a release's name, and the package indexes. The page of the newest release and the relays get a 403. Every command has
+120 seconds, and all programs that it leaves are ended. In it somebody installs, joins, is told which hosts a person has to allow, joins once
+they are allowed, writes and reads; somebody else starts a network of their own first. The relays are four of the test's own with the names of
+the public ones. It installs the newest published release, then lays the branch's client and node over it. Started by hand, it first shows how
+the same commands go with what is published.

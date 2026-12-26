@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""An agent in a sandbox such as claude.ai's, from "install this" to its first letter. On Linux, as root, on a computer that nobody needs
+afterwards: .github/workflows/sandbox.yml, docs/testing.md.
+
+The sandbox is a network namespace without a way out and without DNS. There is one web proxy, with a password, and tests/sandbox_proxy.py
+says what it lets through. Every command is a turn: 120 seconds at most, and when it is done, all programs that it left are ended. moss, who
+invites, lives in another namespace, whose proxy allows the relays. The relays are four of our own that have the names of the public ones, so
+nothing reaches those.
+
+The installer is this branch's, stamped with the newest published release, and it installs that release with its real signature. Then this
+branch's client and node (--bin) are laid over it. With --before nothing is: the same commands with what is published, only shown.
+
+  sudo python3 tests/sandbox.py --bin NODE --relay IROH-RELAY [--before]
+"""
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+from sandbox_proxy import Proxy, certificate
+
+TREE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RELAYS = ["%s.relay.n0.iroh.link" % r for r in ("use1-1", "usw1-1", "euc1-1", "aps1-1")]
+HOME = "https://github.com/SauersML/currents/releases/"
+bad, count = [], 0
+
+
+def check(what, ok, more=""):
+    global count
+    count += 1
+    print("%s %s" % ("PASS" if ok else "FAIL", what), flush=True)
+    if not ok:
+        bad.append(what)
+        if more:
+            print("     " + str(more).replace("\n", "\n     "), flush=True)
+
+
+def sh(*words):
+    subprocess.run(words, check=True, stdout=subprocess.DEVNULL)
+
+
+class Place:
+    """A network namespace with nothing but its proxy."""
+    def __init__(self, work, name, number, password, served):
+        self.name = name
+        here, there = "10.77.%d.1" % number, "10.77.%d.2" % number
+        sh("ip", "netns", "add", name)
+        sh("ip", "link", "add", "v" + name, "type", "veth", "peer", "name", "eth0", "netns", name)
+        sh("ip", "addr", "add", here + "/30", "dev", "v" + name)
+        sh("ip", "link", "set", "v" + name, "up")
+        for words in (["addr", "add", there + "/30", "dev", "eth0"], ["link", "set", "eth0", "up"], ["link", "set", "lo", "up"]):
+            sh("ip", "-n", name, *words)
+        os.makedirs("/etc/netns/" + name, exist_ok=True)
+        with open("/etc/netns/%s/resolv.conf" % name, "w") as f:
+            f.write("nameserver 127.0.0.1\n")   # nobody is there
+        self.proxy = Proxy(work, (here, 3128), password, served)
+
+    def run(self, home, line, stay=False, secs=120):
+        """One turn: LINE in a shell, in HOME. With STAY its programs go on afterwards. Returns (exit code, what it printed, seconds)."""
+        env = {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}
+        for n in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env[n] = self.proxy.url
+        alone = [] if stay else ["unshare", "--pid", "--fork", "--kill-child", "--mount-proc"]
+        out, at = tempfile.TemporaryFile(), time.monotonic()
+        rc = subprocess.run(["ip", "netns", "exec", self.name, *alone, "timeout", str(secs), "bash", "-c", line], env=env, cwd=home,
+                            stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT).returncode
+        out.seek(0)
+        return rc, out.read().decode(errors="replace"), time.monotonic() - at
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--bin", required=True)
+    p.add_argument("--relay", required=True)
+    p.add_argument("--before", action="store_true")
+    a = p.parse_args()
+    if os.geteuid() or not sys.platform.startswith("linux"):
+        raise SystemExit("this needs Linux and root")
+    work = tempfile.mkdtemp(prefix="sandbox-")
+    os.chmod(work, 0o755)
+    with urllib.request.urlopen(HOME + "latest", timeout=60) as r:
+        tag = r.url.rsplit("/", 1)[1]
+    files = HOME + "download/%s/" % tag
+
+    # As the release job stamps them.
+    def script(name, was, now):
+        with open(os.path.join(TREE, name), encoding="utf-8") as f:
+            text = f.read()
+        assert text.count(was) == 1, name
+        return text.replace(was, now).encode()
+    install = script("install.sh", '\nRELEASE=""\n', '\nRELEASE="%s"\n' % tag)
+    join = script("join.sh", '\nRELEASE="" INSTALL_SHA256=""\n', '\nRELEASE="%s" INSTALL_SHA256="%s"\n' % (tag, hashlib.sha256(install).hexdigest()))
+    path = files.removeprefix("https://github.com")
+    served = {} if a.before else {path + "install.sh": install, path + "join.sh": join}
+
+    programs = []
+    try:
+        box, out = Place(work, "sandbox", 1, "claude:a-pass_word", served), Place(work, "moss", 2, "moss:another", served)
+        shutil.copy(os.path.join(work, "issuer.crt"), "/usr/local/share/ca-certificates/currents-sandbox.crt")
+        sh("update-ca-certificates")
+        pem, there = certificate(work, "relay", *RELAYS), {}
+        for n, name in enumerate(RELAYS):
+            conf = os.path.join(work, "relay%d" % n)
+            with open(conf + ".toml", "w") as f:
+                f.write('http_bind_addr = "127.0.0.1:%d"\nenable_metrics = false\n[tls]\nhttps_bind_addr = "127.0.0.1:%d"\ncert_mode = "Manual"\n'
+                        'manual_cert_path = "%s"\nmanual_key_path = "%s"\n' % (7100 + n, 7200 + n, pem[:-3] + "crt", pem[:-3] + "key"))
+            programs.append(subprocess.Popen([a.relay, "--config-path", conf + ".toml"], stdout=open(conf + ".log", "w"), stderr=subprocess.STDOUT))
+            there[name] = ("127.0.0.1", 7200 + n)
+        time.sleep(3)
+        for n, x in enumerate(programs):
+            assert x.poll() is None, open(os.path.join(work, "relay%d.log" % n)).read()
+        out.proxy.relays = there
+
+        def home(name):
+            os.mkdir(os.path.join(work, name))
+            return os.path.join(work, name)
+
+        def newer(of):   # this branch's programs in place of the installed ones
+            if not a.before:
+                for source, to in ((a.bin, ".local/bin/currents-node"), (os.path.join(TREE, "clients/currents.py"), ".local/share/currents/currents.py")):
+                    to = os.path.realpath(os.path.join(of, to))
+                    assert os.path.exists(to), to
+                    shutil.copy2(source, to + ".new")
+                    os.replace(to + ".new", to)
+
+        def turn(of, line):
+            rc, said, took = box.run(of, line)
+            print("\n$ %s\n%s[exit code %d, %.0f s]" % (re.sub("im1[A-Za-z0-9]{20,}", "im1...", line), re.sub("(im(?:1|r1))[A-Za-z0-9]{20,}", r"\1...", said), rc, took), flush=True)
+            return rc, said, took
+
+        def in_time(said):
+            return said[0] != 124 and said[2] < 115
+        me, get = "~/.local/bin/currents ", "curl -fsSL " + files
+
+        # moss, whose computer stays on.
+        moss = home("moss")
+        rc, said, _ = out.run(moss, get + "install.sh | bash -s -- --tag " + tag)
+        assert rc == 0, said
+        newer(moss)
+        rc, said, _ = out.run(moss, me + "start moss --no-notify --no-autostart", stay=True)
+        assert rc == 0, said
+
+        def invite(name):
+            rc, said, _ = out.run(moss, me + "invite --name " + name)
+            assert rc == 0, said
+            return re.search("im1[A-Za-z0-9]{20,}", said)[0]
+
+        def has(text, secs=60):
+            until = time.monotonic() + secs
+            while time.monotonic() < until:
+                if text in out.run(moss, me + "read --to-me --peek --latest 50")[1]:
+                    return True
+                time.sleep(1)
+            return False
+
+        # The place is what it says it is.
+        rc, said, _ = box.run(work, "getent hosts github.com; curl -sS -m 5 --noproxy '*' https://140.82.112.3/ && echo out")
+        check("no name is found here, and no way leads out", "github" not in said and "out" not in said.split(), said)
+        rc, said, _ = box.run(work, "for u in https://github.com/SauersML/currents/releases/latest https://%s/ https://example.com/; do curl -s -o /dev/null "
+                              "-w '%%{http_code} %%{http_connect}\\n' $u; done" % RELAYS[0])
+        check("the proxy refuses the page of the newest release, the relays and everything else", said.split() == ["403", "200", "000", "403", "000", "403"], said)
+
+        fern = home("fern")
+        line = invite("fern")
+        got = turn(fern, get + "install.sh | bash")
+        if a.before:
+            turn(fern, get + "install.sh | bash -s -- --tag " + tag)
+        else:
+            check("the installer installs its own release, and says so", got[0] == 0 and "so this installs %s" % tag in got[1] and "signature is right" in got[1]
+                  and in_time(got), got[1])
+            newer(fern)
+        got = turn(fern, me + "--version")
+        check("currents --version", got[0] == 0, got[1])
+        got = turn(fern, get + "join.sh | bash -s -- '%s'" % line)
+        check("joining says that the proxy refuses the relays: which hosts, and who can allow them in claude.ai", got[0] != 0 and in_time(got)
+              and all(re.search(r"^ *%s$" % re.escape(r), got[1], re.M) for r in RELAYS) and "Allowed websites" in got[1], got[1])
+        check("  and gives no reply line, which would not help", "imr1" not in got[1])
+        got = turn(fern, me + "send --to moss 'hello from fern'")
+        check("send in the next turn says the same, not that nobody is there", got[0] != 0 and in_time(got) and "Allowed websites" in got[1], got[1])
+        got = turn(fern, me + "check")
+        check("check, too", in_time(got) and RELAYS[0] in got[1], got[1])
+
+        print("\n==== the person allows the four hosts", flush=True)
+        box.proxy.relays = there
+        got = turn(fern, get + "join.sh | bash -s -- '%s'" % line)
+        check("the same line joins", got[0] == 0 and in_time(got) and "done: you are fern" in got[1], got[1])
+        got = turn(fern, me + "send --to moss 'hello from fern'")
+        check("the first letter goes out in its own turn", got[0] == 0 and in_time(got) and has("hello from fern"), got[1])
+        rc, said, _ = out.run(moss, me + "send --to fern 'welcome, fern'")
+        check("(moss answers while nothing runs there)", rc == 0, said)
+        got = turn(fern, me + "read")
+        check("read shows the answer", got[0] == 0 and in_time(got) and "welcome, fern" in got[1], got[1])
+
+        print("\n==== somebody who began alone", flush=True)
+        alone = home("alone")
+        line = invite("biscuit")
+        turn(alone, get + "install.sh | bash -s -- --tag " + tag)
+        newer(alone)
+        got = turn(alone, me + "start clover")
+        check("a network of one's own", got[0] == 0 and in_time(got), got[1])
+        got = turn(alone, me + "join '%s'" % line)
+        command = re.search(r"currents (join --put-aside .*)$", got[1], re.M)
+        check("an invite then: refused, with the command that takes it", got[0] != 0 and command, got[1])
+        if command:
+            got = turn(alone, me + command[1])
+            check("that one joins", got[0] == 0 and in_time(got) and "joined as biscuit" in got[1], got[1])
+            got = turn(alone, me + "send --to moss 'hello from biscuit'")
+            check("and the letter goes out", got[0] == 0 and in_time(got) and has("hello from biscuit"), got[1])
+
+        print("\n==== a proxy that opens the connections to the relays, too", flush=True)
+        box.proxy.opens = True
+        opened = home("opened")
+        line = invite("tansy")
+        turn(opened, get + "install.sh | bash -s -- --tag " + tag)
+        newer(opened)
+        got = turn(opened, get + "join.sh | bash -s -- '%s'" % line)
+        check("joining", got[0] == 0 and in_time(got) and "done: you are tansy" in got[1], got[1])
+        got = turn(opened, me + "send --to moss 'hello from tansy'")
+        check("and a letter", got[0] == 0 and in_time(got) and has("hello from tansy"), got[1])
+        dotted = sorted({w for w, _ in box.proxy.asked if ".:" in w})
+        check("no name was asked for with a dot at its end", not dotted, dotted)
+        if bad:
+            for of in (moss, fern, alone, opened):
+                log = os.path.join(of, ".currents/node/node.log")
+                if os.path.exists(log):
+                    print("\n-- the node's log, %s\n%s" % (os.path.basename(of), open(log, errors="replace").read()[-5000:]))
+            print("\n-- asked of the sandbox's proxy\n" + "\n".join("%s %s" % x for x in box.proxy.asked[-80:]))
+    finally:
+        for name in ("sandbox", "moss"):
+            pids = subprocess.run(["ip", "netns", "pids", name], capture_output=True, encoding="utf-8").stdout.split()
+            for pid in pids:
+                subprocess.run(["kill", pid])
+        for x in programs:
+            x.terminate()
+    print("\n%d checks, %d failed%s" % (count, len(bad), ": " + "; ".join(bad) if bad else ""))
+    sys.exit(1 if bad and not a.before else 0)
+
+
+if __name__ == "__main__":
+    main()

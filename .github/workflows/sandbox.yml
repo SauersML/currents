@@ -1,0 +1,43 @@
+# An agent in a sandbox such as claude.ai's: one web proxy with a short list of hosts, and every program ended after each command. From
+# "install this" to the first letter (tests/sandbox.py). When something it uses changes, once a week, and by hand. See docs/testing.md.
+name: sandbox
+
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  pull_request:
+    paths: [install.sh, join.sh, clients/currents.py, crates/currents-node/src/ways.rs, "tests/sandbox*.py", .github/workflows/sandbox.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rust-ubuntu-22.04-x86_64-unknown-linux-gnu
+          save-if: false
+      - name: The node, and a relay
+        run: |
+          cargo build --locked -p currents-node
+          version=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "iroh-relay") | .version')
+          cargo install iroh-relay --version "$version" --features server --locked --root "$RUNNER_TEMP/relay"
+      - name: What is published now, for comparison
+        if: github.event_name == 'workflow_dispatch'
+        run: sudo python3 tests/sandbox.py --bin target/debug/currents-node --relay "$RUNNER_TEMP/relay/bin/iroh-relay" --before
+      - name: Clean up after it
+        if: github.event_name == 'workflow_dispatch'
+        run: for n in sandbox moss; do sudo ip netns delete "$n"; done
+      - name: This branch
+        run: sudo python3 tests/sandbox.py --bin target/debug/currents-node --relay "$RUNNER_TEMP/relay/bin/iroh-relay"

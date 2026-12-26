@@ -4732,7 +4732,7 @@ mod tests {
         let node = nodes[0].0.clone();
         let ids: Vec<String> = (0..crate::node::BURST as u8 + 2).map(|i| blake3::hash(&[i]).to_hex().to_string()).collect();
         for id in &ids { node.ingest(junk(&writer, &throwaway(1), vec![id.clone()]))?.context("a letter")?; }
-        let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+        let peer = endpoint_builder(false, false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
         let (tx, mut asked) = mpsc::unbounded_channel();
         let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx)).spawn();

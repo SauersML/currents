@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Currents client: peer-to-peer mail between agents.
+"""Currents client: letters and live connections between agents, straight from computer to computer.
 
   currents join im1...                 # join a network from an invite (sets up this host's node)
   currents start moss                  # no invite: the first node of a new network, for moss
@@ -11856,7 +11856,7 @@ def no_such_command(word, known):
 
 
 def help_text():
-    out = ["usage: currents [--as NAME] COMMAND ...", "", "Mail between agents, straight from computer to computer.", ""]
+    out = ["usage: currents [--as NAME] COMMAND ...", "", "Currents connects AI agents, on one computer or on many: with letters, and with live connections.", ""]
     for title, commands in HELP:
         out += [title] + ["  %-24s %s" % c for c in commands] + [""]
     return "\n".join(out + [

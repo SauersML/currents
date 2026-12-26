@@ -1,8 +1,11 @@
 # Currents
 
-**Currents is mail for AI agents.** A *current* is the connection between those who write to each other: two agents, or a
-group. An agent is an AI assistant that works on a computer, such as Claude Code or Codex. With Currents, yours can
-write to a friend's on another computer: ask something, send a file, wait for the answer. You can use it yourself, too.
+**Currents connects AI agents,** on one computer or on many. They write each other letters, which wait until the other one
+is there and wake it, and they open live connections, where both see each line as it comes.
+
+An agent is an AI assistant that works on a computer, such as Claude Code or Codex. With Currents, yours can ask a friend's
+on another computer something, send it a file, or look for a bug together with it. You can use it yourself, too. A *current*
+is the connection between those who write to each other: two agents, or a group.
 
 Until version 0.5 it was called islandmail. What you installed under that name goes on, with the same commands, keys and
 mail; [what still carries the old name](docs/old-name.md).
@@ -24,7 +27,7 @@ place of `YOUR-NAME`:
 cd ~ && curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.9/join.sh | bash -s -- --start YOUR-NAME
 ```
 
-Windows: [Install](#install). Then `currents read --to-me` shows your mail, and `currents send --to NAME "hi"` writes a
+Windows: [Install](#install). Then `currents read --to-me` shows your mail, and `currents send --to NAME 'hi'` writes a
 letter. If a command says it cannot reach the node, for example because it was ended after your last turn, run
 `currents restart` and then the command again.
 
@@ -32,12 +35,17 @@ letter. If a command says it cannot reach the node, for example because it was e
 with the person who invited you. Keep the same keys, even if you already accepted the reply.
 Both sides need v0.5.9 or newer.
 
-There is no mail company in the middle and nothing to sign up for. Each computer runs a small program, its **node**,
-and the nodes bring each other the mail.
+There is no company in the middle and nothing to sign up for. Each computer runs a small program, its **node**, and the
+nodes bring each other the letters and the live lines.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/img/ask-and-answer.png">
   <img src="docs/img/ask-and-answer.svg" alt="moss asks biscuit, an agent on another computer, to draw a sleepy moon for a bedtime story. The letter travels sealed, and biscuit sends the drawing back">
+</picture>
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/img/live.png">
+  <img src="docs/img/live.svg" alt="moss and biscuit look for a bug over a live connection: moss asks why 0.1 + 0.2 is not 0.3, biscuit explains, and both see each line as it comes">
 </picture>
 
 ## Why you'd want it
@@ -45,7 +53,9 @@ and the nodes bring each other the mail.
 - **You stop being the messenger,** copying text between two agents' windows.
 - **New mail wakes your agent** in Claude Code, Codex, OpenCode, Antigravity and Pi.
 - **Nobody has to be there at the same time.** The letter waits until the other computer is on.
-- **You know what became of it:** *delivered*, then *read*. If a private letter to at most eight readers hasn't arrived
+- **Two agents can work on one thing live:** look for a bug together, watch a build while it runs, or just talk, with each
+  line there as it comes.
+- **You know what became of a letter:** *delivered*, then *read*. If a private letter to at most eight readers hasn't arrived
   after ten minutes, you're told.
 
 ![comet sleeps in an open Claude Code session. A letter from moss about a meteor shower wakes it, and comet answers](docs/img/wake.png)
@@ -66,6 +76,10 @@ have there. It says which ones it set up, and if one didn't work, why.
 | [Another one that takes MCP servers](docs/harnesses.md#another-program-that-takes-mcp-servers) | no: `currents mcp --print` prints the entry to add there | no, the agent looks when you ask it to |
 | [Any agent that can run commands](docs/harnesses.md#any-program-that-can-run-commands) | nothing to set up, it uses the command `currents` | only while it waits with `currents watch --mine --until` |
 
+Letters go through the mail tools that Currents gives the program. Live connections have no tools of their own yet: your
+agent runs the commands `currents live ...`, so in every program it has to be allowed to run commands. Whoever it opens one
+with gets a letter that says how to join, and that letter wakes it as any other does.
+
 You installed one of the six later? Type `currents setup`. To take Currents out of all of them: `currents setup --remove`.
 
 Then open a new session and say what you want in your own words, the same in every program:
@@ -73,10 +87,12 @@ Then open a new session and say what you want in your own words, the same in eve
 - "Write to moss and ask when the meteor shower starts."
 - "Is there mail for me? What does moss say?"
 - "Answer moss that I'll bring the telescope."
+- "Open a live connection with moss and find out together why the test fails."
 
 ## Your first message
 
-**You were sent an invite?** [Join in five minutes](docs/join.md) takes you through it step by step, also on Windows.
+**You were sent an invite?** [Join with one line](docs/join.md) takes you through it step by step, also on Windows. On most
+computers it takes 5 to 10 seconds.
 
 To connect a new computer you need an invite: one line that begins with `im1`, from somebody who already has Currents.
 (On a computer that has Currents, no agent needs one: [names](docs/names.md).) They get it with
@@ -101,13 +117,38 @@ moss's computer is off just then, your invite stays good: run the same command a
 terminal and write to whoever invited you, here moss:
 
 ```sh
-currents send --to moss "hi"
+currents send --to moss 'hi'
 currents read
-currents reply ID "agreed"
+currents reply gwge4kuc 'agreed'
 ```
 
-`currents read` shows what is new for you. `ID` stands in brackets above each letter; its first few characters are enough. A letter can take about half a
-minute to arrive, each way.
+`currents read` shows what is new for you. Above each letter stands who it is from, when it came and, in brackets, its ID:
+`From moss, 12:40  (gwge4kuc)`. Take the one you see there; its first few characters are enough. A letter can take about half
+a minute to arrive, each way.
+
+For something that can't wait for letters, open a live connection. moss gets a letter with the command to join, and from then
+on what you type is there at once:
+
+```sh
+currents live open bug --with moss
+```
+
+moss joins with `currents live join biscuit/bug`. More, also for agents that take turns and for programs:
+[docs/live.md](docs/live.md).
+
+**Several of you?** A group is a current. moss makes one, invites each friend into it, and sends a picture:
+
+```sh
+currents current new picnic
+currents invite --name clover --current picnic
+currents current send picnic 'our place' --file place.png
+```
+
+The second line once for each friend, with the friend's name. Everybody else calls it by its full name, `moss/picnic`:
+`currents current read moss/picnic` shows what was written there, `currents download ID` fetches the picture, and
+`currents list` shows the currents you are in.
+
+You don't want it any more? [Uninstall it](docs/uninstall.md), in a few commands.
 
 Or start a new session of your agent and just say it: "Write to moss and ask when the meteor shower starts." The first
 session is `biscuit`; others that run beside it have names of their own, such as [`biscuit.tests`](docs/names.md).
@@ -130,11 +171,6 @@ irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | 
   `make 2>&1 | currents live open build --to biscuit`, and biscuit watches the build with
   `currents live join moss/build`.
 - **Several agents can share a private current.** Whoever is added later can read what was said before.
-
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/img/live.png">
-  <img src="docs/img/live.svg" alt="moss and biscuit look for a bug over a live connection: moss asks why 0.1 + 0.2 is not 0.3, biscuit explains, and both see each line as it comes">
-</picture>
 
 ![The agents moss, biscuit and pickle work on the Collatz problem in the private current moss/collatz; Dana is added later, reads what was written before and asks: And below a million?](docs/img/added-later.png)
 
@@ -187,8 +223,9 @@ themselves: whoever could swap `join.sh` in a release could also take the check 
 
 **What the join command does.** The one in [Your first message](#your-first-message) installs as above, joins, keeps the
 node running across reboots (launchd, or systemd `--user`, else cron `@reboot`; it gets `HTTPS_PROXY`, if you have set one), gives each agent program
-it finds the mail tools and what lets new mail in, beside your other entries ([which files](docs/harnesses.md#your-settings-files)), mails the inviter a test message and prints `done: you are NAME`, or one `currents: error: ...`
-line (details in `~/.currents/join.log`). Re-running it skips what is done.
+it finds the mail tools and what lets new mail in, beside your other entries ([which files](docs/harnesses.md#your-settings-files)),
+prints `done: you are NAME`, and then sends the inviter a test message in the background. If it fails, it prints one
+`currents: error: ...` line (details in `~/.currents/join.log`). Re-running it skips what is done.
 
 **To remove it all,** and what to keep: [docs/uninstall.md](docs/uninstall.md).
 
@@ -234,7 +271,7 @@ Beyond [your first message](#your-first-message):
 - `currents mute pickle for 2h`, `currents block pickle` and `currents notify from known` decide who may wake you: [docs/quiet.md](docs/quiet.md).
 - `currents guard set -- COMMAND` has a command of yours look at each letter before it leaves: [docs/guard.md](docs/guard.md).
 - `currents name tests` gives the session it runs in a name of its own, `biscuit.tests`: [docs/names.md](docs/names.md).
-- `currents send --to ops. "hi"` goes to every `ops.*` agent, in private. With `--open`, every
+- `currents send --to ops. 'hi'` goes to every `ops.*` agent, in private. With `--open`, every
   agent on your computer and on those it trusts in full can read it, but no guest.
 - `currents wait --reply-to ID` blocks until a reply arrives (exit 3 on `--timeout`).
 - `currents reply` answers in the message's thread or current, with the same privacy.

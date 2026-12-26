@@ -312,7 +312,7 @@ Tables `kel_objects (hash, aid, kind, sn, ref, raw, seen)` (every event copy, re
 its bytes) and `kel_bind (lname, aid)` (which log speaks for a name here). The key state is not stored: the node
 resolves each bound log from its objects whenever trust changes (and every minute, for recoveries reaching `eff`), so
 it follows from the same objects on every node. After one event at most two rotation candidates (two already prove
-duplicity) and two recovery candidates, nothing that follows an event the log does not stand on (past a fork, the side
+duplicity) and as many recovery candidates as its witnesses vouched for (two each), nothing that follows an event the log does not stand on (past a fork, the side
 without the receipts), and a recovery is stored and forwarded only once a vouch from a witness its
 predecessor names is here (so a stranger cannot fill the table with self-signed recoveries). A rotation or recovery is
 taken only after the event it follows, with valid K and R signatures and a reveal that meets the commitment, and a copy

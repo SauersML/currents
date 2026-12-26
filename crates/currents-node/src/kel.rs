@@ -18,7 +18,8 @@ use crate::store::Store;
 
 /// Objects kept per log (events with their copies, receipts, vouches and kills).
 pub const MAX_OBJECTS_PER_AID: i64 = if cfg!(test) { 24 } else { 1024 };
-/// Distinct rotation (or recovery) events kept after one event: two already prove a fork.
+/// Distinct rotations kept after one event: two already prove a fork. Also the events that one witness signs at one sn for
+/// one kind, so the recoveries kept there are at most two for each witness.
 const MAX_CANDIDATES: usize = 2;
 /// Most objects (and bytes) one sync answer carries.
 pub const SYNC_PAGE: usize = 512;
@@ -441,8 +442,8 @@ impl Node {
     }
 
     /// A rotation or recovery is kept when its log is accepted here and it follows an event held here, with valid
-    /// K (and R) signatures, a reveal that meets the commitment it answers, at most two candidates per kind after one
-    /// event, and, for a recovery, a valid vouch from a witness its predecessor names (so strangers cannot fill the
+    /// K (and R) signatures, a reveal that meets the commitment it answers, at most two rotations after one event, and, for a
+    /// recovery, a valid vouch from a witness its predecessor names (so strangers cannot fill the
     /// table). Nothing is kept that follows the losing side of a fork (nor can whoever holds a spent rotation key).
     fn check_event(&self, e: &Event, log: &kel::Log) -> Result<()> {
         let prev = log.events.get(&e.prev).map(|c| &c[0]).ok_or_else(|| anyhow!("its previous event is not here yet"))?;
@@ -464,8 +465,9 @@ impl Node {
         if log.events.contains_key(&e.digest()) {
             return Ok(()); // a copy, for the signatures it adds
         }
+        // Not so for recoveries: each has a vouch, and a witness has two, so none takes the place of another's.
         let beside = log.events.values().map(|c| &c[0]).filter(|h| h.prev == e.prev && h.kind() == e.kind()).count();
-        ensure!(beside < MAX_CANDIDATES, "already two candidates after its previous event");
+        ensure!(beside < MAX_CANDIDATES || e.kind() == kel::KIND_RECOVERY, "already two candidates after its previous event");
         // The log as far as it stands, or would past a fork with one receipted side: `e` follows it, or what waits
         // there.
         let s = log.resolve(&e.aid, currents_core::now_millis().max(0) as u64)?;
@@ -1490,5 +1492,38 @@ mod tests {
         assert!(node.take_kel(&next.encode(), true).unwrap());
         assert_eq!((count(), node.kel_view().of("a.alice").unwrap().sn), (3, 2));
         assert_eq!(node.kel_view().of("a.alice").unwrap().eras[0].until.map(|(_, how)| how), Some(Ended::CosignedRotation));
+    }
+
+    /// One witness that vouches for recoveries of its own keeps nobody else's out.
+    #[test]
+    fn a_recovery_has_room_beside_those_that_another_witness_made_up() {
+        let (node, alice, node_b, _list, _rx) = setup();
+        let others: Vec<Seed> = (0..3).map(|_| Seed::generate()).collect();
+        let w = Witnesses::new([node.seed.public(), node_b.public()].into_iter().chain(others.iter().map(|s| s.public())).collect()).unwrap();
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), w.clone());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let recovery = |key: &Seed| {
+            let ts = now();
+            let mut e = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts,
+                                payload: Payload::Recovery { key: KeyPair::ed25519(key.clone()).spec(), next: [1; 32], witnesses: w.clone(),
+                                                             eff: ts + kel::RECOVERY_WAIT_MS }, sigs: vec![] };
+            e.sign(ROLE_KEY, &KeyPair::ed25519(key.clone()));
+            e
+        };
+        for _ in 0..2 {
+            let made_up = recovery(&Seed::generate());
+            node.take_kel(&Receipt::sign(&node_b, kel::VOUCH, &made_up, now()).encode(), true).unwrap();
+            assert!(node.take_kel(&made_up.encode(), true).unwrap());
+        }
+        let third = recovery(&Seed::generate());
+        assert!(node.take_kel(&Receipt::sign(&node_b, kel::VOUCH, &third, now()).encode(), true).is_err(), "two of each witness");
+        assert!(node.take_kel(&third.encode(), true).is_err(), "and none without a vouch");
+        let k2 = Seed::generate();
+        let real = recovery(&k2);
+        node.kel_vouch(&real.encode()).unwrap();
+        for s in &others { node.take_kel(&Receipt::sign(s, kel::VOUCH, &real, now()).encode(), true).unwrap(); }
+        let Payload::Recovery { eff, .. } = real.payload else { unreachable!() };
+        let s = node.store.kel_log(&icp.aid).unwrap().resolve(&icp.aid, eff).unwrap();
+        assert_eq!((s.sn, s.status, s.key.id()), (1, Status::Live, k2.public()));
     }
 }

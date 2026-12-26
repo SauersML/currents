@@ -324,6 +324,8 @@ pub struct Node {
     pub blocks: watch::Sender<u64>,
     /// Changes when one of them has something to tell its agent's host sooner than before.
     pub live_news: watch::Sender<u64>,
+    /// Room for each agent's tool calls that take a while (`mcpl::AT_WORK`), over all its connections.
+    pub at_work: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     /// The mail an agent's host last left unanswered, by the agent's key, and how many times (`mcpl::patience`).
     pub unanswered: Mutex<HashMap<String, (i64, u32)>>,
     /// What the guards of agents here are busy with (leaving.rs).
@@ -472,6 +474,7 @@ impl Node {
             live: Mutex::default(),
             blocks: watch::channel(0).0,
             live_news: watch::channel(0).0,
+            at_work: Mutex::default(),
             unanswered: Mutex::default(),
             guard_asked: Default::default(),
             rates: Mutex::new(HashMap::new()),

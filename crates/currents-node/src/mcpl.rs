@@ -383,6 +383,8 @@ struct Conn {
 /// At most one read of the list of currents per connection in this long from new rows; the ones in between are folded
 /// into one at the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
+/// Tool calls that take a while (they ask other nodes, or a guard) an agent may have going at once.
+const AT_WORK: usize = 32;
 
 /// How long the backlog waits for the host to accept channels/register before it goes on without the currents. Long: a
 /// host that is starting may answer only once it has tried all its servers, at 30 s for each that is down.
@@ -774,9 +776,21 @@ impl Conn {
                 let answer = match self.call_tool(&name, &args) {
                     live::tools::Call::Now(r) => r,
                     live::tools::Call::Later(work) => {
-                        let (id, later) = (id.clone().unwrap_or_default(), self.later.clone());
-                        tokio::spawn(async move { later.send(tool_answer(id, work.await)) });
-                        return;
+                        // It goes on when the host leaves, as what a host sent before it closed is carried out. So the
+                        // room is the agent's: a new connection has no more of it.
+                        let room = self.node.at_work.lock().unwrap().entry(self.who.sub.clone())
+                            .or_insert_with(|| Arc::new(Semaphore::new(AT_WORK))).clone();
+                        match room.try_acquire_owned() {
+                            Ok(room) => {
+                                let (id, later) = (id.clone().unwrap_or_default(), self.later.clone());
+                                tokio::spawn(async move {
+                                    let _room = room;
+                                    later.send(tool_answer(id, work.await))
+                                });
+                                return;
+                            }
+                            Err(_) => Err(ApiError::new(429, format!("{AT_WORK} calls of yours are still at work; try again when one has answered"))),
+                        }
                     }
                 };
                 if let Some(id) = id { self.send(tool_answer(id, answer)); }
@@ -1487,6 +1501,37 @@ mod tests {
         assert!(c.refresh && c.registering.is_none(), "no scan of the currents yet");
         c.after_grant();
         assert!(c.registering.is_some(), "the channels are registered after the reply");
+    }
+
+    /// Calls that take a while have a limit for each agent, over all its connections, those that are gone too. One that
+    /// finds no room is told so, and there is room again when the others have answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_that_take_a_while_have_a_limit_for_each_agent() {
+        let (node, who, mut c) = registered_conn();
+        let (later, mut done) = mpsc::unbounded_channel();
+        let busy: Vec<_> = block_in_place(|| (0..crate::store::READERS).map(|_| node.store.read()).collect());
+        let ask = |c: &mut Conn, n: usize| {
+            for id in 0..n {
+                c.frame(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "people", "arguments": {} } }).to_string());
+            }
+            sent(c)
+        };
+        c.later = later.clone();
+        let first = ask(&mut c, 20);
+        drop(c);
+        let mut c = conn(node.clone(), who);
+        c.later = later;
+        let second = ask(&mut c, 20);
+        drop(busy); // before the assertions, or a failure would wait for the calls for good
+        assert_eq!((first.len(), second.len()), (0, 8), "{second:?}");
+        assert!(second.iter().all(|m| m["result"]["isError"] == true && m.to_string().contains("still at work")), "{second:?}");
+        for _ in 0..32 { tokio::time::timeout(Duration::from_secs(20), done.recv()).await.unwrap().unwrap(); }
+        for _ in 0..100 { // an answer is there a moment before its room
+            if c.node.at_work.lock().unwrap().values().all(|r| r.available_permits() == 32) { break }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ask(&mut c, 1).is_empty(), "there is room again");
+        assert!(tokio::time::timeout(Duration::from_secs(20), done.recv()).await.unwrap().is_some());
     }
 
     /// A host connected to `run`, byte by byte. The server ends with the second.

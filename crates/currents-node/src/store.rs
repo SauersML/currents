@@ -455,6 +455,8 @@ pub struct Query {
     pub by: Option<String>,
     /// Letters and posts that have each of these words (`small`): `search`.
     pub words: Vec<String>,
+    /// Of the letters up to an id only these may have the words (`words::Marks::may_have`).
+    pub among: Option<(Vec<i64>, i64)>,
     /// Letters and posts that ask something (`questions::asking`).
     pub asks: bool,
 }
@@ -665,6 +667,9 @@ pub struct Store {
     kept_steps: Mutex<Kept<std::sync::Arc<Vec<Step>>>>,
     kept_rows: Mutex<Kept<std::sync::Arc<Vec<serde_json::Value>>>>,
     kept_firsts: Mutex<Kept<std::sync::Arc<HashMap<String, i64>>>>,
+    /// Which letters a search has to read (`words`), and the rows changed since that was worked out.
+    marks: Mutex<crate::words::Marks>,
+    marks_changed: crate::words::Changed,
     /// How often a key grant undid a drop (`put_grant`).
     undropped: std::sync::atomic::AtomicU64,
     /// How often a key record of another node or identity was stored or replaced.
@@ -1160,13 +1165,14 @@ impl Store {
         let mut wal = full.into_os_string();
         wal.push("-wal");
         let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), changed: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
-                                kept_firsts: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock,
+                                kept_firsts: Default::default(), marks: Default::default(), marks_changed: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock,
                                 #[cfg(test)] counts: Box::leak(Box::default()) };
         #[cfg(test)]
         {
             let readers = store.readers.get_mut().unwrap();
             for db in readers.free.iter().chain([&*store.db.get_mut().unwrap(), &*store.trust.get_mut().unwrap()]) { store.counts.watch(db); }
         }
+        crate::words::watch(store.db.get_mut().unwrap(), &store.marks_changed)?;
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -1565,7 +1571,24 @@ impl Store {
         in_lane(Lane::Background, || self.search_pages(q, viewer))
     }
 
+    /// Works out which letters have which words, as far as that isn't known yet: at the first time of all of them.
+    pub fn note_words(&self) -> Result<std::sync::MutexGuard<'_, crate::words::Marks>> {
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        let known = {
+            // With the writer in hand every change noted so far is in the store, or was taken back.
+            let _writer = self.db.lock().unwrap();
+            self.marks_changed.lock().unwrap_or_else(|e| e.into_inner()).replace(Default::default())
+        };
+        let changed = known.unwrap_or_default();
+        if let Err(e) = marks.catch_up(&self.read(), changed) {
+            *marks = Default::default(); // from the start, the next time
+            return Err(e);
+        }
+        Ok(marks)
+    }
+
     fn search_pages(&self, q: &Query, viewer: &Caller) -> Result<(Vec<Row>, bool)> {
+        let q = &Query { among: if q.words.is_empty() { None } else { self.note_words()?.may_have(&q.words) }, ..q.clone() };
         let want = q.latest.unwrap_or(PAGE).clamp(1, PAGE - 1) as usize;
         let (mut found, mut before): (Vec<Row>, _) = (Vec::new(), q.before);
         loop {
@@ -1615,10 +1638,16 @@ impl Store {
         // newest first (or after a cursor) until enough are visible. One key: that table's index, read as far as
         // needed.
         let after = q.after.unwrap_or(i64::MIN);
+        let mut among = q.among.as_ref();
         if let Some([key]) = keys.as_deref() {
             from = "(SELECT id AS mine FROM row_keys WHERE key = ? AND id > ? AND id <= ?) CROSS JOIN messages ON id = mine";
             order = "mine";
             args.extend([Value::Text(key.clone()), Value::Integer(after), Value::Integer(upto)]);
+            if let Some((ids, known)) = among.take() {
+                from = "(SELECT id AS mine FROM row_keys WHERE key = ? AND id > ? AND id <= ?
+                         AND (id > ? OR id IN (SELECT value FROM json_each(?)))) CROSS JOIN messages ON id = mine";
+                args.extend([Value::Integer(*known), Value::Text(serde_json::to_string(ids)?)]);
+            }
         }
         args.extend([name, Value::Text(viewer.key.clone()), Value::Text(viewer.key.clone())]);
         // Several keys (a key event log's earlier ones): their rows, each once.
@@ -1662,6 +1691,10 @@ impl Store {
             args.push(Value::Text(name.clone()));
         }
         if !q.words.is_empty() {
+            if let Some((ids, known)) = among {
+                wh.push("(messages.id > ? OR messages.id IN (SELECT value FROM json_each(?)))".into());
+                args.extend([Value::Integer(*known), Value::Text(serde_json::to_string(ids)?)]);
+            }
             wh.push("kind != 'event' AND has_words(text, ?)".into());
             args.push(Value::Text(q.words.join(" ")));
         }
@@ -4419,6 +4452,53 @@ mod tests {
             }
         }
         assert!(has_words("The HARBOUR model", "model harb"));
+    }
+
+    /// A search finds what reading every letter finds, also after letters changed, came and went, and one for a word that is
+    /// nowhere reads next to nothing.
+    #[test]
+    fn a_search_reads_only_letters_that_may_have_the_words() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        let put = |id: &str, text: Option<&str>, key: &str| put_row(&s, id, "2026-12-01T10:00:00.000Z", "t", "members", "mail", "a.alice", text, None, &[key], None, "n");
+        let some = ["The HARBOUR model", "a zebra", "K\u{212a} Stra\u{df}e \u{130}stanbul", "tea at noon", "no", "\u{39f}\u{394}\u{39f}\u{3a3} x", "naïve Café"];
+        for i in 0..2000 { put(&format!("e{i}"), Some(&format!("{} {i}", some[i % if i < 1000 { some.len() } else { 1 }])), if i % 3 == 0 { "kB" } else { "kA" })?; }
+        put("shut", None, "kA")?;
+        let who = Caller { name: "a.bob".into(), sub: "agent:a.bob".into(), key: "kA".into(), exp_ms: i64::MAX };
+        let same = |words: &str| -> Result<usize> {
+            let words: Vec<String> = words.split(' ').map(small).collect();
+            let q = Query { words, latest: Some(100), ..Default::default() };
+            let found: Vec<i64> = s.search(&q, &who)?.0.iter().map(|r| r.id).collect();
+            let all: Vec<i64> = s.query_unscreened(&q, &who, MAX_TEXT)?.0.iter().map(|r| r.id).collect();
+            assert_eq!(found, all, "{:?}", q.words);
+            Ok(found.len())
+        };
+        let all = |s: &dyn Fn(&str) -> Result<usize>| -> Result<Vec<usize>> {
+            ["harbour", "zebra", "stra\u{df}e", "tea noon", "no", "\u{3bf}\u{3b4}\u{3bf}\u{3c3}", "caf\u{e9}", "model harb", "of", "walrus", "a zebra 8"].iter().map(|w| s(w)).collect()
+        };
+        let first = all(&same)?;
+        assert!(first[0] == 100 && first[1] > 50 && first[9] == 0, "{first:?}");
+        // Changed, opened, new and gone.
+        s.conn().execute("UPDATE messages SET text = 'a walrus' WHERE env_id IN ('e1', 'e4', 'shut')", [])?;
+        put("new", Some("walrus again"), "kA")?;
+        s.conn().execute("DELETE FROM messages WHERE env_id = 'e8'", [])?;
+        assert_eq!(same("walrus")?, 4);
+        assert_eq!(same("zebra")?, first[1] - 2);
+        s.conn().execute("UPDATE messages SET text = NULL WHERE env_id = 'e4'", [])?;
+        assert_eq!(same("walrus")?, 3);
+        // Taken back.
+        { let mut db = s.conn(); let tx = db.transaction()?; tx.execute("UPDATE messages SET text = 'penguin' WHERE env_id = 'e2'", [])?; }
+        assert_eq!((same("penguin")?, same("stra\u{df}e")? > 50), (0, true));
+        let of = |words: &str| Query { words: vec![words.into()], latest: Some(20), ..Default::default() };
+        let (nowhere, r) = s.counts.of(|| s.search(&of("giraffe"), &who));
+        assert!(r?.0.is_empty());
+        let (whole, r) = s.counts.of(|| s.query_unscreened(&of("giraffe"), &who, MAX_TEXT));
+        assert!(r?.0.is_empty());
+        // The rows' numbers are still looked at, in an index; no letter is.
+        assert!(nowhere.steps * 2 < whole.steps, "{nowhere:?}, and all read: {whole:?}");
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
     }
 
     /// Looking for the few letters that this node couldn't open reads none of the others.

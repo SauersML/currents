@@ -958,12 +958,13 @@ impl Node {
         self.seed.public()
     }
 
-    /// Whether this node lets no other node in and has asked none to come: all its agents are on this computer.
+    /// Whether this node lets no other node in and has asked none to come, or not taken that back within the last hour: all its
+    /// agents are on this computer.
     pub fn is_alone(&self) -> Result<bool> {
         let me = self.me();
         if self.members.read().unwrap().node_keys().iter().any(|k| *k != me) { return Ok(false); }
         if self.net_wanted.lock().unwrap().is_some_and(|t| t > std::time::Instant::now()) { return Ok(false); }
-        Ok(!crate::invite::any_open(self)?)
+        Ok(!crate::invite::any_awaited(self)?)
     }
 
     /// Reload only from the local configuration file. Remote input never changes peer trust.
@@ -1803,14 +1804,15 @@ impl Node {
         let (now, out) = (now_millis(), Self::who_goes(meta.event.as_ref(), by));
         let far = ts_from_millis(now + currents_core::envelope::FUTURE_SKEW_MS);
         let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
-        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.iter()
+        let steps = self.store.event_steps(current)?;
+        let (own, mut after): (Vec<_>, Vec<_>) = steps.iter()
             .filter(|r| r.1 >= theirs && (r.1 >= far || out.contains(&norm(&r.2))))
             .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
-            .cloned().partition(|r| out.contains(&norm(&r.2)));
+            .partition(|r| out.contains(&norm(&r.2)));
         // Those of whoever goes count only if named. However many they are, they keep nobody in.
         let room = MAX_AFTER.saturating_sub(after.len());
         after.extend(own.into_iter().take(room));
-        let after: Vec<String> = after.into_iter().map(|r| r.0).collect();
+        let after: Vec<String> = after.into_iter().map(|r| r.0.clone()).collect();
         if after.len() > MAX_AFTER {
             return Err(ApiError::new(409, format!("not done: {} changes of {current} are dated days ahead, from a time when a clock was wrong, and \
                 this one could not be put after them. Make a new current with those who should be in it", after.len())));
@@ -1944,7 +1946,7 @@ impl Node {
             let Some(letter) = self.private_letter_last(who, name)? else { return Ok(()) };
             let id = currents_core::short_id(&letter.env_id);
             return Err(ApiError::new(409, format!(
-                "not sent: \"{name}\" is an open thread that every trusted node and agent can read, and the last letter to you there, {id}, is \
+                "not sent: \"{name}\" is an open thread, which every agent on this computer and on those it trusts in full can read, and the last letter to you there, {id}, is \
                  private. To answer it, answer with replyTo {id} in the channel, or run: currents reply {id} TEXT. If this is for everyone, \
                  say so: \"open\": true with the post (the tool current_send), or currents send --open --to all --thread {name} TEXT")));
         }
@@ -1959,7 +1961,7 @@ impl Node {
         }
         let new = if used { "" } else { ", and you have not written there before" };
         Err(ApiError::new(409, format!(
-            "not sent: \"{name}\" is an open thread that every trusted node and agent can read{new}.{hint} If it is for everyone, say so: \
+            "not sent: \"{name}\" is an open thread, which every agent on this computer and on those it trusts in full can read{new}.{hint} If it is for everyone, say so: \
              \"open\": true with the post, or currents send --open --to all --thread {name} TEXT")))
     }
 
@@ -5474,7 +5476,7 @@ pub(crate) mod tests {
         assert!(e.message.contains("must be private too"), "{}", e.message);
         // Without a letter, or as an answer to a post that all may read, it is a post in the current.
         let e = node.channel_answer(eve, "elm", "to all", None).err().unwrap();
-        assert!(e.message.contains("open thread that every trusted"), "{}", e.message);
+        assert!(e.message.contains("open thread, which every agent on this computer"), "{}", e.message);
         let post = node.current_send(eve, "elm", json!({ "text": "to all", "open": true }), None).unwrap().row;
         assert_eq!(post.mode, "members");
         assert_eq!(node.channel_answer(dana, "elm", "seen", Some(&post.env_id)).unwrap().row.mode, "members");

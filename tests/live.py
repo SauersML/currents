@@ -219,8 +219,9 @@ def main():
                 pass
 
         def gone(p, name):
-            threading.Thread(target=pour, args=(p,), daemon=True).start()
-            time.sleep(3)
+            if p.stdin:
+                threading.Thread(target=pour, args=(p,), daemon=True).start()
+                time.sleep(3)
             p.kill()
             p.wait()
             start = time.time()
@@ -236,6 +237,17 @@ def main():
         x, y = pair("stuck", "--to", "bob")
         check("a program that is gone holds its name no longer, also if the reader had stopped reading", gone(x, "stuck"))
         y.kill()
+
+        # The same before anybody has joined: it has sent more than is kept for then.
+        early = ("import sys, time\nfrom websockets.sync.client import connect\n"
+                 "w = connect(sys.argv[1], additional_headers={'Authorization': 'Bearer ' + sys.argv[2]})\nw.recv(timeout=30)\n"
+                 "for i in range(18): w.send(bytes(60_000))\nprint('sent', flush=True)\ntime.sleep(600)\n")
+        x = subprocess.Popen([sys.executable, "-c", early, "ws://127.0.0.1:%d/api/live/open?name=early&agent=bob&puts=1&gets=1" % net.api["a"],
+                              net.token("a", "alice")], stdout=subprocess.PIPE)
+        procs.append(x)
+        check("a program sends a megabyte before anybody has joined", x.stdout.readline().strip() == b"sent")
+        time.sleep(1)
+        check("a program that is gone holds its name no longer, also if nobody had joined", gone(x, "early"))
 
         # One way, a lot of bytes, both ends through.
         data = os.urandom(20_000_000)

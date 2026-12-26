@@ -883,6 +883,11 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
                 Some(Message::Text(t)) => { early.push(Message::Text(t)); continue }
                 Some(_) => continue,
             },
+            // What it sends is not read any more, so only this shows that it is gone.
+            _ = tokio::time::sleep(STILL_THERE), if bytes >= EARLY => {
+                if program.sink.send(Message::Pong(Bytes::new())).await.is_err() { return }
+                continue
+            }
             _ = seat.end.stop.notified() => (format!("{} closed it before {} joined", seat.end.who.name, seat.end.other), ENDED),
             _ = &mut expired => (TIME_UP.to_string(), OVERDUE),
             _ = &mut alone => (format!("{} did not join within a day", seat.end.other), UNJOINED),

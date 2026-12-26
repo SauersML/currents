@@ -25,7 +25,8 @@ be switched off. Nothing is said of a peer this node has no address or relay for
 
 **Alone, a node has no network.** While its trust file lists no other node, it only listens on 127.0.0.1 for the agents
 of this computer: no UDP port, no relay, no lookup. Making an invite, or joining with one, opens the network in the
-running node. It closes again when the last other node is taken off the trust file, or when the invites run out unused.
+running node. It closes again when the last other node is taken off the trust file, or when the invites run out unused, and an
+hour after the last one was revoked: until then whoever comes with it hears that it was.
 `GET /api/node` has `"this_computer_only": true` as long as no other node is listed.
 
 A node that reaches none of its peers for ten minutes, and has no connection open, closes its network and opens it

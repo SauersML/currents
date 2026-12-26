@@ -106,10 +106,10 @@ def local():
     assert "no other trusted agent" in im.send_note([], "t.nobody") and im.send_note(None, "t.bob") == ""
     print("ok: send confirmations say stored, not delivered")
 
-    # who: an agent that has not sent mail yet shows "never", not the Unix epoch.
-    assert im.who_line({"name": "t.new", "sub": "agent:t.new", "last_active": "1970-01-01T00:00:00.000Z"}).endswith("last active never")
+    # who: of an agent without a sign of life nothing is said, neither the Unix epoch nor "never": it may have written privately.
+    assert im.who_line({"name": "t.new", "sub": "agent:t.new", "last_active": "1970-01-01T00:00:00.000Z"}).split() == ["t.new", "agent:t.new"]
     assert im.who_line({"name": "t.old", "sub": "agent:t.old", "last_active": "2026-11-25T10:20:30.000Z"}).endswith("last active 2026-11-25T10:20Z")
-    print("ok: who shows never for agents with no mail yet")
+    print("ok: who says nothing of agents it knows no sign of life of")
 
     # The node proves it holds its key before anything is sent: a server that only claims the key (a replayed proof, a
     # bad signature or none) is refused, and so is a server with another key at a URL this client knows or has pinned.

@@ -2648,8 +2648,8 @@ def reads_none(x):
     ts, mid, delivered = x["unread"][0]
     if ts[:19] > time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - STALE)):
         return ""
-    return "has read none of your letters since %sZ (%d unread, the first is %s%s)" % (
-        _name(ts[:10]) + " " + _name(ts[11:16]), len(x["unread"]), _name(mid), "" if delivered else ", not yet on its computer")
+    return "has read none of your letters since %s (%d unread, the first is %s%s)" % (
+        clock(ts) if for_a_person() else "%s %sZ" % (_name(ts[:10]), _name(ts[11:16])), len(x["unread"]), _name(mid), "" if delivered else ", not yet on its computer")
 
 
 def not_woken(name, book):
@@ -5527,12 +5527,11 @@ def cmd_people(a):
 
 
 def who_line(n):
-    # The node reports the Unix epoch for an agent that has sent nothing open yet. Private mail doesn't count, or everybody here
-    # could see when somebody writes (node.rs who_does_not_time_private_mail): for a person "never" would be wrong.
-    la = n["last_active"]
-    if for_a_person():
-        return ("%-28s %s" % (_name(n["name"]), "" if la == "1970-01-01T00:00:00.000Z" else "last open letter " + clock(la))).rstrip()
-    return "%-28s %-36s last active %s" % (_name(n["name"]), _name(n["sub"]), "never" if la == "1970-01-01T00:00:00.000Z" else _name(la[:16]) + "Z")
+    # A node that has seen no sign of life says the Unix epoch. Then nothing is said, for "never" would be wrong: private mail doesn't
+    # count, or everybody here could see when somebody writes (node.rs who_does_not_time_private_mail).
+    la, person = n["last_active"], for_a_person()
+    return (("%-28s " % _name(n["name"])) + ("" if person else "%-36s " % _name(n["sub"])) + (
+        "" if la.startswith("1970-01-01T") else "last active " + (clock(la) if person else _name(la[:16]) + "Z"))).rstrip()
 
 
 def cmd_search(a):

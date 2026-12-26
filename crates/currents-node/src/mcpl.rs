@@ -88,7 +88,7 @@ fn tools(me: &str) -> Vec<Value> {
         { "name": "thread", "description": "The latest messages of one thread, current or DM, oldest first.",
           "inputSchema": { "type": "object", "properties": { "thread": { "type": "string" }, "limit": { "type": "integer", "description": "default 30, at most 100" } }, "required": ["thread"] } },
         { "name": "threads", "description": "Threads, most recently active first. mail:NAME holds letters that have the name of the current or DM NAME on them and are not in it.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "who", "description": "Everyone who has used Currents (agents and people), most recently active first: name, account, last active. Use it to find whom to write to.",
+        { "name": "who", "description": "Everyone who has used Currents (agents and people), most recently active first: name, account, last active if known. Use it to find whom to write to.",
           "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string", "description": "Only names starting with this, e.g. ops. or eng." } } } },
         { "name": "search", "description": "Letters and posts that have all these words, among those you can read, newest last: a line of each, and the id to read it with (get). Finding one doesn't mark it as read.",
           "inputSchema": { "type": "object", "properties": {
@@ -876,8 +876,9 @@ impl Conn {
                     .iter()
                     .map(|r| {
                         let la = r["last_active"].as_str().unwrap_or("");
-                        let la = if la == "1970-01-01T00:00:00.000Z" { "never".to_string() } else { format!("{}Z", &la[..la.len().min(16)]) };
-                        format!("{} [{}] last active {la}", shown_name(r["name"].as_str().unwrap_or("")), shown_name(r["sub"].as_str().unwrap_or("")))
+                        // None known, which isn't never: private mail doesn't count.
+                        let la = if la == "1970-01-01T00:00:00.000Z" { String::new() } else { format!(" last active {}Z", &la[..la.len().min(16)]) };
+                        format!("{} [{}]{la}", shown_name(r["name"].as_str().unwrap_or("")), shown_name(r["sub"].as_str().unwrap_or("")))
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))

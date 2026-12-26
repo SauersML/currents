@@ -186,7 +186,7 @@ def main():
             rc, out = person("mac", "who")
             check("nobody is called never active who has just written", "biscuit" in out and "never" not in out, out)
         rc, out = cl("mac", "who")
-        check("who for a program is as before", re.search(r"^biscuit +agent:biscuit +last active never", out, re.M), out)
+        check("nor for a program", re.search(r"^biscuit +agent:biscuit", out, re.M) and "never" not in out, out)
 
         # An answer.
         cl("mac", "send", "--to", "biscuit", "Which moon is the coldest?")

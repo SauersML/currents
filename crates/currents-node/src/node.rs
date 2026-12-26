@@ -1319,7 +1319,7 @@ impl Node {
             (None, None) => format!(
                 "not sent: \"{thread}\" is a name for a current, and you are in no current of that name on this host. {instead}"),
             (None, Some(s)) if !s.private() => format!(
-                "not sent: \"{thread}\" is an open current, which everybody whose node trusts yours can read. To post there: \
+                "not sent: \"{thread}\" is an open current, which every agent on this computer and on those it trusts in full can read. To post there: \
                  currents current send --open {thread} TEXT (the tool current_send with \"open\": true)"),
             (None, Some(_)) => format!(
                 "not sent: everybody in the private current \"{thread}\", and nobody else, reads what is posted there. To post there: \
@@ -1396,11 +1396,13 @@ impl Node {
         if keys.is_none() && crate::reactions::is_one(&meta) {
             return Err(ApiError::new(400, "a reaction is made with POST /api/reactions"));
         }
+        let mut answered = None;
         // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
         if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
             if orig.mode == "private" && mode != Mode::Private {
                 return Err(ApiError::new(400, "a reply to private mail must be private too"));
             }
+            answered = Some(norm(&orig.sender));
         }
         if mode == Mode::Members && meta.event.is_none() && meta.grant.is_empty() && body["open"] != true {
             if let Some(current) = &meta.current {
@@ -1470,6 +1472,20 @@ impl Node {
             giveback();
             Err(e)
         };
+        // An open letter isn't sealed to guests, save to those in its current. One to or for a guest would be lost without a word.
+        if mode == Mode::Members && meta.event.is_none() {
+            let without = Self::no_open_mail(&members, &agents);
+            let mut lost: Vec<&str> = agents.iter().filter(|a| without.contains(&norm(&a.name)) && !recipients.contains(&a.key))
+                .filter(|a| answered.as_deref() == Some(norm(&a.name).as_str()) || currents_core::addr::items(&to).any(|n| n == norm(&a.name)))
+                .map(|a| a.name.as_str()).collect();
+            lost.sort();
+            lost.dedup();
+            if !lost.is_empty() {
+                return refuse(ApiError::new(400, format!(
+                    "not sent: an open letter doesn't go to a computer that joined with an invite, so {} would never get it. A private one \
+                     arrives: send it without --open (mode private), or answer with currents reply ID --dm TEXT", lost.join(", "))));
+            }
+        }
         // What was looked at is what is sealed below, to the same keys.
         let mut leaves = Vec::new();
         if !own && self.guarded(&who.name) {
@@ -1501,7 +1517,7 @@ impl Node {
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
                 // Often sent again because no answer came.
                 let no_way = self.without_way(&row, &agents);
-                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub), row, repeated: true, sealed: None, waits: vec![], no_way }));
+                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub, mode), row, repeated: true, sealed: None, waits: vec![], no_way }));
             }
         }
         let mut hybrid = true;
@@ -1584,8 +1600,9 @@ impl Node {
         let out = matches!(meta.event, Some(currents_core::current::Event::Remove { .. } | currents_core::current::Event::Leave {}));
         let t = if out { now } else {
             let mut last = self.last_written.lock().unwrap();
-            // What a clock that was ahead left here counts no further than a hold can reach.
-            *last = (now + hold_ms).max((*last).min(now + MAX_SEND_DELAY_S as i64 * 1000));
+            // What a clock that was ahead left here counts no further than a hold can reach. A millisecond after the last
+            // one, not the same: letters of one time stand in the order of their hashes, not in that of their writing.
+            *last = (now + hold_ms).max((*last + 1).min(now + MAX_SEND_DELAY_S as i64 * 1000));
             *last
         };
         let hold_ms = t - now;
@@ -1661,7 +1678,7 @@ impl Node {
                 // Not here at all: the sender was revoked, and the roster learns of it at the end of a refresh.
                 let row = self.store.by_agent_sig(sig)?.ok_or_else(|| ApiError::new(401, "session expired or membership changed"))?;
                 if !self.store.visible(&row, who) { return Err(ApiError::new(409, "signed message already stored")); }
-                let reaches = self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub);
+                let reaches = self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub, mode);
                 return Ok(Some(Posted { row, reaches, repeated: true, sealed: None, waits: vec![], no_way: vec![] }));
             }
         };
@@ -1690,9 +1707,9 @@ impl Node {
             });
         }
         let reaches = match &meta.current {
-            Some(_) if !to.starts_with("room:") => self.reaches(&to, &who.sub),
+            Some(_) if !to.starts_with("room:") => self.reaches(&to, &who.sub, mode),
             Some(current) => self.current_reaches(current, who),
-            None => self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub),
+            None => self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub, mode),
         };
         let waits = if bookkeeping { vec![] } else { self.waits_for(&row, &agents) };
         let no_way = if bookkeeping { vec![] } else { self.without_way(&row, &agents) };
@@ -1791,7 +1808,7 @@ impl Node {
             if currents_core::addr::same(maker, &who.name) || self.store.wrote_openly(name, &who.sub)? { return Ok(()); }
             let name = safe_current(name);
             return Err(ApiError::new(409, format!(
-                "not sent: {name} is an open current. Everybody whose node trusts yours can read it, not only those in it, and you have not \
+                "not sent: {name} is an open current. Every agent on this computer and on those it trusts in full can read it, not only those in it, and you have not \
                  written there before. If it is for everyone, say so: \"open\": true with the post (the tools reply and \
                  current_send), or currents current send --open {name} TEXT, or currents reply --open ID TEXT. If your program doesn't know that, it is older than this node: update Currents")));
         }
@@ -3118,16 +3135,19 @@ impl Node {
             .collect())
     }
 
-    pub fn reaches(&self, to: &str, sender_sub: &str) -> Vec<String> {
-        // Agents only scoped nodes are home to get mail named to them, never mail to all or to a prefix.
+    /// The agents of `agents` that live on scoped nodes only (guests and contacts): open mail isn't sealed to them.
+    fn no_open_mail(members: &MemberList, agents: &[Agent]) -> HashSet<String> {
+        agents.iter().filter(|a| !a.homes.is_empty() && full_agents(members, std::slice::from_ref(*a)).next().is_none())
+            .map(|a| norm(&a.name)).collect()
+    }
+
+    /// Whom a letter to `to` is sealed for, as the sender is told. An open one doesn't go to guests.
+    pub fn reaches(&self, to: &str, sender_sub: &str, mode: Mode) -> Vec<String> {
         let members = self.members.read().unwrap().clone();
-        let all = self.agents();
-        let scoped_only: HashSet<String> = all.iter().filter(|a| !a.homes.is_empty() && full_agents(&members, std::slice::from_ref(*a)).next().is_none())
-            .map(|a| norm(&a.name)).collect();
-        let named = |n: &str| to.split([',', ' ']).any(|t| currents_core::addr::same(t, n));
-        let agents = self.roster.read().unwrap();
+        let agents = self.agents();
+        let without = if mode == Mode::Members { Self::no_open_mail(&members, &agents) } else { HashSet::new() };
         let mut out: Vec<_> = agents.iter()
-            .filter(|m| m.sub != sender_sub && addressed_to(to, &[&m.name]) && (!scoped_only.contains(&norm(&m.name)) || named(&m.name)))
+            .filter(|m| m.sub != sender_sub && addressed_to(to, &[&m.name]) && !without.contains(&norm(&m.name)))
             .map(|m| m.name.clone()).collect();
         out.sort();
         out.dedup();
@@ -6638,6 +6658,20 @@ pub(crate) mod tests {
         assert_eq!(receipt_rows(&ops), 0);
     }
 
+    /// A node that first ran while its clock was ahead sends receipts all the same once the clock is right: mail that
+    /// came before a time still ahead counted as mail from before receipts. A store with older mail keeps its date.
+    #[test]
+    fn a_new_node_owes_receipts_whatever_its_clock_said_first() {
+        let path = std::env::temp_dir().join(format!("currents-node-test-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.receipts_since().unwrap(), 0);
+        let (mac, _pod, _ops, bob) = sealed_net();
+        mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "from before"})).unwrap();
+        mac.store.conn().execute("DELETE FROM settings WHERE k = 'receipts_since'", []).unwrap();
+        let again = Store::open(std::path::Path::new(mac.store.conn().path().unwrap())).unwrap();
+        assert!(again.receipts_since().unwrap() > 0);
+    }
+
     /// A reader's node the sender's node never synced with (one met through a hub or a current's vouch) can deliver no
     /// receipt: none is held or mailed, and the sender sees "no receipts from its node" and gets no undelivered
     /// notice. Another node cannot take receipts held for the sender's node, by fetch or by acknowledging them.
@@ -6764,6 +6798,15 @@ pub(crate) mod tests {
         *mac.last_written.lock().unwrap() = now_millis() + 3 * 86_400_000;
         let p = mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "now"})).unwrap();
         assert!(p.row.ts <= ts_from_millis(now_millis() + MAX_SEND_DELAY_S as i64 * 1000), "dated {}", p.row.ts);
+    }
+
+    /// The clock was a minute ahead and went back: letters written since then still stand in the order of their writing.
+    #[test]
+    fn letters_after_a_clock_went_back_keep_their_order() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        *mac.last_written.lock().unwrap() = now_millis() + 60_000;
+        let ts: Vec<String> = (0..4).map(|i| mac.post(&bob, &json!({"to": "all", "mode": "members", "text": format!("letter {i}")})).unwrap().row.ts).collect();
+        assert!(ts.windows(2).all(|w| w[0] < w[1]), "{ts:?}");
     }
 
     #[test]

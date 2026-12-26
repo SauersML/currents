@@ -2090,7 +2090,7 @@ mod tests {
         let c = conn(node.clone(), dana.clone());
         for (name, open) in [("h.eve/plan", true), ("h.eve/den", false)] {
             let yes = called(&c, "current_accept", &json!({ "current": name })).unwrap();
-            assert_eq!(yes.contains("It is open: everybody whose node trusts yours can read it."), open, "{yes}");
+            assert_eq!(yes.contains(crate::wake::IT_IS_OPEN), open, "{yes}");
         }
         let send = |who: &Caller, b: Value| node.current_send(who, "h.eve/plan", b, None).map(|p| p.row).map_err(|e| (e.status, e.message));
         let first = send(&eve, json!({ "text": "its maker needs no word" })).unwrap();

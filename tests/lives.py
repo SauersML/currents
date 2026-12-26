@@ -258,6 +258,7 @@ def in_words(s, story):
            "invite": lambda: "%s is invited again" % host(s["guest"]), "allow": lambda: "%s may write to %s" % (host(s["guest"]), s["to"]),
            "cut": lambda: "nothing gets from %s to %s or back%s" % (host(s["host"]), host(s["other"]), last), "slow": lambda: "between %s and %s a third is lost%s" % (host(s["host"]), host(s["other"]), last),
            "double": lambda: "between %s and %s everything comes twice%s" % (host(s["host"]), host(s["other"]), last), "calm": lambda: "all is well for a while, and everything arrives",
+           "time": lambda: "%d s go by for all" % (s["ms"] // 1000), "known": lambda: "%s looks whether #%d is known there, for %d s" % (s["who"], s["current"], s["secs"]),
            "clock": lambda: "the clock of %s is %+d s off%s" % (host(s["host"]), s["ms"] // 1000, last), "kill": lambda: "the node of %s is killed%s" % (host(s["host"]), last),
            "stop": lambda: "the node of %s is stopped%s" % (host(s["host"]), last), "freeze": lambda: "the node of %s stands still for %s s" % (host(s["host"]), s["secs"]),
            "full": lambda: "the disk of %s is full%s" % (host(s["host"]), last), "update": lambda: "%s is updated to this build" % host(s["host"]),
@@ -439,6 +440,7 @@ class World:
         self.hosts = [Host(self, i, d) for i, d in enumerate(story["hosts"])]
         self.home = {n: h for h in self.hosts for n in h.agents}
         self.letters, self.currents_made, self.member, self.rules, self.moves = {}, {}, {}, [], []
+        self.keys = {}
         self.reactions, self.seen, self.calms, self.guards, self.quiet, self.links = {}, [], [], [], [], []
         self.round, self.plant, self.wakes, self.shaken = 0, story.get("plant"), {}, []
         self.began, self.missing_agents = time.time(), set()
@@ -622,6 +624,7 @@ class World:
         if status in (200, 201):
             l.update(out="yes", env=r["message"]["env"], reaches={self.im._addr(n) for n in r.get("reaches") or []}, waits=bool(r.get("not_let_in") or r.get("no_way")))
             l["thread"] = r["message"]["thread"]
+            l["besides"] = json.dumps({k: v for k, v in r.items() if k not in ("message", "reaches", "sealed", "repeated")})  # such as who can't have it yet
         elif status == 0 or status and (status < 500 or status == 503):
             l["out"] = "no"
         self.say("  #%d: %s %s" % (l["id"], l["out"], json.dumps(r)[:200] if status not in (200, 201) else "reaches " + ", ".join(sorted(l["reaches"])) + (" (waits)" if l["waits"] else "")))
@@ -923,6 +926,7 @@ class World:
 
     def do_rotate(self, s):
         # A new key for this agent: its log is begun, and then goes on to the next key.
+        self.note_keys()
         h, next_ = self.home[s["who"]], [self.home[s["who"]].file("next-%d-%d" % (s["id"], i)) for i in range(2)]
         for words in (("incept", "--next-out", next_[0], "--no-witnesses", "--bin", h.exe()), ("rotate", "--rotation-key", next_[0], "--next-out", next_[1], "--no-witnesses", "--bin", h.exe())):
             rc, out = self.command(s["who"], "identity", *words)
@@ -955,6 +959,26 @@ class World:
         if self.shim if h.version else self.story.get("clocks"):
             self.moves.append({"host": h.i, "kind": "clock", "round": self.round, "ms": s["ms"]})
             h.set_clock(s["ms"])
+
+    def do_time(self, s):
+        # The time goes on for all of them.
+        self.drift += s["ms"]
+        for h in self.hosts:
+            h.set_clock()
+
+    def do_known(self, s):
+        # Waits until WHO's node knows the current, and says so or that it doesn't.
+        c, t, got = self.currents_made.get(s["current"]), time.time(), (None, None)
+        while c and time.time() - t < s["secs"]:
+            got = self.api(s["who"], "GET", "/api/current?" + urllib.parse.urlencode({"id": c["id"]}))
+            if got[0] == 200:
+                return self.say("  %s knows #%d after %.0f s" % (s["who"], s["current"], time.time() - t))
+            time.sleep(.5)
+        self.say("  %s does not know #%d after %d s: %s" % (s["who"], s["current"], s["secs"], json.dumps(got)[:300]))
+        told = ["#%d" % l["id"] for l in self.letters.values() if c and l["current"] == c["id"] and l["who"] != s["who"] and l["out"] == "yes"
+                and s["who"] in (l["reaches"] or ()) and s["who"] not in l.get("besides", "")]
+        if told:
+            self.say("  UNTRUE: %s, it was said, %s %s, with no word that it comes later" % (", ".join(told), "reach" if len(told) > 1 else "reaches", s["who"]))
 
     def do_cut(self, s):
         if self.shim:
@@ -1134,6 +1158,12 @@ class World:
             self.fall("the test itself", "%s's store can't be read: %s" % (h.name, p.stderr[-300:]))
         return [json.loads(line) for line in p.stdout.splitlines()] if not p.returncode else []
 
+    def note_keys(self):
+        # Every key an agent ever had: a store forgets the old one after a rotation.
+        for h in self.hosts:
+            for name, key, node in self.store(h, "SELECT lname, key, node FROM certs") if h.joined else ():
+                self.keys.setdefault(self.im._addr(name), set()).update({key, node} if len(self.home) == len(self.hosts) else {key})
+
     def judge_stores(self):
         """Posts of private currents in the stores themselves, whatever the API shows: whose keys one was sealed to, and on
         which computers it is open. With story["gone"], who is taken out: from the answer "done" on, no post is for them."""
@@ -1141,13 +1171,12 @@ class World:
         posts = [l for l in self.letters.values() if l["out"] == "yes" and l["env"] and "/" in (l["current"] or "")]
         if not posts:
             return
-        rows, keys = {}, {}
+        self.note_keys()
+        rows, keys = {}, self.keys
         for h in self.hosts:
             if not h.joined:
                 continue
             rows[h.i] = {e: (bool(text or ck), json.loads(to or "[]")) for e, text, ck, to in self.store(h, "SELECT env_id, text, ck, audience FROM messages")}
-            for name, key, node in self.store(h, "SELECT lname, key, node FROM certs"):
-                keys.setdefault(self.im._addr(name), set()).update({key, node} if len(self.home) == len(self.hosts) else {key})
         before, after = 0, set()
         for l in posts:
             sealed_to = rows.get(l["host"], {}).get(l["env"], (False, []))[1]

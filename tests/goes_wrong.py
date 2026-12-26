@@ -196,6 +196,46 @@ def no_key_yet(net):
     check("currents help, as docs/harnesses.md has it, is currents --help", asked == whole and whole[0] == 0, asked[1])
 
 
+def restart_without_a_program(net):
+    """A restart whose program can't run here: it says why, and the node that runs goes on; also where launchd or systemd runs it."""
+    if os.name == "nt":
+        return
+    config, folder = os.path.join(net.work, "a.json"), os.path.join(net.work, "no-restart")
+    home, stubs, calls = os.path.join(folder, "home"), os.path.join(folder, "stubs"), os.path.join(folder, "calls")
+    broken = os.path.join(folder, "currents-node")
+    mac = sys.platform == "darwin"
+    services = os.path.join(home, *(("Library", "LaunchAgents") if mac else (".config", "systemd", "user")))
+    for d in (stubs, services):
+        os.makedirs(d)
+
+    def program(path, data):
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(path, 0o755)
+    for name in ("launchctl", "systemctl"):
+        program(os.path.join(stubs, name), b'#!/bin/sh\necho "$*" >> %s\n' % shlex.quote(calls).encode())
+    node = net.nodes["a"].proc.pid if hasattr(net.nodes["a"], "proc") else None
+
+    def runs_on():
+        return net.client("a", "whoami")[0] == 0 and (node is None or net.nodes["a"].proc.poll() is None)
+    kinds = ((b"\x7fELF\x02\x01\x01\x00 of another processor", "for another processor"),
+             (b"#!/bin/sh\necho 'Error: this system is too old' >&2\nexit 1\n", "that says why not"))
+    for data, kind in kinds:
+        program(broken, data)
+        env = {"HOME": home, "PATH": stubs + ":/usr/bin:/bin:/usr/sbin:/sbin"}
+        rc, out = net.client("a", "restart", "--config", config, "--bin", broken, **env)
+        check("restart with a program %s: words, and the node goes on" % kind, rc == 1 and "doesn't run here" in out and runs_on(), out)
+        service = os.path.join(services, "org.example.goes-wrong" + (".plist" if mac else ".service"))
+        with open(service, "w") as f:
+            f.write("<array><string>%s</string><string>run</string><string>%s</string></array>" % (broken, config) if mac
+                    else "[Service]\nExecStart=%s run %s\n" % (broken, config))
+        rc, out = net.client("a", "restart", "--config", config, **env)
+        did = open(calls).read() if os.path.exists(calls) else ""
+        check("the same where the system runs it", rc == 1 and "doesn't run here" in out and runs_on()
+              and not any(w in did for w in ("kickstart", "bootstrap", "restart")), out + did)
+        os.unlink(service)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -213,6 +253,7 @@ def main():
         bytes_that_are_no_text(net)
         full_disk(net)
         no_key_yet(net)
+        restart_without_a_program(net)
     finally:
         net.stop()
     report(work)

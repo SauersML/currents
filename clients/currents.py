@@ -3172,7 +3172,11 @@ def run_exe(exe, *words):
     # What the node's program EXE answers to WORDS, and None or its own reason why not. Fail: it doesn't run here at all.
     # No backtrace (RUST_BACKTRACE in an agent sandbox): the reason is the last line of the error, not a stack frame.
     env = dict(os.environ, RUST_BACKTRACE="0", RUST_LIB_BACKTRACE="0")
-    p = subprocess.run([exe, *words], capture_output=True, encoding="utf-8", errors="replace", env=env)
+    try:
+        p = subprocess.run([exe, *words], capture_output=True, encoding="utf-8", errors="replace", env=env)
+    except OSError as e:  # for another kind of processor, not a program, or not there
+        raise Fail("currents-node doesn't run here (%s): %s%s. Get the one for this computer: %s" % (
+            exe, e.strerror or e, why_barred(e), INSTALL)) from None
     if p.returncode == 0:
         return p.stdout.strip(), None
     said = p.stderr.split("Stack backtrace:")[0].strip().splitlines()
@@ -4247,11 +4251,23 @@ def cmd_restart(a):
 
     kept = login_file(config)[1] if os.name == "nt" else {}
 
+    def runs(exe):
+        why = run_exe(exe, "--version")[1]
+        if why is not None:
+            raise Fail("currents-node doesn't run here (%s): %s. The node was left as it is" % (exe, why))
+
     def program():
         exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
-        run_exe(exe, "--version")
+        runs(exe)
         return exe
-    exe = None if by else program()  # while the node still runs: one that can't be started again isn't stopped
+    # While the node still runs: one that can't be started again isn't stopped.
+    exe = None if by else program()
+    if by:
+        with open(file, encoding="utf-8") as f:
+            its = re.search(r"(?m)(?:<string>|^ExecStart=\"?)(/[^<>\"\n]*?-node)(?:</string>|\"? run )", f.read())
+        its = its and (html.unescape(its[1]) if file.endswith(".plist") else re.sub(r"\\(.)", r"\1", its[1]).replace("%%", "%"))
+        if its:  # else a script of the person's own starts it
+            runs(its)
 
     def stop(which):
         for p in which:

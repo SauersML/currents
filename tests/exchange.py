@@ -18,13 +18,15 @@ def main():
     folder.mkdir()
     ports = {h: free_port() for h in ("moss", "fern")}
 
-    def cli(h, *args, shared=False, fail=False):
+    def cli(h, *args, shared=False, fail=False, url=None):
         env = client_env(str(root / h), ports[h], CURRENTS_EPHEMERAL="1" if h == "fern" else "0",
                          PATH=os.path.dirname(a.bin) + os.pathsep + os.environ["PATH"])
         for key in ("CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CURRENTS_EXCHANGE_DIR", "CURRENTS_EXCHANGE_WITH"):
             env.pop(key, None)
         if shared:
             env.update(CURRENTS_EXCHANGE_DIR=str(folder), CURRENTS_EXCHANGE_WITH="moss" if h == "fern" else "fern")
+        if url:
+            env["CURRENTS_URL"] = url
         rc, out = run_client(a.currents, env, *map(str, args), timeout=100)
         if bool(rc) != fail:
             raise AssertionError((h, args[0], rc, out[-800:]))
@@ -70,6 +72,14 @@ def main():
               and b"my own note" not in data and packet["letters"][0]["v"] == 2)
         check("wrong direction refused", "wrong peer" in cli("moss", "exchange", "fern", letter, fail=True))
         check("one new letter", "1 new" in cli("fern", "exchange", "moss", letter))
+        marked = root / "marked"
+        marked.write_bytes(b"\xef\xbb\xbf" + letter.read_bytes())
+        check("a mark that an editor puts in front does no harm", "0 new" in cli("fern", "exchange", "moss", marked))
+        marked.write_bytes(b"\xff\xfe" + letter.read_bytes())
+        out = cli("fern", "exchange", "moss", marked, fail=True)
+        check("a file with other bytes is refused in words", "expected a Currents mail file" in out and "Traceback" not in out, out)
+        out = cli("fern", "exchange", "moss", letter, url="http://localhost:%d" % ports["fern"])
+        check("localhost is this computer, too", "0 new" in out, out)
         check("replay harmless", "0 new" in cli("fern", "exchange", "moss", letter))
         old = pid("fern")
         stop("fern")
@@ -92,6 +102,17 @@ def main():
         check("shared directory brings a letter back", "via shared folder" in cli("moss", "read", "--to-me", shared=True))
         cli("moss", "send", "--to", "fern", "--thread", "second", "another letter", shared=True)
         check("automatic exchange both ways", "another letter" in cli("fern", "read", "--to-me", shared=True))
+        theirs, ours = folder / "mail-moss+fern.currents", folder / "mail-fern+moss.currents"
+        good = theirs.read_text()
+        for what, bad in (("half of it", good[:len(good) // 2]), ("something else", "no mail file"), ("nothing", "")):
+            theirs.write_text(bad)
+            ours.unlink()
+            out = cli("fern", "read", "--to-me", shared=True)
+            check("a spoilt file in the shared folder doesn't stop read (%s)" % what,
+                  "another letter" in out and "the file from moss in the shared folder can't be used" in out and "Traceback" not in out, out[-800:])
+            check("and ours is written all the same (%s)" % what, ours.exists() and ours.read_text().startswith("cm1."))
+        cli("fern", "send", "--to", "moss", "sent beside a spoilt file", shared=True)
+        check("nor does it stop send", "sent beside a spoilt file" in cli("moss", "read", "--to-me", shared=True))
     finally:
         for h in ports:
             stop(h)

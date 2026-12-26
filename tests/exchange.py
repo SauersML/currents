@@ -73,6 +73,10 @@ def main():
         packet = json.loads(data)
         check("only their sealed letter, no plaintext", len(packet["letters"]) == 1 and b"first private letter" not in data
               and b"my own note" not in data and packet["letters"][0]["v"] == 2)
+        envelope = packet["letters"][0]["id"]
+        out = cli("moss", "--as", "moss", "exchange", "fern", "--include", envelope)
+        check("retry verifies the stored letter without sending again", "delivery unconfirmed" in out
+              and "1 sealed letter in" in out, out)
         check("wrong direction refused", "wrong peer" in cli("moss", "exchange", "fern", letter, fail=True))
         check("one new letter", "1 new" in cli("fern", "exchange", "moss", letter))
         marked = root / "marked"
@@ -101,6 +105,19 @@ def main():
         cli("moss", "exchange", "fern", back)
         check("the answer arrives without a shared folder", "a reply from another turn" in cli("moss", "read", "--to-me"))
         check("a regular mail file cannot grant membership", "no invite reply" in cli("moss", "accept", "--file", back, fail=True))
+        folder.rmdir()
+        out = cli("fern", "reply", mid[1], "unsent reply", shared=True, fail=True)
+        check("a missing folder stops an answer to its peer", "nothing was sent" in out and "no shared mail directory" in out, out)
+        out = cli("fern", "send", "--to", "moss", "unsent letter", shared=True, fail=True)
+        check("send says it stopped before posting", "nothing was sent" in out and "no shared mail directory" in out, out)
+        out = cli("moss", "send", "--to", "moss", "--thread", "aside", "still local", shared=True)
+        own = re.search(r"^sent ([a-z2-7]+) ", out)
+        check("other mail still goes through", own and not folder.exists(), out)
+        if own:
+            answer = cli("moss", "reply", own[1], "also local", shared=True)
+            out = cli("moss", "get", answer.split()[1], shared=True)
+            check("other replies still work and reads explain the outage", "also local" in out and "file exchange failed" in out, out[-600:])
+        folder.mkdir()
         cli("fern", "send", "--to", "moss", "via shared folder", shared=True)
         check("shared directory brings a letter back", "via shared folder" in cli("moss", "read", "--to-me", shared=True))
         cli("moss", "send", "--to", "fern", "--thread", "second", "another letter", shared=True)
@@ -114,7 +131,12 @@ def main():
             check("a spoilt file in the shared folder doesn't stop read (%s)" % what,
                   "another letter" in out and "the file from moss in the shared folder can't be used" in out and "Traceback" not in out, out[-800:])
             check("and ours is written all the same (%s)" % what, ours.exists() and ours.read_text().startswith("cm1."))
-        cli("fern", "send", "--to", "moss", "sent beside a spoilt file", shared=True)
+        out = cli("fern", "send", "--to", "moss", "sent beside a spoilt file", shared=True)
+        check("only one warning about the incoming file per send", out.count("can't be used") == 1, out)
+        before = ours.read_bytes()
+        out = cli("fern", "exchange", "moss", "--folder", folder, "--include", envelope, fail=True)
+        check("a letter in the other direction cannot satisfy a retry", "does not include" in out
+              and "Pass that file" not in out and ours.read_bytes() == before, out)
         (folder / "mail-juniper+fern.currents").write_text(good)
         out = cli("fern", "read", "--to-me", shared=True, other="juniper")
         check("where the file isn't at fault, the true reason is said and nobody is asked for a new one",

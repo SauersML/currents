@@ -302,6 +302,8 @@ pub struct Node {
     pub lost: Mutex<HashMap<PublicKey, crate::net::Lost>>,
     /// Row of the key grant that failed last in `retake_grants`.
     grant_failed: std::sync::atomic::AtomicI64,
+    /// Who was trusted (`trust`) when `retake_waiting` last looked, and the last grant it looked at; None before the first time.
+    grants_waiting: Mutex<Option<(u64, i64)>>,
     /// Whom the guests' nodes may write to here (`guest`).
     pub(crate) guests: Mutex<crate::guest::Guests>,
     /// The answers of the last hour in each current (`Node::count_answer`).
@@ -457,6 +459,7 @@ impl Node {
             known_as: Mutex::default(),
             lost: Mutex::default(),
             grant_failed: Default::default(),
+            grants_waiting: Default::default(),
             guests: Mutex::default(),
             answers: Mutex::default(),
             keys_given: Mutex::default(),
@@ -1180,11 +1183,18 @@ impl Node {
         let me = self.me();
         let list = self.members.read().unwrap().clone();
         let Some(mine) = list.node_by_key(&me).cloned() else { return };
-        let view = self.kel_view();
-        for (name, seed) in &self.held() {
+        let (view, held) = (self.kel_view(), self.held());
+        let several = |name: &str| held.iter().filter(|(n, _)| currents_core::addr::same(n, name)).count() > 1;
+        let mut spare = None;
+        for (name, seed) in &held {
             if !mine.covers(name) || !currents_core::cert::valid_name(name) { continue; }
-            // Under a key event log only its current key is certified (a pending rotation's key waits for it).
-            if view.signing_key(name).is_some_and(|k| k != Some(seed.public())) { continue; }
+            // Under a key event log only its current key is certified (a pending rotation's key waits for it). While the log
+            // isn't here, that is the key the identity file says the agent signs with.
+            match view.signing_key(name) {
+                Some(k) if k != Some(seed.public()) => continue,
+                None if several(name) && spare.get_or_insert_with(|| crate::config::spare(&self.opts.identities_dir)).contains(&seed.public()) => continue,
+                _ => {}
+            }
             let key = fmt_key(&seed.public());
             let ts = now_ts();
             let st = currents_core::statement(currents_core::cert::CERTIFY, Some(&list.network), &[name, &key, &fmt_key(&me), &ts]);
@@ -2380,17 +2390,31 @@ impl Node {
             let opened = (!has_text).then(|| env.open_with(&ck).ok()).flatten()
                 .and_then(|mut o| self.verify_read(&env, &mut o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
             match opened {
-                Some((o, v)) => {
-                    let (files, _, mut extra, mut readers) = opened_fields(&id, &o, &self.reader_agents(&agents))?;
-                    extra.hide = self.screen(&o.header.from, &env.node, extra.kind, o.header.mode, &mut readers, &o.header.audience, &agents)?.hide;
-                    self.store.fill_opened(&id, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(),
-                                           &o.body.text, &files, &extra)?;
+                Some((mut o, v)) => {
+                    if crate::people::check_mail(self, &env, &mut o).is_ok() { self.open_stored(&env, &o, &v, &agents, &[])?; }
+                    else { self.store.set_content_key(&id, &ck)?; }
                 }
                 None => self.store.set_content_key(&id, &ck)?,
             }
             n += 1;
         }
         Ok(n)
+    }
+
+    /// Fills in the row of an envelope that was kept sealed and opens now, as `store_opened` would have. A private letter is for
+    /// the agents `granted` too, whom a key grant lets read it. If all who could read it here block its sender, nobody's words
+    /// are kept.
+    fn open_stored(&self, env: &Envelope, o: &Opened, v: &currents_core::Verified, agents: &[Agent], granted: &[String]) -> Result<()> {
+        let h = &o.header;
+        let (mut files, meta, mut extra, mut readers) = opened_fields(&env.id, o, &self.reader_agents(agents))?;
+        if let Some(r) = &mut readers { granted.iter().map(|n| norm(n)).for_each(|n| if !r.contains(&format!(",{n},")) { r.push_str(&format!("{n},")) }); }
+        let screened = self.screen(&h.from, &env.node, screened_as(&extra, &meta), h.mode, &mut readers, &h.audience, agents)?;
+        extra.hide = screened.hide;
+        if screened.gone { files = "[]".into(); }
+        let text = (!screened.gone).then_some(o.body.text.as_str());
+        self.store.fill_opened(&env.id, Read { header: h, v, ck: &o.ck }, readers.as_deref(), text, &files, &extra)?;
+        self.settle_reactions(&env.id);
+        Ok(())
     }
 
     /// What sync serves peers (`store::Served`): with relay_days, envelopes past it only if this node wrote them.
@@ -2457,7 +2481,7 @@ impl Node {
         Ok(match opened {
             Some(mut o) => {
                 let v = self.verify_read(env, &mut o, members, cut)?;
-                crate::people::check_mail(self, &parse_key(&env.node)?, &mut o)?;
+                crate::people::check_mail(self, env, &mut o)?;
                 Some((o, v))
             }
             None => None,
@@ -2529,6 +2553,7 @@ impl Node {
             let _ = self.store.seen(&h.from, &v.sender_sub, env.ts_ms());
         }
         self.take_bookkeeping(&row, &meta, &env.node);
+        self.settle_reactions(&env.id);
         self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
         let row = Arc::new(row);
         let _ = self.events.send(row.id);
@@ -3688,12 +3713,10 @@ impl Node {
             self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
             if !has_text {
                 let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env)) else { continue };
-                let (files, meta, mut extra, mut readers) = opened_fields(&item.env, &o, &self.reader_agents(agents))?;
-                extra.hide = self.screen(&o.header.from, &env.node, extra.kind, o.header.mode, &mut readers, &o.header.audience, agents)?.hide;
-                self.store.fill_opened(&item.env, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(), &o.body.text,
-                                       &files, &extra)?;
+                if crate::people::check_mail(self, &env, &mut o).is_err() { continue }
+                self.open_stored(&env, &o, &v, agents, if private { &names } else { &[] })?;
                 // Membership and vouches decide which refused envelopes may now be taken.
-                learned |= meta.event.is_some();
+                learned |= currents_core::current::Meta::parse(&o.body.meta).is_ok_and(|m| m.event.is_some());
             }
             if private {
                 let mut names = names.clone();
@@ -3712,6 +3735,26 @@ impl Node {
     /// a grant's letter and its keys, or mail arrived in the same moment as its grant and was kept sealed. Returns how
     /// many it looked at.
     pub fn retake_grants(&self) -> Result<usize> {
+        let new = self.retake_new_grants()?;
+        Ok(new + self.retake_waiting()?)
+    }
+
+    /// Grants whose keys are held for mail that is still sealed here: its writer did not count yet, since a certificate, a
+    /// key event log or a name in the trust file came later. Looked at again after each change of who is trusted, and once
+    /// after a start, GRANTS_PER_ROUND a round.
+    pub fn retake_waiting(&self) -> Result<usize> {
+        let now = *self.trust.borrow();
+        let after = self.grants_waiting.lock().unwrap().filter(|(then, _)| *then == now).map_or(0, |(_, row)| row);
+        if after == i64::MAX { return Ok(0); }
+        let next = self.store.grants_waiting(after, GRANTS_PER_ROUND)?;
+        for row in &next {
+            if let Err(e) = self.retake_grant(*row) { tracing::warn!("the key grant in row {row}, for mail still sealed here: {e:#}"); }
+        }
+        *self.grants_waiting.lock().unwrap() = Some((now, if next.len() < GRANTS_PER_ROUND { i64::MAX } else { next[next.len() - 1] }));
+        Ok(next.len())
+    }
+
+    fn retake_new_grants(&self) -> Result<usize> {
         let next = self.store.grants_to_check(GRANTS_PER_ROUND)?;
         let (mut done, mut failed) = (None, None);
         for row in &next {
@@ -6652,6 +6695,108 @@ pub(crate) mod tests {
             assert_eq!(row.text.as_deref(), Some("from before"), "here before its grant: {here}");
             assert!(row.readers.unwrap().contains(",dana,"));
         }
+    }
+
+    /// The pod gets the key to a letter before it lets the writer's name in, which it does later: the letter opens then, by
+    /// itself, and so it does in a store where that had its second look long ago.
+    #[test]
+    fn a_letter_whose_writer_is_let_in_after_its_grant_opens_then() {
+        for restart in [false, true] {
+            let (mac, mut pod, _ops, bob) = sealed_net();
+            let moss = Seed::generate();
+            hold(&mac, "h.moss", &moss);
+            mac.certify_identities();
+            let moss = mac.verify(&token(&moss, "h.moss", &mac)).unwrap();
+            let named = |n: &Node, names: &[&str]| {
+                n.members.write().unwrap().nodes[0].names = names.iter().map(|x| x.to_string()).collect();
+                n.refresh();
+            };
+            named(&pod, &["h.bob"]);
+            current_with_a_letter(&mac, &pod, &bob);
+            mac.current_add(&bob, "h.bob/plan", &["h.moss".to_string()]).unwrap();
+            let id = mac.current_send(&moss, "h.bob/plan", json!({ "text": "from moss" }), None).unwrap().row.env_id;
+            offer(&mac, &pod, "");
+            mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+            offer(&mac, &pod, "");
+            while pod.retake_grants().unwrap() > 0 {}
+            assert_eq!(pod.store.env_state(&id).unwrap().map(|s| s.1), Some(false), "here, and not open");
+            assert!(!pod.store.grants_for(&id).unwrap().is_empty());
+            if restart {
+                let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+                let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
+                drop(pod);
+                pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+            }
+            named(&pod, &["h."]);
+            for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
+            while pod.retake_grants().unwrap() > 0 {}
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!(row.text.as_deref(), Some("from moss"), "restart: {restart}");
+            assert!(row.readers.unwrap().contains(",dana,"));
+        }
+    }
+
+    /// Where a page begins says nothing about a letter that the reader can't see.
+    #[test]
+    fn a_page_from_a_hidden_letter_is_like_one_from_no_letter() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        let mut callers = vec![];
+        for name in ["h.eve", "h.heron"] {
+            let s = Seed::generate();
+            hold(&mac, name, &s);
+            mac.certify_identities();
+            callers.push(mac.verify(&token(&s, name, &mac)).unwrap());
+        }
+        let say = |body: Value| { std::thread::sleep(std::time::Duration::from_millis(3)); mac.post(&bob, &body).unwrap().row.id };
+        let open = |t: &str| say(json!({ "to": "all", "mode": "members", "thread": "garden", "text": t }));
+        let first = open("one");
+        let hidden = say(json!({ "to": "h.heron", "mode": "private", "thread": "garden", "text": "psst" }));
+        let last = open("two");
+        let page = |who: &Caller, q: crate::store::Query| mac.store.thread_causal("garden", who, &q, 100).unwrap().0.iter().map(|r| r.id).collect::<Vec<_>>();
+        let after = |who: &Caller, id: i64| page(who, crate::store::Query { after: Some(id), ..Default::default() });
+        let before = |who: &Caller, id: i64| page(who, crate::store::Query { before: Some(id), ..Default::default() });
+        let (eve, heron, nowhere) = (&callers[0], &callers[1], last + 1000);
+        assert_eq!((after(eve, first), before(eve, last)), (vec![last], vec![first]));
+        assert_eq!((after(heron, hidden), before(heron, hidden)), (vec![last], vec![first]), "heron can read it");
+        assert_eq!(after(eve, hidden), after(eve, nowhere));
+        assert_eq!(before(eve, hidden), before(eve, nowhere));
+    }
+
+    #[test]
+    fn who_reads_along_again_is_news_again() {
+        let (node, alice, ..) = setup();
+        let item = |id: &str| (id.to_string(), format!("{id} can read it"), String::new());
+        let look = |items: &[&str]| node.store.audience_notice("a.alice", &fmt_key(&alice.public()), &fmt_key(&node.me()),
+            &items.iter().map(|i| item(i)).collect::<Vec<_>>(), "all of them").unwrap().map(|r| r.text.unwrap());
+        assert!(look(&["bob", "carol"]).is_some());
+        assert_eq!(look(&["bob"]), None, "one fewer is no news");
+        assert!(look(&["bob", "carol"]).is_some_and(|t| t.contains("carol can read it")), "carol is back");
+        assert_eq!(look(&["bob", "carol"]), None);
+    }
+
+    /// dana blocks the writer of a letter that a grant opens: its words are kept for nobody, until somebody here may read them.
+    #[test]
+    fn a_grant_keeps_no_words_of_somebody_whom_all_its_readers_here_block() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.members.write().unwrap().nodes[1].names.push("dana.".into());
+        mac.members.write().unwrap().nodes[1].names.push("dana.".into());
+        pod.certify_identities();
+        for c in pod.store.certs_at(None, i64::MAX).unwrap() { mac.take_cert(&c).unwrap(); }
+        let id = current_with_a_letter(&mac, &pod, &bob);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        pod.block("dana", "h.bob", 0).unwrap();
+        pod.store.set_consent("h.bob", true, &now_ts()).unwrap();
+        mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+        offer(&mac, &pod, "");
+        let row = || pod.store.row_of(&id).unwrap().unwrap();
+        assert_eq!(row().text, None);
+        assert!(!pod.store.visible(&row(), &Caller::node_view(i64::MAX)));
+        mac.current_add(&bob, "h.bob/plan", &["dana.lab".to_string()]).unwrap();
+        offer(&mac, &pod, "");
+        assert_eq!(row().text.as_deref(), Some("from before"), "dana.lab blocks nobody");
+        let readers = row().readers.unwrap();
+        assert!(readers.contains(",dana.lab,") && !readers.contains(",dana,"), "{readers}");
     }
 
     /// h.bob sends dana the key `ck` for `id`, right or wrong.

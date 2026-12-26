@@ -214,6 +214,20 @@ fn joined_identities(config: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// The keys in the identity files that their agents don't sign with: of a rotation that doesn't stand yet, and replaced ones.
+pub fn spare(dirs: &[PathBuf]) -> std::collections::HashSet<currents_core::keys::PublicKey> {
+    let (mut spare, mut used) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    for path in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flat_map(|rd| rd.flatten().map(|e| e.path())) {
+        if path.extension().and_then(|x| x.to_str()) != Some("json") { continue; }
+        let Some(v) = read_private(&path).ok().and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()) else { continue };
+        let key = |s: &serde_json::Value| s["seed"].as_str().and_then(|s| Seed::from_hex(s).ok()).map(|s| s.public());
+        used.extend(key(&v));
+        spare.extend(key(&v["pending"]).into_iter().chain(v["previous"].as_array().into_iter().flatten().filter_map(key)));
+    }
+    spare.retain(|k| !used.contains(k));
+    spare
+}
+
 /// (name, seed) of each identity file the node may hold (and of its pending rotation's new key, if any): those whose
 /// sub is the one this host knows the name by (its pin's, else agent:NAME, what the node certifies). Any other would
 /// sign tokens the node then refuses ("known here with another sub"), so it is refused here with a log line naming the
@@ -251,6 +265,8 @@ pub fn held(dirs: &[PathBuf], members: &MemberList) -> Vec<(String, Seed)> {
         let pin = members.members.iter().find(|m| norm(&m.name) == norm(name));
         let want = pin.map_or_else(|| currents_core::cert::agent_sub(name), |m| m.sub.clone());
         if sub == want {
+            // First the key that the agent signs with.
+            out.push((name.to_string(), seed));
             // A rotation the agent made and its log has not taken yet (witness receipts pending): the new key is held
             // too, so the node opens and signs with it the moment the rotation stands.
             if let Some(Ok(next)) = v["pending"]["seed"].as_str().map(Seed::from_hex) {
@@ -263,7 +279,6 @@ pub fn held(dirs: &[PathBuf], members: &MemberList) -> Vec<(String, Seed)> {
                     out.push((name.to_string(), old));
                 }
             }
-            out.push((name.to_string(), seed));
             continue;
         }
         tracing::warn!("refusing identity file {}: its sub is {sub:?}, but {name}'s must be {want:?}; rewrite \"sub\" \

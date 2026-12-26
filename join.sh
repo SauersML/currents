@@ -153,10 +153,10 @@ PY="$SHARE/venv/bin/python"
 
 # Small helpers in the client's Python (no JSON editing by hand anywhere).
 pyq() { "$PY" -I -c "$@"; }
-node_up() {
+node_up() {  # asked directly, never through a web proxy, which doesn't reach this computer's own address
     pyq 'import json,sys,urllib.request
 c=json.load(open(sys.argv[1])); a=c.get("api_listen","127.0.0.1:8787").replace("localhost:","127.0.0.1:")
-urllib.request.urlopen("http://%s/api/node"%a, timeout=2).read()' "$CONFIG" >/dev/null 2>&1
+urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://%s/api/node"%a, timeout=2).read()' "$CONFIG" >/dev/null 2>&1
 }
 names_of_invite() {  # the invite's names, one per line (also checks its signature and expiry)
     local i

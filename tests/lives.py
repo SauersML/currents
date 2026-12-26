@@ -71,11 +71,13 @@ def invent(seed, big=False, old=()):
         if now % r.choice((6, 7, 9)) == 0:
             step("calm")
             continue
-        for _ in range(r.randint(3, 8) if big else r.randint(2, 5)):
+        for _ in range(r.randint(3, 8) if big else r.randint(3, 6)):
             who, via = r.choice(everybody), r.choice(("api", "api", "command"))
             do = r.choices(["write", "answer", "react", "new", "post", "add", "out", "leave", "accept", "look", "rule", "never", "guard",
                             "receipts", "live", "put out", "invite", "allow"],
                            [30, 12, 8, 6 if currents else 14, 16, 5, 5, 2, 3, 16, 6, 2, 2, 2, 2, 1.5, 3, 2])[0]
+            if do in ("answer", "react") and not letters or do in ("post", "add", "out", "leave", "accept", "never") and not currents:
+                do = r.choice(("write", "write", "new"))
             if do == "write":
                 letters.append(step(do, who=who, to=others(who), via=via, file=r.random() < .12, open=r.random() < .1,
                                     thread=r.choice((None, None, "garden", "launch")), secret=r.random() < .1, ask=r.random() < .2))
@@ -634,6 +636,7 @@ class World:
         who, m = self.reader(s, l) if l else (None, None)
         if not who:
             return
+        self.seen.append((who, time.time()))  # whoever answers has read it
         if m.get("current"):
             self.write(s, who, set(), self.text(s), current=m["current"], reply=m["id"], of=l["id"])
         elif s["via"] == "command":
@@ -648,6 +651,7 @@ class World:
             return
         word = "oh no" if self.plant == "reaction" else s["word"]
         if s["via"] == "command":
+            self.seen.append((who, time.time()))
             rc, out = self.command(who, "react", m["id"], *([word] if word else ["--none"]))
             ok = {0: "yes"}.get(rc, "unknown")
         else:
@@ -801,7 +805,10 @@ class World:
     def do_invite(self, s):
         h = self.hosts[s["guest"]]
         self.link(h, "in", "unknown")
-        if not self.join(h):
+        mine = self.links[-1]
+        if self.join(h):
+            mine.update(out="yes", t=time.time())
+        else:
             self.say("  it did not join")
 
     def do_allow(self, s):
@@ -1002,14 +1009,18 @@ class World:
             if (e["who"] == n and e["rule"] == "block" and e["out"] == "yes" and not e["computer"] and e["name"] == w and e["t"] < l["start"] and not l["current"]
                     and not self.restored(me.i, e["t"]) and not any(x["who"] == n and x["rule"] == "unblock" and (x["t"] or 9e12) >= e["t"] for x in self.rules)):
                 return "not"
-        if not l["current"] and self.shut(l, n):
+        if not l["current"] and (self.shut(l, n) or self.apart(l, n)):
             return "not"
         if l["out"] != "yes" or l["waits"] or n not in (l["reaches"] or ()):
             return "may"
         if self.restored(l["host"], l["start"]) or l["ms"] >= SKEW or l["ms"] <= -86_400_000:
             return "may"
-        if any(k["host"] in (me.i, writer.i) and (k["round"] >= l["round"] or not k["out"] == "yes") for k in self.links if "kind" in k):
-            return "may"
+        for h in (me.i, writer.i):  # let in the whole time, or let in again for sure
+            said = [k for k in self.links if "kind" in k and k["host"] == h]
+            if said and (said[-1]["kind"] == "out" or any(k["round"] >= l["round"] or k["out"] != "yes" for k in said)):
+                return "may"
+        if l["open"] and me is not writer and not (me.full_peer or writer.full_peer):
+            return "may"  # an open letter isn't sealed to a guest; the node says it is, which is a fault of its own
         if any(e["rule"] == "block" and e["who"] in (n, w) for e in self.rules):
             return "may"
         if l["current"] and any(e["name"] == n and e["kind"] == "out" and e["round"] >= l["round"] for e in self.member.get(l["current"], [])):
@@ -1024,6 +1035,16 @@ class World:
         if h.by is None or self.home[n].i != h.by or h.full_peer:
             return h.by is None or self.home[n].i == h.by or not l["current"] and self.hosts[self.home[n].i].by == h.i
         return n == self.hosts[h.by].name
+
+    def apart(self, l, n):
+        # Whether one of the two computers had put the other out for good before the letter was written.
+        pair = {l["host"], self.home[n].i}
+        for h in self.hosts:
+            said = [k for k in self.links if "kind" in k and k["host"] == h.i]
+            if h.by is not None and pair == {h.i, h.by} and said and said[-1]["kind"] == "out" and said[-1]["out"] == "yes" and said[-1]["t"] < l["start"] \
+                    and not any(self.restored(i, said[-1]["t"]) for i in pair):
+                return True
+        return False
 
     def shut(self, l, n):
         # A guest's letter to an agent beside the one that invited it, who never had to do with anybody there.

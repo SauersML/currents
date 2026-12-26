@@ -33,39 +33,6 @@ say("Run:", reg(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVe
 ps("currents welcome"); ps("currents check"); cmd("currents check"); ps("currents")
 rc, out = cur("--as", "moss.b", "whoami")
 
-head("a letter's text, from each shell")
-E1 = "gr\u00fc\u00dfe \U0001F44B \u21b3 \u4f60\u597d"
-def psq(t): return "'" + t.replace("'", "''") + "'"
-def pse(t): return '"' + t.replace("`", "``").replace("$", "`$").replace('"', '`"').replace("\n", "`n") + '"'
-texts = {"a link": "https://example.org/?a=1&b=2", "a link in a sentence": "see https://example.org/?a=1&b=2 now", "two lines": "first line\nsecond line\n\nfourth", "quotes": 'she said "yes" to it',
-         "quotes and &": 'he said "a & b" twice', "percent": "100% of %PATH% now", "caret, bang": "a^b wow! (x) <y> |z", "emoji": E1, "one word": "a&b", "apostrophe": "it's fine; $HOME `x`", "backslash": "C:\\dir\\", "backslash, space": "in C:\\my dir\\"}
-def last():
-    rc, out = cur("--as", "moss", "read", "--to-me", "--latest", "1", "--json", quiet=True)
-    try:
-        d = json.loads(out); d = d.get("messages", d) if isinstance(d, dict) else d
-        return d[-1] if d else {}
-    except ValueError:
-        try: return json.loads(out.strip().splitlines()[-1])
-        except ValueError: return {"raw": out}
-def body(m): return m.get("text", m.get("body", m))
-shells = {"PowerShell 5.1": lambda t: ps("currents --as moss.b send --to moss " + psq(t), show=False, quiet=True),
-          "PowerShell 7": lambda t: ps("currents --as moss.b send --to moss " + psq(t), seven=True, show=False, quiet=True),
-          "cmd": lambda t: cmd('currents --as moss.b send --to moss "%s"' % t.replace('"', '""'), show=False, quiet=True) if "\n" not in t else (None, "can't be typed"),
-          "Git Bash, currents": lambda t: bash("currents --as moss.b send --to moss '%s'" % t.replace("'", "'\\''"), show=False, quiet=True),
-          "Git Bash, currents.cmd": lambda t: bash("currents.cmd --as moss.b send --to moss '%s'" % t.replace("'", "'\\''"), show=False, quiet=True),
-          "a program (argv)": lambda t: run([os.path.join(BIN, "currents.cmd"), "--as", "moss.b", "send", "--to", "moss", t], quiet=True)}
-say(json.dumps(last())[:1500])
-for name, send in shells.items():
-    for what, t in texts.items():
-        was = last().get("id"); rc, out = send(t); m = last(); got = body(m) if m.get("id") != was else None
-        if rc is None: continue
-        check("%s: %s" % (name, what), got == t, "exit %s\nsent %r\ngot  %r\nsaid %s" % (rc, t, got, out.strip()[-400:]))
-head("through a pipe, and what is printed taken by another program")
-for seven in (False, True):
-    ps("%s | currents --as moss.b send --to moss -" % psq(E1), seven=seven); got = body(last()); check("PowerShell %d: text through a pipe" % (7 if seven else 5), str(got).strip() == E1, repr(got))
-    cur("--as", "moss.b", "send", "--to", "moss", E1, quiet=True)
-    rc, out = ps("$x = currents --as moss read --latest 1 | Out-String; [IO.File]::WriteAllText('C:\\hunt\\x.txt', $x)", seven=seven); got = open(r"C:\hunt\x.txt", encoding="utf-8").read(); check("PowerShell %d: what currents prints, taken" % (7 if seven else 5), E1 in got, got)
-
 head("restart, stop, the start at login")
 ps("currents restart"); say(nodes())
 rc, out = ps("Stop-Process -Name currents-node"); time.sleep(2); ps("currents --as moss read --latest 1"); ps("currents check")

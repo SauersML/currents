@@ -48,7 +48,9 @@ def run(argv, env=None, input=None, timeout=300, cwd=None, quiet=False):
         except subprocess.TimeoutExpired: rc = "timeout"
         except OSError as e: rc = repr(e)
         o.seek(0); raw = o.read()
-    out = raw.decode("utf-8", "replace").replace("\r\n", "\n")
+    try: out = raw.decode("utf-8")
+    except UnicodeDecodeError: out = raw.decode("cp437")   # what PowerShell and cmd say themselves
+    out = out.replace("\r\n", "\n")
     if not quiet: say("[exit %s, %.1f s]" % (rc, time.time() - began), out.strip()[:6000])
     return rc, out
 def ps(line, policy=None, seven=False, show=True, **k):

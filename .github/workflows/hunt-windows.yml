@@ -19,6 +19,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: The first day of somebody whose name has a space and an accent, without admin rights
+      - name: Agent programs, a closed terminal, files held open, another home
         shell: pwsh
-        run: ./tests/hunt_windows/as_user.ps1 day1.py
+        run: ./tests/hunt_windows/as_user.ps1 day2.py

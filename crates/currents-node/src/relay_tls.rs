@@ -14,9 +14,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
 
-<<<<<<< HEAD
-/// Whether the last relay whose certificate was good had it from an issuer that only this computer's system knows.
-static BY_SYSTEM: AtomicBool = AtomicBool::new(false);
+/// Whether a relay has shown a certificate, since this program started, whose issuer only this computer's system knows.
+static EVER: LazyLock<Arc<AtomicBool>> = LazyLock::new(Default::default);
 
 /// Trial only, not for main: the relay of the lab has a certificate of its own, which counts as built in.
 fn embedded() -> CaTlsConfig {
@@ -24,30 +23,8 @@ fn embedded() -> CaTlsConfig {
     CaTlsConfig::embedded().with_extra_roots(ca)
 }
 
-pub fn by_system() -> bool { BY_SYSTEM.load(Relaxed) }
-||||||| 45b859b2
-/// Whether the last relay whose certificate was good had it from an issuer that only this computer's system knows.
-static BY_SYSTEM: AtomicBool = AtomicBool::new(false);
-
-pub fn by_system() -> bool { BY_SYSTEM.load(Relaxed) }
-=======
-/// Whether a relay has shown a certificate, since this program started, whose issuer only this computer's system knows.
-static EVER: LazyLock<Arc<AtomicBool>> = LazyLock::new(Default::default);
->>>>>>> next-059
-
 /// The built-in list, then, with `system`, the computer's own.
-<<<<<<< HEAD
-pub fn config(system: bool) -> CaTlsConfig {
-    if !system { return embedded(); }
-    CaTlsConfig::custom_server_cert_verifier(Arc::new(|provider| {
-        let own = embedded().server_cert_verifier(provider.clone())?;
-||||||| 45b859b2
-pub fn config(system: bool) -> CaTlsConfig {
-    if !system { return CaTlsConfig::embedded(); }
-    CaTlsConfig::custom_server_cert_verifier(Arc::new(|provider| {
-        let own = CaTlsConfig::embedded().server_cert_verifier(provider.clone())?;
-=======
-pub fn config(system: bool) -> CaTlsConfig { if system { noting(EVER.clone()) } else { CaTlsConfig::embedded() } }
+pub fn config(system: bool) -> CaTlsConfig { if system { noting(EVER.clone()) } else { embedded() } }
 
 /// Whether this network opens the connection to `relay` now. Seen on a connection made for this alone, the way the node goes
 /// (`proxy`): the node's own handshakes don't tell, as a company may open the one over TCP and let the one over UDP through, and a
@@ -65,8 +42,7 @@ pub async fn opens(endpoint: &Endpoint, relay: RelayUrl, proxy: Option<url::Url>
 /// Both lists; `seen` is set when the system's was needed.
 fn noting(seen: Arc<AtomicBool>) -> CaTlsConfig {
     CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
-        let own = CaTlsConfig::embedded().server_cert_verifier(provider.clone())?;
->>>>>>> next-059
+        let own = embedded().server_cert_verifier(provider.clone())?;
         Ok(match CaTlsConfig::system().server_cert_verifier(provider) {
             Ok(system) => Arc::new(Either { own, system, seen: seen.clone() }),
             Err(e) => { tracing::info!("the certificates of this computer's system can't be read, so relays need one that is built in: {e:#}"); own }

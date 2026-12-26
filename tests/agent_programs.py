@@ -144,7 +144,9 @@ class Window:
     def type(self, line):
         for _ in range(5):  # a program may show its prompt before it takes what is typed there
             size = len(self.raw)
-            self.write(line.encode())
+            for c in line:
+                self.write(c.encode())
+                time.sleep(0.01)
             time.sleep(1)
             if len(self.raw) - size >= len(line) // 2:
                 break
@@ -227,6 +229,12 @@ class OpenCode(Program):
         put(self.files[0], {"$schema": "https://opencode.ai/config.json", "model": "pretend/test", "update": "disable", "providers": {"pretend": {
             "env": ["PRETEND_KEY"], "package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": "http://127.0.0.1:%d/v1" % port},
             "models": {"test": {"name": "Test"}}}}})
+
+    def window(self, *more):
+        w = super().window(*more)
+        until(lambda: "Ask anything" in w.screen(), 30)
+        time.sleep(10)  # OpenCode 1 shows that before it takes what is typed
+        return w
 
     def listed(self):
         return os.path.exists(home(".config", "opencode", "plugins", "currents.js")), "`opencode plugin list` doesn't name plugins in its folder"
@@ -358,7 +366,10 @@ def session(p):
     w = p.window()
     since = len(Model.asked)
     w.type("CALL whoami {}")
-    m = until(lambda: next((m for a in list(Model.asked)[since:] for who, text in a["turns"] if who == "tool"
+    if p.command == "pi":  # its extension has no whoami: the first letter says the name
+        m = any("currents_send" in a["tools"] for a in Model.asked[since:]) and seen(r"You are (\S+) in Currents")
+    else:
+        m = until(lambda: next((m for a in list(Model.asked)[since:] for who, text in a["turns"] if who == "tool"
                             for m in [re.search(r"You are (\S+) in Currents", text)] if m), None), 90)
     if not check("%s: a session has the mail tools, and a name" % p.title, m, w.shown()[-1500:]):
         return

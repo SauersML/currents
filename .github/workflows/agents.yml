@@ -11,7 +11,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 env:
   CURRENTS_REPO: ${{ github.repository }}
@@ -46,16 +45,7 @@ jobs:
         if: runner.os == 'Windows'
         run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
       - name: Build
-        env: {GH_TOKEN: "${{ github.token }}", NODE_RUN: "51991169782"}   # TEMPORARY: the node of an earlier run
-        run: |
-          mkdir -p "target/${{ matrix.target }}/release"
-          if [ -n "$NODE_RUN" ] && gh run download "$NODE_RUN" -n "node-${{ matrix.asset }}" -D "target/${{ matrix.target }}/release"; then chmod +x target/*/release/*; exit; fi
-          cargo build --locked --release -p currents-node --target ${{ matrix.target }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2  TEMPORARY
-        with:
-          name: node-${{ matrix.asset }}${{ matrix.only }}
-          path: target/${{ matrix.target }}/release/currents-node${{ matrix.exe }}
-          retention-days: 3
+        run: cargo build --locked --release -p currents-node --target ${{ matrix.target }}
       - name: Lay the files out as a release
         run: |
           mkdir dist

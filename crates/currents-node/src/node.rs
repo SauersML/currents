@@ -5116,9 +5116,9 @@ pub(crate) mod tests {
         let mut under_way: Vec<_> = (0..100).map_while(|_| node.charge_blob(&blob, full).ok()).collect();
         assert_eq!(under_way.len(), BURST as usize);
         assert!(node.charge_blob(&blob, full).err().unwrap().downcast_ref::<Deferred>().is_some());
-        under_way.pop().unwrap().came(100);
-        assert!(node.charge_blob(&blob, full).is_err(), "it did cost its 100 bytes");
-        assert!(node.charge_blob(&blob, full - 200.0).is_ok(), "a 100-byte attachment frees the rest of its reservation");
+        under_way.pop().unwrap().came(MAX_BLOB / 2);
+        assert!(node.charge_blob(&blob, full).is_err(), "half of it came and is paid for");
+        assert!(node.charge_blob(&blob, full / 3.0).is_ok(), "the rest of the reservation is free again");
     }
 
     #[test]

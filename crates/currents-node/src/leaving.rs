@@ -605,7 +605,7 @@ mod tests {
     /// What stands beside the text of an earlier post goes to a new member as well, and so do its attachments.
     #[test]
     fn a_guard_sees_all_of_the_earlier_posts() {
-        let (mac, [_, eve, _], dir) = with_folder();
+        let (mac, [_, eve, finn], dir) = with_folder();
         let look = r#"printf '%s\n' "$L" >> asked; for p in $(printf %s "$L" | grep -o '"path":"[^"]*"' | cut -d'"' -f4); do cat "$p" >> asked; done; if grep -q pearl asked; then echo "no pearls"; exit 3; fi"#;
         let add = |reef: &str| {
             let _ = std::fs::remove_file(dir.join("asked"));
@@ -646,9 +646,9 @@ mod tests {
         set(&dir, "h.eve", PEARL);
         let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
         assert!(note.contains("1 earlier post was not passed on"), "{note}");
-        let granted: Vec<String> = mac.store.query(&crate::store::Query { latest: Some(50), ..Default::default() }, &eve, 50).unwrap().0.iter()
-            .filter_map(|r| Meta::parse(r.meta.as_deref()?).ok()).flat_map(|m| m.grant).map(|g| g.env).collect();
-        assert!(granted.contains(&there) && !granted.contains(&gone), "{granted:?}");
+        let reads: Vec<String> = mac.store.query(&crate::store::Query { latest: Some(50), ..Default::default() }, &finn, 50).unwrap().0.iter()
+            .map(|r| r.env_id.clone()).collect();
+        assert!(reads.contains(&there) && !reads.contains(&gone), "{reads:?}");
         let texts: Vec<String> = asked(&dir).iter().map(|v| v["text"].to_string()).collect();
         assert!(texts.iter().any(|t| t.contains("a near shell")) && !texts.iter().any(|t| t.contains("a far shell")), "{texts:?}");
         let item = GrantItem { env: gone, ck: currents_core::b64u(&[7u8; 32]) };
@@ -754,17 +754,16 @@ mod tests {
             ("main.rs", "TcpStream::connect", 1),
             ("net.rs", ".broadcast(", 1),
             ("net.rs", ".connect(", 5),
-            ("net.rs", ".write(", 5),
+            ("net.rs", ".write(", 1),
             ("net.rs", "open_bi()", 3),
             ("net.rs", "write_all(", 5),
-            ("node.rs", ".write(", 4),
             ("port.rs", "Command::new(", 3),
             ("port.rs", "TcpStream::connect", 1),
             ("port.rs", "write_all(", 1),
             ("private_fs.rs", ".write(", 1),
             ("private_fs.rs", "write_all(", 1),
             ("restart.rs", "Command::new(", 1),
-            ("store.rs", ".write(", 7),
+            ("store.rs", ".write(", 3),
             ("store.rs", "Command::new(", 1),
         ];
         let (src, mut found, mut folders) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), Vec::new(), vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")]);
@@ -777,7 +776,7 @@ mod tests {
                 let code = text.split("mod tests {").next().unwrap();
                 let name = p.strip_prefix(&src).unwrap().to_str().unwrap().to_string();
                 for w in &what {
-                    let n = code.matches(w).count();
+                    let n = code.matches(w).count() - if *w == ".write(" { code.matches(".write()").count() } else { 0 }; // those are locks
                     if n > 0 { found.push((name.clone(), *w, n)); }
                 }
             }

@@ -19,7 +19,7 @@ import time
 import urllib.parse
 
 from names import Tools
-from two_nodes import Network, check, client_module, report, suite_args, wait_for
+from two_nodes import Network, check, client_module, free_port, report, suite_args, wait_for
 
 # What an agent's program may have put into this suite's environment: the person has none of it.
 for _name in client_module().AGENT_SIGNS:
@@ -55,9 +55,17 @@ def at_a_terminal(script, env, cwd, *args, timeout=60):
     return rc, b"".join(got).decode("utf-8", "replace").replace("\r\n", "\n")
 
 
+def no_node():
+    # The client as a module for checks against a stand-in: whatever isn't stood in for meets a closed port, never the node that somebody
+    # really has on this computer at the usual address.
+    im = client_module()
+    im.MAIL, im.node_key = "http://127.0.0.1:%d" % free_port(), lambda: "ed25519:stand-in"
+    return im
+
+
 def pages():
     # `read` against a stand-in for the node: a whole page of membership notices, and pages cut short.
-    im, asked, marked = client_module(), [], []
+    im, asked, marked = no_node(), [], []
     ident = {"name": "biscuit"}
 
     def m(seq, kind="post", who="moss"):
@@ -105,7 +113,7 @@ def pages():
 
 def short_answers():
     # "ok" to the one letter that waits, on a computer where a letter's ID begins with ok.
-    im, asked, sent = client_module(), [], []
+    im, asked, sent = no_node(), [], []
 
     def message(ident, mid):
         asked.append(mid)

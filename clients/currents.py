@@ -9731,6 +9731,13 @@ def cmd_live_offer(a):
     os._exit(0 if len(closed) == len(guests) else 1)
 
 
+def open_shell(program):
+    # Whether PROGRAM is a shell that takes its commands from the other agent: no script or command is among its arguments.
+    name = os.path.splitext(os.path.basename(program[0]))[0].lower()
+    marks = ("-", "/") if name in ("cmd", "powershell", "pwsh") else ("-",)
+    return name in SHELLS and all(w.startswith(marks) for w in program[1:])
+
+
 def live_program(a):
     # The program after `--` can start here, and a shell only if that is meant.
     if a.program:
@@ -9738,8 +9745,7 @@ def live_program(a):
             raise Fail("either --hold or a program after --, not both")
         if not typed_program(a.program[0]):
             raise Fail("there is no program %s here" % a.program[0])
-        shell = os.path.splitext(os.path.basename(a.program[0]))[0].lower() in SHELLS and a.program[1:2] in ([], ["-i"], ["-l"], ["-s"])
-        if shell and not a.let_them_type and not getattr(a, "to", None):
+        if open_shell(a.program) and not a.let_them_type and not getattr(a, "to", None):
             raise Fail("a shell at your end lets the other agent run any command here as you; if this machine's owner "
                        "wants that, add --let-them-type")
     if a.again and not a.program:

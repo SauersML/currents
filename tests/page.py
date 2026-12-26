@@ -590,10 +590,13 @@ def stays_put(d):
     time.sleep(0.3)
     first = "[...V.msgs.querySelectorAll('.msg p')].find(p => p.textContent === 'part 4 of letter 0').getBoundingClientRect().top"
     a = d.js(first)
+    card = "document.querySelector('#main .fcard .fm').textContent"
+    said = d.js(card)
     d.js("go(); 1")
     d.until("document.querySelector('#main .pic').naturalHeight === 300 && document.querySelector('#main .pic').offsetHeight > 200")
     b = d.js(first)
     check("a picture above it does not push it down", abs(a - b) < 3, (a, b))
+    check("while a picture is on its way its card says so, and then no more", "loading" in said and "loading" not in d.js(card), (said, d.js(card)))
     d.js("window.Then = Date; Date = class extends Then { constructor(...a) { if (a.length) super(...a); else super(Then.now() + 864e5); } }; 1")
     got = d.until("[...V.msgs.querySelectorAll('.day')].at(-1).textContent === 'Yesterday'", 10)
     check("after midnight, Today is Yesterday", got, d.js("[...V.msgs.querySelectorAll('.day')].map(x => x.textContent)"))

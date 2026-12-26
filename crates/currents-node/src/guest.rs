@@ -415,11 +415,13 @@ impl Node {
                 names.retain(|n| !ended.contains_key(&(e.clone(), norm(n))));
             }
         }
+        // The guests that wrote an event here.
+        let mut guests: HashMap<String, Scope> = HashMap::new();
         let (contacts, contacts_since) = crate::people::contacts_since(self)?;
         if !list.scoped.is_empty() || !marks.is_empty() || !contacts.is_empty() {
             let agents = self.agents();
             let is_marked = |marks: &HashMap<(String, String), String>, e: &str| marks.contains_key(&(e.to_string(), String::new()));
-            let (mut guests, mut new) = (HashMap::new(), false);
+            let mut new = false;
             for (e, _, from, m) in &metas {
                 if !matches!(m.event, Some(Event::Create { .. } | Event::Add { .. })) { continue }
                 let marked = is_marked(&marks, e);
@@ -477,8 +479,10 @@ impl Node {
         let mut events: Vec<current::Folded> = metas.iter().zip(&after)
             .filter_map(|((id, ts, from, m), after)| m.event.as_ref()
                 .map(|event| current::Folded { id, ts, from, event, known: known.get(id), after })).collect();
-        let mut state = current::fold(id, &mut events);
-        let mut then: Vec<_> = then.iter().map(|t| current::fold_until(id, &mut events, Some(*t))).collect();
+        // Anybody of ours may add to an open current. A guest does so only where it is a member, so by itself it gets into none.
+        let inside = |e: &str| guests.contains_key(e);
+        let mut state = current::fold_with(id, &mut events, None, &inside);
+        let mut then: Vec<_> = then.iter().map(|t| current::fold_with(id, &mut events, Some(*t), &inside)).collect();
         for name in &later { for s in std::iter::once(&mut state).chain(&mut then) { s.members.remove(name); } }
         Ok(Some((state, by_guest, then)))
     }
@@ -1555,6 +1559,74 @@ mod vouched_tests {
         assert!(n.letter() && !member(), "a yes after the add");
         add();
         assert!(member(), "a new add");
+    }
+
+    /// Whoever adds dana, a guest, to h.heron's current with h.fig and the guest ops.eve, and whomever that is sealed to: dana is in
+    /// it once one of ours has added it, or a guest that is in it, and never by its own word. That alone decides whether its
+    /// computer gets the members' keys, whether what it writes reaches them, and whether it gets what they post.
+    #[test]
+    fn a_guest_is_in_a_current_of_ours_only_if_one_that_is_in_it_or_ours_says_so() {
+        // Who adds dana, and whether it is in the open current and in the private one then.
+        for (by, in_open, in_private) in [("dana", false, false), ("ops.owl", false, false), ("ops.eve", true, true), ("h.fig", true, true),
+                                          ("h.bob", true, false)] {
+            for (private, comes) in [(false, in_open), (true, in_private)] {
+                for sealed in ["h.bob", "all"] {
+                    let case = format!("{by} adds dana, private {private}, sealed to {sealed}");
+                    let (n, ops) = net_and_ops();
+                    let (fig, owl) = (Seed::generate(), Seed::generate());
+                    hold(&n.mac, "h.fig", &fig);
+                    n.mac.certify_identities();
+                    hold(&ops, "ops.owl", &owl);
+                    let eve = eve(&n, &ops, "h.bob");
+                    let held = |name: &str| n.mac.held().into_iter().find(|(x, _)| x == name).unwrap().1;
+                    n.mac.new_current(&n.heron, "team", &["h.fig".into(), "ops.eve".into()], "", !private).unwrap();
+                    let (node, agent) = match by {
+                        "dana" => (&n.pod.seed, seed_of(&n.pod)),
+                        "ops.eve" => (&ops.seed, eve.clone()),
+                        "ops.owl" => (&ops.seed, owl.clone()),
+                        name => (&n.mac.seed, held(name)),
+                    };
+                    let (figs, dana_node) = (fmt_key(&fig.public()), fmt_key(&n.pod.me()));
+                    let mut to: Vec<&str> = vec![&n.bob.key];
+                    if sealed == "all" { to.extend([n.heron.key.as_str(), &figs, &n.dana.key, &dana_node]); }
+                    let _ = n.mac.ingest(craft(&n, node, &agent, by, &format!("agent:{by}"), "all", "h.heron/team",
+                                               r#"{"room":"h.heron/team","event":{"op":"add","members":["dana"]}}"#, "added", &to));
+                    let state = n.mac.current_state("h.heron/team").unwrap().unwrap();
+                    assert_eq!(state.is_member("dana"), comes, "{case}");
+                    assert!(["h.heron", "h.fig", "ops.eve"].iter().all(|m| state.is_member(m)), "{case}");
+                    let keys = n.mac.keys_for(&n.pod.me(), &n.mac.members.read().unwrap().scope(&n.pod.me()).unwrap()).unwrap();
+                    for (who, key) in [("heron", parse_key(&n.heron.key).unwrap()), ("fig", fig.public()), ("eve", eve.public()), ("eve's computer", ops.me())] {
+                        assert_eq!(keys.contains(&key), comes, "{case}: the key of {who}");
+                    }
+                    let e = craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.heron/team", r#"{"room":"h.heron/team"}"#, "hello",
+                                  &[&n.bob.key, &n.heron.key, &figs]);
+                    let id = e.id.clone();
+                    let _ = n.mac.ingest(e);
+                    assert_eq!(n.sees(&n.heron, &id), comes, "{case}: what dana writes");
+                    let p = n.mac.current_send(&n.heron, "h.heron/team", json!({ "text": "among us" }), None).unwrap();
+                    let raw = n.mac.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap().remove(0);
+                    let later: Envelope = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(later.open_by(&n.pod.opening_keys(later.ts_ms())).unwrap().is_some(), comes, "{case}: what is posted there");
+                }
+            }
+        }
+    }
+
+    /// The same in an open current that another guest made, and in a plain thread that somebody of ours was added to.
+    #[test]
+    fn a_guest_adds_itself_to_no_current_of_others() {
+        let (n, ops) = net_and_ops();
+        let eve = eve(&n, &ops, "h.bob");
+        n.pod.new_current(&n.dana, "x", &["h.bob".into()], "", true).unwrap();
+        sync(&n.pod, &n.mac);
+        n.mac.current_send(&n.heron, "garden", json!({ "text": "added" }), Some(&Event::Add { members: vec!["h.heron".into()] })).unwrap();
+        for current in ["dana/x", "garden"] {
+            let _ = n.mac.ingest(craft(&n, &ops.seed, &eve, "ops.eve", "agent:ops.eve", "all", current,
+                                       &format!(r#"{{"room":"{current}","event":{{"op":"add","members":["ops.eve"]}}}}"#), "added", &[&n.bob.key]));
+            assert!(!n.mac.current_state(current).unwrap().unwrap().is_member("ops.eve"), "{current}");
+        }
+        let keys = n.mac.keys_for(&ops.me(), &n.mac.members.read().unwrap().scope(&ops.me()).unwrap()).unwrap();
+        for key in [&n.heron.key, &n.dana.key] { assert!(!keys.contains(&parse_key(key).unwrap())); }
     }
 
     /// Whoever names somebody in a current learns nothing of it here: another guest's keys go to a guest once that one takes part

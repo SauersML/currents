@@ -433,6 +433,11 @@ pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
 
 /// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
 pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> State {
+    fold_with(id, events, until, &|_| false)
+}
+
+/// The same, where the add with an id for which `inside` is true counts only if its writer is a member then, in an open current too.
+pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, inside: &dyn Fn(&str) -> bool) -> State {
     if let Some((a, b)) = dm_pair(id) {
         let members = [(a, String::new()), (b, String::new())].into_iter().collect();
         return State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),
@@ -482,7 +487,7 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
             }
             _ if !s.created => {}
             Event::Add { .. } => {
-                if !may_write {
+                if !may_write || (!member && inside(e.id)) {
                     continue;
                 }
                 let mut todo = vec![(at, e)];

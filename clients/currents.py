@@ -8967,7 +8967,10 @@ def install_notify_job():
         os.unlink(path)  # systemd looks elsewhere for its units: cron, then
     if shutil.which("crontab"):
         line = "@reboot " + " ".join(["%s=%s" % (k, shlex.quote(v)) for k, v in env.items()] + list(map(shlex.quote, argv))).replace("%", "\\%")
-        rest = _without_job(_quiet("crontab", "-l").stdout, label)
+        old = _quiet("crontab", "-l")
+        if old.returncode and not re.search("no crontab|no such file", old.stderr, re.I):
+            return None  # it could not be read: writing now would leave our lines alone in it
+        rest = _without_job(old.stdout, label)
         return "cron" if not _quiet("crontab", "-", input=rest + "# %s\n%s\n" % (label, line)).returncode else None
     return None
 

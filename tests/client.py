@@ -2161,6 +2161,30 @@ def the_systems_proxy():
     print("ok: the system's web proxy is found, and handed to the node")
 
 
+def a_crontab_that_cannot_be_read():
+    # The job that keeps waiters running goes beside what the crontab holds; where that can't be read, nothing is written.
+    im = load()
+    kept, wrote = (im.os, im.sys, im._quiet, im.shutil, im.job_paths), []
+    fake = lambda real, **more: type("fake", (), {"__getattr__": lambda self, n: more[n] if n in more else getattr(real, n)})()
+    answer = lambda out="", err="", code=0: subprocess.CompletedProcess([], code, out, err)
+    try:
+        im.os, im.sys = fake(os, name="posix"), fake(sys, platform="linux")
+        im.shutil = fake(shutil, which=lambda n: "/usr/bin/crontab" if n == "crontab" else None)
+        im.job_paths = lambda: ("org.currents.test", "/nowhere/unit")
+        for table, says, want in [
+                (answer("0 5 * * * backup\n"), "cron", "0 5 * * * backup\n# org.currents.test\n@reboot "),
+                (answer("", "no crontab for robin\n", 1), "cron", "# org.currents.test\n@reboot "),
+                (answer("", "crontab: can't open 'robin': No such file or directory\n", 1), "cron", "# org.currents.test\n@reboot "),
+                (answer("", "crontabs/robin: Permission denied\n", 1), None, None)]:
+            wrote.clear()
+            im._quiet = lambda *a, **k: table if a == ("crontab", "-l") else wrote.append(k["input"]) or answer()
+            assert im.install_notify_job() == says, (table, says)
+            assert not wrote if want is None else len(wrote) == 1 and wrote[0].startswith(want), wrote
+    finally:
+        im.os, im.sys, im._quiet, im.shutil, im.job_paths = kept
+    print("ok: a crontab that can't be read is left as it is")
+
+
 def every_code_is_explained():
     # Each code of `currents check` stands in docs/networks.md, once, and each finds the answer it is for in the client's own words.
     im = load()
@@ -3469,6 +3493,7 @@ if __name__ == "__main__":
     one_key_for_a_name()
     one_process_only()
     the_systems_proxy()
+    a_crontab_that_cannot_be_read()
     every_code_is_explained()
     the_view_can_be_read()
     limits_allow_for_the_machine()

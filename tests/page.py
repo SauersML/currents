@@ -9,12 +9,14 @@ The page runs in Chrome without a window (CURRENTS_CHROME names another one). Wh
 tested, and it says so. With SHOTS=DIR it leaves pictures there.
 """
 import base64
+import http.server
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 from current import ui_req
@@ -154,7 +156,14 @@ def files(chrome, work, letters):
     """Files are attached in the open thread, a private current, go out with the letter, and open as what they are."""
     # A picture of 2 x 2, a table, a page that would like to run a script, and more than a small call may have.
     picture = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4siQBiBggFAA5fgfhdg73uAAAAABJRU5ErkJggg==")
-    page = b"<h1>The beds</h1><style>h1 { color: red }</style><script>parent.reached = 1; top.document.title = 'reached'</script>"
+    # Whoever loads something from here is seen.
+    asked, there = [], http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Seen", (http.server.BaseHTTPRequestHandler,), {
+        "do_GET": lambda self: (asked.append(self.path), self.send_error(404)), "log_message": lambda self, *a: None}))
+    threading.Thread(target=there.serve_forever, daemon=True).start()
+    at = "http://127.0.0.1:%d/" % there.server_port
+    page = ("<h1>The beds</h1><style>h1 { color: red; background: url(%scss) }</style><link rel=stylesheet href='%slink'><img src='%simg'>"
+            "<iframe src='%sframe'></iframe><script src='%ssrc'></script><script>parent.reached = 1; top.document.title = 'reached'; "
+            "fetch('%sfetch')</script>" % ((at,) * 6)).encode()
     big = os.urandom(3 << 20)
     have = {"seed.png": picture, "beds.csv": b'bed,what\n1,"beans, tall"\n2,peas\n', "plan.html": page, "sack.bin": big}
     for name, data in have.items():
@@ -190,10 +199,25 @@ def files(chrome, work, letters):
             chrome.shot("viewer")
         chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
         check("  Escape shuts it", chrome.until("!document.querySelector('.reader')"))
-    time.sleep(1)
-    check("the page in the file reached nothing", chrome.js("window.reached") is None and chrome.js("document.title") != "reached")
+    title = "document.querySelector('.reader .rh b').textContent"
+    chrome.click(card % json.dumps("seed.png"))
+    chrome.until("!!%s" % (shown % ".full"))
+    steps = [chrome.js(title)]
+    button = "[...document.querySelectorAll('.reader .nav button')].find(b => b.textContent.includes(%s))"
+    for press in (lambda: chrome.click(button % "'next'"), lambda: chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))"),
+                  lambda: chrome.click(button % "'prev'")):
+        press()
+        chrome.until("%s !== %s && !document.querySelector('.reader .body').innerText.includes('Opening')" % (title, json.dumps(steps[-1])))
+        steps.append(chrome.js(title))
+    check("the viewer steps to the next file and back", steps == ["seed.png", "beds.csv", "plan.html", "beds.csv"]
+          and "beans, tall" in chrome.js("document.querySelector('.reader .body').innerText"), steps)
+    chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
+    time.sleep(2)
+    there.shutdown()
+    check("the page in the file ran no script", chrome.js("window.reached") is None and chrome.js("document.title") != "reached")
+    check("and loaded nothing", not asked, asked)
     # What that file wanted was refused in its own frame, and Chrome says so.
-    other = [x for x in chrome.said[said:] if not any(w in x for w in ("inline", "sandboxed", "sandbox"))]
+    other = [x for x in chrome.said[said:] if not any(w in x for w in ("inline", "sandbox", at))]
     check("nothing else was refused", not other, other)
     del chrome.said[said:]
     chrome.click("document.querySelector('#main .filesbtn')")
@@ -369,8 +393,16 @@ def main():
         time.sleep(3)
         check("and nothing that was for everyone here", not any(map(fern_has, ("more news", "glad you like it", "leak"))))
         check("heron has nothing of what was for fern", not any(has("heron", x) for x in ("basil first", "then the beans", "and the peas", "a long answer")))
-        check("the page's policy refused nothing, and the console is empty", chrome.js("window.refused") == [] and not chrome.said,
-              (chrome.js("window.refused"), chrome.said))
+        refused = chrome.js("window.refused")
+        chrome.open(cl("moss", "ui")[1].split()[0])
+        thread_row = "[...document.querySelectorAll('#list button')].find(b => b.querySelector('.n') && b.innerText.split('\\n')[0] === 'moss/beds')"
+        chrome.until("!!" + thread_row)
+        chrome.click(thread_row)
+        got = chrome.until("document.querySelectorAll('#main .fcard').length === 4")
+        check("a link that only reads shows the files, and has no paperclip and no field", got
+              and chrome.js("!document.querySelector('.attach') && !document.querySelector('input[type=file]') && !document.querySelector('#main textarea')"))
+        check("the page's policy refused nothing, and the console is empty", refused == chrome.js("window.refused") == [] and not chrome.said,
+              (refused, chrome.js("window.refused"), chrome.said))
     finally:
         if chrome:
             chrome.stop()

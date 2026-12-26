@@ -6677,6 +6677,38 @@ pub(crate) mod tests {
         assert_eq!(receipt_rows(&ops), 0);
     }
 
+    /// A post in a private current with full history, and a member added within the ten minutes before the notice: nobody waits
+    /// for a receipt from who wasn't there. Who was there and has not got it is named all the same.
+    #[test]
+    fn who_is_added_after_a_post_is_no_missing_receipt() {
+        use currents_core::current::{Event, History};
+        for there in [false, true] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            mac.receipt_node(&fmt_key(&pod.seed.public()));
+            let members = if there { vec!["dana".to_string()] } else { vec![] };
+            let event = Event::Create { private: true, history: History::Full, topic: String::new(), members };
+            mac.current_send(&bob, "h.bob/plan", json!({ "text": "a current" }), Some(&event)).unwrap();
+            mac.store.conn().execute("DELETE FROM alarms", []).unwrap();
+            let post = mac.current_send(&bob, "h.bob/plan", json!({ "text": "hello" }), None).unwrap().row;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if !there {
+                assert!(mac.receipts_json(&post).as_array().unwrap().is_empty());
+                mac.current_op(&bob, &json!({ "op": "add", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+            }
+            let row = mac.store.row_of(&post.env_id).unwrap().unwrap();
+            assert!(row.readers.as_deref().unwrap().contains(",dana,"), "dana can read it");
+            // As if a reader had been there who has a receipt to send: the alarm of the post, due now.
+            mac.store.conn().execute("DELETE FROM alarms", []).unwrap();
+            mac.store.conn().execute("INSERT INTO alarms (env_id, due) VALUES (?, 0)", [&post.env_id]).unwrap();
+            mac.check_alarms();
+            let told: i64 = mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get(0)).unwrap();
+            assert_eq!(told, there as i64, "there from the start: {there}");
+            let shown = mac.receipts_json(&row);
+            assert_eq!((shown[0]["to"].as_str(), shown[0]["added_later"] == json!(true)), (Some("dana"), !there), "{shown}");
+        }
+    }
+
     /// A reader's node the sender's node never synced with (one met through a hub or a current's vouch) can deliver no
     /// receipt: none is held or mailed, and the sender sees "no receipts from its node" and gets no undelivered
     /// notice. Another node cannot take receipts held for the sender's node, by fetch or by acknowledging them.

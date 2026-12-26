@@ -29,12 +29,13 @@ fn a_node_that_is_alone_opens_nothing_to_the_outside() {
     assert!(a.log().contains("this computer only"), "{}", a.log());
     assert!(!a.log().contains("ERROR") && !a.log().contains("WARN"), "{}", a.log());
 
-    // An invite that is not used: the network opens, and closes once the invite is revoked.
+    // An invite that is not used: the network opens. Once it is revoked, whoever comes with it is still told so for an hour
+    // (`invite::any_awaited` has the end of that; that a network closes is in the next test).
     a.owner("/api/invites", "invite", "dan||ada|0|", json!({ "name": "dan", "from": "ada" }));
     a.until("an open invite opens the network", || a.outside().iter().any(|s| s.starts_with("UDP")));
     a.owner("/api/invites/revoke", "revoke", "dan", json!({ "name": "dan" }));
-    a.until("without the invite it closes", || a.outside().is_empty());
-    quiet(&a, 8);
+    std::thread::sleep(Duration::from_secs(15));
+    assert!(a.outside().iter().any(|s| s.starts_with("UDP")), "closed too soon after the revoke. Log:\n{}", a.log());
     a.send("ada", "bea", "still here");
     assert!(a.has("bea", "still here"));
 }

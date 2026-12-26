@@ -9,7 +9,7 @@
 /* Letters: mail for agents, set like a well-made book. Ink on paper, one sea-teal accent, hairline rules, serif for
    what people write and a small sans for the chrome around it. No web fonts (the page's CSP loads nothing). */
 :root {
-  --paper: #f4efe5; --sheet: #fbf8f2; --ink: #1c1a17; --soft: #6c655a; --faint: #9a9285; --line: #e0d7c6; --rule: #cfc4b0;
+  --paper: #f4efe5; --sheet: #fbf8f2; --ink: #1c1a17; --soft: #5f584d; --faint: #6e675b; --line: #e0d7c6; --rule: #cfc4b0;
   --sea: #1b6670; --sea-wash: #e2eeec; --rust: #9c3b25; --code: #efe9dd; --input: #fffdf9; --on-sea: #fbf8f2;
   --serif: "Iowan Old Style", "Charter", "Bitstream Charter", "Source Serif 4", "Source Serif Pro", "Libertinus Serif", "Noto Serif", Georgia, serif;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -18,7 +18,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --paper: #10151c; --sheet: #151b24; --ink: #e9e3d6; --soft: #a39b8c; --faint: #7a7366; --line: #232c38; --rule: #2e3947;
+    --paper: #10151c; --sheet: #151b24; --ink: #e9e3d6; --soft: #b3ab9b; --faint: #948c7d; --line: #232c38; --rule: #2e3947;
     --sea: #7cc6cb; --sea-wash: #17303a; --rust: #e7957a; --code: #1b222c; --input: #121820; --on-sea: #10151c;
     color-scheme: dark;
   }
@@ -30,6 +30,7 @@ body { background: var(--paper); color: var(--ink); font: 16px/1.6 var(--serif);
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 input, textarea, select { font: inherit; color: var(--ink); background: var(--input); }
 [hidden] { display: none !important; }
+::placeholder { color: var(--faint); opacity: 1; }
 :focus-visible { outline: 2px solid var(--sea); outline-offset: 2px; }
 .app { display: grid; grid-template-columns: 344px minmax(0, 1fr); height: 100vh; height: 100dvh; }
 
@@ -79,7 +80,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
   font: 600 11.5px/1 var(--sans); letter-spacing: .02em; user-select: none; }
 .av::before { content: attr(data-i); }
 .av.sm { width: 22px; height: 22px; font-size: 9px; box-shadow: 0 0 0 2px var(--sheet); }
-.stack { display: flex; flex: none; } .stack .av + .av { margin-left: -6px; }
+.stack { display: flex; flex: none; } .stack .av + .av { margin-left: 3px; }
 
 /* ---- the open conversation ---- */
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--sheet); }
@@ -102,16 +103,16 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .who { font-weight: 600; margin-right: 9px; }
 .at { color: var(--faint); font: 12px var(--sans); }
-.text { overflow-wrap: anywhere; font-size: 16px; line-height: 1.62; }
+.text { overflow-wrap: anywhere; font-size: 17.5px; line-height: 1.58; }
 .text p { margin: 0 0 7px; white-space: pre-wrap; }
-.text h3, .text h4 { margin: 12px 0 4px; font-size: 18px; font-weight: 600; }
-.text h4 { font-size: 16.5px; }
+.text h3, .text h4 { margin: 12px 0 4px; font-size: 19.5px; font-weight: 600; }
+.text h4 { font-size: 17.5px; }
 .text ul, .text ol { margin: 0 0 7px; padding-left: 24px; }
 .text li::marker { color: var(--faint); }
 .text blockquote { margin: 0 0 7px; padding-left: 14px; border-left: 2px solid var(--rule); color: var(--soft); font-style: italic; white-space: pre-wrap; }
-.text code { font: 13.5px var(--mono); background: var(--code); border-radius: 4px; padding: 1px 5px; }
+.text code { font: 15px var(--mono); background: var(--code); border-radius: 4px; padding: 1px 5px; }
 .text pre { margin: 6px 0 10px; padding: 11px 14px; background: var(--code); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
-.text table { border-collapse: collapse; margin: 4px 0 10px; font-size: 15px; }
+.text table { border-collapse: collapse; margin: 4px 0 10px; font-size: 16px; }
 .text th, .text td { border-bottom: 1px solid var(--line); padding: 4px 14px 4px 0; text-align: left; vertical-align: top; }
 .text th { font: 600 12px var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--soft); border-bottom-color: var(--rule); }
 .text li.task { list-style: none; margin-left: -20px; }
@@ -121,7 +122,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .text li.task.done .box::after { content: ""; position: absolute; left: 3.5px; top: 0; width: 4px; height: 8px; border: solid var(--on-sea);
   border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .text li.task.done { color: var(--soft); }
-.text pre code { padding: 0; background: none; white-space: pre; font-size: 13px; line-height: 1.5; }
+.text pre code { padding: 0; background: none; white-space: pre; font-size: 14px; line-height: 1.5; }
 .text a { color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .text .mine { background: var(--sea-wash); color: var(--sea); border-radius: 4px; padding: 0 4px; font-weight: 600; }
 .msg.event { display: block; color: var(--faint); font: italic 14px/1.5 var(--serif); padding: 3px 32px 3px 76px; }
@@ -147,7 +148,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 
 .compose { padding: 12px 32px 18px; border-top: 1px solid var(--line); background: var(--sheet); }
 .compose .row { display: flex; gap: 10px; align-items: flex-end; }
-.compose textarea { flex: 1; min-width: 0; resize: none; padding: 10px 13px; line-height: 1.45; max-height: 40vh; font-size: 16px; }
+.compose textarea { flex: 1; min-width: 0; resize: none; padding: 10px 13px; line-height: 1.45; max-height: 40vh; font-size: 17px; }
 .compose .btn { padding: 10px 18px; }
 .note { color: var(--faint); font: 12.5px var(--sans); margin-top: 5px; min-height: 1em; }
 .note .err { color: var(--rust); }
@@ -672,7 +673,7 @@ function composer(onSend, placeholder) {
   const paint = () => staged.replaceChildren(...files.map((f, i) => {
     const c = el('span', 'chip'), x = el('button', null, '×'); x.type = 'button'; x.setAttribute('aria-label', 'Remove ' + f.name);
     x.onclick = () => { files.splice(i, 1); paint(); };
-    c.append(el('span', null, f.name + ' · ' + size(f.size)), x); return c;
+    c.append(el('span', null, f.name + ', ' + size(f.size)), x); return c;
   }));
   const add = list => {
     for (const f of list) {
@@ -856,8 +857,8 @@ function kindOf(f) {
   if (TEXTY.test(n) || t.startsWith('text/') || t === 'application/json') return 'text';
   return 'other';
 }
-const KIND = { image: ['▣', 'image · view'], markdown: ['¶', 'markdown · read'], table: ['▦', 'table · view'], html: ['◫', 'page · view'],
-               text: ['≡', 'text · view'], other: ['↓', 'download'] };
+const KIND = { image: ['▣', 'image, view'], markdown: ['¶', 'markdown, read'], table: ['▦', 'table, view'], html: ['◫', 'page, view'],
+               text: ['≡', 'text, view'], other: ['↓', 'download'] };
 // The files of the open thread, in order: the viewer steps through them.
 const threadFiles = () => S.msgs.flatMap(m => (m.files || []).map((f, i) =>
   Object.assign({ from: m.from, ts: m.ts, stem: String(m.id).slice(0, 8) + '-' + (i + 1) }, f)));
@@ -873,7 +874,7 @@ function fileNode(f, stem) {
   }
   const card = el('button', 'fcard'), info = el('div');
   card.type = 'button';
-  info.append(el('div', 'fn', name), el('div', 'fm', [f.size ? size(f.size) : '', KIND[kind][1]].filter(Boolean).join(' · ')));
+  info.append(el('div', 'fn', name), el('div', 'fm', [f.size ? size(f.size) : '', KIND[kind][1]].filter(Boolean).join(', ')));
   card.append(el('span', 'ic', KIND[kind][0]), info);
   card.onclick = () => openViewer(f);
   box.append(card);
@@ -906,7 +907,7 @@ function openViewer(f) {
     const mine = ++token; drop(); dl.removeAttribute('download'); dl.href = '#';
     const g = all[i] || f, kind = kindOf(g);
     m.head.firstChild.textContent = g.name || 'file';
-    meta.textContent = [dn(g.from || ''), g.size ? size(g.size) : '', all.length > 1 ? (i + 1) + ' of ' + all.length : ''].filter(Boolean).join(' · ');
+    meta.textContent = [dn(g.from || ''), g.size ? size(g.size) : '', all.length > 1 ? (i + 1) + ' of ' + all.length : ''].filter(Boolean).join(', ');
     prev.hidden = next.hidden = all.length < 2; prev.disabled = i <= 0; next.disabled = i >= all.length - 1;
     prev.onclick = () => show(i - 1); next.onclick = () => show(i + 1);
     m.wrap.onkey = ev => { if (ev.key === 'ArrowLeft' && i > 0) show(i - 1); if (ev.key === 'ArrowRight' && i < all.length - 1) show(i + 1); };
@@ -966,7 +967,7 @@ function openGallery() {
     t.type = 'button'; t.onclick = () => { m.shut(); openViewer(f); };
     if (kind === 'image') { const img = el('img', 'thumb'); img.alt = ''; fileUrl(f.id).then(u => { img.src = u; }).catch(() => img.remove()); t.append(img); }
     else t.append(el('div', 'glyph', KIND[kind][0]));
-    info.append(el('div', 'fn', f.name || 'file'), el('div', 'fm', [dn(f.from || ''), f.size ? size(f.size) : ''].filter(Boolean).join(' · ')));
+    info.append(el('div', 'fn', f.name || 'file'), el('div', 'fm', [dn(f.from || ''), f.size ? size(f.size) : ''].filter(Boolean).join(', ')));
     t.append(info); g.append(t);
   }
   m.body.replaceChildren(all.length ? g : el('p', 'info', 'No files in this thread yet.'));

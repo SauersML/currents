@@ -150,6 +150,57 @@ def no_mail_yet(chrome, cl):
     chrome.said.clear()  # the refusal of that link
 
 
+def files(chrome, work, letters):
+    """Files are attached in the open thread, a private current, go out with the letter, and open as what they are."""
+    # A picture of 2 x 2, a table, a page that would like to run a script, and more than a small call may have.
+    picture = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4siQBiBggFAA5fgfhdg73uAAAAABJRU5ErkJggg==")
+    page = b"<h1>The beds</h1><style>h1 { color: red }</style><script>parent.reached = 1; top.document.title = 'reached'</script>"
+    big = os.urandom(3 << 20)
+    have = {"seed.png": picture, "beds.csv": b'bed,what\n1,"beans, tall"\n2,peas\n', "plan.html": page, "sack.bin": big}
+    for name, data in have.items():
+        with open(os.path.join(work, name), "wb") as f:
+            f.write(data)
+    root = chrome.call("DOM.getDocument", chrome.session)["root"]["nodeId"]
+    pick = chrome.call("DOM.querySelector", chrome.session, nodeId=root, selector="#main .compose input[type=file]")["nodeId"]
+    chrome.call("DOM.setFileInputFiles", chrome.session, nodeId=pick, files=[os.path.join(work, n) for n in have])
+    check("four files stand above the field", chrome.until("document.querySelectorAll('#main .staged .chip').length === 4"),
+          chrome.js("document.querySelector('#main .compose').innerText"))
+    chrome.write("files for the beds")
+    chrome.click("document.querySelector('#main .compose .btn')")
+    got, t = wait_for(lambda: [m for m in letters("moss/beds") if m["text"] == "files for the beds"], timeout=90, every=1)
+    check("they go out with the letter, whole", got and {f["name"]: f["size"] for f in got[0]["files"]} == {n: len(d) for n, d in have.items()}
+          and got[0]["mode"] == "private", got or chrome.js("document.querySelector('#main .note').innerText"))
+    check("and stand there no longer", chrome.until("!document.querySelector('#main .staged .chip') && !document.querySelector('#main textarea').value"))
+    check("each has its card, with size and kind", chrome.until("document.querySelectorAll('#main .fcard').length === 4")
+          and "beds.csv\n" in chrome.js("document.querySelector('#main').innerText") and "3.0 MB, download" in chrome.js("document.querySelector('#main').innerText"),
+          chrome.js("[...document.querySelectorAll('#main .fcard')].map(x => x.innerText)"))
+    check("the picture shows in the thread", chrome.until("[...document.querySelectorAll('#main .pic')].some(i => i.naturalWidth === 2)"))
+    card = "[...document.querySelectorAll('#main .fcard')].find(x => x.innerText.includes(%s))"
+    shown = "document.querySelector('.reader %s')"
+    said = len(chrome.said)
+    for name, there in (("seed.png", "!!%s && %s.naturalWidth === 2" % ((shown % ".full",) * 2)),
+                        ("beds.csv", "[...document.querySelectorAll('.reader td')].map(x => x.textContent).join('|') === '1|beans, tall|2|peas'"),
+                        ("plan.html", "!!%s && %s.getAttribute('sandbox') === ''" % ((shown % "iframe",) * 2)),
+                        ("sack.bin", "document.querySelector('.reader .body').innerText.includes('not shown here')")):
+        chrome.click(card % json.dumps(name))
+        check("%s opens as what it is" % name, chrome.until(there), chrome.js("(document.querySelector('.reader') || {}).innerText"))
+        saved = chrome.js("(document.querySelector('.reader a') || {}).download") or ""
+        check("  and is saved under a name of ours", saved.startswith("currents-") and name.split(".")[0] not in saved, saved)
+        if name == "seed.png":
+            chrome.shot("viewer")
+        chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
+        check("  Escape shuts it", chrome.until("!document.querySelector('.reader')"))
+    time.sleep(1)
+    check("the page in the file reached nothing", chrome.js("window.reached") is None and chrome.js("document.title") != "reached")
+    # What that file wanted was refused in its own frame, and Chrome says so.
+    other = [x for x in chrome.said[said:] if not any(w in x for w in ("inline", "sandboxed", "sandbox"))]
+    check("nothing else was refused", not other, other)
+    del chrome.said[said:]
+    chrome.click("document.querySelector('#main .filesbtn')")
+    check("all files of the thread stand in one list", chrome.until("document.querySelectorAll('.reader .tile').length === 4"))
+    chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
+
+
 def main():
     a, work = suite_args("currents")
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "fern")}
@@ -282,6 +333,8 @@ def main():
         got = field()
         check("a private current is as before", got == ["", "Send"], got)
         sends("roses at the back", "moss/beds", "private", "room:moss/beds")
+
+        files(chrome, work, letters)
 
         thread("mail:moss/beds", "about the beds")
         says("beside a current the letter is answered, too", alone, "Send")

@@ -2122,6 +2122,26 @@ print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_out
     print("ok: a suite's signal reaches one process")
 
 
+def the_view_can_be_read():
+    # Its faintest words stand out from what is behind them (4.5 to 1), in light and dark, and commas part what stands in one line.
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "currents-node", "src", "ui.html"), encoding="utf-8") as f:
+        page = f.read()
+
+    def light(colour):
+        parts = [int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in parts]
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    themes = [dict(re.findall(r"--([a-z-]+): (#[0-9a-f]{6});", block)) for block in re.findall(r":root \{(.*?)\}", page, re.S)]
+    assert len(themes) == 2, themes
+    for t in themes:
+        for words in ("ink", "soft", "faint", "sea", "rust"):
+            for behind in ("paper", "sheet", "input"):
+                a, b = sorted((light(t[words]), light(t[behind])))
+                assert (b + 0.05) / (a + 0.05) >= 4.5, (words, behind, t[words], t[behind], (b + 0.05) / (a + 0.05))
+    assert "\u00b7" not in page
+    print("ok: the view's words stand out from what is behind them")
+
+
 def limits_allow_for_the_machine():
     # A machine where a client starts in 2 s: 5 s may become 11 s, but never what a fault would take.
     import in_time as limits
@@ -3388,6 +3408,7 @@ if __name__ == "__main__":
     quiet_commands()
     one_key_for_a_name()
     one_process_only()
+    the_view_can_be_read()
     limits_allow_for_the_machine()
     every_command_in_help()
     current_wake()

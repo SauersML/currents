@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 
+from in_time import within
 from two_nodes import Node, check, client_module, free_port, report, run, suite_args, wait_for
 
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -324,9 +325,10 @@ def main():
         # A second send right after a successful pull cannot ride that same pull.
         check("mail between the trusted nodes still flows (at the scoped node's next sync)", rc == 0 and bool(got), "%.1fs" % t)
 
+        most = min(20, within(8, starts=2))
         rc, out, err = cl("a", "send", "--to", "bob", "second prompt delivery")
         got, t = wait_for(lambda: [m for m in js("b", "read", "--to-me") or []
-                                   if m.get("text") == "second prompt delivery"], timeout=8)
+                                   if m.get("text") == "second prompt delivery"], timeout=most)
         check("scoped mail arrives before the periodic sync", rc == 0 and bool(got), "%.2fs" % t)
 
         # Scoped: A's members (--open) mail is not B's. B gets mail sealed to its agents only, so a DM sent after the

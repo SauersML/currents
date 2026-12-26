@@ -2183,8 +2183,8 @@ impl Ctx {
                     kept.lacking.missed(id, cap, std::time::Instant::now());
                     continue;
                 };
-                let data = currents_core::b64u_decode(&b64)
-                    .filter(|d| (40..=cap).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
+                let data = block_in_place(|| currents_core::b64u_decode(&b64)
+                    .filter(|d| (40..=cap).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id));
                 let _ = block_in_place(|| node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full));
                 match data {
                     Some(data) => {

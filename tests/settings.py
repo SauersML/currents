@@ -292,7 +292,7 @@ def main():
     told = setup()
     check("somebody's own entry for Currents stays", json.loads(load(tools)) == {"mcpServers": {"currents": {"command": "/their/own"}}}, load(tools))
     check("a file it can't change is left, and named with what to add", load(gemini) == REFUSED["comments"].encode() and "exit 1" in told
-          and "Gemini CLI: found, but not set up in full: %s was left as it is" % gemini in told and "--harness gemini" in told, told)
+          and "Gemini CLI: found, but not set up in full: %s was left as it is" % gemini in told and '"mcpServers"' in told and "--harness gemini" in told, told)
     check("  and the others are set up all the same", ours(agy_file) == 3 and "Pi: set up; " in told, told)
     setup(remove=True)
     im.shutil.which = which

@@ -1165,7 +1165,7 @@ def antigravity():
 
             env = dict(os.environ, CURRENTS_URL=url, CURRENTS_DIR=keys,
                        ANTIGRAVITY_CONFIG_DIR=ag_cfg, CLAUDE_CONFIG_DIR=cc_cfg, PI_CODING_AGENT_DIR=os.path.join(d, "pi"),
-                       OPENCODE_CONFIG_DIR=os.path.join(d, "opencode"))
+                       OPENCODE_CONFIG_DIR=os.path.join(d, "opencode"), GEMINI_CLI_HOME=os.path.join(d, "gem & home"))
             # Strip CURRENTS_URL / CURRENTS_DIR when running the installed hook command so the test proves the
             # command itself exports them via `set` (Windows) or `VAR=val` (Unix).
             hook_env = {k: v for k, v in env.items() if k not in ("CURRENTS_URL", "CURRENTS_DIR")}
@@ -1333,6 +1333,32 @@ def antigravity():
                                          dict(hook_env, CURRENTS_DIR=os.path.join(d, "empty keys")))
                 check("Windows bare call branch runs under cmd /c from spaced &-path",
                       rc == 0 and out.strip() == b"{}", (rc, out, err))
+
+            # 7a. Gemini CLI: its hooks, run as it runs them (bash, on Windows PowerShell), on the same cursor.
+            rc, out = cl("notify", "install", "gemini")
+            check("notify install gemini", rc == 0 and "nothing can wake" in out.lower(), out)
+            with open(os.path.join(d, "gem & home", ".gemini", "settings.json"), encoding="utf-8") as f:
+                gem = json.load(f)
+            check("Gemini CLI gets the mail tools under the same name", gem["mcpServers"]["currents"]["args"][1:] == ["--as", "t.alice", "mcp", "--for", "gemini"]
+                  and gem["mcpServers"]["currents"]["env"] == {"CURRENTS_URL": url, "CURRENTS_DIR": keys}, gem)
+
+            def gemini(kind, **more):
+                line = gem["hooks"][kind][0]["hooks"][0]["command"]
+                p = subprocess.run((["powershell", "-NoProfile", "-NonInteractive", "-Command"] if os.name == "nt" else ["bash", "-c"]) + [line], env=hook_env,
+                                   input=json.dumps(dict(more, hook_event_name=kind, session_id="s1")).encode(), capture_output=True, timeout=60)
+                check("the %s hook ends well" % kind, p.returncode == 0, p.stderr)
+                return json.loads(p.stdout.decode("ascii"))
+            gemini("SessionStart")
+            check("no mail: nothing said", gemini("BeforeAgent", prompt="hi") == {} and gemini("AfterAgent") == {})
+            post("with the next prompt", "gemi1111")
+            got = gemini("BeforeAgent", prompt="hi").get("hookSpecificOutput") or {}
+            check("the next prompt brings the mail", got.get("hookEventName") == "BeforeAgent" and "gemi1111" in got.get("additionalContext", ""), got)
+            post("during the turn", "gemi2222")
+            got = gemini("AfterAgent", stop_hook_active=True)
+            check("a turn that went on for mail doesn't go on again", got == {}, got)
+            got = gemini("AfterAgent", stop_hook_active=False)
+            check("a turn that ends goes on once for mail that came meanwhile", got.get("decision") == "deny" and "gemi2222" in got.get("reason", ""), got)
+            check("and it is said once", gemini("BeforeAgent", prompt="hi") == {})
 
             # 7b. hooks.json covers every agy session on the host: once attached, only the attached conversation hears.
             state_file = os.path.join(keys, "notify.json")

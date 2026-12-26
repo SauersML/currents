@@ -82,9 +82,11 @@ class Window:
     def __init__(self, folder, *argv):
         os.makedirs(folder, exist_ok=True)
         self.raw, self.argv, env = b"", argv, dict(os.environ, TERM="xterm-256color", COLUMNS="160", LINES="50")
+        for k in ("CI", "GITHUB_ACTIONS", "CONTINUOUS_INTEGRATION"):  # with these some programs think that nobody is there
+            env.pop(k, None)
         if WINDOWS:
             from winpty import PtyProcess
-            self.p = PtyProcess.spawn([shutil.which(argv[0]), *argv[1:]], cwd=folder, dimensions=(50, 160))
+            self.p = PtyProcess.spawn([shutil.which(argv[0]), *argv[1:]], cwd=folder, dimensions=(50, 160), env=env)
             self.write = lambda b: self.p.write(b.decode())
             self.more = lambda: self.p.read(65536).encode("utf-8", "replace")
             self.end = lambda: self.p.terminate(force=True)
@@ -242,7 +244,7 @@ class Antigravity(Program):
             if "Choose your color scheme" in now or "trust" in now.lower() and "Yes" in now:
                 w.write(b"\r")
             elif "Terms of Service" in now:
-                for key in (b"\x1b[B", b"\x1b[B", b"\r") if step < 3 else (b"\x1b[B", b"\r") if step < 5 else (b"\x1b[C", b"\r"):
+                for key in (b"\x1b[B", b"\x1b[C", b"\r"):  # down to [Previous], right to [Done]
                     w.write(key)
                     time.sleep(0.5)
             else:
@@ -350,7 +352,11 @@ def session(p):
     since = len(Model.asked)
     word = letter(name)
     start = time.time()
-    if p.wakes:
+    line = r"\[Currents\] 1 new message for %s; not shown here" % re.escape(name)  # what Codex gets on Windows: how to read it
+    if p.wakes and WINDOWS and p.command == "codex":
+        check("Codex: a line about a letter starts a turn in the idle session, nothing typed", until(lambda: seen(line, since), 90), w.shown()[-1500:])
+        print("     after %.1f s" % (time.time() - start))
+    elif p.wakes:
         check("%s: a letter starts a turn in the idle session, nothing typed" % p.title, until(lambda: seen(word, since), 90), w.shown()[-1500:])
         print("     after %.1f s" % (time.time() - start))
     else:

@@ -228,6 +228,7 @@ def serve(port=0, log=None):
     """Starts it in the background; returns its port."""
     Model.log = log
     s = ThreadingHTTPServer(("127.0.0.1", port), Model)
+    s.handle_error = lambda *_: None  # a program that was closed in the middle of its question
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s.server_port
 

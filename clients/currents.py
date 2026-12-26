@@ -5922,6 +5922,8 @@ def by_hand(name, ours, piece):
         return "By hand, take out %s" % ("the entry currents under mcpServers" if ours is tools_entries or name.startswith(TOOLS_OF) else
                                          "the entries whose command has `--as %s notify hook`" % name)
     program = {claude_entries: "claude-code", antigravity_entries: "antigravity"}.get(ours)
+    if ours is gemini_entries and "hooks" in piece:
+        piece = dict(piece, **tools_piece(name, "--for", "gemini"))  # both go into the one file
     return ("To have the hooks in a folder of our own instead: currents --as %s notify install %s --separate\n" % (name, program) if program else "") + \
         "To add by hand, inside the outermost { } (where a key is there already, to what it holds):\n%s" % json.dumps(piece, indent=2, ensure_ascii=False)
 
@@ -9924,9 +9926,10 @@ def set_up_programs(name, waking=True):
         def job():
             if not here:
                 return None
-            have = attempt(program, names)
-            if have is None:
-                return ""
+            try:
+                have = names()
+            except (Fail, OSError, AttributeError, TypeError):
+                have = []  # what is wrong with the file, and what to add by hand, says the install
             mine = have[0] if have else prefix and prefix + program
             if not mine:
                 fails[program] = ["this computer's node certifies no name for it: " + names_rule()]

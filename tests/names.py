@@ -25,8 +25,8 @@ from two_nodes import check, client_env, free_port, report, run_client, suite_ar
 class Tools:
     """An agent program's connection to `currents mcp`."""
 
-    def __init__(self, script, env, cwd, client="claude-code", args=()):
-        self.p = subprocess.Popen([sys.executable, script, *args, "mcp"], env=env, cwd=cwd, stdin=subprocess.PIPE,
+    def __init__(self, script, env, cwd, client="claude-code", args=(), more=()):
+        self.p = subprocess.Popen([sys.executable, script, *args, "mcp", *more], env=env, cwd=cwd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
         self.n = 0
         self.hello = self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": client}})
@@ -39,7 +39,7 @@ class Tools:
         return msg.get("result") or msg.get("error")
 
     def call(self, tool, thread=None, **args):
-        r = self.ask("tools/call", {"name": tool, "arguments": args, "_meta": {"threadId": thread} if thread else {}})
+        r = self.ask("tools/call", {"name": tool, "arguments": args, "_meta": thread if isinstance(thread, dict) else {"threadId": thread} if thread else {}})
         return not r.get("isError"), (r.get("content") or [{"text": str(r)}])[0]["text"]
 
     def end(self):
@@ -289,6 +289,24 @@ def main():
         check("two entries --as alice are two names", {me(plain), me(fixed)} > {"alice"} and me(plain) != me(fixed), (me(plain), me(fixed)))
         plain.end()
         fixed.end()
+
+        # Antigravity says which conversation calls; Gemini CLI doesn't, and all its sessions share the name its hooks have.
+        agy = Tools(a.currents, env("a"), work, client="antigravity-client", args=("--as", "alice.antigravity"))
+        c1, c2 = ({"antigravity.google/root_conversation_id": str(uuid.uuid4())} for _ in range(2))
+        n1, n2 = me(agy, c1), me(agy, c2)
+        check("each Antigravity conversation has a name of its own", n1 != n2 and all(n.startswith("alice.antigravity") for n in (n1, n2)), (n1, n2))
+        ok, text = agy.call("set_name", c1, name="painter")
+        check("and picks one", ok and me(agy, c1) == "alice.painter" and me(agy, c2) == n2, text)
+        agy.end()
+        agy = Tools(a.currents, env("a"), work, client="antigravity-client", args=("--as", "alice.antigravity"))
+        check("a conversation that goes on has its name", me(agy, c1) == "alice.painter", me(agy, c1))
+        agy.end()
+        gemini = [Tools(a.currents, env("a"), work, client="gemini-cli-mcp-client", args=("--as", "alice.gemini"), more=("--for", "gemini")) for _ in range(2)]
+        check("two windows of Gemini CLI are one name", [me(g) for g in gemini] == ["alice.gemini"] * 2, [me(g) for g in gemini])
+        ok, text = gemini[0].call("whoami")
+        check("and it says so", "share this name" in text, text)
+        for g in gemini:
+            g.end()
 
         # Hooks: each session is woken by its own mail only.
         six = Claude()

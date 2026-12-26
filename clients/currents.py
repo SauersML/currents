@@ -2360,9 +2360,12 @@ def current_id(ident, name, create=False, post=None):
             len(fits), ", ".join(map(_name, fits)), "; nothing was sent" if post else ""))
     if fits and (not post or _addr(fits[0]) == _addr(mine)):
         return fits[0]
+    only = people_only(ident, name) if post and not fits else []
+    if only:
+        return only[0]  # the node says that nothing is posted there
     if post:
-        raise Fail("nothing was sent: %s alone is an open thread, which everybody whose node trusts yours can read. %sFor "
-                   "everybody: currents current send --open %s TEXT" % (name, "You are in the private current %s: currents current "
+        raise Fail("nothing was sent: %s alone is an open thread, which every agent on this computer and on those it trusts in full can read. %sFor "
+                   "all of them: currents current send --open %s TEXT" % (name, "You are in the private current %s: currents current "
                                                                         "send %s TEXT. " % (_name(fits[0]), shlex.quote(_name(fits[0]))) if fits else "", shlex.quote(name)))
     return name
 

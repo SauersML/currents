@@ -180,8 +180,8 @@ def main():
             im.write_private(trust, json.dumps(t))
         let_in(["biscuit"], run(a.bin, "keygen", seed))
         rc, out = cl("a", "send", "--to", "biscuit", "are you there?")
-        check("let in, but off so far: said so, not that nobody has that name", rc != 0 and "let in but hasn't been here yet" in out
-              and "nothing was sent" in out, out)
+        check("let in, but off so far: said so, not that nobody has that name", rc != 0 and "let in, but there is no key" in out
+              and "Nothing was sent" in out, out)
         check("it waited for the key first, and said so once", out.count("waiting for it, 20 s at most") == 1, out)
 
         # Somebody who joined a moment ago: the key comes while the letter waits.

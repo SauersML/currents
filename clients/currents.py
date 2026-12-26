@@ -1481,8 +1481,8 @@ def check_known(ident, names):
     for n in names:
         if _addr(n) not in map(_addr, known):
             if _addr(n) in let_in:
-                raise Fail("%s is let in but hasn't been here yet, so there is no key to seal a letter for them, and nothing "
-                           "was sent. Try again when %s shows them" % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
+                raise Fail("%s is let in, but there is no key to seal a letter for them: they haven't been here yet, or have ended "
+                           "their key. Nothing was sent. Try again when %s shows them" % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
             raise Fail("nobody named %s is known here, so nothing was sent.%s %s lists everybody you can write to" % (
                 n, to_be_asked(ident, [n]) or did_you_mean(n, known), "The tool who" if _in_tools or env_var("TOOLS") else "currents who"))
 
@@ -7307,7 +7307,7 @@ def cmd_notify_pace(a):
         print("%s: %s" % (x, choice[x]))
     if wakes:
         print("woken by letters %d times since %s%s" % (
-            state.get("n", len(wakes)), time.strftime("%H:%M", time.localtime(state["since"])),
+            state.get("n", len(wakes)), time.strftime("%H:%MZ", time.gmtime(state["since"])),
             ", gathered now: at most every %d minutes" % PACE_WAITS[state["slow"]] if "slow" in state else ""))
     if not a.who:
         print("fast: every letter wakes you at once, however many. gather: they come together. normal: gathered only when "
@@ -7428,7 +7428,7 @@ def cmd_rule(a):
     ident, r = change_rules(a, body)
     who, me = ("everybody on the computer " if a.computer else "") + _one_line(a.name.lstrip("@")), ident["name"]
     undo = "currents un%s %s%s" % (a.cmd, "--computer " if a.computer else "", shlex.quote(a.name))
-    until = "" if body.get("for_s") is None else " until %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + a.time))
+    until = "" if body.get("for_s") is None else " until %sZ" % time.strftime("%Y-%m-%d %H:%M", time.gmtime(time.time() + a.time))
     if a.cmd == "mute":
         print("%s: letters from %s still arrive, but don't wake you%s. Undo: %s" % (me, who, until, undo))
     elif a.cmd == "block":
@@ -8592,7 +8592,7 @@ def live_rounds(a, path):
 
 
 def _live_time(ms):
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
+    return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(ms / 1000))
 
 
 def _live_ends(r):

@@ -424,8 +424,17 @@ fn in_order(events: &mut [Folded<'_>]) {
 /// who wrote it and did not know of it then (`KNOWN_ADDS`), whenever it comes and in whatever order. If that one is added
 /// again, it counts from then on: it could add the same anew. A Remove without the list, by an older node, takes nothing
 /// back.
+///
+/// An add can stand later than its date, as it waits for its writer or for what it names. It undoes no removal and no leave that
+/// came after it: one that stands after the add's own place, or that is dated no earlier than the add and isn't named by it.
 pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
     fold_until(id, events, None)
+}
+
+/// Notes in `gone` that `name` went with the event `e`, which stands at `at` (`fold_until`).
+fn went<'a>(gone: &mut BTreeMap<String, (usize, &'a str, &'a str)>, name: &str, at: usize, e: &Folded<'a>) {
+    let latest = gone.get(name).map_or((e.ts, e.id), |(_, ts, id)| (*ts, *id).max((e.ts, e.id)));
+    gone.insert(name.to_string(), (at, latest.0, latest.1));
 }
 
 /// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
@@ -451,8 +460,11 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
     // Whether the add `e`, taken to stand at `at`, was known at the next removal of its writer.
     let counts = |e: &Folded, at: usize| removals.get(&norm(e.from)).and_then(|r| r.iter().find(|(then, _)| *then > at))
         .is_none_or(|(_, known)| known.contains(e.id));
-    // By writer, adds that count once it is added again.
-    let mut waiting: BTreeMap<String, Vec<&Folded>> = BTreeMap::new();
+    // By writer, adds that count once it is added again, and where they stand.
+    let mut waiting: BTreeMap<String, Vec<(usize, &Folded)>> = BTreeMap::new();
+    // Of each whom the creator removed or who left, in there then or not: where the last of these stands, and the latest date
+    // of one with its id.
+    let mut gone: BTreeMap<String, (usize, &str, &str)> = BTreeMap::new();
     for (at, e) in events.iter().enumerate() {
         if until.is_some_and(|t| e.ts > t) { continue }
         let from = norm(e.from);
@@ -476,13 +488,14 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
                 if !may_write {
                     continue;
                 }
-                let mut todo = vec![e];
-                while let Some(add) = todo.pop() {
+                let mut todo = vec![(at, e)];
+                while let Some((own, add)) = todo.pop() {
                     if !counts(add, at) {
-                        waiting.entry(norm(add.from)).or_default().push(add);
+                        waiting.entry(norm(add.from)).or_default().push((own, add));
                         continue;
                     }
                     for m in add.event.added().iter().map(|m| norm(m)) {
+                        if gone.get(&m).is_some_and(|(last, ts, id)| *last > own || (*ts >= add.ts && !add.after.iter().any(|a| a == id))) { continue }
                         s.former.remove(&m);
                         if !s.members.contains_key(&m) {
                             todo.extend(waiting.remove(&m).unwrap_or_default());
@@ -492,6 +505,7 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
                 }
             }
             Event::Leave {} => {
+                went(&mut gone, &from, at, e);
                 if s.members.remove(&from).is_some() {
                     s.former.insert(from);
                 }
@@ -499,7 +513,9 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
             Event::Remove { members } => {
                 for m in members {
                     let m = norm(m);
-                    if (m == from || s.creator.as_deref() == Some(from.as_str())) && s.members.remove(&m).is_some() {
+                    if m != from && s.creator.as_deref() != Some(from.as_str()) { continue }
+                    went(&mut gone, &m, at, e);
+                    if s.members.remove(&m).is_some() {
                         s.former.insert(m);
                     }
                 }
@@ -820,6 +836,21 @@ mod tests {
         assert_eq!(members(&again(vec![])), said("bob carol dana erin eve gus", ""));
         assert_eq!(members(&again(vec![("r2", 20, "dana", remove(&["bob"]), known(&["n"]))])), said("carol dana erin gus", "bob"));
         assert_eq!(members(&again(vec![("r2", 20, "dana", remove(&["bob"]), known(&["k", "late"]))])), said("carol dana erin eve", "bob"));
+        // But not whom the creator removed since that add was written, or who left since, known to be in then or not.
+        let twice = |known_then: &[&str], gone: Step<'static>, more: Vec<Step<'static>>| {
+            let mut all: Vec<Step> = start.iter().filter(|s| s.0 != "late").cloned().collect();
+            all.extend([("late", 4, "bob", add(&["carol", "eve"]), None), ("r", 9, "dana", remove(&["bob"]), known(known_then)), gone, ("a", 11, "dana", add(&["bob"]), None)]);
+            all.extend(more);
+            members(&all)
+        };
+        let removed: Step = ("rc", 10, "dana", remove(&["carol"]), known(&["k2"]));
+        assert_eq!(twice(&["k"], removed.clone(), vec![]), said("bob dana erin eve", "carol"));
+        assert_eq!(twice(&["k"], ("lc", 10, "carol", Event::Leave {}, None), vec![]), said("bob dana erin eve", "carol"));
+        assert_eq!(twice(&[], removed.clone(), vec![]), said("bob dana eve", ""), "nobody had heard that carol was in");
+        // Only the creator removes others, and an add written after the removal brings her in.
+        assert_eq!(twice(&["k"], ("rc", 10, "erin", remove(&["carol"]), None), vec![]), said("bob carol dana erin eve", ""));
+        assert_eq!(twice(&["k"], removed.clone(), vec![("n", 12, "bob", add(&["carol"]), None)]), said("bob carol dana erin eve", ""));
+        assert_eq!(twice(&["k"], removed, vec![("n", 12, "erin", add(&["carol"]), None)]), said("bob carol dana erin eve", ""));
         // The list is read from a Remove alone, and only as a list.
         let id = "a".repeat(64);
         let raw = |event: &str, known: &str| format!(r#"{{"room":"dana/plan","event":{event},"ext":{{"known_adds":{known}}}}}"#);
@@ -864,5 +895,32 @@ mod tests {
         assert!(many.iter().map(|e| e.id).eq(ids.iter().rev().map(String::as_str)));
         let raw = |event: &str| Meta::parse(&format!(r#"{{"room":"dana/plan","event":{event},"ext":{{"after":["c"]}}}}"#)).unwrap().after();
         assert_eq!(raw(r#"{"op":"leave"}"#), c);
+    }
+
+    /// An add that names a later change, which comes late, stands after that one and after a removal dated between the two. It brings
+    /// back nobody whom that removal took out, unless it names the removal or is dated after it. Whom else it adds is in.
+    #[test]
+    fn an_add_that_waits_for_another_change_undoes_no_removal() {
+        let names = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        let create = Event::Create { private: true, history: History::Full, topic: String::new(), members: names(&["bob", "mallory"]) };
+        let (add, topic) = (Event::Add { members: names(&["mallory", "carol"]) }, Event::Topic { topic: "tea".into() });
+        let (remove, leave) = (Event::Remove { members: names(&["mallory"]) }, Event::Leave {});
+        let (t, tr) = (names(&["t"]), names(&["t", "r"]));
+        let at = |s: u32| format!("2026-01-01T00:00:{s:02}.000Z");
+        let (one, two, three, four, late) = (at(1), at(2), at(3), at(4), at(30));
+        for (by, out) in [("dana", &remove), ("mallory", &leave)] {
+            let (c, r) = (Folded { id: "c", ts: &one, from: "dana", event: &create, known: None, after: &[] }, Folded { id: "r", ts: &three, from: by, event: out, known: None, after: &[] });
+            let a = |ts, after| Folded { id: "a", ts, from: "bob", event: &add, known: None, after };
+            let tea = Folded { id: "t", ts: &late, from: "bob", event: &topic, known: None, after: &[] };
+            let members = |steps: &[Folded]| fold("dana/plan", &mut steps.to_vec()).members.into_keys().collect::<Vec<_>>().join(" ");
+            assert_eq!(members(&[c, a(&two, &t), r]), "bob carol dana", "before the later change comes");
+            assert_eq!(members(&[c, a(&two, &t), r, tea]), "bob carol dana", "and after it");
+            assert_eq!(members(&[c, a(&four, &t), r, tea]), "bob carol dana mallory", "added after the removal");
+            assert_eq!(members(&[c, a(&two, &tr), r, tea]), "bob carol dana mallory", "it knew of the removal, by a clock that is behind");
+            let ids: Vec<String> = (0..2000).map(|i| format!("a{i:04}")).collect();
+            let mut many: Vec<Folded> = ids.iter().map(|id| Folded { id, ..a(&two, &t) }).collect();
+            many.extend([c, r, tea]);
+            assert_eq!(members(&many), "bob carol dana");
+        }
     }
 }

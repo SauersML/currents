@@ -86,6 +86,39 @@ builtins.open = look2"""
     check("check in a sandbox blames no other program", rc == 1 and "another program" not in out and "sandbox" in out and " N8" in out, out)
 
 
+def another_program_there(net, bin_):
+    """Port 8787 is also where the servers of other tools stand."""
+    class Other(http.server.BaseHTTPRequestHandler):
+        says = b""
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(self.says)))
+            self.end_headers()
+            self.wfile.write(self.says)
+
+        def log_message(self, *_):
+            pass
+    port = free_port()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Other)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    folder = os.path.join(net.work, "beside-another")
+    env = client_env(folder, port)
+    try:
+        for says in (b"<html>Hello World!</html>", b"[]", b"null", b"{}", b'{"envelope_version": 2, "auth": null}'):
+            Other.says = says
+            rc, out = run_client(net.currents, env, "start", "sorrel", "--no-notify", "--no-relay", "--bin", bin_, "--api", "127.0.0.1:%d" % port,
+                                 "--listen", "127.0.0.1:%d" % free_port())
+            check("start where another program answers %s: it says so, with a line that works" % says.decode(), rc == 1 and "another program" in out
+                  and "--api 127.0.0.1:" in out and "a node already" not in out and "Traceback" not in out, out[-600:])
+            check("and nothing is set up", not os.path.exists(os.path.join(folder, "node", "config.json")))
+            rc, out = run_client(net.currents, env, "read")
+            check("read there: words, no Python error", rc == 1 and "Traceback" not in out and "char 0" not in out and "node" in out, out[-600:])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -97,6 +130,7 @@ def main():
         check("fern can write to moss", wait_for(lambda: net.client("b", "send", "--to", "moss", "the first")[0] == 0, timeout=60, every=1)[0])
         reader_that_goes_away(net)
         in_a_sandbox(net)
+        another_program_there(net, a.bin)
     finally:
         net.stop()
     report(work)

@@ -2930,9 +2930,9 @@ def slow_start():
                 time.sleep(1.5)
                 return
             self.send_response(200)
-            self.send_header("Content-Length", "2")
+            self.send_header("Content-Length", "13")
             self.end_headers()
-            self.wfile.write(b"{}")
+            self.wfile.write(b'{"node": "x"}')
 
         def log_message(self, *a):
             pass
@@ -2983,7 +2983,7 @@ def still_starting():
             f.write("import http.server, sys, time\n"
                     "class H(http.server.BaseHTTPRequestHandler):\n"
                     "    def do_GET(self):\n"
-                    "        self.send_response(200); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'{}')\n"
+                    "        self.send_response(200); self.send_header('Content-Length', '13'); self.end_headers(); self.wfile.write(b'{\"node\": \"x\"}')\n"
                     "    def log_message(self, *a): pass\n"
                     "time.sleep(2)\n"
                     "s = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"

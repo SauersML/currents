@@ -1801,7 +1801,15 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
                 raise Fail("response exceeds %d bytes" % limit)
             if expected is not None and len(out) != expected:
                 raise Fail("incomplete response")
-            return out if raw else json.loads(out or b"{}")
+            if raw:
+                return out
+            try:
+                said = json.loads(out or b"{}")
+            except ValueError:
+                said = None
+            if not isinstance(said, dict):
+                raise Fail("what answers at %s is not a node: another program has its port" % urllib.parse.urlsplit(url).netloc)
+            return said
     except urllib.error.HTTPError as e:
         raise http_error(e)
     except HTTPException as e:
@@ -2048,8 +2056,9 @@ def node_info():
             if plain and str(e).startswith("403 "):
                 raise not_its_address() from None
             raise
-        if info.get("envelope_version") not in (1, 2) or "agent-token" not in info.get("auth", []):
-            raise Fail("node must support envelope version 1 and agent tokens")
+        if info.get("envelope_version") not in (1, 2) or "agent-token" not in (info.get("auth") or []):
+            raise Fail("what answers at %s is not a node of Currents, or one of another time (it has to support envelope version 1 and agent "
+                       "tokens)" % url.netloc)
         known = known_nodes()
         check_proof(info, nonce, known.get(MAIL))
         if MAIL not in known and not LOOK_ONLY:
@@ -3175,10 +3184,21 @@ def check_invite_words(inv):
 def node_up(wait=10):
     # One that takes the connection and says nothing for WAIT seconds, as on a busy computer just after its start, isn't up.
     try:
-        http("GET", MAIL + "/api/node", timeout=wait)
-        return True
+        return "node" in http("GET", MAIL + "/api/node", timeout=wait)
     except (Fail, OSError):
         return False
+
+
+def taken_by_another():
+    # Whether something that is no node answers at MAIL, or holds the port in silence.
+    try:
+        return "node" not in http("GET", MAIL + "/api/node", timeout=5)
+    except Barred:
+        raise
+    except Refused:
+        return False
+    except (Fail, OSError):
+        return True
 
 
 def runs_node(config):
@@ -3238,10 +3258,14 @@ def no_node_at(api):
     # mail.
     use_node({"api_listen": api})
     just_starting()
-    if node_up():
+    up = node_up()
+    if up or taken_by_another():
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             free = s.getsockname()[1]
+        if not up:
+            raise Fail("another program on this computer has the address %s, where the node would answer; nothing was changed. Give the node a "
+                       "port of its own: the same command with --api 127.0.0.1:%d" % (urllib.parse.urlsplit(MAIL).netloc, free))
         raise Fail("a node already answers at %s, and it isn't set up in %s. If it is yours, give its --config CONFIG.json. If it is "
                    "somebody else's who uses this computer, give yours a port of its own: the same command with --api 127.0.0.1:%d"
                    % (MAIL, os.path.dirname(default_config()), free))

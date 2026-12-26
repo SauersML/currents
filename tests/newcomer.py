@@ -93,6 +93,15 @@ def pages():
     check("the rest comes with the next read, nothing twice and nothing left out", one.count("> post ") + two.count("> post ") == 68 and "> post 189\n" in two and "There is more" not in two, two[-600:])
     check("then nothing is new", read().startswith("Nothing new to you."))
 
+    # A letter that only bears a current's name stands beside the current (nodes up to 0.5.2 sent such ones). Shown, it is read, and the
+    # current's own post isn't.
+    letter = {k: v for k, v in m(300, "mail").items() if k != "current"}
+    im.current_api = lambda who, method, what, body=None, key=None, **kw: marked.append((body["current"], body["seq"])) if method == "POST" else [
+        {"id": k, "kind": "private", "member": True, "read_upto": 189, "unread": 1} for k in ("moss/picnic", "mail:moss/picnic")]
+    del marked[:]
+    left = im.mark_shown(ident, [letter])
+    check("a letter beside a current is read once shown, and the current is not", marked == [("mail:moss/picnic", 300)] and list(left) == ["moss/picnic"], (marked, left))
+
 
 def short_answers():
     # "ok" to the one letter that waits, on a computer where a letter's ID begins with ok.
@@ -259,13 +268,6 @@ def main():
         cl("pod", "current", "read", "weather")
         rc, out = cl("pod", "read")
         check("once looked at, it is read", "weather" not in out and not row("pod", "weather").get("unread"), out)
-
-        # A plain letter in a thread that bears a current's name stands beside the current.
-        cl("mac", "send", "--to", "biscuit", "--thread", "moss/picnic", "a letter, no post")
-        wait_for(lambda: row("pod", "mail:moss/picnic"), timeout=60)
-        check("it is unread beside it", row("pod", "mail:moss/picnic").get("unread") == 1, row("pod", "mail:moss/picnic"))
-        cl("pod", "read", "--to-me")
-        check("and read once shown", row("pod", "mail:moss/picnic").get("unread") == 0, row("pod", "mail:moss/picnic"))
 
         # The agents' tools.
         photo = os.path.join(work, "photo.png")

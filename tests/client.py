@@ -3579,6 +3579,28 @@ def forget_ipv6_loopback():
     print("ok: forget works for stopped IPv6 loopback nodes")
 
 
+def socket_timeout_handled():
+    # On Python 3.9, socket.timeout is not a subclass of TimeoutError; connect_node and http must still handle it.
+    im = load()
+    real_cc = im.socket.create_connection
+    im.socket.create_connection = lambda addr, timeout: (_ for _ in ()).throw(socket.timeout("timed out"))
+    try:
+        try:
+            im.connect_node(("127.0.0.1", 1), 10)
+            raise AssertionError("expected ConnectionRefusedError")
+        except ConnectionRefusedError:
+            pass
+    finally:
+        im.socket.create_connection = real_cc
+    im._opener = type("O", (), {"open": staticmethod(lambda req, timeout=None: (_ for _ in ()).throw(socket.timeout("timed out")))})()
+    try:
+        im.http("GET", "http://127.0.0.1:1/api/node", timeout=2)
+        raise AssertionError("expected TimeoutError")
+    except TimeoutError as e:
+        assert "did not answer within 2 s" in str(e), e
+    print("ok: socket.timeout is handled alongside TimeoutError (Python 3.9+)")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -3618,3 +3640,4 @@ if __name__ == "__main__":
     wake_short_pages()
     remove_with_config_port()
     forget_ipv6_loopback()
+    socket_timeout_handled()

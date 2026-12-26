@@ -1534,7 +1534,7 @@ def connect_node(address, timeout):
         limit = min(timeout, 0.3 if time.monotonic() - _silent.get(address, float("-inf")) < 3 else SILENCE)
     try:
         s = socket.create_connection(address, limit)
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
         if limit == timeout:
             raise
         _silent[address] = time.monotonic()
@@ -1667,7 +1667,7 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
         at = urllib.parse.urlsplit(url).netloc
         refused = isinstance(e.reason, ConnectionRefusedError)
         raise (Refused if refused else Fail)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
-    except TimeoutError as e:
+    except (TimeoutError, socket.timeout) as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
         raise TimeoutError("%s did not answer within %d s" % (urllib.parse.urlsplit(url).netloc, timeout)) from e
 
@@ -3856,7 +3856,7 @@ def check_node():
         if own or known:
             return ("wrong", "it isn't running" + by_hand, again), None
         return fresh, None
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
         return ("wrong", "it runs but doesn't answer" + by_hand, again), None
     except (Fail, OSError, ValueError, AttributeError):
         return ("wrong", "another program answers in its place, or not the node this computer knows. End that program, then", again), None
@@ -4014,7 +4014,7 @@ def cmd_check(a):
             ident = check_identity(a.as_, book, key)
             if ident:
                 look(ident, "/api/me")
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):
             rows["node"] = "wrong", "it runs but doesn't answer", "currents restart"
         except (Fail, OSError, ValueError, KeyError):
             rows["node"] = "wrong", "it runs, but doesn't take this computer's key", "currents whoami"
@@ -5097,7 +5097,7 @@ def follow(ident, after, handle):
             if e.code < 500 and e.code not in (408, 429):
                 raise error
             sys.stderr.write("watch: HTTP %d, retrying\n" % e.code)
-        except (urllib.error.URLError, TimeoutError, ConnectionError, HTTPException) as e:
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, HTTPException) as e:
             sys.stderr.write("watch: %s, retrying\n" % type(e).__name__)
         time.sleep(delay)
         delay = min(delay * 2, 60)

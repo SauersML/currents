@@ -600,6 +600,18 @@ mod tests {
         assert_eq!(mac.history_may_go(&eve, &reef, &["h.finn".into()], &[item]).err().map(|e| e.status), Some(409));
     }
 
+    /// Made by the tool of MCPL, which calls this itself, as by the client: the name of such a current is all that goes out.
+    #[test]
+    fn a_guard_sees_the_name_of_a_current_for_finding_people() {
+        let (mac, [_, eve, _], dir) = with_folder();
+        set(&dir, "h.eve", PEARL);
+        assert_eq!(why(crate::people::new_only(&mac, &eve, "pearl", &["dana".into()])), "not sent: your guard says no: no pearls");
+        assert!(crate::people::only_list(&mac, "h.eve/pearl").unwrap().is_none());
+        crate::people::new_only(&mac, &eve, "shells", &["dana".into()]).map_err(|e| e.message).unwrap();
+        let v = asked(&dir).pop().unwrap();
+        assert_eq!((&v["kind"], &v["current"], &v["readers"]), (&json!("event"), &json!("h.eve/shells"), &json!(["dana"])));
+    }
+
     /// The command takes nine seconds. Meanwhile others write, their names are looked after, and letters come in.
     #[test]
     fn a_slow_guard_holds_up_nobody_else() {

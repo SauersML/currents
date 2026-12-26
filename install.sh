@@ -4,13 +4,17 @@
 # The command to run it: https://github.com/SauersML/currents#install
 #
 # Options (curl ... | bash -s -- OPTIONS):
-#   --tag TAG   install that release (default: the latest one; a prerelease only this way)
+#   --tag TAG   install that release (default: the latest one, or this script's own if that can't be found out; a prerelease
+#               only this way)
 #   --from DIR  install from a directory holding the release files (CI's own build); no GitHub lookups. Its signature is
 #               checked if it has one (release.sigstore.json); with --tag it must be that release's
 # Before anything is installed, the files' signature is checked: built by this repository's build.yml from that release's tag.
 # Re-running upgrades in place, also what was installed when Currents was called islandmail: that name's commands go on
 # working, and its folder is used where it is. Windows: install.ps1.
 set -euo pipefail
+
+# The release this file came with; the release job in build.yml writes it in. Empty in a clone.
+RELEASE=""
 
 REPO="${CURRENTS_REPO:-SauersML/currents}"
 BIN_DIR="$HOME/.local/bin"
@@ -26,7 +30,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --tag) [ $# -ge 2 ] || die "--tag needs a value"; TAG="$2"; shift 2 ;;
         --from) [ $# -ge 2 ] || die "--from needs a directory"; FROM="$2"; shift 2 ;;
-        -h|--help) sed -n '2,12p' "$0" 2>/dev/null || true; exit 0 ;;
+        -h|--help) sed -n '2,13p' "$0" 2>/dev/null || true; exit 0 ;;
         *) die "unknown option $1 (see --help)" ;;
     esac
 done
@@ -68,12 +72,21 @@ else
         latest="https://github.com/$REPO/releases/latest"
         TAG=$("${CURL[@]}" -I --max-time 20 -o /dev/null -w '%{url_effective}' "$latest" || true)
         TAG=${TAG##*/}
-        case "$TAG" in v[0-9]*) ;; *) die "could not find the newest release at $latest: try again later, or give its version with --tag" ;; esac
+        is_said="the newest release is said to be $TAG"
+        case "$TAG" in v[0-9]*) ;; *)
+            # Some networks let the downloads through and refuse the page that names the newest one, such as claude.ai's sandbox.
+            if [ -z "$RELEASE" ]; then
+                of=$(sed -n 's/^version = "\(.*\)"$/v\1/p' "$(dirname "${BASH_SOURCE[0]:-/}")/Cargo.toml" 2>/dev/null | head -n 1 || true)   # a clone's
+                die "could not find the newest release at $latest: try again later, or give its version with --tag${of:+, such as --tag $of}. Nothing was changed"
+            fi
+            TAG=$RELEASE is_said="which release is the newest can't be seen from here, and this script brings $TAG"
+            say "Which release is the newest can't be seen from here ($latest doesn't answer), so this installs $TAG, which this script came with" ;;
+        esac
         # Somebody who can choose what is shown as the newest release could pass off an old one, with its right signature.
         have=$("$BIN_DIR/currents-node" --version 2>/dev/null || "$BIN_DIR/islandmail-node" --version 2>/dev/null || true)
         have=${have##* }
         if awk -v a="$have" -v b="${TAG#v}" 'BEGIN { split(a, x, "."); split(b, y, "."); for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0); exit 1 }'; then
-            die "v$have is here, and the newest release is said to be $TAG. Nothing was changed. If you want the older one, run this again with --tag $TAG"
+            die "v$have is here, and $is_said. Nothing was changed. If you want the older one, run this again with --tag $TAG"
         fi
     fi
     case "$TAG" in

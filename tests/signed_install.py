@@ -141,6 +141,8 @@ args=("$@"); out="" rest=() left=0
 for ((i = 0; i < ${#args[@]}; i++)); do
     case "${args[i]}" in
         -o) out="${args[i+1]}"; i=$((i + 1)) ;;
+        https://*/releases/latest) if [ -n "$NO_LATEST" ]; then echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; fi
+            rest+=(-o "$out" "${args[i]}"); left=1 ;;
         https://*/releases/download/*)
             if [ -f "$SERVED/${args[i]##*/}" ]; then cp "$SERVED/${args[i]##*/}" "$out"; else rest+=(-o "$out" "${args[i]}"); left=1; fi ;;
         https://*) rest+=(-o "$out" "${args[i]}"); left=1 ;;
@@ -230,6 +232,25 @@ case " $* " in *http_code*) printf 200 ;; esac
     check("refused: a newest release that is older than what is here", code != 0 and "v9.10.0 is here, and the newest release is said to be v" in said
           and "Nothing was changed" in said, said)
     check("  and nothing is changed", everything(h) == before)
+
+    # A network that lets the downloads through and refuses the page of the newest release, as claude.ai's sandbox does.
+    ours = read(os.path.join(REPO, INSTALLER)).decode()
+    nowhere = ours.replace('$latest = "https://github.com/$Repo/releases/latest"', '$latest = "http://127.0.0.1:9/"')
+    stamped = nowhere.replace('\n$Release = ""', '\n$Release = "%s"' % TAG).replace('\nRELEASE=""\n', '\nRELEASE="%s"\n' % TAG)
+    check("the installer has the line that the release job fills in", stamped != nowhere and (nowhere != ours) == WINDOWS)
+    of_release, of_clone = (os.path.join(W, n + os.path.splitext(INSTALLER)[1]) for n in ("of-release", "of-clone"))
+    write(of_release, stamped.encode())
+    write(of_clone, nowhere.encode())
+    code, said = install(h, right, script=of_release, NO_LATEST="1")
+    check("refused: its own release where a newer one is installed", code != 0 and "v9.10.0 is here, and which release is the newest can't be seen from here, "
+          "and this script brings " + TAG in said and "Nothing was changed" in said, said)
+    check("  and nothing is changed", everything(h) == before)
+    refused("the newest can't be seen, and the installer is no release's", "could not find the newest release", right, script=of_clone, NO_LATEST="1")
+    refused("its own release with a swapped file", "is not the file that was signed", swapped, script=of_release, NO_LATEST="1")
+    h = home("own")
+    code, said = install(h, right, script=of_release, NO_LATEST="1")
+    check("a release's installer takes its own release where the newest can't be seen, and says so", code == 0 and "so this installs " + TAG in said
+          and "signature is right: built by %s from %s" % (NAME, TAG) in said, said)
 
     if not WINDOWS:
         joins(right, swapped)

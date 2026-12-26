@@ -329,8 +329,12 @@ jobs:
         run: |
           mkdir dist
           cp install.sh install.ps1 join.sh dist/
-          # join.sh takes only the install.sh it comes with.
-          sed -i "s|^RELEASE=\"\" INSTALL_SHA256=\"\"$|RELEASE=\"$GITHUB_REF_NAME\" INSTALL_SHA256=\"$(sha256sum < install.sh | cut -d' ' -f1)\"|" dist/join.sh
+          # Each installer knows the release it came with, and join.sh takes only the install.sh it comes with.
+          sed -i "s|^RELEASE=\"\"$|RELEASE=\"$GITHUB_REF_NAME\"|" dist/install.sh
+          sed -i "s|^\$Release = \"\"|\$Release = \"$GITHUB_REF_NAME\"|" dist/install.ps1
+          grep -qFx "RELEASE=\"$GITHUB_REF_NAME\"" dist/install.sh
+          tr -d '\r' < dist/install.ps1 | grep -qFx "\$Release = \"$GITHUB_REF_NAME\""
+          sed -i "s|^RELEASE=\"\" INSTALL_SHA256=\"\"$|RELEASE=\"$GITHUB_REF_NAME\" INSTALL_SHA256=\"$(sha256sum < dist/install.sh | cut -d' ' -f1)\"|" dist/join.sh
           grep -E '^RELEASE="[^"]+" INSTALL_SHA256="[0-9a-f]{64}"$' dist/join.sh
           cp artifacts/currents-node-x86_64-unknown-linux-gnu/currents-node dist/currents-node-x86_64-linux
           cp artifacts/currents-node-aarch64-unknown-linux-gnu/currents-node dist/currents-node-aarch64-linux

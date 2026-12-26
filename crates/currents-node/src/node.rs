@@ -2413,6 +2413,24 @@ impl Node {
         Ok(true)
     }
 
+    /// Whether another node has just been asked for everything and goes by about the same time as this one: a sync with it
+    /// has finished that began within the last interval of `now`, and its own six-hour key here is of this interval or the
+    /// one before. A node with no other is as good as in touch.
+    pub(crate) fn in_touch(&self, now: i64) -> Result<bool> {
+        let rot = currents_core::node_key::ROTATION_MS;
+        let others: Vec<PublicKey> = self.members.read().unwrap().node_keys().into_iter().filter(|k| *k != self.me()).collect();
+        if others.is_empty() { return Ok(true) }
+        let asked: Vec<String> = {
+            let synced = self.synced.lock().unwrap();
+            others.iter().filter(|k| synced.get(*k).is_some_and(|began| (now - rot..=now).contains(began))).map(fmt_key).collect()
+        };
+        if asked.is_empty() { return Ok(false) }
+        for epoch in [now.div_euclid(rot), now.div_euclid(rot) - 1] {
+            if !self.store.peer_hybrid_keys(&asked, epoch)?.is_empty() || !self.store.peer_encryption_keys(&asked, epoch)?.is_empty() { return Ok(true) }
+        }
+        Ok(false)
+    }
+
     /// Before the epoch seeds `retiring` are deleted: every stored envelope dated where they open (their interval and
     /// the ones beside it) whose content key this node does not keep yet is tried with them. One that opens keeps its
     /// content key under the store key, and, if it was kept sealed and verifies, its header and text as well. After
@@ -6562,6 +6580,7 @@ pub(crate) mod tests {
         assert_eq!(retiring.len(), 1);
         assert_eq!(pod.rekey_before_retire(&retiring).unwrap(), 1, "only the sealed one lacked a kept key");
         keys.rotate(&pod.seed, &network, later).unwrap();
+        keys.delete(&[retiring[0].0]).unwrap();
         *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
         assert!(keys.retained().unwrap().iter().all(|(e, _)| *e != retiring[0].0), "the seed is gone");
         let dana = pod.verify(&token(&pod.held()[0].1, "dana", &pod)).unwrap();

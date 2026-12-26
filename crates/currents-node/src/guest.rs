@@ -157,8 +157,8 @@ impl Node {
         crate::people::narrow(self, &key, &o.header.from, &mut guest)?;
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
         if !self.change_fits(&writer, &o.body.meta, &meta, members)? { return Err(self.full()); }
-        self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))?;
-        if scoped { self.keep_to(&guest, false, env, o, &meta, granted) } else { Ok(()) }
+        if scoped { self.keep_to(&guest, false, env, o, &meta, granted)?; }
+        self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))
     }
 
     /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
@@ -168,13 +168,13 @@ impl Node {
         // A reaction comes with the vouch of the current that its letter was posted in.
         let current = self.current_of(o, meta)?.unwrap_or_else(|| o.header.thread.clone());
         let of_creator = Scope { names: vec![], share: creator_of(&current).map(norm).into_iter().collect() };
-        self.mark_event(&env.id, meta.event.as_ref(), &of_creator, UNINVITED, |_| Ok(false))?;
         let stranger = Scope { names: vec![o.header.from.clone()], share: vec![] };
         let list = self.members.read().unwrap().clone();
         let homes: Vec<PublicKey> = self.current_vouched(&current, &list)?.into_iter()
             .filter(|a| same(&a.name, &o.header.from)).flat_map(|a| a.homes).collect();
         self.guest_since(&stranger.names, &parse_key(&env.node)?, &list, &homes)?;
-        self.keep_to(&stranger, true, env, o, meta, granted)
+        self.keep_to(&stranger, true, env, o, meta, granted)?;
+        self.mark_event(&env.id, meta.event.as_ref(), &of_creator, UNINVITED, |_| Ok(false))
     }
 
     fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, meta: &Meta, granted: &mut Vec<String>) -> Result<()> {
@@ -747,6 +747,18 @@ mod tests {
         n.mac.room_change(&n.moss, &json!({ "computer": key, "bytes": 32 << 20 })).unwrap();
         let made = (0..100).take_while(|i| { let c = format!("dana/c{i}"); put(&fields(&c, created(vec!["h.bob".into()])), &c).is_ok() }).count();
         assert!((10..40).contains(&made), "{made}");
+    }
+
+    /// Whom a guest was not invited to is written down for an event that is taken. One that is refused leaves nothing.
+    #[test]
+    fn a_refused_event_leaves_nothing_in_the_store() {
+        let n = net();
+        let names = std::iter::once("h.heron".to_string()).chain((0..199).map(|i| format!("nobody.{i}"))).collect();
+        let e = craft(&n, &["h.heron"], "dana/tea", &fields("dana/tea", created(names)));
+        let marks = || n.mac.store.read().query_row("SELECT count(*) FROM receipts_sent", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = marks();
+        assert_eq!(n.mac.ingest(e).unwrap_err().to_string(), NOT_INVITED);
+        assert_eq!(marks(), before);
     }
 
     #[test]

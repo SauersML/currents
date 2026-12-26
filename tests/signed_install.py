@@ -337,7 +337,7 @@ def strange(right, now):
         return found
 
     late = ["pip", "venv", "json", "ssl", "argparse", "subprocess", "ensurepip", "cryptography", "tempfile"]
-    early = ["site", "os", "encodings", "codecs", "runpy"]   # before a program's own first line
+    early = ["site", "os", "encodings", "codecs", "runpy"]
     one, two, three = (os.path.join(W, "repository " + n) for n in ("one", "two", "three"))
     plant(one, ["uv.toml", "pyproject.toml"], late + early)
     plant(two, ["pyproject.toml"], late + early)
@@ -388,7 +388,7 @@ def strange(right, now):
     share, bins = os.path.join(h, ".local", "share", "currents"), os.path.join(h, ".local", "bin")
     python = os.path.join(share, "venv", "Scripts" if WINDOWS else "bin", "python" + (".exe" if WINDOWS else ""))
     for what, folder, argv in (("the command", one, [os.path.join(bins, "currents" + (".cmd" if WINDOWS else ""))]),
-                               ("the client as hooks start it", three, [python, os.path.join(share, "currents.py")])):
+                               ("the client by its path", three, [python, os.path.join(share, "currents.py")])):
         p = subprocess.run(argv + ["--help"], cwd=folder, env=dict(env_of(h, ""), PYTHONPATH=empty), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         found = left()
         check("in a strange folder, %s takes nothing from it" % what, p.returncode == 0 and not found, p.stdout.decode("utf-8", "replace")[-500:] + str(found))

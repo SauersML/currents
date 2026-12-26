@@ -23,7 +23,7 @@ import sys
 
 if __name__ == "__main__" and os.environ.get("PYTHONPATH"):
     # An empty or relative entry there (PYTHONPATH=:/a/folder) is the current folder, which may be anybody's repository: nothing
-    # is imported from it. Hooks and agent programs start this file without python's -I.
+    # is imported from it.
     try:
         _here = {os.path.abspath(p) for p in os.environ["PYTHONPATH"].split(os.pathsep) if not os.path.isabs(p)}
         sys.path[:] = [p for p in sys.path if os.path.abspath(p) not in _here]
@@ -74,7 +74,7 @@ def home_folder():
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.expanduser(env_var("DIR") or home_folder())
 UA = "currents.py/2"
-VERSION = "0.5.8"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.9"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600

@@ -376,9 +376,8 @@ impl Node {
                 let e = log.events.get(&k.digest).map(|c| &c[0]).ok_or_else(|| anyhow!("a kill for an event not held here"))?;
                 ensure!(e.sn == k.sn && k.verify(e.key()), "the kill is not signed by the key its event set");
                 // The lowest cutoff wins: a kill is kept only if it lowers it, in the place of the one before it. Also where
-                // that one is dated ahead and counts here as of now: older nodes wait for its date, and get the new one from
-                // here. Whoever has the key can lower it by a little without end, so small steps are for so many an hour.
-                // One that is not taken now comes again with a later sync.
+                // that one is dated ahead and counts here as of now: older nodes get the new one from here.
+                // How many an hour is limited; one that is not taken now comes again with a later sync.
                 if let Some(least) = log.kills.iter().filter(|h| h.digest == k.digest).map(|h| h.cutoff).min() {
                     if least <= k.cutoff { return Ok(false) }
                     let ahead = |cutoff: u64| cutoff > now.max(0) as u64;

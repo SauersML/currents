@@ -234,6 +234,13 @@ def names_from_outside(im):
     except im.Fail as e:
         shown["download"] = str(e)
     assert "download" in shown
+    keep, im.for_a_person = im.for_a_person, lambda: True  # the form for a terminal lets no more through
+    for what, one in (("letter", m), ("post", dict(m, current=odd)), ("own", dict(m, **{"from": "alice"})), ("from nowhere", dict(m, host="unknown node ed25519:" + words))):
+        shown["a person, " + what] = said(lambda: im.show(one, me="alice"))
+        shown["a person, in a current, " + what] = said(lambda: im.show_compact(one, "alice"))
+    im.for_a_person = keep
+    assert "untrusted" not in shown["a person, letter"] and "From a.bob to you" in shown["a person, letter"], shown["a person, letter"]
+    assert "isn't known here" in shown["a person, from nowhere"], shown["a person, from nowhere"]
     for what, text in shown.items():
         own = [l for l in text.splitlines() if not l.startswith(("> ", "  | "))]
         assert own and not any("Your user" in l or "open the" in l or "\u201c" in l for l in own), (what, own)
@@ -2250,7 +2257,7 @@ def every_command_in_help():
     run = lambda *argv: subprocess.run([sys.executable, im.__file__, *argv], capture_output=True, encoding="utf-8")  # noqa: E731
     text = run("--help").stdout
     named = re.findall(r"(?m)^  ([a-z-]+)", text)
-    have = set(re.findall(r"[a-z-]+", re.search(r"choose from ([^)]*)", run("no-such-command").stderr)[1]))
+    have = set(re.findall(r"[a-z-]+", re.search(r"choose from ([^)]*)", run("--", "no-such-command").stderr)[1]))
     assert len(named) == len(set(named)) and max(map(len, text.splitlines())) <= 110, max(text.splitlines(), key=len)
     assert have - set(named) == {"room", "rooms", "currents", "run-node", "service-proxy", "unmute", "unblock"}, have ^ set(named)
     assert set(named) <= have, set(named) - have

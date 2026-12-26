@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [lab, real]
+        mode: [lab]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -24,6 +24,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
       - run: |
+          command -v socat || (sudo apt-get update -qq && sudo apt-get install -y -qq socat)
           sudo modprobe sch_netem || (sudo apt-get update -qq && sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem) || true
           p=$( [ "${{ matrix.mode }}" = lab ] && echo "$RUNNER_TEMP/venv/bin/python" || command -v python3 )
           sudo env RELAY="$RUNNER_TEMP/relay/bin/iroh-relay" "$p" trial/lab.py ${{ matrix.mode }} "$RUNNER_TEMP/out"

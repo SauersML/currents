@@ -2950,6 +2950,8 @@ def first_run(config, inv, a):
     cfg = {"data_dir": "data", "api_listen": a.api, "iroh_port": port, "relay": ["n0"] if "n0" in inv["relay"] else [],
            "node_key_file": "node.seed", "members_file": "members.json",
            "identities_dir": os.path.join(DIR, "identities")}  # the node signs posts with these keys
+    if system_proxy():
+        cfg["proxy"] = system_proxy()
     # Whatever is here without a config is of a try that was cut off. The config comes last and whole, so with it all is there;
     # the 0 says that no program was started yet. Owner-only whatever the umask: the node refuses files others can write.
     set_aside(config)
@@ -3296,6 +3298,39 @@ def proxies(old=None):
     return found or dict(old or {}), [n for n, v in found.items() if "@" in v]
 
 
+def system_proxy():
+    # The web proxy in this system's settings, http://HOST:PORT; None if there is none, or this session names one itself. A script
+    # that picks one (PAC) is not read. One with a password isn't taken: it would stand in the config.
+    if any(os.environ.get(n) for n in PROXIES):
+        return None
+    try:
+        if sys.platform == "darwin" or os.name == "nt":
+            found = urllib.request.getproxies()
+            at = found.get("https") or found.get("http") or ""
+        elif shutil.which("gsettings"):  # GNOME
+            ask = lambda what, key: _quiet("gsettings", "get", "org.gnome.system.proxy" + what, key).stdout.strip().strip("'")
+            hosts = [(ask("." + w, "host"), ask("." + w, "port")) for w in ("https", "http")] if ask("", "mode") == "manual" else []
+            at = next(("%s:%s" % h for h in hosts if h[0] and h[1] not in ("", "0")), "")
+        else:
+            at = ""
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    m = re.fullmatch(r"(?:https?://)?([A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:]+\]):(\d{1,5})/?", at)
+    return "http://%s:%s" % m.groups() if m else None
+
+
+def note_proxy(config):
+    # Writes the system's web proxy into the node's config, which takes it when no relay is reached without. True: it is new there.
+    found = system_proxy()
+    if not found or not has_config(config):
+        return False
+    cfg = node_config(config)[1]
+    if cfg.get("proxy") == found:
+        return False
+    write_private(config, json.dumps(dict(cfg, proxy=found), indent=1))
+    return True
+
+
 def windows_setting(name):
     import winreg
     for root, path in ((winreg.HKEY_CURRENT_USER, "Environment"),
@@ -3526,6 +3561,7 @@ def cmd_restart(a):
                        "https://github.com/SauersML/currents/blob/main/docs/upgrade-before-2027-01-15.md")
         if not build:
             raise Fail("what answers at the node's address is not a node; nothing was changed")
+    note_proxy(config)
     file = service_file(config)
     service = os.path.splitext(os.path.basename(file))[0] if file else None
     pids = node_processes(config)
@@ -3789,7 +3825,8 @@ def ask_github():
             return h, None
         return h, (began + time.time()) / 2 - there - 0.5
     try:
-        h, ahead = head(RELEASES)
+        # A number nobody has asked with: else GitHub may give an answer it has kept for minutes, with the time of then.
+        h, ahead = head("%s?%d" % (RELEASES, int.from_bytes(os.urandom(6), "big")))
         return version_of((h.get("Location") or "").rpartition("/tag/")[2]), ahead, True
     except (Fail, OSError, ValueError, HTTPException) as e:
         if "CERTIFICATE_VERIFY_FAILED" not in str(e):
@@ -3886,11 +3923,14 @@ def check_joined(info, net, ident, book):
         return "unknown", "whether the other computer let this one in can't be seen with a node older than this command", None
     if net["joined"] or net["directly"] + net["relayed"]:
         return "good", "yes", None
+    if net["relay"] == "unreachable" or net["network"] == "down":  # nobody can be reached from here: that says nothing of the other one
+        return "wrong", "not yet, and the trouble is on this side: see the next line. Your invite is still good until it expires. When that is solved", JOIN_AGAIN
     return ("wrong", "not yet: the computer that invited you has never let this one in, and doesn't answer now. Your invite is still good "
             "until it expires. When that computer is on", JOIN_AGAIN)
 
 
-def check_reach(info, net, web):
+def check_reach(info, net, web, newest=True):
+    # WEB: something answered as github.com; NEWEST: and it was GitHub, as it knew the newest release.
     if info.get("this_computer_only"):
         return "note", "there is no other computer yet", None
     if net is None:
@@ -3901,12 +3941,19 @@ def check_reach(info, net, web):
     who = "a computer you let in" if net["invited"] else "the computer that invited you" if tried == 1 else "the other computers"
     if there:
         way = "directly" if not net["relayed"] else "through a relay" if not net["directly"] else "some directly, some through a relay"
-        return "good", "%s %s, %s" % (who if tried == 1 else "%d of %d other computers" % (there, tried), "answers" if tried == 1 else "answer", way), None
+        return "good", "%s %s, %s" % (who if tried == 1 else "%d of %d other computers" % (there, tried), "answers" if tried == 1 else "answer", way + (" and this network's web proxy" if net.get("proxy") and net["relayed"] else "")) + (
+            ". This network opens what goes to the relay, with a certificate your computer trusts: it sees which computers talk, no letters"
+            if net.get("relay_opened") else ""), None
     if net["refused"]:
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":
-        return "wrong", ("your own network blocks the way: web pages can be reached, the relay can't. Try another one, such as your phone's"
-                         if web else "this computer has no way to the internet. Connect it") + ", then look again", "currents check"
+        return "wrong", (
+            "nothing on the internet can be reached from here. Connect this computer. If web pages do open in your browser, this network wants "
+            "a web proxy: set HTTPS_PROXY to its address, then join again" if not web else
+            "something in this network answers in place of the web page that was asked for. In a hotel or a train, open any web page and log in "
+            "first. In a company it may be opening what passes through: try another network" if not newest else
+            "web pages can be reached, but no relay, the servers through which computers find each other. Your network blocks them, or they are "
+            "off just now. Try another network, such as your phone's; if it's the same there, wait") + ". Then look again", "currents check"
     says = ("your network is fine, but " if net["relay"] == "connected" else "") + (
         "none of the computers you let in answers" if net["invited"] else "%s %s answer" % (who, "doesn't" if tried == 1 else "don't")) + (
         "; probably off" if net["relay"] == "connected" else "; it's off, or one of the two networks blocks the way") + (
@@ -4026,7 +4073,7 @@ def cmd_check(a):
     row("program", lambda: check_program(newest, version_of((info or {}).get("build"))))
     off = "unknown", "can't be seen until the node works", None
     row("joined", lambda: off if closed else check_joined(info, net, ident, book))
-    row("others", lambda: off if closed else check_reach(info, net, reached))
+    row("others", lambda: off if closed else check_reach(info, net, reached, bool(newest)))
     row("clock", lambda: check_clock(ahead))
     row("disk", check_disk)
     row("waking", lambda: check_waking(book, key))
@@ -4048,6 +4095,7 @@ def join_refusal(said):
     return ours + refused.rstrip() + "\n> " + _one_line(why)[:300] if refused else said
 
 
+NO_RELAY = "this computer reaches none of its relays"  # as the node says it (net.rs)
 JOIN_TURN = 300  # seconds for the inviting node, once reached, to get to this one
 
 
@@ -4126,11 +4174,21 @@ def cmd_join(a):
     for t in waiting:
         t.daemon = True
         t.start()
+    alike = ",".join(a.lookalike or [])
+
+    def ask():
+        return owner_step("join", config, a.invite.strip() + ("|lookalike=" + alike if alike else ""),
+                          dict({"invite": a.invite.strip(), "wait_s": a.wait, "turn_s": turn}, **({"lookalike": alike} if alike else {})),
+                          timeout=turn + 45)
     try:
-        alike = ",".join(a.lookalike or [])
-        out = owner_step("join", config, a.invite.strip() + ("|lookalike=" + alike if alike else ""),
-                         dict({"invite": a.invite.strip(), "wait_s": a.wait, "turn_s": turn}, **({"lookalike": alike} if alike else {})),
-                         timeout=turn + 45)
+        out = ask()
+        if out.get("unreachable") == NO_RELAY and not fresh and (any(os.environ.get(n) for n in PROXIES) or note_proxy(config)):
+            # The node of an earlier try, from before the proxy was set.
+            sys.stderr.write("currents: no relay was reached. Starting the node here again, now with the web proxy that is set %s\n"
+                             % ("in this terminal" if any(os.environ.get(n) for n in PROXIES) else "in this system"))
+            with contextlib.redirect_stdout(sys.stderr):
+                cmd_restart(argparse.Namespace(config=config, bin=a.bin))
+            out = ask()
     except Fail as e:
         said = join_refusal(str(e).removeprefix("503 /api/joins: "))
         if "has removed this computer" in said:
@@ -4216,14 +4274,13 @@ def cmd_join(a):
         if why == "the network is not up":  # a node before 0.5.6; later ones refuse, with the reason
             raise Fail("the network of this computer did not open, so nobody was asked. Its node.log says why; another program may have "
                        "its UDP port. Your invite is still good: run the same command again when that is solved")
-        if out["unreachable"] == "this computer reaches none of its relays":
+        if out["unreachable"] == NO_RELAY:
             # Whoever invited is not to blame. The reply line is printed all the same: it helps two computers with a direct way.
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now, and that is no sign that it is off: "
-                             "%s. Your invite is still good. On another network, run the same command again. Behind a web proxy, "
-                             "end the node here (process %s), set HTTPS_PROXY to the proxy, start the node with: %s   and run the "
-                             "same command again. Only if the two computers can reach each other directly, send them the line below "
-                             "instead; they run: currents accept REPLY\n"
-                             % (no_relay_said(), started_pid(config) or "currents-node", as_typed("currents-node", "run", config)))
+                             "%s. Your invite is still good. On another network, run the same command again. Where web pages open only "
+                             "through a web proxy, set HTTPS_PROXY to its address first. What is in the way: currents check. Only if the two "
+                             "computers can reach each other directly, send them the line below instead; they run: currents accept REPLY\n"
+                             % no_relay_said())
         else:
             sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
                              "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\". Whether it's "

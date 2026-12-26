@@ -48,7 +48,7 @@ def home(name, kind="home", sub=1):
         translate(r, "hotspot" if kind == "hotspot" else "home"); lan(r, h, "192.168.%d" % sub)
     if kind == "udp443": only(r, ["-p tcp", "-p udp --dport 443"])
     if kind == "company": only(r, ["-p tcp --dport 443"])
-    if kind in ("web", "proxy", "proxied"):   # web pages, but no relay; or nothing but the company's proxy
+    if kind in ("web", "proxy", "proxied", "found", "worker"):   # web pages, but no relay; or nothing but the company's proxy
         x = "ip netns exec %s iptables -I FORWARD 1 -o wan " % r
         if kind == "web":
             only(r, ["-p tcp"])
@@ -57,9 +57,12 @@ def home(name, kind="home", sub=1):
     if kind == "opened":   # a company that opens TLS itself, with a certificate this program doesn't know
         only(r, ["-p tcp"])
         for a in RELAYS: sh("ip netns exec %s iptables -t nat -I PREROUTING 1 -i l%s0 -d %s -p tcp --dport 443 -j DNAT --to %s:4443" % (r, h, a, PROXY))
+    if kind in ("worker", "commuter"):   # and a plain home beside the company, not used yet
+        q = "q" + name; netns(q); public(q); translate(q, "home"); lan(q, h, "172.20.%d" % sub, "wlan1", default=False); sh("ip -n %s link set wlan1 down" % h)
+        if kind == "commuter": only(q, ["-p tcp -d %s --dport 3128" % PROXY])   # the other way round: first at home, then at work
     if kind == "portal":   # a hotel before the login: every web page is the hotel's
         only(r, ["-p tcp -d %s" % PROXY])
-        for p, q in ((443, 4443), (80, 8080)): sh("ip netns exec %s iptables -t nat -I PREROUTING 1 -i l%s0 -p tcp --dport %d -j DNAT --to %s:%d" % (r, h, p, PROXY, q))
+        for p, q in ((443, 4444), (80, 8080)): sh("ip netns exec %s iptables -t nat -I PREROUTING 1 -i l%s0 -p tcp --dport %d -j DNAT --to %s:%d" % (r, h, p, PROXY, q))
     if kind == "bad":   # 300 ms there and back, 5 in 100 lost
         for ns, dev in ((r, "wan"), (h, "eth0")): sh("ip netns exec %s tc qdisc add dev %s root netem delay 150ms loss 2.5%%" % (ns, dev))
     if kind == "moves":  # a second way out: a hotspot, not yet used
@@ -117,9 +120,15 @@ class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self): self.send_response(302); self.send_header('Location', 'http://login.hotel/'); self.end_headers()
     do_HEAD = do_GET
     def log_message(self, *a): pass
-threading.Thread(target=serve, args=(3128, proxy), daemon=True).start(); threading.Thread(target=serve, args=(4443, rogue), daemon=True).start()
+threading.Thread(target=serve, args=(3128, proxy), daemon=True).start(); threading.Thread(target=serve, args=(4444, rogue), daemon=True).start()
 http.server.ThreadingHTTPServer(('', 8080), Page).serve_forever()
-""" % (W, W)); subprocess.Popen(["ip", "netns", "exec", "px", "python3", W + "/px.py"]); time.sleep(1); return ip
+""" % (W, W)); subprocess.Popen(["ip", "netns", "exec", "px", "python3", W + "/px.py"])
+    # A company that opens TLS: its certificate for the relay is from an issuer that the computers here trust. What it opens goes on to the relay.
+    sh("cd %s && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -keyout co.key -out co.crt -subj /CN=company-ca -addext basicConstraints=critical,CA:TRUE 2>/dev/null && "
+       "openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout opened.key -out opened.req -subj /CN=opened 2>/dev/null && printf 'subjectAltName=IP:198.51.100.20\nbasicConstraints=CA:FALSE\n' > opened.ext && "
+       "openssl x509 -req -in opened.req -CA co.crt -CAkey co.key -CAcreateserial -days 29 -extfile opened.ext -out opened.crt 2>/dev/null && cat opened.crt opened.key > opened.pem && "
+       "cp co.crt /usr/local/share/ca-certificates/lab-company.crt && update-ca-certificates" % W)
+    subprocess.Popen(["ip", "netns", "exec", "px", "socat", "OPENSSL-LISTEN:4443,cert=%s/opened.pem,verify=0,fork,reuseaddr" % W, "OPENSSL:198.51.100.20:443,verify=0"]); time.sleep(1); return ip
 def move(name, sub):
     h = "h" + name
     sh("ip -n {h} link set eth0 down; ip -n {h} link set wlan1 up; ip -n {h} route replace default via 172.20.{s}.1".format(h=h, s=sub))
@@ -176,6 +185,10 @@ def case(key, what, guest, host=None):
         if host: a = Person("host" + key, home("a%d" % n, host, 100 + n)).start(); mine.append(a)
         g = Person("g" + key, home("g%d" % n, guest, n)); mine.append(g)
         if guest == "proxied": g.env.update(HTTPS_PROXY="http://%s:3128" % PROXY, https_proxy="http://%s:3128" % PROXY)
+        if guest in ("found", "commuter"):   # the proxy stands in the system's settings, as GNOME keeps them
+            os.makedirs(g.home + "/.local/bin", exist_ok=True); f = g.home + "/.local/bin/gsettings"
+            open(f, "w").write("#!/bin/sh\ncase \"$2 $3\" in *'proxy mode') echo \"'manual'\";; *'https host') echo \"'%s'\";; *'https port') echo 3128;; *port) echo 0;; *) echo \"''\";; esac\n" % PROXY); os.chmod(f, 0o755)
+        if guest == "worker": g.env.update(HTTPS_PROXY="http://%s:3128" % PROXY)
         inv = a.invite(g.name)
         if MODE == "real":
             rc, out, t = g.run("curl -fsSL https://github.com/SauersML/currents/releases/latest/download/join.sh | bash -s -- '%s' --no-service" % inv); joined = rc == 0 and "done: you are" in out
@@ -183,6 +196,8 @@ def case(key, what, guest, host=None):
             g.install(); rc, out, t = g.cur("join '%s' --no-notify" % inv); joined = rc == 0 and "joined as" in out
         out = re.sub(r"\b(imr?1)\w{16,}", r"\1...", out); row.update(joined=joined, join_s=round(t, 1), join_says=out); say("joined" if joined else "NOT JOINED", "%.1f s" % t); say(out)
         text, c = g.check(); row.update(check1=text, others1=c.get("others")); say("-- check right after\n" + text)
+        if key == "proxy" and MODE == "lab":   # then somebody sets it, and takes the same line
+            g.env["HTTPS_PROXY"] = "http://%s:3128" % PROXY; rc, late, t = g.cur("join '%s' --no-notify" % inv); row.update(late=rc == 0 and "joined as" in late, late_s=round(t, 1)); say("late", row["late"], t, late[-900:])
         if joined:
             for x, y, k in ((g, a, "first_out"), (a, g, "first_in")):
                 s, note = letter(x, y, "hello-%s-%s" % (key, k)); row[k] = s and round(s, 1); row[k + "_note"] = note[-600:]; say(k, row[k], note[-600:])
@@ -191,6 +206,11 @@ def case(key, what, guest, host=None):
                 for x, y, k in ((a, g, "moved_in"), (g, a, "moved_out")):   # first the one that finds the way by itself
                     s, note = letter(x, y, "moved-%s-%s" % (key, k), 420); row[k] = s and round(s, 1); row[k + "_note"] = note[-600:]; say(k, row[k], note[-600:])
                 row["moved_both_s"] = round(time.time() - t, 1); text, c = g.check(); row.update(moved_check=text); say(text)
+            if guest in ("worker", "commuter"):
+                move("g%d" % n, n); say("-- now " + ("at home, no proxy there" if guest == "worker" else "at work, only the proxy leads out"))
+                for x, y, k in ((a, g, "moved_in"), (g, a, "moved_out")):
+                    s, note = letter(x, y, "moved-%s-%s" % (key, k), 420); row[k] = s and round(s, 1); row[k + "_note"] = note[-600:]; say(k, row[k], note[-600:])
+                text, c = g.check(); row.update(moved_check=text); say(text)
             if key == "hostmoves":
                 move("a%d" % n, 100 + n); say("-- whoever invited is on a hotspot now")
                 for x, y, k in ((g, a, "moved_out"), (a, g, "moved_in")):
@@ -237,8 +257,9 @@ CASES = [("home", "home router, to a home router", "home"), ("double", "two rout
          ("hotspots", "hotspot, to somebody on a hotspot", "hotspot", "hotspot"), ("udp443", "UDP only to port 443", "udp443"), ("company", "only TCP 443 gets out", "company"),
          ("companies", "only TCP 443, on both sides", "company", "company"), ("bad", "300 ms there and back, 5 percent lost", "bad"), ("moves", "from Wi-Fi to a hotspot in the middle", "moves"),
          ("hostmoves", "whoever invited goes from Wi-Fi to a hotspot", "home", "moves"), ("sleeps", "the computer sleeps for 200 s", "home"),
-         ("web", "relays blocked, web pages not", "web"), ("proxy", "only through a web proxy, not set", "proxy"), ("proxied", "only through a web proxy, HTTPS_PROXY set", "proxied")]
-if MODE == "lab": CASES += [("opened", "a company opens TLS with its own certificate", "opened"), ("portal", "a hotel before the login", "portal"), ("relayoff", "hotspot, and the relay hangs for a while", "hotspot")]
+         ("web", "relays blocked, web pages not", "web"), ("proxy", "only through a web proxy, not set", "proxy"), ("proxied", "only through a web proxy, HTTPS_PROXY set", "proxied"),
+         ("found", "only through a web proxy, set in the system", "found"), ("worker", "HTTPS_PROXY at work, then home", "worker"), ("commuter", "home, then work, the proxy set in the system", "commuter")]
+if MODE == "lab": CASES += [("opened", "a company opens TLS, its certificate is known to the computer", "opened"), ("portal", "a hotel before the login", "portal"), ("relayoff", "hotspot, and the relay hangs for a while", "hotspot")]
 for c in CASES: case(*c)
 alice.stop()
 say("\n| network | joined | s | first letter out | in | way right after | way later |\n|---|---|---|---|---|---|---|")

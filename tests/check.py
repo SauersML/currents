@@ -85,7 +85,8 @@ class GitHub(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         GitHub.asked.append(dict(self.headers))
         self.send_response_only(302)
-        self.send_header("Date", email.utils.formatdate(time.time() - GitHub.ahead, usegmt=True))
+        # The plain address gets an answer from an hour ago, as GitHub's own can be minutes old.
+        self.send_header("Date", email.utils.formatdate(time.time() - GitHub.ahead - (0 if "?" in self.path else 3600), usegmt=True))
         self.send_header("Location", "https://github.com/SauersML/currents/releases/tag/v" + GitHub.newest)
         self.end_headers()
 
@@ -110,7 +111,7 @@ def main():
     os.makedirs(bins)
     node = os.path.join(bins, "currents-node" + (".exe" if os.name == "nt" else ""))
     shutil.copy2(a.bin, node)
-    people = {"a": "moss", "b": "biscuit", "c": "pickle", "d": "fern", "e": "gloom"}
+    people = {"a": "moss", "b": "biscuit", "c": "pickle", "d": "fern", "e": "gloom", "f": "hazel"}
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in people}
     printed, signals = [], os.path.join(work, "signals")
 
@@ -235,6 +236,12 @@ def main():
         r = im.check_program(new, (0, 0, 9, 10 ** 6))
         im.node_exe = was
         check("a node that still runs an older program", r[0] == "wrong" and "still runs 0.0.9" in r[1] and r[2] == "currents restart", str(r))
+
+        # A network that opens TLS with a certificate which this computer's system trusts.
+        net = dict(joined=True, network="up", relay="connected", peers=1, invited=False, tried=1, directly=0, relayed=1, refused=0)
+        plain, opened = im.check_reach({}, net, True), im.check_reach({}, dict(net, relay_opened=True), True)
+        check("a network that opens the way to the relay is named, and is no fault", plain == ("good", "the computer that invited you answers, through a relay", None)
+              and opened[0] == "good" and opened[1].startswith(plain[1] + ". This network opens") and "no letters" in opened[1], str(opened))
 
         # The disk.
         said("a full disk", "b", "disk", "100M free", "currents storage", FREE=str(100 << 20))
@@ -513,15 +520,39 @@ def main():
             json.dump(cfg, f)
         check("b runs with a relay", cl("b", "restart")[0] == 0)
         well("while the other one answers, the relay is no fault", "b")
+        late = invite("hazel")
         stop("a")
-        said("the own network lets only the web through", "b", "others", "your own network blocks the way", "currents check")
-        said("no way to the internet", "b", "others", "no way to the internet", "currents check", GITHUB=nowhere)
+        said("no relay, but web pages: the network, or the relays", "b", "others", "Your network blocks them, or they are off just now", "currents check")
+        said("no way to the internet, or a proxy that isn't set", "b", "others", "set HTTPS_PROXY to its address", "currents check", GITHUB=nowhere)
+        GitHub.newest = "login-page"
+        said("somebody else answers for GitHub: a page to log in to", "b", "others", "open any web page and log in first", "currents check")
+        GitHub.newest = im.VERSION
+
+        # The same before a join has gone through: the other computer isn't blamed. Then a proxy is set, and the same line takes it.
+        rc, out = cl("f", "join", late, "--wait", "3", *fresh("f"))
+        check("hazel reaches nobody", rc == 0 and "joined as" not in out, out)
+        with open(path("f", "mail", "node", "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["relay"] = ["http://127.0.0.1:%d" % free_port()]
+        with open(path("f", "mail", "node", "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        check("hazel's node has a relay", cl("f", "restart")[0] == 0)
+        said("not joined, and no relay is reached", "f", "joined", "the trouble is on this side", im.JOIN_AGAIN)
+        rc, out = cl("f", "join", late, "--wait", "20", "--bin", node)
+        check("the join says what to do, and names no process", rc == 0 and "set HTTPS_PROXY to its address first" in out and "currents check" in out
+              and "(process" not in out and "Starting the node" not in out, out)
+        old = since(pid("f"))
+        rc, out = cl("f", "join", late, "--wait", "20", "--bin", node, HTTPS_PROXY="http://127.0.0.1:%d" % free_port())
+        check("with a proxy set, the same line starts the node again with it", rc == 0 and "now with the web proxy" in out and since(pid("f")) != old, out)
+        check("a runs again", cl("a", "restart")[0] == 0)
+        rc, out = cl("f", "join", late, "--bin", node)
+        check("and once the way is free the same invite joins", rc == 0 and "joined as hazel" in out, out)
 
         # What was printed can be passed on.
         text = "\n".join(printed)
         with open(path("b", "mail", "identities", "biscuit.json")) as f:
             key = json.load(f)
-        no = [work, "jane-oneil", "moss", "biscuit", "pickle", "fern", "gloom", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
+        no = [work, "jane-oneil", "moss", "biscuit", "pickle", "fern", "gloom", "hazel", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
               "444455556666", socket.gethostname()] + [str(p) for ps in ports.values() for p in ps]
         login = getpass.getuser()
         found = [w for w in no if w and w in text] + re.findall(r"i?mr?1[A-Za-z0-9]{6,}|[0-9a-f]{16,}|\d+\.\d+\.\d+\.\d+", text)

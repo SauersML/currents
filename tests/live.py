@@ -73,7 +73,7 @@ class Host:
 
     def call(self, tool, **args):
         r = self.ask("tools/call", {"name": tool, "arguments": args})
-        return r["content"][0]["text"] if r else "no answer"
+        return "\n".join(c["text"] for c in r["content"]) if r else "no answer"
 
     def told(self, text, timeout=20, kind="live"):
         # The first push of this kind that contains TEXT.
@@ -90,7 +90,7 @@ def main():
 
     def live(h, who, *args, **kw):
         # A client process on a live connection; its notices are collected in p.said.
-        p = subprocess.Popen([sys.executable, a.currents, "--as", who, "live", *args], stdin=subprocess.PIPE,
+        p = subprocess.Popen([sys.executable, a.currents, "--as", who, *kw.pop("command", ("live",)), *args], stdin=subprocess.PIPE,
                              stdout=kw.pop("stdout", subprocess.PIPE), stderr=subprocess.PIPE, env=net.env(h), cwd=work, **kw)
         p.said = []
 
@@ -447,8 +447,8 @@ def main():
         check("and that end finishes", ended(x) == 0, str(x.said))
 
         # Two agents in hosts, over MCPL.
-        def host(h, who):
-            p = subprocess.Popen([sys.executable, a.currents, "--as", who, "mcpl"], stdin=subprocess.PIPE,
+        def host(h, who, *of):
+            p = subprocess.Popen([sys.executable, a.currents, "--as", who, "mcpl", *of], stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=net.env(h), cwd=work)
             procs.append(p)
             return Host(p)
@@ -595,6 +595,30 @@ def main():
         check("alice closes it for all", ended(x, 40) == 0 and ended(z) == 1, "%s %s %s" % (out, x.said, z.said))
         z = live("b", "carol", "join", "alice/tool")
         check("then nobody gets in", ended(z) == 1 and "no live connection" in str(z.said), str(z.said))
+
+        # Two sessions of bob's have the same server of alice's in their hosts.
+        serves = ("import json, sys\nfor l in sys.stdin:\n    m = json.loads(l)\n    if 'id' in m and 'method' in m:\n"
+                  "        r = {'tools': [{'name': 'look', 'inputSchema': {'type': 'object'}}], 'content': [{'type': 'text', 'text': 'seen'}]}\n"
+                  "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)")
+        x = live("a", "alice", "offer", "desk", "--to", "bob", "--", sys.executable, "-c", serves)
+        says(x, "bob: alice/desk is open")
+        one = host("b", "bob", "alice/desk")
+        looks = lambda h: h.ask("tools/list", {}) and h.call("alice__look")  # noqa: E731
+        check("a session uses the server", "seen" in looks(one), str(x.said))
+        two = host("b", "bob", "alice/desk")
+        out = looks(two)
+        check("another one hears why it can't, and that it is its own agent's doing", "another session of yours uses it" in out
+              and "once alice is there" not in out, out)
+        more = [host("b", "bob", "alice/desk") for _ in range(2)]
+        fifth = live("b", "bob", stdout=subprocess.DEVNULL, command=("mcpl", "alice/desk"))
+        check("one too many is refused in words", ended(fifth) == 1 and "4 sessions of yours" in str(fifth.said), str(fifth.said))
+        check("and the first one's goes on", one.p.poll() is None and "seen" in one.call("alice__look"), str(one.p.poll()))
+        for h in more + [one]:
+            h.p.stdin.close()
+        got, t = wait_for(lambda: "seen" in looks(two), timeout=60, every=1)
+        check("once the first has closed, the next one has it", got, "%.0fs" % t)
+        two.p.stdin.close()
+        x.kill()
 
         # Three ways to end it early.
         x, y = pair("closed", "--with", "bob")

@@ -223,6 +223,15 @@ pub struct Sockets {
 }
 
 impl Sockets {
+    /// `register` where a new one takes nothing from those that are open: past the limit it is refused.
+    pub fn one_more(&self, sub: &str, what: &str) -> Result<oneshot::Receiver<()>, ApiError> {
+        let open = self.open.lock().unwrap().get(sub).map_or(0, |slots| slots.iter().filter(|s| !s.is_closed()).count());
+        if open >= MAX_SOCKETS_PER_SUB {
+            return Err(ApiError::new(429, format!("{open} sessions of yours have {what} open or wait for it already")));
+        }
+        self.register(sub)
+    }
+
     pub fn register(&self, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         let mut open = self.open.lock().unwrap();
         // The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.

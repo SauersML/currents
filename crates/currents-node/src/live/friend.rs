@@ -62,7 +62,8 @@ pub async fn handler(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQ
     // Said here, once: `run` would go on trying.
     let (_, name) = id.split_once('/').ok_or_else(|| ApiError::new(400, "name it as OPENER/NAME"))?;
     valid_name(name)?;
-    let replaced = s.sockets.register(&format!("{} {id}", who.sub))?;
+    // Only one of them has the connection, the first; a further one waits for its turn and never ends that.
+    let replaced = s.sockets.one_more(&format!("{} {id}", who.sub), &id)?;
     Ok(ws.on_upgrade(move |socket| run(socket, s.node, who, id, replaced)))
 }
 
@@ -390,6 +391,7 @@ impl Between {
     fn not_there(&self, more: &str) -> Value {
         let then = match self.status {
             CLOSED => "It stays closed until your host starts this server again.".to_string(),
+            409 => "It connects by itself once that has changed.".to_string(),
             OTHER_KEY => format!("By itself it connects only with the {} it began with.", self.from),
             _ => format!("It connects again by itself once {} is there.", self.from),
         };

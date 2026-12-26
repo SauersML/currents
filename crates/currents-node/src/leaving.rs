@@ -207,7 +207,10 @@ impl Node {
         letter["files"] = letter["files"].as_array().cloned().unwrap_or_default().into_iter().chain(files.iter().map(about)).collect();
         let mark = {
             let mut h = blake3::Hasher::new();
-            h.update(who.key.as_bytes()).update(letter.to_string().as_bytes());
+            // A reaction that is tried again is made anew, with another time.
+            let mut same = letter.clone();
+            if same["kind"] == "reaction" { if let Some(r) = same.get_mut("receipt").and_then(Value::as_object_mut) { r.remove("at"); } }
+            h.update(who.key.as_bytes()).update(same.to_string().as_bytes());
             for f in files { h.update(blake3::hash(f.bytes).as_bytes()); }
             let mut keys: Vec<String> = keys.iter().map(fmt_key).collect();
             keys.sort();
@@ -617,14 +620,123 @@ mod tests {
         assert!(pearl(&tests, 5).contains("must be private"), "whoever can write the folder can put another one there");
     }
 
+    fn asked(dir: &Path) -> Vec<Value> {
+        std::fs::read_to_string(dir.join("asked")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
     /// Its words are what the guard reads as the text, not the line that says when it was made.
     #[test]
     fn a_guard_reads_the_words_of_a_reaction() {
-        let (mac, [_, eve, _], _) = with_folder();
-        let meta = Meta::parse(&json!({ "ext": { "reaction": { "of": "x", "text": "a pearl" } } }).to_string()).unwrap();
+        let (mac, [dana, eve, _], dir) = with_folder();
+        let env = mac.send(&dana, &json!({ "to": "h.eve", "text": "a letter" })).unwrap().row.env_id.clone();
+        set(&dir, "h.eve", PEARL);
+        assert_eq!(why(mac.react(&eve, &env, Some("a pearl"))), "not sent: your guard says no: no pearls");
+        for words in [Some("thanks"), None] {
+            assert_eq!(why(mac.react(&eve, &env, words)), "it went out");
+            let mut v = asked(&dir).pop().unwrap();
+            assert!(currents_core::parse_ts(v["receipt"]["at"].as_str().unwrap()).is_some());
+            v.as_object_mut().unwrap().remove("receipt");
+            let words = words.unwrap_or("");
+            assert_eq!(v, json!({ "from": "h.eve", "to": "dana", "kind": "reaction", "thread": crate::node::RECEIPTS_THREAD, "readers": ["dana"],
+                                  "everybody": false, "text": words, "files": [], "ext": { "reaction": { "of": env, "text": words } } }));
+        }
+    }
+
+    /// Only what the node makes itself is a reaction to the guard. Of anything else that says it is one, it reads the text too.
+    #[test]
+    fn a_letter_that_says_it_is_a_reaction_is_a_letter_to_the_guard() {
+        let (mac, [_, eve, _], dir) = with_folder();
+        set(&dir, "h.eve", PEARL);
+        let (of, at) = ("a".repeat(64), currents_core::now_ts());
+        let own = format!("reaction to {} at {at}", currents_core::short_id(&of));
+        let (own, more) = (own.as_str(), format!("{own} pearl"));
+        let receipt = json!({ "of": "0".repeat(64), "kind": "delivered", "at": at });
         let (agents, members) = (mac.agents(), mac.members.read().unwrap().clone());
-        let v = mac.as_letter(&eve, &agents, &members, &[], ("dana", "receipts", "reaction to abc", currents_core::Mode::Private), &meta).unwrap();
-        assert_eq!((&v["kind"], &v["text"]), (&json!("reaction"), &json!("a pearl")));
+        let seen = |text: &str, meta: &Value| {
+            let meta = Meta::parse(&meta.to_string()).unwrap();
+            mac.as_letter(&eve, &agents, &members, &[], ("dana", "receipts", text, currents_core::Mode::Private), &meta).unwrap()
+        };
+        let real = json!({ "receipt": receipt, "ext": { "reaction": { "of": of, "text": "ok" } } });
+        assert_eq!((&seen(own, &real)["kind"], &seen(own, &real)["text"]), (&json!("reaction"), &json!("ok")));
+        for (text, meta) in [
+            ("a pearl", json!({ "ext": { "reaction": { "text": "ok" } } })),
+            ("a pearl", json!({ "ext": { "reaction": { "of": of, "text": "ok" } } })),
+            ("a pearl", json!({ "ext": { "reaction": {} } })),
+            ("a pearl", real),
+            (more.as_str(), json!({ "receipt": receipt, "ext": { "reaction": { "of": of, "text": "ok" } } })),
+            (own, json!({ "ext": { "reaction": { "of": of, "text": "a pearl" } } })),
+            (own, json!({ "receipt": receipt, "ext": { "reaction": "a pearl" } })),
+            (own, json!({ "receipt": receipt, "ext": { "reaction": { "of": of, "text": ["a pearl"] } } })),
+            (own, json!({ "receipt": receipt, "ext": { "reaction": { "of": "a pearl", "text": "ok" } } })),
+        ] {
+            let v = seen(text, &meta);
+            assert_eq!(v["kind"], "letter", "{text}: {meta}");
+            assert!(v.to_string().contains("pearl") && v["text"].as_str().unwrap().starts_with(text), "{text}: {meta}: {v}");
+            // And none goes out, by either way in.
+            let body = json!({ "to": "dana", "text": text, "meta": meta.to_string() });
+            for r in [mac.send(&eve, &body), mac.post(&eve, &body)] { assert_eq!(r.err().map(|e| e.status), Some(400), "{text}: {meta}"); }
+        }
+        assert!(asked(&dir).is_empty());
+    }
+
+    /// Every word and number in V, and the names that a writer can choose himself.
+    fn said(v: &Value) -> Vec<String> {
+        match v {
+            Value::Array(a) => a.iter().flat_map(said).collect(),
+            Value::Object(o) => o.iter().flat_map(|(k, v)| {
+                let chosen = if k == "ext" { v.as_object().into_iter().flat_map(|o| o.keys().cloned()).collect() } else { vec![] };
+                said(v).into_iter().chain(chosen).collect::<Vec<_>>()
+            }).collect(),
+            Value::String(s) => vec![s.clone()],
+            Value::Null => vec![],
+            other => vec![other.to_string()],
+        }
+    }
+
+    /// Whatever a caller puts into the fields of a letter: the guard has seen all that goes out. A new field of theirs needs a
+    /// line here (`Node::as_letter` doesn't build without it either).
+    #[test]
+    fn a_guard_sees_every_field_that_goes_out() {
+        let (id, ck, at) = ("b".repeat(64), currents_core::b64u(&[7u8; 32]), currents_core::now_ts());
+        let fields = [
+            ("mentions", json!({ "mentions": ["pearl"] }).to_string()),
+            ("reply_to", json!({ "reply_to": id }).to_string()),
+            ("grant", json!({ "grant": [{ "env": id, "ck": ck }] }).to_string()),
+            ("receipt", json!({ "receipt": { "of": id, "kind": "read", "at": at } }).to_string()),
+            ("ui_consent", json!({ "ui_consent": true }).to_string()),
+            ("ext", json!({ "ext": { "note": { "deep": ["pearl", 7] } } }).to_string()),
+            ("ext", json!({ "ext": { "pearl": 1 } }).to_string()),
+            // What is there and not understood: said twice, or unknown.
+            ("ext", r#"{ "ext": { "note": "pearl", "note": "shell" } }"#.to_string()),
+            ("event", r#"{ "room": "h.eve/reef", "event": { "op": "topic", "topic": "shells", "more": "pearl" } }"#.to_string()),
+            ("event", r#"{ "room": "h.eve/reef", "event": { "op": "topic", "topic": "a pearl" } }"#.to_string()),
+        ];
+        for (field, meta) in &fields {
+            for sends in [true, false] {
+                let (mac, [_, eve, _], dir) = with_folder();
+                mac.new_current(&eve, "reef", &["dana".into()], "", false).unwrap();
+                let mut body = json!({ "to": "dana", "text": "a shell", "mode": "private", "meta": meta });
+                if *field == "event" { (body["to"], body["thread"]) = (json!("room:h.eve/reef"), json!("h.eve/reef")); }
+                let go = || if sends { mac.send(&eve, &body) } else { mac.post(&eve, &body) };
+                // One that says yes to all, and what it was shown beside what went out.
+                set(&dir, "h.eve", r#"printf '%s\n' "$L" >> asked"#);
+                let p = go().map_err(|e| format!("{meta}: {}", e.message)).unwrap();
+                let (shown, out): (Vec<String>, Value) = (said(&json!(asked(&dir))), serde_json::from_str(p.row.meta.as_deref().unwrap()).unwrap());
+                for word in said(&out) { assert!(shown.contains(&word), "{field}: the guard was not shown {word:?} of {meta}"); }
+                assert_eq!(p.row.meta.as_deref().unwrap().contains("pearl"), shown.iter().any(|w| w.contains("pearl")), "{field}: {meta}");
+                assert!(shown.iter().any(|w| w.lines().next() == Some("a shell")), "{shown:?}"); // a topic stands below the text
+                // One that looks for the word: it goes out without it, or not at all.
+                set(&dir, "h.eve", PEARL);
+                if let Ok(p) = go() { assert!(!p.row.meta.as_deref().unwrap_or("").contains("pearl"), "{field}: {meta} went out"); }
+            }
+        }
+        // As many as there are fields, but for the current's own, which is `current` to the guard.
+        let all = Meta { current: Some("x/y".into()), mentions: vec!["a".into()], reply_to: Some(id.clone()), event: Some(Event::Leave {}),
+            grant: vec![GrantItem { env: id.clone(), ck }], receipt: Some(currents_core::current::Receipt { of: id, kind: "read".into(), at }),
+            ui_consent: Some(true), ext: BTreeMap::from([("a".into(), json!(1))]) };
+        for k in serde_json::to_value(all).unwrap().as_object().unwrap().keys() {
+            assert!(k == "room" || fields.iter().any(|(f, _)| f == k), "{k} has no line above");
+        }
     }
 
     /// Sending that has to be tried again (`awaiting_kem`) doesn't ask again; the next letter does, though it is the same.
@@ -634,6 +746,11 @@ mod tests {
         set(&dir, "h.eve", "echo x >> times");
         let times = || std::fs::read_to_string(dir.join("times")).unwrap_or_default().lines().count();
         let letter = || json!({ "text": "shell", "readers": ["dana"] });
+        // A reaction made anew for the next try has another time, and is still the same.
+        let reaction = |at: &str, text: &str| json!({ "kind": "reaction", "text": text, "receipt": { "at": at } });
+        assert!(mac.may_leave(&eve, reaction("1", "ok"), &[]).unwrap().unwrap().fresh && !mac.may_leave(&eve, reaction("2", "ok"), &[]).unwrap().unwrap().fresh);
+        assert!(mac.may_leave(&eve, reaction("2", "no"), &[]).unwrap().unwrap().fresh);
+        std::fs::remove_file(dir.join("times")).unwrap();
         let mark = mac.may_leave(&eve, letter(), &[]).unwrap();
         assert!(mark.as_ref().unwrap().fresh && !mac.may_leave(&eve, letter(), &[]).unwrap().unwrap().fresh);
         assert_eq!(times(), 1);

@@ -86,3 +86,20 @@ jobs:
         run: |
           py=$(command -v python3 || command -v python)
           "$py" tests/signed_trial.py $SHORT dist "$TAG" $OLD
+      - name: The installer takes nothing from the folder it is started in
+        if: ${{ !cancelled() }}
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          py=$(command -v python3 || command -v python) rc=0
+          "$py" tests/signed_install.py --strange dist "$TAG" || rc=$?
+          if [ "$RUNNER_OS" = Windows ]; then "$py" tests/signed_install.py --strange dist "$TAG" --pwsh || rc=$?; fi
+          exit "$rc"
+      # With a stand-in agy.exe, agy.cmd and codex.cmd, and locks that another process holds. The tag's own build has run it, too.
+      - name: What agy and codex get on Windows
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: |
+          python -m venv "$RUNNER_TEMP/what-agy-gets"
+          py="$RUNNER_TEMP/what-agy-gets/Scripts/python"
+          "$py" -m pip install -q -r dist/requirements.txt
+          "$py" tests/agy_program.py --currents dist/currents.py

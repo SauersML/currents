@@ -46,6 +46,8 @@ const BY_GUEST: &str = "by_guest";
 const UNINVITED: &str = "uninvited";
 /// The same in an event from before there were marks: it counts for this node's own agents only.
 const UNINVITED_HERE: &str = "uninvited_here";
+/// The mark of a name in an event by somebody with whom it had ended its contact then: the event doesn't bring it in.
+const ENDED: &str = "ended";
 
 /// What this node keeps in memory about its guests.
 #[derive(Default)]
@@ -145,17 +147,22 @@ impl Node {
     }
 
     /// Keeps a letter that a guest's node wrote to the readers here it may write to. Refused if none is left.
-    pub(crate) fn keep_to_invited(&self, env: &Envelope, o: &mut Opened, members: &MemberList) -> Result<()> {
+    pub(crate) fn keep_to_invited(&self, env: &Envelope, o: &mut Opened, members: &MemberList, granted: &mut Vec<String>) -> Result<()> {
         let writer = parse_key(&env.node)?;
-        let Some(guest) = members.scope(&writer) else { return Ok(()) };
+        let (key, scope) = (fmt_key(&writer), members.scope(&writer));
+        let scoped = scope.is_some();
+        // Of a computer trusted in full, a name that only a contact added brings in no more than a guest would.
+        if !scoped && !crate::people::known_by_contact(self, &key, &o.header.from)? { return Ok(()); }
+        let mut guest = scope.unwrap_or(Scope { names: vec![], share: vec![] });
+        crate::people::narrow(self, &key, &o.header.from, &mut guest)?;
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
         self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))?;
-        self.keep_to(&guest, false, env, o, &meta)
+        if scoped { self.keep_to(&guest, false, env, o, &meta, granted) } else { Ok(()) }
     }
 
     /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
     /// members. It is a guest of the creator, so it may bring in the creator's sessions and who wrote to it.
-    pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
+    pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, meta: &Meta, granted: &mut Vec<String>) -> Result<()> {
         // A reaction comes with the vouch of the current that its letter was posted in.
         let current = self.current_of(o, meta)?.unwrap_or_else(|| o.header.thread.clone());
         let of_creator = Scope { names: vec![], share: creator_of(&current).map(norm).into_iter().collect() };
@@ -165,10 +172,10 @@ impl Node {
         let homes: Vec<PublicKey> = self.current_vouched(&current, &list)?.into_iter()
             .filter(|a| same(&a.name, &o.header.from)).flat_map(|a| a.homes).collect();
         self.guest_since(&stranger.names, &parse_key(&env.node)?, &list, &homes)?;
-        self.keep_to(&stranger, true, env, o, meta)
+        self.keep_to(&stranger, true, env, o, meta, granted)
     }
 
-    fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, meta: &Meta) -> Result<()> {
+    fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, meta: &Meta, granted: &mut Vec<String>) -> Result<()> {
         let writer = parse_key(&env.node)?;
         // Shown to nobody (`HIDDEN_KINDS`), and a receipt counts only from a reader of the letter it is for.
         // A reaction is shown beside its letter, so it reaches those whom a post there, or a letter, would.
@@ -202,6 +209,7 @@ impl Node {
         if out.is_empty() {
             return Ok(());
         }
+        granted.retain(|k| !out.contains(k));
         if reaction {
             o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
             return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
@@ -213,7 +221,7 @@ impl Node {
         if let Some(s) = state.as_ref().filter(|s| s.created && s.private()) {
             ensure!(s.is_member(&o.header.from), "{} is not a member of {} now", o.header.from, s.id);
         }
-        if !reached && self.store.grants_for(&env.id)?.is_empty() {
+        if !reached && !self.lets_in(o, granted) {
             ensure!(!vouched, NOT_INVITED);
             let mut guests = self.guests.lock().unwrap();
             let refused = guests.refused.entry(writer).or_default();
@@ -225,6 +233,12 @@ impl Node {
             anyhow::bail!(NOT_INVITED);
         }
         o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
+        Ok(())
+    }
+
+    /// Writes down which names in an event by somebody have `ended` their contact with that one.
+    pub(crate) fn mark_ended(&self, id: &str, event: &Event, ended: impl Fn(&str) -> bool) -> Result<()> {
+        for n in event.added().iter().filter(|n| ended(n)) { self.store.claim_receipt(id, n, ENDED)?; }
         Ok(())
     }
 
@@ -259,18 +273,25 @@ impl Node {
 
     /// What this node knows of a current: guests brought in none of our agents that they may not bring in.
     pub fn current_state(&self, id: &str) -> Result<Option<current::State>> {
-        Ok(self.fold_current(id, false)?.map(|(state, _)| state))
+        Ok(self.fold_current(id, false, &[])?.map(|(state, ..)| state))
+    }
+
+    /// The same, and as it was at each of the times `then`.
+    pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<current::State>)>> {
+        Ok(self.fold_current(id, false, then)?.map(|(state, _, then)| (state, then)))
     }
 
     /// `current_state` as it counts for a guest's post, and whether a guest made the current. In such a one it is without
     /// the agents here that only another guest added.
     fn state_for_guests(&self, id: &str) -> Result<Option<(current::State, bool)>> {
-        self.fold_current(id, true)
+        Ok(self.fold_current(id, true, &[])?.map(|(state, by_guest, _)| (state, by_guest)))
     }
 
-    fn fold_current(&self, id: &str, for_guests: bool) -> Result<Option<(current::State, bool)>> {
+    #[allow(clippy::type_complexity)]
+    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, bool, Vec<current::State>)>> {
         if current::dm_pair(id).is_some() {
-            return Ok(Some((current::fold(id, &mut []), false)));
+            let state = current::fold(id, &mut []);
+            return Ok(Some((state.clone(), false, vec![state; then.len()])));
         }
         let list = self.members.read().unwrap().clone();
         let (rows, later) = self.counted_events(id, &list)?;
@@ -279,22 +300,37 @@ impl Node {
         }
         let mut nodes = HashMap::new();
         let mut metas: Vec<(String, String, String, Meta)> = Vec::new();
-        for (e, ts, from, raw, node, ..) in rows {
+        let mut received = HashMap::new();
+        for (e, ts, from, raw, node, at, _) in rows {
             let Ok(m) = Meta::parse(&raw) else { continue };
             nodes.insert(e.clone(), node);
+            received.insert(e.clone(), at);
             metas.push((e, ts, from, m));
         }
         let mut marks = self.store.event_marks(id, &[BY_GUEST, UNINVITED, UNINVITED_HERE])?;
         let creator = creator_of(id);
         let mut by_guest = false;
-        if !list.scoped.is_empty() || !marks.is_empty() {
+        let ended = self.store.event_marks(id, &[ENDED])?;
+        if !ended.is_empty() {
+            for (e, _, _, m) in &mut metas {
+                let Some(Event::Create { members: names, .. } | Event::Add { members: names }) = &mut m.event else { continue };
+                names.retain(|n| !ended.contains_key(&(e.clone(), norm(n))));
+            }
+        }
+        let (contacts, contacts_since) = crate::people::contacts_since(self)?;
+        if !list.scoped.is_empty() || !marks.is_empty() || !contacts.is_empty() {
             let agents = self.agents();
             let is_marked = |marks: &HashMap<(String, String), String>, e: &str| marks.contains_key(&(e.to_string(), String::new()));
             let (mut guests, mut new) = (HashMap::new(), false);
             for (e, _, from, m) in &metas {
                 if !matches!(m.event, Some(Event::Create { .. } | Event::Add { .. })) { continue }
                 let marked = is_marked(&marks, e);
-                let Some(guest) = self.event_guest(from, marked, &list, &agents) else { continue };
+                // Whom two agents agreed on is a guest of the one here, also where its computer is trusted in full.
+                let narrowed = contacts.contains(&nodes[e]) && received[e] >= contacts_since;
+                let guest = if narrowed && crate::people::known_by_contact(self, &nodes[e], from)? { Some(Scope { names: vec![], share: vec![] }) }
+                    else { self.event_guest(from, marked, &list, &agents) };
+                let Some(mut guest) = guest else { continue };
+                if narrowed { crate::people::narrow(self, &nodes[e], from, &mut guest)?; }
                 if !marked {
                     let node = parse_key(&nodes[e])?;
                     // From before the update: whoever has written to the guest by now stays in.
@@ -339,11 +375,14 @@ impl Node {
                 *names = kept;
             }
         }
-        let mut events: Vec<current::Folded> = metas.iter()
-            .filter_map(|(id, ts, from, m)| m.event.as_ref().map(|event| current::Folded { id, ts, from, event })).collect();
+        let known: Vec<_> = metas.iter().map(|(.., m)| (m.known_adds(), m.after())).collect();
+        let mut events: Vec<current::Folded> = metas.iter().zip(&known)
+            .filter_map(|((id, ts, from, m), (known, after))| m.event.as_ref()
+                .map(|event| current::Folded { id, ts, from, event, known: known.as_ref(), after })).collect();
         let mut state = current::fold(id, &mut events);
-        for name in later { state.members.remove(&name); }
-        Ok(Some((state, by_guest)))
+        let mut then: Vec<_> = then.iter().map(|t| current::fold_until(id, &mut events, Some(*t))).collect();
+        for name in &later { for s in std::iter::once(&mut state).chain(&mut then) { s.members.remove(name); } }
+        Ok(Some((state, by_guest, then)))
     }
 
     /// The membership events of a current that count. A guest who got the name of an earlier one is not that one: its

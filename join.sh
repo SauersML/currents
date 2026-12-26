@@ -22,6 +22,7 @@ set -euo pipefail
 # release job in build.yml writes them in.
 RELEASE="" INSTALL_SHA256=""
 
+unset PYTHONPATH PYTHONHOME   # an empty entry there is the current folder, which may be anybody's repository
 REPO="${CURRENTS_REPO:-SauersML/currents}"
 BIN_DIR="$HOME/.local/bin"
 SHARE="$HOME/.local/share/currents"
@@ -285,7 +286,10 @@ else
         # instructions that the client wrote on this attempt, without printing the log.
         handoff=$(tail -n "+$((lines + 1))" "$LOG" | sed -n '/^currents: for mail without a relay, /p')
         if [ -n "$handoff" ]; then
-            printf "The inviting computer can't be reached now. %s\n" "$handoff" >&2
+            printf "The inviting computer can't be reached now. Your invite is still good. %s\n" "$handoff" >&2
+            printf 'If they have a version before v0.5.9, send them the line below instead of the file. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$(printf '%s\n' "$jout" | grep '^imr1' || printf '%s\n' "$jout")" >&2
+            case "$(tail -n "+$((lines + 1))" "$LOG")" in *"reaches none of its relays"*)
+                printf 'This computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company'\''s, blocks them. On another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT   the same command may go through at once.\n' >&2 ;; esac
             look_here >&2
             exit 1
         fi
@@ -317,7 +321,7 @@ unit_word() {  # one word of a systemd command; a plain path stays as it is, so 
 CLIENT="$SHARE/currents.py"
 [ -f "$CLIENT" ] || CLIENT="$SHARE/$CMD.py"
 proxy() {  # KIND FILE [--old FILE]: this session's web proxy goes into the service's file, too. $PROXY: what was done
-    PROXY=$(CURRENTS_DIR="$IM" "$PY" "$CLIENT" service-proxy "$@" $KEEP 2>>"$LOG") || PROXY=same
+    PROXY=$(CURRENTS_DIR="$IM" "$PY" -I "$CLIENT" service-proxy "$@" $KEEP 2>>"$LOG") || PROXY=same
 }
 proxy_said() {
     case "$PROXY" in
@@ -420,12 +424,12 @@ node_up || { start_node_bg || die "the node is not running; see $IM/node/node.lo
 # each session has a name of its own (docs/names.md), and the first one gets this computer's.
 pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
-m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && "$PY" "$CLIENT" mcp --help >/dev/null 2>&1 \
+m.set_main_name(sys.argv[2])' "$CLIENT" "$NAME" 2>>"$LOG" && "$PY" -I "$CLIENT" mcp --help >/dev/null 2>&1 \
     || die "the currents here is older than this script: run the installer (https://github.com/$REPO#install), restart the node, then run this again"
 if command -v claude >/dev/null; then
     # Wake hooks: join adds them when Claude Code was here at join time; a later run adds them unless notify is off.
     # Claude Code may have several config folders (CLAUDE_CONFIG_DIR): the hooks and the mail tools go into each.
-    folders=$("$PY" "$CLIENT" notify claude-folders 2>>"$LOG") || folders="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    folders=$("$PY" -I "$CLIENT" notify claude-folders 2>>"$LOG") || folders="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
     missing=0
     while IFS= read -r folder; do
         grep -sE 'currents|islandmail' "$folder/settings.json" | grep -q 'notify hook' || missing=1
@@ -453,7 +457,7 @@ if [ -n "$others" ]; then
     printf '%s\n' "$others" | grep ' is here: ' || true
     [ -n "$shown" ] || printf '%s\n' "$others" | by_hand
 fi
-tools=$("$PY" "$CLIENT" mcp --add 2>&1) || true
+tools=$("$PY" -I "$CLIENT" mcp --add 2>&1) || true
 printf '%s\n' "$tools" | tee -a "$LOG"
 
 # 5. Self-test: the test address must be known here (the nodes have synced), then one mail to it.

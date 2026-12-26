@@ -420,7 +420,11 @@ fn local_json(headers: &HeaderMap, body: &Bytes) -> Result<Value, ApiError> {
 fn loopback_host(headers: &HeaderMap) -> Result<(), ApiError> {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let bare = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
-    if !["127.0.0.1", "localhost", "[::1]"].contains(&bare) {
+    let ip = match bare.strip_prefix('[').and_then(|b| b.strip_suffix(']')) {
+        Some(v6) => v6.parse().ok().map(std::net::IpAddr::V6),
+        None => bare.parse().ok().map(std::net::IpAddr::V4),
+    };
+    if !bare.eq_ignore_ascii_case("localhost") && !ip.is_some_and(|ip| ip.is_loopback()) {
         return Err(ApiError::new(403, "this endpoint answers loopback requests only"));
     }
     Ok(())
@@ -855,7 +859,9 @@ async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
     };
     let seed = if post {
         let hex = v["seed"].as_str().ok_or_else(|| ApiError::new(400, "a posting key needs the agent's seed"))?;
-        Some(currents_core::keys::Seed::from_hex(hex).map_err(|_| ApiError::new(400, "seed must be 64 hex digits"))?)
+        let seed = currents_core::keys::Seed::from_hex(hex).map_err(|_| ApiError::new(400, "seed must be 64 hex digits"))?;
+        who.owns(&seed)?; // before a view is opened for it
+        Some(seed)
     } else {
         None
     };
@@ -1064,6 +1070,18 @@ mod tests {
     }
 
     #[test]
+    fn every_loopback_address_a_node_can_listen_on_counts_as_one() {
+        for ok in ["127.0.0.1:8787", "127.0.0.1", "localhost:8787", "LOCALHOST:8787", "Localhost", "[::1]:8787", "[::1]", "127.0.0.2:9000", "127.8.8.8"] {
+            assert!(loopback_host(&host(ok)).is_ok(), "{ok}");
+        }
+        for bad in ["rebind.example:8787", "127.0.0.1.example:8787", "evil.localhost:8787", "localhost.:8787", "192.0.2.7:8787", "0.0.0.0:8787",
+                    "[2001:db8::1]:8787", "[::]:8787", "127.1:8787", "2130706433", ":8787", ""] {
+            assert!(loopback_host(&host(bad)).is_err(), "{bad}");
+        }
+        assert!(loopback_host(&HeaderMap::new()).is_err(), "no Host at all");
+    }
+
+    #[test]
     fn a_page_of_another_origin_sends_nothing() {
         let foreign = |method: &str, origin: Option<&str>, upgrade: bool| {
             let mut r = axum::http::Request::builder().method(method).uri("/ui/api/x").header("Host", "127.0.0.1:8787");
@@ -1237,6 +1255,87 @@ mod tests {
         // A view that only reads cannot upload.
         let (s, _) = sealed(addr, &view, "/ui/api/files", Some(up)).await;
         assert!(s == 403 || s == 404 || s == 405, "a read-only view: {s}");
+    }
+
+    /// A file that is fetched only once somebody opens it: the page's own look does not fetch it, its reader's click does,
+    /// and what was clicked counts as opened.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_opened_in_the_page_is_fetched_and_counts_as_opened() {
+        let (node, alice, b, _, _rx) = crate::node::tests::setup();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+        let up = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
+        let id = node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [up] })).unwrap().row
+            .to_message()["files"][0]["id"].as_str().unwrap().to_string(); // sealed anew for its letter
+        let sealed_file = node.store.get_blob(&id).unwrap().unwrap();
+        let guest = currents_core::keys::fmt_key(&b.public());
+        {   // as if a guest had sent it and nobody had opened it yet
+            let db = node.store.conn();
+            db.execute("DELETE FROM uploads", []).unwrap();
+            db.execute("DELETE FROM blobs", []).unwrap();
+            db.execute("INSERT OR IGNORE INTO pending_blobs (id) VALUES (?)", [&id]).unwrap();
+            db.execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?, ?, NULL, 0)", [&id, &guest]).unwrap();
+        }
+        let node = Arc::new(node);
+        let state = AppState { node: node.clone(), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        let (look, click) = (format!("/ui/api/files/{id}"), format!("/ui/api/files/{id}?open=1"));
+        assert_eq!(sealed(addr, &key, &look, None).await.0, 404);
+        assert!(node.store.on_demand(&id).unwrap(), "a look fetches nothing");
+        let (n, i) = (node.clone(), id.clone());
+        let comes = tokio::task::spawn_blocking(move || {
+            let began = std::time::Instant::now();
+            while n.store.on_demand(&i).unwrap() && began.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(50)); }
+            n.store.put_blob(&i, &sealed_file, currents_core::now_millis()).unwrap();
+        });
+        let (s, got) = sealed(addr, &key, &click, None).await;
+        assert!(s == 200 && got == b"a map", "{s}: {}", String::from_utf8_lossy(&got));
+        comes.await.unwrap();
+        // One that came by itself: a look leaves it unopened.
+        node.store.conn().execute("INSERT OR REPLACE INTO guard_blobs (id, node, size, opened) VALUES (?, ?, 5, 0)", [&id, &guest]).unwrap();
+        let opened = || node.store.conn().query_row("SELECT opened FROM guard_blobs WHERE id = ?", [&id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((sealed(addr, &key, &look, None).await.0, opened()), (200, 0));
+        assert_eq!((sealed(addr, &key, &click, None).await.0, opened()), (200, 1));
+    }
+
+    /// A request with a date that no clock has gets the answer of a stale one, and the page goes on.
+    #[tokio::test]
+    async fn a_request_with_an_impossible_date_is_a_stale_one() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        for (i, t) in [i64::MIN, currents_core::now_millis().wrapping_add(i64::MIN), i64::MAX].into_iter().enumerate() {
+            let (_, body) = raw(addr, &crate::ui::client::seal_request(&key, t, &format!("{i:032}"), "/ui/api/me", None)).await;
+            assert_eq!(crate::ui::client::open_answer(&key, &body).unwrap().0["s"], 409, "{t}");
+        }
+        assert_eq!(sealed(addr, &key, "/ui/api/me", None).await.0, 200);
+    }
+
+    /// A page key that is refused leaves no view behind.
+    #[tokio::test]
+    async fn a_seed_of_somebody_else_opens_no_view() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let me = node.seed.public();
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let ask = |seed: &currents_core::keys::Seed| {
+            let mut h = host("127.0.0.1:8787");
+            h.insert(header::AUTHORIZATION, format!("Bearer {}", crate::node::tests::agent_token(&alice, &me)).parse().unwrap());
+            let hex: String = seed.bytes().iter().map(|b| format!("{b:02x}")).collect();
+            ui_session(State(state.clone()), h, Bytes::from(json!({ "post": true, "seed": hex }).to_string()))
+        };
+        assert_eq!(ask(&currents_core::keys::Seed::generate()).await.unwrap_err().status, 400);
+        assert_eq!(state.ui.count(), 0);
+        assert_eq!(ask(&alice).await.unwrap().status(), 201);
+        assert_eq!(state.ui.count(), 1);
     }
 
     /// POST /ui/api/x with `body`: the status and the answer's bytes.

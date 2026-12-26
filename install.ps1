@@ -48,27 +48,43 @@ $WhatFor = ""  # added to what is said when there's no Python or package for it
 function No-Package {
     Die "could not get the Python package 'cryptography' from pypi.org: $LastLine. ${WhatFor}Behind a company proxy: set `$env:HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (`$env:PIP_INDEX_URL, for uv `$env:UV_INDEX_URL)"
 }
+# The program of that name in a folder of PATH: no function or alias.
+function Find-Program([string]$name) {
+    Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path
+}
 # A Python environment in $venv with what pip is told in $what (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
 function New-Venv([string]$venv, [string[]]$what) {
     $vpy = Join-Path $venv "Scripts\python.exe"
-    if (Get-Command uv -ErrorAction SilentlyContinue) {
-        if (-not (Test-Path $vpy) -and (Quiet uv @("venv", "-q", $venv)) -ne 0) { Die "uv venv $venv failed: $LastLine. $WhatFor" }
-        if ((Quiet uv (@("pip", "install", "-q", "--python", $vpy, "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
+    $uv = Find-Program "uv"
+    if ($uv) {
+        # The user's or the system's settings for uv, by name: else it looks for others in every folder above this one, too.
+        $conf = @("--no-config")
+        if (-not $env:UV_NO_CONFIG) {
+            foreach ($f in "$env:ProgramData\uv\uv.toml", "$env:APPDATA\uv\uv.toml", $env:UV_CONFIG_FILE) {
+                if ($f -and (Test-Path -LiteralPath $f)) { $conf = @("--config-file", $f) }
+            }
+        }
+        $python = $(if ($env:UV_PYTHON) { $env:UV_PYTHON } else { "~=3.9" })
+        # Whatever those say. Releases before v0.5.3 have no hashes in their list.
+        $hashes = @(if (Select-String -Quiet -SimpleMatch -Pattern "--hash=" -LiteralPath $what[-1]) { "--require-hashes" })
+        if (-not (Test-Path $vpy) -and (Quiet $uv (@("venv", "-q") + $conf + @("--python", $python, $venv))) -ne 0) { Die "uv venv $venv failed: $LastLine. $WhatFor" }
+        if ((Quiet $uv (@("pip", "install", "-q") + $conf + @("--python", $vpy, "--only-binary", "cryptography") + $hashes + $what)) -ne 0) { No-Package }
     } else {
         # One that was cut off while it was made has a python and no pip, and one that uv made never had it.
-        if (-not (Test-Path $vpy) -or (Quiet $vpy @("-m", "pip", "--version")) -ne 0) {
+        if (-not (Test-Path $vpy) -or (Quiet $vpy @("-I", "-B", "-m", "pip", "--version")) -ne 0) {
             # python.exe may be the Microsoft Store stub, which runs nothing: try each candidate.
             $made = $false
             foreach ($cand in @(@("py", "-3"), @("python"), @("python3"))) {
-                if (-not (Get-Command $cand[0] -ErrorAction SilentlyContinue)) { continue }
+                $program = Find-Program $cand[0]
+                if (-not $program) { continue }
                 $pargs = @($cand | Select-Object -Skip 1)
-                if ((Quiet $cand[0] ($pargs + @("-c", "import sys; sys.exit(sys.version_info < (3, 9))"))) -ne 0) { continue }
-                if ((Quiet $cand[0] ($pargs + @("-m", "venv", $venv))) -eq 0) { $made = $true; break }
+                if ((Quiet $program ($pargs + @("-I", "-B", "-c", "import sys; sys.exit(sys.version_info < (3, 9))"))) -ne 0) { continue }
+                if ((Quiet $program ($pargs + @("-I", "-B", "-m", "venv", $venv))) -eq 0) { $made = $true; break }
             }
             if (-not $made) { Die "Currents needs Python 3.9 or newer, and there is none here. ${WhatFor}This installs it without admin rights: winget install --scope user Python.Python.3.12   (or take it from https://www.python.org). Then open a new PowerShell and run the same line again" }
         }
-        if ((Quiet $vpy (@("-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip"), "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
+        if ((Quiet $vpy (@("-I", "-B", "-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip"), "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
     }
 }
 
@@ -203,7 +219,7 @@ typing-extensions==4.16.0 ; python_full_version < '3.11' \
 $CheckRelease = @'
 """Was this release really built by the repository's own build.yml, from the release's tag?
 
-    python check_release.py --repo OWNER/NAME [--tag TAG] DIR FILE...
+    python -I check_release.py --repo OWNER/NAME [--tag TAG] DIR FILE...
 
 DIR holds the release's files and release.sigstore.json, the signature that build.yml publishes with them (a Sigstore
 bundle of GitHub's build attestation). Prints one line: who built it, or why not. Exit code 0 only if every FILE is right.
@@ -536,7 +552,17 @@ if __name__ == "__main__":
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("currents-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
+# Python, pip and uv take modules and settings from the current folder, which may be anybody's repository: all is done in
+# $tmp. Of the variables for them only those stay that say how to reach a package index, not those that change what is installed.
+if ($From) { $From = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($From) }
+$kept = @{}
+Push-Location -LiteralPath $tmp
 try {
+    foreach ($n in "PYTHONPATH", "PYTHONHOME", "PIP_REQUIREMENT", "PIP_CONSTRAINT", "PIP_EDITABLE", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_USER", "PIP_PYTHON",
+        "UV_WORKING_DIR", "UV_WORKING_DIRECTORY", "UV_PROJECT", "UV_CONSTRAINT", "UV_OVERRIDE", "UV_BUILD_CONSTRAINT", "UV_EXCLUDE", "UV_NO_VERIFY_HASHES") {
+        $value = [Environment]::GetEnvironmentVariable($n)
+        if ($null -ne $value) { $kept[$n] = $value; Remove-Item "Env:\$n" }
+    }
     if ($From) {
         Write-Host "Installing currents (x86_64-windows) from $From"
     } else {
@@ -560,13 +586,15 @@ try {
                 $isSaid = "which release is the newest can't be seen from here, and this script brings $Tag"
                 Write-Host "Which release is the newest can't be seen from here ($latest doesn't answer), so this installs $Tag, which this script came with"
             }
+            if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') { Die "the newest release is said to be $Tag, which is not a finished one. Nothing was changed. If you want it, run this again and give its version with -Tag" }
             # Somebody who can choose what is shown as the newest release could pass off an old one, with its right signature.
             $newer = $false
+            $newest = [version]$Tag.Substring(1)
             $here = @("currents-node.exe", "islandmail-node.exe") | ForEach-Object { Join-Path $BinDir $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
             if ($here) {
                 try {
                     $have = "$(& $here --version)".Trim().Split(" ")[-1]
-                    $newer = [version]($have -replace '-.*') -gt [version]($Tag.TrimStart("v") -replace '-.*')
+                    $newer = [version]($have -replace '-.*') -gt $newest
                 } catch { }  # one that doesn't run has no version
             }
             if ($newer) { Die "v$have is here, and $isSaid. Nothing was changed. If you want the older one, run this again with -Tag $Tag" }
@@ -676,7 +704,7 @@ try {
     # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
     $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
         "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\$ShareName`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
-        "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
+        "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
     [IO.File]::WriteAllText((Join-Path $BinDir "currents.cmd"), $wrapper)
     $oldCmd = Join-Path $BinDir "islandmail.cmd"
     if ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
@@ -728,5 +756,7 @@ try {
         Write-Host "Somebody has it, and you have no invite? Ask them for one: they run currents invite --name NAME. Two networks can't be joined later."
     }
 } finally {
+    foreach ($n in $kept.Keys) { [Environment]::SetEnvironmentVariable($n, $kept[$n]) }  # this may be the user's own session (irm | iex)
+    Pop-Location
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

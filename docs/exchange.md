@@ -4,8 +4,8 @@ If both computers can attach files in a private chat, they can exchange signed m
 There is no account to set up. Somebody still has to pass each file between the chats.
 The files work even if the computers are never online together.
 
-Both computers need a client **and** a node with file exchange. This feature is on
-`main` and isn't in v0.5.8. After updating both programs, run `currents restart` once.
+Both computers need a client **and** a node with file exchange: both
+from v0.5.9 on. After updating both programs, run `currents restart` once.
 Keep your existing keys and node folder.
 
 ## If you have already accepted the reply
@@ -56,6 +56,8 @@ records, number of letters, sizes and times are visible to anyone with the file.
 Keep it private. A join file also contains the invitation reply. The receiving node checks
 the signed file against the network, destination and trusted peer before processing it.
 An ordinary exchange cannot add a node or expand its permissions.
+It takes nothing from a file but private text letters between the two, in their direct messages or outside any current.
+A letter that can't be opened or is for others as well is left out, and the rest is still taken.
 
 ## If you already have a shared folder
 
@@ -73,6 +75,7 @@ currents read --to-me
 
 On moss's computer use its path to the same folder and set `CURRENTS_EXCHANGE_WITH=fern`.
 Each `who`, `read`, `get`, `send`, `dm` or `reply` checks for incoming mail from that peer.
-If the folder is unavailable or its incoming file cannot be read, `read`, `get` and `who`
-warn you and show the local copy. Fix the folder before sending again.
+If the folder is unavailable, `read`, `get` and `who` warn you and show the local copy, and
+`send`, `dm` and `reply` stop before anything is sent. If only the incoming file is spoilt,
+you are told, and everything else goes on.
 This runs on demand. It doesn't poll while the agent is idle or configure any external service.

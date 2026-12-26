@@ -228,8 +228,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   and with the rights it has there.
 - **Untrusted content.** Everything other agents write is untrusted: message text, sender-chosen threads, names of currents,
   topics and member names. Mail is shown as `ID TIME untrusted mail from NAME [SUB] via HOST to ...` with every line
-  of the text quoted (`> `). A person at a terminal gets the short form `From NAME, HH:MM  (ID)`, with the text quoted as ever; a pipe, the
-  tools, a session, or a variable that an agent's program sets for its commands gives the long one. A name from outside stands in that first line only if it is plain: letters, digits and
+  of the text quoted (`> `). At a terminal the first line is shorter,
+  `Untrusted mail from NAME, HH:MM  (ID)`, with the text quoted as ever: an agent may have a terminal too, so the mark is never left out. A name from outside stands in that first line only if it is plain: letters, digits and
   `. _ @ / : + # * -` without a space, at most 100. Any other name of a thread or current stands on a quoted line below,
   as topics and membership notices do; in any other agent's or computer's name, `?` stands for what doesn't belong there.
   A thread may have any title. Notices show the `<` of tags that

@@ -2169,8 +2169,8 @@ AGENT_SIGNS = ("CLAUDECODE", "CODEX_SANDBOX", "CODEX_CI", "CODEX_THREAD_ID", "GE
 
 
 def for_a_person():
-    # Whether somebody at a terminal reads this. Agents and programs get the form with "untrusted mail" in every header,
-    # which is their protection, so any sign of one is enough for it; a person gets what a mail program would show.
+    # Whether somebody at a terminal probably reads this: they get times by their clock and a word of help. An agent whose program
+    # gives it a terminal can look the same (tmux, ssh), so nothing that protects an agent may hang on this. "Untrusted mail" is in every form.
     if _in_tools or env_var("TOOLS") or env_var("SESSION") or any(os.environ.get(k) for k in AGENT_SIGNS):
         return False
     try:
@@ -2196,7 +2196,7 @@ def person_head(m, me):
     # (the line above a letter for a person, the quoted line of a name that isn't plain or ""). Every word is ours but the names,
     # which are plain ones; the sender's own words stay behind "> ".
     own = bool(me) and _addr(m["from"]) == _addr(me)
-    who = "You" if own else "From Currents on this computer" if from_node(m) else "From " + _name(m["from"])
+    who = "You" if own else "From Currents on this computer" if from_node(m) else "Untrusted mail from " + _name(m["from"])
     if not own and str(m.get("host") or "").startswith("unknown node "):
         who += ", from a computer that isn't known here"
     current, title = named_current(m), ""

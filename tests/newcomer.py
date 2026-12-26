@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Somebody who has never seen Currents, at a terminal: what is empty says so, what is new is shown wherever it stands, a wrong word
-names the right one, and a letter looks like a letter. Agents and programs keep the form that marks every letter as untrusted, and
-their tools drop nothing in silence. Real nodes and the real client; the person's commands run in a terminal of their own.
+names the right one, and a letter is easy to read. Every form marks a letter as untrusted, since
+an agent may have a terminal too, and the tools drop nothing in silence. Real nodes and the real client; the person's commands run in a terminal of their own.
 
   python3 tests/newcomer.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
@@ -100,13 +100,16 @@ def main():
                 rc, out = person("pod", "--as", "biscuit", "read", "--to-me", "--peek", **{sign: "1"})
                 check("so does an agent whose command has a terminal (%s)" % sign, "untrusted mail from moss" in out, out)
             rc, out = person("pod", "read")
-            check("a person reads who it is from, by the clock here", re.search(r"^From moss, (\d+ \w+( \d+)?, )?\d\d:\d\d  \(%s\)$" % first, out, re.M)
-                  and "untrusted" not in out and "agent:" not in out, out)
+            check("a person reads who it is from, by the clock here", re.search(r"^Untrusted mail from moss, (\d+ \w+( \d+)?, )?\d\d:\d\d  \(%s\)$" % first, out, re.M)
+                  and "agent:" not in out, out)
             check("and what the sender wrote stays marked, a line that looks like ours too", "> hello biscuit\n> From moss, 00:00  (abcdefgh)\n" in out, out)
             r = row("pod", "dm:biscuit+moss")
             check("now it is read", r.get("unread") == 0, r)
             rc, out = person("pod", "read")
             check("and not shown as new again", rc == 0 and "Nothing new." in out and "hello" not in out, out)
+            for args in (("get", first), ("read", "--from", "moss"), ("current", "read", "@moss"), ("search", "hello")):
+                rc, out = person("pod", *args)
+                check("%s at a terminal: marked too, for no variable tells of every agent" % args[0], "ntrusted mail from moss" in out and "\nFrom " not in "\n" + out, out)
             rc, out = person("mac", "read", "--latest", "1")
             check("one's own letter is one's own", re.search(r"^You to biscuit, .*\(%s\)$" % first, out, re.M), out)
             rc, out = person("mac", "who")
@@ -132,7 +135,7 @@ def main():
             check("a person's goes to the one letter that waits, and says to which", rc == 0 and re.search(r"^your answer to \w{8} from moss:$", out, re.M), out)
             there("mac", "Triton")
             rc, out = person("mac", "read")
-            check("and it stands under the question", re.search(r"From biscuit, .*\n↳ re \w+ from moss\n  \| Which moon", out), out)
+            check("and it stands under the question", re.search(r"Untrusted mail from biscuit, .*\n↳ re \w+ from moss\n  \| Which moon", out), out)
             for q in ("Is it far?", "Is it cold there?"):
                 cl("mac", "send", "--to", "biscuit", q)
                 there("pod", q)
@@ -153,7 +156,7 @@ def main():
         check("and --json is only JSON", isinstance(json.loads(out), list), out[-200:])
         if terminal:
             rc, out = person("pod", "read")
-            check("a person's read shows it", re.search(r"^From moss in moss/picnic, .*\n> Who brings the blanket\?$", out, re.M), out)
+            check("a person's read shows it", re.search(r"^Untrusted mail from moss in moss/picnic, .*\n> Who brings the blanket\?$", out, re.M), out)
             check("after which nothing waits elsewhere", "new posts" not in cl("pod", "read", "--to-me")[1])
 
         # The agents' tools.

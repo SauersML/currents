@@ -248,6 +248,12 @@ jobs:
         name: Upgrade an install under the old name (install.sh)
         if: runner.os != 'Windows'
         run: bash tests/old_install.sh dist
+      # The same as v0.4.4's join.sh sets it up in this very home, with the system's own launchd, systemd and cron.
+      - name: Bring an old installation over with the system's own start at login
+        if: runner.os != 'Windows'
+        run: |
+          python3 -u tests/real_login.py dist
+          [ "$RUNNER_OS" = macOS ] || python3 -u tests/real_login.py dist --cron
       - name: Install from this build (install.ps1)
         if: runner.os == 'Windows'
         shell: powershell

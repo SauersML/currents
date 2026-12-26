@@ -4276,9 +4276,9 @@ def push_that_fails():
         got = run(target, *[no() for _ in range(9)], False, True)
         assert got[10][0] - got[9][0] <= 60 and got[10][3][0] is True and got[10][1], "open in a session: looked at again within a minute"
         run(target, *[no() for _ in range(5)])
-        assert im.wake_state("antigravity:x", "t.alice", {"names": {}, "sessions": {}})[0] is False
+        assert im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[0] is False
         im.attached_targets = lambda: {"t.alice": dict(target, id="another-conversation")}
-        assert im.wake_state("antigravity:x", "t.alice", {"names": {}, "sessions": {}})[0] is True, "attached to another since"
+        assert im.wake_state("antigravity:another-conversation", "t.alice", {"names": {}, "sessions": {}})[0] is True, "attached to another since"
         got = run(codex, *[no() for _ in range(12)])
         assert all(text for _, text, _, _ in got) and got[-1][3][0] is False and got[-1][0] - got[-2][0] == 60, "Codex: the same, tried each minute"
     print("ok: pushes that fail again and again are said in notify status, with growing pauses and our line in place of the text")

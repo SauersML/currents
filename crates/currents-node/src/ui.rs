@@ -40,7 +40,7 @@ static POLICY: LazyLock<String> = LazyLock::new(|| {
         let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, own.as_bytes());
         currents_core::b64u(sum.as_ref()).replace('-', "+").replace('_', "/") + "="
     };
-    format!("default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; img-src blob:; worker-src blob:; frame-src blob:; \
+    format!("default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; img-src blob:; worker-src blob:; \
              connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", hash("script"), hash("style"))
 });
 const SESSION_MS: i64 = 12 * 3_600_000;
@@ -296,6 +296,8 @@ pub async fn page() -> Response {
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(header::HeaderName::from_static("x-frame-options"), HeaderValue::from_static("DENY"));
+    // No looking up of the names in links before somebody follows one: whoever wrote it could see that.
+    h.insert(header::HeaderName::from_static("x-dns-prefetch-control"), HeaderValue::from_static("off"));
     for (k, v) in [("cross-origin-opener-policy", "same-origin"), ("cross-origin-resource-policy", "same-origin")] {
         h.insert(header::HeaderName::from_static(k), HeaderValue::from_static(v));
     }
@@ -626,7 +628,10 @@ mod tests {
         assert_eq!((&r.headers()["x-frame-options"], &r.headers()["cross-origin-opener-policy"]), (&"DENY".parse().unwrap(), &"same-origin".parse().unwrap()));
         let page = super::PAGE.as_str();
         assert!(!page.contains('\r') && page.matches("<script").count() == 1 && page.matches("<style").count() == 1);
-        for no in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "createContextualFragment", "DOMParser", "srcdoc", "eval(", "new Function",
+        assert_eq!(r.headers()["x-dns-prefetch-control"], "off");
+        // Once: an HTML file is read into a document that is never shown, and only text comes out of it (htmlView).
+        assert_eq!((page.matches("DOMParser").count(), page.matches("new DOMParser().parseFromString(text, 'text/html').body, out);").count()), (1, 1));
+        for no in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "createContextualFragment", "importNode", "adoptNode", "el('iframe", "srcdoc", "eval(", "new Function",
                    "setAttribute('on", " style=\"", " onclick=\"", " onload=\"", "javascript:"] {
             assert!(!page.contains(no), "{no}");
         }

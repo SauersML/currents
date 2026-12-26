@@ -189,7 +189,10 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .reader .body > .text { padding: 0; }
 .reader .rh button:disabled { color: var(--faint); cursor: default; }
 .reader .full { display: block; max-width: 100%; margin: 0 auto; max-height: 78vh; }
-.reader .frame { display: block; width: 100%; height: 78vh; border: 0; background: #fff; border-radius: 0 0 8px 8px; }
+.reader .page { padding: 18px 26px 26px; }
+.text.page, .text.page p, .text.page blockquote { white-space: normal; }
+.text.page * { unicode-bidi: plaintext; }
+.text.page pre { white-space: pre; font: 14px/1.5 var(--mono); }
 .reader .src { margin: 0; padding: 14px 0; font: 13px/1.55 var(--mono); overflow: auto; max-height: 78vh; counter-reset: ln; }
 .reader .src span { display: block; padding: 0 22px 0 0; white-space: pre; }
 .reader .src span::before { counter-increment: ln; content: counter(ln); display: inline-block; width: 52px; padding-right: 16px;
@@ -198,7 +201,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .reader .hbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 22px;
   border-bottom: 1px solid var(--line); font: 12.5px var(--sans); color: var(--faint); }
 .reader .hbar button { font: 12.5px var(--sans); color: var(--sea); }
-.reader .hbar + .frame { height: calc(78vh - 34px); }
+
 .reader .info { color: var(--soft); font: 14px var(--sans); }
 .reader .flush .cut { padding: 10px 22px 0; }
 .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
@@ -1042,8 +1045,7 @@ function modal(title, wide) {
   document.addEventListener('keydown', keys); document.body.append(wrap); appEl.inert = true; sheet.focus({ preventScroll: true });
   return { wrap, sheet, head, body, shut };
 }
-// A file, shown as what it is. Everything from it goes in as text nodes, or into a frame sandboxed without scripts or
-// this page's origin (an HTML file can show itself there but reach nothing: not this page, its key, or the node).
+// A file, shown as what it is. Everything from it goes in as text nodes.
 function openViewer(f, stem) {
   const all = threadFiles(), at = Math.max(0, all.findIndex(x => x.id === f.id && x.name === f.name && (!stem || x.stem === stem)));
   const m = modal(f.name || 'file', true), nav = el('div', 'nav'), meta = el('span', 'meta');
@@ -1072,12 +1074,13 @@ function openViewer(f, stem) {
       else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'); renderText(t, text()); m.body.append(t); }
       else if (kind === 'table') { m.body.replaceChildren(csvTable(text(), /\.tsv$/i.test(g.name || '') ? '\t' : ',')); }
       else if (kind === 'html') {
-        // The frame keeps this page's policy (a blob: document inherits it), so the file's own styles and scripts stay off.
-        const fr = el('iframe', 'frame'), bar = el('div', 'hbar'), src = el('button', null, 'Source');
-        fr.setAttribute('sandbox', ''); fr.title = g.name || 'page'; fr.src = mk(data, 'text/html'); src.type = 'button';
-        src.onclick = () => { m.body.replaceChildren(sourceView(text())); };
-        bar.append(el('span', null, 'Shown without its own styles and scripts. Download it to see it as it was sent.'), src);
-        m.body.className = 'body flush'; m.body.replaceChildren(bar, fr);
+        const bar = el('div', 'hbar'), other = el('button'), words = el('span'); other.type = 'button';
+        const turn = source => {
+          words.textContent = source ? 'Its source.' : 'Its text, lists and tables, without its styles, pictures and scripts. Download it to see it as it was sent.';
+          other.textContent = source ? 'Page' : 'Source'; other.onclick = () => turn(!source);
+          m.body.replaceChildren(bar, source ? sourceView(text()) : htmlView(text()));
+        };
+        bar.append(words, other); m.body.className = 'body flush'; turn(false);
       } else if (kind === 'text') {
         m.body.className = 'body flush'; m.body.replaceChildren(sourceView(text()));
       } else {
@@ -1086,6 +1089,36 @@ function openViewer(f, stem) {
     }).catch(e => { if (mine === token) m.body.replaceChildren(el('p', 'info', 'Could not open it: ' + e.message)); });
   };
   show(at);
+}
+// An HTML file's text, lists and tables, as elements of ours, without a single attribute of its own. It is read into a
+// document that is never shown, where nothing loads or runs, and never shown itself, in a frame neither: whatever policy
+// that has, a browser may still call at an address in it, and the sender knows who opened it and when.
+const HTML_AS = { h1: 'h3', h2: 'h3', h3: 'h4', h4: 'h4', h5: 'h4', h6: 'h4' };
+for (const t of ['p', 'div', 'section', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'strong', 'em', 'b', 'i', 'u', 's', 'sub', 'sup', 'br', 'hr', 'dl', 'dt', 'dd',
+                 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption']) HTML_AS[t] = t;
+for (const t of ['article', 'main', 'header', 'footer', 'aside', 'nav', 'figure', 'figcaption', 'address', 'details', 'summary', 'center', 'form', 'fieldset']) HTML_AS[t] = 'div';
+const HTML_NOT = new Set(['script', 'style', 'template', 'noscript', 'title', 'iframe', 'object', 'svg', 'math', 'video', 'audio', 'canvas', 'select', 'textarea']);
+function htmlView(text) {
+  const out = el('div', 'text page');
+  const walk = (from, to) => {
+    for (const n of from.childNodes) {
+      if (n.nodeType === 3) { to.append(shown(n.data)); continue; }
+      const tag = n.nodeType === 1 ? n.localName : '';
+      if (!tag || HTML_NOT.has(tag)) continue;
+      if (tag === 'img') { const alt = oneLine(n.getAttribute('alt')); if (alt) to.append(shown('[' + alt + ']')); continue; }
+      if (!Object.hasOwn(HTML_AS, tag)) {
+        walk(n, to);
+        // Where a link goes stands behind its words, as text: whoever wants to go there copies it.
+        const href = tag === 'a' ? oneLine(n.getAttribute('href')) : '';
+        if (/^https?:\/\//i.test(href) && oneLine(n.textContent) !== href) to.append(shown(' (' + href + ')'));
+        continue;
+      }
+      const e = el(HTML_AS[tag]); walk(n, e);
+      if (tag === 'table') { const wide = el('div', 'wide'); wide.append(e); to.append(wide); } else to.append(e);
+    }
+  };
+  walk(new DOMParser().parseFromString(text, 'text/html').body, out);
+  return out.textContent.trim() ? out : el('p', 'info page', 'There is no text in this page. Download it to see it as it was sent.');
 }
 // Text with line numbers (drawn by CSS, so a copy takes only the text).
 function sourceView(text) {

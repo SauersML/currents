@@ -140,7 +140,7 @@ def page_from(path, api):
             script, style = (base64.b64encode(hashlib.sha256(text.split("<%s>" % t)[1].split("</%s>" % t)[0].encode()).digest()).decode()
                              for t in ("script", "style"))
             self.answer(200, text.encode(), {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy":
-                        "default-src 'none'; script-src 'sha256-%s'; style-src 'sha256-%s'; img-src blob:; worker-src blob:; frame-src blob:; "
+                        "default-src 'none'; script-src 'sha256-%s'; style-src 'sha256-%s'; img-src blob:; worker-src blob:; "
                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" % (script, style)})
 
         def do_POST(self):
@@ -726,14 +726,31 @@ def no_mail_yet(chrome, cl, at):
 def files(chrome, work, letters):
     """Files are attached in the open thread, a private current, go out with the letter, and open as what they are."""
     # A picture of 2 x 2, a table, a page that would like to run a script, and more than a small call may have.
-    # Whoever loads something from here is seen.
-    asked, web = [], http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Seen", (http.server.BaseHTTPRequestHandler,), {
-        "do_GET": lambda self: (asked.append(self.path), self.send_error(404)), "log_message": lambda self, *a: None}))
+    # Whoever loads something from here, or only calls, is seen.
+    asked = []
+
+    class Seen(http.server.BaseHTTPRequestHandler):
+        def setup(self):
+            asked.append("a call")
+            super().setup()
+
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, *a):
+            pass
+
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Seen)
     threading.Thread(target=web.serve_forever, daemon=True).start()
     at = "http://127.0.0.1:%d/" % web.server_port
-    page = ("<h1>The beds</h1><style>h1 { color: red; background: url(%scss) }</style><link rel=stylesheet href='%slink'><img src='%simg'>"
-            "<iframe src='%sframe'></iframe><script src='%ssrc'></script><script>parent.reached = 1; top.document.title = 'reached'; "
-            "fetch('%sfetch')</script>" % ((at,) * 6)).encode()
+    page = ("<title>no</title><h1 onclick='reached = 1' style='color: red'>The beds</h1><style>h1 { color: red; background: url(@css) }</style>"
+            "<link rel=stylesheet href='@link'><link rel=preconnect href='@pre'><link rel=prerender href='@prerender'><link rel=dns-prefetch href='@dns'>"
+            "<img src='@img' srcset='@set 2x' alt='a rose' onerror='reached = 1'><iframe src='@frame'></iframe><iframe srcdoc=\"&lt;link rel=preconnect href='@doc'>\"></iframe>"
+            "<svg><link xmlns='http://www.w3.org/1999/xhtml' rel=preconnect href='@svg'/></svg><object data='@object'></object><embed src='@embed'>"
+            "<video src='@video' autoplay></video><table background='@table'><tr><td colspan=2>beans<tr><td>1<td>2</table><p>See <a href='https://garden.example/' ping='@ping'>the garden</a>"
+            "<a href='javascript:reached=1'>or not</a><base href='@base'><meta http-equiv=refresh content='0;url=@meta'><script src='@src'></script>"
+            "<script>parent.reached = 1; top.document.title = 'reached'; fetch('@fetch')</script>").replace("@", at).encode()
     big = os.urandom(3 << 20)
     have = {"seed.png": PICTURE, "beds.csv": b'bed,what\n1,"beans, tall"\n2,peas\n', "plan.html": page, "sack.bin": big}
     for name, data in have.items():
@@ -759,7 +776,7 @@ def files(chrome, work, letters):
     said = len(chrome.said)
     for name, there in (("seed.png", "!!%s && %s.naturalWidth === 2" % ((shown % ".full",) * 2)),
                         ("beds.csv", "[...document.querySelectorAll('.reader td')].map(x => x.textContent).join('|') === '1|beans, tall|2|peas'"),
-                        ("plan.html", "!!%s && %s.getAttribute('sandbox') === ''" % ((shown % "iframe",) * 2)),
+                        ("plan.html", "!!%s && %s.innerText.includes('The beds')" % ((shown % ".body h3",) * 2)),
                         ("sack.bin", "document.querySelector('.reader .body').innerText.includes('not shown here')")):
         chrome.click(card % json.dumps(name))
         check("%s opens as what it is" % name, chrome.until(there), chrome.js("(document.querySelector('.reader') || {}).innerText"))
@@ -767,6 +784,17 @@ def files(chrome, work, letters):
         check("  and is saved under a name of ours", saved.startswith("currents-") and name.split(".")[0] not in saved, saved)
         if name == "seed.png":
             chrome.shot("viewer")
+        if name == "plan.html":
+            time.sleep(3)
+            got = chrome.js("(() => { const b = document.querySelector('.reader .body'); return [b.innerText, [...new Set([...b.querySelectorAll('.page *')].flatMap(e => "
+                            "[e.localName, ...e.getAttributeNames().filter(n => n !== 'dir')]))].sort().join(' '), b.querySelectorAll('a').length]; })()")
+            check("  of the page in it there is the text, and nothing else", all(x in got[0] for x in ("beans", "[a rose]", "the garden (https://garden.example/)", "or not"))
+                  and "reached" not in got[0] and got[1:] == ["class div h3 p table tbody td tr", 0], got)
+            check("  and its sender does not learn that somebody opened it", not asked, asked)
+            chrome.click("document.querySelector('.reader .hbar button')")
+            check("  Source shows its source", chrome.until("(document.querySelector('.reader .src') || { innerText: '' }).innerText.includes('<h1')"))
+            chrome.click("document.querySelector('.reader .hbar button')")
+            check("  and Page the page again", chrome.until("!!%s && !%s" % (shown % ".body h3", shown % ".src")))
         chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
         check("  Escape shuts it", chrome.until("!document.querySelector('.reader')"))
     title = "document.querySelector('.reader .rh b').textContent"
@@ -786,10 +814,11 @@ def files(chrome, work, letters):
     web.shutdown()
     check("the page in the file ran no script", chrome.js("window.reached") is None and chrome.js("document.title") != "reached")
     check("and loaded nothing", not asked, asked)
-    # What that file wanted was refused in its own frame, and Chrome says so.
-    other = [x for x in chrome.said[said:] if not any(w in x for w in ("inline", "sandbox", at))]
-    check("nothing else was refused", not other, other)
+    # Its <base> is refused even in a document that is never shown, and Chrome says so.
+    other = [x for x in chrome.said[said:] if "base-uri" not in x]
+    check("nor did it try", not other, other)
     del chrome.said[said:]
+    chrome.js("refused = refused.filter(x => !x.startsWith('base-uri')); 1")
     chrome.click("document.querySelector('#main .filesbtn')")
     check("all files of the thread stand in one list", chrome.until("document.querySelectorAll('.reader .tile').length === 4"))
     chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")

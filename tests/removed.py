@@ -69,6 +69,7 @@ def main():
     cases = [dict(ahead=t, restart=r) for t, r in itertools.product(times, (False, True))]
     cases += [dict(ahead=t, restart=True, added=True) for t in times]
     cases += [dict(ahead=t, restart=True, then=x) for t in ("2 minutes", "20 minutes") for x in ("again", "fig", "moss")]
+    cases += [dict(ahead="2 minutes", restart=False, then="moss")]  # what moss wrote before the new key may still wait for its date
     cases += [dict(ahead=t, restart=False, alone=True) for t in times]
     if a.old and a.shim:
         cases += [dict(ahead=t, restart=True, **{side: a.version}) for t in times for side in ("member", "creator")]

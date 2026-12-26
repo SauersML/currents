@@ -2497,13 +2497,16 @@ fn show(node: &Node, who: &Caller, current: &str, late: &HashSet<String>) -> Res
     for a in all_asks.iter().filter(|a| a.state == "waiting") {
         waiting.push(json!({ "name": a.them, "words": a.words, "yours": !incoming(a)?, "looks_like": held(&list, &agents, &a.them, &a.node).map(|h| h.name), "turned_away": turned_away(&db, &mine, &a.node, &a.them)?, "current": current_of(&a.grp), "at": ts_from_millis(a.made) }));
     }
-    let mut st = db.prepare("SELECT them, grp, since FROM people_contacts WHERE me = ? ORDER BY them")?;
-    let contacts = st.query_map([&mine], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut st = db.prepare("SELECT DISTINCT l.them FROM people_last l JOIN guard_rules g ON g.agent = l.me AND g.kind = 'block' AND g.what = 'node:' || l.node
+    let mut contacts_st = db.prepare("SELECT them, grp, since FROM people_contacts WHERE me = ? ORDER BY them")?;
+    let contacts = contacts_st.query_map([&mine], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut blocked_st = db.prepare("SELECT DISTINCT l.them FROM people_last l JOIN guard_rules g ON g.agent = l.me AND g.kind = 'block' AND g.what = 'node:' || l.node
         WHERE l.me = ? AND (g.until = 0 OR g.until > ?) ORDER BY l.them")?;
-    let blocked = st.query_map(params![mine, now_millis()], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    let blocked = blocked_st.query_map(params![mine, now_millis()], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
     let mut st = db.prepare("SELECT grp FROM people_offers WHERE yes = 0 AND me = ? AND grp NOT IN (SELECT grp FROM people_lists) ORDER BY at")?;
     let offers = st.query_map([&mine], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    // Given back first: the state of a current is read with a connection of its own.
+    drop((st, blocked_st, contacts_st));
+    drop(db);
     let mut offered = Vec::new();
     for o in offers { if node.current_state(current_of(&o))?.is_none() { offered.push(current_of(&o).to_string()); } }
     Ok(json!({ "name": who.name, "currents": out, "offered": offered, "asks": waiting, "blocked": blocked,
@@ -3934,5 +3937,21 @@ mod tests {
         agree();
         invite("plum");
         assert!(takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+    }
+
+    /// As many at a time as there are connections to read with, and each asks about a current on offer.
+    #[test]
+    fn looking_at_offers_needs_one_connection_at_a_time() {
+        let (_, p, _, g) = tidepool();
+        p.store.conn().execute("INSERT INTO people_offers (grp, me, version, at) VALUES (?, 'pickle', 1, 1)", [list_id(&me(&g), "gloom/fog")]).unwrap();
+        let others: Vec<_> = (1..crate::store::READERS).map(|_| p.store.read()).collect();
+        std::thread::scope(|s| {
+            let (done, told) = std::sync::mpsc::channel();
+            let p = &p;
+            s.spawn(move || { let _ = done.send(show(p, &who(p, "pickle"), "", &HashSet::new()).unwrap()["offered"].clone()); });
+            let seen = told.recv_timeout(Duration::from_secs(10));
+            drop(others);
+            assert_eq!(seen.expect("it waits for a second connection"), json!(["gloom/fog"]));
+        });
     }
 }

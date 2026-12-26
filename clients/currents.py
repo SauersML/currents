@@ -4388,10 +4388,11 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
         # A file that lies in the shared folder and is no good doesn't keep ours from being written.
         if not (shared and file and not incoming and str(e).startswith("400 ")):
             raise
+        result = step("")  # fails in the same way if it wasn't the file, and says the true reason
         unread_mail_file(peer, e)
-        result = step("")
     if result.get("refused"):
-        sys.stderr.write("currents: %d of what is in the file from %s could not be taken in\n" % (result["refused"], peer))
+        sys.stderr.write("currents: %d %s in the file from %s not taken in; the node's log says why\n"
+                         % (result["refused"], "letter" if result["refused"] == 1 else "letters", peer))
     if reply:
         path = os.path.join(folder, "join-" + os.path.basename(path))
     write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
@@ -4435,7 +4436,7 @@ def mail_command(a):
         try:
             exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
         except (Fail, ValueError, OSError) as e:  # what was asked for is done all the same
-            sys.stderr.write("currents: no exchange with %s by file this time (%s)\n" % (peer, e))
+            sys.stderr.write("currents: the exchange with %s by file did not finish (%s)\n" % (peer, e))
     posted = a.fn(a)
     if not (a.cmd in ("send", "dm", "reply") and posted):
         return

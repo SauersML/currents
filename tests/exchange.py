@@ -18,7 +18,7 @@ def main():
     folder.mkdir()
     ports = {h: free_port() for h in ("moss", "fern")}
 
-    def cli(h, *args, shared=False, fail=False, url=None):
+    def cli(h, *args, shared=False, fail=False, url=None, other=None):
         env = client_env(str(root / h), ports[h], CURRENTS_EPHEMERAL="1" if h == "fern" else "0",
                          PATH=os.path.dirname(a.bin) + os.pathsep + os.environ["PATH"])
         for key in ("CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CURRENTS_EXCHANGE_DIR", "CURRENTS_EXCHANGE_WITH"):
@@ -27,6 +27,8 @@ def main():
             env.update(CURRENTS_EXCHANGE_DIR=str(folder), CURRENTS_EXCHANGE_WITH="moss" if h == "fern" else "fern")
         if url:
             env["CURRENTS_URL"] = url
+        if other:
+            env["CURRENTS_EXCHANGE_WITH"] = other
         rc, out = run_client(a.currents, env, *map(str, args), timeout=100)
         if bool(rc) != fail:
             raise AssertionError((h, args[0], rc, out[-800:]))
@@ -112,6 +114,10 @@ def main():
                   "another letter" in out and "the file from moss in the shared folder can't be used" in out and "Traceback" not in out, out[-800:])
             check("and ours is written all the same (%s)" % what, ours.exists() and ours.read_text().startswith("cm1."))
         cli("fern", "send", "--to", "moss", "sent beside a spoilt file", shared=True)
+        (folder / "mail-juniper+fern.currents").write_text(good)
+        out = cli("fern", "read", "--to-me", shared=True, other="juniper")
+        check("where the file isn't at fault, the true reason is said and nobody is asked for a new one",
+              "no trusted node for that name" in out and "can't be used" not in out and "another letter" in out, out[-800:])
         check("nor does it stop send", "sent beside a spoilt file" in cli("moss", "read", "--to-me", shared=True))
     finally:
         for h in ports:

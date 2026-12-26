@@ -123,6 +123,27 @@ pub fn init(db: &Connection) -> Result<()> {
             WHERE node = (SELECT node FROM guard_blobs WHERE id = OLD.id);
           DELETE FROM guard_blobs WHERE id = OLD.id;
         END;
+        -- One letter can bring thousands of key grants, each with the keys of all its readers: they count for its writer, too.
+        -- Those of letters that were here before are never counted, neither when they come nor when they go.
+        INSERT OR IGNORE INTO settings (k, v) VALUES ('grants_from', (SELECT coalesce(max(id), 0) FROM messages));
+        CREATE TRIGGER IF NOT EXISTS guard_due_in AFTER INSERT ON grants_due BEGIN
+          INSERT INTO guard_room (node, bytes) SELECT node, 200 + length(NEW.keys) FROM messages WHERE env_id = NEW.grant_env AND day != 'local'
+            AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from')
+            ON CONFLICT (node) DO UPDATE SET bytes = bytes + excluded.bytes;
+        END;
+        CREATE TRIGGER IF NOT EXISTS guard_due_out AFTER DELETE ON grants_due BEGIN
+          UPDATE guard_room SET bytes = max(0, bytes - 200 - length(OLD.keys)) WHERE node = (SELECT node FROM messages
+            WHERE env_id = OLD.grant_env AND day != 'local' AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from'));
+        END;
+        CREATE TRIGGER IF NOT EXISTS guard_grant_in AFTER INSERT ON grants BEGIN
+          INSERT INTO guard_room (node, bytes) SELECT node, 200 FROM messages WHERE env_id = NEW.grant_env AND day != 'local'
+            AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from')
+            ON CONFLICT (node) DO UPDATE SET bytes = bytes + excluded.bytes;
+        END;
+        CREATE TRIGGER IF NOT EXISTS guard_grant_out AFTER DELETE ON grants BEGIN
+          UPDATE guard_room SET bytes = max(0, bytes - 200) WHERE node = (SELECT node FROM messages
+            WHERE env_id = OLD.grant_env AND day != 'local' AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from'));
+        END;
         CREATE TRIGGER IF NOT EXISTS guard_ask_done AFTER DELETE ON pending_blobs BEGIN
           DELETE FROM guard_ask WHERE id = OLD.id;
         END;")?;

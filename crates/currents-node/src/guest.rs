@@ -622,10 +622,15 @@ mod tests {
 
     /// A post by dana as any program could write it, sealed for READERS and both computers.
     fn craft(n: &Net, readers: &[&str], thread: &str, meta: &str) -> Envelope {
+        craft_for(n, readers, &[], thread, meta)
+    }
+
+    /// The same, sealed also for the keys MORE.
+    fn craft_for(n: &Net, readers: &[&str], more: &[PublicKey], thread: &str, meta: &str) -> Envelope {
         use currents_core::envelope::{post_digest_meta, Attest, Body, Draft, Mode, PostStatement};
         let seed = |node: &Node, name: &str| node.held().into_iter().find(|(n, _)| n == name).unwrap().1;
         let dana = seed(&n.pod, "dana");
-        let recipients: Vec<PublicKey> = readers.iter().map(|r| seed(&n.mac, r).public()).chain([dana.public(), n.mac.me(), n.pod.me()]).collect();
+        let recipients: Vec<PublicKey> = readers.iter().map(|r| seed(&n.mac, r).public()).chain([dana.public(), n.mac.me(), n.pod.me()]).chain(more.iter().copied()).collect();
         let (to, salt, ts) = (current::current_to(thread), currents_core::random_bytes::<16>(), currents_core::now_ts());
         let digest = post_digest_meta(&salt, "x", &[], meta).unwrap();
         let st = PostStatement { from: "dana", sub: "agent:dana", to: &to, thread, mode: Mode::Private, ts: &ts, digest: &digest,
@@ -800,6 +805,34 @@ mod tests {
         n.mac.members.write().unwrap().members.push(currents_core::Member { name: "new".into(), sub: "agent:new".into(), key: fmt_key(&new.public()), aid: None, kel_sn: None });
         crate::net::take_kems(&n.mac, &of(&new), "test");
         assert_eq!(count(), most + 1, "somebody who joins now is known");
+    }
+
+    /// One letter can grant keys for many others to many readers. What this node keeps of that counts toward the room of its writer.
+    #[test]
+    fn what_key_grants_take_up_counts_for_who_wrote_them() {
+        let n = net();
+        let key = fmt_key(&n.pod.me());
+        n.mac.room_change(&n.moss, &json!({ "computer": key, "bytes": 4 << 20 })).unwrap();
+        n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", &fields("dana/tea", created(vec!["h.bob".into()])))).unwrap();
+        let more: Vec<PublicKey> = (0..200).map(|_| Seed::generate().public()).collect();
+        let held = || n.mac.store.read().query_row("SELECT coalesce(sum(length(keys)), 0) FROM grants_due", [], |r| r.get::<_, i64>(0)).unwrap();
+        let taken = (0..8).take_while(|i| {
+            // For letters that are not here.
+            let grant = (0..100).map(|g| current::GrantItem { env: format!("{:064x}", i * 1000 + g), ck: currents_core::b64u(&[7; 32]) }).collect();
+            let meta = serde_json::to_string(&Meta { current: Some("dana/tea".into()), grant, ..Default::default() }).unwrap();
+            n.mac.ingest(craft_for(&n, &["h.bob"], &more, "dana/tea", &meta)).is_ok()
+        }).count();
+        assert!((3..6).contains(&taken) && held() < 6 << 20, "{taken} letters, {} bytes", held());
+        // Forgotten again, they take up nothing. Those that were here before this was counted give no room back.
+        let room = || n.mac.store.read().query_row("SELECT bytes FROM guard_room WHERE node = ?", [&key], |r| r.get::<_, i64>(0)).unwrap();
+        let (full, from) = (room(), |id: &str| n.mac.store.conn().execute(&format!("UPDATE settings SET v = {id} WHERE k = 'grants_from'"), []).unwrap());
+        from("(SELECT max(id) FROM messages)");
+        n.mac.store.conn().execute("DELETE FROM grants_due WHERE env_id = ?", [format!("{:064x}", 0)]).unwrap();
+        assert_eq!(room(), full);
+        from("0");
+        n.mac.store.conn().execute("DELETE FROM grants_due", []).unwrap();
+        assert!(room() < 1 << 20, "{} bytes", room());
+        n.letter("h.bob").1.unwrap();
     }
 
     #[test]

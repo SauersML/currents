@@ -4,7 +4,8 @@
 //! events, mentions, replies and key grants. Nodes never enforce membership; each folds the events it can read into the
 //! state below, the same way everywhere.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -401,16 +402,14 @@ fn in_order(events: &mut [Folded<'_>]) {
             open[i] += 1;
         }
     }
+    // Of those that wait for nothing the earliest is always next.
+    let mut ready: BinaryHeap<Reverse<usize>> = (0..events.len()).filter(|i| open[*i] == 0).map(Reverse).collect();
     let mut out = Vec::with_capacity(events.len());
-    for i in 0..events.len() {
-        if open[i] > 0 { continue }
-        let mut next = vec![i];
-        while let Some(i_now) = next.pop() {
-            out.push(events[i_now]);
-            for k in waiting[i_now].iter().rev() {
-                open[*k] -= 1;
-                if open[*k] == 0 && *k < i { next.push(*k); }
-            }
+    while let Some(Reverse(i)) = ready.pop() {
+        out.push(events[i]);
+        for k in &waiting[i] {
+            open[*k] -= 1;
+            if open[*k] == 0 { ready.push(Reverse(*k)); }
         }
     }
     // An id is the hash of what names the others, so no two name each other and none is left.
@@ -440,25 +439,33 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
     let mut s = State { id: id.into(), kind: Kind::Open, creator: creator.clone(), history: History::Full,
                         topic: String::new(), members: BTreeMap::new(), former: BTreeSet::new(), created: creator.is_none() };
     in_order(events);
-    // By name, how it went each time: where that stands, whether the creator wrote it, and what was known.
-    let mut went: BTreeMap<String, Vec<(usize, bool, &BTreeSet<String>)>> = BTreeMap::new();
+    // By name, the creator's removals of it: where each stands, and what was known.
+    let mut removed: BTreeMap<String, Vec<(usize, &BTreeSet<String>)>> = BTreeMap::new();
+    // By name, where it went by itself, and by event where among those it was known.
+    let mut left: BTreeMap<String, (Vec<usize>, BTreeMap<&str, Vec<usize>>)> = BTreeMap::new();
     for (at, e) in events.iter().enumerate() {
         let Some(known) = e.known.filter(|_| creator.is_some()) else { continue };
-        let (from, own) = (norm(e.from), [e.from.to_string()]);
-        let names = match e.event { Event::Remove { members } => &members[..], Event::Leave {} => &own[..], _ => continue };
-        let by_creator = creator.as_ref() == Some(&from);
-        for m in names.iter().map(|m| norm(m)).filter(|m| Some(m) != creator.as_ref() && (by_creator || *m == from)) {
-            went.entry(m).or_default().push((at, by_creator, known));
+        let from = norm(e.from);
+        let all = match e.event { Event::Remove { members } => Some(members), Event::Leave {} => None, _ => continue };
+        if creator.as_ref() == Some(&from) {
+            for m in all.into_iter().flatten().map(|m| norm(m)).filter(|m| *m != from).collect::<BTreeSet<_>>() {
+                removed.entry(m).or_default().push((at, known));
+            }
+        } else if all.is_none_or(|all| all.iter().any(|m| norm(m) == from)) {
+            let (went, knew) = left.entry(from).or_default();
+            went.push(at);
+            for id in known { knew.entry(id).or_default().push(at); }
         }
     }
     // Whether `e`, taken to stand at `at`, was known when its writer went after that. The creator's next removal decides. What
     // the writer itself said in between does not do instead of it, as it can come late too.
     let counts = |e: &Folded, at: usize| {
-        for (_, by_creator, known) in went.get(&norm(e.from)).into_iter().flatten().filter(|(then, ..)| *then > at) {
-            if !known.contains(e.id) { return false }
-            if *by_creator { break }
-        }
-        true
+        let by = norm(e.from);
+        let next = removed.get(&by).and_then(|r| r.get(r.partition_point(|(then, _)| *then <= at)));
+        if next.is_some_and(|(_, known)| !known.contains(e.id)) { return false }
+        let until = next.map_or(usize::MAX, |(then, _)| *then);
+        let between = |all: &Vec<usize>| all.partition_point(|then| *then < until) - all.partition_point(|then| *then <= at);
+        left.get(&by).is_none_or(|(went, knew)| between(went) == knew.get(e.id).map_or(0, between))
     };
     // By writer, adds that count once it is added again.
     let mut waiting: BTreeMap<String, Vec<&Folded>> = BTreeMap::new();
@@ -880,6 +887,11 @@ mod tests {
         let mut many: Vec<Folded> = (0..1500).map(|i| Folded { id: &ids[i], ts: &dates[i], from: "dana", event: &add, known: None, after: &ids[i + 1..] }).collect();
         in_order(&mut many);
         assert!(many.iter().map(|e| e.id).eq(ids.iter().rev().map(String::as_str)));
+        // What waited for the same one counts by its date, though one of them has another waiting for it.
+        let topic = Event::Topic { topic: "tea".into() };
+        let (f, t) = (names(&["f"]), names(&["t"]));
+        assert_eq!(members(&[e("c", "2026-01-01T00:00:00.000Z", &create, &[]), e("f", far, &topic, &[]), e("t", now, &topic, &f), e("a", later, &add, &f),
+                             e("r", last, &remove, &t)]), "carol dana");
         let raw = |event: &str| Meta::parse(&format!(r#"{{"room":"dana/plan","event":{event},"ext":{{"after":["c"]}}}}"#)).unwrap().after();
         assert_eq!(raw(r#"{"op":"leave"}"#), c);
     }

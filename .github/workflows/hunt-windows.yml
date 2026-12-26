@@ -45,5 +45,5 @@ jobs:
         run: |
           gh run download 52013588913 -R "$GITHUB_REPOSITORY" -n currents-node-x86_64-pc-windows-msvc -D node
           node/currents-node.exe --version
-          python -m pip install -q pywinpty==3.1.2 -r clients/requirements.txt
+          python -m pip install -q -r clients/requirements.txt && python -m pip install -q pywinpty==3.1.2
           python tests/run.py --bin node/currents-node.exe --jobs 4 client settings start autostart check forget first_hour names mistakes waking notify people

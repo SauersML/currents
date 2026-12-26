@@ -82,6 +82,9 @@ DROP INDEX IF EXISTS messages_day;
 CREATE INDEX IF NOT EXISTS messages_sender ON messages (sender_sub, ts);
 -- Whose inbox a message is in, newest last, so that looking for an agent's mail reads nobody else's (`Query::to_me`).
 CREATE INDEX IF NOT EXISTS messages_to ON messages (id, recipient, mentions, sender_sub);
+-- The few that this node couldn't open (`prune_sealed`, `without_content_key`).
+CREATE INDEX IF NOT EXISTS messages_sealed ON messages (ts, received) WHERE mode = 'sealed' AND text IS NULL;
+CREATE INDEX IF NOT EXISTS messages_no_ck ON messages (ts) WHERE ck IS NULL AND mode != 'dup';
 -- The replies to a letter (`questions`).
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 -- The few rows that carry attachments (`NAMING`).
@@ -1148,7 +1151,8 @@ impl Store {
         let cutoff_ts = currents_core::ts_from_millis(cutoff_ms);
         let old = "mode = 'sealed' AND text IS NULL AND ts < ?1 AND received < ?2
                    AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id)";
-        let rows: Vec<(i64, bool)> = self.read().prepare(&format!("SELECT id, blobs != '[]' FROM messages WHERE {old} ORDER BY id"))?
+        // `+id`: to give them in order, SQLite would else go through every letter by id, not through `messages_sealed`.
+        let rows: Vec<(i64, bool)> = self.read().prepare(&format!("SELECT id, blobs != '[]' FROM messages WHERE {old} ORDER BY +id"))?
             .query_map(params![cutoff_ts, cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut n = 0;
         for batch in rows.split_inclusive(|r| r.1).flat_map(|run| run.chunks(PRUNE_ROWS)) {
@@ -4058,6 +4062,29 @@ mod tests {
         assert!(now == s.day_hashes_scan(Some(&served))? && now["2026-12-01"] == first["2026-12-01"] && now["2026-12-02"] != first["2026-12-02"]);
         drop(s);
         std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
+    }
+
+    /// Looking for the few letters that this node couldn't open reads none of the others.
+    #[test]
+    fn the_letters_not_opened_are_found_without_the_others() -> Result<()> {
+        let work = |others: usize| -> Result<(u64, u64)> {
+            let s = derived_store()?;
+            let path = std::path::PathBuf::from(s.conn().path().unwrap());
+            for i in 0..others { put_row(&s, &format!("e{i}"), "2026-12-01T10:00:00.000Z", "t", "members", "mail", "a.alice", Some("hi"), None, &["kA"], None, "n")?; }
+            s.conn().execute("UPDATE messages SET ck = 'k2.x'", [])?;
+            put_row(&s, "shut", "2026-12-01T10:00:00.000Z", "", "sealed", "mail", "", None, None, &[], None, "n")?;
+            s.conn().execute("INSERT INTO envelopes (id, env) SELECT id, '{}' FROM messages WHERE env_id = 'shut'", [])?;
+            let (looked, found) = s.counts.of(|| s.without_content_key("2026-12-01", "2026-12-02"));
+            assert_eq!(found?.into_iter().map(|f| f.0).collect::<Vec<_>>(), ["shut"]);
+            let (pruned, n) = s.counts.of(|| s.prune_sealed(1000));
+            assert_eq!(n?, 0);
+            drop(s);
+            std::fs::remove_dir_all(path.parent().unwrap())?;
+            Ok((looked.steps, pruned.steps))
+        };
+        let (few, many) = (work(10)?, work(500)?);
+        assert!(many.0 < few.0 + 50 && many.1 < few.1 + 50, "steps with 10 letters {few:?}, with 500 {many:?}");
         Ok(())
     }
 

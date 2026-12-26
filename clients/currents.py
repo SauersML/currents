@@ -1795,6 +1795,12 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
         else:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
+            if b"\\ud" in data:  # half a character, as Python keeps bytes of another encoding: no node takes it
+                try:
+                    json.dumps(body, ensure_ascii=False).encode()
+                except UnicodeEncodeError:
+                    raise Fail("this holds bytes that are not text in UTF-8, so nothing was sent. Is the terminal, or the program that wrote "
+                               "it, set to another encoding?") from None
     req = urllib.request.Request(url, data=data, headers=h, method=method)
     timeout = in_time(timeout)
     try:
@@ -12444,8 +12450,8 @@ def main():
     # Pipes are UTF-8 everywhere (the views of currents use · and ↳; Pi's tools pipe text in); a Windows pipe would
     # otherwise be cp1252 and fail.
     for stream in (sys.stdin, sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8")
+        if hasattr(stream, "reconfigure"):  # a file's or folder's name may hold bytes that are no text: shown as \xff, no error
+            stream.reconfigure(encoding="utf-8", errors="strict" if stream is sys.stdin else "backslashreplace")
     class Parser(argparse.ArgumentParser):
         def format_help(self):
             return help_text() if self.prog == "currents" else super().format_help()

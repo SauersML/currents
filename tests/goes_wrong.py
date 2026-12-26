@@ -164,6 +164,21 @@ def ctrl_c(net):
     net.start("a")
 
 
+def bytes_that_are_no_text(net):
+    if os.name == "nt":
+        return
+    def cl(*args):
+        p = subprocess.run([os.fsencode(x) for x in (sys.executable, net.currents)] + [x if isinstance(x, bytes) else x.encode() for x in args],
+                           env=net.env("a"), capture_output=True, timeout=60)
+        return p.returncode, (p.stdout + p.stderr).decode("utf-8", "replace")
+    rc, out = cl("send", "--to", b"f\xffrn", "x")
+    check("a name with a byte that is no text is refused in words", rc == 1 and "nobody named" in out and "Traceback" not in out and "object repr" not in out, out[-400:])
+    rc, out = cl("send", "--to", "moss", b"caf\xe9")
+    check("a letter in another encoding: nothing goes out, and it says why", rc == 1 and "UTF-8" in out and "nothing was sent" in out, out)
+    rc, out = cl("send", "--to", "moss", "caf\u00e9 \\ud83c \U0001f389")
+    check("a letter that only writes such a sign down goes out", rc == 0, out)
+
+
 def main():
     a, work = suite_args("currents")
     net = Network(a.bin, work, {"a": ["moss", "moss."], "b": ["fern"]}, 2, a.currents)
@@ -178,6 +193,7 @@ def main():
         another_program_there(net, a.bin)
         program_that_does_not_run(net)
         ctrl_c(net)
+        bytes_that_are_no_text(net)
     finally:
         net.stop()
     report(work)

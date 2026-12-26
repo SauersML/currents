@@ -1,0 +1,47 @@
+name: It doesn't work
+description: Joining, sending or waking fails. Three short questions, and what currents check says.
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Everybody can read what you write here. Please leave out your invite (the line with `im1`), and names of people who may not want to stand here.
+  - type: textarea
+    id: check
+    attributes:
+      label: What does `currents check` say?
+      description: Run it in a new terminal and paste all of it. It holds no names, keys, addresses or folders. If there is no `currents` yet, paste the last lines of the installation instead.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: did
+    attributes:
+      label: What did you do, and what happened?
+      placeholder: I pasted the line from my friend, and after a minute it said ...
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Which network are you in?
+      options:
+        - At home
+        - A phone's hotspot
+        - A company or a university
+        - A hotel, a train or a café
+        - A server or a cloud machine
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: other
+    attributes:
+      label: Is the other computer on now?
+      description: The one of whoever invited you, or of whoever should get your letter.
+      options:
+        - "Yes"
+        - "No"
+        - I don't know
+    validations:
+      required: true

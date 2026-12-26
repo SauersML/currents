@@ -625,12 +625,10 @@ impl Node {
             let text = format!("{n} letter{} waited without waking you, because more came in an hour than wake: {}. They are all here: \
                 currents read --to-me{from}\nFor quiet from somebody: currents mute NAME, or currents block NAME.",
                 if n == 1 { "" } else { "s" }, listed(&over));
-            {
-                let db = self.store.conn();
-                db.execute("UPDATE guard_wakes SET told = 1 WHERE agent = ? AND wakes = 0 AND until > 0", [&agent])?;
-                db.execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v", params![key, now.to_string()])?;
-            }
             self.notice_to(&who, "waiting", &text)?;
+            let db = self.store.conn();
+            db.execute("UPDATE guard_wakes SET told = 1 WHERE agent = ? AND wakes = 0 AND until > 0", [&agent])?;
+            db.execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v", params![key, now.to_string()])?;
         }
         Ok(())
     }
@@ -1274,6 +1272,18 @@ mod tests {
         let text: String = node.store.read().query_row("SELECT text FROM messages WHERE thread = 'waiting'", [], |r| r.get(0)).unwrap();
         assert!(text.starts_with("3 letters waited") && text.contains("3 from pickle"), "{text}");
         assert_eq!(node.wake(&who, &json!({ "ids": [] })).unwrap()["waiting"], json!([]));
+    }
+
+    #[test]
+    fn what_waited_is_told_of_later_if_the_notice_could_not_be_stored() {
+        let (node, alice, b, ..) = setup();
+        let rows: Vec<Row> = (1..=13).map(|i| letter(&node, i * 1000, "pickle", &b.public())).collect();
+        woken(&node, &caller(&alice), &rows);
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.thread = 'waiting' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        assert!(node.tell_waiting_at(now_millis() + HOUR_MS + 1).is_err());
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        node.tell_waiting_at(now_millis() + HOUR_MS + 2).unwrap();
+        assert_eq!(node.store.notices("waiting").unwrap().len(), 1);
     }
 
     /// Those in a current that answer each other very often: one agent here that takes part hears of it, once.

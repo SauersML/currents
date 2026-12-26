@@ -1168,8 +1168,8 @@ class World:
             said = [k for k in self.links if "kind" in k and k["host"] == h]
             if said and (said[-1]["kind"] == "out" or any(k["round"] >= l["round"] or k["out"] != "yes" for k in said)):
                 return "may"
-        if l["open"] and me is not writer and not (me.full_peer or writer.full_peer):
-            return "may"  # an open letter isn't sealed to a guest; the node says it is, which is a fault of its own
+        if l["open"] and me is not writer and writer.version and (me.by == writer.i and not me.full_peer or not self.near(me.i, writer.i)):
+            return "may"  # an older release says that an open letter reaches a guest, and seals it to none
         if any(e["rule"] == "block" and e["who"] in (n, w) for e in self.rules):
             return "may"
         if l["current"] and any(e["name"] == n and e["kind"] == "out" and e["round"] >= l["round"] for e in self.member.get(l["current"], [])):

@@ -3694,6 +3694,12 @@ def cmd_forget(a):
                     return True
             except OSError:
                 return True
+        if os.name == "nt":  # one that hangs refuses, too, once more connections wait than it has room for: so can the port be had?
+            with socket.socket() as s:
+                try:
+                    s.bind((where.hostname, where.port or 80))
+                except OSError:
+                    return True
         return mine and bool(node_processes(config))
     # One that was stopped a moment ago may still be closing. One that answers isn't.
     until = time.monotonic() + FORGET_WAIT

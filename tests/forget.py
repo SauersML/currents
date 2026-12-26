@@ -76,7 +76,7 @@ def main():
             if os.name != "nt":
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             check("its port is free", tried(lambda: s.bind(("127.0.0.1", api))))
-            s.listen(5)
+            s.listen(1)  # no room for more: Windows refuses the next ones, as if nobody were there
             refused("nor one whose port still takes connections", ["takes connections"], "moss", "--yes")
         config = os.path.join(node, "config.json")
         if os.name != "nt":

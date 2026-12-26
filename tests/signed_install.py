@@ -114,7 +114,14 @@ def install(h, served, *options, script=None, **env):
     if WINDOWS:
         fake = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
                 "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; "
-                "if (Test-Path $f) { Copy-Item $f $OutFile } else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; ")
+                "if (Test-Path $f) { Copy-Item $f $OutFile } else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; "
+                # The installer's own downloads: a WebClient whose files come from the folder.
+                "function New-Object { if ($args[0] -ne 'Net.WebClient') { return Microsoft.PowerShell.Utility\\New-Object @args }; "
+                "$c = Microsoft.PowerShell.Utility\\New-Object Net.WebClient; "
+                "$c | Add-Member -MemberType ScriptMethod -Name DownloadFileTaskAsync -Force -PassThru -Value { param($uri, $to) "
+                "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
+                "if (Test-Path $f) { Copy-Item $f $to; [Threading.Tasks.Task]::FromResult($true) } "
+                "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).DownloadFileTaskAsync([Uri]$uri, $to) } } }; ")
         said = " ".join({"--tag": "-Tag", "--from": "-From"}.get(o, "'%s'" % o) for o in options)
         argv = [SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                 "$ErrorActionPreference = 'Stop'; " + fake + "& '%s' %s" % (script, said)]
@@ -136,19 +143,20 @@ def main():
         os.mkdir(os.path.join(W, "bin"))
         path = os.path.join(W, "bin", "curl")
         write(path, b"""#!/bin/bash
-# Pairs of -o FILE URL with a file in $SERVED are answered from there; anything else goes to the real curl.
-args=("$@"); out="" rest=() left=0
+# Pairs of -o FILE URL of a release are answered from $SERVED, with a 404 for what isn't there; anything else goes to the real curl.
+args=("$@"); out="" rest=() left=0 rc=0 codes=""
 for ((i = 0; i < ${#args[@]}; i++)); do
     case "${args[i]}" in
         -o) out="${args[i+1]}"; i=$((i + 1)) ;;
         https://*/releases/download/*)
-            if [ -f "$SERVED/${args[i]##*/}" ]; then cp "$SERVED/${args[i]##*/}" "$out"; else rest+=(-o "$out" "${args[i]}"); left=1; fi ;;
+            if [ -f "$SERVED/${args[i]##*/}" ]; then cp "$SERVED/${args[i]##*/}" "$out"; codes="$codes 200"; else rc=22; codes="$codes 404"; fi ;;
         https://*) rest+=(-o "$out" "${args[i]}"); left=1 ;;
         *) rest+=("${args[i]}") ;;
     esac
 done
 if [ "$left" = 1 ]; then exec /usr/bin/curl "${rest[@]}"; fi
-case " $* " in *http_code*) printf 200 ;; esac
+case " $* " in *http_code*) printf '%s\n' $codes ;; esac
+case "$1" in -f*) exit $rc ;; esac
 """)
         os.chmod(path, 0o755)
 
@@ -209,7 +217,9 @@ case " $* " in *http_code*) printf 200 ;; esac
 
     refused("a trial version that was never signed", "v0.3.3 is not installed", "", "--tag", "v0.3.3")
 
-    refused("no way to the Python package index", "from pypi.org: ", right, "--tag", TAG, HTTPS_PROXY="http://127.0.0.1:9", PIP_RETRIES="0")
+    refused("an own Python package index that doesn't answer", "from pypi.org: ", right, "--tag", TAG, PIP_INDEX_URL="http://127.0.0.1:9", PIP_RETRIES="0")
+    if not WINDOWS:   # neither the packages' own files nor pip
+        refused("no way to the Python package index", "from pypi.org: ", right, "--tag", TAG, HTTPS_PROXY="http://127.0.0.1:9", PIP_RETRIES="0")
     if WINDOWS:
         system = os.environ["SystemRoot"] + "\\System32"
         shells = os.path.dirname(shutil.which(SHELL))
@@ -245,6 +255,12 @@ def joins(right, swapped):
         replace(os.path.join(d, "install.sh"), ours)
     stamp = script.replace('RELEASE="" INSTALL_SHA256=""', "RELEASE=%s INSTALL_SHA256=%s" % (TAG, hashlib.sha256(ours).hexdigest()))
     check("join.sh has the line that the release job fills in", stamp != script)
+    made = folder("made", None)
+    write(os.path.join(made, "join.sh"), script.encode())
+    write(os.path.join(made, "install.sh"), ours)
+    subprocess.run([sys.executable, os.path.join(REPO, ".github", "stamp_join.py"), TAG, made], check=True)
+    whole = read(os.path.join(made, "join.sh")).decode()   # as the release job makes it, with install.sh in it
+    without = folder("without", right, without=["install.sh"])
 
     def join(h, served, text, *options):
         p = subprocess.run(["bash", "-s", "--"] + list(options), input=text.encode(), env=env_of(h, served), stdout=subprocess.PIPE,
@@ -261,7 +277,8 @@ def joins(right, swapped):
     for what, served, text, words, more in (
             ("another install.sh", other, stamp, "is not the one this join.sh came with", []),
             ("another install.sh in a folder", "", stamp, "is not the one this join.sh came with", ["--from", other]),
-            ("a swapped file", swapped, stamp, "is not the file that was signed. Nothing was changed", []),
+            ("an install.sh in it that was changed", without, whole.replace('REPO="${CURRENTS_REPO', '#\nREPO="${CURRENTS_REPO'), "is not the one this join.sh came with", []),
+            ("a swapped file", swapped, whole, "is not the file that was signed. Nothing was changed", []),
             ("a folder that is another version", "", stamp.replace("RELEASE=" + TAG, "RELEASE=v9.9.9"), "not for v9.9.9", ["--from", right]),
             ("an older version than it can set up", right, stamp, "not v0.5.2. Nothing was installed", ["--ref", TAG]),
             ("a branch", right, stamp, "not main. Nothing was installed", ["--ref", "main"]),

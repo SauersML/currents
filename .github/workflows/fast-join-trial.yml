@@ -45,3 +45,13 @@ jobs:
         if: always()
         shell: bash
         run: sleep 5; cat ~/.currents/join.log 2>/dev/null | grep -v '^+' ~/.currents/join.log | sed -E 's/im1[A-Za-z0-9]+/im1.../g' | tail -40; ls -la ~/.currents ~/.local/share/currents || true
+      - name: Only what is rightly signed
+        if: always() && matrix.uv == 'uv'
+        shell: bash
+        run: |
+          python=$(command -v python3 || command -v python)
+          if [ "$RUNNER_OS" != Windows ]; then exec "$python" tests/signed_install.py; fi
+          rc=0
+          "$python" tests/signed_install.py || rc=1
+          "$python" tests/signed_install.py --pwsh || rc=1
+          exit $rc

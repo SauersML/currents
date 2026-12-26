@@ -1309,6 +1309,21 @@ mod vouched_tests {
         }), "a letter to it is no post there");
     }
 
+    /// An add by an agent of this computer can be dated ahead, after one from a clock that is ahead. It does not outlast the
+    /// removal: whoever was removed takes part no more.
+    #[test]
+    fn who_was_removed_takes_part_no_more_though_the_add_was_dated_ahead() {
+        let n = net();
+        n.mac.new_current(&n.bob, "plan", &["dana".into()], "", false).unwrap();
+        n.mac.ingest(craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.bob/plan",
+            r#"{"room":"h.bob/plan","event":{"op":"add","members":["juniper"]}}"#, "added", &[&n.bob.key], now_millis() + 4 * 60_000, &[])).unwrap();
+        n.mac.current_add(&n.bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+        assert_eq!(n.mac.place(&n.heron, "h.bob/plan").unwrap(), crate::wake::Place::In);
+        n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["h.heron", "juniper"] })).unwrap();
+        assert_eq!(in_plan(&n.mac), "dana h.bob");
+        assert_ne!(n.mac.place(&n.heron, "h.bob/plan").unwrap(), crate::wake::Place::In);
+    }
+
     #[test]
     fn one_that_is_only_vouched_for_reaches_the_currents_members_alone() {
         for private in [false, true] {

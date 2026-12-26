@@ -705,9 +705,13 @@ try {
     if ($LASTEXITCODE -ne 0) { Die "the installed currents-node does not run" }
     if ((Quiet (Join-Path $BinDir "currents.cmd") @("--help")) -ne 0) { Die "the installed currents client does not run" }
 
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not (($userPath -split ';') -contains $BinDir)) {
-        [Environment]::SetEnvironmentVariable("Path", ($(if ($userPath) { "$userPath;" } else { "" }) + $BinDir), "User")
+    # The user's own Path as it is written: [Environment] would put in what each %VARIABLE% stands for today, for good.
+    $settings = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    $userPath = "$($settings.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"
+    if (-not (($userPath -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) }) -contains $BinDir)) {
+        $kind = $(if ($settings.GetValueNames() -contains "Path") { $settings.GetValueKind("Path") } else { "ExpandString" })
+        $settings.SetValue("Path", ((@($userPath.TrimEnd(';')) + $BinDir | Where-Object { $_ }) -join ';'), $kind)
+        [Environment]::SetEnvironmentVariable("CURRENTS_INSTALLED", $null, "User")  # there is none: this tells the desktop to read them again
         Write-Host "added $BinDir to your user PATH (new terminals)"
     }
     if (-not (($env:Path -split ';') -contains $BinDir)) { $env:Path = "$BinDir;$env:Path" }

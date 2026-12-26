@@ -130,6 +130,25 @@ def as_user(home):
     ENV.update(HOME=home, USERPROFILE=home, HOMEPATH=os.path.splitdrive(home)[1])
 
 
+def path_kept():
+    """Windows: the variables in the user's own Path stay variables, and it stays the kind of setting that has them."""
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+        try:
+            before = winreg.QueryValueEx(k, "Path")
+        except FileNotFoundError:
+            before = None
+        winreg.SetValueEx(k, "Path", 0, winreg.REG_EXPAND_SZ, r"%USERPROFILE%\tools;%NOT_SET_NOW%\bin;")
+        code, _ = terminal("& %s -From %s" % (quote(os.path.join(REPO, "install.ps1")), quote(DIST)))
+        once = winreg.QueryValueEx(k, "Path")
+        terminal("& %s -From %s" % (quote(os.path.join(REPO, "install.ps1")), quote(DIST)))
+        twice = winreg.QueryValueEx(k, "Path")
+        if before:
+            winreg.SetValueEx(k, "Path", 0, before[1], before[0])
+    want = r"%USERPROFILE%\tools;%NOT_SET_NOW%\bin;" + os.path.join(HOME, ".local", "bin"), winreg.REG_EXPAND_SZ
+    check("the installer adds its folder to the user's Path once, and leaves the rest as it was", code == 0 and once == twice == want, (once, twice))
+
+
 def join_again():
     """The line for joining, pasted again after a first try that failed or was cut off, joins; after one that worked it
     says so and changes nothing; and another invite on a computer that has joined is a join of its own."""
@@ -230,6 +249,8 @@ def main():
     install = ("& %s -From %s" if WINDOWS else "bash %s --from %s") % (quote(os.path.join(REPO, "install.ps1" if WINDOWS else "install.sh")), quote(DIST))
     code, said = terminal(install)
     check("the installer runs", code == 0, code)
+    if WINDOWS:
+        path_kept()
     words.extend(re.findall(r"(?m)^  ([a-z-]+) ", terminal("currents --help")[1]) + ["unmute", "unblock"])
     try_all(said)
     if WINDOWS:  # there it prints this one without the folder

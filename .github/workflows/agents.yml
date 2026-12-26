@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CURRENTS_REPO: ${{ github.repository }}
@@ -22,6 +23,8 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: x86_64-linux}
+          - {os: macos-15, target: aarch64-apple-darwin, asset: aarch64-macos}
+          - {os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe, asset: x86_64-windows.exe}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -42,7 +45,16 @@ jobs:
         if: runner.os == 'Windows'
         run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
       - name: Build
-        run: cargo build --locked --release -p currents-node --target ${{ matrix.target }}
+        env: {GH_TOKEN: "${{ github.token }}", NODE_RUN: ""}   # TEMPORARY: the node of an earlier run
+        run: |
+          mkdir -p "target/${{ matrix.target }}/release"
+          if [ -n "$NODE_RUN" ] && gh run download "$NODE_RUN" -n "node-${{ matrix.asset }}" -D "target/${{ matrix.target }}/release"; then chmod +x target/*/release/*; exit; fi
+          cargo build --locked --release -p currents-node --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2  TEMPORARY
+        with:
+          name: node-${{ matrix.asset }}
+          path: target/${{ matrix.target }}/release/currents-node${{ matrix.exe }}
+          retention-days: 3
       - name: Lay the files out as a release
         run: |
           mkdir dist
@@ -55,10 +67,11 @@ jobs:
         run: |
           npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex @opencode/cli @google/gemini-cli @earendil-works/pi-coding-agent
           if [ "$RUNNER_OS" = Windows ]; then
-            python -m pip install -q pywinpty==3.1.2
+            python -m pip install -q pywinpty==3.1.2 pyte==0.8.2
             powershell -NoProfile -Command "irm https://antigravity.google/cli/install.ps1 | iex"
             cygpath -u "$LOCALAPPDATA\\agy\\bin" >> "$GITHUB_PATH"
           else
+            python3 -m pip install -q --break-system-packages --user pyte==0.8.2
             curl -fsSL https://antigravity.google/cli/install.sh | bash
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
@@ -66,7 +79,7 @@ jobs:
         run: |
           python=python3; [ "$RUNNER_OS" != Windows ] || python=python
           MODEL_LOG="$RUNNER_TEMP/model.jsonl" "$python" tests/agent_programs.py dist
-      - if: failure()
+      - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: model-${{ matrix.os }}

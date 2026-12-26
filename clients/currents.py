@@ -9951,8 +9951,10 @@ def set_up_programs(name, waking=True):
     return [(p, p not in fails, said[p] if p not in fails else fails[p][0].split("\n")[0]) for p in jobs if said[p] is not None]
 
 
-def say_programs(rows):
+def say_programs(rows, out=None):
     # For the person: a line for each program.
+    def print(text):
+        (out or sys.stdout).write(text + "\n")
     for program, done, what in rows:
         print("%s: %s" % (PROGRAMS.get(program, "Pi"), "set up; " + what if done else "found, but not set up in full: " + what))
     if any(done for _, done, _ in rows):
@@ -10013,7 +10015,7 @@ def join_notify(a, ident):
     waking = not notify_is_off(ident["name"])
     if not waking:
         sys.stderr.write("currents: notifications stay off for %s (notify on turns them on)\n" % ident["name"])
-    say_programs(set_up_programs(ident["name"], waking))
+    say_programs(set_up_programs(ident["name"], waking), sys.stderr)  # what join and start print is read by scripts
 
 
 # ---- identity rotation (docs/identity-rotation.md): a key event log per agent and network; the rotation key lives on
@@ -10508,6 +10510,7 @@ HELP = (
         ("receipts on|off", "whether others hear that you have read their letters"),
         ("ui-consent on|off", "whether your mail shows in the view of your node's owner"))),
     ("This computer", (
+        ("setup", "set up every agent program that is here; again after you installed another one"),
         ("restart", "start its node, or start it again after an update"),
         ("allow NAME.", "names under one that another computer has here, or more agents to write to"),
         ("remove NAME", "put another computer out"),

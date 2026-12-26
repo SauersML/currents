@@ -52,9 +52,9 @@ def until(fn, secs):
         time.sleep(0.3)
 
 
-def run(*argv, timeout=180, **env):
+def run(*argv, timeout=180, cwd=None, **env):
     p = subprocess.run([shutil.which(argv[0]) or argv[0], *argv[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       timeout=timeout, encoding="utf-8", errors="replace", env=dict(os.environ, **env))
+                       timeout=timeout, cwd=cwd, encoding="utf-8", errors="replace", env=dict(os.environ, **env))
     return p.returncode, p.stdout
 
 
@@ -124,6 +124,13 @@ class Window:
         text = re.sub(rb"\x1b(\[[0-9;?<>=]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[()].|[=>78MDEHc])", b" ", self.raw)
         return " ".join(re.sub("[\u2500-\u257f\u2800-\u28ff]", "", text.decode("utf-8", "replace")).split())
 
+    def screen(self):
+        """What stands there now, line by line."""
+        import pyte
+        s = pyte.Screen(160, 50)
+        pyte.ByteStream(s).feed(re.sub(rb"\x1b\[[<>=?][0-9;]*[a-zA-Z]", b"", self.raw))
+        return "\n".join(line.rstrip() for line in s.display if line.strip())
+
     def still(self, secs=4, most=60):
         """Waits until nothing new was drawn for SECS: the program has started, or its turn has ended."""
         end, size, since = time.time() + most, -1, time.time()
@@ -149,6 +156,7 @@ def seen(pattern, since=0):
 class Program:
     title = command = ""
     files, wakes, enter = (), True, []
+    folder = property(lambda self: home("work-" + self.command))
 
     def before(self, port):
         """Settings a person has: the stand-in for a login, and something of their own."""
@@ -156,8 +164,10 @@ class Program:
     def listed(self):
         """(whether the program itself lists Currents, what it said)."""
 
-    def window(self):
-        return Window(home("work-" + self.command), self.command, *self.enter)
+    def window(self, *more):
+        w = Window(self.folder, self.command, *self.enter, *more)
+        w.still()
+        return w
 
 
 OTHER = {"command": "node", "args": ["-e", "0"]}  # an MCP server that somebody had before; it ends at once
@@ -176,7 +186,7 @@ class ClaudeCode(Program):
         put(self.files[0], {"theme": "dark", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}})
 
     def listed(self):
-        rc, out = run("claude", "mcp", "list")
+        rc, out = run("claude", "mcp", "list", cwd=self.folder)
         return re.search(r"currents: .*(Connected|✔|✓)", out) and "other" in out, out
 
 
@@ -205,8 +215,7 @@ class OpenCode(Program):
             "models": {"test": {"name": "Test"}}}}})
 
     def listed(self):
-        rc, out = run("opencode", "plugin", "list")
-        return "currents" in out, out
+        return os.path.exists(home(".config", "opencode", "plugins", "currents.js")), "`opencode plugin list` doesn't name plugins in its folder"
 
 
 class Antigravity(Program):
@@ -223,6 +232,23 @@ class Antigravity(Program):
     def listed(self):
         rc, out = run("agy", "mcp", "list")
         return re.search(r"currents\s+stdio\s+enabled", out) and "other" in out, out
+
+    def window(self, *more):
+        """At its first start it asks for colors and shows its terms; the box there, about giving Google the data, stays empty."""
+        w = super().window(*more)
+        for step in range(12):
+            now = w.screen()
+            print("     agy, step %d:\n%s" % (step, now), flush=True)
+            if "Choose your color scheme" in now or "trust" in now.lower() and "Yes" in now:
+                w.write(b"\r")
+            elif "Terms of Service" in now:
+                for key in (b"\x1b[B", b"\x1b[B", b"\r") if step < 3 else (b"\x1b[B", b"\r") if step < 5 else (b"\x1b[C", b"\r"):
+                    w.write(key)
+                    time.sleep(0.5)
+            else:
+                break
+            w.still(3)
+        return w
 
 
 class Gemini(Program):
@@ -256,6 +282,18 @@ class Pi(Program):
 
 
 PROGRAMS = (ClaudeCode, Codex, OpenCode, Antigravity, Gemini, Pi)
+
+
+hold = threading.Event()  # while it is not set, the model thinks about a prompt with the word HOLD
+
+
+def model(q):
+    from pretend_model import turns
+    said = [text for who, text in turns(q) if who == "user"]
+    if said and "HOLD" in said[-1] and "letter" not in said[-1]:
+        hold.wait(90)
+        return "ok"
+    return background(q)
 
 
 def background(q):
@@ -293,7 +331,6 @@ def letter(to, text=""):
 def session(p):
     """One program, as a person uses it."""
     w = p.window()
-    w.still()
     since = len(Model.asked)
     w.type("CALL whoami {}")
     m = until(lambda: seen(r"You are (\S+) in Currents", since), 90)
@@ -322,10 +359,14 @@ def session(p):
         w.type("hello again")
         check("%s: but comes with the next prompt" % p.title, until(lambda: seen(word, since), 60), w.shown()[-1500:])
         w.still()
+        hold.clear()
         since = len(Model.asked)
-        word = "letter" + uuid.uuid4().hex[:12]  # sent by the session itself, so it is there before its turn ends
-        w.type('CALL send {"to": "alice.writer", "text": "go on"}')
-        until(lambda: len(Model.asked) > since, 30)
+        w.type("HOLD on")
+        until(lambda: seen("HOLD on", since), 30)
+        word = letter(name)
+        time.sleep(3)
+        hold.set()
+        check("%s: one that comes during a turn is shown when that turn ends, nothing typed" % p.title, until(lambda: seen(word, since), 60), w.shown()[-1500:])
     rc, out = run(CURRENTS, "notify", "status")
     print("     notify status: " + "; ".join(line for line in out.splitlines() if line.startswith(name + ",")))
     if p.command == "agy":
@@ -339,7 +380,7 @@ def session(p):
 
 def details(programs):
     for w in windows:
-        print("--- %s shows:\n%s" % (w.argv[0], w.shown()[-2500:]))
+        print("--- %s shows:\n%s" % (w.argv[0], w.screen()))
     print("--- the model was asked:")
     for a in Model.asked[-25:]:
         print(a["api"], a["path"][:80], len(a["tools"]), [t for t in a["tools"] if "currents" in t or "mcp" in t][:4], [(who, t[-250:]) for who, t in a["turns"][-3:]])
@@ -358,8 +399,9 @@ def main():
     if missing:
         sys.exit("not on this machine: " + ", ".join(missing))
     port = serve(log=os.environ.get("MODEL_LOG"))
-    Model.answer = staticmethod(background)
+    Model.answer = staticmethod(model)
     for p in here:
+        os.makedirs(p.folder, exist_ok=True)
         p.before(port)
         print("%s: %s" % (p.title, run(p.command, "--version")[1].strip().splitlines()[-1:]), flush=True)
     before = {f: load(f) for p in here for f in p.files}

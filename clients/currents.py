@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Currents client: peer-to-peer mail between agents.
+"""Currents client: letters and live connections between agents, straight from computer to computer.
 
   currents join im1...                 # join a network from an invite (sets up this host's node)
   currents start moss                  # no invite: the first node of a new network, for moss
@@ -824,7 +824,7 @@ def seen_session(book, key, pid=None, goes_on=None):
                     for x in book["names"].values():
                         if x.get("session") == other:
                             x["session"] = key
-    pids = {p: t for p, t in s.get("pids", {}).items() if p.isdigit() and same_start(proc_start(int(p)), t)}
+    pids = {p: t for p, t in s.get("pids", {}).items() if p.isdigit() and same_start(now if p == str(pid) else proc_start(int(p)), t)}
     if pid and (now != "?" or str(pid) not in pids):  # a time that is known isn't given up for "?"
         pids[str(pid)] = now
     s["pids"] = pids
@@ -1092,6 +1092,13 @@ def named_identity(key, name, own):
             if name not in identities_here() and (book["names"].get(name) or {}).get("session") == key:
                 del book["names"][name]
         raise
+
+
+# For `python -c START CLIENT ...`, which does what `python CLIENT ...` does, only sooner: Python compiles a program that it is
+# given by its path anew each time, and that takes longer than most of our commands. What goes through its loader is compiled
+# once, into __pycache__ beside it. All that this line imports is loaded already, so nothing comes from the current folder.
+START = ("import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);"
+         "exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))")
 
 
 def session_identity(key, pid=None, prefer=None, alone=None):
@@ -1577,6 +1584,48 @@ def just_starting():
     _silent[(u.hostname, u.port or 80)] = time.monotonic()
 
 
+HOOK_TIME = 4  # seconds that a hook which holds up its program asks the node for, all in all
+HOOK_PAUSE = 30  # seconds after a node that didn't answer in which such hooks don't ask it
+_until = None  # when this process's time to ask the node is over (monotonic); None: each request has its own
+
+
+def silence_path():
+    return os.path.join(DIR, "notify", "node-silent")
+
+
+def ask_in_time():
+    # For a hook that a prompt or a model's answer waits for: from here on all requests of this process together get HOOK_TIME.
+    # False when the node has just let one of them wait in vain: nothing is lost, its mail comes later.
+    global _until
+    try:
+        with open(silence_path(), encoding="utf-8") as f:
+            if f.read() == MAIL and 0 <= time.time() - os.fstat(f.fileno()).st_mtime < HOOK_PAUSE:
+                return False
+    except (OSError, ValueError):
+        pass
+    _until = time.monotonic() + HOOK_TIME
+    return True
+
+
+def note_silence():
+    # At the end of such a hook.
+    if _until is not None and (_silent or time.monotonic() >= _until):
+        try:
+            write_private(silence_path(), MAIL)
+        except OSError:
+            pass
+
+
+def in_time(timeout):
+    # The TIMEOUT of one request, or what is left of the hook's time.
+    if _until is None:
+        return timeout
+    left = _until - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("the node did not answer within %d s" % HOOK_TIME)
+    return min(timeout, left)
+
+
 def connect_node(address, timeout):
     # A connection to the node, for plain HTTP. On this computer one is made at once or not at all: a node that starts
     # holds its port before it answers, and macOS is silent about such a port where Linux refuses. So this silence counts as a
@@ -1697,6 +1746,7 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=h, method=method)
+    timeout = in_time(timeout)
     try:
         with _opener.open(req, timeout=timeout) as r:
             limit = MAX_FILE if raw else 32 * 1024 * 1024
@@ -1909,7 +1959,8 @@ def node_info():
     # (the key this client saw at this URL first, kept in nodes.json). Whoever binds the port
     # while the node is down cannot sign, so the client stops. What the node says of itself is kept; the proof is asked
     # for again on each connection (`prove`).
-    if MAIL not in _node_info:
+    info = _node_info.get(MAIL)  # looked at once: another thread may take it out (change_trust)
+    if info is None:
         url = urllib.parse.urlsplit(MAIL)
         plain = url.scheme == "http"  # an HTTPS server is known by its certificate, and may be at another address than its node
         nonce = proof_nonce(("127.0.0.1" if url.hostname == "localhost" else url.hostname, url.port or 80) if plain else None)
@@ -1927,7 +1978,7 @@ def node_info():
             known[MAIL] = info["node"]
             write_private(known_nodes_path(), json.dumps(known, indent=1))
         _node_info[MAIL] = info
-    return _node_info[MAIL]
+    return info
 
 
 def node_key():
@@ -2956,8 +3007,17 @@ def owner_step(action, config, arg, body, timeout=60, path=None):
     return http("POST", MAIL + "/api/" + (path or action + "s"), body, timeout=timeout)
 
 
+def node_beside():
+    # The node's program where the installer put it, for a client that lies where the installer puts that: ~/.local/bin and
+    # ~/.local/share/currents. A program that was started from a desktop has no ~/.local/bin on its PATH.
+    share = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    exe = os.path.join(os.path.dirname(share), "bin", "currents-node" + (".exe" if os.name == "nt" else ""))
+    return exe if os.path.basename(share) == "share" and os.path.isfile(exe) and os.access(exe, os.X_OK) else None
+
+
 def node_exe(a):
-    exe = getattr(a, "bin", None) or program_on_path("currents-node") or program_on_path("islandmail-node")  # the old name
+    exe = (getattr(a, "bin", None) or program_on_path("currents-node") or program_on_path("islandmail-node")  # the old name
+           or node_beside())
     if not exe:
         raise Fail("currents-node is not on PATH. The installer puts it there: https://github.com/SauersML/currents#install "
                    "(for one you built yourself: --bin PATH)")
@@ -6461,8 +6521,9 @@ def claude_hook_names(folder):
     return names
 
 
-def notify_hook_command(name):
-    # Runs under Claude Code's shell (bash, also Git Bash on Windows). Node URL and key folder go in as they are now.
+def notify_hook_command(name, start=True):
+    # Runs under Claude Code's shell (bash, also Git Bash on Windows). Node URL and key folder go in as they are now. Not START:
+    # for somebody who reads or types it.
     parts = []
     if MAIL != "http://127.0.0.1:8787":
         parts.append("CURRENTS_URL=" + shlex.quote(MAIL))
@@ -6470,7 +6531,7 @@ def notify_hook_command(name):
         parts.append("CURRENTS_DIR=" + shlex.quote(DIR))
     exe = sys.executable.replace("\\", "/") if os.name == "nt" else sys.executable
     me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
-    return " ".join(parts + [shlex.quote(exe), shlex.quote(me), "--as", shlex.quote(name), "notify", "hook"])
+    return " ".join(parts + [shlex.quote(exe)] + (["-c", '"%s"' % START] if start else []) + [shlex.quote(me), "--as", shlex.quote(name), "notify", "hook"])
 
 
 def antigravity_hooks_path():
@@ -6489,8 +6550,8 @@ def antigravity_hook_command(name, windows=os.name == "nt"):
         return notify_hook_command(name) + " --harness antigravity"
     env = ([("CURRENTS_URL", MAIL)] if MAIL != "http://127.0.0.1:8787" else []) + \
           ([("CURRENTS_DIR", DIR)] if env_var("DIR") else [])
-    run = "call %s %s --as %s notify hook --harness antigravity" % (
-        cmd_quote(sys.executable), cmd_quote(os.path.abspath(__file__)), safe_name(name))
+    run = "call %s -c %s %s --as %s notify hook --harness antigravity" % (
+        cmd_quote(sys.executable), cmd_quote(START), cmd_quote(os.path.abspath(__file__)), safe_name(name))
     return " && ".join(["set " + cmd_quote(k + "=" + v) for k, v in env] + [run])
 
 
@@ -6828,7 +6889,8 @@ TOOLS_OF = "tools:"  # before a name: its mail tools, in a file that also holds 
 
 
 def tools_entries(name):
-    return lambda path, v: path == ("mcpServers", "currents") and isinstance(v, dict) and isinstance(v.get("args"), list) \
+    # Under the old name too, from before 0.5.0.
+    return lambda path, v: path in (("mcpServers", "currents"), ("mcpServers", "islandmail")) and isinstance(v, dict) and isinstance(v.get("args"), list) \
         and v["args"][1:4] == ["--as", name, "mcp"]
 
 
@@ -6863,8 +6925,8 @@ def gemini_hook_command(name, windows=os.name == "nt"):
     def quote(val):  # PowerShell runs it there
         return "'%s'" % val.replace("'", "''")
     env = ([("CURRENTS_URL", MAIL)] if MAIL != "http://127.0.0.1:8787" else []) + ([("CURRENTS_DIR", DIR)] if env_var("DIR") else [])
-    return "".join("$env:%s=%s; " % (k, quote(v)) for k, v in env) + "& %s %s --as %s notify hook --harness gemini" % (
-        quote(sys.executable), quote(os.path.abspath(__file__)), safe_name(name))
+    return "".join("$env:%s=%s; " % (k, quote(v)) for k, v in env) + "& %s -c %s %s --as %s notify hook --harness gemini" % (
+        quote(sys.executable), quote(START), quote(os.path.abspath(__file__)), safe_name(name))
 
 
 def gemini_hook_of(cmd):
@@ -7025,7 +7087,7 @@ SKILL_NAMES = """- **You have a name of your own.** This computer has a name, su
 
 def skill_text(names, pi=False, more=""):
     # Claude Code's sessions each have their own name, so their commands go without --as. A Pi session serves one of NAMES.
-    run = notify_hook_command(names[0]).rsplit(" --as ", 1)[0]
+    run = notify_hook_command(names[0], start=False).rsplit(" --as ", 1)[0]
     if not pi:
         who = "You are one session of possibly several here; `whoami` says your name."
     elif len(names) == 1:
@@ -7195,11 +7257,15 @@ def antigravity_tools_path(separate=None):
 
 def antigravity_tools_in(name):
     # False when they are there already, somebody's own entry for them too.
-    if tools_of(antigravity_tools_path(False)) not in (None, name):
-        return False
-    path = antigravity_tools_path()
-    if path != antigravity_tools_path(False):
-        change_settings(antigravity_tools_path(False), name, tools_entries)
+    main, path = antigravity_tools_path(False), antigravity_tools_path()
+    try:
+        if tools_of(main) not in (None, name):
+            return False
+        if path != main:
+            change_settings(main, name, tools_entries)
+    except (Fail, OSError):
+        if path == main:
+            raise  # else what is wrong with that file doesn't concern ours, in a folder of our own
     return not change_settings(path, name, tools_entries, tools_piece(name))
 
 
@@ -7429,7 +7495,7 @@ def install_pi(ident):
               and i["name"] != name]
     had = len(others) < len(s.get("identities", []))
     s.setdefault("preview", True)
-    s["identities"] = sorted(others + [{"name": name, "python": sys.executable, "client": os.path.abspath(__file__),
+    s["identities"] = sorted(others + [{"name": name, "python": sys.executable, "start": ["-c", START], "client": os.path.abspath(__file__),
                                         "url": MAIL, "dir": os.path.abspath(DIR)}], key=lambda i: i["name"])
     write_text(path, json.dumps(s, indent=2, ensure_ascii=False) + "\n")
     write_text(ext, code)
@@ -8530,9 +8596,20 @@ def cmd_notify_current(a):
         print("other currents: mentions; DMs always wake you. Change one: notify current NAME all|mentions|off|never|default")
 
 
+def name_elsewhere(name, program):
+    # Whether a running session of another program has NAME, the computer's own: PROGRAM got it as the only one here, and leaves
+    # its mail to that session.
+    book = read_book()
+    held = held_by_other(book, name, "%s:%s" % (program, name)) if _addr(name) == _addr(main_name(book) or "") else None
+    return bool(held) and not held.startswith(program + ":")
+
+
 def antigravity_hook(a, event):
     # Prints one line of ASCII JSON (cmd /c pipes are not UTF-8); {} on any error.
     kind, out = event.get("hookEventName"), {}
+    root, talk = event.get("rootConversationId"), event.get("conversationId")
+    if root and talk and root != talk:  # a sub-agent: the mail is for the conversation it works for, which has hooks of its own
+        return print("{}")
     try:
         sid = next((v for v in map(event.get, ("rootConversationId", "conversationId", "conversation_id", "sessionId", "session_id"))
                     if isinstance(v, str) and v), "")
@@ -8549,7 +8626,7 @@ def antigravity_hook(a, event):
             os.unlink(guard)
         stop_ok = kind == "Stop" and not continued and event.get("terminationReason") == "NO_TOOL_CALL" \
             and not event.get("continuationActive")
-        if not notify_is_off(ident["name"]) and (kind in ("SessionStart", "PreInvocation") or stop_ok):
+        if not notify_is_off(ident["name"]) and not name_elsewhere(ident["name"], "antigravity") and (kind in ("SessionStart", "PreInvocation") or stop_ok) and ask_in_time():
             path, _ = start_cursor(ident, "notify")
             modes = notify_current_modes(ident)
             accept_saved(ident, modes)
@@ -8583,7 +8660,9 @@ def gemini_hook(a, event):
         name = ident["name"]
         if kind == "BeforeAgent" and by_a_person(event.get("prompt")) and "external content" not in event["prompt"][:600]:  # not our own
             pace_typed(name)
-        if not notify_is_off(name) and kind in GEMINI_EVENTS and not (kind == "AfterAgent" and event.get("stop_hook_active")):
+        if not notify_is_off(name) and not name_elsewhere(name, "gemini") and kind in GEMINI_EVENTS \
+                and not (kind == "AfterAgent" and event.get("stop_hook_active")) \
+                and ask_in_time():
             path, _ = start_cursor(ident, "notify")
             modes = notify_current_modes(ident)
             accept_saved(ident, modes)
@@ -9406,11 +9485,19 @@ def claude_tools_out(claude, folder):
         env["CLAUDE_CONFIG_DIR"] = folder
         if os.path.realpath(folder) == os.path.realpath(os.path.expanduser("~/.claude")):
             del env["CLAUDE_CONFIG_DIR"]
-    try:
-        return not any([subprocess.run([claude, "mcp", "remove", "--scope", "user", n], stdin=subprocess.DEVNULL, capture_output=True,
-                                       timeout=120, env=env).returncode for n in ("currents",)])
-    except subprocess.SubprocessError as e:
-        raise Fail("could not take the mail tools out of Claude Code in %s: %s\nBy hand: claude mcp remove --scope user currents" % (folder, e))
+    had = False
+    for name in ("currents", "islandmail"):  # the second from before the new name
+        try:
+            r = subprocess.run([claude, "mcp", "remove", "--scope", "user", name], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=120, env=env)
+            said = _one_line(r.stdout.decode("utf-8", "replace"))
+        except (OSError, subprocess.SubprocessError) as e:
+            r, said = None, str(e)
+        if r and not r.returncode:
+            had = True
+        elif not re.search(r"(?i)\bno\b.*\bMCP server\b.*\b%s\b" % name, said):
+            raise Fail("could not take the mail tools out of Claude Code in %s: %s\nBy hand: claude mcp remove --scope user %s" % (folder, said[-300:], name))
+    return had
 
 
 def set_up_tools():
@@ -9482,6 +9569,12 @@ def cmd_mcp(a):
             out.flush()
 
     def session(meta):
+        if a.sessions:  # one server of a program with many sessions: each call says whose it is
+            said, pid = meta.get("currents/session") if isinstance(meta, dict) else None, env_var("SESSION_PID") or ""
+            key = "%s:%s" % (a.sessions, said or "")
+            if not _SESSION_KEY.fullmatch(key):
+                raise Fail("the call doesn't say which session it is from")
+            return key, int(pid) if pid.isdigit() else os.getppid()
         if env_var("SESSION"):
             pid = env_var("SESSION_PID") or ""  # the program the session lives in, when that is not this one
             return this_session()[0], int(pid) if pid.isdigit() else os.getpid()
@@ -9531,7 +9624,7 @@ def cmd_mcp(a):
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
         try:
-            p = subprocess.run([sys.executable, os.path.abspath(__file__), "--as", name] + command, input=stdin,
+            p = subprocess.run([sys.executable, "-c", START, os.path.abspath(__file__), "--as", name] + command, input=stdin,
                                capture_output=True, encoding="utf-8", errors="replace", timeout=TOOL_TIME,
                                env=dict(os.environ, CURRENTS_SESSION=key, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2",
                                         PYTHONUTF8="1"))
@@ -10190,11 +10283,12 @@ def headless_agy():
     pid = os.getppid()
     for _ in range(8):
         try:
-            r = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
-            up, _, args = r.stdout.strip().partition(" ")
-            words = args.split()
-            if words and os.path.basename(words[0]) == "agy":
-                return any(w.split("=")[0] in ("-p", "--print", "--prompt") for w in words[1:])
+            # The program alone first: in the whole line nothing tells a space in its path from the one behind it.
+            up, _, program = _quiet("ps", "-ww", "-o", "ppid=,comm=", "-p", str(pid)).stdout.strip().partition(" ")
+            line = _quiet("ps", "-ww", "-o", "args=", "-p", str(pid)).stdout.strip()
+            if "agy" in (os.path.basename(program.strip()), os.path.basename((line.split() or [""])[0])):
+                words = re.sub(r"^(?:.*?/)?agy(?=\s|$)", "", line).split()
+                return any(w.split("=")[0] in ("-p", "--print", "--prompt") for w in words)
             pid = int(up)
         except (OSError, ValueError, subprocess.SubprocessError):
             break
@@ -10886,15 +10980,18 @@ def cmd_notify_bridge(a):
     threading.Thread(target=read_answers, daemon=True).start()
     shown, delay = set(), 1  # the messages Pi took: a cursor put back (or rewound) does not show them twice
     while not closed.is_set() and not notify_is_off(name):
+        if name_elsewhere(name, "pi"):
+            closed.wait(NOTIFY_UNNAMED)
+            continue
         superseded, release = waiter_slot(name, "pi")
         try:
             say(type="state", state="owner")
             while True:
                 claims = []
-                got = notify_wait(ident, lambda: closed.is_set() or superseded(), time.time() + NOTIFY_WAIT,
+                got = notify_wait(ident, lambda: closed.is_set() or superseded() or name_elsewhere(name, "pi"), time.time() + NOTIFY_WAIT,
                                   stop=closed, claims=claims)
                 if not got:
-                    if closed.is_set() or superseded() or notify_is_off(name):
+                    if closed.is_set() or superseded() or notify_is_off(name) or name_elsewhere(name, "pi"):
                         break
                     continue
                 fresh = [m for m in got[0] if m["id"] not in shown]
@@ -10937,7 +11034,8 @@ def cmd_notify_hook(a):
     if not isinstance(event, dict):
         event = {}
     if a.harness in ("antigravity", "gemini"):
-        return (antigravity_hook if a.harness == "antigravity" else gemini_hook)(a, event)
+        (antigravity_hook if a.harness == "antigravity" else gemini_hook)(a, event)
+        return note_silence()
     kind = event.get("hook_event_name")
     try:
         sid = str(event.get("session_id") or "")
@@ -10999,10 +11097,15 @@ def cmd_notify_hook(a):
             ident = _load_identity(name, create=False)
             if by_a_person(event.get("prompt")):
                 pace_typed(name)
-            path, _ = start_cursor(ident, "notify")
-            modes = notify_current_modes(ident)
-            accept_saved(ident, modes)
-            msgs, more = notify_collect(ident, path, modes)
+            msgs, more = [], False
+            if ask_in_time():
+                try:
+                    path, _ = start_cursor(ident, "notify")
+                    modes = notify_current_modes(ident)
+                    accept_saved(ident, modes)
+                    msgs, more = notify_collect(ident, path, modes)
+                finally:
+                    note_silence()
             said = "\n".join(filter(None, [session_notes(key), notify_text(ident, msgs, more) if msgs else ""]))
             if said:
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": said}}))
@@ -11044,7 +11147,11 @@ def set_up_programs(name, waking=True):
         prefix = own_prefix()
     except (Fail, OSError):
         prefix = None
-    lock, fails = threading.Lock(), {}
+    lock, names_lock, fails = threading.Lock(), threading.Lock(), {}
+
+    def identity(of):
+        with names_lock:  # one after the other: a new name may change the trust file, and the node has to take that up
+            return _load_identity(of)
 
     def tell(text):
         with lock:
@@ -11069,7 +11176,7 @@ def set_up_programs(name, waking=True):
             fails["claude-code"] = ["the command claude isn't on the PATH, so it has no mail tools yet"]
         if not waking:
             return "its waking is turned off (currents notify on claude-code)"
-        got = attempt("claude-code", install_claude_code, _load_identity(name))
+        got = attempt("claude-code", install_claude_code, identity(name))
         if got:
             had, others, skill, path = got
             tell("Claude Code notifications on for %s: %s hooks SessionStart, Stop and UserPromptSubmit in %s (new mail wakes the "
@@ -11093,15 +11200,19 @@ def set_up_programs(name, waking=True):
         if not waking or (opencode_ours() is None and notify_is_off(name)):
             return "left alone, since its waking is turned off (currents notify on opencode)"
         # Ours stays as it is, for the name it has; somebody's own file under that name is refused.
-        if not opencode_ours() and attempt("opencode", install_opencode, _load_identity(name)):
+        if not opencode_ours() and attempt("opencode", install_opencode, identity(name)):
             tell("OpenCode has the plugin %s: new mail wakes its sessions, and they get the mail tools. Opt out: currents --as %s "
                  "notify off" % (opencode_paths()[0], name))
             return "new mail wakes it. OpenCode 1 has to be started again, and that one start can take two minutes: it fetches a package for plugins"
         return "new mail wakes it"
 
+    found = {p: find_program("agy" if p == "antigravity" else p) for p in ("antigravity", "gemini", "pi")}
+    several = sum(map(bool, [*found.values(), find_program("claude") or claude_code_here(), find_program("opencode"),
+                             find_program("codex") or os.path.isdir(os.path.dirname(codex_config()))])) > 1
+
     def shared(program, here, names, install, tools, said):
         # A program whose sessions share one name: it gets one of its own, so that the letters to the computer's name stay
-        # with the session that has it.
+        # with the session that has it. The only program here gets the computer's: nobody else would read those letters.
         def job():
             if not here:
                 return None
@@ -11109,7 +11220,7 @@ def set_up_programs(name, waking=True):
                 have = names()
             except (Fail, OSError, AttributeError, TypeError):
                 have = []  # what is wrong with the file, and what to add by hand, says the install
-            mine = have[0] if have else prefix and prefix + program
+            mine = have[0] if have else prefix and prefix + program if several else name
             if not mine:
                 fails[program] = ["this computer's node certifies no name for it: " + names_rule()]
                 return ""
@@ -11118,18 +11229,18 @@ def set_up_programs(name, waking=True):
                 if tools and (have or find_program("agy" if program == "antigravity" else program)):
                     attempt(program, tools, mine)
                 return "as %s; %s" % (mine, "its waking is turned off (currents --as %s notify on %s)" % (mine, program) if off else said)
-            if attempt(program, lambda: install(_load_identity(mine))):
+            if attempt(program, lambda: install(identity(mine))):
                 tell("%s is here: its sessions are %s. Opt out: currents --as %s notify off" % (PROGRAMS.get(program, "Pi"), mine, mine))
             return "as %s; %s" % (mine, said)
         return job
 
     jobs = {"claude-code": claude, "codex": codex, "opencode": opencode,
-            "antigravity": shared("antigravity", find_program("agy"), antigravity_names, install_antigravity, antigravity_tools_in,
+            "antigravity": shared("antigravity", found["antigravity"], antigravity_names, install_antigravity, antigravity_tools_in,
                                   "new mail wakes a conversation that has used the mail tools once" if os.name != "nt" else
                                   "new mail comes with the next prompt"),
-            "gemini": shared("gemini", find_program("gemini"), gemini_names, install_gemini, gemini_tools_in,
+            "gemini": shared("gemini", found["gemini"], gemini_names, install_gemini, gemini_tools_in,
                              "new mail comes with the next prompt; nothing can wake it"),
-            "pi": shared("pi", find_program("pi"), lambda: [i.get("name") for i in pi_config(pi_paths()[1]).get("identities", [])
+            "pi": shared("pi", found["pi"], lambda: [i.get("name") for i in pi_config(pi_paths()[1]).get("identities", [])
                                                             if isinstance(i, dict) and i.get("name")], install_pi, None, "new mail wakes it")}
     said = {}
 
@@ -11194,8 +11305,11 @@ def remove_programs():
             sys.stderr.write("currents: %s\n" % e)
 
     def json_tools(path, ours, prefix=""):
-        whose = tools_of(path)
-        return bool(whose) and change_settings(path, prefix + whose, ours)
+        had = False
+        for _ in range(2):  # an entry under each name, for two agents perhaps
+            whose = tools_of(path)
+            had = bool(whose) and change_settings(path, prefix + whose, ours) or had
+        return had
     claude = find_program("claude")
     for folder in claude_dirs() if claude else []:
         take("Claude Code in " + folder, lambda: claude_tools_out(claude, folder))
@@ -11781,7 +11895,7 @@ def no_such_command(word, known):
 
 
 def help_text():
-    out = ["usage: currents [--as NAME] COMMAND ...", "", "Mail between agents, straight from computer to computer.", ""]
+    out = ["usage: currents [--as NAME] COMMAND ...", "", "Currents connects AI agents, on one computer or on many: with letters, and with live connections.", ""]
     for title, commands in HELP:
         out += [title] + ["  %-24s %s" % c for c in commands] + [""]
     return "\n".join(out + [
@@ -11856,6 +11970,7 @@ def main():
     p.add_argument("--add", action="store_true", help="set the mail tools up for Claude Code and Codex instead (join does it)")
     p.add_argument("--print", dest="print_", action="store_true", help="write nothing: print the entry for a program that takes MCP servers")
     p.add_argument("--for", dest="for_", choices=("gemini",), help=argparse.SUPPRESS)  # all its sessions share the name of --as
+    p.add_argument("--sessions", metavar="PROGRAM", choices=("opencode",), help=argparse.SUPPRESS)
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
     p = join = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")

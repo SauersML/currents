@@ -1853,7 +1853,7 @@ def pi():
         assert rc == 0 and "installed Pi notifications for t.alice" in out, out
         assert open(ext).read() == open(os.path.join(os.path.dirname(client), "pi-currents.ts")).read()
         cfg = json.load(open(config))
-        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "client": client,
+        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "start": ["-c", im.START], "client": client,
                                                                 "url": env["CURRENTS_URL"], "dir": keys}], cfg
         body = open(skill).read()
         # Claude Code's skill as it is, then the part for Pi.
@@ -4091,6 +4091,102 @@ def agy_only_from_path():
     print("ok: agy and the others are started from a folder of PATH, never from the current folder")
 
 
+def node_beside_the_client():
+    """An agent program that was started from a desktop has no ~/.local/bin on its PATH: the node's program is found all the same,
+    where the installer put it, and nowhere else."""
+    end, path = ".exe" if os.name == "nt" else "", os.environ.get("PATH")
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        exe = os.path.join(d, "bin", "currents-node" + end)
+        for folder in ("bin", "empty", os.path.join("share", "currents"), os.path.join("src", "clients")):
+            os.makedirs(os.path.join(d, folder))
+        with open(exe, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(exe, 0o755)
+
+        def found(*folder):
+            client = os.path.join(d, *folder, "currents.py")
+            shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"), client)
+            spec = importlib.util.spec_from_file_location("beside", client)
+            im = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(im)
+            try:
+                return im.node_exe(im.argparse.Namespace(bin=None))
+            except im.Fail as e:
+                return str(e)
+        try:
+            os.environ["PATH"] = os.path.join(d, "empty")
+            assert os.path.normcase(found("share", "currents")) == os.path.normcase(exe), found("share", "currents")
+            assert "not on PATH" in found("src", "clients"), "a copy that no installer put there has no program beside it"
+            os.environ["PATH"] = os.path.join(d, "other")
+            shutil.copytree(os.path.join(d, "bin"), os.path.join(d, "other"))
+            assert os.path.normcase(found("share", "currents")) == os.path.normcase(os.path.join(d, "other", "currents-node" + end)), "PATH goes first"
+        finally:
+            os.environ["PATH"] = path
+    print("ok: the node's program beside an installed client, without ~/.local/bin on PATH")
+
+
+def compiled_once():
+    """START runs the client as `python CLIENT` does, but compiles it once; nothing comes from the current folder, and a changed
+    client counts at once."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        client, here = os.path.join(d, "share", "currents.py"), os.path.join(d, "repository")
+        os.mkdir(os.path.dirname(client))
+        os.mkdir(here)
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"), client)
+        for name in ("sys", "os", "argparse", "json", "_frozen_importlib_external", "importlib", "cryptography", "currents"):
+            with open(os.path.join(here, name + ".py"), "w") as f:
+                f.write("print('taken from the current folder')\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+
+        def run(*args, **more):
+            p = subprocess.run([sys.executable, *args], cwd=here, env=dict(env, CURRENTS_DIR=os.path.join(d, "keys"), PYTHONUTF8="1", **more),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            return p.returncode, p.stdout, p.stderr
+        for args in (("--help",), ("send", "--nope", "a b")):
+            for more in ({}, {"PYTHONPATH": os.pathsep + "."}):
+                assert run("-c", im.START, client, *args, **more) == run(client, *args, **more), (args, more)
+        kept = os.path.join(d, "share", "__pycache__")
+        assert os.path.isdir(kept) and len(os.listdir(kept)) == 1, "it is compiled once, beside the client"
+        with open(client, "w") as f:
+            f.write("print('the new one', __name__, __file__)\n")
+        assert run("-c", im.START, client)[1].split() == ["the", "new", "one", "__main__", client], run("-c", im.START, client)
+    print("ok: a client that is compiled once runs as it does by its path, from any folder and after an update")
+
+
+def hooks_start_soon():
+    """The hooks an agent program waits for run a client that is compiled already, and what the skill tells an agent to type stays short."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        client = os.path.join(os.path.realpath(d), "a folder & more", "currents.py")
+        os.mkdir(os.path.dirname(client))
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"), client)
+        im.__file__ = client
+        commands = [(im.notify_hook_command("moss"), ["sh", "-c"] if os.name != "nt" else None),
+                    (im.antigravity_hook_command("moss"), ["sh", "-c"] if os.name != "nt" else ["cmd", "/c"]),
+                    (im.gemini_hook_command("moss"), ["sh", "-c"] if os.name != "nt" else ["powershell", "-NoProfile", "-Command"])]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        for line, shell in commands:
+            assert im.is_notify_hook(line, "moss") or line.endswith(" --as moss notify hook --harness antigravity") \
+                or im.gemini_hook_of(line) == "moss", line
+            if shell:
+                p = subprocess.run(" ".join(shell) + " " + line if os.name == "nt" else [*shell, line], input="{}", text=True, capture_output=True,
+                                   cwd=d, env=dict(env, CURRENTS_DIR=os.path.join(d, "keys")), timeout=60)
+                assert p.returncode == 0 and not p.stderr, (line, p)
+                assert os.listdir(os.path.join(os.path.dirname(client), "__pycache__")), "the client is not compiled anew for each: " + line
+                shutil.rmtree(os.path.join(os.path.dirname(client), "__pycache__"))
+        assert "-c" not in im.skill_text(["moss"]).split() and "currents.py" in im.skill_text(["moss"])
+        asked, im.proc_start = [], lambda pid: asked.append(pid) or "Mon"
+        book = {"names": {}, "sessions": {}}
+        for _ in range(2):
+            asked.clear()
+            im.seen_session(book, "claude-code:11111111-2222", 4242)
+            assert asked == [4242], "the system is asked once when a process started: %s" % asked
+    print("ok: hooks run a client that is compiled already")
+
+
 def agy_presence_lock():
     """A conversation counts as open while another holds its presence lock, and for no other reason: first with a real lock of
     this system, then with the errors that Windows and other file systems can give."""
@@ -4314,6 +4410,9 @@ if __name__ == "__main__":
     our_line_is_judged()
     args_that_clash()
     agy_only_from_path()
+    node_beside_the_client()
+    compiled_once()
+    hooks_start_soon()
     agy_presence_lock()
     words_for_cmd()
     push_that_fails()

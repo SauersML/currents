@@ -46,7 +46,9 @@ Pick the name before your first letter. A session that picks none gets one made 
   session has now, and their first answer says which. Codex's old tools don't
   say which thread they are in and go on as `bob`. A session gets the new tools when it is next started or resumed.
 - **`join`, `start` and `setup` set up Antigravity, Gemini CLI and Pi** if they are there, under `bob.antigravity`, `bob.gemini` and
-  `bob.pi`. All sessions of Gemini CLI share theirs, and so do those of Pi. In Antigravity a second conversation gets a name of its own.
+  `bob.pi`. If one of these three is the only agent program there, it gets `bob` itself, so that a letter to `bob` finds
+  somebody. When you later add another program and run `currents setup`, it keeps that name, but leaves the letters to `bob` to a
+  session of the other program while that has the name. All sessions of Gemini CLI share theirs, and so do those of Pi. In Antigravity a second conversation gets a name of its own.
 
 Helpers (sub-agents) inside one session share its name, and new mail starts no turn in them, only in the session. One that needs its own mailbox uses the commands with `--as bob.helper1`.
 

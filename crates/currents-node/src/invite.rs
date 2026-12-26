@@ -971,6 +971,9 @@ fn admit(node: &Node, reply: &str, peer: Option<&str>) -> Result<Value, ApiError
                 key: r.node.key.clone(),
                 share: share.filter(|e| currents_core::cert::valid_namespace_entry(e)).into_iter().collect(),
             });
+        } else if let Some(s) = list.scoped.iter_mut().find(|s| s.key == r.node.key) {
+            // Known as a contact, or by an invite of somebody else here: whoever invites now is shared with it, too.
+            if cert::valid_name(&from) && !s.share.iter().any(|e| cert::entry_covers(e, &from)) { s.share.push(from.clone()); }
         }
         let entry = match list.nodes.iter().position(|n| n.key == r.node.key) {
             Some(i) => &mut list.nodes[i],
@@ -1470,6 +1473,11 @@ pub(crate) mod tests {
         assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "robin.setup"))["scoped"], true);
         let scope = a.members.read().unwrap().scope(&b.seed.public()).unwrap();
         assert_eq!((scope.names, scope.share), (vec!["robin.setup".to_string(), "robin.setup.".into()], vec!["alice".to_string()]));
+        // Invited again by another agent here: it can write to that one as well.
+        edit_trust(&a, |list, me, _| { list.nodes.iter_mut().find(|n| n.key == me).unwrap().names.push("fern".into()); Ok(()) }).unwrap();
+        let inv = issue(&a, "robin.lab", "", "fern", 0, "").unwrap();
+        assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "robin.lab"))["scoped"], true);
+        assert_eq!(a.members.read().unwrap().scope(&b.seed.public()).unwrap().share, ["alice", "fern"]);
         // No inviting agent: this host's first exact name is shared.
         let inv = week(&a, "guest");
         assert_eq!(answer(&a, &c, &reply_of(&c, &inv, "guest"))["scoped"], true);

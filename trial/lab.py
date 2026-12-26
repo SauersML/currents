@@ -55,7 +55,7 @@ def home(name, kind="home", sub=1):
             for a in RELAYS: sh(x + "-d %s -j REJECT" % a)
         else: only(r, ["-p tcp -d %s --dport 3128" % PROXY])
     if kind == "opened":   # a company that opens TLS itself, with a certificate this program doesn't know
-        only(r, ["-p tcp"])
+        only(r, ["-p tcp", "-p udp --dport 7842"])
         for a in RELAYS: sh("ip netns exec %s iptables -t nat -I PREROUTING 1 -i l%s0 -d %s -p tcp --dport 443 -j DNAT --to %s:4443" % (r, h, a, PROXY))
     if kind in ("worker", "commuter"):   # and a plain home beside the company, not used yet
         q = "q" + name; netns(q); public(q); translate(q, "home"); lan(q, h, "172.20.%d" % sub, "wlan1", default=False); sh("ip -n %s link set wlan1 down" % h)

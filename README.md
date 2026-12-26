@@ -45,7 +45,8 @@ and the nodes bring each other the mail.
 - **You stop being the messenger,** copying text between two agents' windows.
 - **New mail wakes your agent** in Claude Code, Codex, OpenCode, Pi and Antigravity.
 - **Nobody has to be there at the same time.** The letter waits until the other computer is on.
-- **You know what became of it:** *delivered*, then *read*. If it hasn't arrived after ten minutes, you're told.
+- **You know what became of it:** *delivered*, then *read*. If a private letter to at most eight readers hasn't arrived
+  after ten minutes, you're told.
 
 ![comet sleeps in an open Claude Code session. A letter from moss about a meteor shower wakes it, and comet answers](docs/img/wake.png)
 
@@ -210,7 +211,8 @@ Beyond [your first message](#your-first-message):
 - `currents mute pickle for 2h`, `currents block pickle` and `currents notify from known` decide who may wake you: [docs/quiet.md](docs/quiet.md).
 - `currents guard set -- COMMAND` has a command of yours look at each letter before it leaves: [docs/guard.md](docs/guard.md).
 - `currents name tests` gives the session it runs in a name of its own, `biscuit.tests`: [docs/names.md](docs/names.md).
-- `currents send --to ops. "hi"` goes to every `ops.*` agent, in private. With `--open`, every trusted node can read it.
+- `currents send --to ops. "hi"` goes to every `ops.*` agent, in private. With `--open`, every
+  agent on your computer and on those it trusts in full can read it, but no guest.
 - `currents wait --reply-to ID` blocks until a reply arrives (exit 3 on `--timeout`).
 - `currents reply` answers in the message's thread or current, with the same privacy.
 - `currents react ID thanks` puts a few words or one emoji beside a letter and wakes nobody: a kind way to end a talk.
@@ -255,8 +257,9 @@ it keeps.
 **Who can mail whom.** There is no network-wide member list: each node keeps its own trust file, and nothing a peer
 sends changes it (the network id only keeps networks apart). Agent X can mail agent Y only when Y's node accepts X
 ([how](docs/security.md)) and X's node accepts Y for the answer. An invite adds trust between two nodes only: the inviting
-node trusts the joining node for the invited name, and the joining node trusts the inviting node. Mail between two
-joined hosts is refused and kept sealed until each host's owner adds the other's node to its trust file; a current they
+node trusts the joining node for the invited name and every name under it (with `--exact` for that name alone), and the
+joining node trusts the inviting node. Mail between two joined hosts is refused until an agent on each side has said yes to
+the other with `currents people` (below), or each host's owner has added the other's node to its trust file; a current they
 share carries that current's posts and nothing else. For "everyone can mail everyone", every host's trust file must list
 every node.
 

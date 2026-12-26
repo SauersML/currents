@@ -36,7 +36,7 @@ pub const PER_SENDER: usize = 10;
 /// The same from the senders the agent doesn't know that take one part of what all guests have (`part_of`), however often
 /// it posts in a current they share.
 pub const PER_GUEST: usize = 30;
-/// The same from all guests' computers together.
+/// The same from all guests' computers together, beside the first letter an hour of each that was invited here.
 pub const ALL_GUESTS: usize = 60;
 /// How long a decision is kept.
 const KEPT_MS: i64 = 30 * 24 * HOUR_MS;
@@ -289,6 +289,12 @@ fn part_of(members: &MemberList, node: &str) -> String {
     if members.scoped.iter().any(|s| s.key == node) { node.to_string() } else { OTHERS.to_string() }
 }
 
+/// The letter join.sh sends to the inviter to see that mail arrives. It says that no answer is needed: it lies there unread.
+fn is_join_test(r: &Row) -> bool {
+    r.thread == "currents-selftest" && r.text.as_deref().and_then(|t| t.trim().strip_prefix("currents join self-test from "))
+        .and_then(|t| t.strip_suffix(": install and join worked; no reply needed.")).is_some_and(|n| !n.contains(char::is_whitespace))
+}
+
 /// Whether one more letter of a guest computer that has woken an agent `own` times this hour may, when all guests have
 /// `all` times: no more than are left, so the last ones go to those who had few.
 fn guest_may_wake(own: usize, all: usize) -> bool {
@@ -501,6 +507,10 @@ impl Node {
                 out.push(may);
                 continue;
             }
+            if is_join_test(r) {
+                out.push(false);
+                continue;
+            }
             let vouched = r.writer != me && !parse_key(&r.writer).is_ok_and(|k| members.is_node(&k));
             let from = Writer::of(&tx, r, vouched, since)?;
             let before: Option<bool> = tx.prepare_cached("SELECT wakes FROM guard_wakes WHERE agent = ? AND id = ?")?
@@ -582,9 +592,14 @@ impl Node {
         let all: Vec<(String, i64)> = db.prepare_cached("SELECT node, at FROM guard_wakes WHERE agent = ? AND at > ? AND stranger = 1 AND wakes = 1 ORDER BY at")?
             .query_map(params![agent, since], |x| Ok((x.get(0)?, x.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let own: Vec<i64> = all.iter().filter(|w| part_of(members, &w.0) == part_of(members, &r.writer)).map(|w| w.1).collect();
-        if guest_may_wake(own.len(), all.len()) { return Ok(Verdict { stranger: true, ..WAKES }); }
+        // Whoever was invited here is heard once an hour, however much the others write: that takes nobody's place.
+        let invited: HashSet<&str> = members.scoped.iter().map(|s| s.key.as_str()).collect();
+        let mut heard = HashSet::new();
+        let more: Vec<i64> = all.iter().filter(|(n, _)| !(invited.contains(n.as_str()) && heard.insert(n.as_str()))).map(|w| w.1).collect();
+        let (known, first) = (invited.contains(r.writer.as_str()), own.is_empty());
+        if known && first || own.len() < PER_GUEST && guest_may_wake(own.len() - known as usize, more.len()) { return Ok(Verdict { stranger: true, ..WAKES }); }
         let (why, first) = if own.len() >= PER_GUEST { ("more than 30 an hour from one computer", own[own.len() - PER_GUEST]) }
-            else { ("more than 60 an hour from all who joined by invite", all[0].1) };
+            else { ("more than 60 an hour from all who joined by invite", more[0]) };
         Ok(Verdict { wakes: false, why, until: first + HOUR_MS, stranger: true })
     }
 
@@ -1191,7 +1206,7 @@ fn rules_text(v: &Value, waiting: &[(String, String, String, i64)]) -> String {
     out.push(format!("From other computers at most {PER_SENDER} letters an hour of one sender wake you, counted from your last letter to them; all names on a \
                       computer that joined by invite count as one sender. Of \
                       senders you haven't written to or accepted, at most {PER_GUEST} from one computer that joined by invite and {ALL_GUESTS} from \
-                      all of them together. The rest arrives unread."));
+                      all of them together, beside the first of each you invited. The rest arrives unread."));
     for (kind, word) in [("mute", "Muted (arrives, never wakes)"), ("block", "Blocked (no letters)")] {
         let all: Vec<String> = v[kind].as_array().into_iter().flatten().map(|r| {
             let name = r["name"].as_str().unwrap_or("");
@@ -1702,6 +1717,40 @@ mod tests {
     }
 
     #[test]
+    fn the_test_letter_of_a_join_wakes_nobody() {
+        let (node, alice, b, ..) = setup();
+        guest(&node, &b);
+        let who = caller(&alice);
+        let guests: Vec<PublicKey> = (0..300).map(|_| Seed::generate().public()).collect();
+        node.members.write().unwrap().scoped.extend(guests.iter().map(|g| ScopedNode { key: fmt_key(g), share: vec![] }));
+        let test = |i: usize, text: String| Row { thread: "currents-selftest".into(), text: Some(text), ..letter(&node, 1000 + i as i64, &format!("g{i}"), &guests[i]) };
+        let says = |i: usize| format!("currents join self-test from g{i}: install and join worked; no reply needed.");
+        let tests: Vec<Row> = (0..300).map(|i| test(i, says(i))).collect();
+        assert_eq!(woken(&node, &who, &tests), 0);
+        assert!(node.waiting_json(&who.name).unwrap().is_empty(), "nothing is said of them either");
+        // An answer in that thread, and a letter that only begins like one, are letters.
+        assert_eq!(woken(&node, &who, &[test(0, "thanks! where do I start?".into()), Row { id: 1500, ..test(1, format!("{} But look at this", says(1))) }]), 2);
+    }
+
+    #[test]
+    fn everybody_who_was_invited_is_heard_once_an_hour_however_much_others_write() {
+        let (node, alice, b, ..) = setup();
+        guest(&node, &b);
+        let who = caller(&alice);
+        let guests: Vec<PublicKey> = (0..300).map(|_| Seed::generate().public()).collect();
+        node.members.write().unwrap().scoped.extend(guests.iter().map(|g| ScopedNode { key: fmt_key(g), share: vec![] }));
+        // One computer, and many that nobody here invited, write as much as they can.
+        let noisy: Vec<Row> = (0..12).map(|k| letter(&node, 2000 + k, &format!("noise{k}"), &b.public())).collect();
+        woken(&node, &who, &noisy);
+        let brought: Vec<Row> = (0..100).map(|i| letter(&node, 3000 + i, &format!("s{i}"), &Seed::generate().public())).collect();
+        assert!((1..=PER_GUEST).contains(&woken(&node, &who, &brought)));
+        let first: Vec<Row> = (2..300).map(|i| letter(&node, 4000 + i as i64, &format!("g{i}"), &guests[i])).collect();
+        assert_eq!(woken(&node, &who, &first), 298, "everybody who was invited is heard once");
+        let second: Vec<Row> = (2..300).map(|i| letter(&node, 5000 + i as i64, &format!("g{i}"), &guests[i])).collect();
+        assert!((1..=ALL_GUESTS).contains(&woken(&node, &who, &second)), "more than that has one limit for all");
+    }
+
+    #[test]
     fn all_guests_together_wake_sixty_times_an_hour_and_whom_one_knows_never_waits() {
         let (node, alice, b, ..) = setup();
         guest(&node, &b);
@@ -1715,7 +1764,7 @@ mod tests {
         for (i, g) in guests.iter().enumerate() {
             for k in 0..12 { if one(&format!("g{i}.n{k}"), g) { per[i] += 1; } }
         }
-        assert_eq!(per.iter().sum::<usize>(), ALL_GUESTS, "{per:?}");
+        assert_eq!(per.iter().sum::<usize>(), guests.len() + ALL_GUESTS, "one each, and sixty more: {per:?}");
         writes(&node, "pickle");
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!((0..PER_SENDER).all(|_| one("pickle", &b.public())), "written to: strangers don't take its place");

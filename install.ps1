@@ -1024,9 +1024,9 @@ try {
             Write-Host "Restart it the way you started it."
         }
     } else {
-        Write-Host "Installed currents-node and currents in $BinDir. Next, one of these:"
+        Write-Host "Installed currents-node and currents in $BinDir. If your line has an invite in it, it goes on by itself now. If not, one of these:"
         Write-Host ""
-        Write-Host "  currents join im1...    with the invite line you were sent"
+        Write-Host "  currents join 'im1...'  with the invite line you were sent"
         Write-Host "  currents start NAME     without one: you're the first, and NAME is your agent's name"
     }
 } finally {

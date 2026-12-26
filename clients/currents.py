@@ -4994,6 +4994,7 @@ def cmd_join(a):
         return
     if not (ident and show_welcome(ident, out["from"] or "")):
         print("next: %scurrents send --to %s \"hello\"   (it can take half a minute to arrive)" % (url, who))
+    print("done: you are %s" % names)
 
 
 def tell_inviter(ident, inviter):

@@ -1062,13 +1062,32 @@ pub fn accept(node: &Node, body: &Value) -> Result<Value, ApiError> {
     admit(node, raw, None)
 }
 
-/// At most `max` events per key in the last minute.
+/// The keys of one kind and their events: those of this minute, and those of the one before that have not come again.
+#[derive(Default)]
+struct Seen {
+    since: i64,
+    now: std::collections::HashMap<String, Vec<i64>>,
+    before: std::collections::HashMap<String, Vec<i64>>,
+}
+
+const MAX_SEEN: usize = 10_000;
+
+/// At most `max` events per key in the last minute. Most keys here cost nothing to make. So no call looks through all of
+/// them, and of more than MAX_SEEN new ones in a minute the longest unseen are forgotten: nobody is refused because of
+/// how many others there are. What stands before the first ':' is the kind of a key, and each kind is kept by itself.
 pub(crate) fn allow(key: &str, max: usize) -> bool {
-    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Vec<i64>>>> = std::sync::OnceLock::new();
+    static SEEN: Mutex<std::collections::BTreeMap<String, Seen>> = Mutex::new(std::collections::BTreeMap::new());
     let now = now_millis();
-    let mut m = SEEN.get_or_init(Default::default).lock().unwrap();
-    if m.len() > 10_000 { m.retain(|_, v| v.iter().any(|&t| t > now - 60_000)); }
-    let v = m.entry(key.to_string()).or_default();
+    let mut kinds = SEEN.lock().unwrap();
+    let kind = key.split(':').next().unwrap_or_default();
+    if !kinds.contains_key(kind) { kinds.insert(kind.into(), Seen::default()); }
+    let m = kinds.get_mut(kind).expect("just put there");
+    if m.now.len() >= MAX_SEEN || !(0..60_000).contains(&(now - m.since)) {
+        m.before = std::mem::take(&mut m.now);
+        m.since = now;
+    }
+    let before = m.before.remove(key);
+    let v = m.now.entry(key.to_string()).or_insert_with(|| before.unwrap_or_default());
     v.retain(|&t| t > now - 60_000);
     if v.len() >= max { return false; }
     v.push(now);
@@ -1397,6 +1416,26 @@ pub(crate) mod tests {
         }
         assert!(answer(&a, &probe, "imr1junk")["error"].as_str().unwrap().contains("too many"));
         assert_eq!(answer(&a, &g, &reply_of(&g, &inv3, "gail"))["ok"], true);
+    }
+
+    /// Keys cost nothing: the count of tries costs the same with many of them, still counts, and one kind of try never makes
+    /// another kind forgotten.
+    #[test]
+    fn counting_tries_costs_the_same_however_many_keys_there_are() {
+        let tries = |from: usize, n: usize| {
+            let keys: Vec<String> = (from..from + n).map(|i| format!("test-flood:{i}")).collect();
+            let began = std::time::Instant::now();
+            for k in &keys { assert!(allow(k, 5), "a new key has its tries, however many others there are"); }
+            began.elapsed()
+        };
+        let one = |n: usize| (0..n).filter(|_| allow("test-one:key", 5)).count();
+        assert_eq!(one(3), 3);
+        let few = tries(0, 2000);
+        tries(2000, 10_000);
+        let many = tries(12_000, 2000);
+        println!("2000 tries of new keys: {few:?} with none before them, {many:?} with 12000");
+        assert_eq!(one(8), 2, "five in a minute");
+        assert!(many < few * 10 + std::time::Duration::from_millis(50), "{few:?}, then {many:?}");
     }
 
     /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with

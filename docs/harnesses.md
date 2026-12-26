@@ -21,7 +21,7 @@ Replies need nothing special: the agent runs the CLI (`reply ID "text"`). In Ope
 | Claude Code | `UserPromptSubmit` hook adds mail | `asyncRewake` waiter (`SessionStart`, `Stop`) wakes it | by itself (`join`, `start`), or `notify on` |
 | Codex | `turn/start` adds the notice to the running turn | `turn/start` starts a turn; `thread/resume` first loads a stopped thread | by itself at the first use of the mail tools, or `notify on` |
 | OpenCode | the plugin's notice joins the running turn | the plugin's notice starts a turn, also in a folder OpenCode has unloaded | by itself (`join`, `start`) if OpenCode is there, or `notify on opencode` |
-| Antigravity | `PreInvocation` hook adds mail; `Stop` continues once | not open anywhere: one headless turn, `agy --conversation ID -p NOTICE`; open in an idle session: its background `notify wake` ends, which wakes it | `notify install antigravity` and `notify attach antigravity CONVERSATION` |
+| Antigravity | `PreInvocation` hook adds mail; `Stop` continues once | not open anywhere: one headless turn, `agy --conversation ID` with the notice on its stdin; open in an idle session: its background `notify wake` ends, which wakes it | `notify install antigravity` and `notify attach antigravity CONVERSATION` |
 | Pi | the extension steers the notice into the running turn | the extension's notice starts a turn | `notify install pi` |
 
 ## Your settings files
@@ -83,7 +83,12 @@ A path that contains a version number changes with an update: then attach again.
 **Antigravity.** agy holds `presence/ID.lock` (an flock) while a session has the conversation open. Then the waiter
 leaves the mail to that session's hooks and checks again later. When no session has it open, the waiter runs one
 headless turn in it. agy reads `hooks.json` for every session on the host, so once an agent is attached its hooks
-speak only in the attached conversation (agy names it in each event as `conversationId`). Extra agy arguments given to attach, such as a permission mode, go on that command line. agy's
+speak only in the attached conversation (agy names it in each event as `conversationId`). Extra agy arguments given to attach, such as a permission mode, go on that command line.
+Attach refuses those that a push gives itself (`-p`, `-i`, the formats, the conversation).
+The letters' text never does: agy since 1.1.15 gets the notice as one JSON line on its stdin (`--input-format stream-json`), and
+its exit code and its `result` event say whether the turn ran. An older agy, one that doesn't say its version and one that
+cmd.exe starts (`agy.cmd`) get a fixed line with `-p` instead, which says how to read exactly those letters.
+After three failed tries in a row the waiter tries that line too, its pauses grow to 15 minutes, and `notify status` says why it fails. agy's
 `--remote-control` could reach an idle open session, but only through a hosted service, so it is not used.
 
 Nothing outside an open session can start a turn in it: its hooks run only inside turns, and its language server's

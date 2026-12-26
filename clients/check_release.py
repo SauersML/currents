@@ -1,6 +1,6 @@
 """Was this release really built by the repository's own build.yml, from the release's tag?
 
-    python check_release.py --repo OWNER/NAME [--tag TAG] DIR FILE...
+    python -I check_release.py --repo OWNER/NAME [--tag TAG] DIR FILE...
 
 DIR holds the release's files and release.sigstore.json, the signature that build.yml publishes with them (a Sigstore
 bundle of GitHub's build attestation). Prints one line: who built it, or why not. Exit code 0 only if every FILE is right.

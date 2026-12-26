@@ -712,8 +712,9 @@ impl State {
 
 /// The objects of one log. An event body can arrive with different signatures (hedged hybrid signatures differ, a
 /// rotation gains its R signature on another host): a copy keeps only signatures that verify (P once the event it
-/// follows is here), and is kept when it adds one. A role's signature counts if any copy carries it, so the answer
-/// does not depend on arrival order, and nobody without a key can add or push out a signature.
+/// follows is here), and is kept when it adds one for a role that had none. A role's signature counts if any copy carries
+/// it, so the answer does not depend on arrival order, and nobody without a key can add or push out a signature. Whoever
+/// has a hybrid key can sign the same event any number of times: that adds nothing.
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     pub events: BTreeMap<Digest, Vec<Event>>,
@@ -733,6 +734,12 @@ fn valid_sigs(e: &Event, prior: Option<&KeySpec>) -> Vec<(u8, Vec<u8>)> {
     }).cloned().collect()
 }
 
+/// Whether `a` has a signature for each role that `b` has one for. All were verified, but P only if `prior_known`: until
+/// then only the same bytes are the same signature.
+fn has_all(a: &Event, b: &Event, prior_known: bool) -> bool {
+    b.sigs.iter().all(|(role, sig)| a.sigs.iter().any(|(r, s)| r == role && (s == sig || *role != ROLE_PRIOR || prior_known)))
+}
+
 impl Log {
     /// Adds an object; true when it was new here.
     pub fn add(&mut self, o: Object) -> bool {
@@ -742,18 +749,18 @@ impl Log {
                 e.sigs = valid_sigs(&e, prior.as_ref());
                 let d = e.digest();
                 let key = e.key().clone();
-                if e.sigs.is_empty() || self.events.get(&d).is_some_and(|c| c.iter().any(|c| e.sigs.iter().all(|s| c.sigs.contains(s)))) {
+                if e.sigs.is_empty() || self.events.get(&d).is_some_and(|c| c.iter().any(|c| has_all(c, &e, prior.is_some()))) {
                     return false;
                 }
                 let copies = self.events.entry(d).or_default();
-                copies.retain(|k| !k.sigs.iter().all(|s| e.sigs.contains(s)));
+                copies.retain(|k| !has_all(&e, k, prior.is_some()));
                 copies.push(e);
                 // Its followers' P signatures can be checked now.
                 for copies in self.events.values_mut().filter(|c| c[0].prev == d) {
                     let checked: Vec<Event> = copies.drain(..).map(|mut c| { c.sigs = valid_sigs(&c, Some(&key)); c }).collect();
                     for c in checked {
-                        if !c.sigs.is_empty() && !copies.iter().any(|k: &Event| c.sigs.iter().all(|s| k.sigs.contains(s))) {
-                            copies.retain(|k| !k.sigs.iter().all(|s| c.sigs.contains(s)));
+                        if !c.sigs.is_empty() && !copies.iter().any(|k: &Event| has_all(k, &c, true)) {
+                            copies.retain(|k| !has_all(&c, k, true));
                             copies.push(c);
                         }
                     }

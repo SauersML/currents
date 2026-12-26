@@ -117,11 +117,19 @@ function parseBridgeEvent(line: string): BridgeEvent | undefined {
 	}
 }
 
+/** One session's bridge: what Pi's events mean to it, and its end. */
+interface Bridge {
+	shown(batch: string | undefined): void;
+	settled(aborted: boolean): void;
+	turn(): void;
+	stop(): Promise<void>;
+}
+
 /**
  * Run the mailbox's `notify bridge` for one TUI session and put each notice into it, restarting the bridge after an
- * unexpected exit. Returns a stop function that ends the bridge, which then puts back any notice Pi has not taken.
+ * unexpected exit. Its `stop` ends the bridge, which then puts back any notice Pi has not taken.
  */
-function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, preview: boolean): () => Promise<void> {
+function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, preview: boolean): Bridge {
 	let child: ChildProcessWithoutNullStreams | undefined;
 	let restart: ReturnType<typeof setTimeout> | undefined;
 	let stopped = false;
@@ -136,9 +144,9 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 		handed = undefined;
 	};
 	// A busy Pi only queues the notice, so ack once it is in the session.
-	pi.on("message_end", ({ message }) => {
-		if (message.role === "custom" && (message.details as { batch?: string } | undefined)?.batch === handed?.details.batch) settle("ack");
-	});
+	const shown = (batch: string | undefined) => {
+		if (batch === handed?.details.batch) settle("ack");
+	};
 	// Without starting a turn. Pi sends extensions no message_end for that, so ack at once.
 	const putIn = (notice: Notice) => {
 		try {
@@ -149,13 +157,13 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 		}
 	};
 	// Escape clears Pi's queue. Quitting ends a run the same way, so only note it here: then the mail is for the next session.
-	pi.on("agent_settled", ({ aborted }) => {
+	const settled = (aborted: boolean) => {
 		if (handed && aborted) resting = true;
-	});
-	pi.on("before_agent_start", () => {
+	};
+	const turn = () => {
 		if (handed && resting) putIn(handed);
 		resting = false;
-	});
+	};
 	// Idle without the notice and no Escape: the user took the queue back to edit it, or no turn could start. Try again.
 	const unshown = setInterval(() => {
 		if (!handed || !ctx.isIdle()) return;
@@ -239,7 +247,7 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 
 	// Closing stdin ends the bridge within about a second (mail Pi has not taken goes back). One that does not end gets
 	// SIGTERM after 2 s and SIGKILL 2 s later; the stop does not wait past that, so Pi's shutdown never hangs on it.
-	return async () => {
+	const stop = async () => {
 		stopped = true;
 		clearInterval(unshown);
 		if (restart) clearTimeout(restart);
@@ -259,6 +267,7 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 			proc.stdin.end();
 		});
 	};
+	return { shown, settled, turn, stop };
 }
 
 /** The mailbox's tools. Text goes on stdin; `currents_send` names the sender in its description (codemode shows it). */
@@ -342,10 +351,22 @@ function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
 export default function currentsExtension(pi: ExtensionAPI): void {
 	const config = readConfig();
 	const mailbox = selectMailbox(config.identities);
-	let stopBridge: (() => Promise<void>) | undefined;
+	let bridge: Bridge | undefined; // the running session's
+	const stopBridge = async () => {
+		const last = bridge;
+		bridge = undefined; // from here on Pi's events are not for it
+		await last?.stop();
+	};
 
 	// Several names and no CURRENTS_AS: the session would act for all of them, so it serves none.
 	if (mailbox) registerTools(pi, mailbox);
+
+	// Once, not for each session: Pi can't take a listener off.
+	pi.on("message_end", ({ message }) => {
+		if (message.role === "custom") bridge?.shown((message.details as { batch?: string } | undefined)?.batch);
+	});
+	pi.on("agent_settled", ({ aborted }) => bridge?.settled(aborted));
+	pi.on("before_agent_start", () => bridge?.turn());
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
@@ -354,14 +375,13 @@ export default function currentsExtension(pi: ExtensionAPI): void {
 			return;
 		}
 		// A session_start without a shutdown before it must not leave the earlier bridge running unowned.
-		await stopBridge?.();
-		stopBridge = runBridge(pi, ctx, mailbox, config.preview);
+		await stopBridge();
+		bridge = runBridge(pi, ctx, mailbox, config.preview);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		// End the bridge before Pi replaces or leaves this session, so a newer or standby session can take over.
-		await stopBridge?.();
-		stopBridge = undefined;
+		await stopBridge();
 		ctx.ui.setStatus("currents", undefined);
 	});
 }

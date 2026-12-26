@@ -312,7 +312,7 @@ impl Between {
     fn joined(&mut self) {
         let params = json!({ "protocolVersion": self.protocol, "clientInfo": { "name": "currents", "version": VERSION },
                              "capabilities": { "experimental": { "mcpl": { "version": "0.5", "pushEvents": true, "featureSets": true } } } });
-        self.status = 0;
+        (self.status, self.why) = (0, format!("{}'s server has not answered yet", self.from));
         self.greet("initialize", params, false);
     }
 
@@ -356,9 +356,8 @@ impl Between {
     fn late(&mut self) {
         let now = Instant::now();
         self.tell_changed();
-        if matches!(&self.session, Session::Greeting(_, by, _) if *by < now) {
-            self.ready(); // an older server may leave the grant unanswered
-        }
+        // An older server may leave the grant unanswered. The greeting itself is waited for: a server may take long to start.
+        if matches!(&self.session, Session::Greeting(_, by, true) if *by < now) { self.ready(); }
         let (late, still) = std::mem::take(&mut self.waiting).into_iter().partition(|(_, by)| *by < now);
         self.waiting = still;
         for (msg, _) in late {
@@ -778,6 +777,32 @@ mod tests {
         b.joined();
         b.from_server(&json!({ "id": b.to_server[0]["id"], "result": { "capabilities": { "tools": {} } } }));
         assert_eq!(b.to_host[3]["method"], "notifications/tools/list_changed");
+    }
+
+    /// A server that takes long to start is asked nothing before it has answered the greeting, and then goes on as any other.
+    #[test]
+    fn a_server_that_has_not_greeted_yet_is_asked_nothing() {
+        let mut b = Between::new("alice/tools");
+        b.from_host(&json!({ "id": 0, "method": "initialize", "params": {} }));
+        b.joined();
+        let hello = b.to_server.remove(0)["id"].clone();
+        let Session::Greeting(_, by, _) = &mut b.session else { panic!() };
+        *by = Instant::now() - Duration::from_secs(1);
+        b.from_host(&json!({ "id": 1, "method": "tools/list" }));
+        b.late();
+        b.from_host(&json!({ "id": 2, "method": "tools/call", "params": { "name": "look" } }));
+        assert!(b.to_server.is_empty(), "{}", said(&b.to_server));
+        let last = b.to_host.last().unwrap();
+        assert!(last["result"]["isError"] == true && last["result"]["content"][0]["text"].as_str().unwrap().contains("has not answered yet"), "{last}");
+        b.from_server(&json!({ "id": hello, "result": { "capabilities": { "tools": {} } } }));
+        assert_eq!(b.to_server[0]["method"], "notifications/initialized");
+        assert_eq!(b.to_server[1]["method"], "tools/list", "what waited goes on");
+        // The grant is this node's own question: an older server may leave it unanswered.
+        b.greet("featureSets/update", json!({}), true);
+        let Session::Greeting(_, by, _) = &mut b.session else { panic!() };
+        *by = Instant::now() - Duration::from_secs(1);
+        b.late();
+        assert!(matches!(b.session, Session::Ready));
     }
 
     #[test]

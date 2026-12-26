@@ -25,8 +25,9 @@ use currents_core::cert::{self, entry_covers, valid_name};
 use currents_core::current::{creator_of, Kind, Meta};
 use currents_core::envelope::Opened;
 use currents_core::keys::{fmt_key, PublicKey};
+use currents_core::members::Scope;
 use currents_core::people::{current_of, digest, home_of, list_id, plain, valid_addrs, valid_list, new_mark, Card, Entry, Head, In, Left, Pass, MAX_LISTED, MAX_WORDS};
-use currents_core::{b64u, now_millis, ts_from_millis, Agent, MemberList, NodeEntry, ScopedNode};
+use currents_core::{b64u, now_millis, ts_from_millis, Agent, Envelope, MemberList, NodeEntry, ScopedNode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -125,10 +126,140 @@ pub fn init(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS people_woke (me TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS people_asked (node TEXT NOT NULL, them TEXT NOT NULL, me TEXT NOT NULL, how TEXT NOT NULL, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS people_nodes (node TEXT PRIMARY KEY);
+        -- What a contact put on the entry of a computer that is here by an invite: a name of theirs (what: name), or an agent
+        -- here it may write to (what: share). It counts between those two alone, and goes with the last contact it is for.
+        CREATE TABLE IF NOT EXISTS people_added (node TEXT NOT NULL, what TEXT NOT NULL, entry TEXT NOT NULL,
+            PRIMARY KEY (node, what, entry)) WITHOUT ROWID;
         -- Whom at which computer an agent here has turned away, how (end, no, block) and when. While one is left, a card with
         -- open lets nobody from there in. The agent's own yes to that name, or its ask, takes that one out.
         CREATE TABLE IF NOT EXISTS people_ended (me TEXT NOT NULL, node TEXT NOT NULL, them TEXT NOT NULL, how TEXT NOT NULL, at INTEGER NOT NULL,
             PRIMARY KEY (me, node, them)) WITHOUT ROWID;")?;
+    note_added_before(db)
+}
+
+/// Stores from before `people_added`, once: what contacts, those that have ended too, put on the entries of computers invited
+/// here. The invites say which names and which agent were theirs. Of a computer whose own invite was used here, nothing says
+/// that, and nothing is noted.
+fn note_added_before(db: &Connection) -> Result<()> {
+    if db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? == 0 { return Ok(()); }
+    let contacts: Vec<(String, String, String)> = db.prepare("SELECT node, them, me FROM (SELECT node, them, me FROM people_contacts
+            UNION SELECT node, them, me FROM people_ended WHERE how = 'end') WHERE node NOT IN (SELECT node FROM people_nodes)")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (node, them, mine) in contacts {
+        let invites: Vec<(String, String)> = db.prepare("SELECT name, from_ FROM join_invites WHERE spent_by = ?")?
+            .query_map([&node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        if invites.is_empty() { continue; }
+        if !invites.iter().flat_map(|i| i.0.split(',')).any(|n| norm(n) == them) { note_added(db, &node, "name", &them)?; }
+        if !invites.iter().any(|i| i.1.is_empty() || norm(&i.1) == mine) { note_added(db, &node, "share", &mine)?; }
+    }
+    Ok(())
+}
+
+fn note_added(db: &Connection, node: &str, what: &str, entry: &str) -> Result<()> {
+    db.execute("INSERT OR IGNORE INTO people_added (node, what, entry) VALUES (?, ?, ?)", [node, what, entry])?;
+    Ok(())
+}
+
+/// The names, or with `what` share the agents here, that contacts put on the entry of the computer `node`.
+pub(crate) fn added(db: &Connection, node: &str, what: &str) -> Result<HashSet<String>> {
+    let mut st = db.prepare_cached("SELECT entry FROM people_added WHERE node = ? AND what = ?")?;
+    let rows = st.query_map([node, what], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Whether `them` at the computer `node`, which is here by an invite, is let in only by a contact.
+fn by_contact(db: &Connection, list: &MemberList, node: &str, them: &str) -> Result<bool> {
+    let added = added(db, node, "name")?;
+    let Some(n) = list.nodes.iter().find(|n| n.key == node).filter(|n| !added.is_empty() && n.covers(them)) else { return Ok(false) };
+    Ok(!n.names.iter().any(|e| entry_covers(e, them) && !added.contains(&norm(e))))
+}
+
+/// The agents here that have ended their contact with `them` at the computer `node`, and not agreed to one since.
+fn ended_by(db: &Connection, node: &str, them: &str) -> Result<HashSet<String>> {
+    let mut st = db.prepare_cached("SELECT me FROM people_ended WHERE node = ? AND them = ? AND how = 'end'")?;
+    let rows = st.query_map([node, &norm(them)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// What the guest `scope`, the computer `node`, may do in a letter from `from`: what a contact added counts for its two agents.
+pub(crate) fn narrow(node: &Node, key: &str, from: &str, scope: &mut Scope) -> Result<()> {
+    let list = node.members.read().unwrap().clone();
+    let db = node.store.read();
+    let (names, share) = (added(&db, key, "name")?, added(&db, key, "share")?);
+    let alone = db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])?;
+    if !alone && names.is_empty() && share.is_empty() { return Ok(()); }
+    let mine: Vec<String> = db.prepare_cached("SELECT me FROM people_contacts WHERE node = ? AND them = ?")?
+        .query_map([key, &norm(from)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    if alone || by_contact(&db, &list, key, from)? {
+        *scope = Scope { names: vec![from.into()], share: mine };
+    } else {
+        scope.names.retain(|n| !names.contains(&norm(n)));
+        scope.share.retain(|a| !share.contains(&norm(a)));
+        scope.share.extend(mine);
+    }
+    Ok(())
+}
+
+/// Whether `local` here and `remote` at the computer `peer` may give each other their keys and letters in a file: as in a sync, and
+/// what a contact added counts for its two agents alone. Not once `local` has ended it.
+pub(crate) fn may_exchange(node: &Node, peer: &PublicKey, local: &str, remote: &str) -> Result<bool> {
+    let key = fmt_key(peer);
+    if ended_by(&node.store.read(), &key, remote)?.iter().any(|m| under(local, m)) { return Ok(false); }
+    let scope = node.members.read().unwrap().scope(peer);
+    if scope.is_none() && !known_by_contact(node, &key, remote)? { return Ok(true); }
+    let mut scope = scope.unwrap_or(Scope { names: vec![], share: vec![] });
+    narrow(node, &key, remote, &mut scope)?;
+    Ok(scope.may_know(local))
+}
+
+/// Whom of those at the computer KEY agents here have agreed to write to.
+pub(crate) fn agreed(db: &Connection, key: &str) -> Result<Vec<String>> {
+    let mut st = db.prepare_cached("SELECT DISTINCT them FROM people_contacts WHERE node = ?")?;
+    let rows = st.query_map([key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// The computers with a name that a contact added, and since when (ms) it counts between the two alone also in events of currents:
+/// currents from before that go on as they were.
+pub(crate) fn contacts_since(node: &Node) -> Result<(HashSet<String>, i64)> {
+    let db = node.store.read();
+    let nodes = db.prepare_cached("SELECT node FROM people_added UNION SELECT node FROM people_nodes")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let since: Option<String> = db.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get(0)).optional()?;
+    Ok((nodes, since.and_then(|v| v.parse().ok()).unwrap_or(0)))
+}
+
+/// Whether the name `from` at the computer KEY is there by a contact alone.
+pub(crate) fn known_by_contact(node: &Node, key: &str, from: &str) -> Result<bool> {
+    let list = node.members.read().unwrap().clone();
+    let db = node.store.read();
+    Ok(db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])? || by_contact(&db, &list, key, from)?)
+}
+
+/// The computer `node` is here by an invite now, for `names`, and may write to `share`. That is wider than a contact, which no
+/// longer limits it; what only contacts gave it beside that stays between the two who agreed.
+pub(crate) fn invited(db: &Connection, list: &mut MemberList, node: &str, names: &[String], share: &[String]) -> Result<()> {
+    let has = |by: &[String], e: &str| by.iter().any(|b| norm(b) == norm(e) || entry_covers(b, e));
+    let was = db.execute("DELETE FROM people_nodes WHERE node = ?", [node])? > 0;
+    if was {
+        if let Some(s) = list.scoped.iter_mut().find(|s| s.key == node) {
+            for a in share { if !has(&s.share, a) { s.share.push(a.clone()); } }
+        }
+        let contacts: Vec<(String, String)> = db.prepare("SELECT them, me FROM people_contacts WHERE node = ?")?
+            .query_map([node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (them, mine) in contacts {
+            note_added(db, node, "name", &them)?;
+            note_added(db, node, "share", &mine)?;
+        }
+    }
+    let entry = list.nodes.iter().find(|n| n.key == node).map(|n| n.names.clone()).unwrap_or_default();
+    let shared = list.scoped.iter().find(|s| s.key == node).map(|s| s.share.clone()).unwrap_or_default();
+    for (what, given, there) in [("name", names, entry), ("share", share, shared)] {
+        for e in added(db, node, what)? {
+            if has(given, &e) || !there.iter().any(|x| norm(x) == e) {
+                db.execute("DELETE FROM people_added WHERE node = ? AND what = ? AND entry = ?", [node, what, &e])?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -759,9 +890,16 @@ fn add_contact(node: &Node, c: &Contact) -> Result<(), ApiError> {
                 db.execute("INSERT OR IGNORE INTO people_nodes (node) VALUES (?)", [c.node]).map_err(anyhow::Error::from)?;
             }
             Some(i) => {
-                if !list.nodes[i].covers(&them) { list.nodes[i].names.push(them.clone()); }
+                let ours = db.prepare("SELECT 1 FROM people_nodes WHERE node = ?").and_then(|mut s| s.exists([c.node])).map_err(anyhow::Error::from)?;
+                if !list.nodes[i].covers(&them) {
+                    list.nodes[i].names.push(them.clone());
+                    if !ours { note_added(db, c.node, "name", &them)?; }
+                }
                 if let Some(s) = list.scoped.iter_mut().find(|s| s.key == c.node) {
-                    if !s.share.iter().any(|e| entry_covers(e, &mine)) { s.share.push(mine.clone()); }
+                    if !s.share.iter().any(|e| entry_covers(e, &mine)) {
+                        s.share.push(mine.clone());
+                        if !ours { note_added(db, c.node, "share", &mine)?; }
+                    }
                 }
             }
         }
@@ -774,7 +912,8 @@ fn add_contact(node: &Node, c: &Contact) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Ends contacts (node, them, me). A node that came only through this module leaves the trust file with its last one.
+/// Ends contacts (node, them, me). A node that came only through this module leaves the trust file with its last one; one that
+/// was invited keeps what the invite gave it.
 fn drop_contacts(node: &Node, which: &[(String, String, String)]) -> Result<(), ApiError> {
     if which.is_empty() { return Ok(()); }
     edit_trust(node, |list, _, db| {
@@ -783,12 +922,23 @@ fn drop_contacts(node: &Node, which: &[(String, String, String)]) -> Result<(), 
             db.execute("DELETE FROM people_contacts WHERE node = ? AND them = ? AND me = ?", [n, them, mine]).map_err(sql)?;
         }
         for n in which.iter().map(|w| &w.0).collect::<HashSet<_>>() {
-            if !db.prepare("SELECT 1 FROM people_nodes WHERE node = ?").and_then(|mut s| s.exists([n])).map_err(sql)? { continue; }
+            let ours = db.prepare("SELECT 1 FROM people_nodes WHERE node = ?").and_then(|mut s| s.exists([n])).map_err(sql)?;
             let left = {
                 let mut st = db.prepare("SELECT them, me FROM people_contacts WHERE node = ?").map_err(sql)?;
                 let rows = st.query_map([n], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(sql)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
             };
+            if !ours {
+                let over = |what: &str, still: HashSet<&String>| -> Result<HashSet<String>> {
+                    let gone: HashSet<String> = added(db, n, what)?.into_iter().filter(|e| !still.contains(e)).collect();
+                    for e in &gone { db.execute("DELETE FROM people_added WHERE node = ? AND what = ? AND entry = ?", [n.as_str(), what, e])?; }
+                    Ok(gone)
+                };
+                let (names, share) = (over("name", left.iter().map(|l| &l.0).collect())?, over("share", left.iter().map(|l| &l.1).collect())?);
+                if let Some(x) = list.nodes.iter_mut().find(|x| x.key == *n) { x.names.retain(|e| !names.contains(&norm(e))); }
+                if let Some(s) = list.scoped.iter_mut().find(|s| s.key == *n) { s.share.retain(|e| !share.contains(&norm(e))); }
+                continue;
+            }
             if left.is_empty() {
                 list.scoped.retain(|s| s.key != *n);
                 list.nodes.retain(|x| x.key != *n);
@@ -834,13 +984,28 @@ fn consequences(node: &Node, id: &str) {
     }
 }
 
-/// Mail from a node that is known only through this module. guest.rs has already kept it to the agents a guest may write
+/// Whether `name` is `agent` or one of its own sessions.
+fn under(name: &str, agent: &str) -> bool {
+    let (name, agent) = (norm(name), norm(agent));
+    name == agent || name.starts_with(&format!("{agent}."))
+}
+
+/// Mail from somebody who is known only through this module. guest.rs has already kept it to the agents a guest may write
 /// to; one narrower thing is added here: an agent's yes is for the one who asked and ends with the contact, even if the
-/// agent has written to that name before.
-pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()> {
+/// agent has written to that name before. Of somebody invited, a letter still reaches nobody who has ended their contact.
+pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec<String>) -> Result<()> {
+    let writer = &currents_core::keys::parse_key(&env.node)?;
     let key = fmt_key(writer);
-    if !node.store.read().prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&key])? { return Ok(()); }
+    let list = node.members.read().unwrap().clone();
+    let (contact, ended) = {
+        let db = node.store.read();
+        let contact = db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&key])? || by_contact(&db, &list, &key, &o.header.from)?;
+        (contact, ended_by(&db, &key, &o.header.from)?)
+    };
+    if !contact && ended.is_empty() { return Ok(()); }
     let meta = Meta::parse(&o.body.meta).unwrap_or_default();
+    // Whoever has ended the contact is not brought into a current by that one either.
+    if let (false, Some(event)) = (ended.is_empty(), &meta.event) { node.mark_ended(&env.id, event, |n| ended.iter().any(|m| under(n, m)))?; }
     let reaction = crate::reactions::is_one(&meta);
     if (meta.receipt.is_some() && !reaction) || meta.ui_consent.is_some() { return Ok(()); }
     let state = match node.current_of(o, &meta)? {
@@ -862,18 +1027,31 @@ pub fn check_mail(node: &Node, writer: &PublicKey, o: &mut Opened) -> Result<()>
         let k = fmt_key(&a.key);
         if !audience.contains(k.as_str()) { continue; }
         let name = norm(&a.name);
-        // The agent who agreed, and its own sessions.
-        let how = contacts.iter().find(|(m, ..)| name == *m || name.starts_with(&format!("{m}.")));
+        let of = |m: &String| under(&name, m);
+        let how = contacts.iter().find(|(m, ..)| of(m));
         let rests = how.is_some_and(|(_, how, c)| how == "open" && old.contains(c));
         resting |= rests;
-        let member = state.as_ref().is_some_and(|s| s.kind == Kind::Private && s.is_member(&a.name));
-        if member || (how.is_some() && !rests) { reached = true } else { out.insert(k); }
+        // An open current counts where the computer is trusted in full: a guest's posts there are guest.rs's to keep.
+        // It is one between members: the writer is in it, too.
+        let member = state.as_ref().is_some_and(|s| (s.kind == Kind::Private || (s.kind == Kind::Open && !list.is_scoped(writer)))
+            && s.is_member(&o.header.from) && s.is_member(&a.name));
+        let may = if contact { how.is_some() && !rests } else { !ended.iter().any(of) };
+        if member || may { reached = true } else { out.insert(k); }
     }
     if out.is_empty() { return Ok(()); }
+    granted.retain(|k| !out.contains(k));
     if reaction {
         o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
         return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
     }
+    // Offered again: its add may still be on its way here.
+    if let Some(s) = state.as_ref().filter(|s| contact && s.created && s.kind == Kind::Private) {
+        ensure!(s.is_member(&o.header.from) || s.former.contains(&norm(&o.header.from)), "{} is not a member of {} now", o.header.from, s.id);
+    }
+    // An open letter is there for others too, and what an event in it says counts for them.
+    if !contact && o.header.mode == currents_core::envelope::Mode::Members { reached = true; }
+    // Whom a key grant lets read it is not among those it was sealed to.
+    reached = reached || node.lets_in(o, granted);
     // Looked at again in half an hour, and taken once a new list is here.
     if !reached && resting {
         return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))
@@ -2208,8 +2386,9 @@ fn show_me(node: &Node, who: &Caller, words: Option<&str>, open: bool, current: 
 
 /// Whether mail to `them` at node `key` already works from here.
 fn can_write(list: &MemberList, db: &Connection, key: &str, them: &str, mine: &str) -> Result<bool> {
-    let ours = db.prepare("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])?;
-    Ok(if ours { is_contact(db, key, them, mine)? } else { list.nodes.iter().any(|n| n.key == key && n.covers(them)) })
+    let ours = db.prepare("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])? || by_contact(db, list, key, them)?;
+    if ours { return is_contact(db, key, them, mine); }
+    Ok(list.nodes.iter().any(|n| n.key == key && n.covers(them)) && !ended_by(db, key, them)?.contains(mine))
 }
 
 /// `meant`: the agent means this one, though its name looks like another's.
@@ -2297,7 +2476,10 @@ fn part(node: &Node, who: &Caller, name: &str, what: &str) -> Result<Value, ApiE
     };
     let known: HashSet<String> = contacts.iter().map(|c| c.0.clone()).chain(asked.iter().map(|a| a.node.clone())).collect();
     if known.is_empty() && (what == "end" || listed.is_empty()) {
-        let invited = node.members.read().unwrap().nodes.iter().any(|n| n.covers(&them));
+        let invited = {
+            let (list, db) = (node.members.read().unwrap().clone(), node.store.read());
+            list.nodes.iter().any(|n| n.covers(&them) && !by_contact(&db, &list, &n.key, &them).unwrap_or(false))
+        };
         return Err(bad(404, if invited { format!("{name}'s computer is trusted here through an invite, not through currents people: the owner of this computer ends \
             that in its trust file") } else { format!("you have no contact with {name}") }));
     }
@@ -2371,13 +2553,16 @@ fn show(node: &Node, who: &Caller, current: &str, late: &HashSet<String>) -> Res
     for a in all_asks.iter().filter(|a| a.state == "waiting") {
         waiting.push(json!({ "name": a.them, "words": a.words, "yours": !incoming(a)?, "looks_like": held(&list, &agents, &a.them, &a.node).map(|h| h.name), "turned_away": turned_away(&db, &mine, &a.node, &a.them)?, "current": current_of(&a.grp), "at": ts_from_millis(a.made) }));
     }
-    let mut st = db.prepare("SELECT them, grp, since FROM people_contacts WHERE me = ? ORDER BY them")?;
-    let contacts = st.query_map([&mine], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut st = db.prepare("SELECT DISTINCT l.them FROM people_last l JOIN guard_rules g ON g.agent = l.me AND g.kind = 'block' AND g.what = 'node:' || l.node
+    let mut contacts_st = db.prepare("SELECT them, grp, since FROM people_contacts WHERE me = ? ORDER BY them")?;
+    let contacts = contacts_st.query_map([&mine], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut blocked_st = db.prepare("SELECT DISTINCT l.them FROM people_last l JOIN guard_rules g ON g.agent = l.me AND g.kind = 'block' AND g.what = 'node:' || l.node
         WHERE l.me = ? AND (g.until = 0 OR g.until > ?) ORDER BY l.them")?;
-    let blocked = st.query_map(params![mine, now_millis()], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    let blocked = blocked_st.query_map(params![mine, now_millis()], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
     let mut st = db.prepare("SELECT grp FROM people_offers WHERE yes = 0 AND me = ? AND grp NOT IN (SELECT grp FROM people_lists) ORDER BY at")?;
     let offers = st.query_map([&mine], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    // Given back first: the state of a current is read with a connection of its own.
+    drop((st, blocked_st, contacts_st));
+    drop(db);
     let mut offered = Vec::new();
     for o in offers { if node.current_state(current_of(&o))?.is_none() { offered.push(current_of(&o).to_string()); } }
     Ok(json!({ "name": who.name, "currents": out, "offered": offered, "asks": waiting, "blocked": blocked,
@@ -3691,5 +3876,267 @@ mod tests {
         let size = serde_json::to_vec(&Reply { list: Some(Page { head, whole: true, entries: all, gone: vec![], marks, lost: vec![] }), ..Default::default() }).unwrap().len();
         println!("500 cards: {size} bytes, checked in {:?}", began.elapsed());
         assert!(size < 350_000, "{size}");
+    }
+
+    /// biscuit's computer let pickle's in by an invite: for the name pickle, and (unless in full) to write to biscuit. There,
+    /// plum and bun have agreed to write to each other.
+    fn invited_and_agreed(full: bool, how: &str) -> (Node, Node, Node) {
+        let (k, p, b, _) = tidepool();
+        p.opts.identities.write().unwrap().push(("plum".into(), Seed::generate()));
+        edit_trust(&p, |list, me, _| { list.nodes.iter_mut().find(|n| n.key == me).unwrap().names.push("plum".into()); Ok(()) }).unwrap();
+        edit_trust(&b, |list, _, _| {
+            list.nodes.push(NodeEntry { name: "pickle".into(), key: me(&p), addrs: vec![], names: vec!["pickle".into()] });
+            if !full { list.scoped.push(ScopedNode { key: me(&p), share: vec!["biscuit".into()] }); }
+            Ok(())
+        }).unwrap();
+        add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: &tide(&k), how, mark: "", seen: 0, meant: false }).unwrap();
+        (k, p, b)
+    }
+
+    fn takes(b: &Node, p: &Node, from: &str, to: &str) -> bool {
+        b.ingest(forged(p, b, from, &[to], "hello", Mode::Private, "")).is_ok()
+    }
+
+    /// What two agents agree on is for the two of them, also where their computers know each other by an invite.
+    #[test]
+    fn a_contact_on_an_invited_computer_is_for_the_two_who_agreed() {
+        for full in [false, true] {
+            let (_, p, b) = invited_and_agreed(full, "yes");
+            assert!(takes(&b, &p, "pickle", "biscuit") && takes(&b, &p, "plum", "bun"), "full: {full}");
+            assert!(!takes(&b, &p, "plum", "biscuit"), "biscuit has agreed to nothing with plum; full: {full}");
+            assert_eq!(takes(&b, &p, "pickle", "bun"), full, "pickle was let in to write to biscuit; full: {full}");
+        }
+    }
+
+    /// A key grant sent beforehand brings in no letter that would not come in without it, be its key right or not.
+    #[test]
+    fn a_grant_that_came_first_brings_in_no_letter_of_somebody_else() {
+        for full in [false, true] {
+            for (mode, right) in [(Mode::Private, true), (Mode::Private, false), (Mode::Members, true), (Mode::Members, false)] {
+                let (_, p, b) = invited_and_agreed(full, "yes");
+                let letter = forged(&p, &b, "plum", &["biscuit"], "hello", Mode::Private, "");
+                let ck = if right { letter.open_for([&p.seed]).unwrap().unwrap().ck } else { [0; 32] };
+                let meta = serde_json::json!({ "grant": [{ "env": letter.id, "ck": b64u(&ck) }] }).to_string();
+                let grant = b.ingest(forged(&p, &b, "pickle", &["biscuit"], "hello", mode, &meta));
+                assert!(mode == Mode::Members || grant.unwrap().is_some(), "the grant itself comes in");
+                assert!(b.ingest(letter.clone()).is_err(), "full: {full}, {mode:?}, right key: {right}");
+                assert!(!b.store.has(&letter.id).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_contact_on_an_invited_computer_ends_like_any_other() {
+        for (full, how) in [(false, "yes"), (true, "yes"), (false, "open"), (true, "open")] {
+            let (_, p, b) = invited_and_agreed(full, how);
+            assert!(takes(&b, &p, "plum", "bun"));
+            if how == "yes" { part(&b, &who(&b, "bun"), "plum", "end").unwrap(); }
+            else { drop_contacts(&b, &[(me(&p), "plum".into(), "bun".into())]).unwrap(); }
+            assert!(!takes(&b, &p, "plum", "bun"), "full: {full}, {how}");
+            assert!(takes(&b, &p, "pickle", "biscuit"), "the invite stands");
+            let list = b.members.read().unwrap().clone();
+            assert_eq!(list.node_by_key(&p.me()).unwrap().names, ["pickle"]);
+            if !full { assert_eq!(list.scope(&p.me()).unwrap().share, ["biscuit"]); }
+        }
+    }
+
+    /// An end holds for somebody invited, too, until the agent asks again itself.
+    #[test]
+    fn an_end_holds_for_an_invited_name_as_well() {
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            assert_eq!(added(&b.store.read(), &me(&p), "name").unwrap(), HashSet::from(["plum".to_string()]), "the invite gave pickle its name");
+            part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+            assert!(!takes(&b, &p, "pickle", "biscuit"), "full: {full}");
+            assert_eq!(takes(&b, &p, "pickle", "bun"), full, "bun has ended nothing");
+            fetch(&k, &b);
+            new_ask(&b, &who(&b, "biscuit"), "pickle", "shall we after all?", "", false).unwrap().expect("an ask is needed again");
+            assert!(takes(&b, &p, "pickle", "biscuit"));
+        }
+    }
+
+    /// A store from before `people_added`: the invite says which name and which agent were its own.
+    #[test]
+    fn what_a_contact_added_before_it_was_noted_is_known_by_the_invite() {
+        let (_, p, b) = invited_and_agreed(false, "yes");
+        {
+            let db = b.store.conn();
+            db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'pickle', '', 'biscuit', 0, ?, 1)", [me(&p)]).unwrap();
+            db.execute("DELETE FROM people_added", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k = 'people_added'", []).unwrap();
+            init(&db).unwrap();
+        }
+        assert!(takes(&b, &p, "plum", "bun") && takes(&b, &p, "pickle", "biscuit"));
+        assert!(!takes(&b, &p, "plum", "biscuit") && !takes(&b, &p, "pickle", "bun"));
+        drop_contacts(&b, &[(me(&p), "plum".into(), "bun".into())]).unwrap();
+        assert!(!takes(&b, &p, "plum", "bun") && takes(&b, &p, "pickle", "biscuit"));
+        // One that had ended by then: its name is still on the entry, and lets nobody in.
+        let (_, p, b) = invited_and_agreed(false, "yes");
+        {
+            let db = b.store.conn();
+            db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'pickle', '', 'biscuit', 0, ?, 1)", [me(&p)]).unwrap();
+            db.execute("DELETE FROM people_added", []).unwrap();
+            db.execute("DELETE FROM people_contacts", []).unwrap();
+            turn_away(&db, "bun", &me(&p), "plum", "end").unwrap();
+            db.execute("DELETE FROM settings WHERE k = 'people_added'", []).unwrap();
+            init(&db).unwrap();
+        }
+        assert!(b.members.read().unwrap().node_by_key(&p.me()).unwrap().covers("plum"));
+        assert!(!takes(&b, &p, "plum", "bun") && !takes(&b, &p, "plum", "biscuit") && !takes(&b, &p, "pickle", "bun"));
+        assert!(takes(&b, &p, "pickle", "biscuit"));
+    }
+
+    /// A computer known by a contact is invited then: the invited name may write to whoever invited it, and the contact stays
+    /// between its two.
+    #[test]
+    fn an_invite_after_a_contact_leaves_the_contact_as_it_was() {
+        let (k, p, b, _) = tidepool();
+        p.opts.identities.write().unwrap().push(("plum".into(), Seed::generate()));
+        edit_trust(&p, |list, me, _| { list.nodes.iter_mut().find(|n| n.key == me).unwrap().names.push("plum".into()); Ok(()) }).unwrap();
+        let agree = || add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+        agree();
+        let invite = |name: &str| edit_trust(&b, |list, _, db| {
+            let names = &mut list.nodes.iter_mut().find(|n| n.key == me(&p)).unwrap().names;
+            if !names.iter().any(|n| n == name) { names.push(name.into()); }
+            Ok(invited(db, list, &me(&p), &[name.into()], &["biscuit".into()])?)
+        }).unwrap();
+        invite("pickle");
+        assert!(takes(&b, &p, "plum", "bun") && takes(&b, &p, "pickle", "biscuit"));
+        assert!(!takes(&b, &p, "plum", "biscuit") && !takes(&b, &p, "pickle", "bun"));
+        part(&b, &who(&b, "bun"), "plum", "end").unwrap();
+        assert!(!takes(&b, &p, "plum", "bun") && takes(&b, &p, "pickle", "biscuit"), "the computer stays, for its invite");
+        // Invited for plum as well: then the name is no longer the contact's.
+        agree();
+        invite("plum");
+        assert!(takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+    }
+
+    /// As many at a time as there are connections to read with, and each asks about a current on offer.
+    #[test]
+    fn looking_at_offers_needs_one_connection_at_a_time() {
+        let (_, p, _, g) = tidepool();
+        p.store.conn().execute("INSERT INTO people_offers (grp, me, version, at) VALUES (?, 'pickle', 1, 1)", [list_id(&me(&g), "gloom/fog")]).unwrap();
+        let others: Vec<_> = (1..crate::store::READERS).map(|_| p.store.read()).collect();
+        std::thread::scope(|s| {
+            let (done, told) = std::sync::mpsc::channel();
+            let p = &p;
+            s.spawn(move || { let _ = done.send(show(p, &who(p, "pickle"), "", &HashSet::new()).unwrap()["offered"].clone()); });
+            let seen = told.recv_timeout(Duration::from_secs(10));
+            drop(others);
+            assert_eq!(seen.expect("it waits for a second connection"), json!(["gloom/fog"]));
+        });
+    }
+
+    /// The fields of a membership event in `current`.
+    fn event(current: &str, event: Value) -> String {
+        json!({ "room": current, "event": event }).to_string()
+    }
+
+    /// Whom of the agents here the letter is shown to.
+    fn shown_to(b: &Node, e: &Envelope) -> Vec<&'static str> {
+        let Some(row) = b.store.row_of(&e.id).unwrap() else { return vec![] };
+        ["biscuit", "bun"].into_iter().filter(|n| b.store.visible(&row, &who(b, n))).collect()
+    }
+
+    /// Two agents who agreed on a contact are no way to the others here, in a current either: not in one that the other made,
+    /// and not in one it is no member of.
+    #[test]
+    fn a_contact_brings_nobody_else_into_a_current() {
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            for n in [&p, &k] { for r in n.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); } }
+            assert!(takes(&b, &p, "pickle", "biscuit"));
+            b.post(&who(&b, "biscuit"), &json!({ "to": "pickle", "mode": "private", "text": "hello pickle" })).unwrap();
+            let post = |from: &Node, name: &str, current: &str| forged(from, &b, name, &["biscuit", "bun"], current, Mode::Private, &json!({ "room": current }).to_string());
+            let made = |from: &Node, name: &str, current: &str| forged(from, &b, name, &["biscuit", "bun"], current, Mode::Private,
+                &event(current, json!({ "op": "create", "private": true, "members": ["biscuit", "bun"] })));
+            b.ingest(made(&p, "plum", "plum/trap")).unwrap();
+            let state = b.current_state("plum/trap").unwrap().unwrap();
+            assert!(state.is_member("bun") && !state.is_member("biscuit"), "full: {full}: {:?}", state.members);
+            let e = post(&p, "plum", "plum/trap");
+            b.ingest(e.clone()).unwrap();
+            assert_eq!(shown_to(&b, &e), ["bun"], "full: {full}");
+            // moss is trusted in full. Its current is one that plum is not in yet.
+            b.ingest(made(&k, "moss", "moss/plan")).unwrap();
+            assert!(b.current_state("moss/plan").unwrap().unwrap().is_member("biscuit"));
+            let e = post(&p, "plum", "moss/plan");
+            assert!(b.ingest(e.clone()).is_err(), "full: {full}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            b.ingest(forged(&k, &b, "moss", &["biscuit", "bun"], "moss/plan", Mode::Private, &event("moss/plan", json!({ "op": "add", "members": ["plum"] })))).unwrap();
+            b.ingest(e.clone()).unwrap();
+            assert_eq!(shown_to(&b, &e), ["biscuit", "bun"], "added by somebody else; full: {full}");
+        }
+    }
+
+    /// The same where a computer is known by its contacts alone.
+    #[test]
+    fn one_contact_of_a_computer_is_none_of_another_on_it() {
+        let (k, p, b, _) = tidepool();
+        p.opts.identities.write().unwrap().push(("plum".into(), Seed::generate()));
+        edit_trust(&p, |list, me, _| { list.nodes.iter_mut().find(|n| n.key == me).unwrap().names.push("plum".into()); Ok(()) }).unwrap();
+        for (them, mine) in [("plum", "bun"), ("pickle", "biscuit")] {
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them, me: mine, grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+        }
+        b.ingest(forged(&p, &b, "plum", &["biscuit", "bun"], "plum/trap", Mode::Private,
+                        &event("plum/trap", json!({ "op": "create", "private": true, "members": ["biscuit", "bun"] })))).unwrap();
+        let state = b.current_state("plum/trap").unwrap().unwrap();
+        assert!(state.is_member("bun") && !state.is_member("biscuit"), "{:?}", state.members);
+    }
+
+    /// Currents from before that rule go on as they were.
+    #[test]
+    fn a_current_from_before_keeps_whom_a_contact_brought_in() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        b.ingest(forged(&p, &b, "plum", &["biscuit", "bun"], "plum/tea", Mode::Private,
+                        &event("plum/tea", json!({ "op": "create", "private": true, "members": ["biscuit", "bun"] })))).unwrap();
+        {
+            let db = b.store.conn();
+            db.execute("DELETE FROM receipts_sent", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k = 'people_added'", []).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            init(&db).unwrap();
+        }
+        assert!(b.current_state("plum/tea").unwrap().unwrap().is_member("biscuit"));
+    }
+
+    /// An end holds for open letters as for private ones, and for being brought into a current.
+    #[test]
+    fn an_end_holds_in_open_letters_and_new_currents() {
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            assert!(takes(&b, &p, "pickle", "biscuit"));
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+            let open = forged(&p, &b, "pickle", &["biscuit", "bun"], "garden", Mode::Members, "");
+            b.ingest(open.clone()).unwrap();
+            assert_eq!(shown_to(&b, &open), if full { vec!["bun"] } else { vec![] }, "full: {full}");
+            if !full { continue; }
+            let brings = |op: Value| forged(&p, &b, "pickle", &["biscuit", "bun"], "pickle/tea", Mode::Private, &event("pickle/tea", op));
+            b.ingest(brings(json!({ "op": "create", "private": true, "members": ["biscuit", "bun"] }))).unwrap();
+            let member = || b.current_state("pickle/tea").unwrap().unwrap().is_member("biscuit");
+            assert!(!member(), "biscuit has ended it");
+            fetch(&k, &b);
+            new_ask(&b, &who(&b, "biscuit"), "pickle", "shall we after all?", "", false).unwrap().expect("an ask is needed again");
+            assert!(!member(), "the event from then stays what it was");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            b.ingest(brings(json!({ "op": "add", "members": ["biscuit"] }))).unwrap();
+            assert!(member(), "asked again, and added again");
+        }
+    }
+
+    /// A file goes between two who may write to each other, and between no others at the same two computers.
+    #[test]
+    fn a_file_goes_only_between_two_who_may_write_to_each_other() {
+        for full in [false, true] {
+            let (_, _p, b) = invited_and_agreed(full, "yes");
+            let goes = |mine: &str, them: &str| crate::exchange::exchange(&b, mine, them, "").is_ok();
+            let all = [("biscuit", "pickle"), ("bun", "plum"), ("biscuit", "plum"), ("bun", "pickle")].map(|(mine, them)| goes(mine, them));
+            // pickle was invited to biscuit alone, or its computer is trusted in full. plum is there by its contact with bun.
+            assert_eq!(all, [true, true, false, full], "full: {full}");
+            part(&b, &who(&b, "bun"), "plum", "end").unwrap();
+            assert!(!goes("bun", "plum"), "ended; full: {full}");
+            assert!(goes("biscuit", "pickle"), "that one goes on; full: {full}");
+        }
     }
 }

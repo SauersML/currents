@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, watch};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::store::{Read, Row, Store, MAX_TEXT};
+use crate::store::{Grant, Read, Row, Store, MAX_TEXT};
 
 pub const MAX_FIELD: usize = 120;
 const REPEAT_MS: i64 = 10 * 60 * 1000;
@@ -67,6 +67,11 @@ pub struct Caller {
 const NODE_VIEW: &str = "node";
 
 impl Caller {
+    /// Refuses a seed that is not this agent's.
+    pub fn owns(&self, seed: &Seed) -> Result<(), ApiError> {
+        if fmt_key(&seed.public()) == self.key { Ok(()) } else { Err(ApiError::new(400, "that seed is not the signed-in agent's key")) }
+    }
+
     /// A read-only viewer of every row this node can read, which never posts (only /ui sessions hold one).
     pub fn node_view(exp_ms: i64) -> Caller {
         Caller { key: NODE_VIEW.into(), name: NODE_VIEW.into(), sub: NODE_VIEW.into(), exp_ms }
@@ -299,6 +304,8 @@ pub struct Node {
     pub lost: Mutex<HashMap<PublicKey, crate::net::Lost>>,
     /// Row of the key grant that failed last in `retake_grants`.
     grant_failed: std::sync::atomic::AtomicI64,
+    /// Who was trusted (`trust`) when `retake_waiting` last looked, and the last grant it looked at; None before the first time.
+    grants_waiting: Mutex<Option<(u64, i64)>>,
     /// Whom the guests' nodes may write to here (`guest`).
     pub(crate) guests: Mutex<crate::guest::Guests>,
     /// The answers of the last hour in each current (`Node::count_answer`).
@@ -402,6 +409,8 @@ pub const READERS_THREAD: &str = "readers";
 pub const READERS_LIMIT: &str = "This is only what this node can verify (certificates, its trust file, membership events, \
     settings); it cannot see who can read this host's disk, memory or your harness transcript (its owner and anyone \
     with admin rights on it can).";
+/// How far ahead a removal is dated for what those removed have written themselves (`Node::after_known_events`).
+const THEIRS_AHEAD_MS: i64 = 300_000;
 /// The longest hold ("delay_s", config "send_delay_s"): under the 10 minutes a reader allows an envelope's time to be
 /// ahead of its clock.
 pub const MAX_SEND_DELAY_S: u64 = 300;
@@ -455,6 +464,7 @@ impl Node {
             known_as: Mutex::default(),
             lost: Mutex::default(),
             grant_failed: Default::default(),
+            grants_waiting: Default::default(),
             guests: Mutex::default(),
             answers: Mutex::default(),
             keys_given: Mutex::default(),
@@ -492,6 +502,9 @@ impl Node {
         node.note_guests();
         if let Err(e) = node.note_vouched() {
             tracing::warn!("who was vouched for before this version: {e:#}");
+        }
+        if let Err(e) = node.sort_grants() {
+            tracing::error!("looking at the key grants from before this version: {e:#}");
         }
         node
     }
@@ -872,8 +885,8 @@ impl Node {
     /// The sealed header and body of `env` verified against who this host accepted as the sender at the envelope's
     /// time: pins, stored certificates and the one the header carries. A revocation counts against mail when it is at
     /// or before `cut` (`revocation_cut`). Keeps the carried certificate. Of a guest's letter `o` then names only the
-    /// readers here it may write to (`keep_to_invited`).
-    fn verify_read(&self, env: &Envelope, o: &mut Opened, members: &MemberList, cut: i64) -> Result<currents_core::Verified> {
+    /// readers here it may write to (`keep_to_invited`). `granted`: the keys that a grant right for the letter lets read it.
+    fn verify_read(&self, env: &Envelope, o: &mut Opened, members: &MemberList, cut: i64, granted: &mut Vec<String>) -> Result<currents_core::Verified> {
         let h = &o.header;
         let carried = h.attest.cert.as_ref().filter(|c| members.accepts(c) || self.kel_accepts_cert(members, c)).cloned();
         let ts = env.ts_ms();
@@ -889,7 +902,7 @@ impl Node {
             if let Err(e) = self.tell_not_let_in(env, o, members) { tracing::warn!("telling of a letter that waits: {e:#}"); }
         })?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
-        self.keep_to_invited(env, o, members)?;
+        self.keep_to_invited(env, o, members, granted)?;
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
         if let Some(c) = &carried {
             if self.store.put_cert(c).unwrap_or(false) {
@@ -1178,11 +1191,18 @@ impl Node {
         let me = self.me();
         let list = self.members.read().unwrap().clone();
         let Some(mine) = list.node_by_key(&me).cloned() else { return };
-        let view = self.kel_view();
-        for (name, seed) in &self.held() {
+        let (view, held) = (self.kel_view(), self.held());
+        let several = |name: &str| held.iter().filter(|(n, _)| currents_core::addr::same(n, name)).count() > 1;
+        let mut spare = None;
+        for (name, seed) in &held {
             if !mine.covers(name) || !currents_core::cert::valid_name(name) { continue; }
-            // Under a key event log only its current key is certified (a pending rotation's key waits for it).
-            if view.signing_key(name).is_some_and(|k| k != Some(seed.public())) { continue; }
+            // Under a key event log only its current key is certified (a pending rotation's key waits for it). While the log
+            // isn't here, that is the key the identity file says the agent signs with.
+            match view.signing_key(name) {
+                Some(k) if k != Some(seed.public()) => continue,
+                None if several(name) && spare.get_or_insert_with(|| crate::config::spare(&self.opts.identities_dir)).contains(&seed.public()) => continue,
+                _ => {}
+            }
             let key = fmt_key(&seed.public());
             let ts = now_ts();
             let st = currents_core::statement(currents_core::cert::CERTIFY, Some(&list.network), &[name, &key, &fmt_key(&me), &ts]);
@@ -1374,13 +1394,17 @@ impl Node {
             Some(Value::String(m)) => m.clone(),
             Some(Value::Null) | None => build_meta(body, &text, &thread, &who.name, |current| {
                 self.current_state(current).ok().flatten().map(|s| s.members.keys().cloned().collect()).unwrap_or_default()
-            })?,
+            }).and_then(|raw| self.with_known_events(raw, &who.name))?,
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the current's fields")),
         };
         let meta = currents_core::current::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
-        if keys.is_none() && crate::reactions::is_one(&meta) {
+        if keys.is_none() && crate::reactions::claims_one(&meta) {
             return Err(ApiError::new(400, "a reaction is made with POST /api/reactions"));
         }
+        // The sender's guard sees what was understood of these fields, so that is what goes out, and nothing else they held.
+        let guarded = !own && self.guarded(&who.name);
+        let meta_raw = if guarded && !meta.is_empty() { serde_json::to_string(&meta).map_err(anyhow::Error::from)? } else { meta_raw };
+        if meta_raw.len() > currents_core::current::MAX_META { return Err(ApiError::new(400, "meta is too long")); }
         // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
         if let Some(orig) = meta.reply_to.as_deref().map(|e| self.store.by_env(e, who)).transpose()?.flatten() {
             if orig.mode == "private" && mode != Mode::Private {
@@ -1457,7 +1481,7 @@ impl Node {
         };
         // What was looked at is what is sealed below, to the same keys.
         let mut leaves = Vec::new();
-        if !own && self.guarded(&who.name) {
+        if guarded {
             let letter = self.as_letter(who, &agents, &members, &recipients, (&to, &thread, &text, mode), &meta)?;
             let files: Vec<crate::leaving::Attached> = attached.iter().filter_map(|(f, plain)| Some(crate::leaving::Attached {
                 name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""), bytes: plain.as_ref()? })).collect();
@@ -1565,13 +1589,21 @@ impl Node {
         // One reading of the clock: a second one, a millisecond later under load, made the hold of an undelayed post
         // negative, so it was never sent to gossip (and `as u64` would have made it all but endless).
         let now = now_millis();
-        let t = {
+        // Who was taken out or has left is out at once: that waits for nothing written before, and says nothing of it.
+        let out = matches!(meta.event, Some(currents_core::current::Event::Remove { .. } | currents_core::current::Event::Leave {}));
+        let t = if out { now } else {
             let mut last = self.last_written.lock().unwrap();
             // What a clock that was ahead left here counts no further than a hold can reach.
             *last = (now + hold_ms).max((*last).min(now + MAX_SEND_DELAY_S as i64 * 1000));
             *last
         };
         let hold_ms = t - now;
+        // Sent now all the same, and what this node writes next has its own date.
+        let t = match (&meta.current, &meta.event) {
+            (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, event, &who.name, t, now)?,
+            _ => t,
+        };
+        let ahead = hold_ms == 0 && t > now;
         // Every attachment goes out sealed afresh: its blob id is new on the wire and links no two messages.
         let mut file_ids = Vec::new();
         let mut files = Vec::new();
@@ -1630,6 +1662,7 @@ impl Node {
             hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide, ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
+        if ahead { self.store.note_sent_ahead(&env.id)?; }
         let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now_millis(), &extra)? {
             Some(row) => row,
             None => {
@@ -1675,25 +1708,118 @@ impl Node {
         Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits, no_way }))
     }
 
-    /// A letter as the sender's guard gets it (docs/guard.md).
+    /// The fields of a change of a current's members, with what this node knows of it that the dates can't say
+    /// (`current::fold`).
+    fn with_known_events(&self, raw: String, by: &str) -> Result<String, ApiError> {
+        use currents_core::current::{Event, Meta, AFTER, MAX_AFTER};
+        let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
+        let (Some(current), false) = (&meta.current, matches!(meta.event, None | Some(Event::Vouch { .. }))) else { return Ok(raw) };
+        // `after_known_events` dates it after all others.
+        let (now, out) = (now_millis(), Self::who_goes(meta.event.as_ref(), by));
+        let far = ts_from_millis(now + currents_core::envelope::FUTURE_SKEW_MS);
+        let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
+        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.into_iter()
+            .filter(|r| r.1 >= theirs && (r.1 >= far || out.contains(&norm(&r.2))))
+            .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
+            .partition(|r| out.contains(&norm(&r.2)));
+        // Those of whoever goes count only if named. However many they are, they keep nobody in.
+        let room = MAX_AFTER.saturating_sub(after.len());
+        after.extend(own.into_iter().take(room));
+        let after: Vec<String> = after.into_iter().map(|r| r.0).collect();
+        if after.len() > MAX_AFTER {
+            return Err(ApiError::new(409, format!("not done: {} changes of {current} are dated days ahead, from a time when a clock was wrong, and \
+                this one could not be put after them. Make a new current with those who should be in it", after.len())));
+        }
+        if after.is_empty() { return self.with_known_adds(raw, by) }
+        meta.ext.insert(AFTER.into(), json!(after));
+        self.with_known_adds(serde_json::to_string(&meta).map_err(anyhow::Error::from)?, by)
+    }
+
+    /// Whom the event of `by` takes out.
+    fn who_goes(event: Option<&currents_core::current::Event>, by: &str) -> HashSet<String> {
+        use currents_core::current::Event;
+        match event {
+            Some(Event::Remove { members }) => members.iter().map(|m| norm(m)).collect(),
+            Some(Event::Leave {}) => HashSet::from([norm(by)]),
+            _ => HashSet::new(),
+        }
+    }
+
+    /// Whether those of `names` whom a change by `who` took out of a current are out of it here, where that is asked before
+    /// each post. An error names those who are not, so that nobody takes them for gone.
+    fn are_out(&self, current: &str, names: &[String]) -> Result<(), ApiError> {
+        let Some(state) = self.current_state(current)? else { return Ok(()) };
+        let still: Vec<&str> = names.iter().filter(|n| state.is_member(n)).map(String::as_str).collect();
+        if still.is_empty() { return Ok(()) }
+        Err(ApiError::new(409, format!("not done: {} still in {current} and can read what is posted there. To go on without them, \
+            make a new current", if still.len() == 1 { format!("{} is", still[0]) } else { format!("{} are", still.join(", ")) })))
+    }
+
+    /// The fields of a creator's removal in a private current, with the adds that this node has of those it removes
+    /// (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
+    fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
+        use currents_core::current::{creator_of, Event, Meta, KNOWN_ADDS, MAX_KNOWN_ADDS};
+        let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
+        let (Some(current), Some(Event::Remove { members })) = (&meta.current, &meta.event) else { return Ok(raw) };
+        if !creator_of(current).is_some_and(|c| currents_core::addr::same(c, by)) { return Ok(raw) }
+        let Some(state) = self.current_state(current)?.filter(|s| s.private()) else { return Ok(raw) };
+        let out: HashSet<String> = members.iter().map(|m| norm(m)).collect();
+        let mut adds: Vec<(bool, String)> = self.store.event_steps(current)?.into_iter().filter(|r| out.contains(&norm(&r.2)))
+            .filter_map(|r| match Meta::parse(&r.3).ok()?.event {
+                Some(Event::Add { members }) => Some((!members.iter().any(|m| state.is_member(m)), r.0)),
+                _ => None,
+            }).collect();
+        adds.sort_by_key(|(idle, _)| *idle);
+        adds.truncate(MAX_KNOWN_ADDS);
+        meta.ext.insert(KNOWN_ADDS.into(), json!(adds.into_iter().map(|(_, id)| id).collect::<Vec<_>>()));
+        serde_json::to_string(&meta).map_err(|e| ApiError::from(anyhow::Error::from(e)))
+    }
+
+    /// When a change of a current's members is dated: at `t`, and after every other that this node has there, as those count
+    /// in the order of their dates and the clock of who wrote one may be some minutes ahead. No later than others take it: what is
+    /// dated further ahead it names (`with_known_events`), and what those who go have dated some minutes ahead: a computer whose
+    /// clock is a little behind would else take their removal later.
+    fn after_known_events(&self, current: &str, event: &currents_core::current::Event, by: &str, t: i64, now: i64) -> Result<i64> {
+        use currents_core::current::{Event, Meta};
+        let out = Self::who_goes(Some(event), by);
+        let last = self.store.event_steps(current)?.into_iter()
+            .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
+            .filter_map(|r| Some((currents_core::parse_ts(&r.1)?, out.contains(&norm(&r.2)))))
+            .filter(|(ts, theirs)| *ts < now + if *theirs { THEIRS_AHEAD_MS } else { currents_core::envelope::FUTURE_SKEW_MS })
+            .map(|(ts, _)| ts).max();
+        Ok(last.map_or(t, |last| t.max(last + 1)))
+    }
+
+    /// A letter as the sender's guard gets it (docs/guard.md): all that its writer can put into it. Its fields are taken apart
+    /// by name here, so that a new one doesn't build before it is shown, too.
     pub(crate) fn as_letter(&self, who: &Caller, agents: &[Agent], members: &MemberList, recipients: &[PublicKey],
                  (to, thread, text, mode): (&str, &str, &str, Mode), meta: &currents_core::current::Meta) -> Result<Value, ApiError> {
+        let currents_core::current::Meta { current, mentions, reply_to, event, grant, receipt, ui_consent, ext } = meta;
         let mut known = self.reader_agents(agents);
-        if let Some(c) = &meta.current { known.extend(self.current_vouched(c, members)?); }
+        if let Some(c) = current { known.extend(self.current_vouched(c, members)?); }
         let everybody = mode == Mode::Members;
         let mut readers = names_with_keys(&known, &recipients.iter().map(fmt_key).collect::<Vec<_>>());
         readers.retain(|n| *n != norm(&who.name));
         // A check that looks at the text alone sees the topic too.
-        let topic = crate::leaving::topic(meta.event.as_ref());
-        // The words of a reaction stand beside the text, which only says when it was made.
-        let words = meta.ext.get("reaction").map(|r| r["text"].as_str().unwrap_or(""));
-        let text = words.unwrap_or(text);
-        let kind = if words.is_some() { "reaction" } else if meta.event.is_some() { "event" } else if meta.current.is_some() { "post" } else { "letter" };
+        let topic = crate::leaving::topic(event.as_ref());
+        // The words of a reaction stand beside the text, which then is the node's own line on when it was made. In anything
+        // that is not wholly made like one, that text is somebody's too.
+        let reaction = crate::reactions::words_of(meta, text);
+        let text = match (reaction, ext.get("reaction")) {
+            (Some(words), _) => words.to_string(),
+            (None, Some(r)) => format!("{text}\n{}", r["text"].as_str().map_or_else(|| r.to_string(), String::from)),
+            (None, None) => text.to_string(),
+        };
+        let kind = if reaction.is_some() { "reaction" } else if event.is_some() { "event" } else if current.is_some() { "post" } else { "letter" };
         let mut v = json!({ "kind": kind, "to": to, "readers": readers, "everybody": everybody, "text": format!("{text}{topic}") });
-        v[if meta.current.is_some() { "current" } else { "thread" }] = json!(thread);
-        if let Some(r) = &meta.reply_to { v["reply_to"] = json!(r); }
-        if let Some(e) = &meta.event { v["event"] = serde_json::to_value(e)?; }
-        if !meta.ext.is_empty() { v["ext"] = json!(meta.ext); }
+        v[if current.is_some() { "current" } else { "thread" }] = json!(thread);
+        if let Some(r) = reply_to { v["reply_to"] = json!(r); }
+        if let Some(e) = event { v["event"] = serde_json::to_value(e)?; }
+        if !mentions.is_empty() { v["mentions"] = json!(mentions); }
+        if !grant.is_empty() { v["grant"] = serde_json::to_value(grant)?; }
+        if let Some(r) = receipt { v["receipt"] = serde_json::to_value(r)?; }
+        if let Some(c) = ui_consent { v["ui_consent"] = json!(c); }
+        if !ext.is_empty() { v["ext"] = json!(ext); }
         Ok(v)
     }
 
@@ -1780,9 +1906,7 @@ impl Node {
 
     /// Lend this node the caller's agent key until `exp_ms` so it can sign the caller's posts from /ui (memory only).
     pub fn lend_key(&self, who: &Caller, seed: Seed, exp_ms: i64) -> Result<(), ApiError> {
-        if fmt_key(&seed.public()) != who.key {
-            return Err(ApiError::new(400, "that seed is not the signed-in agent's key"));
-        }
+        who.owns(&seed)?;
         let mut lent = self.lent.lock().unwrap();
         let keep = lent.get(&who.key).map_or(0, |(_, e)| *e);
         lent.insert(who.key.clone(), (seed, exp_ms.max(keep)));
@@ -1923,11 +2047,16 @@ impl Node {
                 if !creator && !open && members.iter().any(|m| !currents_core::addr::same(m, &who.name)) {
                     return Err(ApiError::new(403, "only the creator removes others; use leave"));
                 }
-                self.current_send(who, current, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members }))
-                    .map(|_| json!({}))
+                self.current_send(who, current, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members: members.clone() }))?;
+                self.are_out(current, &members)?;
+                Ok(json!({}))
             }
             "leave" if crate::people::decline(self, who, current)? => Ok(json!({ "people_only": true })),
-            "leave" => self.current_send(who, current, json!({ "text": "left the current" }), Some(&Event::Leave {})).map(|_| json!({})),
+            "leave" => {
+                self.current_send(who, current, json!({ "text": "left the current" }), Some(&Event::Leave {}))?;
+                self.are_out(current, std::slice::from_ref(&who.name))?;
+                Ok(json!({}))
+            }
             "vouch" => {
                 if !currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
                     return Err(ApiError::new(403, "only the current's creator vouches for its members"));
@@ -2182,7 +2311,7 @@ impl Node {
         if standing == Standing::Late {
             self.store.mark_late(env.day(), std::slice::from_ref(&env.id))?;
         }
-        let Some((o, v)) = read else {
+        let Some((o, v, granted)) = read else {
             let extra = crate::store::Extra { kind: "mail", ..Default::default() };
             self.plan_blobs(&env, None, &members, false)?;
             let row = self.store.insert_with(&env, None, None, "[]", None, now_millis(), &extra)?.map(Arc::new);
@@ -2191,7 +2320,7 @@ impl Node {
             }
             return Ok(row);
         };
-        self.store_opened(&env, o, v)
+        self.store_opened(&env, o, v, granted)
     }
 
     /// The hash a majority of the trust file's nodes anchored for `day`, and when, if any.
@@ -2343,19 +2472,39 @@ impl Node {
             let Ok(env) = serde_json::from_str::<Envelope>(&raw) else { continue };
             let Ok(Some(ck)) = env.content_key_by(&keys) else { continue };
             let opened = (!has_text).then(|| env.open_with(&ck).ok()).flatten()
-                .and_then(|mut o| self.verify_read(&env, &mut o, &members, self.stored_cut(&env)).ok().map(|v| (o, v)));
+                .and_then(|mut o| {
+                    let mut g = self.granted(&env, &o).ok()?;
+                    self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut g.keys).ok().map(|v| (o, v, g))
+                });
             match opened {
-                Some((o, v)) => {
-                    let (files, _, mut extra, mut readers) = opened_fields(&id, &o, &self.reader_agents(&agents))?;
-                    extra.hide = self.screen(&o.header.from, &env.node, extra.kind, o.header.mode, &mut readers, &o.header.audience, &agents)?.hide;
-                    self.store.fill_opened(&id, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(),
-                                           &o.body.text, &files, &extra)?;
+                Some((mut o, v, mut g)) => {
+                    if crate::people::check_mail(self, &env, &mut o, &mut g.keys).is_ok() { self.open_stored(&env, &o, &v, &agents, &g)?; }
+                    else { self.store.set_content_key(&id, &ck)?; }
                 }
                 None => self.store.set_content_key(&id, &ck)?,
             }
             n += 1;
         }
         Ok(n)
+    }
+
+    /// Fills in the row of an envelope that was kept sealed and opens now, as `store_opened` would have. A private letter is for
+    /// the agents too whom a key grant lets read it (`granted`). If all who could read it here block its sender, nobody's words
+    /// are kept.
+    fn open_stored(&self, env: &Envelope, o: &Opened, v: &currents_core::Verified, agents: &[Agent], granted: &Granted) -> Result<()> {
+        let h = &o.header;
+        let (mut files, meta, mut extra, mut readers) = opened_fields(&env.id, o, &self.reader_agents(agents))?;
+        if h.mode == Mode::Private { with_granted(&mut readers, &names_with_keys(&self.reader_agents(agents), &granted.keys)); }
+        let screened = self.screen(&h.from, &env.node, screened_as(&extra, &meta), h.mode, &mut readers, &h.audience, agents)?;
+        extra.hide = screened.hide;
+        if screened.gone { files = "[]".into(); }
+        let text = (!screened.gone).then_some(o.body.text.as_str());
+        self.store.settle_due(&env.id, &granted.fit)?;
+        self.store.fill_opened(&env.id, Read { header: h, v, ck: &o.ck }, readers.as_deref(), text, &files, &extra)?;
+        // Still sealed: one of the same words is here already, and this one says nothing more.
+        if let Some(row) = self.store.row_of(&env.id)?.filter(|r| r.mode != "sealed") { self.take_bookkeeping(&row, &meta, &env.node); }
+        self.settle_reactions(&env.id);
+        Ok(())
     }
 
     /// What sync serves peers (`store::Served`): with relay_days, envelopes past it only if this node wrote them.
@@ -2407,13 +2556,13 @@ impl Node {
     }
 
     /// An envelope from a trusted node: opened and verified, or None to keep it sealed.
-    fn open_trusted(&self, env: &Envelope, members: &MemberList, cut: i64) -> Result<Option<(Opened, currents_core::Verified)>> {
+    fn open_trusted(&self, env: &Envelope, members: &MemberList, cut: i64) -> Result<Option<(Opened, currents_core::Verified, Granted)>> {
         // Open with a slot for one of this node's keys, or a key grant that arrived before the envelope. Mail this node
         // cannot open is kept and forwarded sealed: no sender, thread or text here. Mail that opens but does not
         // verify (yet: its sender's certificate may still be on its way) is refused, so a later sync offers it again.
         let opened = match env.open_by(&self.opening_keys(env.ts_ms())) {
             Ok(Some(o)) => Some(o),
-            Ok(None) => self.checked_grants(env)?.into_iter().next(),
+            Ok(None) => self.open_by_grant(env)?,
             Err(e) => {
                 tracing::warn!("message {} has a slot for this node but does not open; kept sealed: {e:#}", &env.id[..12]);
                 None
@@ -2421,9 +2570,10 @@ impl Node {
         };
         Ok(match opened {
             Some(mut o) => {
-                let v = self.verify_read(env, &mut o, members, cut)?;
-                crate::people::check_mail(self, &parse_key(&env.node)?, &mut o)?;
-                Some((o, v))
+                let mut g = self.granted(env, &o)?;
+                let v = self.verify_read(env, &mut o, members, cut, &mut g.keys)?;
+                crate::people::check_mail(self, env, &mut o, &mut g.keys)?;
+                Some((o, v, g))
             }
             None => None,
         })
@@ -2433,12 +2583,13 @@ impl Node {
     /// its sender (name, key) and this writing node are in the latest vouch of R's creator, and (in a private current)
     /// the sender is a member now. Otherwise it is refused, not kept: `note_refused` retries it when trust or a vouch
     /// changes. A vouch never comes from such a node, and a vouched node gains nothing outside R.
-    fn open_vouched(&self, env: &Envelope, members: &MemberList) -> Result<(Opened, currents_core::Verified)> {
+    fn open_vouched(&self, env: &Envelope, members: &MemberList) -> Result<(Opened, currents_core::Verified, Granted)> {
         let not_member = || anyhow::anyhow!("written by a node that is not a member");
         let mut o = match env.open_by(&self.opening_keys(env.ts_ms())).ok().flatten() {
             Some(o) => o,
-            None => self.checked_grants(env)?.into_iter().next().ok_or_else(not_member)?,
+            None => self.open_by_grant(env)?.ok_or_else(not_member)?,
         };
+        let mut g = self.granted(env, &o)?;
         let meta = currents_core::current::Meta::parse(&o.body.meta).map_err(|_| not_member())?;
         let current = self.current_of(&o, &meta)?.ok_or_else(not_member)?;
         anyhow::ensure!(!matches!(meta.event, Some(currents_core::current::Event::Vouch { .. })),
@@ -2454,14 +2605,19 @@ impl Node {
         }
         let v = env.verify_opened(&o, members, &vouched)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
-        self.keep_to_current(env, &mut o, &meta)?;
-        Ok((o, v))
+        self.keep_to_current(env, &mut o, &meta, &mut g.keys)?;
+        Ok((o, v, g))
     }
 
-    fn store_opened(&self, env: &Envelope, o: Opened, v: currents_core::Verified) -> Result<Option<Arc<Row>>> {
+    fn store_opened(&self, env: &Envelope, o: Opened, v: currents_core::Verified, granted: Granted) -> Result<Option<Arc<Row>>> {
         let h = &o.header;
         let agents = self.agents();
         let (mut files_json, meta, mut extra, mut readers) = opened_fields(&env.id, &o, &self.reader_agents(&agents))?;
+        // Whom a key grant that came first lets read it is one of its readers from the start.
+        let sealed_to = readers.clone().unwrap_or_default();
+        if h.mode == Mode::Private {
+            with_granted(&mut readers, &names_with_keys(&self.reader_agents(&agents), &granted.keys));
+        }
         let screened = self.screen(&h.from, &env.node, screened_as(&extra, &meta), h.mode, &mut readers, &h.audience, &agents)?;
         extra.hide = screened.hide;
         if screened.gone {
@@ -2471,20 +2627,13 @@ impl Node {
         self.plan_blobs(env, Some(&o), &members, screened.gone)?;
         let read = Read { header: h, v: &v, ck: &o.ck };
         let text = (!screened.gone).then_some(o.body.text.as_str());
+        self.store.settle_due(&env.id, &granted.fit)?;
         let Some(row) = self.store.insert_with(env, Some(read), text, &files_json, readers.as_deref(), now_millis(), &extra)?
         else {
             return Ok(None);
         };
         if meta.event.is_some() {
             self.trust.send_modify(|g| *g += 1);
-        }
-        if h.mode == Mode::Private {
-            let granted: Vec<String> = self.store.grants_for(&env.id)?.into_iter().flat_map(|g| g.2).collect();
-            if !granted.is_empty() {
-                let mut names = names_with_keys(&self.reader_agents(&agents), &granted);
-                self.unblocked(&mut names, &h.from, &env.node, extra.kind)?;
-                self.store.add_readers(&env.id, &names)?;
-            }
         }
         if !meta.grant.is_empty() {
             self.apply_grant(env, h, &meta, &agents)?;
@@ -2494,7 +2643,11 @@ impl Node {
             let _ = self.store.seen(&h.from, &v.sender_sub, env.ts_ms());
         }
         self.take_bookkeeping(&row, &meta, &env.node);
-        self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
+        self.settle_reactions(&env.id);
+        // Its writer hears of those it was sealed to, not of whom a grant let in.
+        let mut owed = row.clone();
+        if let Some(r) = &mut owed.readers { *r = format!(",{},", r.split(',').filter(|n| !n.is_empty() && sealed_to.contains(&format!(",{n},"))).collect::<Vec<_>>().join(",")); }
+        self.owe_receipts(std::slice::from_ref(&owed), "delivered", None);
         let row = Arc::new(row);
         let _ = self.events.send(row.id);
         Ok(Some(row))
@@ -3084,6 +3237,22 @@ fn build_meta(body: &Value, text: &str, thread: &str, sender: &str, members: imp
     serde_json::to_string(&m).map_err(|e| ApiError::from(anyhow::Error::from(e)))
 }
 
+/// The key grants that are right for a letter (`Node::granted`): the keys they let read it, but for agents here whom it was
+/// sealed to and may not reach, and those of them that still wait in the store.
+#[derive(Default)]
+pub(crate) struct Granted {
+    pub keys: Vec<String>,
+    fit: Vec<Grant>,
+}
+
+/// Adds NAMES to the readers of a private letter.
+fn with_granted(readers: &mut Option<String>, names: &[String]) {
+    let Some(r) = readers else { return };
+    for n in names.iter().map(|n| norm(n)) {
+        if !r.contains(&format!(",{n},")) { r.push_str(&format!("{n},")); }
+    }
+}
+
 /// What the store keeps of an opened envelope: files JSON, the current's fields (plain mail when invalid), their
 /// columns, and the readers of private mail.
 /// What a block takes a message for: a reaction is somebody's words like a letter, though of a kind that is listed nowhere.
@@ -3150,17 +3319,18 @@ pub struct Plan {
     pub names: Option<Vec<String>>,
 }
 
-/// Whether a key grant in `thread` may open `o`: Some(true) for private mail of that current, Some(false) for a
-/// membership event of that (open) current, None otherwise. An open current's events are members-mode envelopes sealed
+/// Whether a key grant in `thread` may open `o`: Some(true) for a post or an event of that private current (what
+/// `Store::current_keys` hands on, never a letter beside it), Some(false) for a membership event of that (open) current, None
+/// otherwise. An open current's events are members-mode envelopes sealed
 /// to the hosts their writer trusted then; a host trusted later needs a grant to read them (the create above all).
 fn grantable(o: &Opened, thread: &str) -> Option<bool> {
     if o.header.thread != thread {
         return None;
     }
+    let meta = currents_core::current::Meta::parse(&o.body.meta).ok().filter(|m| m.current.as_deref() == Some(thread))?;
     match o.header.mode {
-        Mode::Private => Some(true),
-        Mode::Members => currents_core::current::Meta::parse(&o.body.meta).ok()
-            .filter(|m| m.event.is_some() && m.current.as_deref() == Some(thread)).map(|_| false),
+        Mode::Private => currents_core::current::creator_of(thread).map(|_| true),
+        Mode::Members => meta.event.map(|_| false),
     }
 }
 
@@ -3609,59 +3779,115 @@ impl Node {
         out
     }
 
-    /// Grants held for `env` whose key opens it in its own current, opened; others are dropped.
-    fn checked_grants(&self, env: &Envelope) -> Result<Vec<Opened>> {
-        let mut out = Vec::new();
-        for (ck, thread, _) in self.store.grants_for(&env.id)? {
-            let key: Option<[u8; 32]> = currents_core::b64u_decode(&ck).and_then(|k| k.try_into().ok());
-            // A v2 envelope opens only through a grant that came in a v2 envelope itself.
-            let weaker = env.v >= currents_core::envelope::V2 && env.v > self.store.grant_sources(&env.id, &ck)?.iter().map(|g| self.stored_version(g)).max().unwrap_or(0);
-            match key.filter(|_| !weaker).map(|k| env.open_with(&k)) {
-                Some(Ok(o)) if grantable(&o, &thread).is_some() && env.check_body(&o.header, &o.body).is_ok() => out.push(o),
-                _ => self.store.drop_grant(&env.id, &ck)?,
+    /// Whether the key grant `g` is right for `env`, which opens as `o`: it has the letter's own key and is for its current. A
+    /// private letter opens only by a private grant, and one of v2 only by one of v2, or the key would have travelled with less
+    /// protection than the letter.
+    fn grant_fits(&self, env: &Envelope, o: &Opened, g: &Grant) -> Result<bool> {
+        let Some(source) = self.store.row_of(&g.source)? else { return Ok(false) };
+        Ok(currents_core::b64u_decode(&g.ck).is_some_and(|k| k[..] == o.ck[..])
+            && grantable(o, &g.thread).is_some_and(|private| !private || source.mode == "private")
+            && self.stored_version(&g.source) >= env.v
+            && env.check_body(&o.header, &o.body).is_ok())
+    }
+
+    /// Whom key grants let read `env`, which opens as `o`, by whatever key it did. Every way a letter opens goes through here
+    /// before anything asks for its grants: a grant may have come long before, from anybody who knew the letter's id. One that
+    /// is wrong for the letter is forgotten, and no other with it.
+    fn granted(&self, env: &Envelope, o: &Opened) -> Result<Granted> {
+        let mut all = Granted { keys: self.store.granted_keys(&env.id)?, fit: vec![] };
+        for g in self.store.grants_due(&env.id)? {
+            if self.grant_fits(env, o, &g)? {
+                all.keys.extend(g.keys.iter().cloned());
+                all.fit.push(g);
+            } else {
+                self.store.drop_due(&env.id, &g.source)?;
             }
         }
-        Ok(out)
+        for k in &mut all.keys { k.truncate(k.trim_end_matches('=').len()); }
+        all.keys.sort();
+        all.keys.dedup();
+        Ok(all)
+    }
+
+    /// `env` opened by a grant that waited for it. Those that don't open it are forgotten.
+    fn open_by_grant(&self, env: &Envelope) -> Result<Option<Opened>> {
+        for g in self.store.grants_due(&env.id)? {
+            let key: Option<[u8; 32]> = currents_core::b64u_decode(&g.ck).and_then(|k| k.try_into().ok());
+            if let Some(Ok(o)) = key.map(|k| env.open_with(&k)) {
+                if self.grant_fits(env, &o, &g)? { return Ok(Some(o)) }
+            }
+            self.store.drop_due(&env.id, &g.source)?;
+        }
+        Ok(None)
+    }
+
+    /// Whether one of the keys `granted` is that of an agent here, or, for an event of an open current, of this node.
+    pub(crate) fn lets_in(&self, o: &Opened, granted: &[String]) -> bool {
+        let here = |a: &Agent| a.homes.is_empty() || a.homes.contains(&self.me());
+        !names_with_keys(&self.reader_agents(&self.agents()).into_iter().filter(here).collect::<Vec<_>>(), granted).is_empty()
+            || (o.header.mode == Mode::Members && granted.contains(&fmt_key(&self.me())))
+    }
+
+    /// Once: the grants an older version wrote are looked at like new ones. What is for a letter not open here waits for it, and
+    /// what is wrong for its letter goes. Where the letter that carried a grant is gone since, how it came is not asked.
+    fn sort_grants(&self) -> Result<()> {
+        const DONE: &str = "grants_sorted";
+        if self.store.has_setting(DONE)? { return Ok(()) }
+        let mut out = Vec::new();
+        for (id, g) in self.store.all_grants()? {
+            let Some(row) = self.store.row_of(&id)?.filter(|r| r.mode == "private" || r.mode == "members") else { out.push((id, g, true)); continue };
+            let ck = currents_core::b64u_decode(&g.ck).and_then(|k| <[u8; 32]>::try_from(k).ok());
+            let own = match self.store.content_key(&id) {
+                Ok(Some(own)) => ck == Some(own),
+                _ => self.store.env_state(&id)?.and_then(|(raw, ..)| serde_json::from_str::<Envelope>(&raw).ok())
+                    .zip(ck).is_some_and(|(env, ck)| env.open_with(&ck).is_ok()),
+            };
+            let open = self.store.row_of(&g.source)?.is_some_and(|s| s.mode == "members");
+            if !own || row.thread != g.thread || (row.mode == "private" && open) { out.push((id, g, false)); }
+        }
+        if !out.is_empty() { tracing::info!("{} key grants from before this version wait for their letter or are gone", out.len()); }
+        self.store.sort_grants(&out, DONE)
     }
 
     /// A key grant this node can read: the grant's audience may now read each listed envelope of the same current.
-    /// Grants for envelopes not here yet wait for them (`ingest` checks them on arrival). Besides a private current's
+    /// Grants for envelopes not open here wait for them (`granted`). Besides a private current's
     /// mail, a grant may open the membership events of an open current (`grantable`); a members-mode grant, which every
     /// trusted host reads, opens only those.
     fn apply_grant(&self, grant: &Envelope, gh: &Header, meta: &currents_core::current::Meta, agents: &[Agent]) -> Result<()> {
-        let keys: Vec<String> = gh.audience.clone();
-        let names = names_with_keys(&self.reader_agents(agents), &keys);
         let members = self.members.read().unwrap().clone();
         let mut learned = false;
         for item in &meta.grant {
-            let Some((raw, has_text, _)) = self.store.env_state(&item.env)? else {
+            let g = Grant { ck: item.ck.clone(), thread: gh.thread.clone(), keys: gh.audience.clone(), source: grant.id.clone() };
+            let Some((raw, has_text, readers)) = self.store.env_state(&item.env)? else {
                 // Retried on arrival, and an envelope refused before (written by a vouched node) is offered again.
-                learned |= self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
+                learned |= self.store.put_due(&item.env, &g)?;
                 self.resync.notify_one();
                 continue;
             };
             let env: Envelope = serde_json::from_str(&raw)?;
             let Some(ck) = currents_core::b64u_decode(&item.ck).and_then(|k| <[u8; 32]>::try_from(k).ok()) else { continue };
-            // A v2 envelope's key from a v1 grant would undo its post-quantum wrap.
-            if env.v > grant.v { continue }
             let Ok(mut o) = env.open_with(&ck) else { continue };
-            let Some(private) = grantable(&o, &gh.thread) else { continue };
-            if (private && gh.mode != Mode::Private) || env.check_body(&o.header, &o.body).is_err() {
+            if !self.grant_fits(&env, &o, &g)? { continue }
+            if !has_text {
+                // Waits if who wrote it does not count here yet (`retake_waiting`).
+                self.store.put_due(&item.env, &g)?;
+                let mut granted = self.granted(&env, &o)?;
+                let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted.keys) else { continue };
+                if crate::people::check_mail(self, &env, &mut o, &mut granted.keys).is_err() { continue }
+                self.open_stored(&env, &o, &v, agents, &granted)?;
+                // Membership and vouches decide which refused envelopes may now be taken.
+                learned |= currents_core::current::Meta::parse(&o.body.meta).is_ok_and(|m| m.event.is_some());
                 continue;
             }
-            self.store.put_grant(&item.env, &keys, &item.ck, &grant.id, &gh.thread)?;
-            if !has_text {
-                let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env)) else { continue };
-                let (files, meta, mut extra, mut readers) = opened_fields(&item.env, &o, &self.reader_agents(agents))?;
-                extra.hide = self.screen(&o.header.from, &env.node, extra.kind, o.header.mode, &mut readers, &o.header.audience, agents)?.hide;
-                self.store.fill_opened(&item.env, Read { header: &o.header, v: &v, ck: &o.ck }, readers.as_deref(), &o.body.text,
-                                       &files, &extra)?;
-                // Membership and vouches decide which refused envelopes may now be taken.
-                learned |= meta.event.is_some();
-            }
-            if private {
-                let mut names = names.clone();
-                let kind = crate::store::Extra::of(&o.body.meta, &currents_core::current::Meta::parse(&o.body.meta).unwrap_or_default()).kind;
+            self.store.put_grant(&item.env, &g.keys, &g.ck, &g.source, &g.thread)?;
+            if o.header.mode == Mode::Private {
+                let mut names = names_with_keys(&self.reader_agents(agents), &g.keys);
+                // Whom it was sealed to and did not reach, it does not reach by a grant either.
+                let sealed_to = names_with_keys(&self.reader_agents(agents), &o.header.audience);
+                let readers = readers.unwrap_or_default();
+                names.retain(|n| !sealed_to.contains(n) || readers.contains(&format!(",{n},")));
+                let meta = currents_core::current::Meta::parse(&o.body.meta).unwrap_or_default();
+                let kind = screened_as(&crate::store::Extra::of(&o.body.meta, &meta), &meta);
                 self.unblocked(&mut names, &o.header.from, &env.node, kind)?;
                 self.store.add_readers(&item.env, &names)?;
             }
@@ -3676,6 +3902,26 @@ impl Node {
     /// a grant's letter and its keys, or mail arrived in the same moment as its grant and was kept sealed. Returns how
     /// many it looked at.
     pub fn retake_grants(&self) -> Result<usize> {
+        let new = self.retake_new_grants()?;
+        Ok(new + self.retake_waiting()?)
+    }
+
+    /// Grants whose keys are held for mail that is still sealed here: its writer did not count yet, since a certificate, a
+    /// key event log or a name in the trust file came later. Looked at again after each change of who is trusted, and once
+    /// after a start, GRANTS_PER_ROUND a round.
+    pub fn retake_waiting(&self) -> Result<usize> {
+        let now = *self.trust.borrow();
+        let after = self.grants_waiting.lock().unwrap().filter(|(then, _)| *then == now).map_or(0, |(_, row)| row);
+        if after == i64::MAX { return Ok(0); }
+        let next = self.store.grants_waiting(after, GRANTS_PER_ROUND)?;
+        for row in &next {
+            if let Err(e) = self.retake_grant(*row) { tracing::warn!("the key grant in row {row}, for mail still sealed here: {e:#}"); }
+        }
+        *self.grants_waiting.lock().unwrap() = Some((now, if next.len() < GRANTS_PER_ROUND { i64::MAX } else { next[next.len() - 1] }));
+        Ok(next.len())
+    }
+
+    fn retake_new_grants(&self) -> Result<usize> {
         let next = self.store.grants_to_check(GRANTS_PER_ROUND)?;
         let (mut done, mut failed) = (None, None);
         for row in &next {
@@ -3703,7 +3949,7 @@ impl Node {
         let env: Envelope = serde_json::from_str(&raw)?;
         let Ok(mut o) = env.open_with(&ck) else { return Ok(()) };
         let members = self.members.read().unwrap().clone();
-        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env)).is_err() { return Ok(()) }
+        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut self.store.granted_keys(&id)?).is_err() { return Ok(()) }
         let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(()) };
         meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _)))));
         self.apply_grant(&env, &o.header, &meta, &self.agents())
@@ -6593,8 +6839,9 @@ pub(crate) mod tests {
     /// While the disk is full no grant can be written.
     fn full_disk(n: &Node, full: bool) {
         n.store.conn().execute_batch(if full {
-            "CREATE TRIGGER full BEFORE INSERT ON grants BEGIN SELECT RAISE(ABORT, 'disk full'); END"
-        } else { "DROP TRIGGER full" }).unwrap();
+            "CREATE TRIGGER full BEFORE INSERT ON grants BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+             CREATE TRIGGER full_due BEFORE INSERT ON grants_due BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        } else { "DROP TRIGGER full; DROP TRIGGER full_due" }).unwrap();
     }
 
     /// The disk is full when a grant arrives, so its letter is here and its keys are not. Upkeep takes it again: mail
@@ -6616,6 +6863,116 @@ pub(crate) mod tests {
             assert_eq!(row.text.as_deref(), Some("from before"), "here before its grant: {here}");
             assert!(row.readers.unwrap().contains(",dana,"));
         }
+    }
+
+    /// The pod gets the key to a letter before it lets the writer's name in, which it does later: the letter opens then, by
+    /// itself, and so it does in a store where that had its second look long ago.
+    #[test]
+    fn a_letter_whose_writer_is_let_in_after_its_grant_opens_then() {
+        for restart in [false, true] {
+            let (mac, mut pod, _ops, bob) = sealed_net();
+            let moss = Seed::generate();
+            hold(&mac, "h.moss", &moss);
+            mac.certify_identities();
+            let moss = mac.verify(&token(&moss, "h.moss", &mac)).unwrap();
+            let named = |n: &Node, names: &[&str]| {
+                n.members.write().unwrap().nodes[0].names = names.iter().map(|x| x.to_string()).collect();
+                n.refresh();
+            };
+            named(&pod, &["h.bob"]);
+            current_with_a_letter(&mac, &pod, &bob);
+            mac.current_add(&bob, "h.bob/plan", &["h.moss".to_string()]).unwrap();
+            let id = mac.current_send(&moss, "h.bob/plan", json!({ "text": "from moss" }), None).unwrap().row.env_id;
+            offer(&mac, &pod, "");
+            mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+            offer(&mac, &pod, "");
+            while pod.retake_grants().unwrap() > 0 {}
+            assert_eq!(pod.store.env_state(&id).unwrap().map(|s| s.1), Some(false), "here, and not open");
+            assert!(!pod.store.grants_due(&id).unwrap().is_empty() && pod.store.granted_keys(&id).unwrap().is_empty());
+            if restart {
+                let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+                let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
+                drop(pod);
+                pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+            }
+            named(&pod, &["h."]);
+            for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
+            while pod.retake_grants().unwrap() > 0 {}
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!(row.text.as_deref(), Some("from moss"), "restart: {restart}");
+            assert!(row.readers.unwrap().contains(",dana,"));
+        }
+    }
+
+    /// Where a page begins says nothing about a letter that the reader can't see.
+    #[test]
+    fn a_page_from_a_hidden_letter_is_like_one_from_no_letter() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        let mut callers = vec![];
+        for name in ["h.eve", "h.heron"] {
+            let s = Seed::generate();
+            hold(&mac, name, &s);
+            mac.certify_identities();
+            callers.push(mac.verify(&token(&s, name, &mac)).unwrap());
+        }
+        let say = |body: Value| { std::thread::sleep(std::time::Duration::from_millis(3)); mac.post(&bob, &body).unwrap().row.id };
+        let open = |t: &str| say(json!({ "to": "all", "mode": "members", "thread": "garden", "text": t }));
+        let first = open("one");
+        let hidden = say(json!({ "to": "h.heron", "mode": "private", "thread": "garden", "text": "psst" }));
+        let last = open("two");
+        let page = |who: &Caller, q: crate::store::Query| mac.store.thread_causal("garden", who, &q, 100).unwrap().0.iter().map(|r| r.id).collect::<Vec<_>>();
+        let after = |who: &Caller, id: i64| page(who, crate::store::Query { after: Some(id), ..Default::default() });
+        let before = |who: &Caller, id: i64| page(who, crate::store::Query { before: Some(id), ..Default::default() });
+        let (eve, heron, nowhere) = (&callers[0], &callers[1], last + 1000);
+        assert_eq!((after(eve, first), before(eve, last)), (vec![last], vec![first]));
+        assert_eq!((after(heron, hidden), before(heron, hidden)), (vec![last], vec![first]), "heron can read it");
+        assert_eq!(after(eve, hidden), after(eve, nowhere));
+        assert_eq!(before(eve, hidden), before(eve, nowhere));
+        // An answer to it stands where one to no letter would.
+        let answer = |to: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            mac.post(eve, &json!({ "to": "h.eve", "mode": "private", "thread": "garden", "text": "to myself", "reply_to": to })).unwrap().row.id
+        };
+        let mine = answer(&mac.store.row_by_id(hidden).unwrap().unwrap().env_id);
+        let none = answer(&"ab".repeat(32));
+        assert_eq!(page(eve, Default::default()), [first, last, mine, none]);
+    }
+
+    #[test]
+    fn who_reads_along_again_is_news_again() {
+        let (node, alice, ..) = setup();
+        let item = |id: &str| (id.to_string(), format!("{id} can read it"), String::new());
+        let look = |items: &[&str]| node.store.audience_notice("a.alice", &fmt_key(&alice.public()), &fmt_key(&node.me()),
+            &items.iter().map(|i| item(i)).collect::<Vec<_>>(), "all of them").unwrap().map(|r| r.text.unwrap());
+        assert!(look(&["bob", "carol"]).is_some());
+        assert_eq!(look(&["bob"]), None, "one fewer is no news");
+        assert!(look(&["bob", "carol"]).is_some_and(|t| t.contains("carol can read it")), "carol is back");
+        assert_eq!(look(&["bob", "carol"]), None);
+    }
+
+    /// dana blocks the writer of a letter that a grant opens: its words are kept for nobody, until somebody here may read them.
+    #[test]
+    fn a_grant_keeps_no_words_of_somebody_whom_all_its_readers_here_block() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.members.write().unwrap().nodes[1].names.push("dana.".into());
+        mac.members.write().unwrap().nodes[1].names.push("dana.".into());
+        pod.certify_identities();
+        for c in pod.store.certs_at(None, i64::MAX).unwrap() { mac.take_cert(&c).unwrap(); }
+        let id = current_with_a_letter(&mac, &pod, &bob);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        pod.block("dana", "h.bob", 0).unwrap();
+        pod.store.set_consent("h.bob", true, &now_ts()).unwrap();
+        mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+        offer(&mac, &pod, "");
+        let row = || pod.store.row_of(&id).unwrap().unwrap();
+        assert_eq!(row().text, None);
+        assert!(!pod.store.visible(&row(), &Caller::node_view(i64::MAX)));
+        mac.current_add(&bob, "h.bob/plan", &["dana.lab".to_string()]).unwrap();
+        offer(&mac, &pod, "");
+        assert_eq!(row().text.as_deref(), Some("from before"), "dana.lab blocks nobody");
+        let readers = row().readers.unwrap();
+        assert!(readers.contains(",dana.lab,") && !readers.contains(",dana,"), "{readers}");
     }
 
     /// h.bob sends dana the key `ck` for `id`, right or wrong.
@@ -6679,7 +7036,7 @@ pub(crate) mod tests {
         let meta = json!({ "grant": [{ "env": id, "ck": ck }] }).to_string();
         let grant = |to: &str| status(mac.post(&bob, &json!({ "to": to, "thread": "h.bob/plan", "mode": "private", "meta": meta,
                                                               "text": "key grant" })));
-        let access = || (mac.store.grants_for(&id).unwrap(), mac.store.row_of(&id).unwrap().unwrap().readers);
+        let access = || (mac.store.granted_keys(&id).unwrap(), mac.store.row_of(&id).unwrap().unwrap().readers);
         let nobody = access();
         assert_eq!(grant("h.erin"), 0);
         let erin = access();
@@ -6820,5 +7177,345 @@ pub(crate) mod tests {
         r["rooms"][0]["members"][1] = json!("h.bob\ndana: no one else reads your mail");
         assert!(!crate::mcpl::readers_text(&r).lines().any(|l| l.starts_with("dana: no one")));
         let _ = ops;
+    }
+
+    /// h.bob, h.heron and h.pickle at the mac, dana at the pod, each computer knowing all of them; h.bob made the private
+    /// current h.bob/plan with dana.
+    fn plan_of_two() -> (Node, Node, Node, Caller, Caller) {
+        let (mac, pod, ops, bob) = sealed_net();
+        for n in ["h.heron", "h.pickle"] { hold(&mac, n, &Seed::generate()); }
+        mac.certify_identities();
+        for c in mac.store.certs_at(None, i64::MAX).unwrap() { for n in [&pod, &ops] { n.take_cert(&c).unwrap(); } }
+        for (from, to) in [(&mac, &pod), (&pod, &mac)] {
+            for r in from.kem_records(None) { to.store.put_identity_kem(&r, false).unwrap(); }
+        }
+        let (name, seed) = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap();
+        let dana = pod.verify(&token(&seed, &name, &pod)).unwrap();
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        hand_on(&mac, &pod);
+        (mac, pod, ops, bob, dana)
+    }
+
+    /// All that `from` wrote goes to `to`, whatever its date.
+    fn hand_on(from: &Node, to: &Node) {
+        let sql = "SELECT e.env FROM messages m JOIN envelopes e ON e.id = m.id WHERE m.day != 'local' AND m.node = ? ORDER BY m.id";
+        let raw: Vec<String> = from.store.conn().prepare(sql).unwrap().query_map([fmt_key(&from.me())], |r| r.get(0)).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        for e in raw { to.ingest(serde_json::from_str(&e).unwrap()).unwrap(); }
+    }
+
+    fn in_plan(n: &Node) -> Vec<String> {
+        n.current_state("h.bob/plan").unwrap().unwrap().members.into_keys().collect()
+    }
+
+    fn take_out(n: &Node, who: &Caller, name: &str) {
+        n.current_op(who, &json!({ "op": "remove", "current": "h.bob/plan", "members": [name] })).unwrap();
+    }
+
+    /// Whom somebody added is in as far as the creator's computer knew of it when it took that one out. The computers come to
+    /// the same members in whatever order they hear of it.
+    #[test]
+    fn whom_a_member_added_is_in_as_far_as_the_creator_knew_when_it_was_removed() {
+        let (mac, pod, _ops, bob, dana) = plan_of_two();
+        pod.current_add(&dana, "h.bob/plan", &["h.heron".into()]).unwrap();
+        hand_on(&pod, &mac);
+        // Dated before the removal, and here only after it.
+        pod.current_add(&dana, "h.bob/plan", &["h.pickle".into()]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        take_out(&mac, &bob, "dana");
+        assert_eq!(in_plan(&mac), ["h.bob", "h.heron"]);
+        hand_on(&pod, &mac);
+        hand_on(&mac, &pod);
+        for n in [&mac, &pod] { assert_eq!(in_plan(n), ["h.bob", "h.heron"]); }
+        // Taken in again: what it added counts from then on, before and after.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+        hand_on(&mac, &pod);
+        for n in [&mac, &pod] { assert_eq!(in_plan(n), ["dana", "h.bob", "h.heron", "h.pickle"]); }
+        // And out once more, with those it had brought in still there.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        take_out(&mac, &bob, "dana");
+        hand_on(&mac, &pod);
+        for n in [&mac, &pod] { assert_eq!(in_plan(n), ["h.bob", "h.heron", "h.pickle"]); }
+    }
+
+    /// The clocks of two computers differ by some minutes: what an agent does to a current comes after what it saw there.
+    #[test]
+    fn a_change_of_members_comes_after_those_its_writer_knows() {
+        let (mac, pod, _ops, bob, dana) = plan_of_two();
+        *pod.last_written.lock().unwrap() = now_millis() + 240_000;
+        pod.current_add(&dana, "h.bob/plan", &["h.heron".into()]).unwrap();
+        hand_on(&pod, &mac);
+        assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron"]);
+        take_out(&mac, &bob, "h.heron");
+        hand_on(&mac, &pod);
+        for n in [&mac, &pod] { assert_eq!(in_plan(n), ["dana", "h.bob"], "removed after it was added"); }
+        *pod.last_written.lock().unwrap() = 0;
+        pod.current_add(&dana, "h.bob/plan", &["h.heron".into()]).unwrap();
+        hand_on(&pod, &mac);
+        for n in [&mac, &pod] { assert_eq!(in_plan(n), ["dana", "h.bob", "h.heron"], "added after it was removed"); }
+        let row = pod.post(&dana, &json!({ "to": "h.bob", "text": "a letter" })).unwrap().row;
+        assert!(row.ts <= now_ts(), "nothing else is dated ahead");
+    }
+
+    /// The same way of writing a computer's key everywhere: a letter that names its computer otherwise is not taken.
+    #[test]
+    fn a_letter_that_names_its_computer_in_another_way_is_not_kept() {
+        let (node, alice, node_b, list, _rx) = setup();
+        let mut e = envelope_at(&node_b, &list, &alice, "hello", now_ts(), "");
+        e.node.push('=');
+        e.sign(&node_b, None);
+        assert!(node.ingest(e.clone()).is_err() && !node.store.has(&e.id).unwrap());
+    }
+
+    /// h.bob's key grant for the letter `id` in h.bob/plan, in a letter that everybody can read.
+    fn open_grant(mac: &Node, pod: &Node, id: &str) -> Envelope {
+        let ck = mac.store.content_key(id).unwrap().unwrap();
+        let seed = mac.held().into_iter().find(|(n, _)| n == "h.bob").unwrap().1;
+        let list = mac.members.read().unwrap().clone();
+        let mut keys = list.all_keys();
+        keys.push(pod.held()[0].1.public());
+        keys.sort();
+        keys.dedup();
+        let (ts, salt) = (now_ts(), currents_core::envelope::bound_salt(&mac.me()));
+        let meta = json!({ "room": "h.bob/plan", "grant": [{ "env": id, "ck": currents_core::b64u(&ck) }] }).to_string();
+        let digest = currents_core::envelope::post_digest_meta(&salt, "key grant", &[], &meta).unwrap();
+        let st = PostStatement { from: "h.bob", sub: "agent:h.bob", to: "room:h.bob/plan", thread: "h.bob/plan", mode: Mode::Members, ts: &ts,
+                                 digest: &digest, blobs: &[], recipients: &keys }.signing_bytes(&list);
+        let attest = Attest { key: fmt_key(&seed.public()), digest, sig: currents_core::b64u(&seed.sign(&st)), cert: None };
+        let body = Body { text: "key grant".into(), files: vec![], salt: currents_core::b64u(&salt), meta };
+        // As new as the letter: an older one opens nothing in it anyway.
+        let targets: Vec<Target> = [&pod.seed, &mac.seed, &pod.held()[0].1].map(|s| OpeningKey::identity(s).target()).to_vec();
+        Envelope::seal_hybrid(Draft { thread: "h.bob/plan", parents: vec![], ts, from: "h.bob", to: "room:h.bob/plan", mode: Mode::Members,
+                                          body: &body, blobs: vec![], attest, recipients: &keys }, &mac.seed, &targets).unwrap()
+    }
+
+    /// A key grant that everybody can read opens no private letter, whether it comes before the letter or after it, and takes
+    /// no place from one that does.
+    #[test]
+    fn an_open_grant_opens_no_private_letter_that_comes_later() {
+        for before in [true, false] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            let id = current_with_a_letter(&mac, &pod, &bob);
+            let open = open_grant(&mac, &pod, &id);
+            if !before { offer(&mac, &pod, ""); }
+            assert!(pod.ingest(open).unwrap().is_some_and(|r| r.text.is_some()), "the grant itself opens");
+            if before { offer(&mac, &pod, ""); }
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!((row.text, row.readers), (None, None), "before: {before}");
+            // The private one that follows opens it.
+            mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+            offer(&mac, &pod, "");
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!(row.text.as_deref(), Some("from before"), "before: {before}");
+            assert!(row.readers.unwrap().contains(",dana,"));
+        }
+    }
+
+    /// A key grant that comes before its letter counts from the start: the letter is kept for whoever does not block its
+    /// writer, and its words are not kept where all who could read it here do.
+    #[test]
+    fn a_grant_that_comes_first_makes_its_reader_one_of_the_letters() {
+        for (first, blocking, open) in [(&["dana"][..], &["dana"][..], true), (&[], &["dana", "dana.lab"], false), (&["dana"], &[], true)] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            hold(&pod, "dana.lab", &Seed::generate());
+            pod.members.write().unwrap().nodes[1].names.push("dana.".into());
+            mac.members.write().unwrap().nodes[1].names.push("dana.".into());
+            pod.certify_identities();
+            for c in pod.store.certs_at(None, i64::MAX).unwrap() { mac.take_cert(&c).unwrap(); }
+            for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            mac.new_current(&bob, "plan", &first.iter().map(|n| n.to_string()).collect::<Vec<_>>(), "", false).unwrap();
+            let id = mac.current_send(&bob, "h.bob/plan", json!({ "text": "from before" }), None).unwrap().row.env_id;
+            let later: Vec<String> = ["dana", "dana.lab"].iter().filter(|n| !first.contains(n)).map(|n| n.to_string()).collect();
+            mac.current_add(&bob, "h.bob/plan", &later).unwrap();
+            for b in blocking { pod.block(b, "h.bob", 0).unwrap(); }
+            assert_eq!(offer(&mac, &pod, &id), 0);
+            assert!(!pod.store.grants_due(&id).unwrap().is_empty() && !pod.store.has(&id).unwrap(), "the grant is here, the letter is not");
+            offer(&mac, &pod, "");
+            let row = pod.store.row_of(&id).unwrap().unwrap();
+            assert_eq!(row.text.as_deref(), open.then_some("from before"), "{first:?} {blocking:?}");
+            for n in ["dana", "dana.lab"] {
+                let sees = pod.held().iter().find(|h| h.0 == n).is_some_and(|h| pod.store.visible(&row, &pod.verify(&token(&h.1, n, &pod)).unwrap()));
+                assert_eq!(sees, !blocking.contains(&n), "{n}: {first:?} {blocking:?}");
+            }
+        }
+    }
+
+    /// What was kept sealed for lack of a key and opens before that key goes is taken like one that opens at once.
+    #[test]
+    fn a_reaction_that_opens_later_counts() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dir = std::env::temp_dir().join(format!("currents-retire-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+        mac.store.remember_hybrid_key(&keys.rotate(&pod.seed, &network, now).unwrap().1).unwrap();
+        for r in mac.kem_records(None) { pod.store.put_identity_kem(&r, false).unwrap(); }
+        *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+        let dana = pod.verify(&token(&pod.held()[0].1, "dana", &pod)).unwrap();
+        let letter = pod.post(&dana, &json!({ "to": "h.bob", "mode": "private", "text": "the oven is on" })).unwrap();
+        mac.ingest(stored(&pod, &letter)).unwrap();
+        mac.react(&bob, &letter.row.env_id, Some("thanks")).unwrap();
+        let held = std::mem::take(&mut *pod.epoch_keys.write().unwrap());
+        assert_eq!(offer(&mac, &pod, &letter.row.env_id), 0);
+        assert!(pod.reactions_json(&letter.row, &dana).is_empty());
+        *pod.epoch_keys.write().unwrap() = held;
+        let retiring = keys.retiring(now + 15 * 86_400_000).unwrap();
+        assert!(pod.rekey_before_retire(&retiring).unwrap() > 0);
+        assert_eq!(pod.reactions_json(&letter.row, &dana).iter().map(|r| r["text"].as_str().unwrap()).collect::<Vec<_>>(), ["thanks"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// h.bob's letter to dana, and dana.lab beside her at the pod.
+    fn letter_beside() -> (Node, Node, Caller, String) {
+        let (mac, pod, _ops, bob) = sealed_net();
+        hold(&pod, "dana.lab", &Seed::generate());
+        for n in [&pod, &mac] { n.members.write().unwrap().nodes[1].names.push("dana.".into()); }
+        pod.certify_identities();
+        for c in pod.store.certs_at(None, i64::MAX).unwrap() { mac.take_cert(&c).unwrap(); }
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        let id = mac.current_send(&bob, "h.bob/plan", json!({ "text": "for dana" }), None).unwrap().row.env_id;
+        (mac, pod, bob, id)
+    }
+
+    fn reads(n: &Node, name: &str, id: &str) -> bool {
+        let row = n.store.row_of(id).unwrap().unwrap();
+        let seed = n.held().into_iter().find(|h| h.0 == name).unwrap().1;
+        n.store.visible(&row, &n.verify(&token(&seed, name, n)).unwrap())
+    }
+
+    /// A grant as a program of h.bob's own could write it: for the letter `id` with the key `ck`.
+    fn grant_to(mac: &Node, bob: &Caller, to: &str, thread: &str, id: &str, ck: &[u8; 32]) {
+        let meta = json!({ "grant": [{ "env": id, "ck": currents_core::b64u(ck) }] }).to_string();
+        mac.post(bob, &json!({ "to": to, "thread": thread, "mode": "private", "meta": meta, "text": "key grant" })).unwrap();
+    }
+
+    /// Whom a grant lets read a letter is asked of the letter: one with another key, or for another thread, lets nobody in,
+    /// however the letter opens and whichever comes first. It takes no right one with it and stands in the way of none.
+    #[test]
+    fn a_grant_counts_only_with_the_letters_own_key_and_current() {
+        for before in [true, false] {
+            for wrong in ["key", "thread"] {
+                let (mac, pod, bob, id) = letter_beside();
+                let own = mac.store.content_key(&id).unwrap().unwrap();
+                if !before { assert_eq!(offer(&mac, &pod, ""), 0); }
+                if wrong == "key" { grant_to(&mac, &bob, "dana.lab", "h.bob/plan", &id, &[0; 32]); } else { grant_to(&mac, &bob, "dana.lab", "lunch", &id, &own); }
+                offer(&mac, &pod, &id);
+                let held: i64 = pod.store.conn().query_row("SELECT count(*) FROM grants WHERE env_id = ?", [&id], |r| r.get(0)).unwrap();
+                assert_eq!(held, 0, "nothing counts by it, {wrong}, before: {before}");
+                assert_eq!(offer(&mac, &pod, ""), 0);
+                assert!(reads(&pod, "dana", &id) && !reads(&pod, "dana.lab", &id), "{wrong}, before: {before}");
+                mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+                assert_eq!(offer(&mac, &pod, ""), 0);
+                assert!(reads(&pod, "dana.lab", &id), "a right one lets it in, {wrong}, before: {before}");
+
+                // Both wait for the letter, the wrong one first.
+                let (mac, pod, bob, id) = letter_beside();
+                grant_to(&mac, &bob, "dana.lab", "h.bob/plan", &id, &[0; 32]);
+                offer(&mac, &pod, &id);
+                mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+                offer(&mac, &pod, &id);
+                assert_eq!(offer(&mac, &pod, ""), 0);
+                assert!(reads(&pod, "dana.lab", &id), "the right one counts");
+            }
+        }
+    }
+
+    /// An open grant beside a private one for the same letter: it opens nothing, and the private one counts as it would alone.
+    #[test]
+    fn an_open_grant_leaves_the_private_one_beside_it() {
+        for first in [true, false] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            let id = current_with_a_letter(&mac, &pod, &bob);
+            let open = open_grant(&mac, &pod, &id);
+            if first { pod.ingest(open.clone()).unwrap(); }
+            mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+            assert_eq!(offer(&mac, &pod, &id), 0);
+            if !first { pod.ingest(open).unwrap(); }
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            assert!(reads(&pod, "dana", &id), "the open one first: {first}");
+        }
+    }
+
+    /// A store of an older version: what its grants say is looked at once. Those that are right go on, also where the letter
+    /// that carried one is gone, one for a letter not here waits for it, and the others go.
+    #[test]
+    fn the_grants_of_an_older_store_are_looked_at_once() {
+        let (mac, mut pod, bob, id) = letter_beside();
+        let (own, lab) = (mac.store.content_key(&id).unwrap().unwrap(), fmt_key(&pod.held().into_iter().find(|h| h.0 == "dana.lab").unwrap().1.public()));
+        let later = mac.current_send(&bob, "h.bob/plan", json!({ "text": "later" }), None).unwrap().row.env_id;
+        assert_eq!(offer(&mac, &pod, &later), 0);
+        let old = |env: &str, key: &str, ck: &[u8; 32], thread: &str| {
+            pod.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', ?)",
+                                     [env, key, &currents_core::b64u(ck), thread]).unwrap();
+        };
+        old(&id, &lab, &own, "h.bob/plan");
+        old(&id, "another key", &[0; 32], "h.bob/plan");
+        old(&id, "another thread", &own, "lunch");
+        old(&later, &lab, &[0; 32], "h.bob/plan");
+        pod.store.conn().execute("DELETE FROM settings WHERE k = 'grants_sorted'", []).unwrap();
+        let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+        let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
+        drop(pod);
+        pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+        assert_eq!(pod.store.granted_keys(&id).unwrap(), [lab]);
+        assert!(pod.store.granted_keys(&later).unwrap().is_empty());
+        assert_eq!(pod.store.grants_due(&later).unwrap().len(), 1);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        assert!(reads(&pod, "dana", &later) && !reads(&pod, "dana.lab", &later));
+        assert!(pod.store.grants_due(&later).unwrap().is_empty());
+    }
+
+    /// The creator's clock was ahead when it made the current, or when it added somebody, and is right again; its node was
+    /// started again since or not. Whom it takes out then is out, here and wherever the change comes, and nothing more is
+    /// sealed to that one.
+    #[test]
+    fn a_removal_counts_though_the_clock_was_ahead_before_it() {
+        for ahead in [120_000, 1_200_000, 15 * 86_400_000i64] {
+            for restart in [false, true] {
+                let (mut mac, pod, _ops, bob, _dana) = plan_of_two();
+                mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+                // What a node writes with such a clock, as its own store has it afterwards.
+                let ts = ts_from_millis(now_millis() + ahead);
+                mac.store.conn().execute("UPDATE messages SET ts = ?, day = substr(?, 1, 10) WHERE kind = 'event'", [&ts, &ts]).unwrap();
+                if restart {
+                    let path = std::path::PathBuf::from(mac.store.conn().path().unwrap());
+                    let (seed, list, held) = (mac.seed.clone(), mac.members.read().unwrap().clone(), mac.held());
+                    drop(mac);
+                    mac = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+                }
+                take_out(&mac, &bob, "dana");
+                assert_eq!(in_plan(&mac), ["h.bob", "h.heron"], "{ahead} ms ahead, restart: {restart}");
+                let dana = fmt_key(&pod.held().into_iter().find(|h| h.0 == "dana").unwrap().1.public());
+                let next = mac.current_send(&bob, "h.bob/plan", json!({ "text": "without dana" }), None).unwrap();
+                assert!(!next.row.wrapped_to.contains(&dana), "{ahead} ms ahead, restart: {restart}");
+                // Added again, it is in, and out again after one more removal.
+                mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+                assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron"]);
+                take_out(&mac, &bob, "dana");
+                assert_eq!(in_plan(&mac), ["h.bob", "h.heron"]);
+                // A sync gets every removal now, whatever its date.
+                let out: Vec<String> = mac.store.conn().prepare("SELECT env_id FROM messages WHERE kind = 'event' AND meta LIKE '%\"remove\"%'").unwrap()
+                    .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+                let served: Vec<String> = [0, 1].iter().flat_map(|d| mac.store.ids_for_day(&ts_from_millis(now_millis() + d * 86_400_000)[..10], "", 1000, &mac.served()).unwrap()).collect();
+                assert!(out.len() == 2 && out.iter().all(|id| served.contains(id)), "{ahead} ms ahead, restart: {restart}");
+                assert_eq!(mac.store.served_day_hashes(&mac.served()).unwrap(), mac.store.day_hashes_scan(Some(&mac.served())).unwrap());
+            }
+        }
+    }
+
+    /// Whoever is taken out has dated a change of its own almost as far ahead as others take. The removal is dated well before
+    /// that and names it, so a computer whose clock is behind takes it at once, and one that was added there stays in.
+    #[test]
+    fn a_removal_is_not_dated_after_what_the_removed_one_dated_ahead() {
+        let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+        mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+        let ts = ts_from_millis(now_millis() + currents_core::envelope::FUTURE_SKEW_MS - 1500);
+        mac.store.conn().execute("UPDATE messages SET sender = 'dana', ts = ?1, day = substr(?1, 1, 10) WHERE kind = 'event' AND meta LIKE '%\"add\"%' AND meta LIKE '%h.heron%'", [&ts]).unwrap();
+        assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron"]);
+        take_out(&mac, &bob, "dana");
+        assert_eq!(in_plan(&mac), ["h.bob", "h.heron"]);
+        let at: String = mac.store.conn().query_row("SELECT ts FROM messages WHERE kind = 'event' AND meta LIKE '%\"remove\"%'", [], |r| r.get(0)).unwrap();
+        assert!(at < ts_from_millis(now_millis() + THEIRS_AHEAD_MS + 1000), "{at}");
     }
 }

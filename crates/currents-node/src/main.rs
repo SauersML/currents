@@ -236,6 +236,7 @@ async fn run(path: &Path) -> Result<()> {
                 let due = n.kel_view().states.values().any(|s| s.pending_recovery.is_some_and(|t| t as i64 <= currents_core::now_millis()));
                 if due { n.refresh(); }
                 n.kel_duties();
+                if let Err(e) = n.retake_waiting() { tracing::error!("taking key grants again: {e:#}"); }
             }).await;
         }
     });

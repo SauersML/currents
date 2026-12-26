@@ -117,6 +117,9 @@ impl Default for Sessions {
 
 impl Sessions {
     /// Whether a live view has this id. Whoever sends one knows the link, or has seen a request of its page.
+    #[cfg(test)]
+    pub fn count(&self) -> usize { self.open.lock().unwrap().len() }
+
     fn knows(&self, id: &[u8]) -> bool {
         <[u8; 16]>::try_from(id).is_ok_and(|id| self.open.lock().unwrap().get(&id).is_some_and(|v| v.auth.who.exp_ms > now_millis()))
     }
@@ -218,9 +221,8 @@ async fn take_body(s: &AppState, body: Body, full: bool) -> Result<(Vec<u8>, Opt
         if n > UI_EXCHANGE_BODY { return Err(ApiError::new(413, "the request is too large")); }
         if refused.is_some() { continue; }
         if n > SMALL && permit.is_none() {
-            // Fewer than 16 bytes so far: then this chunk alone is over SMALL, and it holds the id.
-            let id = if out.len() >= 16 { &out[..16] } else { &chunk[..16] };
-            if !full || !s.ui.knows(id) { refused = Some(expired()); } else {
+            let id: Vec<u8> = out.iter().chain(&chunk).take(16).copied().collect();
+            if !full || !s.ui.knows(&id) { refused = Some(expired()); } else {
                 permit = s.ui.large.clone().try_acquire_owned().ok();
                 if permit.is_none() {
                     refused = Some(ApiError::new(503, "this computer is taking other files from its pages just now; try again in some seconds"));
@@ -231,6 +233,11 @@ async fn take_body(s: &AppState, body: Body, full: bool) -> Result<(Vec<u8>, Opt
         out.extend_from_slice(&chunk);
     }
     match refused { Some(e) => Err(e), None => Ok((out, permit)) }
+}
+
+/// Whether a request dated `t`, any number at all, is of about `now`.
+fn fresh(now: i64, t: i64) -> bool {
+    now.abs_diff(t) <= FRESH_MS as u64
 }
 
 /// POST /ui/api/x. Anything that does not open under a live view's key gets the same 401; a stale or repeated request
@@ -256,7 +263,7 @@ pub async fn exchange(s: AppState, body: Body, full: bool) -> Response {
     let taken = match s.ui.open.lock().unwrap().get_mut(&id) {
         Some(v) => {
             v.seen.retain(|_, at| *at >= now - FRESH_MS);
-            let ok = (now - t).abs() <= FRESH_MS && (16..=64).contains(&rid.len()) && v.seen.len() < MAX_SEEN;
+            let ok = fresh(now, t) && (16..=64).contains(&rid.len()) && v.seen.len() < MAX_SEEN;
             !(ok && v.seen.insert(rid.clone(), t).is_none())
         }
         None => return expired().into_response(),
@@ -449,12 +456,15 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
     Ok(json_resp(out, 200))
 }
 
-async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Path(id): axum::extract::Path<String>)
+/// GET /ui/api/files/{id}: an attachment. With ?open=1 somebody opens it: it is fetched if it waited for that, and stays when
+/// its writer is put out. Without, the page only shows what is here.
+async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Path(id): axum::extract::Path<String>, RawQuery(raw): RawQuery)
     -> Result<Response, ApiError> {
     if !currents_core::envelope::is_id(&id) {
         return Err(ApiError::new(404, "no such file"));
     }
-    let (f, bytes) = blocking(&s.node, move |n| n.download(&id, &who)).await?;
+    let opens = params(&raw).get("open").is_some_and(|v| v == "1");
+    let (f, bytes) = blocking(&s.node, move |n| if opens { n.open_file(&id, &who) } else { n.download(&id, &who) }).await?;
     // Served only to the page's fetch (blob URLs), never rendered as a document.
     let mut r = (axum::http::StatusCode::OK, bytes).into_response();
     let h = r.headers_mut();
@@ -556,7 +566,14 @@ pub(crate) mod client {
 
 #[cfg(test)]
 mod tests {
-    use super::{derive, frame, mask, open, seal, unframe, MIN_ANSWER};
+    use super::{derive, frame, fresh, mask, open, seal, unframe, FRESH_MS, MIN_ANSWER};
+
+    #[test]
+    fn a_request_is_of_now_or_it_is_not_whatever_number_it_is_dated() {
+        let now = currents_core::now_millis();
+        for t in [now, now - FRESH_MS, now + FRESH_MS] { assert!(fresh(now, t), "{}", t - now); }
+        for t in [now - FRESH_MS - 1, now + FRESH_MS + 1, 0, i64::MAX, i64::MIN, now.wrapping_add(i64::MIN)] { assert!(!fresh(now, t), "{t}"); }
+    }
 
     #[test]
     fn sealed_frames_pad_to_a_power_of_two_and_open_only_under_their_key_and_id() {
@@ -595,6 +612,29 @@ mod tests {
         for no in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "createContextualFragment", "DOMParser", "srcdoc", "eval(", "new Function",
                    "setAttribute('on", " style=\"", " onclick=\"", " onload=\"", "javascript:"] {
             assert!(!page.contains(no), "{no}");
+        }
+    }
+
+    /// A large request is known by its first 16 bytes, however they are cut into pieces on the way.
+    #[tokio::test]
+    async fn a_large_request_is_known_by_its_id_however_it_is_cut() {
+        use super::{take_body, AppState, Body, Bytes, Caller, SMALL};
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let s = AppState { node: std::sync::Arc::new(node), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
+        let (key, _) = s.ui.open(who, true);
+        let id = derive(&currents_core::b64u_decode(&key).unwrap()).0;
+        let whole = [&id[..], &vec![7u8; SMALL + 100]].concat();
+        for cut in [0, 1, 8, 15, 16, 17, 100] {
+            let send = |b: &[u8]| {
+                let parts: Vec<Result<Bytes, std::io::Error>> = vec![Ok(Bytes::copy_from_slice(&b[..cut])), Ok(Bytes::copy_from_slice(&b[cut..]))];
+                Body::from_stream(futures::stream::iter(parts))
+            };
+            let got = take_body(&s, send(&whole), true).await;
+            assert!(got.is_ok_and(|(b, permit)| b == whole && permit.is_some()), "cut after {cut}");
+            let mut other = whole.clone();
+            other[0] ^= 1;
+            assert_eq!(take_body(&s, send(&other), true).await.map(|_| ()).unwrap_err().status, 401, "cut after {cut}");
         }
     }
 

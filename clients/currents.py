@@ -1021,7 +1021,7 @@ def full_name(word, book):
     # The name a session means by WORD: bob.tests by "tests" or by "bob.tests", bob by "bob".
     word = _addr(word).lstrip("@")
     if len(word) > 48:
-        raise Fail("%s... is longer than 48 characters; pick a shorter word" % _one_line(word[:40]))
+        raise Fail("%s... is longer than 48 characters. %s" % (_one_line(word[:40]), names_rule(book)))
     if not re.fullmatch(r"[a-z0-9_][a-z0-9._-]*", word) or word.endswith("."):
         raise Fail("a name is made of letters, digits, hyphens and underscores: %r is not. %s" % (word[:60], names_rule(book)))
     prefix, names = own_prefix(book), node_names() or []

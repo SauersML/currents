@@ -419,6 +419,27 @@ fn vouched_id(a: &Agent) -> String {
     format!("{} {}", norm(&a.name), fmt_key(&a.key))
 }
 
+/// What a writer is charged for an attachment that is on its way (`Node::charge_blob`).
+pub struct Charged<'a> {
+    meter: &'a Mutex<crate::meter::Meter>,
+    writer: Option<PublicKey>,
+    left: f64,
+}
+
+impl Charged<'_> {
+    /// All of it is here: BYTES.
+    pub fn came(mut self, bytes: usize) {
+        self.left -= bytes as f64;
+    }
+}
+
+impl Drop for Charged<'_> {
+    fn drop(&mut self) {
+        // Giving back asks for no share of anybody's.
+        if let Some(w) = &self.writer { self.meter.lock().unwrap().charge(w, [0.0, -self.left], [0.0; 2], &[], now_millis()); }
+    }
+}
+
 impl Node {
     pub fn new(
         store: Store,
@@ -857,10 +878,12 @@ impl Node {
         }
     }
 
-    /// Charges (or with negative `bytes`, refunds) attachment bytes to the node that wrote the envelope naming it.
-    pub fn charge_blob(&self, id: &str, bytes: f64) -> Result<()> {
-        let Some(writer) = self.store.blob_writer(id)? else { return Ok(()) };
-        self.charge(&writer, [0.0, bytes], &self.members.read().unwrap().clone())
+    /// Charges the fetch of attachment `id`, of at most `bytes`, to the node that wrote the envelope naming it. What does not
+    /// come of them is given back, however the fetch ends.
+    pub fn charge_blob(&self, id: &str, bytes: f64) -> Result<Charged<'_>> {
+        let Some(writer) = self.store.blob_writer(id)? else { return Ok(Charged { meter: &self.meter, writer: None, left: 0.0 }) };
+        self.charge(&writer, [0.0, bytes], &self.members.read().unwrap().clone())?;
+        Ok(Charged { meter: &self.meter, writer: Some(writer), left: bytes })
     }
 
     pub(crate) fn vouched_agents(&self, members: &MemberList) -> Vec<Agent> {
@@ -5079,9 +5102,11 @@ pub(crate) mod tests {
         assert_eq!(node.store.blob_writer(&blob).unwrap(), Some(node_b.public()));
         *node.meter.lock().unwrap() = crate::meter::Meter::default();
         let full = MAX_BLOB as f64;
-        assert_eq!((0..100).take_while(|_| node.charge_blob(&blob, full).is_ok()).count(), BURST as usize);
-        assert!(node.charge_blob(&blob, full).unwrap_err().downcast_ref::<Deferred>().is_some());
-        node.charge_blob(&blob, 100.0 - full).unwrap();
+        let mut under_way: Vec<_> = (0..100).map_while(|_| node.charge_blob(&blob, full).ok()).collect();
+        assert_eq!(under_way.len(), BURST as usize);
+        assert!(node.charge_blob(&blob, full).err().unwrap().downcast_ref::<Deferred>().is_some());
+        under_way.pop().unwrap().came(100);
+        assert!(node.charge_blob(&blob, full).is_err(), "it did cost its 100 bytes");
         assert!(node.charge_blob(&blob, full - 200.0).is_ok(), "a 100-byte attachment frees the rest of its reservation");
     }
 

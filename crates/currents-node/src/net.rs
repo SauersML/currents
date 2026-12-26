@@ -2215,25 +2215,25 @@ impl Ctx {
                 let (cap, trust) = (block_in_place(|| node.store.blob_cap(&id))?, *node.trust.borrow());
                 if !kept.lacking.due(&id, cap, std::time::Instant::now()) || node.refused_from(&source, &id) { continue; }
                 if !block_in_place(|| node.fetch_now(&id, cap))? { continue; }
-                let full = cap as f64;
-                if let Err(e) = block_in_place(|| node.charge_blob(&id, full)) {
-                    node.note_refused(&id, &source, trust, &e);
-                    continue;
-                }
+                let charged = match block_in_place(|| node.charge_blob(&id, cap as f64)) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        node.note_refused(&id, &source, trust, &e);
+                        continue;
+                    }
+                };
                 let most = 4 * cap.div_ceil(3) + (1 << 20);
                 let answer = call_within(&conn, &network, &Req::Blob { id: id.clone() }, most).await;
                 if answer.is_err() { // larger than its letter says, or the line broke
-                    let _ = block_in_place(|| node.charge_blob(&id, -full));
                     kept.lacking.missed(id.clone(), cap, std::time::Instant::now());
                 }
                 let Some(b64) = answer?.blob else {
-                    let _ = block_in_place(|| node.charge_blob(&id, -full));
                     kept.lacking.missed(id, cap, std::time::Instant::now());
                     continue;
                 };
                 let data = currents_core::b64u_decode(&b64)
                     .filter(|d| (40..=cap).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id);
-                let _ = block_in_place(|| node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full));
+                charged.came(data.as_ref().map_or(0, Vec::len));
                 match data {
                     Some(data) => {
                         block_in_place(|| node.store.put_blob(&id, &data, currents_core::now_millis()))?;
@@ -2807,9 +2807,12 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 kept.prompted = prompted;
                 sessions.start(peer, async move {
                     let began = std::time::Instant::now();
-                    let ended = match tokio::time::timeout(SESSION_TIMEOUT, c.sync_with(peer, &mut kept)).await {
+                    let longest = SESSION_TIMEOUT;
+                    #[cfg(test)]
+                    let longest = if tests::cut_off(&c.node) { Duration::from_secs(2) } else { longest };
+                    let ended = match tokio::time::timeout(longest, c.sync_with(peer, &mut kept)).await {
                         Ok(r) => r.map_err(|e| format!("{e:#}")),
-                        Err(_) => Err(format!("not done after {} s", SESSION_TIMEOUT.as_secs())),
+                        Err(_) => Err(format!("not done after {} s", longest.as_secs())),
                     };
                     let key = peer.as_bytes();
                     let dialable = relayed || c.node.members.read().unwrap().node_by_key(key).is_some_and(|n| !n.addrs.is_empty())
@@ -4618,17 +4621,40 @@ mod tests {
     /// An attachment whose fetch breaks off costs its writer nothing: more of them than a writer's share holds are all asked for.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fetch_that_breaks_off_is_not_charged_to_the_writer() -> Result<()> {
+        breaking_off(false).await
+    }
+
+    /// The same where the peer never ends its answer and the time for the whole sync runs out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fetch_that_is_cut_off_is_not_charged_to_the_writer() -> Result<()> {
+        breaking_off(true).await
+    }
+
+    static CUT_OFF: std::sync::Mutex<Vec<PublicKey>> = std::sync::Mutex::new(Vec::new());
+
+    /// Whether the syncs of NODE have two seconds instead of an hour.
+    pub(super) fn cut_off(node: &Node) -> bool {
+        CUT_OFF.lock().unwrap().contains(&node.me())
+    }
+
+    /// ENDLESS: the peer goes on with its answer for ever.
+    async fn breaking_off(endless: bool) -> Result<()> {
         use crate::node::tests::{junk, throwaway};
         /// Answers a question for an attachment with half an answer, and tells what it is asked.
         #[derive(Debug)]
-        struct Peer(mpsc::UnboundedSender<String>);
+        struct Peer(mpsc::UnboundedSender<String>, bool);
         impl ProtocolHandler for Peer {
             async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                     let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
                     let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let half = matches!(req, Req::Blob { .. });
                     let resp = if let Req::Blob { id } = req { let _ = self.0.send(id); b"{\"blob\":\"".to_vec() } else { serde_json::to_vec(&Resp::default()).unwrap() };
                     send.write_all(&resp).await.map_err(AcceptError::from_err)?;
+                    while half && self.1 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        send.write_all(b"A").await.map_err(AcceptError::from_err)?;
+                    }
                     send.finish().map_err(AcceptError::from_err)?;
                 }
                 Ok(())
@@ -4644,7 +4670,8 @@ mod tests {
         let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
         let (tx, mut asked) = mpsc::unbounded_channel();
-        let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx)).spawn();
+        let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx, endless)).spawn();
+        if endless { CUT_OFF.lock().unwrap().push(node.me()); }
         let nodes = running(nodes).await?;
         let mut seen = std::collections::BTreeSet::new();
         let all = tokio::time::timeout(Duration::from_secs(90), async {

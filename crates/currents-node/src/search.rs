@@ -54,6 +54,7 @@ impl Found {
             for k in ["id", "env", "seq", "ts", "from", "sub", "to", "thread", "current", "mode", "late"] {
                 if !m[k].is_null() { hit[k] = m[k].take(); }
             }
+            if r.notice() { hit["notice"] = json!(true); }
             hit
         }).collect();
         json!({ "hits": hits, "more": self.more })
@@ -66,8 +67,8 @@ impl Found {
         let mut out = vec![UNTRUSTED.to_string()];
         out.extend(self.hits.iter().map(|(r, line)| {
             let (place, title) = where_of(r);
-            format!("{} {}Z untrusted mail from {} [{}] via {} to {}, {place}:\n{title}> {line}", short_id(&r.env_id),
-                shown_name(&r.ts).chars().take(16).collect::<String>(), shown_name(&r.sender), shown_name(&r.sender_sub),
+            format!("{} {}Z untrusted mail from {} via {} to {}, {place}:\n{title}> {line}", short_id(&r.env_id),
+                shown_name(&r.ts).chars().take(16).collect::<String>(), crate::node::from_line(r),
                 shown_name(&node.host_name(&r.writer)), shown_names(&r.recipient))
         }));
         out.push(format!("One line of each; the whole letter: get with its id.{}", if self.more { " There are older ones too: a higher limit shows more." } else { "" }));

@@ -22,8 +22,8 @@ const REVOKE: &str = crate::wire::AGENT_REVOKE;
 pub const CERTIFY: &str = crate::wire::CERTIFY;
 
 /// An agent name: 1-48 of [A-Za-z0-9._-], starting with a letter, digit or '_', not ending with '.', not a reserved
-/// word: "all" (everyone), "islandmail" (the node's own notices; the old name, `wire::NOTICE_SENDER`), "room" (current
-/// addresses).
+/// word: "all" (everyone), `wire::NOTICE_SENDER` (the node's own notices), "room" (current addresses). Everything that
+/// was ever signed is checked by this, so it stays as it is; what a new agent may not be called is `for_currents_alone`.
 pub fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
     b.first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
@@ -31,6 +31,33 @@ pub fn valid_name(name: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
         && !name.ends_with('.')
         && !["all", crate::wire::NOTICE_SENDER, "room"].iter().any(|r| name.eq_ignore_ascii_case(r))
+}
+
+/// Whether a reader could take `name` for Currents itself, whose notices are shown as from "Currents": currents, its old
+/// name, what looks like them (current5, curr3nts, curents, cur-rents) and names under them (currents.news). An agent
+/// that is called so already keeps its name and its mail; wherever it is shown, that it is an agent is said beside it.
+pub fn like_currents(name: &str) -> bool {
+    // As `addr::skeleton`, and digits that stand for letters; doubled letters count once.
+    let squeeze = |s: &str| {
+        let mut out = String::new();
+        for c in s.chars() {
+            let c = match c { '0' => 'o', '1' | 'i' => 'l', '3' => 'e', '4' => 'a', '5' => 's', '7' => 't', c => c };
+            if !out.ends_with(c) { out.push(c) }
+        }
+        out
+    };
+    let ours = ["currents", crate::wire::NOTICE_SENDER].map(squeeze);
+    let mut begins = String::new();
+    crate::addr::norm(name).split(['.', '_', '-']).any(|part| {
+        begins.push_str(part);
+        ours.contains(&squeeze(&begins))
+    })
+}
+
+/// Whether no new agent gets this name, by a certificate or an invite: the words Currents uses itself, and
+/// `like_currents`.
+pub fn for_currents_alone(name: &str) -> bool {
+    ["all", "room", "current"].iter().any(|r| name.eq_ignore_ascii_case(r)) || like_currents(name)
 }
 
 /// A namespace entry in a trust file: an exact agent name, or a prefix ending in '.' (e.g. "ops.").
@@ -231,6 +258,16 @@ mod tests {
         assert!(!valid_name("") && !valid_name(&"a".repeat(49)));
         assert!(!valid_name("islandmail") && !valid_name("IslandMail") && !valid_name("room") && !valid_name("Room"));
         assert!(valid_name("islandmail.ops") && valid_name("rooms"));
+        // Names that older nodes gave go on being valid: their mail and their logs are read. The client has the same list.
+        for n in ["currents", "Currents", "currents.news", "currents-bot", "current5", "curr3nts", "curents", "cur-rents", "current-s", "currents_",
+                  "islandmai1", "island-mail", "1slandmail.ops"] {
+            assert!(valid_name(n) && like_currents(n) && for_currents_alone(n), "{n}");
+        }
+        for n in ["current", "Room", "all"] { assert!(for_currents_alone(n) && !like_currents(n), "{n}"); }
+        for n in ["currant", "current.affairs", "currently", "currentsea", "moss.currents", "concurrent", "recurrents", "island", "mail", "rooms", "all.day",
+                  "moss", "a.alice"] {
+            assert!(!for_currents_alone(n) && !like_currents(n), "{n}");
+        }
         assert!(valid_namespace_entry("ops.") && valid_namespace_entry("alice"));
         assert!(!valid_namespace_entry("*") && !valid_namespace_entry("all") && !valid_namespace_entry("all.")
                 && !valid_namespace_entry(".") && !valid_namespace_entry("a b."));

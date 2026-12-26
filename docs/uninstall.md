@@ -64,21 +64,17 @@ macOS and Linux:
 
 ```sh
 rm ~/.local/bin/currents ~/.local/bin/currents-node
-rm ~/.local/bin/islandmail ~/.local/bin/islandmail-node
 rm -r ~/.local/share/currents
 ```
-
-The second line is about links to the same two, for what still calls them by the [old name](old-name.md).
 
 Windows (PowerShell):
 
 ```powershell
 Remove-Item "$HOME\.local\bin\currents.cmd", "$HOME\.local\bin\currents-node.exe*"
-Remove-Item "$HOME\.local\bin\islandmail.cmd", "$HOME\.local\bin\islandmail-node.exe*"
 Remove-Item -Recurse "$HOME\.local\share\currents"
 ```
 
-The second line is about the old name, which starts the same programs.
+What else can be there from before version 0.5, or by the name Currents had then: [the page about it](old-name.md#uninstalling).
 
 The installer may also have put `~/.local/bin` on your PATH: on macOS and Linux with a line under `# Added by the
 currents installer` in your shell's startup file, on Windows in your user's Path. Other programs may use that folder

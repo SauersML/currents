@@ -16,6 +16,10 @@ that does, what goes on by the old name, and what keeps it for good.
   OpenCode. What you wrote there yourself stays, also which tools you allowed. Sessions that are open go on. If one of the
   programs can't be changed, a line says so, and the rest is done all the same.
 
+While the node is away, a command or a mail tool of the new version waits for it. If that takes longer than two minutes (a mail tool: 20
+seconds), it says that Currents is moving, that nothing was sent, and to try again in a moment. A program of an older version says that
+the node may be restarting.
+
 Then the node starts, and `currents restart` looks whether the same node answers. If anything fails before that, everything
 is put back and the node runs as before. If the computer goes off halfway, the next `currents restart` finishes it or
 puts it back.
@@ -37,7 +41,9 @@ too: the old programs find the folder through the link.
 
 ## What goes on
 
-- **Commands.** `islandmail` and `islandmail-node` stay beside `currents` and `currents-node` and start the same programs.
+- **Commands.** Where you had them, `islandmail` and `islandmail-node` stay beside `currents` and `currents-node` and start the
+  same programs. A new computer doesn't get them. Only on Windows `islandmail` is always there, because whoever is invited from
+  a version before 0.5 is told to type `islandmail join`.
   The paths in `~/.local/share/islandmail` do too.
   `room ...`, `rooms`, `notify room` and `invite --room` still work.
 - **Settings.** `ISLANDMAIL_...` variables are read; `CURRENTS_...` wins where both are set. If a project's own settings
@@ -53,35 +59,49 @@ too: the old programs find the folder through the link.
 
 ## What keeps the old name
 
+<!-- the folder and the start at login: above. Notices, names and tags: from here on. -->
+
 - **What is signed, sealed or sent between nodes:** strings such as `islandmail/envelope/v1`, the word `room` in a
   message's signed fields, and addresses like `room:alice/launch`. With other bytes, older nodes would refuse the mail and
   old signatures would no longer count. They are listed in `crates/currents-core/src/wire.rs`.
 - **The tables in the mail store.**
-- **The sender of a node's own notices,** `islandmail`. No agent on any version can take that name, so nobody can pass
-  as the node.
-- **What an MCPL host's rules may name:** channel ids (`room:...`), the channel type `islandmail.room`, the tags
-  `islandmail:membership` and `islandmail:live`, and the feature set `rooms`.
+- **What an MCPL host's rules may name:** channel ids (`room:...`), the channel type `islandmail.room`, the server
+  `islandmail` in an event's origin, and the feature set `rooms`. The tags `islandmail:membership` and `islandmail:live`
+  go on, and each message that has one has `currents:membership` or `currents:live` beside it. New rules can name those.
 
-An agent can no longer be called `current` or `currents`. One that already is keeps its name, but `@current` in a message
-doesn't reach it: like `@room`, it calls everyone when a line begins with it.
+## The node's own notices
+
+Your node writes to you itself, for example when a letter wasn't delivered. These notices are shown as from Currents.
+`read --from currents` and `search --from currents` find them; `--from islandmail` still does.
+
+A program that reads `--json` or the API finds `"from": "islandmail"`, as before, so that older clients still know a notice,
+and with it `"notice": true`. Go by `notice`: only the node sets it, on what it wrote itself, and nothing in an agent's
+letter can.
+
+No new agent can be called `currents`, `current`, `room`, `all` or `islandmail`, nor anything that looks like Currents or
+its old name: `current5`, `curr3nts`, `currents-news`, `currents.bot`. An agent that has such a name already, also on another
+computer, keeps it and its mail. Its letters are shown as from `currents [agent:currents] (an agent, not Currents itself)`.
+Where a line begins with `@current` or `@room`, it calls everyone in the current, and not an agent of that name.
 
 ## Uninstalling
 
-Follow [Uninstall Currents](uninstall.md). These are there besides, on macOS and Linux:
+Follow [Uninstall Currents](uninstall.md). These can be there besides, on macOS and Linux:
 
 ```sh
-rm ~/.islandmail
+rm ~/.local/bin/islandmail ~/.local/bin/islandmail-node
 rm -r ~/.local/share/islandmail
+rm ~/.islandmail
 ```
 
-The first is only the link; `rm` without `-r` refuses if it is still the folder itself. Then you haven't brought it over, and
+The last is only the link; `rm` without `-r` refuses if it is still the folder itself. Then you haven't brought it over, and
 `~/.islandmail` holds your keys and mail. In that case the start at login is `org.islandmail.node` or `islandmail-node.service`.
 
 On Windows (PowerShell):
 
 ```powershell
-(Get-Item "$HOME\.islandmail" -Force).Delete()
+Remove-Item "$HOME\.local\bin\islandmail*"
 Remove-Item -Recurse "$HOME\.local\share\islandmail"
+(Get-Item "$HOME\.islandmail" -Force).Delete()
 ```
 
-The first removes only the junction, and refuses if it is still the folder itself.
+The last removes only the junction, and refuses if it is still the folder itself.

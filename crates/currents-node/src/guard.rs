@@ -25,7 +25,7 @@ use currents_core::{now_millis, ts_from_millis, Agent, MemberList, Mode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::node::{shown_name, ApiError, Caller, Deferred, Node, MAX_BLOB};
+use crate::node::{shown_name, who_shown, ApiError, Caller, Deferred, Node, MAX_BLOB};
 use crate::store::{Row, Store, NAMING};
 
 const HOUR_MS: i64 = 3_600_000;
@@ -332,7 +332,7 @@ impl Store {
     /// `agent` was shown these rows: they no longer count as waiting.
     pub(crate) fn held_read(&self, agent: &str, rows: &[Row]) -> Result<()> {
         let agent = norm(agent);
-        for r in rows.iter().filter(|r| r.sender_sub == currents_core::wire::NOTICE_SUB) {
+        for r in rows.iter().filter(|r| r.notice()) {
             if self.read().prepare_cached("SELECT 1 FROM notice_about WHERE id = ? AND told = 0")?.exists([r.id])? {
                 self.conn().execute("UPDATE notice_about SET told = 1 WHERE id = ?", [r.id])?;
             }
@@ -458,7 +458,7 @@ impl Node {
         let mut out = Vec::new();
         for ((r, may), since) in rows.iter().zip(taking_part).zip(since) {
             // No rule and no limit holds for the node's own notices.
-            if !may || (r.writer == me && r.sender_sub == currents_core::wire::NOTICE_SUB) {
+            if !may || (r.writer == me && r.notice()) {
                 if may { tx.prepare_cached("UPDATE notice_about SET told = 1 WHERE id = ? AND told = 0")?.execute([r.id])?; }
                 out.push(may);
                 continue;
@@ -589,7 +589,7 @@ impl Node {
     /// (how many, the line on them) of the letters that wait for `agent` without having woken it, the muted ones left out, as
     /// the client's notices say it. For a host over MCPL.
     pub(crate) fn waiting_line(&self, agent: &str) -> Result<Option<(i64, String)>> {
-        let all: Vec<_> = self.waiting_for(agent)?.into_iter().filter(|w| w.2 != "muted").map(|w| (shown_name(&w.0), w.1, w.2, w.3)).collect();
+        let all: Vec<_> = self.waiting_for(agent)?.into_iter().filter(|w| w.2 != "muted").map(|w| (w.0, w.1, w.2, w.3)).collect();
         let n: i64 = all.iter().map(|w| w.3).sum();
         Ok((n > 0).then(|| (n, format!("- {n} more letter{} waiting unread, without having woken you: {}. Why, and how to change it: the tool wake_in, \
             without a current", if n == 1 { " is" } else { "s are" }, listed(&all)))))
@@ -1101,7 +1101,7 @@ fn listed(waiting: &[(String, String, String, i64)]) -> String {
         match by.iter_mut().find(|b| b.0 == *from) { Some(b) => b.1 += n, None => by.push((from.clone(), *n)) }
     }
     let more: i64 = by.iter().skip(8).map(|b| b.1).sum();
-    let mut out: Vec<String> = by.iter().take(8).map(|(from, n)| format!("{n} from {from}")).collect();
+    let mut out: Vec<String> = by.iter().take(8).map(|(from, n)| format!("{n} from {}", who_shown(from))).collect();
     if more > 0 { out.push(format!("{more} from others")); }
     out.join(", ")
 }

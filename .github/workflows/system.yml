@@ -278,6 +278,12 @@ jobs:
         shell: powershell
         run: |
           Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
+          # A computer that never had the old name gets only the word that an old inviter tells people to type.
+          .\install.ps1 -From dist
+          if (Test-Path "$HOME\.local\bin\islandmail-node.exe") { throw "a new computer got the old program" }
+          & "$HOME\.local\bin\islandmail.cmd" join --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "islandmail join does not run" }
+          Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
           Invoke-WebRequest -UseBasicParsing "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.4.4/install.ps1" -OutFile old-install.ps1
           .\old-install.ps1 -Tag v0.4.4
           # Its first node, with a letter.

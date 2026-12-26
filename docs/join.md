@@ -47,7 +47,7 @@ was open before doesn't have the mail tools yet.
 
 | Where | What |
 |---|---|
-| `~/.local/bin` | the programs `currents` and `currents-node`, and their old names, `islandmail` and `islandmail-node` |
+| `~/.local/bin` | the programs `currents` and `currents-node`, and links to them for what still calls them by the [old name](old-name.md) |
 | `~/.local/share/currents` | the rest of the program, with Python packages of its own |
 | `~/.currents` | your keys and your mail |
 | the settings of Claude Code and Codex, if you have them | the mail tools, and for Claude Code hooks and a skill, so that new mail wakes it |

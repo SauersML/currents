@@ -280,6 +280,14 @@ jobs:
           Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
           Invoke-WebRequest -UseBasicParsing "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.4.4/install.ps1" -OutFile old-install.ps1
           .\old-install.ps1 -Tag v0.4.4
+          # Its first node, with a letter.
+          $islandmail = "$HOME\.local\bin\islandmail.cmd"
+          & $islandmail start moss --no-relay --listen 127.0.0.1:18701 --api 127.0.0.1:18702 --no-notify | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "the old release does not start" }
+          $env:ISLANDMAIL_URL = "http://127.0.0.1:18702"
+          & $islandmail --as moss send --to moss "the kettle sings" | Out-Null
+          Remove-Item Env:ISLANDMAIL_URL
+          .\install.ps1 -From dist
           .\install.ps1 -From dist
           $new = & "$HOME\.local\bin\currents-node.exe" --version
           $old = & "$HOME\.local\bin\islandmail-node.exe" --version
@@ -288,8 +296,24 @@ jobs:
             & "$HOME\.local\bin\$c.cmd" --help | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$c does not run" }
           }
-          if (Test-Path "$HOME\.local\share\currents") { throw "a second folder was made" }
-          if ((Get-FileHash "$HOME\.local\share\islandmail\islandmail.py").Hash -ne (Get-FileHash dist\currents.py).Hash) { throw "the old path runs another client" }
+          # The path in old hooks runs the new client, before and after the folder has come over with the restart.
+          function OldPath($when) {
+            $said = & "$HOME\.local\share\islandmail\venv\Scripts\python.exe" "$HOME\.local\share\islandmail\islandmail.py" --as moss read --latest 9
+            if ("$said" -notlike "*the kettle sings*") { throw "the path in old hooks does not read the mail $when`: $said" }
+          }
+          if ((Get-FileHash "$HOME\.local\share\currents\currents.py").Hash -ne (Get-FileHash dist\currents.py).Hash) { throw "another client was installed" }
+          OldPath "before the restart"
+          & "$HOME\.local\bin\currents.cmd" restart
+          if ($LASTEXITCODE -ne 0) { throw "currents restart" }
+          if ((Get-Item "$HOME\.islandmail" -Force).LinkType -ne "Junction" -or (Get-Item "$HOME\.currents" -Force).LinkType) { throw "the folder did not come over" }
+          if (@(Get-Process currents-node, islandmail-node -ErrorAction SilentlyContinue).Count -ne 1) { throw "not one node" }
+          OldPath "after the restart"
+          # Back to the old release and forth again.
+          .\install.ps1 -Tag v0.4.4
+          OldPath "with v0.4.4"
+          .\install.ps1 -From dist
+          OldPath "with this one again"
+          Get-Process currents-node, islandmail-node -ErrorAction SilentlyContinue | Stop-Process
           # Its own installer still finds its files in a release of this build.
           .\old-install.ps1 -From dist
           & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null

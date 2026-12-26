@@ -4365,6 +4365,7 @@ def read_mail_file(path):
     if text.startswith("imr1"):
         reply, _, text = text.partition("\n")
         reply = reply.strip()
+        text = text.lstrip(" \t\r\n")
         if not re.fullmatch(r"imr1[A-Za-z0-9]{1,4096}", reply):
             raise Fail("invalid reply in mail file")
     if not text.startswith("cm1."):
@@ -4377,7 +4378,7 @@ def unread_mail_file(peer, why):
                      "currents exchange NAME --folder DIR\n" % (peer, why))
 
 
-def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file="", expected=None):
+def exchange(local, peer, config=None, incoming=None, folder=None, reply="", file="", expected=None, outgoing_only=False):
     # Only an explicitly chosen shared directory is read automatically. By default write to
     # this client's private outbox and read just the file the person handed us.
     _, cfg, _, _ = node_config(config)
@@ -4391,7 +4392,7 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
         raise Fail("no shared mail directory at %s" % folder)
     if incoming:
         _, file = read_mail_file(incoming)
-    elif shared:
+    elif shared and not outgoing_only:
         try:
             _, file = read_mail_file(mail_file(folder, peer, local))
         except FileNotFoundError:
@@ -4432,7 +4433,7 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
             except (ValueError, TypeError, KeyError, AttributeError):
                 raise Fail("could not check the outgoing mail file")
             if not included:
-                raise Fail("the outgoing file does not include this letter")
+                raise Fail("the outgoing file does not include this letter. It may still be held or no longer fit")
         if reply:
             path = os.path.join(folder, "join-" + os.path.basename(path))
         write_private(path, (reply + "\n" if reply else "") + result["file"] + "\n", create_dirs=not shared)
@@ -4444,8 +4445,14 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
 def cmd_exchange(a):
     if a.config:
         use_node(node_config(a.config)[1])
+    # Check the full envelope hash from the retry command. Looking up a short
+    # message ID would mark a letter read, even if it came from the other side.
+    if a.include is not None and not re.fullmatch(r"[0-9a-f]{64}", a.include):
+        raise Fail("--include needs the full envelope hash from the retry command")
     local = load_identity(a.as_, create=False)["name"]
-    path, added, count = exchange(local, a.peer, a.config, a.file, a.folder)
+    path, added, count = exchange(local, a.peer, a.config, a.file, a.folder, expected=a.include)
+    if a.include:
+        print("File includes the requested letter, delivery unconfirmed.")
     print("%d new %s here. Read with currents read --to-me" % (added, "letter" if added == 1 else "letters"))
     print("For %s, public keys and %d sealed %s in %s" % (a.peer, count, "letter" if count == 1 else "letters", path))
     if not a.folder:
@@ -4470,35 +4477,50 @@ def mail_command(a):
                      "search", "watch", "wait", "download", "react", "list", "current"):
         return a.fn(a)
     folder, peer = env_var("EXCHANGE_DIR"), env_var("EXCHANGE_WITH")
-    auto = folder and peer and a.cmd in ("read", "who", "send", "dm", "reply", "get")
-    if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or auto or ephemeral():
+    shared = folder and peer and a.cmd in ("read", "who", "send", "dm", "reply", "get")
+    if a.cmd == "exchange" or (a.cmd == "accept" and a.file) or shared or ephemeral():
         ensure_local(a)
-    if auto:
+    # Only the pair using the folder depends on it. A reply's recipients are known
+    # after reading the original, which may itself arrive in this exchange.
+    if shared and a.cmd == "send":
+        shared = not a.open and _addr(a.to) == _addr(peer)
+    elif shared and a.cmd == "dm":
+        shared = _addr(a.name) == _addr(peer)
+    if shared:
         try:
             exchange(load_identity(a.as_, create=False)["name"], peer, folder=folder)
         except (Fail, ValueError, OSError) as e:
-            if a.cmd not in ("read", "who", "get"):
-                raise
-            sys.stderr.write("currents: file exchange failed (%s). Showing local mail only.\n" % _one_line(str(e)))
+            failure = "file exchange failed (%s)" % _one_line(str(e))
+            if a.cmd in ("send", "dm"):
+                raise Fail("nothing was sent: " + failure)
+            if a.cmd == "reply":
+                a.failed_exchange = (peer, failure)
+            else:
+                sys.stderr.write("currents: %s. Showing what the node has now.\n" % failure)
     posted = a.fn(a)
     if not (a.cmd in ("send", "dm", "reply") and posted):
         return
     local, to = posted["from"], posted["to"]
     if posted["mode"] != "private" or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,47}", to) or to.endswith(".") \
-            or _addr(to) in ("all", _addr(local)) or (auto and _addr(to) != _addr(peer)):
+            or _addr(to) in ("all", _addr(local)):
         return
-    if not (auto or ephemeral() or os.path.isfile(mail_file(os.path.join(DIR, "outbox"), local, to))):
+    # Even with a shared folder, a different pair may have its own private outbox.
+    shared = shared and _addr(to) == _addr(peer)
+    if not (shared or ephemeral() or os.path.isfile(mail_file(os.path.join(DIR, "outbox"), local, to))):
         return
     if posted.get("files"):
         sys.stderr.write("currents: letters with attachments need a live connection and stay out of mail files\n")
         return
     try:
-        path, _, _ = exchange(local, to, folder=folder if auto else None, expected=posted["env"])
-        action = "updated the shared file" if auto else "pass this file privately to %s:" % to
+        # The incoming file was already processed before posting.
+        path, _, _ = exchange(local, to, folder=folder if shared else None, expected=posted["env"], outgoing_only=True)
+        action = "updated the shared file" if shared else "pass this file privately to %s:" % to
         sys.stderr.write("currents: letter %s ready, delivery unconfirmed. %s %s\n" % (posted["id"], action, path))
     except (Fail, ValueError, OSError) as e:
-        retry = as_typed("currents", "exchange", to, *(["--folder", folder] if auto else []))
-        sys.stderr.write("currents: letter stored here, file exchange failed (%s). Retry %s, not the send\n" % (e, retry))
+        retry = as_typed("currents", "--as", local, "exchange", to, "--include", posted["env"],
+                         *(["--folder", folder] if shared else []))
+        sys.stderr.write("currents: letter %s stored here, file exchange failed (%s). Retry only the exchange, "
+                         "do not send again:\n%s\n" % (posted["id"], _one_line(str(e)), retry))
 
 
 def cmd_accept(a):
@@ -4685,14 +4707,25 @@ def cmd_reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
     ident, m = letter_of(load_identity(a.as_, using="reply"), a.id)
-    text = sys.stdin.read() if a.text == "-" else a.text
+
+    def check_folder(to):
+        failed = getattr(a, "failed_exchange", None)
+        if failed and _addr(to) == _addr(failed[0]):
+            raise Fail("nothing was sent: " + failed[1])
+
+    def reply_text():
+        return sys.stdin.read() if a.text == "-" else a.text
+
     if a.dm:
         if _addr(m["from"]) == _addr(ident["name"]):
             raise Fail("that is your own message; --dm answers its author")
-        return current_post(ident, dm_id(ident["name"], m["from"]), text, a.file, reply_to=m["env"])
+        check_folder(m["from"])
+        return current_post(ident, dm_id(ident["name"], m["from"]), reply_text(), a.file, reply_to=m["env"])
     # Only a post in a current answers in its current: plain mail can name any thread, a current's or a DM's included.
     if named_current(m):
-        return current_post(ident, m["thread"], text, a.file, reply_to=m["env"], everybody=a.open)
+        if m["thread"].startswith("dm:"):
+            check_folder(m["to"] if _addr(m["from"]) == _addr(ident["name"]) else m["from"])
+        return current_post(ident, m["thread"], reply_text(), a.file, reply_to=m["env"], everybody=a.open)
     if a.open and m["mode"] != "members":
         raise Fail("nothing was sent: %s is a private letter, and its answer is private too" % a.id)
     # Plain mail: back to the sender and the other recipients, in its thread and mode.
@@ -4707,7 +4740,9 @@ def cmd_reply(a):
     to = [x for x in [m["from"]] + named
           if _addr(x) != me and not (m["mode"] == "members" and _addr(x) in ("all", "*"))]
     to = ",".join({_addr(x): x for x in reversed(to)}[n] for n in dict.fromkeys(map(_addr, to))) or ident["name"]
-    r = post(ident, to, m["thread"], text, upload(ident, a.file), m["mode"], m["env"])["message"]
+    if m["mode"] == "private":
+        check_folder(to)
+    r = post(ident, to, m["thread"], reply_text(), upload(ident, a.file), m["mode"], m["env"])["message"]
     where, title = titled("thread", r["thread"])
     print("replied %s to %s in %s%s%s" % (r["id"], _names(r["to"]), where, who_reads(r, None), "\n" + title.rstrip("\n") if title else ""))
     if team:
@@ -10567,6 +10602,7 @@ def main():
     p.add_argument("peer", metavar="NAME")
     p.add_argument("file", nargs="?", metavar="FILE", help="the mail file they gave you")
     p.add_argument("--folder", help="read their file and replace yours in this shared directory")
+    p.add_argument("--include", metavar="HASH", help="retry only if this letter fits in the file (full envelope hash)")
     p.add_argument("--config", help="the local node config")
     p.add_argument("--bin", help="node executable if stopped")
     p.set_defaults(fn=cmd_exchange)

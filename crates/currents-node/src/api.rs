@@ -154,7 +154,9 @@ fn from_another_page(req: &axum::extract::Request) -> bool {
     let socket = req.headers().contains_key(header::UPGRADE);
     if !socket && (req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD) { return false }
     let own = word(header::HOST).map(|h| format!("http://{h}"));
-    word(header::ORIGIN).is_some_and(|o| Some(&o) != own.as_ref() && (!socket || o.starts_with("http")))
+    // A program may name an origin of its own making for a WebSocket; a page's is one of these.
+    let page = |o: &str| o == "null" || ["http:", "https:", "file:"].iter().any(|s| o.starts_with(s));
+    word(header::ORIGIN).is_some_and(|o| Some(&o) != own.as_ref() && (!socket || page(&o)))
 }
 
 pub fn guarded(app: Router, allowed: Vec<String>) -> Router {
@@ -1095,6 +1097,8 @@ mod tests {
             assert!(foreign("POST", Some(o), false), "{o}");
         }
         assert!(foreign("GET", Some("https://gloom.example"), true) && !foreign("GET", Some("https://gloom.example"), false));
+        for o in ["null", "file://", "http://127.0.0.1:9999"] { assert!(foreign("GET", Some(o), true), "{o} on a WebSocket"); }
+        assert!(!foreign("GET", Some("http://127.0.0.1:8787"), true) && !foreign("GET", Some("myhost://agent"), true));
     }
 
     /// One request over TCP: the status code.

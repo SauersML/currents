@@ -830,6 +830,23 @@ mod tests {
         assert!(!asked(&dir).iter().any(|v| v["text"].as_str().unwrap().contains("a far shell")));
     }
 
+    /// The same for somebody who is let in later: the posts that can be shown go, and it is done.
+    #[test]
+    fn who_is_let_in_later_gets_what_a_guard_can_be_shown() {
+        let (mac, [_, eve, _], dir) = with_folder();
+        let (reef, _) = mac.new_current(&eve, "reef", &["dana".into(), "h.finn".into()], "", false).unwrap();
+        let f = mac.upload(&eve, "list.txt", "text/plain", b"one shell").unwrap()["id"].clone();
+        let env = mac.current_send(&eve, &reef, json!({ "text": "a far shell", "files": [f] }), None).unwrap().row.env_id.clone();
+        mac.current_send(&eve, &reef, json!({ "text": "a near shell" }), None).unwrap();
+        assert_eq!(mac.store.conn().execute("UPDATE messages SET files = json_set(files, '$[0].size', 10) WHERE env_id = ?", [&env]).unwrap(), 1);
+        set(&dir, "h.eve", PEARL);
+        let finn = mac.agents().into_iter().find(|a| a.name == "h.finn").unwrap();
+        assert_eq!(mac.pass_on_own(&reef, &finn).map_err(|e| e.message).unwrap(), (true, 1));
+        let texts: String = asked(&dir).iter().map(|v| v["text"].to_string()).collect();
+        assert!(texts.contains("a near shell") && !texts.contains("a far shell"), "{texts}");
+        assert_eq!(mac.pass_on_own(&reef, &finn).map_err(|e| e.message).unwrap(), (false, 0), "once");
+    }
+
     /// A guard that takes its time for each attachment gets a long history in parts, and all of it.
     #[test]
     fn a_long_history_is_shown_in_parts() {

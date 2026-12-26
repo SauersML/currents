@@ -3594,7 +3594,7 @@ impl Node {
     /// while it was left out here, it gets the keys of now. They go to the current, as a vouched member takes them nowhere
     /// else: where history starts with one's own join, only for posts that every member of now may read.
     /// Whether that was still to be done, and how many posts a guard couldn't be shown, which stay here.
-    fn pass_on_own(&self, current: &str, a: &Agent) -> Result<(bool, usize), ApiError> {
+    pub(crate) fn pass_on_own(&self, current: &str, a: &Agent) -> Result<(bool, usize), ApiError> {
         let done = format!("passed_on:{current} {}", vouched_id(a));
         if self.store.has_setting(&done)? { return Ok((false, 0)) }
         let state = self.current_state(current)?.filter(|s| s.private());

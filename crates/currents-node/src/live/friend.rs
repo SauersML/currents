@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,15 +21,19 @@ use futures::channel::mpsc;
 use futures::{SinkExt, StreamExt};
 use currents_core::now_ts;
 use serde_json::{json, Map, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
-use super::{carry, join_may_go, joining, of, socket_only, valid_name, Program, Times, Upgrade, CLOSED, OTHER_KEY};
+use super::{carry, join_may_go, joining, of, socket_only, valid_name, Program, Times, Upgrade, CLOSED, CLOSE_WAIT, OTHER_KEY};
 use crate::api::AppState;
 use crate::mcpl::{Host, EXPIRED};
 use crate::node::{break_tags, one_line, plain_name, ApiError, Caller, Node};
 
 /// The longest message either side may send.
 const MAX_LINE: usize = 1_000_000;
+/// Bytes that may wait for a server that does not read, each message counted with MESSAGE more. Past it the connection is
+/// given up, and begins anew.
+const MAX_WAITING: usize = 2 * MAX_LINE;
+const MESSAGE: usize = 64;
 /// How long the host's first question for the tools waits for the other agent to be there.
 const FIRST_WAIT: Duration = Duration::from_secs(10);
 /// How long the server may take to answer the greeting and the grant.
@@ -75,9 +80,25 @@ pub async fn handler(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQ
 /// side).
 struct Wire {
     put: mpsc::UnboundedSender<Message>,
+    /// What is in `put` and has not gone out yet.
+    waiting: Arc<AtomicUsize>,
     get: mpsc::Receiver<Message>,
     /// What has come of a line that is not whole yet.
     part: Vec<u8>,
+    /// Ends the connection, also while a message is on its way to a server that does not read.
+    stop: Arc<Notify>,
+    /// Dropped with the wire: what waits has CLOSE_WAIT to go out, then the connection ends all the same.
+    _here: oneshot::Sender<()>,
+}
+
+impl Wire {
+    /// False: too much waits already, and LINE is not sent.
+    fn put(&self, line: String) -> bool {
+        if self.waiting.load(Relaxed) > MAX_WAITING { return false }
+        self.waiting.fetch_add(line.len() + MESSAGE, Relaxed);
+        let _ = self.put.unbounded_send(Message::Binary(Bytes::from(line))); // `get` says if it is gone
+        true
+    }
 }
 
 type Joining = Pin<Box<dyn Future<Output = Result<Wire, ApiError>> + Send>>;
@@ -91,10 +112,20 @@ fn join(node: &Arc<Node>, who: &Caller, id: &str, times: Times, wait: Duration) 
         if !seat.end.puts || !seat.end.gets {
             return Err(ApiError::new(409, format!("{id} goes one way only; a server needs both")));
         }
-        let (put, stream) = mpsc::unbounded();
+        let (put, stream) = mpsc::unbounded::<Message>();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let left = waiting.clone();
+        let stream = stream.inspect(move |m| if let Message::Binary(b) = m { left.fetch_sub(b.len() + MESSAGE, Relaxed); });
         let (sink, get) = mpsc::channel(16);
+        let (stop, (here, gone)) = (seat.end.stop.clone(), oneshot::channel::<()>());
+        let end = stop.clone();
+        tokio::spawn(async move {
+            let _ = gone.await;
+            tokio::time::sleep(CLOSE_WAIT).await;
+            end.notify_one();
+        });
         tokio::spawn(carry(Program { sink: Box::pin(sink.sink_map_err(|_| ())), stream: Box::pin(stream), raw: false }, line, seat));
-        Ok(Wire { put, get, part: Vec::new() })
+        Ok(Wire { put, waiting, get, part: Vec::new(), stop, _here: here })
     })
 }
 
@@ -161,12 +192,22 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, id: String, replac
         if !node.active(&who) {
             break (4001, EXPIRED);
         }
+        let mut full = false;
         if let Some(w) = &wire {
             for m in std::mem::take(&mut between.to_server) {
                 // The agent's own words are in its calls; the rest is this node's, but for what a host says of a push.
                 let Some(m) = between.checked(&node, &who, m).await else { continue };
-                let _ = w.put.unbounded_send(Message::Binary(Bytes::from(m.to_string() + "\n"))); // `get` says if it is gone
+                full = !w.put(m.to_string() + "\n");
+                if full {
+                    w.stop.notify_one(); // it takes nothing, so nothing is waited for
+                    break
+                }
             }
+        }
+        if full {
+            between.lost(format!("{}'s server does not read what it is sent", between.from));
+            (wire, away) = (None, Instant::now());
+            next = Some(join(&node, &who, &id, Times::Again, Duration::from_secs(1)));
         }
         for m in between.to_host.drain(..) {
             if !matches!(tokio::time::timeout(Duration::from_secs(15), sink.send(Message::Text(m.to_string().into()))).await, Ok(Ok(()))) {

@@ -25,6 +25,7 @@ import time
 
 from in_time import in_time
 from two_nodes import Network, check, report, req, run_client, suite_args, wait_for
+from view_load import memory
 
 
 def free(port):
@@ -663,6 +664,56 @@ def main():
         n = sum("connected with bob" in s for s in list(x.said))
         check("a program that fails at once starts less and less often", 2 <= n <= 6 and any("exit code 3" in s for s in x.said), "%d times in 20 s: %s" % (n, x.said[-3:]))
         one.p.stdin.close()
+        x.kill()
+
+        # A server that asks and asks, and reads no answer.
+        asks = ("import json, time; q = json.dumps({'jsonrpc': '2.0', 'id': 'x' * 900000, 'method': 'ping'})\n"
+                "for _ in range(150): print(q, flush=True)\ntime.sleep(60)")
+        node = net.nodes["b"].proc.pid
+        x = live("a", "alice", "offer", "deaf", "--to", "bob", "--", sys.executable, "-c", asks)
+        says(x, "bob: alice/deaf is open")
+        before, most = memory(node), 0
+        if before:  # it can't be asked on Windows
+            one = host("b", "bob", "alice/deaf")
+            says(x, "connected with bob")
+            for _ in range(60):
+                most = max(most, memory(node) or 0)
+                time.sleep(0.25)
+            check("what a server does not read fills no memory", most - before < 60, "%.0f MB, then %.0f" % (before, most))
+            code, out = net.client("b", "--as", "bob", "whoami")
+            check("and the node goes on", code == 0, out)
+            one.p.stdin.close()
+        x.kill()
+
+        # A server that reads no more once it is asked to rest. Its place is free again when the host has gone, or too much waits.
+        rests = serves.replace("'method' in m:\n", "'method' in m:\n        if 'rest' in l: import time; time.sleep(600)\n", 1)
+        x = live("a", "alice", "offer", "rests", "--to", "bob", "--", sys.executable, "-c", rests)
+        says(x, "bob: alice/rests is open")
+        sent = lambda: [c["sent"] for c in req("GET", net.api["b"], "/api/live", net.token("b", "bob"))[1]["connections"] if c["id"] == "alice/rests"]  # noqa: E731
+
+        def stuck(h):
+            # Calls one by one until the last of them doesn't leave the node.
+            for i in range(100):
+                was = sent()
+                h.say({"id": "rest %d" % i, "method": "tools/call", "params": {"name": "alice__look", "arguments": {"rest": "x" * 900000}}})
+                if i and not wait_for(lambda: sent() != was, timeout=4)[0]:
+                    return i + 1
+        one = host("b", "bob", "alice/rests")
+        check("it answers before", "seen" in looks(one), str(x.said))
+        n = stuck(one)
+        check("then what it is sent waits", n, "%s calls" % n)
+        one.p.stdin.close()
+        two = host("b", "bob", "alice/rests")
+        got, t = wait_for(lambda: "seen" in looks(two), timeout=45, every=1)
+        check("when its host has gone, the next one gets in", got, "%.0fs %s" % (t, x.said[-3:]))
+        n = stuck(two)
+        for i in range(4):
+            two.say({"id": "more %d" % i, "method": "tools/call", "params": {"name": "alice__look", "arguments": {"rest": "x" * 900000}}})
+        told, t = wait_for(lambda: "more 0" in two.answers, timeout=20)
+        check("when too much waits the calls are answered", told and "does not read" in str(two.answers["more 0"]), "%s calls, %.0fs" % (n, t))
+        got, t = wait_for(lambda: "seen" in looks(two), timeout=45, every=1)
+        check("and the connection begins anew", got, "%.0fs %s" % (t, x.said[-3:]))
+        two.p.stdin.close()
         x.kill()
 
         # Three ways to end it early.

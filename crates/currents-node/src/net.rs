@@ -2222,7 +2222,10 @@ impl Ctx {
                 }
                 let most = 4 * cap.div_ceil(3) + (1 << 20);
                 let answer = call_within(&conn, &network, &Req::Blob { id: id.clone() }, most).await;
-                if answer.is_err() { kept.lacking.missed(id.clone(), cap, std::time::Instant::now()); } // larger than its letter says, or the line broke
+                if answer.is_err() { // larger than its letter says, or the line broke
+                    let _ = block_in_place(|| node.charge_blob(&id, -full));
+                    kept.lacking.missed(id.clone(), cap, std::time::Instant::now());
+                }
                 let Some(b64) = answer?.blob else {
                     let _ = block_in_place(|| node.charge_blob(&id, -full));
                     kept.lacking.missed(id, cap, std::time::Instant::now());
@@ -4608,6 +4611,47 @@ mod tests {
         for (_, net) in nodes {
             net.shutdown().await?;
         }
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// An attachment whose fetch breaks off costs its writer nothing: more of them than a writer's share holds are all asked for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fetch_that_breaks_off_is_not_charged_to_the_writer() -> Result<()> {
+        use crate::node::tests::{junk, throwaway};
+        /// Answers a question for an attachment with half an answer, and tells what it is asked.
+        #[derive(Debug)]
+        struct Peer(mpsc::UnboundedSender<String>);
+        impl ProtocolHandler for Peer {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let resp = if let Req::Blob { id } = req { let _ = self.0.send(id); b"{\"blob\":\"".to_vec() } else { serde_json::to_vec(&Resp::default()).unwrap() };
+                    send.write_all(&resp).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (me, other, writer) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&me, &other, &writer], "olga");
+        let addr = list.nodes[1].addrs[0].clone();
+        let nodes = stopped(std::slice::from_ref(&list), std::slice::from_ref(&me), &[])?;
+        let node = nodes[0].0.clone();
+        let ids: Vec<String> = (0..crate::node::BURST as u8 + 2).map(|i| blake3::hash(&[i]).to_hex().to_string()).collect();
+        for id in &ids { node.ingest(junk(&writer, &throwaway(1), vec![id.clone()]))?.context("a letter")?; }
+        let peer = endpoint_builder(false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx)).spawn();
+        let nodes = running(nodes).await?;
+        let mut seen = std::collections::BTreeSet::new();
+        let all = tokio::time::timeout(Duration::from_secs(90), async {
+            while seen.len() < ids.len() { seen.insert(asked.recv().await.unwrap()); }
+        }).await;
+        assert!(all.is_ok(), "{} of {} attachments were asked for", seen.len(), ids.len());
+        for (_, net) in nodes { net.shutdown().await?; }
         router.shutdown().await?;
         Ok(())
     }

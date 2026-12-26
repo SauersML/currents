@@ -534,6 +534,8 @@ pub struct Store {
     /// attachment names match is shown to that viewer only as a stub (`withheld_stub`).
     withhold: std::sync::RwLock<Vec<(String, regex_automata::meta::Regex)>>,
     lock: std::fs::File,
+    #[cfg(test)]
+    pub(crate) counts: &'static crate::counted::Counts,
 }
 
 /// The content rule a node applies until its config says otherwise (config "withhold"; `{}` turns it off).
@@ -989,7 +991,13 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock,
+                                #[cfg(test)] counts: Box::leak(Box::default()) };
+        #[cfg(test)]
+        {
+            let readers = store.readers.get_mut().unwrap();
+            for db in readers.free.iter().chain([&*store.db.get_mut().unwrap(), &*store.trust.get_mut().unwrap()]) { store.counts.watch(db); }
+        }
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -1320,7 +1328,8 @@ impl Store {
 
     /// The first row here that was written on the day of TS or later: whoever wants only those reads no row before it.
     pub fn first_of_day(&self, ts: &str) -> Result<Option<i64>> {
-        Ok(self.read().prepare_cached("SELECT MIN(id) FROM messages WHERE day >= ?")?.query_row([ts.get(..10).unwrap_or("")], |r| r.get(0))?)
+        // Not this node's own notices, whose day is 'local', later than any date: the first of them is as old as the store.
+        Ok(self.read().prepare_cached("SELECT MIN(id) FROM messages WHERE day >= ? AND day < 'local'")?.query_row([ts.get(..10).unwrap_or("")], |r| r.get(0))?)
     }
 
     /// Return rows in local-id order, at most `limit` (1000) or PAGE_CHARS of text, under the viewer's content rule.

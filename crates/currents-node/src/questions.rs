@@ -234,4 +234,24 @@ mod tests {
         assert_eq!(node.owed_line(&me).unwrap(), "");
         assert_eq!(node.questions_json(&me, Side::ToMe, None).unwrap(), json!({ "n": 0, "letters": [] }));
     }
+
+    /// `read` and `whoami` ask this each time. Every store's first row is a notice of its own node, with no date.
+    #[test]
+    fn letters_from_before_the_time_asked_for_cost_nothing() {
+        let work = |old: i64| {
+            let (node, alice, ..) = crate::node::tests::setup();
+            let key = currents_core::keys::fmt_key(&alice.public());
+            let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
+            node.store.insert_notice("n", "a.alice", &key, "readers", "Who can read your mail").unwrap().unwrap();
+            node.store.conn().execute_batch("BEGIN").unwrap();
+            for i in 0..old { letter(&node, &format!("old{i}"), 200 * 1440 - i, "mail", ("moss", "a.alice"), "Still there?", None, &[&key]); }
+            letter(&node, "new", 60, "mail", ("moss", "a.alice"), "When does it go?", None, &[&key]);
+            node.store.conn().execute_batch("COMMIT").unwrap();
+            let (work, line) = node.store.counts.of(|| node.owed_line(&me).unwrap());
+            assert!(line.starts_with("1 letter waits for your answer: "), "{line}");
+            work.steps
+        };
+        let (few, many) = (work(20), work(1000));
+        assert!(many < few + 100, "{few} steps with 20 old letters, {many} with 1000");
+    }
 }

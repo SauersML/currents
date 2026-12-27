@@ -2303,6 +2303,8 @@ impl Ctx {
                 }
             }
         }
+        // Before the first answer: what the peer gets from now on need not be in it.
+        let began = currents_core::now_millis();
         // The first question on the open connection, too, waits no longer than that: a peer that says over a new connection
         // that it has something may have lost this one.
         let mut first = None;
@@ -2377,7 +2379,6 @@ impl Ctx {
         } else {
             self.apply_trust(trust, crate::store::MAX_SYNC_CERTS).await?;
         }
-        let began = currents_core::now_millis();
         // Key event logs before envelopes (mail from a rotated key needs the rotation), paged.
         let mut kel_complete = true;
         let (mut kel, mut more, mut prev_after) = (kel_first, kel_more, 0i64);
@@ -2389,6 +2390,7 @@ impl Ctx {
         };
         let mut pages = 0;
         let mut resumed = false;
+        let mut saved = resume.map_or(0, |l| l.after);
         loop {
             anyhow::ensure!(kel.len() <= crate::kel::SYNC_PAGE, "oversize key event log page");
             let n = node.clone();
@@ -2412,8 +2414,12 @@ impl Ctx {
                 break;
             };
             anyhow::ensure!(next_after > prev_after, "non-increasing kel_more");
-            if pages >= MAX_KEL_PAGES {
+            // After each page: a session that breaks off is gone on with there.
+            if next_after > saved {
+                saved = next_after;
                 kept.kel = Some(KelLook { after: next_after, through: false, ..way });
+            }
+            if pages >= MAX_KEL_PAGES {
                 kel_complete = false;
                 break;
             }
@@ -2429,7 +2435,7 @@ impl Ctx {
             let page = call(&conn, &network, &Req::Kel { after: ask_after }).await?;
             if ask_after > next_after && page.kel.is_empty() && page.kel_more.is_none() {
                 // Peer's KEL rowids shrank (e.g. recreated store): restart from page 2.
-                kept.kel = None;
+                (kept.kel, saved) = (None, 0);
                 prev_after = next_after;
                 let page = call(&conn, &network, &Req::Kel { after: next_after }).await?;
                 (kel, more) = (page.kel, page.kel_more);
@@ -6377,8 +6383,48 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_way_through_long_logs_takes_back_no_later_sync() -> Result<()> { long_key_logs(Logs::AfterQuiet).await }
 
+    /// On a line that breaks after every 40 pages, too, the way comes to its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_way_through_long_logs_goes_on_after_a_session_that_broke_off() -> Result<()> { long_key_logs(Logs::Breaks).await }
+
+    /// What a peer comes to have while it answers the first question need not be in the answer, so it doesn't count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_counts_from_before_its_first_question() -> Result<()> {
+        #[derive(Debug, Clone)]
+        struct Slow(Arc<std::sync::Mutex<Vec<i64>>>);
+        impl ProtocolHandler for Slow {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    if matches!(req, Req::Certs | Req::CertsSince { .. }) {
+                        self.0.lock().unwrap().push(currents_core::now_millis());
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    send.write_all(&serde_json::to_vec(&Resp::default()).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c, came) = (Seed::generate(), Seed::generate(), Arc::default());
+        let list = on_loopback(&[&a, &c], "olga");
+        let mut nodes = stopped(&[list.clone(), list], &[a, c.clone()], &[])?;
+        let (_, addr, ..) = nodes.pop().unwrap();
+        let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, Slow(Arc::clone(&came))).spawn();
+        let (node, net) = running(nodes).await?.pop().unwrap();
+        until("a sync is through", || node.synced.lock().unwrap().contains_key(&c.public())).await;
+        let at = node.synced.lock().unwrap()[&c.public()];
+        assert!(at <= came.lock().unwrap()[0], "it counts from after the question came");
+        net.shutdown().await?;
+        router.shutdown().await?;
+        Ok(())
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Logs { TrustChanges, RefusedFirst, AfterQuiet }
+    enum Logs { TrustChanges, RefusedFirst, AfterQuiet, Breaks }
 
     async fn long_key_logs(what: Logs) -> Result<()> {
         use currents_core::kel::{commitment, Event, Payload, Witnesses, ROLE_KEY};
@@ -6387,16 +6433,22 @@ mod tests {
         struct ManyKelPages { first: String, early: String, tail: String, total: i64, asked: Arc<AtomicU64>, what: Logs }
         impl ProtocolHandler for ManyKelPages {
             async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                let mut pages = 0;
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                     let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
                     let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
                     let mut resp = Resp::default();
+                    pages += matches!(req, Req::Kel { .. }) as usize;
+                    if self.what == Logs::Breaks && pages > 40 {
+                        conn.close(1u32.into(), b"broken");
+                        return Ok(());
+                    }
                     match req {
                         Req::Certs | Req::CertsSince { .. } => {
                             resp.kel = vec![self.first.clone()];
                             resp.kel_more = Some(1);
                             // As a node that keeps the connection to its guest, and says whether there is anything new.
-                            if self.what != Logs::TrustChanges {
+                            if matches!(self.what, Logs::RefusedFirst | Logs::AfterQuiet) {
                                 resp.caps = ["scoped", "fetches_receipts", "guest_receipts", "guest_vouches"].map(String::from).into();
                                 resp.seen = Some("mark".into());
                             }
@@ -6494,8 +6546,12 @@ mod tests {
             until("the time goes on", || at() >= now).await;
         }
         if what == Logs::AfterQuiet {
-            asked.store(0, Relaxed);
-            until("only the short question is asked", || { let n = at(); std::thread::sleep(Duration::from_millis(1500)); at() > n && asked.load(Relaxed) == 0 }).await;
+            until("only the short question is asked", || {
+                asked.store(0, Relaxed);
+                let n = at();
+                std::thread::sleep(Duration::from_millis(1500));
+                at() > n && asked.load(Relaxed) == 0
+            }).await;
             node.trust.send_modify(|g| *g += 1);
             let (mut last, now) = (std::cell::Cell::new(at()), currents_core::now_millis());
             until("everything was asked again", || {

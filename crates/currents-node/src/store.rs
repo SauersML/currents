@@ -3824,6 +3824,11 @@ impl Store {
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
+    /// The same as a note (`Store::note`), for a mark that may be lost.
+    pub fn note_mark(&self, of: &str, agent: &str, kind: &str) -> Result<()> {
+        self.note(|db| Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind]).map(|_| ())?))
+    }
+
     pub fn drop_marks(&self, of: &str, kind: &str) -> Result<()> {
         self.conn().execute("DELETE FROM receipts_sent WHERE of = ? AND kind = ?", params![of, kind])?;
         Ok(())

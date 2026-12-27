@@ -139,8 +139,9 @@ impl Node {
         Ok(out)
     }
 
+    /// A note: without it the peer is asked once more.
     pub(crate) fn note_listed(&self, peer: &PublicKey, id: &str) -> Result<()> {
-        self.store.claim_receipt(id, &fmt_key(peer), LISTED).map(|_| ())
+        self.store.note_mark(id, &fmt_key(peer), LISTED)
     }
 
     pub(crate) fn forget_listed(&self, id: &str) -> Result<()> {

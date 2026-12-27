@@ -19,6 +19,19 @@ pub fn reserve(addr: SocketAddr) -> std::io::Result<TcpSocket> {
     Ok(s)
 }
 
+/// `reserve`, and where the port is taken but nobody listens on it, again for up to `wait`: the program before this one has just
+/// ended, and Windows gives its port free a moment later. One that is open fails at once.
+pub async fn reserve_within(addr: SocketAddr, wait: Duration) -> std::io::Result<TcpSocket> {
+    let began = std::time::Instant::now();
+    loop {
+        match reserve(addr) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && began.elapsed() < wait
+                && TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err() => tokio::time::sleep(Duration::from_millis(200)).await,
+            r => return r,
+        }
+    }
+}
+
 /// Opens a port held with `reserve`. Linux lets two programs hold the same one until the first of them opens it.
 pub fn open(held: TcpSocket, addr: SocketAddr) -> anyhow::Result<TcpListener> {
     match held.listen(1024) {
@@ -129,6 +142,25 @@ mod tests {
             let said = format!("{:#}", open(s, addr).unwrap_err());
             assert!(said.contains(&format!("binding {addr}: port {} is taken by ", addr.port())), "{said}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_just_given_free_is_waited_for() {
+        // Held as Windows holds the port of a program that has just ended: nobody listens, and nobody else gets it yet.
+        let before = TcpSocket::new_v4().unwrap();
+        before.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = before.local_addr().unwrap();
+        assert_eq!(reserve_within(addr, Duration::ZERO).await.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            drop(before);
+        });
+        let held = reserve_within(addr, Duration::from_secs(20)).await.unwrap();
+        // One that is open is somebody's: no waiting.
+        let _open = open(held, addr).unwrap();
+        let began = std::time::Instant::now();
+        assert_eq!(reserve_within(addr, Duration::from_secs(20)).await.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+        assert!(began.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

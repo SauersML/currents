@@ -65,6 +65,7 @@ that you can read them out or look them up.
 | O5 | web pages can be reached, but no relay |
 | O6 | this network is fine, the other computer doesn't answer |
 | O7 | the other computer doesn't answer, and no relay is in use |
+| O8 | the node still uses a relay that your settings no longer name, and it can't be reached: `currents restart` |
 | C1 | the clock is ahead |
 | C2 | the clock is behind |
 | C3 | the clock can't be compared |

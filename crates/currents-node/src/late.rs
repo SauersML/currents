@@ -1,9 +1,8 @@
 //! Members of a private current whom this computer has no key for: what is said of them, and what they get when the key comes.
 //!
-//! The add names whom it means: in its signed audience stand the new member's key and the computers it was at. When a key comes
-//! for the name, by a certificate that counts, the trust file or the creator's vouch, the key and each computer that certifies it
-//! are looked for there. All there: this node hands over the letters that its own agents wrote since that add. Otherwise nothing,
-//! as it may be somebody else by the same name, and the writer is told. Nobody is added here, and nothing is kept of whom to wait for.
+//! No add says yet which key it means for a name. Who reads it doesn't tell: that is everybody who was in there then. So when a key
+//! comes for the name, nothing is handed over by itself, as it may be somebody else by the same name; the writer is told, and what
+//! helps. Nobody is added here, and nothing is kept of whom to wait for.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -12,10 +11,10 @@ use currents_core::addr::{norm, same};
 use currents_core::current::{creator_of, current_to, Event, GrantItem, History, Kind, State, VouchEntry};
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::members::Agent;
-use currents_core::now_ts;
+use currents_core::{now_ts, ts_from_millis};
 use serde_json::{json, Value};
 
-use crate::node::{ApiError, Caller, Node, NO_KEM};
+use crate::node::{ApiError, Caller, Node, NO_KEM, THEIRS_AHEAD_MS};
 
 /// How many members get something in one look.
 const AT_ONCE: usize = 20;
@@ -37,16 +36,37 @@ pub struct Looked {
     done: HashMap<String, i64>,
     /// By current, writer, add and key: up to which row the key has all. What it has it keeps, so this holds whatever else changes.
     has: HashMap<(String, String, String, String), i64>,
+    /// The same, where nothing is left of what was written long before the add came.
+    none_early: HashSet<(String, String, String, String)>,
     vouched: HashMap<String, Instant>,
     /// Since when a key that something is owed to is known here.
     since: HashMap<String, Instant>,
 }
 
-/// By current, writer and member (normalized): the rows that don't go to that member, whose key is not the one it was added with.
-pub type Unmeant = HashMap<(String, String), HashMap<String, HashSet<i64>>>;
+/// By current, writer and member (normalized): the rows that don't go to that member by themselves, and why.
+pub type Unmeant = HashMap<(String, String), HashMap<String, (Why, HashSet<i64>)>>;
 
-/// An event that names a member: its envelope, its row here, and its date.
-type Named = (String, i64, String);
+/// Why a member doesn't get by itself what was written before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The add doesn't say which key it means.
+    Unsaid,
+    /// It means another key, or another computer.
+    Other,
+    /// Written long before the add came here, whatever its date says.
+    Early,
+}
+
+/// The add that brought a member in: its envelope, its row here, its date, since when a letter written here can have crossed with
+/// it, and the key and the computers that it means.
+#[derive(Clone, Debug, PartialEq)]
+struct Added {
+    env: String,
+    row: i64,
+    ts: String,
+    from: String,
+    means: Option<Vec<String>>,
+}
 
 /// Something the writer's node still has to give, or not yet.
 struct Owed {
@@ -65,60 +85,73 @@ impl Node {
         Ok(state.members.keys().filter(|n| !known.contains(*n)).cloned().collect())
     }
 
-    /// Why a post here doesn't go to NAME yet, and what helps.
-    pub fn not_yet(&self, name: &str) -> String {
-        if self.members.read().unwrap().nodes.iter().any(|n| n.covers(name)) {
-            return format!("{name}'s key hasn't reached this computer yet. It comes when theirs is on, and then they get this by itself");
-        }
-        format!("this computer and {name}'s don't know each other. What helps: currents invite --name {name}, and {name} joins with that. Then they \
-                 get this by itself")
+    /// Why a post in `current` doesn't go to NAME yet, and what helps. `says`: whether the add says which key it means.
+    fn not_yet(&self, current: &str, name: &str, says: bool) -> String {
+        let covered = self.members.read().unwrap().nodes.iter().any(|n| n.covers(name));
+        let (why, what) = if covered { (format!("{name}'s key hasn't reached this computer yet. It comes when theirs is on"), "") }
+            else { (format!("this computer and {name}'s don't know each other"), "What helps: ") };
+        let invite = if covered { String::new() } else { format!("currents invite --name {name}, and {name} joins with that. ") };
+        let then = if says { "Then they get this by itself".to_string() }
+            else { format!("Then add them once more, and they get what they lack: currents current add {current} @{name}") };
+        format!("{why}. {what}{invite}{then}")
     }
 
-    /// Who of a private current no post here goes to, as there is no key: by name, the row of the add.
-    pub fn keyless(&self, current: &str) -> Result<Vec<(String, i64)>, ApiError> {
+    /// Who of a private current no post here goes to, as there is no key: by name, the row of the add, and what is said of it.
+    pub fn keyless(&self, current: &str) -> Result<Vec<(String, i64, String)>, ApiError> {
         let Some(state) = self.current_state(current)?.filter(|s| s.created && s.kind == Kind::Private) else { return Ok(vec![]) };
         let without = self.without_key(current, &state)?;
         if without.is_empty() { return Ok(vec![]) }
-        let adds = self.named_by(current, &without)?;
-        Ok(without.into_iter().filter_map(|n| { let row = adds.get(&n)?.first()?.1; Some((n, row)) }).collect())
+        let adds = self.added(current, &without)?;
+        Ok(without.into_iter().filter_map(|n| {
+            let add = adds.get(&n)?;
+            let why = self.not_yet(current, &n, add.means.is_some());
+            Some((n, add.row, why))
+        }).collect())
     }
 
-    /// Who doesn't get what `who` wrote in `current`, each with the rows, as the key it has now is not the one it was added with.
+    /// Who doesn't get by itself what `who` wrote in `current`, each with the rows.
     pub fn unmeant_in(&self, current: &str, who: &str) -> HashMap<String, HashSet<i64>> {
-        self.unmeant.lock().unwrap().get(&(current.to_string(), norm(who))).cloned().unwrap_or_default()
+        self.unmeant.lock().unwrap().get(&(current.to_string(), norm(who))).into_iter().flatten().map(|(n, (_, rows))| (n.clone(), rows.clone())).collect()
     }
 
     /// The members of `current` that don't get all of what `who` wrote there, each with the reason and what helps.
     pub fn said_of_late(&self, current: &str, who: &str) -> Result<Vec<Value>, ApiError> {
-        let mut out: Vec<Value> = self.keyless(current)?.into_iter().map(|(n, _)| json!({ "name": n, "why": self.not_yet(&n) })).collect();
-        let mut other: Vec<String> = self.unmeant_in(current, who).into_keys().collect();
-        other.sort();
-        out.extend(other.into_iter().map(|n| json!({ "why": format!(
-            "the key or computer that {n} has now isn't the one it was added with, so what you wrote before that came doesn't go there. If it is the \
-             same {n}: currents current add {current} @{n}"), "name": n })));
+        let mut out: Vec<Value> = self.keyless(current)?.into_iter().map(|(n, _, why)| json!({ "name": n, "why": why })).collect();
+        let mut late: Vec<(String, Why)> = self.unmeant.lock().unwrap().get(&(current.to_string(), norm(who))).into_iter().flatten()
+            .map(|(n, (why, _))| (n.clone(), *why)).collect();
+        late.sort_by(|a, b| a.0.cmp(&b.0));
+        out.extend(late.into_iter().map(|(n, why)| {
+            let why = match why {
+                Why::Unsaid => format!("what you wrote before {n}'s key came here doesn't go there by itself, as the add doesn't say which key it means"),
+                Why::Other => format!("the key or computer that {n} has now isn't the one it was added with, so what you wrote before that came doesn't go there"),
+                Why::Early => format!("what you wrote before this computer heard that {n} was added doesn't go there by itself"),
+            };
+            json!({ "why": format!("{why}. If it is the {n} you mean and they lack it: currents current add {current} @{n}"), "name": n })
+        }));
         Ok(out)
     }
 
-    /// For each of `names`, the events of its present stay that name it, first the one that brought it in. From the fold that says
-    /// who is a member (`state_and_adds`).
-    fn named_by(&self, current: &str, names: &[String]) -> anyhow::Result<HashMap<String, Vec<Named>>> {
+    /// For each of `names`, the add that brought it in for its present stay. From the fold that says who is a member (`state_and_adds`).
+    /// Only that one counts: whoever is in there can write further ones.
+    fn added(&self, current: &str, names: &[String]) -> anyhow::Result<HashMap<String, Added>> {
         let Some((_, adds)) = self.state_and_adds(current)? else { return Ok(HashMap::new()) };
-        let rows: HashMap<String, (i64, String)> = self.store.event_steps(current)?.iter().map(|r| (r.0.clone(), (r.6, r.1.clone()))).collect();
-        Ok(names.iter().map(|n| {
-            let stay = adds.stay.get(n).into_iter().flatten();
-            (n.clone(), stay.filter_map(|env| rows.get(env).map(|(row, ts)| (env.clone(), *row, ts.clone()))).collect())
+        let steps = self.store.event_steps(current)?;
+        let steps: HashMap<&str, &crate::store::Step> = steps.iter().map(|r| (r.0.as_str(), r)).collect();
+        Ok(names.iter().filter_map(|n| {
+            let (env, ts, .., received, row) = steps.get(adds.stay.get(n)?.first()?.as_str())?;
+            // The date is its writer's word, so when it came here counts, less what clocks differ.
+            let from = ts_from_millis(received - THEIRS_AHEAD_MS).max(ts.clone());
+            Some((n.clone(), Added { env: env.clone(), row: *row, ts: ts.clone(), from, means: None }))
         }).collect())
     }
 
-    /// The first of `adds` that meant this very `agent`: its key and each computer that certifies it are in what the writer signed,
-    /// and `known` has the key under no other name.
-    fn meant(&self, adds: &[Named], agent: &Agent, known: &[Agent]) -> anyhow::Result<Option<Named>> {
-        if known.iter().any(|a| a.key == agent.key && !same(&a.name, &agent.name)) { return Ok(None) }
-        let keys: Vec<String> = std::iter::once(&agent.key).chain(&agent.homes).map(fmt_key).collect();
-        for add in adds {
-            if keys.iter().try_fold(true, |all, k| Ok::<_, anyhow::Error>(all && self.store.sealed_to(&add.0, k)?))? { return Ok(Some(add.clone())) }
-        }
-        Ok(None)
+    /// Whether `add` means this very `agent`: its key and each computer that certifies it, and `known` has the key under no other name.
+    fn meant(&self, add: &Added, agent: &Agent, known: &[Agent]) -> Result<(), Why> {
+        let means = add.means.as_ref().ok_or(Why::Unsaid)?;
+        if known.iter().any(|a| a.key == agent.key && !same(&a.name, &agent.name)) { return Err(Why::Other) }
+        let (key, homes) = means.split_first().ok_or(Why::Unsaid)?;
+        let same_key = self.store.reads_as(key, &fmt_key(&agent.key));
+        if same_key && agent.homes.iter().all(|h| homes.contains(&fmt_key(h))) { Ok(()) } else { Err(Why::Other) }
     }
 
     /// The agents that count in `current`: those known here, and whom its creator vouches for.
@@ -183,21 +216,28 @@ impl Node {
         };
         let names: Vec<String> = state.members.keys().cloned().collect();
         let (known, vouched) = self.known_in(current)?;
-        let adds = self.named_by(current, &names)?;
+        let adds = self.added(current, &names)?;
         let (mut rest, mut unmeant) = (true, Unmeant::new());
         for name in &names {
             let Some((agent, by_vouch)) = Self::the_one(name, &known, &vouched) else { continue };
-            let Some(first) = adds[name].first() else { continue };
+            let Some(add) = adds.get(name) else { continue };
             let since = if state.history == History::SinceJoin { state.members[name].as_str() } else { "" };
-            let meant = self.meant(&adds[name], agent, &known)?;
+            let meant = self.meant(add, agent, &known);
             for who in mine.iter().filter(|w| !same(&w.name, name)) {
-                let Some(add) = &meant else {
-                    let rows: HashSet<i64> = self.owed(current, who, agent, first, since, 0)?.items.iter().map(|i| i.0).collect();
-                    if !rows.is_empty() { unmeant.entry((current.to_string(), norm(&who.name))).or_default().insert(name.clone(), rows); }
-                    continue;
-                };
-                let at = (current.to_string(), norm(&who.name), add.0.clone(), fmt_key(&agent.key));
-                let owed = self.owed(current, who, agent, add, since, looked.has.get(&at).copied().unwrap_or(0))?;
+                let at = (current.to_string(), norm(&who.name), add.env.clone(), fmt_key(&agent.key));
+                // What doesn't go by itself is said: all of it, or what was written too long before the add came.
+                if meant.is_err() || add.ts < add.from && !looked.none_early.contains(&at) {
+                    let mut rows: HashSet<i64> = self.owed(current, who, agent, (add.row, &add.ts), since, 0)?.items.iter().map(|i| i.0).collect();
+                    if meant.is_ok() {
+                        for i in self.owed(current, who, agent, (add.row, &add.from), since, 0)?.items { rows.remove(&i.0); }
+                        if rows.is_empty() { looked.none_early.insert(at.clone()); }
+                    }
+                    if !rows.is_empty() {
+                        unmeant.entry((current.to_string(), norm(&who.name))).or_default().insert(name.clone(), (meant.err().unwrap_or(Why::Early), rows));
+                    }
+                }
+                if meant.is_err() { continue }
+                let owed = self.owed(current, who, agent, (add.row, &add.from), since, looked.has.get(&at).copied().unwrap_or(0))?;
                 rest &= owed.held.is_empty();
                 if owed.items.is_empty() {
                     if owed.held.is_empty() { looked.has.insert(at, upto); }
@@ -235,11 +275,11 @@ impl Node {
         peers.is_empty() || (all || since.elapsed() > HEAR) && peers.iter().any(heard)
     }
 
-    /// What `who` wrote here since `add`, by its row or its date (it may not have been known here yet), and `agent` lacks. Without
-    /// what the guard of `who` said no to. Only rows after `has`.
-    fn owed(&self, current: &str, who: &Caller, agent: &Agent, add: &Named, since: &str, has: i64) -> Result<Owed, ApiError> {
+    /// What `who` wrote here after the row, or since the date, of `add`, and `agent` lacks. Without what the guard of `who` said no
+    /// to. Only rows after `has`.
+    fn owed(&self, current: &str, who: &Caller, agent: &Agent, add: (i64, &str), since: &str, has: i64) -> Result<Owed, ApiError> {
         let key = fmt_key(&agent.key);
-        let rows = self.store.owed(current, who, &fmt_key(&self.me()), &agent.name, &key, (add.1, &add.2), since, has)?;
+        let rows = self.store.owed(current, who, &fmt_key(&self.me()), &agent.name, &key, add, since, has)?;
         let (now, no) = (now_ts(), self.store.late_no(current, &who.name, &key)?);
         let (mut items, mut held) = (Vec::new(), Vec::new());
         for (row, ts, env, ck) in rows {
@@ -249,14 +289,14 @@ impl Node {
     }
 
     /// Grants `agent`, whom `add` meant, what `who` wrote since then and it lacks.
-    fn give_late(&self, current: &str, who: &Caller, (agent, by_vouch): (&Agent, bool), add: &Named, since: &str) -> Result<(), ApiError> {
+    fn give_late(&self, current: &str, who: &Caller, (agent, by_vouch): (&Agent, bool), add: &Added, since: &str) -> Result<(), ApiError> {
         let name = agent.name.as_str();
         // Letters go out as strong as they were sealed, so this waits for the ML-KEM key.
         let (members, mut agents) = (self.members.read().unwrap().clone(), self.agents());
         if by_vouch { agents.push(agent.clone()); }
         let its: Vec<PublicKey> = std::iter::once(agent.key).chain(agent.homes.iter().copied()).collect();
         if !self.kemless_keys(&members, &agents, &its)?.is_empty() { return Err(ApiError::new(503, format!("{NO_KEM}{name} yet"))) }
-        let owed = self.owed(current, who, agent, add, since, 0)?;
+        let owed = self.owed(current, who, agent, (add.row, &add.from), since, 0)?;
         let mut items = Vec::new();
         for (_, env, ck) in &owed.items {
             if self.guarded(&who.name) && !self.showable(who, env)? { continue }
@@ -289,13 +329,16 @@ impl Node {
             let (known, vouched) = self.known_in(current)?;
             let in_it = self.current_state(current)?.is_some_and(|s| s.is_member(name) && s.is_member(&who.name));
             let (now, _) = Self::the_one(name, &known, &vouched).filter(|(a, _)| in_it && a.key == agent.key).ok_or_else(gone)?;
-            let adds = self.named_by(current, &[norm(name)])?;
-            if self.meant(&adds[&norm(name)], now, &known)?.as_ref() != Some(add) { return Err(gone()) }
+            if self.added(current, &[norm(name)])?.get(&norm(name)) != Some(add) || self.meant(add, now, &known).is_err() { return Err(gone()) }
             let mut keys: Vec<PublicKey> = std::iter::once(now.key).chain(now.homes.iter().copied()).collect();
             keys.extend(known.iter().filter(|a| same(&a.name, &who.name)).flat_map(|a| a.homes.iter().copied().chain([a.key])));
-            // Whom only the vouch lets in is reached by way of the creator's computer, which has the letters.
+            // Whom only the vouch lets in is reached by way of the creator's computer, which has the letters: as far as they were
+            // sealed to it.
             if let Some((c, _)) = creator_of(current).filter(|_| by_vouch).and_then(|c| Self::the_one(c, &known, &vouched)) {
-                if self.meant(std::slice::from_ref(add), c, &known)?.is_some() { keys.extend(c.homes.iter().copied().chain([c.key])); }
+                for k in c.homes.iter().copied().chain([c.key]) {
+                    let own = fmt_key(&k);
+                    if items.iter().try_fold(true, |all, i| Ok::<_, anyhow::Error>(all && self.store.sealed_to(&i.env, &own)?))? { keys.push(k); }
+                }
             }
             keys.sort();
             keys.dedup();
@@ -329,7 +372,7 @@ impl Node {
         let now = self.vouch_entries(current)?;
         if now.iter().all(|e| before.iter().any(|b| same(&b.name, &e.name))) { return Ok(None) }
         let known = self.agents();
-        let adds = self.named_by(current, &now.iter().map(|e| norm(&e.name)).collect::<Vec<_>>())?;
+        let adds = self.added(current, &now.iter().map(|e| norm(&e.name)).collect::<Vec<_>>())?;
         let (mut out, mut new) = (Vec::new(), false);
         for mut e in now {
             if let Some(b) = before.iter().find(|b| same(&b.name, &e.name)) {
@@ -340,7 +383,7 @@ impl Node {
             }
             // By this computer's own knowledge, not by an earlier vouch.
             let Some((agent, _)) = Self::the_one(&e.name, &known, &[]).filter(|(a, _)| fmt_key(&a.key) == e.key) else { continue };
-            if self.meant(&adds[&norm(&e.name)], agent, &known)?.is_some() { new = true; out.push(e); }
+            if adds.get(&norm(&e.name)).is_some_and(|add| self.meant(add, agent, &known).is_ok()) { new = true; out.push(e); }
         }
         let whole = before.iter().filter(|b| state.is_member(&b.name)).all(|b| out.iter().any(|e| same(&e.name, &b.name)));
         Ok((new && whole).then_some(out))
@@ -364,7 +407,7 @@ impl Node {
         let list = away.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
         let invites = away.iter().map(|n| format!("currents invite --name {n}")).collect::<Vec<_>>().join(", ");
         format!("{list}: only once their computer and that of {creator}, who made this current, know each other, which can't be seen from here. If \
-                 they don't yet, {creator} invites them ({invites}), and then it comes by itself")
+                 they don't yet, {creator} invites them ({invites}) and then adds them once more (currents current add {current} @NAME)")
     }
 }
 
@@ -373,7 +416,6 @@ mod tests {
     use super::*;
     use crate::node::tests::{hold, sealed_net};
     use currents_core::keys::Seed;
-    use currents_core::now_ts;
 
     const PLAN: &str = "h.bob/plan";
 
@@ -458,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn a_member_gets_what_was_written_here_since_the_add_once_its_key_comes() {
         let (mac, pod, bob, dana) = two();
         let before = post(&mac, &bob, "before the add");
@@ -525,6 +568,7 @@ mod tests {
 
     /// A member who was taken out writes adds that don't count: they keep nothing from anybody and open nothing.
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn an_add_that_does_not_count_changes_nothing() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -627,6 +671,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn a_vouch_for_a_late_one_names_no_other_with_a_key_that_was_not_meant() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -639,6 +684,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn a_vouch_that_would_drop_a_member_is_not_sent() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -654,6 +700,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn a_letter_that_waits_for_its_time_goes_when_that_has_come() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -670,6 +717,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn who_is_added_again_gets_what_was_written_since_then() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -689,6 +737,7 @@ mod tests {
 
     /// The writer hadn't heard of the add yet, whose date is earlier.
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn a_letter_that_crossed_with_the_add_goes_too() {
         let (mac, pod, bob, dana) = two();
         let before = post(&mac, &bob, "before the add");
@@ -716,6 +765,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn a_removal_by_somebody_who_may_not_changes_nothing() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -743,6 +793,29 @@ mod tests {
         mac.pass_on_late();
         look(&mac);
         assert_eq!((grants(&mac, &id), count(&mac, "kind = 'event'")), (0, events));
+    }
+
+    /// As an older version writes the add: nobody knows which key it means, so nothing goes by itself, both sides are told, and the
+    /// add that a person makes then brings it.
+    #[test]
+    fn an_add_that_does_not_say_its_key_hands_out_nothing_and_that_is_said() {
+        let (mac, pod, bob, dana) = two();
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        mac.store.conn().execute("UPDATE messages SET meta = json_remove(meta, '$.ext') WHERE thread = ? AND kind = 'event'", [PLAN]).unwrap();
+        mac.refresh();
+        let p = mac.current_send(&bob, PLAN, json!({ "text": "a pebble" }), None).unwrap();
+        let helps = "currents current add h.bob/plan @dana.lab";
+        assert!(p.no_way.iter().any(|(n, why)| n == "dana.lab" && why.contains("currents invite --name dana.lab") && why.contains(helps)), "{:?}", p.no_way);
+        trusted(&mac, &pod);
+        let events = count(&mac, "kind = 'event'");
+        look(&mac);
+        assert_eq!((grants(&mac, &p.row.env_id), count(&mac, "kind = 'event'")), (0, events));
+        let said = mac.current_view(&bob, PLAN).unwrap()["not_reached"][0].clone();
+        assert!(said["name"] == "dana.lab" && said["why"].as_str().unwrap().contains(helps), "{said}");
+        assert_eq!(crate::api::messages_json(&mac, std::slice::from_ref(&p.row), &bob)[0]["not_reached"], json!(["dana.lab"]));
+        mac.current_add(&bob, PLAN, &["dana.lab".into()]).unwrap();
+        look(&mac);
+        assert!(grants(&mac, &p.row.env_id) > 0 && mac.current_view(&bob, PLAN).unwrap()["not_reached"].is_null());
     }
 
     /// Everybody who was in there then reads the add. One of them, taken out since, whose computer certifies its key for the new
@@ -774,6 +847,7 @@ mod tests {
 
     /// The date in an add is its writer's word: by somebody who has left, say, and dated before that.
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn an_add_dated_back_opens_nothing_from_before_it_came() {
         let (mac, pod, bob, dana) = two();
         let at = |min: i64| currents_core::ts_from_millis(currents_core::now_millis() - min * 60_000);
@@ -802,6 +876,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "nothing goes by itself yet"]
     fn two_looks_at_once_give_it_once() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");

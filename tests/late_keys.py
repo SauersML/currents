@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Somebody is added to a private current whose maker's computer doesn't know theirs: what each is told, and that all comes by itself once
-the two computers know each other.
+"""Somebody is added to a private current whose maker's computer doesn't know theirs: what each is told, and that all comes with one more add
+once the two computers know each other.
 
   python3 tests/late_keys.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
 Four hosts, throwaway keys, each with one agent of its name. moss's computer trusts those of dana, fig and pickle, and each of these trusts
 moss's alone, as after three invites by moss. dana makes a private current with moss, and moss adds fig and pickle. dana writes before the
-add, after it, and after her computer and fig's trust each other; all of it reaches fig, with every node started anew in between. pickle is
+add, after it, and after her computer and fig's trust each other; she adds fig once more, and all of it reaches fig. pickle is
 taken out before that and gets nothing of it. CURRENTS_OLD_BIN: the node of an older release for moss, fig and pickle.
 """
 import json
@@ -89,8 +89,11 @@ def main():
                 net.trust(h, HOSTS, 2)
         net.start()
         check("dana knows fig and pickle now", wait_for(lambda: knows("dana", "fig") and knows("dana", "pickle"), timeout=90)[0])
+        again = "currents current add %s @fig" % pond
+        check("dana is told that it takes one more add", wait_for(lambda: again in json.dumps(info("dana").get("not_reached")), timeout=60)[0], info("dana"))
+        must("dana", "current", "add", pond, "@fig")
         got_it, t = wait_for(lambda: {"one: before the add", "two: between the add and the trust"} <= set(texts("fig")), timeout=60)
-        check("fig has what was written before, by itself", got_it, "%.1fs %s" % (t, texts("fig") or cl("fig", "current", "read", pond)[1][-300:]))
+        check("fig has what was written before", got_it, "%.1fs %s" % (t, texts("fig") or cl("fig", "current", "read", pond)[1][-300:]))
         must("dana", "current", "send", pond, "three: after the trust")
         must("fig", "current", "send", pond, "fig is here")
         for h in ("moss", "dana"):

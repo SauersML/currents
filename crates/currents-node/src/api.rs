@@ -640,7 +640,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 /// Messages as clients see them; a reply carries a short quote of the message it answers, when the viewer can see it.
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
-    let (mut places, mut missing) = (HashMap::new(), HashMap::<String, Vec<(String, i64)>>::new());
+    let (mut places, mut missing) = (HashMap::new(), HashMap::<String, Vec<(String, i64, String)>>::new());
     let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
     rows.iter().map(|r| {
         let mut m = r.to_message();
@@ -666,7 +666,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         // Members of its current who had no key here, and don't have it yet.
         if let Some(current) = r.current().filter(|_| r.mode == "private" && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)) {
             let without = missing.entry(current.to_string()).or_insert_with(|| node.keyless(current).unwrap_or_default());
-            let mut its: Vec<String> = without.iter().filter(|(_, add)| r.id > *add).map(|(n, _)| n.clone()).collect();
+            let mut its: Vec<String> = without.iter().filter(|(_, add, _)| r.id > *add).map(|(n, ..)| n.clone()).collect();
             its.extend(node.unmeant_in(current, &who.name).into_iter().filter(|(_, rows)| rows.contains(&r.id)).map(|(n, _)| n));
             if !its.is_empty() { m["not_reached"] = json!(its); }
         }

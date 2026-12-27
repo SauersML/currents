@@ -506,7 +506,7 @@ struct Written {
 
 /// How far ahead a change of a current's members is dated for what others wrote (`Node::after_known_events`): a computer whose
 /// clock is up to five minutes behind takes it at once.
-const THEIRS_AHEAD_MS: i64 = 300_000;
+pub(crate) const THEIRS_AHEAD_MS: i64 = 300_000;
 /// The longest hold ("delay_s", config "send_delay_s"): under the 10 minutes a reader allows an envelope's time to be
 /// ahead of its clock.
 pub const MAX_SEND_DELAY_S: u64 = 300;
@@ -2276,10 +2276,10 @@ impl Node {
             }
         }
         posted.reaches = self.current_reaches(current, who);
-        for (name, _) in self.keyless(current)? {
+        for (name, _, why) in self.keyless(current)? {
             posted.reaches.retain(|n| *n != name);
             posted.no_way.retain(|(n, _)| *n != name);
-            posted.no_way.push((name.clone(), self.not_yet(&name)));
+            posted.no_way.push((name, why));
         }
         for (name, why) in self.get_it_later(current, &posted.reaches)? {
             posted.no_way.retain(|(n, _)| *n != name);
@@ -4667,7 +4667,8 @@ impl Node {
             _ if listed && creator_of(id).is_some_and(|c| members::named(&self.agents(), c).next().is_none()
                 && !self.members.read().unwrap().nodes.iter().any(|n| n.covers(c))) => format!(
                 "{name} was added to {id}, but this computer doesn't know that of {creator}, who made it, and takes nothing from there. What helps: \
-                 {creator} invites you (currents invite --name {name}), and you join with that (currents join). Then it comes by itself"),
+                 {creator} invites you (currents invite --name {name}), and you join with that (currents join). Then {creator} adds you \
+                 once more, so that you get what was written since: currents current add {id} @{name}"),
             _ if listed => format!(
                 "{name} is a member of {id}, but this host hasn't received the current's keys yet; they come when {creator} \
                  next adds someone or vouches (or ask {creator} to run: currents current vouch {id})"),

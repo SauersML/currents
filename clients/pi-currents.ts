@@ -76,7 +76,7 @@ function selectMailbox(mailboxes: Mailbox[]): Mailbox | undefined {
 
 /** Start the mailbox's client with its own node and key folder, whatever the session's environment says. */
 function spawnClient(mailbox: Mailbox, args: string[], stdin: "pipe" | "ignore", signal?: AbortSignal): ChildProcessWithoutNullStreams {
-	return spawn(mailbox.python, [...(mailbox.start ?? []), mailbox.client, "--as", mailbox.name, ...args], {
+	return spawn(mailbox.python, ["-I", ...(mailbox.start ?? []), mailbox.client, "--as", mailbox.name, ...args], {
 		// Under both names: the client set up here may be from before the rename.
 		env: { ...process.env, CURRENTS_URL: mailbox.url, CURRENTS_DIR: mailbox.dir, ISLANDMAIL_URL: mailbox.url, ISLANDMAIL_DIR: mailbox.dir },
 		signal,

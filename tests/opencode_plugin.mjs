@@ -6,6 +6,7 @@
 // Prints one "ok"/"FAIL" line per check and exits 1 when any check fails. The bridge itself is tested against a fake node
 // in tests/client.py (opencode).
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -70,11 +71,19 @@ const bridges = () => entries().filter((e) => e.start);
 const alive = (pid) => { try { return process.kill(pid, 0); } catch { return false; } };
 const emit = (event) => appendFileSync(say, `${JSON.stringify(event)}\n`);
 
+const python = ["python3", "python"].find((p) => spawnSync(p, ["-I", "-c", "pass"]).status === 0);
+const launcher = join(work, "client.py"); // what Python is given for the client: it starts the fake one, if nothing of the current folder could come before it
+writeFileSync(launcher, `import os, subprocess, sys
+assert sys.flags.isolated
+argv = [${JSON.stringify(process.execPath)}, ${JSON.stringify(client)}, *sys.argv[1:]]
+if os.name != "nt": os.execv(argv[0], argv)
+sys.exit(subprocess.call(argv))
+`);
 const folder = join(work, "plugins"), file = join(folder, "currents.js");
 mkdirSync(folder, { recursive: true });
 copyFileSync(resolve(process.argv[2] ?? "clients/opencode-currents/index.js"), file);
 writeFileSync(join(folder, "package.json"), '{"type":"module"}');
-writeFileSync(join(folder, "currents.json"), JSON.stringify({ name: "moss", python: process.execPath, client, url: "http://127.0.0.1:1", dir: work }));
+writeFileSync(join(folder, "currents.json"), JSON.stringify({ name: "moss", python, client: launcher, url: "http://127.0.0.1:1", dir: work }));
 process.env.CURRENTS_AS = "comet"; // of whoever started the server: not the sessions'
 const plugin = (await import(pathToFileURL(file).href)).default;
 
@@ -133,7 +142,7 @@ check("a call that is stopped ends, and the others go on", (await given) && (awa
 check("a client that broke says why", await call(a, "ses_a", { text: "die" }).then(() => false, (e) => e.message === "it broke"));
 answer = JSON.parse((await call(a, "ses_a", { text: "z" })).content);
 check("and the next call has a new one", answer.args.text === "z" && programs().length === 2, programs());
-utimesSync(client, 1, 1);
+utimesSync(launcher, 1, 1);
 const updated = JSON.parse((await call(a, "ses_a", { text: "z" })).content);
 check("after an update the new client answers", updated.program !== answer.program && programs().length === 3 && (await until(() => !alive(answer.program))), programs());
 

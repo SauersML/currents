@@ -281,6 +281,14 @@ def main():
     now = {f: load(f) for f in theirs}
     setup()
     check("  a second time changes nothing", now == {f: load(f) for f in theirs})
+    for f in (tools, gemini):  # as the version before wrote them: without -I
+        value = json.loads(load(f))
+        check("  the mail tools start with -I", value["mcpServers"]["currents"]["args"].pop(0) == "-I", load(f))
+        write(f, json.dumps(value))
+    setup()
+    check("  and get it where they were without", all(json.loads(load(f)) == json.loads(now[f]) for f in (tools, gemini)), [load(f) for f in (tools, gemini)])
+    for f in (tools, gemini):
+        write(f, now[f])
     told = setup(remove=True)
     check("  setup --remove gives back the very files", {f: load(f) for f in theirs} == {f: t.encode() for f, t in theirs.items()}
           and "exit" not in told and not os.path.exists(im.opencode_paths()[0]) and not os.path.exists(im.pi_paths()[0]), told)
@@ -390,7 +398,7 @@ def main():
         from tomllib import loads
     except ImportError:
         loads = None
-    entry = {"command": sys.executable, "args": [client, "mcp"]}
+    entry = {"command": sys.executable, "args": ["-I", client, "mcp"]}
     for f in (toml, copy):
         if os.path.exists(f):
             os.unlink(f)
@@ -425,7 +433,7 @@ def main():
     out = add()
     with open(calls) as f:
         got = [json.loads(line) for line in f]
-    wanted = ["mcp", "add", "--scope", "user", "currents", "--", sys.executable, client, "mcp"]
+    wanted = ["mcp", "add", "--scope", "user", "currents", "--", sys.executable, "-I", client, "mcp"]
     check("Claude Code gets them by its own command", "Claude Code" in out and wanted in [c for c, _ in got], (out, got))
     out = add(FAILS="1")
     check("  and when that fails, the command is shown", "By hand: " in out and "--scope user currents" in out, out)

@@ -4131,6 +4131,24 @@ mod tests {
         assert!(host.refusals_for(&seeds[2].public()).is_empty());
     }
 
+    /// Refused while its node was trusted in full, asked for as a guest and off the trust file.
+    #[test]
+    fn a_refusal_filed_in_full_trust_is_not_told_to_a_guest() {
+        use currents_core::envelope::NotASender;
+        for off in [false, true] {
+            let (_, seeds, nodes) = moss_and_others(&["dana", "fern"], &["eve"]).unwrap();
+            let (host, me, id) = (nodes[1].0.clone(), seeds[0].public(), "a".repeat(64));
+            host.keep_refusal(&fmt_key(&me), &id, &NotASender::OtherKey("fern".into()).into());
+            assert_eq!(host.refusals_for(&me).len(), 1, "trusted in full");
+            {
+                let mut m = host.members.write().unwrap();
+                if off { m.nodes.retain(|n| n.key != fmt_key(&me)); }
+                else { m.scoped = vec![currents_core::ScopedNode { key: fmt_key(&me), share: vec!["dana".into()] }]; }
+            }
+            assert!(host.refusals_for(&me).is_empty(), "off the trust file: {off}");
+        }
+    }
+
     /// More readers than get receipts: one notice, with a number and a few names, for those whose computer is off. None for a
     /// second post that only they are missing, and none for somebody added after the post.
     #[tokio::test(flavor = "multi_thread")]

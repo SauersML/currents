@@ -3303,6 +3303,57 @@ def still_starting():
     print("ok: the same join again waits for a node that is still starting")
 
 
+def nobody_waits_for_the_inviter():
+    """#265: the line to whoever invited can wait long for their key. The programs here are set up, and the join has said that it
+    is done, before that; and the line is given up after half a minute."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config, trust = os.path.join(d, "config.json"), os.path.join(d, "members.json")
+        for path, text in ((config, "{}"), (trust, '{"network": "n"}')):
+            with open(path, "w") as f:
+                f.write(text)
+        im.DIR, im.MAIL = d, "http://127.0.0.1:9"
+        im.node_exe = lambda a: "currents-node"
+        im.read_invite = lambda exe, text: {"names": ["moss"], "network": "n", "relay": [], "for_key_prefix": ""}
+        im.node_config = lambda c: (None, {"api_listen": "127.0.0.1:9"}, None, trust)
+        im.bring_up = lambda *a, **k: True
+        im.owner_step = lambda *a, **k: {"names": ["moss"], "from": "fern", "joined": True, "added_name": False, "unreachable": None,
+                                         "inviter": {"name": "fern", "key": "ed25519:x"}, "relay": {"invite": [], "node": []}}
+        im.node_info = lambda: {"network": "n", "node": "ed25519:y"}
+        im.first_identity = lambda name, network: ({"name": name}, True)
+        im.certify = im.set_main_name = lambda *a: None
+        im.autostart_after = lambda *a: None
+        im.show_welcome = lambda *a: True
+        order, key_is_here = [], threading.Event()
+        im.join_notify = lambda a, ident: order.append("programs")
+
+        def post(*a, **k):
+            key_is_here.wait(20)
+            order.append("told")
+        im.current_post = post
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
+            im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", reuse_identity=False, lookalike=None, api=None, wait=5, bin=None, no_notify=False))
+        assert order == ["programs"] and "done: you are moss" in said.getvalue(), (order, said.getvalue())
+        key_is_here.set()
+        until = time.monotonic() + 20
+        while len(order) < 2 and time.monotonic() < until:
+            time.sleep(0.02)
+        assert order == ["programs", "told"], order
+
+        def no_key(*a, **k):
+            clock[0] += 5
+            raise im.Fail("503 /api/messages: no key yet")
+        clock, real = [0.0], im.time
+        im.current_post = no_key
+        im.time = type("Clock", (), {"monotonic": staticmethod(lambda: clock[0]), "sleep": staticmethod(lambda s: None)})
+        try:
+            assert im.tell_inviter({"name": "moss"}, "fern") is None and clock[0] <= 40, clock
+        finally:
+            im.time = real
+    print("ok: nobody who joins waits for the line to whoever invited")
+
+
 def hosted_mail():
     # A node can leave a letter out of a file (held, or too old). Only mention a handoff for
     # the actual envelope. A bad shared file must not take away access to the local inbox.
@@ -3538,6 +3589,19 @@ def restarting():
         fails((im.Fail, OSError))
         assert len(posts) == 4 and state["proofs"] == 1, (posts, state)
         state.update(hang_up=False)
+        # While join.sh hands the node over (after-join), one that ends in the middle of an answer is asked again until it is back.
+        # Only then: every other command has said above that it got no answer.
+        im._node_info.clear()
+        before, im._handover = len(posts), True
+        state.update(cut=True)
+        again = threading.Timer(1.0, lambda: state.update(cut=False))
+        again.start()
+        try:
+            assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) > before + 1, posts
+        finally:
+            again.join()
+            im._handover = False
+        del posts[before:]
         # A proxy in the environment is for other addresses: nothing for the node goes there.
         proxied = {k: os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY", "all_proxy", "no_proxy", "NO_PROXY")}
         try:
@@ -4959,7 +5023,7 @@ def install_sh_says_a_broken_download():
         return
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(root, "install.sh"), encoding="utf-8") as f:
-        fn = re.search(r"(?ms)^get_if_there\(\) \{.*?^\}", f.read()).group(0)
+        fn = "\n".join(re.findall(r"(?ms)^(?:get|get_if_there)\(\) \{.*?^\}", f.read()))
 
     class Server(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -5044,6 +5108,7 @@ if __name__ == "__main__":
     push_that_fails()
     slow_start()
     still_starting()
+    nobody_waits_for_the_inviter()
     hosted_mail()
     restarting()
     queue_batches()

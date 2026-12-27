@@ -243,6 +243,18 @@ case "$1" in -f*) exit $rc ;; esac
     check("a right signature installs", code == 0 and "signature is right: built by %s from %s" % (NAME, TAG) in said, said)
     before = everything(h)
     check("  the program is there", any("currents-node" in f for f in before))
+    if not WINDOWS:   # #270: a new computer without uv makes one Python environment, and nothing is fetched twice
+        counted, log = os.path.join(W, "counted"), os.path.join(W, "python.log")
+        os.mkdir(counted)
+        real = shutil.which("python3", path=env_of(h, "")["PATH"])
+        write(os.path.join(counted, "python3"), ("#!/bin/sh\necho \"$*\" | tr '\\n' ' ' >>'%s'; echo >>'%s'\nexec '%s' \"$@\"\n" % (log, log, real)).encode())
+        os.chmod(os.path.join(counted, "python3"), 0o755)
+        h1 = os.path.join(h, "one")   # beside the first, which goes on being updated below
+        os.mkdir(h1)
+        code, once = install(h1, right, "--tag", TAG, PATH=counted + os.pathsep + env_of(h, "")["PATH"])
+        made = [line for line in read(log).decode().splitlines() if "-m venv" in line]
+        check("without uv one Python environment is made, not two", code == 0 and len(made) == 1, once + "\n" + "\n".join(made))
+        shutil.rmtree(h1)
     code, said = install(h, swapped, "--tag", TAG)
     check("refused: an update with a swapped file", code != 0 and "is not the file that was signed. Nothing was changed" in said, said)
     after = everything(h)

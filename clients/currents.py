@@ -1882,7 +1882,7 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
             if len(out) > limit:
                 raise Fail("response exceeds %d bytes" % limit)
             if expected is not None and len(out) != expected:
-                raise Fail("incomplete response")
+                raise Unreached("incomplete response")
             if raw:
                 return out
             try:
@@ -1944,17 +1944,21 @@ def why_barred(e):
 
 
 REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for: systemd starts a node again after 10
+_handover = False  # the node is just going over to launchd or systemd: it ends in the middle of an answer, and comes back
 
 
 def when_back(ask):
     # What ASK gets from the node. A node this computer has had before may be restarting: while its address refuses, ASK
     # runs again, for REFUSED_WAIT seconds. Only then: a request that went out is never sent twice. A node that is off,
-    # as far as can be told at the first refusal, is not waited for; one that ends after that is restarting.
-    until, may = time.monotonic() + REFUSED_WAIT, None
+    # as far as can be told at the first refusal, is not waited for; one that ends after that is restarting. In a handover
+    # (after-join, whose requests do no harm twice) a connection that breaks off counts as a refusal.
+    until, may = time.monotonic() + REFUSED_WAIT, _handover or None
     while True:
         try:
             return ask()
-        except Refused:
+        except (Unreached, ConnectionError) as e:
+            if not isinstance(e, Refused) and not _handover:
+                raise
             if may is None:
                 may = REFUSED_WAIT > 0 and MAIL in known_nodes() and own_may_return()
             if not may or time.monotonic() >= until:
@@ -11954,8 +11958,10 @@ def join_notify(a, ident):
 
 def cmd_after_join(a):
     # For join.sh, once this computer has joined: what `currents setup` does and says, and the first screen into the file SCREEN.
-    # The node may just be going over to launchd or systemd: what needs it waits for it (REFUSED_WAIT). --tell, by itself: the line to
-    # whoever invited.
+    # The node may just be going over to launchd or systemd, which join.sh gives up to 50 seconds: what needs it waits for it.
+    # --tell, by itself: the line to whoever invited.
+    global _handover, REFUSED_WAIT
+    _handover, REFUSED_WAIT = not a.tell, 15 if a.tell else 60
     name = _load_identity(a.as_)["name"]
     if a.tell:
         return tell_inviter(_load_identity(name), a.tell)

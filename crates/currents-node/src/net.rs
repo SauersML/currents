@@ -1009,8 +1009,8 @@ impl SyncProto {
                     #[cfg(test)] asked: Default::default(), #[cfg(test)] silent: Default::default() }
     }
 
-    async fn answer(&self, peer: [u8; 32], req: Vec<u8>) -> Result<Vec<u8>> {
-        let (node, slot) = (self.node.clone(), self.slots.clone().acquire_owned().await?);
+    async fn answer(&self, slot: tokio::sync::OwnedSemaphorePermit, peer: [u8; 32], req: Vec<u8>) -> Result<Vec<u8>> {
+        let node = self.node.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot; // held until the store is done, even if the peer has gone
             answer(&node, &peer, &req)
@@ -1073,7 +1073,8 @@ impl SyncProto {
             }
             let each = self.each.lock().unwrap().entry(peer).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(ANSWERS_EACH))).clone();
             let _one = slot(&each, conn).await.map_err(|e| AcceptError::from_boxed(e.into()))?;
-            let resp = self.answer(peer, req).await.map_err(|e| AcceptError::from_boxed(e.into()))?;
+            let turn = slot(&self.slots, conn).await.map_err(|e| AcceptError::from_boxed(e.into()))?;
+            let resp = self.answer(turn, peer, req).await.map_err(|e| AcceptError::from_boxed(e.into()))?;
             let mut rest = &resp[..];
             while !rest.is_empty() {
                 let n = tokio::time::timeout(self.patience, send.write(rest)).await.map_err(AcceptError::from_err)?.map_err(AcceptError::from_err)?;
@@ -3318,7 +3319,8 @@ mod tests {
         let asked: Vec<_> = (0..5 * crate::store::READERS).map(|_| {
             let (proto, done, peer, req) = (proto.clone(), done.clone(), peer.public(), req.clone());
             tokio::spawn(async move {
-                proto.answer(peer, req).await.unwrap();
+                let turn = proto.slots.clone().acquire_owned().await.unwrap();
+                proto.answer(turn, peer, req).await.unwrap();
                 done.fetch_add(1, Ordering::SeqCst);
             })
         }).collect();
@@ -3361,6 +3363,33 @@ mod tests {
         send.write_all(&serde_json::to_vec(&(network, req))?).await?;
         send.finish()?;
         Ok(recv)
+    }
+
+    /// Whoever asked and went while its question waited for its turn takes no turn: the answer is made for nobody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_whose_asker_has_gone_gives_up_its_place() -> Result<()> {
+        let (node, peer, network, _, ep, to) = holding_a_large_file().await?;
+        let proto = SyncProto::new(node);
+        let router = Router::builder(ep).accept(SYNC_ALPN, proto.clone()).spawn();
+        let from = local_endpoint(Some(&peer)).await?;
+        let busy = proto.slots.clone().acquire_many_owned(PEER_ANSWERS as u32).await?;
+        let gone = from.connect(to.clone(), SYNC_ALPN).await?;
+        let _unread = ask(&gone, &network, &Req::Days).await?;
+        until("the question is there", || proto.asked.lock().unwrap().len() == 1).await;
+        gone.close(0u32.into(), b"done");
+        let left = tokio::time::timeout(Duration::from_secs(20), async {
+            while !proto.open.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(50)).await; }
+        }).await;
+        assert!(left.is_ok(), "it still waits for its turn");
+        // Who is still there gets the answer when its turn comes.
+        let stays = from.connect(to, SYNC_ALPN).await?;
+        let (_, asked) = tokio::join!(async {
+            until("the second question is there", || proto.asked.lock().unwrap().len() == 2).await;
+            drop(busy);
+        }, call(&stays, &network, &Req::Days));
+        asked?;
+        router.shutdown().await?;
+        Ok(())
     }
 
     /// However many connections a peer asks on without reading, two answers for it are in memory at a time. Read, all come.

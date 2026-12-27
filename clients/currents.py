@@ -348,7 +348,8 @@ def write_private(path, data, *, create=False, create_dirs=True):
 
 def _while_open_elsewhere(fn, *args):
     # Windows refuses to replace or remove a file another process has open (a concurrent command reading it, or the
-    # new key linked a moment ago under this temporary name). Those readers are brief: retry for a few seconds.
+    # new key linked a moment ago under this temporary name), and to open one that is being replaced. All of that is brief:
+    # retry for a few seconds.
     for i in range(100):
         try:
             return fn(*args)
@@ -695,7 +696,7 @@ def read_book():
     #  "names": {name: {"session": who holds it, "own": it is the name that session writes as, not only one it used}},
     #  "sessions": {session: {"pids": {pid: when it started}, "seen": time, "dir": its folder, "had": a name it lost}}}
     try:
-        with open(book_path(), encoding="utf-8") as f:
+        with _while_open_elsewhere(lambda: open(book_path(), encoding="utf-8")) as f:
             b = json.load(f)
     except FileNotFoundError:
         b = {}
@@ -1975,7 +1976,7 @@ def known_nodes_path():
 def known_nodes():
     # URL -> the key of the node this client saw there first.
     try:
-        with open(known_nodes_path()) as f:
+        with _while_open_elsewhere(open, known_nodes_path()) as f:
             known = json.load(f)
         if not isinstance(known, dict):
             raise ValueError
@@ -5782,7 +5783,7 @@ def own_watcher(ident, name):
 
 
 def read_cursor(path):
-    with open(path, "rb") as f:
+    with _while_open_elsewhere(open, path, "rb") as f:
         cursor = f.read(32)
     if not re.fullmatch(rb"[0-9]{1,19}\s*", cursor) or len(cursor) == 32 or int(cursor) > 2**63 - 1:
         raise Fail("invalid watch cursor in %s" % path)

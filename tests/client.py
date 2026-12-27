@@ -2167,22 +2167,59 @@ def downloads():
     print("ok: attachments are saved under a name of ours")
 
 
-def notify_state_held():
-    """notify.json is read also when the system refuses it for a moment, as Windows does while it is replaced or looked through."""
+def files_held():
+    """Our own files are read also when the system refuses them for a moment, as Windows does while they are replaced or looked through:
+    first with an open() that refuses, then with threads that read what others replace."""
     from types import SimpleNamespace
-    im, times = load(), [3]
+    im, times = load(), [0]
     with tempfile.TemporaryDirectory() as im.DIR:
-        im.write_private(im.notify_state_path(), '{"agents": {"moss": {}}}')
+        cursor = os.path.join(im.DIR, "cursor")
+        files = [("notify.json", im.notify_state_path(), '{"agents": {"moss": {}}}', im.notify_state, lambda v: v == {"agents": {"moss": {}}}),
+                 ("sessions.json", im.book_path(), '{"main": "moss"}', im.read_book, lambda v: v["main"] == "moss"),
+                 ("nodes.json", im.known_nodes_path(), '{"http://127.0.0.1:1": "x"}', im.known_nodes, lambda v: v == {"http://127.0.0.1:1": "x"}),
+                 ("a cursor", cursor, "7", lambda: im.read_cursor(cursor), lambda v: v == 7)]
+        for _, path, text, *_ in files:
+            im.write_private(path, text)
 
         def refuses(*a, **k):
             times[0] -= 1
             if times[0] >= 0:
                 raise PermissionError(13, "Permission denied", a[0])
             return open(*a, **k)
-        im.open, im.os = refuses, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)})
+        im.open, im.os, wrong = refuses, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)}), []
         im.os.name = "nt"
-        assert im.notify_state() == {"agents": {"moss": {}}} and times == [-1], times
-    print("ok: notify.json is waited for when it is refused for a moment")
+        for name, _, _, read, right in files:
+            times[0] = 3
+            try:
+                ok = right(read()) and times == [-1]
+            except OSError as e:
+                ok = e
+            if ok is not True:
+                wrong.append("%s: %r" % (name, ok))
+        assert not wrong, wrong
+        im.os, im.open = os, open
+        for name, path, text, read, right in files:
+            until, got, reads = time.time() + 1.5, [], [0]
+
+            def look():
+                while time.time() < until and not got:
+                    try:
+                        if not right(read()):
+                            got.append("something else")
+                        reads[0] += 1
+                    except Exception as e:  # noqa: BLE001 - any error is what this looks for
+                        got.append(repr(e))
+            threads = [threading.Thread(target=look) for _ in range(3)]
+            for t in threads:
+                t.start()
+            while time.time() < until and not got:
+                im.write_private(path, text)
+            for t in threads:
+                t.join()
+            if got or not reads[0]:
+                wrong.append("%s, after %d reads: %s" % (name, reads[0], got[:1]))
+        assert not wrong, wrong
+    print("ok: our own files are waited for when they are refused for a moment")
 
 
 def networks():
@@ -4777,7 +4814,7 @@ if __name__ == "__main__":
     old_name()
     old_words()
     downloads()
-    notify_state_held()
+    files_held()
     networks()
     guard()
     cursor_lock_windows()

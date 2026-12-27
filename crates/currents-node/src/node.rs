@@ -856,23 +856,43 @@ impl Node {
     /// Keys that may open an envelope dated `ts_ms`: the node's identity key, held agent keys, and its rotating keys
     /// for that interval and the ones beside it (clock differences).
     pub fn opening_keys(&self, ts_ms: i64) -> Vec<OpeningKey> {
-        let epoch = ts_ms.div_euclid(currents_core::node_key::ROTATION_MS);
-        let mut seeds: Vec<(Seed, bool)> = self.epoch_keys.read().unwrap().iter()
-            .filter(|(e, _)| (e - epoch).abs() <= 1).map(|(_, s)| (s.clone(), true)).collect();
-        seeds.push((self.seed.clone(), false));
+        let mut seeds = self.own_seeds(ts_ms);
         seeds.extend(self.held().into_iter().map(|(_, s)| (s, false)));
         seeds.extend(self.retired_seeds().into_iter().map(|s| (s, false)));
+        let out = self.openers_of(&seeds);
         let mut cache = self.openers.lock().unwrap();
-        let out: Vec<OpeningKey> = seeds.iter().map(|(s, epoch_role)| {
-            cache.entry((s.public(), *epoch_role))
-                .or_insert_with(|| if *epoch_role { OpeningKey::epoch(s) } else { OpeningKey::identity(s) }).clone()
-        }).collect();
         // Retired epoch keys and dropped agents leave the cache once it grows past what is in use.
         if cache.len() > 2 * out.len() + 16 {
             let live: HashSet<(PublicKey, bool)> = seeds.iter().map(|(s, e)| (s.public(), *e)).collect();
             cache.retain(|k, _| live.contains(k));
         }
         out
+    }
+
+    /// The node's own of `opening_keys`, without its agents'. Whatever is written here has a slot for one of them
+    /// (`wrap_targets`), so they open it, and how many agents live here makes no difference. What others wrote is tried
+    /// with all keys.
+    fn own_opening_keys(&self, ts_ms: i64) -> Vec<OpeningKey> {
+        self.openers_of(&self.own_seeds(ts_ms))
+    }
+
+    /// (seed, whether it is one of the rotating ones)
+    fn own_seeds(&self, ts_ms: i64) -> Vec<(Seed, bool)> {
+        let epoch = ts_ms.div_euclid(currents_core::node_key::ROTATION_MS);
+        let mut seeds: Vec<(Seed, bool)> = self.epoch_keys.read().unwrap().iter()
+            .filter(|(e, _)| (e - epoch).abs() <= 1).map(|(_, s)| (s.clone(), true)).collect();
+        seeds.push((self.seed.clone(), false));
+        seeds
+    }
+
+    fn openers_of(&self, seeds: &[(Seed, bool)]) -> Vec<OpeningKey> {
+        #[cfg(test)]
+        tests::KEYS_TRIED.set(tests::KEYS_TRIED.get() + seeds.len());
+        let mut cache = self.openers.lock().unwrap();
+        seeds.iter().map(|(s, epoch_role)| {
+            cache.entry((s.public(), *epoch_role))
+                .or_insert_with(|| if *epoch_role { OpeningKey::epoch(s) } else { OpeningKey::identity(s) }).clone()
+        }).collect()
     }
 
     /// Identities this node may wrap mail to: the member list's agents and nodes, and the certified agents it knows.
@@ -1731,7 +1751,7 @@ impl Node {
         env.sign(&self.seed, self.bound_network(&self.members.read().unwrap()).as_deref());
         // Refuse to write what no other node would accept (e.g. this node is not on the member list).
         let (v, o) = env
-            .verify_by(&members, &agents, now_millis(), &self.opening_keys(env.ts_ms()))
+            .verify_by(&members, &agents, now_millis(), &self.own_opening_keys(env.ts_ms()))
             .map_err(|e| ApiError::new(503, format!("this node cannot write mail: {e}")))?;
         let mut readers = (mode == Mode::Private).then(|| readers_of(&self.reader_agents(&agents), &o.header));
         let extra = crate::store::Extra {
@@ -4590,6 +4610,32 @@ pub(crate) mod tests {
     thread_local! {
         /// Runs once on this thread, just before `identity_target` reads an identity's key.
         pub(super) static BEFORE_IDENTITY: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+        /// How many keys were taken to open letters with on this thread: each is tried on every slot.
+        pub(super) static KEYS_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_post_takes_no_longer_where_many_agents_live() {
+        let (mac, _pod, _, moss) = sealed_net();
+        let body = |n: usize| json!({"to": "dana", "mode": "private", "text": format!("letter {n}")});
+        let tried = |n: usize| {
+            let before = KEYS_TRIED.get();
+            let p = mac.post(&moss, &body(n)).unwrap();
+            (KEYS_TRIED.get() - before, p.row.env_id)
+        };
+        let few = tried(1).0;
+        for n in 0..40 { hold(&mac, &format!("h.many{n}"), &Seed::generate()); }
+        mac.certify_identities();
+        let all = mac.opening_keys(now_millis()).len();
+        assert!(all > 40);
+        let kept = mac.openers.lock().unwrap().len();
+        let (many, id) = tried(2);
+        assert_eq!(many, few, "the agents' keys were tried on the node's own letter");
+        assert_eq!(mac.openers.lock().unwrap().len(), kept, "the agents' keys have to be worked out again");
+        // The letter has a slot for the node, and the agents' keys are still tried on what comes in.
+        let env: Envelope = serde_json::from_str(&mac.store.envelopes(&[id]).unwrap()[0]).unwrap();
+        assert!(env.open_by(&mac.own_opening_keys(env.ts_ms())).unwrap().is_some());
+        assert_eq!(mac.opening_keys(env.ts_ms()).len(), all);
     }
 
     pub(crate) fn setup() -> (Node, Seed, Seed, MemberList, mpsc::Receiver<Envelope>) {

@@ -26,6 +26,7 @@ HOME = os.path.realpath(os.path.expanduser("~"))
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OLD, NEW, BIN, SHARE = (os.path.join(HOME, *p) for p in ((".islandmail",), (".currents",), (".local", "bin"), (".local", "share")))
 KEPT = os.path.join(os.environ.get("RUNNER_TEMP") or "C:\\", "real-login")
+CLAUDE = os.path.join(HOME, ".claude")
 WOKEN = os.path.join(KEPT, "woken.txt")
 STEPS = ["planned", "preparing config", "prepared", "stopped", "renamed", "moved", "config", "login", "started", "cleaning", "done"]
 BACK = ["back", "back-stopped", "back-login", "back-config", "back-unlinked", "back-moved", "back-done"]
@@ -140,6 +141,7 @@ def fresh():
         if os.path.lexists(NEW + "-moving" + end):
             os.unlink(NEW + "-moving" + end)
     copy(os.path.join(KEPT, "folder"), OLD)
+    copy(os.path.join(KEPT, "claude"), CLAUDE)
     with open(os.path.join(KEPT, "entries.json")) as f:
         entries(json.load(f))
     login()
@@ -163,6 +165,10 @@ def works(what, new, extra=()):
                and all(("islandmail" in v) != new for v in run.values()), run) and ok
     ok = check("%s: the job that keeps waiters runs, once, and its waiter" % what,
                waited(lambda: len(running(JOBS)[0]) == 1 and len(running(WAITERS)[0]) == 1, 60), (running(JOBS), running(WAITERS))) and ok
+    with open(os.path.join(CLAUDE, "settings.json"), encoding="utf-8") as f:
+        settings = f.read()
+    ok = check("%s: Claude Code's hooks lead to the %s name" % (what, ("old", "new")[new]), "notify hook" in settings and '"opus"' in settings
+               and ("share/islandmail/" in settings) != new, settings) and ok
     count[0] += 1
     before = os.path.getsize(WOKEN) if os.path.exists(WOKEN) else 0
     rc, sent = cl("--as", "moss.tea", "send", "--to", "moss", "wake %d" % count[0])
@@ -209,12 +215,16 @@ def main():
             for t in LETTERS:
                 rc, said = cl("--as", "moss", "send", "--to", "moss.tea", t, by="islandmail")
                 check("a letter", rc == 0, said)
-    for args in (("restart",), ("autostart",), ("--as", "moss", "notify", "attach", "--queue", "--codex", codex, "codex", THREAD)):
+    os.makedirs(CLAUDE, exist_ok=True)
+    with open(os.path.join(CLAUDE, "settings.json"), "w") as f:
+        f.write('{"model": "opus"}')
+    for args in (("restart",), ("autostart",), ("--as", "moss", "notify", "install"), ("--as", "moss", "notify", "attach", "--queue", "--codex", codex, "codex", THREAD)):
         rc, said = cl(*args)
         check("v0.5.8: currents %s" % " ".join(args[:4]), rc == 0, said[-1500:])
     waited(lambda: os.path.isdir(os.path.join(OLD, "notify")), 20)
     stop()
     copy(OLD, os.path.join(KEPT, "folder"))
+    copy(CLAUDE, os.path.join(KEPT, "claude"))
     run = entries()
     if not check("an installation as v0.4.4 and v0.5.8 leave it", sorted(run) == [NODE, JOB] and all("islandmail" in v for v in run.values()) and not os.path.lexists(NEW), run):
         sys.exit(1)

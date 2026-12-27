@@ -4570,10 +4570,39 @@ def swap_names(a, b):
         return False
 
 
+def gather(stray, folder):
+    # A program that ran on found nothing under the old name for an instant (Windows can't swap a folder for a link in one step), or
+    # longer after a kill, and made the folder STRAY there, for a log or a lock. What it holds goes into FOLDER. Nothing there is
+    # replaced: what has the same name goes into made-meanwhile.
+    for _ in range(5):
+        for at, _, files in os.walk(stray):
+            for f in files:
+                path, rel = os.path.join(at, f), os.path.relpath(os.path.join(at, f), stray)
+                to, n = os.path.join(folder, rel), 1
+                if os.path.lexists(to) and not os.path.getsize(path):
+                    _while_open_elsewhere(os.unlink, path)
+                    continue
+                while os.path.lexists(to):
+                    to, n = os.path.join(folder, "made-meanwhile" + ("-%d" % n if n > 1 else ""), rel), n + 1
+                os.makedirs(os.path.dirname(to), mode=0o700, exist_ok=True)
+                _while_open_elsewhere(os.rename, path, to)
+        try:
+            for at, _, _ in os.walk(stray, topdown=False):
+                _while_open_elsewhere(os.rmdir, at)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:  # one more file came
+            time.sleep(0.1)
+    raise Fail("a program goes on writing into the old folder")
+
+
 def link_folder(m, old, new):
     # The name OLD leads to NEW from now on.
     if os.path.lexists(old):
-        return
+        if same_place(old, new) or not os.path.isdir(new):
+            return
+        gather(old, new)
     if os.name == "nt":
         import _winapi
         _winapi.CreateJunction(new, old)
@@ -4899,6 +4928,8 @@ def go_back(m, exe, start=True):
             else:
                 unlink_folder(m["old"], m["new"])
                 move_step("back-unlinked")
+                if os.path.lexists(m["old"]):
+                    gather(m["old"], m["new"])
                 _while_open_elsewhere(os.rename, m["new"], m["old"])
             DIR = m["old"]
             move_step("back-moved")

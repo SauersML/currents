@@ -217,7 +217,8 @@ def main():
     check("and the next restart brings it over", rc == 0 and "under Currents" in said, said)
     works(by, "after that", 1)
 
-    for step in STEPS:
+    # A crontab is one line that changes, without files to prepare; only systemd is told which unit starts at login.
+    for step in [s for s in STEPS if by.kind != "cron" or s not in ("preparing start", "put")] + ["enabled"] * (by.kind == "systemd"):
         fresh(by)
         rc, said = currents("restart", CURRENTS_TEST_KILL_AT=step)
         check("killed when %s" % step, rc == 9, (rc, said[-600:]))

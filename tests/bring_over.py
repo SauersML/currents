@@ -415,7 +415,7 @@ class Home:
             must("islandmail" not in text and "@reboot NO_PROXY=kettle.example %s run %s >>" % (self.nodes[0], config) in text
                  and text.startswith('MAILTO=""\n') and text.endswith("0 1 * * * /usr/bin/true\n"), "crontab")
         s = json.loads(self.get(".claude/settings.json"))
-        must("islandmail" not in json.dumps(s) and s["model"] == "opus" and s["hooks"]["Stop"][0]["hooks"][0]["command"] == "say done" and len(s["hooks"]["Stop"]) == 2, "hooks")
+        must("islandmail" not in json.dumps(s) and s["model"] == "opus" and s["hooks"]["Stop"][0]["hooks"][0]["command"] == "say done" and len(s["hooks"]["Stop"]) == 2, "hooks %s" % s)
         must(os.listdir(os.path.join(self.dir, ".claude", "skills")) == ["currents"], "skill")
         if not WINDOWS:  # no stand-in for claude there
             must(s["permissions"] == {"allow": ["mcp__currents__read", "Bash(ls)"], "deny": ["mcp__currents__send"]}, "rules")
@@ -536,6 +536,31 @@ def changed_meanwhile(h):
         value = json.loads(config_text(h, h.new))
         check("config changed after a kill when %s: the change stays, and the paths are renamed" % step,
               value.get("max_blob_mb") == 7 and ".islandmail" not in json.dumps(value), value)
+
+
+def made_meanwhile(h):
+    # Between the folder's new name and the link there is nothing under the old one: a program that still runs makes a folder there.
+    for step, broken in (("renamed", None), ("back-unlinked", ("start_moved", 1))):
+        for again in (False, True):
+            what = "a folder made anew when %s%s" % (step, ", and the start fails" if again else "")
+            h.fresh()
+            rc, out = h.cl("restart", broken=broken, CURRENTS_TEST_KILL_AT=step)
+            check("%s: the old name is free" % what, rc == 9 and not os.path.lexists(h.old), (rc, out[-300:]))
+            os.makedirs(os.path.join(h.old, "identities"))
+            for name, text in (("notify.log", "the kettle"), ("identities/moss.json", "{}"), ("identities/moss.fern.json", "{}"), ("empty.lock", "")):
+                with open(os.path.join(h.old, *name.split("/")), "w") as f:
+                    f.write(text)
+            if again:
+                rc, out = h.cl("restart", broken=("start_moved", 1))
+                check("%s: said, and everything is as it was" % what, rc == 0 and "Everything is as it was" in out, out[-600:])
+            rc, out = h.cl("restart")
+            aside = os.path.join(h.new, "made-meanwhile")
+            left = {os.path.relpath(os.path.join(d, f), h.new).replace(os.sep, "/") for d, _, fs in os.walk(h.new) for f in fs}
+            check("%s: nothing of it is lost, and nothing of the old is replaced" % what, rc == 0 and "identities/moss.fern.json" in left
+                  and "made-meanwhile/identities/moss.json" in left and ("notify.log" in left or "made-meanwhile/notify.log" in left)
+                  and not os.path.exists(os.path.join(aside, "empty.lock")), (out[-400:], sorted(left)))
+            os.unlink(os.path.join(h.new, "identities", "moss.fern.json"))
+            h.whole("%s: all of it is there" % what)
 
 
 def only_login(h):
@@ -805,6 +830,7 @@ def main():
                + ["enabled"] * (h.by == "systemd"))
         killed_back(h, [s for s in BACK if login or s != "back-put"])
         changed_meanwhile(h)
+        made_meanwhile(h)
         only_login(h)
         goes_wrong(h)
         held_by_others(h)

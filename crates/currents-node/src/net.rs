@@ -5414,7 +5414,7 @@ mod tests {
         let mut nodes = stopped(&[list.clone(), list], &[a, c.clone()], &[])?;
         let (_, addr, ..) = nodes.pop().unwrap();
         let (cur, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let peer = endpoint_builder(false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+        let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
         let router = Router::builder(peer).accept(SYNC_ALPN, EndlessIds { cur, peak: peak.clone() }).spawn();
         let nodes = running(nodes).await?;

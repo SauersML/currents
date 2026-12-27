@@ -115,9 +115,12 @@ fn in_line(posts: &Posts) -> Vec<&str> {
     line
 }
 
-/// `asks`: removals and the events they are asked about, by their places in `metas`; each event is by somebody who went
-/// with that removal. Returns the pairs in which the event was known (`Node::known_then` has the rule), and whether it is
-/// among the ancestors of the removal. The posts are gone through once for every 64 removals, not once for each pair.
+/// How many events `known_of` takes in one pass: it keeps 512 bytes for each post then. Few in the tests, so that they take several.
+const EVENTS: usize = if cfg!(test) { 128 } else { 4096 };
+
+/// `asks`: removals and the events they are asked about, by their places in `metas`, in order; each event is by somebody who
+/// went with that removal. Returns the pairs in which the event was known (`Node::known_then` has the rule), and whether it is
+/// among the ancestors of the removal. The posts are gone through once for every 64 removals and EVENTS events, not once for each pair.
 fn known_of(creator: &str, metas: &[Step], posts: &Posts, came: &HashMap<String, i64>, asks: &[(usize, Vec<usize>)]) -> Vec<(usize, usize, bool)> {
     let line = in_line(posts);
     let at: HashMap<&str, usize> = line.iter().enumerate().map(|(i, id)| (*id, i)).collect();
@@ -153,40 +156,51 @@ fn known_of(creator: &str, metas: &[Step], posts: &Posts, came: &HashMap<String,
     };
 
     let mut out = Vec::new();
+    let dated: Vec<&str> = line.iter().map(|id| posts[*id].1.as_str()).collect();
     for part in asks.chunks(64) {
-        let events: Vec<usize> = part.iter().flat_map(|(_, es)| es).copied().collect::<BTreeSet<_>>().into_iter().collect();
-        let bit: HashMap<usize, usize> = events.iter().enumerate().map(|(b, e)| (*e, b)).collect();
-        let event_at: HashMap<usize, usize> = bit.iter().filter_map(|(e, b)| Some((*at.get(metas[*e].0.as_str())?, *b))).collect();
+        let all: Vec<usize> = part.iter().flat_map(|(_, es)| es).copied().collect::<BTreeSet<_>>().into_iter().collect();
         let gone_at: HashMap<usize, usize> = part.iter().enumerate().filter_map(|(k, (d, _))| Some((*at.get(metas[*d].0.as_str())?, k))).collect();
-        // Of each post, a bit for each of these events and departures that is among its ancestors.
-        let words = events.len().div_ceil(64);
-        let (mut behind, mut after) = (vec![0u64; line.len() * words], vec![0u64; line.len()]);
-        for (i, all) in parents.iter().enumerate() {
-            let (before, own) = behind.split_at_mut(i * words);
-            for p in all {
-                for (w, of) in own[..words].iter_mut().zip(&before[p * words..]) { *w |= of; }
-                if let Some(b) = event_at.get(p) { own[b / 64] |= 1 << (b % 64); }
-                after[i] |= after[*p] | gone_at.get(p).map_or(0, |k| 1 << k);
-            }
+        // Of each post, a bit for each of these departures that is among its ancestors.
+        let mut after = vec![0u64; line.len()];
+        for (i, before) in parents.iter().enumerate() {
+            for p in before { after[i] |= after[*p] | gone_at.get(p).map_or(0, |k| 1 << k); }
         }
-        let has = |bits: &[u64], b: usize| bits[b / 64] >> (b % 64) & 1 == 1;
-        for (k, (d, es)) in part.iter().enumerate() {
-            let (id, then, ..) = &metas[*d];
-            let here = at.get(id.as_str()).copied();
-            // What those who are there had answered or followed before the departure, and without knowing of it.
-            let mut seen: Option<Vec<u64>> = None;
-            let mut answered = |b| has(seen.get_or_insert_with(|| {
-                let mut all = vec![0; words];
-                for x in (0..line.len()).filter(|x| by_them[*x] && Some(*x) != here && after[*x] >> k & 1 == 0 && posts[line[*x]].1 <= *then) {
-                    for (w, of) in all.iter_mut().zip(&behind[x * words..]) { *w |= of; }
+        // Whoever was removed decides how many events there are, so what is kept for each post has a limit.
+        for events in all.chunks(EVENTS) {
+            let bit: HashMap<usize, usize> = events.iter().enumerate().map(|(b, e)| (*e, b)).collect();
+            let event_at: HashMap<usize, usize> = bit.iter().filter_map(|(e, b)| Some((*at.get(metas[*e].0.as_str())?, *b))).collect();
+            // And one for each of these events.
+            let words = events.len().div_ceil(64);
+            #[cfg(test)]
+            vouched_tests::WIDEST.fetch_max(words, std::sync::atomic::Ordering::Relaxed);
+            let mut behind = vec![0u64; line.len() * words];
+            for (i, all) in parents.iter().enumerate() {
+                let (before, own) = behind.split_at_mut(i * words);
+                for p in all {
+                    for (w, of) in own[..words].iter_mut().zip(&before[p * words..]) { *w |= of; }
+                    if let Some(b) = event_at.get(p) { own[b / 64] |= 1 << (b % 64); }
                 }
-                all
-            }), b);
-            for e in es {
-                let ((name, ts, _, m), b) = (&metas[*e], bit[e]);
-                let among = here.is_some_and(|i| has(&behind[i * words..], b));
-                let knew = among || !here.is_some_and(|i| whole[i]) && vouched_after(id, then, ts, m).unwrap_or_else(|| came[id] > came[name]);
-                if knew || answered(b) { out.push((*d, *e, among)); }
+            }
+            let has = |bits: &[u64], b: usize| bits[b / 64] >> (b % 64) & 1 == 1;
+            for (k, (d, es)) in part.iter().enumerate() {
+                let (id, then, ..) = &metas[*d];
+                let here = at.get(id.as_str()).copied();
+                // What those who are there had answered or followed before the departure, and without knowing of it.
+                let mut seen: Option<Vec<u64>> = None;
+                let mut answered = |b| has(seen.get_or_insert_with(|| {
+                    let mut all = vec![0; words];
+                    for x in (0..line.len()).filter(|x| by_them[*x] && Some(*x) != here && after[*x] >> k & 1 == 0 && dated[*x] <= then.as_str()) {
+                        for (w, of) in all.iter_mut().zip(&behind[x * words..]) { *w |= of; }
+                    }
+                    all
+                }), b);
+                let from = es.partition_point(|e| *e < events[0]);
+                for e in es[from..].iter().take_while(|e| **e <= events[events.len() - 1]) {
+                    let ((name, ts, _, m), b) = (&metas[*e], bit[e]);
+                    let among = here.is_some_and(|i| has(&behind[i * words..], b));
+                    let knew = among || !here.is_some_and(|i| whole[i]) && vouched_after(id, then, ts, m).unwrap_or_else(|| came[id] > came[name]);
+                    if knew || answered(b) { out.push((*d, *e, among)); }
+                }
             }
         }
     }
@@ -585,6 +599,7 @@ impl Node {
                 let key = (d.clone(), metas[*e].0.clone());
                 if guests.knew.contains(&key) { known.insert(key.1); } else { ask.push(*e); }
             }
+            ask.sort_unstable();
             if !ask.is_empty() { asks.push((i, ask)); }
         }
         if asks.is_empty() { return Ok(all) }
@@ -1445,9 +1460,12 @@ mod vouched_tests {
         }
     }
 
+    /// The most that a reading in these tests kept for each post, in units of 8 bytes.
+    pub(super) static WIDEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     /// Whether those whom the add `m`, dated `ts`, brought in were in the current for its creator when it had written the removal
     /// `d`, dated `then`: whom it vouched for with its next post. Not who had gone by then. `None`: there is no such vouch here.
-    fn vouched_after(creator: &str, metas: &[(String, String, String, Meta)], posts: &Posts, (d, then): (&str, &str), (ts, m): (&str, &Meta)) -> Option<bool> {
+    fn vouched_after(creator: &str, metas: &[Step], posts: &Posts, (d, then): (&str, &str), (ts, m): (&str, &Meta)) -> Option<bool> {
         let Some(add @ Event::Add { .. }) = &m.event else { return None };
         let entries = metas.iter().find_map(|(v, _, by, m)| match &m.event {
             Some(Event::Vouch { members }) if same(by, creator) && posts.get(v).is_some_and(|(.., parents)| parents.iter().any(|p| p == d)) => Some(members),
@@ -1460,7 +1478,7 @@ mod vouched_tests {
 
     /// Whether the creator, or somebody it took in who has not gone since, wrote a post before the departure `d` (dated `then`)
     /// and without knowing of it, that has `e` by `from` among its ancestors.
-    fn seen_before(creator: &str, metas: &[(String, String, String, Meta)], posts: &Posts, (d, then): (&str, &str), (e, from): (&str, &str)) -> bool {
+    fn seen_before(creator: &str, metas: &[Step], posts: &Posts, (d, then): (&str, &str), (e, from): (&str, &str)) -> bool {
         let mut there: HashSet<String> = metas.iter().filter(|(_, _, by, _)| same(by, creator)).filter_map(|(.., m)| m.event.as_ref())
             .flat_map(|e| e.added()).map(|n| norm(n)).chain([norm(creator)]).collect();
         for n in metas.iter().filter_map(|(_, _, by, m)| went(creator, by, m)).flatten().chain([norm(from)]) { there.remove(&n); }
@@ -1497,7 +1515,7 @@ mod vouched_tests {
         let mut seed = 7u64;
         let mut dice = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % n };
         let names = ["h.bob", "fern", "dana", "zed", "ivy"];
-        let mut answers = [0; 4];
+        let (mut answers, mut events) = ([0; 4], 0);
         for round in 0..600 {
             let size = if round % 100 == 0 { 600 } else { 5 + dice(40) };
             let (mut posts, mut metas, mut came) = (Posts::new(), Vec::<Step>::new(), HashMap::new());
@@ -1526,14 +1544,18 @@ mod vouched_tests {
                 Some((i, metas.iter().enumerate().filter(|(_, (_, ts, from, m))| ts <= then && out.contains(&norm(from))
                     && matches!(m.event, Some(Event::Add { .. } | Event::Topic { .. }))).map(|(e, _)| e).collect()))
             }).collect();
-            let (all, single) = (known_of("h.bob", &metas, &posts, &came, &asks), one_by_one("h.bob", &metas, &posts, &came, &asks));
+            let (mut all, mut single) = (known_of("h.bob", &metas, &posts, &came, &asks), one_by_one("h.bob", &metas, &posts, &came, &asks));
+            all.sort_unstable();
+            single.sort_unstable();
             assert_eq!(all, single, "round {round}");
+            events = events.max(asks.iter().take(64).flat_map(|a| &a.1).collect::<HashSet<_>>().len());
             answers[0] += asks.iter().map(|a| a.1.len()).sum::<usize>() - single.len();
             answers[1] += single.iter().filter(|k| k.2).count();
             answers[2] += single.iter().filter(|k| !k.2).count();
             answers[3] = answers[3].max(asks.len());
         }
         assert!(answers[..3].iter().all(|n| *n > 300) && answers[3] > 64, "each kind of answer comes up: {answers:?}");
+        assert!(events > 128, "and more events than one pass takes: {events}");
     }
 
     /// An older node of the creator removes somebody, several times, and very many adds of that one come only then. The
@@ -1549,6 +1571,41 @@ mod vouched_tests {
         let start = std::time::Instant::now();
         assert!(in_plan(&n.pod) == "dana h.bob h.fig", "none of those adds was known");
         assert!(start.elapsed().as_secs() < 5, "one reading took {:?}", start.elapsed());
+        let widest = WIDEST.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((1..=2).contains(&widest), "one reading kept {} bytes for each post", widest * 8);
+    }
+
+    /// h.heron is removed by an older node, added again, and removed by a newer one, which says what it knew. Each of its adds goes
+    /// by the next removal after it, and by what that one knew: the first by the posts, the second by its list.
+    #[test]
+    fn each_add_goes_by_the_next_removal_with_a_list_and_without() {
+        let mut wrong = Vec::new();
+        for order in 0..4 {
+            let (n, then) = plan();
+            let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+            let add = |who: &str, at: i64| by_heron(&n, json!({ "op": "add", "members": [who] }), json!({}), at, &[]);
+            as_before(&n.mac, &n.bob, json!({ "op": "remove", "members": ["h.heron"] }));
+            pause();
+            n.mac.current_add(&n.bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+            pause();
+            let known = add("juniper", now_millis());
+            n.mac.ingest(known).unwrap();
+            pause();
+            let between = now_millis();
+            pause();
+            n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["h.heron"] })).unwrap();
+            // One for each removal comes only now.
+            let (mut all, late) = (written(&n.mac), vec![add("late.first", then), add("late.second", between)]);
+            match order {
+                0 => all.extend(late),
+                1 => all = late.into_iter().chain(all).collect(),
+                2 => { all.extend(late); all.reverse(); }
+                _ => { let last = all.len() - 2; all.splice(last..last, late); }
+            }
+            for e in all { let _ = n.pod.ingest(e); }
+            if in_plan(&n.pod) != "dana h.bob h.fig juniper" { wrong.push(format!("order {order}: {}", in_plan(&n.pod))); }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// An event of an older node does not say which adds were known. Nobody honest drops out for that.

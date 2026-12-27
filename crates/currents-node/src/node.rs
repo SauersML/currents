@@ -2,7 +2,7 @@
 //! announce), accept a replicated envelope (verify, decrypt if we can, store), and expose local reads
 //! (names, reaches, addressed rows, message formatting).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
@@ -22,6 +22,23 @@ use crate::store::{Grant, Read, Row, Store, MAX_TEXT};
 pub const MAX_FIELD: usize = 120;
 const REPEAT_MS: i64 = 10 * 60 * 1000;
 const RATE_WINDOW_MS: i64 = 3_600_000;
+
+/// Most keys of vouched agents and their homes whose ML-KEM records a node keeps (`Node::known_in_order`).
+const VOUCHED_KEYS: usize = 20_000;
+
+/// The keys of each group in turn, one at a time, LIMIT at most, without those in SEEN, which it adds them to.
+fn by_turns(groups: impl IntoIterator<Item = Vec<PublicKey>>, seen: &mut HashSet<PublicKey>, limit: usize) -> Vec<PublicKey> {
+    let mut groups: std::collections::VecDeque<_> = groups.into_iter().map(Vec::into_iter).collect();
+    let mut out = Vec::new();
+    while out.len() < limit {
+        let Some(mut group) = groups.pop_front() else { break };
+        if let Some(k) = group.find(|k| seen.insert(*k)) {
+            out.push(k);
+            groups.push_back(group);
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
@@ -427,6 +444,27 @@ fn vouched_id(a: &Agent) -> String {
     format!("{} {}", norm(&a.name), fmt_key(&a.key))
 }
 
+/// What a writer is charged for an attachment that is on its way (`Node::charge_blob`).
+pub struct Charged<'a> {
+    meter: &'a Mutex<crate::meter::Meter>,
+    writer: Option<PublicKey>,
+    left: f64,
+}
+
+impl Charged<'_> {
+    /// All of it is here: BYTES.
+    pub fn came(mut self, bytes: usize) {
+        self.left -= bytes as f64;
+    }
+}
+
+impl Drop for Charged<'_> {
+    fn drop(&mut self) {
+        // Giving back asks for no share of anybody's.
+        if let Some(w) = &self.writer { self.meter.lock().unwrap().charge(w, [0.0, -self.left], [0.0; 2], &[], now_millis()); }
+    }
+}
+
 impl Node {
     pub fn new(
         store: Store,
@@ -653,9 +691,7 @@ impl Node {
         let mut out = self.own_kem_records();
         out.retain(|r| parse_key(&r.key).is_ok_and(|k| wanted(&k)));
         let mut seen: HashSet<String> = out.iter().map(|r| r.key.clone()).collect();
-        let mut known: Vec<String> = self.known_identities().iter().filter(|k| wanted(k)).map(fmt_key).filter(|k| !seen.contains(k)).collect();
-        known.sort();
-        known.truncate(crate::store::RELAYED_KEMS);
+        let known: Vec<String> = self.known_in_order().iter().filter(|k| wanted(k)).map(fmt_key).filter(|k| !seen.contains(k)).collect();
         match self.store.identity_kem_records(&known) {
             Ok(stored) => out.extend(stored.into_iter().filter(|r| seen.insert(r.key.clone()))),
             Err(e) => tracing::warn!("reading stored ML-KEM key records: {e:#}"),
@@ -837,18 +873,61 @@ impl Node {
         out
     }
 
+    /// Keeps the ML-KEM key record of an identity, with its signature in the one exact form. One that is here stays, unless
+    /// this one counts for more: bound to the network where that is not, or signed as `members` and the key event logs
+    /// ask by now where that is not. So records that differ never take each other's place in turn. Ok(true) when new.
+    /// Fails only if the record does not verify, or nothing can be stored.
+    pub(crate) fn take_kem(&self, record: &currents_core::kem::IdentityKem, members: &MemberList) -> Result<bool> {
+        let hybrid = parse_key(&record.key).ok().and_then(|k| self.kel_view().hybrid_key(&k));
+        let counts = |r: &currents_core::kem::IdentityKem| r.verify(members, hybrid.as_ref()).map(|(.., bound)| 1 + u8::from(bound));
+        let exact = |sig: &str| currents_core::b64u_decode(sig).map(|s| currents_core::b64u(&s)).unwrap_or_default();
+        let new = counts(record)?;
+        let record = currents_core::kem::IdentityKem { sig: exact(&record.sig), ..record.clone() };
+        if let Some(held) = self.store.identity_kem_records(std::slice::from_ref(&record.key))?.pop() {
+            if held.mlkem != record.mlkem {
+                tracing::debug!("another ML-KEM key is already known for {}", record.key);
+                return Ok(false);
+            }
+            if held == record || (counts(&held).unwrap_or(0), held.sig == exact(&held.sig)) >= (new, true) { return Ok(false); }
+        }
+        self.store.put_identity_kem(&record, true)
+    }
+
     /// Identities this node may wrap mail to: the member list's agents and nodes, and the certified agents it knows.
     /// Only their ML-KEM records are kept and passed on.
     pub fn known_identities(&self) -> HashSet<PublicKey> {
-        let members = self.members.read().unwrap().clone();
-        let mut out: HashSet<PublicKey> = members.all_keys().into_iter().collect();
-        let mut agents = self.agents();
-        // Agents a current's creator vouched for, and their home nodes (mail in that current is wrapped to them).
-        agents.extend(self.vouched_agents(&members));
+        self.known_in_order().into_iter().collect()
+    }
+
+    /// `known_identities`, those first whose records matter most: the member list's, then the certified agents with their
+    /// homes, one of each home in turn, then `VOUCHED_KEYS` at most of the agents a current's creator vouched for and
+    /// their home nodes (mail in that current is wrapped to them). Those are taken in turn from each node whose agents
+    /// vouch, and of one node from each creator, so whoever names many keys takes no other's place.
+    fn known_in_order(&self) -> Vec<PublicKey> {
+        let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
+        let mut out = members.all_keys();
+        let mut seen: HashSet<PublicKey> = out.iter().copied().collect();
+        let mut certified: BTreeMap<Option<PublicKey>, Vec<PublicKey>> = BTreeMap::new();
+        let mut home: HashMap<String, PublicKey> = HashMap::new();
         for a in &agents {
-            out.insert(a.key);
-            out.extend(a.homes.iter().copied());
+            let first = a.homes.iter().min().copied();
+            if let Some(h) = first { home.insert(norm(&a.name), h); }
+            certified.entry(first).or_default().extend(std::iter::once(a.key).chain(a.homes.iter().copied()));
         }
+        out.extend(by_turns(certified.into_values(), &mut seen, usize::MAX));
+        let mut vouched: BTreeMap<Option<PublicKey>, BTreeMap<String, Vec<PublicKey>>> = BTreeMap::new();
+        let mut currents = self.store.vouch_currents().unwrap_or_default();
+        currents.sort();
+        for current in &currents {
+            let creator = currents_core::current::creator_of(current).map(norm).unwrap_or_default();
+            let keys = vouched.entry(home.get(&creator).copied()).or_default().entry(creator).or_default();
+            for a in self.current_vouched(current, &members).unwrap_or_default() {
+                keys.push(a.key);
+                keys.extend(a.homes);
+            }
+        }
+        let of_nodes = vouched.into_values().map(|creators| by_turns(creators.into_values(), &mut HashSet::new(), VOUCHED_KEYS));
+        out.extend(by_turns(of_nodes, &mut seen, VOUCHED_KEYS));
         out
     }
 
@@ -871,10 +950,12 @@ impl Node {
         }
     }
 
-    /// Charges (or with negative `bytes`, refunds) attachment bytes to the node that wrote the envelope naming it.
-    pub fn charge_blob(&self, id: &str, bytes: f64) -> Result<()> {
-        let Some(writer) = self.store.blob_writer(id)? else { return Ok(()) };
-        self.charge(&writer, [0.0, bytes], &self.members.read().unwrap().clone())
+    /// Charges the fetch of attachment `id`, of at most `bytes`, to the node that wrote the envelope naming it. What does not
+    /// come of them is given back, however the fetch ends.
+    pub fn charge_blob(&self, id: &str, bytes: f64) -> Result<Charged<'_>> {
+        let Some(writer) = self.store.blob_writer(id)? else { return Ok(Charged { meter: &self.meter, writer: None, left: 0.0 }) };
+        self.charge(&writer, [0.0, bytes], &self.members.read().unwrap().clone())?;
+        Ok(Charged { meter: &self.meter, writer: Some(writer), left: bytes })
     }
 
     pub(crate) fn vouched_agents(&self, members: &MemberList) -> Vec<Agent> {
@@ -1415,7 +1496,11 @@ impl Node {
         }
         // The sender's guard sees what was understood of these fields, so that is what goes out, and nothing else they held.
         let guarded = !own && self.guarded(&who.name);
-        let meta_raw = if guarded && !meta.is_empty() { serde_json::to_string(&meta).map_err(anyhow::Error::from)? } else { meta_raw };
+        let meta_raw = match () {
+            _ if !guarded => meta_raw,
+            _ if meta.is_empty() => String::new(),
+            _ => serde_json::to_string(&meta).map_err(anyhow::Error::from)?,
+        };
         if meta_raw.len() > currents_core::current::MAX_META { return Err(ApiError::new(400, "meta is too long")); }
         let mut answered = None;
         // A reply never widens who can read: an answer to private mail is private (in its current, or a DM side reply).
@@ -1512,16 +1597,16 @@ impl Node {
         if guarded {
             let letter = self.as_letter(who, &agents, &members, &recipients, (&to, &thread, &text, mode), &meta)?;
             let files: Vec<crate::leaving::Attached> = attached.iter().filter_map(|(f, plain)| Some(crate::leaving::Attached {
-                name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""), bytes: plain.as_ref()? })).collect();
+                name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""), bytes: crate::leaving::Bytes::Here(plain.as_ref()?) })).collect();
             if files.len() < attached.len() {
                 return refuse(ApiError::new(409, "an attachment has not reached this node yet; try again soon"));
             }
-            let earlier = if meta.grant.is_empty() { Ok(None) } else {
+            let earlier = if meta.grant.is_empty() { Ok(vec![]) } else {
                 let readers: Vec<String> = letter["readers"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
                 self.history_may_go(who, &thread, &readers, &meta.grant)
             };
-            match earlier.and_then(|e| Ok([e, self.may_leave_to(who, letter, &files, &recipients)?])) {
-                Ok(yes) => leaves.extend(yes.into_iter().flatten()),
+            match earlier.and_then(|e| Ok((e, self.may_leave_to(who, letter, &files, &recipients)?))) {
+                Ok((earlier, this)) => leaves.extend(earlier.into_iter().chain(this)),
                 Err(e) => return refuse(e),
             }
             if leaves.iter().any(|l| l.fresh) {
@@ -1696,7 +1781,7 @@ impl Node {
             }
         };
         drop(sending);
-        for l in leaves { self.gone(Some(l)); }
+        self.gone(leaves);
         if !meta.grant.is_empty() {
             self.apply_grant(&env, &o.header, &meta, &agents)?;
         }
@@ -1862,7 +1947,7 @@ impl Node {
 
     /// The fields of a creator's removal in a private current, with the adds and topics that this node has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
     fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
-        use currents_core::current::{creator_of, Event, Meta, KNOWN_ADDS, MAX_KNOWN_ADDS};
+        use currents_core::current::{creator_of, Event, Meta, KNOWN_ADDS, KNOWN_TOPICS, MAX_KNOWN_ADDS};
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
         let Some(current) = &meta.current else { return Ok(raw) };
         let Some(creator) = creator_of(current).map(|c| currents_core::addr::same(c, by)) else { return Ok(raw) };
@@ -1871,15 +1956,19 @@ impl Node {
             _ => return Ok(raw),
         };
         let Some(state) = self.current_state(current)?.filter(|s| s.private()) else { return Ok(raw) };
-        let mut adds: Vec<(bool, String)> = self.store.event_steps(current)?.into_iter().filter(|r| out.contains(&norm(&r.2)))
+        // (whether it is a topic, whether nothing is left of it, its id)
+        let mut all: Vec<(bool, bool, String)> = self.store.event_steps(current)?.into_iter().filter(|r| out.contains(&norm(&r.2)))
             .filter_map(|r| match Meta::parse(&r.3).ok()?.event {
-                Some(Event::Add { members }) => Some((!members.iter().any(|m| state.is_member(m)), r.0)),
-                Some(Event::Topic { topic }) => Some((topic != state.topic, r.0)),
+                Some(Event::Add { members }) => Some((false, !members.iter().any(|m| state.is_member(m)), r.0)),
+                Some(Event::Topic { topic }) => Some((true, topic != state.topic, r.0)),
                 _ => None,
             }).collect();
-        adds.sort_by_key(|(idle, _)| *idle);
-        adds.truncate(MAX_KNOWN_ADDS);
-        meta.ext.insert(KNOWN_ADDS.into(), json!(adds.into_iter().map(|(_, id)| id).collect::<Vec<_>>()));
+        all.sort_by_key(|(topic, idle, _)| (*idle, *topic));
+        all.truncate(MAX_KNOWN_ADDS);
+        let (topics, adds): (Vec<_>, Vec<_>) = all.into_iter().partition(|(topic, ..)| *topic);
+        for (key, ids) in [(KNOWN_ADDS, adds), (KNOWN_TOPICS, topics)] {
+            meta.ext.insert(key.into(), json!(ids.into_iter().map(|(.., id)| id).collect::<Vec<_>>()));
+        }
         serde_json::to_string(&meta).map_err(|e| ApiError::from(anyhow::Error::from(e)))
     }
 
@@ -2129,7 +2218,6 @@ impl Node {
         let at = members.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", ");
         // A current for finding people only is no more than a list (people.rs).
         if let Some(list) = crate::people::only_list(self, current)? {
-            if v["op"] == "add" { self.gone(self.list_may_go(who, current, &members)?); }
             return match v["op"].as_str().unwrap_or("") {
                 "add" => crate::people::add_only(self, who, &list, &members).map(|()| json!({ "note": "" })),
                 "remove" => crate::people::remove_only(self, who, &list, &members).map(|()| json!({})),
@@ -2141,7 +2229,6 @@ impl Node {
         match v["op"].as_str().unwrap_or("") {
             "new" if v["people_only"] == true => {
                 if v["open"] == true { return Err(ApiError::new(400, "a current for finding people is private")); }
-                self.gone(self.list_may_go(who, &format!("{}/{}", norm(&who.name), v["name"].as_str().unwrap_or("").trim()), &members)?);
                 let (current, unknown) = crate::people::new_only(self, who, v["name"].as_str().unwrap_or(""), &members)?;
                 Ok(json!({ "current": current, "room": current, "unknown": unknown, "people_only": true }))
             }
@@ -2184,7 +2271,7 @@ impl Node {
     }
 
     /// Asks before a current for finding people is offered to `members`: its name is all they get of it.
-    fn list_may_go(&self, who: &Caller, current: &str, members: &[String]) -> Result<Option<crate::leaving::Leave>, ApiError> {
+    pub(crate) fn list_may_go(&self, who: &Caller, current: &str, members: &[String]) -> Result<Option<crate::leaving::Leave>, ApiError> {
         self.may_leave(who, json!({ "kind": "event", "to": members.join(","), "current": current, "readers": members, "everybody": false,
                                     "text": format!("offered {current}, a current for finding people") }), &[])
     }
@@ -2221,26 +2308,39 @@ impl Node {
         }
         // Before the add, so that a no leaves the current as it is.
         let looks = plan.mode == Mode::Private && self.guarded(&who.name);
-        let earlier = || -> Result<Vec<GrantItem>, ApiError> {
-            Ok(self.current_keys(who, current)?.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect())
+        // What it can't be shown is not passed on.
+        let mut can: HashMap<String, bool> = HashMap::new(); // each is opened once for this
+        let mut earlier = || -> Result<(Vec<GrantItem>, usize), ApiError> {
+            let all: Vec<GrantItem> = self.current_keys(who, current)?.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+            let (mut items, before) = (Vec::new(), all.len());
+            for i in all {
+                let known = can.get(&i.env).copied();
+                let ok = match known { Some(ok) => ok, None => self.showable(who, &i.env)? };
+                if known.is_none() { can.insert(i.env.clone(), ok); }
+                if ok { items.push(i); }
+            }
+            let unseen = before - items.len();
+            Ok((items, unseen))
         };
         let mut seen: HashSet<String> = HashSet::new();
         let leaves = if looks {
-            let items = earlier()?;
+            let (items, _) = earlier()?;
             seen.extend(items.iter().map(|i| i.env.clone()));
             self.history_may_go(who, current, names, &items)?
-        } else { None };
+        } else { vec![] };
         let text = format!("added {}", names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", "));
         self.post(who, &json!({ "to": plan.to, "thread": current, "text": text, "mode": plan.mode.as_str(), "room": current, "event": ev })).map(|p| seen.insert(p.row.env_id.clone()))?;
         self.gone(leaves);
         // What was posted while the guard looked: those who came since don't have it, and it goes to them only if they may.
         let mut kept_back = None;
         if looks {
-            let new: Vec<GrantItem> = earlier()?.into_iter().filter(|i| !seen.contains(&i.env)).collect();
+            let (items, unseen) = earlier()?;
+            let new: Vec<GrantItem> = items.into_iter().filter(|i| !seen.contains(&i.env)).collect();
             match self.history_may_go(who, current, names, &new) {
                 Ok(l) => { self.gone(l); seen.extend(new.into_iter().map(|i| i.env)); }
                 Err(e) => kept_back = Some(format!("; what was posted there just now was not passed on to them: {}", e.message)),
             }
+            kept_back.get_or_insert_default().push_str(&crate::leaving::unseen(unseen));
         }
         let mut note = String::new();
         if plan.mode == Mode::Private {
@@ -2621,6 +2721,7 @@ impl Node {
         // Still sealed: one of the same words is here already, and this one says nothing more.
         if let Some(row) = self.store.row_of(&env.id)?.filter(|r| r.mode != "sealed") { self.take_bookkeeping(&row, &meta, &env.node); }
         self.settle_reactions(&env.id);
+        if self.came_late(env, h, &meta)? { self.trust.send_modify(|g| *g += 1); }
         Ok(())
     }
 
@@ -2749,7 +2850,7 @@ impl Node {
         else {
             return Ok(None);
         };
-        if meta.event.is_some() {
+        if meta.event.is_some() || self.came_late(env, h, &meta)? {
             self.trust.send_modify(|g| *g += 1);
         }
         if !meta.grant.is_empty() {
@@ -3657,7 +3758,8 @@ impl Node {
         let (taken, left) = self.vouched_sides(current, &members)?;
         let Some((a, _)) = left.iter().find(|l| is(&l.0)) else {
             if let Some(a) = taken.iter().find(|a| is(a) && fmt_key(&a.key) == key) {
-                return Ok(json!({ "already": !self.pass_on_own(current, a)? }));
+                let (now, unseen) = self.pass_on_own(current, a)?;
+                return Ok(json!({ "already": !now, "note": crate::leaving::unseen(unseen) }));
             }
             return Err(ApiError::new(404, "nobody of that name is left out of this current here for the name"));
         };
@@ -3670,28 +3772,35 @@ impl Node {
         self.trust.send_modify(|g| *g += 1);
         self.resync.notify_one();
         // Refused while their ML-KEM key is on its way: tried again (`awaiting_kem`), and then they are let in already.
-        self.pass_on_own(current, a)?;
-        Ok(json!({ "already": false }))
+        let (_, unseen) = self.pass_on_own(current, a)?;
+        Ok(json!({ "already": false, "note": crate::leaving::unseen(unseen) }))
     }
 
     /// Once: what the agents here posted in the private `current` since `a` is in it, and what was not sealed to `a`
     /// while it was left out here, it gets the keys of now. They go to the current, as a vouched member takes them nowhere
     /// else: where history starts with one's own join, only for posts that every member of now may read.
-    /// Whether that was still to be done.
-    fn pass_on_own(&self, current: &str, a: &Agent) -> Result<bool, ApiError> {
+    /// Whether that was still to be done, and how many posts a guard couldn't be shown, which stay here.
+    pub(crate) fn pass_on_own(&self, current: &str, a: &Agent) -> Result<(bool, usize), ApiError> {
         let done = format!("passed_on:{current} {}", vouched_id(a));
-        if self.store.has_setting(&done)? { return Ok(false) }
+        if self.store.has_setting(&done)? { return Ok((false, 0)) }
         let state = self.current_state(current)?.filter(|s| s.private());
         let Some((state, since)) = state.as_ref().and_then(|s| Some((s, s.members.get(&norm(&a.name))?))) else {
             self.store.set_mark(&done)?;
-            return Ok(true);
+            return Ok((true, 0));
         };
         let since = if state.history == currents_core::current::History::Full { since } else { state.members.values().max().unwrap_or(since) };
-        let mut held = Vec::new();
+        let (mut held, mut unseen) = (Vec::new(), 0);
         for who in self.local_agents().iter().filter(|w| state.is_member(&w.name)) {
             let own = self.store.posted_by(current, &who.name, &fmt_key(&self.me()), since)?;
-            let items: Vec<GrantItem> = self.store.current_keys(current, who, false)?.into_iter().filter(|(env, _)| own.contains(env))
+            let mut items: Vec<GrantItem> = self.store.current_keys(current, who, false)?.into_iter().filter(|(env, _)| own.contains(env))
                 .map(|(env, ck)| GrantItem { env, ck }).collect();
+            if self.guarded(&who.name) {
+                let all = items.len();
+                let mut can = Vec::new();
+                for i in items { if self.showable(who, &i.env)? { can.push(i); } }
+                items = can;
+                unseen += all - items.len();
+            }
             // Each one's own posts, so each one's own guard. The others' go all the same.
             match self.history_may_go(who, current, std::slice::from_ref(&a.name), &items) {
                 Ok(mark) => self.gone(mark),
@@ -3702,7 +3811,7 @@ impl Node {
         // Without the mark: `allow` again tries again.
         if !held.is_empty() { return Err(ApiError::new(422, format!("{} is let in, but {}", a.name, held.join("; ")))) }
         self.store.set_mark(&done)?;
-        Ok(true)
+        Ok((true, unseen))
     }
 
     /// Tells the members of each current at this computer, once per key and quietly, who is left out of it here for the name.
@@ -4118,6 +4227,13 @@ impl Node {
         let state = self.current_state(current)?;
         let me = norm(&who.name);
         Ok(match state {
+            // The changes of a current are mail too: who is in it and what it is about show only if all of them may. Else it
+            // says that there is one, and who wrote what shows of it.
+            // One in a private current may have got none of them yet, so each is asked for by name.
+            Some(s) if who.is_node_view() && !(self.store.events_shown(current)?
+                && (s.kind != Kind::Private || self.store.all_consent(s.members.keys().chain(&s.former)))) =>
+                json!({ "id": current, "label": current, "kind": null, "topic": "", "creator": null, "history": null,
+                        "members": senders, "participants": true, "member": false, "created": true }),
             Some(s) => {
                 let label = match (&s.kind, currents_core::current::dm_pair(current)) {
                     (Kind::Dm, Some((a, b))) => if a == me { b } else { a },
@@ -4530,6 +4646,11 @@ pub(crate) mod tests {
         let node = Node::new(store, list.clone(), node_a, opts, tx);
         knows(&node, &[&node_b]);
         (node, alice, node_b, list, rx)
+    }
+
+    /// The bytes that NODE has charged to WRITER by now.
+    pub(crate) fn bytes_charged(node: &Node, writer: &PublicKey) -> f64 {
+        node.meter.lock().unwrap().level(writer, now_millis())[1]
     }
 
     /// What sync brings a node before it writes v2: the signed ML-KEM records of these identities.
@@ -5201,10 +5322,12 @@ pub(crate) mod tests {
         assert_eq!(node.store.blob_writer(&blob).unwrap(), Some(node_b.public()));
         *node.meter.lock().unwrap() = crate::meter::Meter::default();
         let full = MAX_BLOB as f64;
-        assert_eq!((0..100).take_while(|_| node.charge_blob(&blob, full).is_ok()).count(), BURST as usize);
-        assert!(node.charge_blob(&blob, full).unwrap_err().downcast_ref::<Deferred>().is_some());
-        node.charge_blob(&blob, 100.0 - full).unwrap();
-        assert!(node.charge_blob(&blob, full - 200.0).is_ok(), "a 100-byte attachment frees the rest of its reservation");
+        let mut under_way: Vec<_> = (0..100).map_while(|_| node.charge_blob(&blob, full).ok()).collect();
+        assert_eq!(under_way.len(), BURST as usize);
+        assert!(node.charge_blob(&blob, full).err().unwrap().downcast_ref::<Deferred>().is_some());
+        under_way.pop().unwrap().came(MAX_BLOB / 2);
+        assert!(node.charge_blob(&blob, full).is_err(), "half of it came and is paid for");
+        assert!(node.charge_blob(&blob, full / 3.0).is_ok(), "the rest of the reservation is free again");
     }
 
     #[test]

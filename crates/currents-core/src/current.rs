@@ -4,8 +4,7 @@
 //! events, mentions, replies and key grants. Nodes never enforce membership; each folds the events it can read into the
 //! state below, the same way everywhere.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -18,9 +17,11 @@ pub const MAX_MENTIONS: usize = 32;
 pub const MAX_META: usize = 256 * 1024;
 pub const MAX_TOPIC: usize = 300;
 pub const MAX_CURRENT_MEMBERS: usize = 200;
-/// In `ext` of the creator's Remove: the ids of the adds and topics, by those who go, that its node had then. Of nobody else:
-/// whoever leaves could throw out with it those whom it had added.
+/// In `ext` of the creator's Remove: the ids of the adds, by those who go, that its node had then. Of nobody else: whoever
+/// leaves could throw out with it those whom it had added.
 pub const KNOWN_ADDS: &str = "known_adds";
+/// Beside it: the ids of the topics. v0.5.9 writes the adds alone, and says nothing of topics with that.
+pub const KNOWN_TOPICS: &str = "known_topics";
 /// Most of them: far more than there are, and well below MAX_META.
 pub const MAX_KNOWN_ADDS: usize = 2000;
 /// In `ext` of a change of members: the ids of the events that its node had then and that are dated too far ahead for it to
@@ -158,6 +159,12 @@ impl Meta {
     /// `KNOWN_ADDS`, if this is a Remove that says so (one by an older node does not).
     pub fn known_adds(&self) -> Option<BTreeSet<String>> {
         let ids = self.ext.get(KNOWN_ADDS).filter(|_| matches!(self.event, Some(Event::Remove { .. })))?.as_array()?;
+        Some(ids.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+    }
+
+    /// `KNOWN_TOPICS`, if this is a Remove that says so.
+    pub fn known_topics(&self) -> Option<BTreeSet<String>> {
+        let ids = self.ext.get(KNOWN_TOPICS).filter(|_| matches!(self.event, Some(Event::Remove { .. })))?.as_array()?;
         Some(ids.iter().filter_map(|i| i.as_str().map(String::from)).collect())
     }
 
@@ -402,14 +409,16 @@ fn in_order(events: &mut [Folded<'_>]) {
             open[i] += 1;
         }
     }
-    // Of those that wait for nothing the earliest is always next.
-    let mut ready: BinaryHeap<Reverse<usize>> = (0..events.len()).filter(|i| open[*i] == 0).map(Reverse).collect();
     let mut out = Vec::with_capacity(events.len());
-    while let Some(Reverse(i)) = ready.pop() {
-        out.push(events[i]);
-        for k in &waiting[i] {
-            open[*k] -= 1;
-            if open[*k] == 0 { ready.push(Reverse(*k)); }
+    for i in 0..events.len() {
+        if open[i] > 0 { continue }
+        let mut next = vec![i];
+        while let Some(i_now) = next.pop() {
+            out.push(events[i_now]);
+            for k in waiting[i_now].iter().rev() {
+                open[*k] -= 1;
+                if open[*k] == 0 && *k < i { next.push(*k); }
+            }
         }
     }
     // An id is the hash of what names the others, so no two name each other and none is left.
@@ -995,5 +1004,208 @@ mod tests {
             assert_eq!(members(&[c, a(&two, &tr1), r, first, tea]), "bob carol dana", "it names only the one with the later date");
             assert_eq!(members(&[c, a(&two, &all), r, first, tea]), "bob carol dana mallory");
         }
+    }
+
+    /// The order and the fold of v0.5.9, word for word. Nodes of that release stand in the same currents.
+    mod as_in_059 {
+        use super::super::*;
+
+        fn in_order(events: &mut [Folded<'_>]) {
+            events.sort_by(|x, y| (x.ts, x.event.rank(), x.id).cmp(&(y.ts, y.event.rank(), y.id)));
+            if events.iter().all(|e| e.after.is_empty()) { return }
+            let at: BTreeMap<&str, usize> = events.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
+            // How many of those that it names are still to come, and who waits for each. All is looked at once, however much is named.
+            let mut open = vec![0; events.len()];
+            let mut waiting: Vec<Vec<usize>> = vec![Vec::new(); events.len()];
+            for (i, e) in events.iter().enumerate() {
+                for j in e.after.iter().filter_map(|a| at.get(a.as_str())).collect::<BTreeSet<_>>() {
+                    waiting[*j].push(i);
+                    open[i] += 1;
+                }
+            }
+            let mut out = Vec::with_capacity(events.len());
+            for i in 0..events.len() {
+                if open[i] > 0 { continue }
+                let mut next = vec![i];
+                while let Some(i_now) = next.pop() {
+                    out.push(events[i_now]);
+                    for k in waiting[i_now].iter().rev() {
+                        open[*k] -= 1;
+                        if open[*k] == 0 && *k < i { next.push(*k); }
+                    }
+                }
+            }
+            // An id is the hash of what names the others, so no two name each other and none is left.
+            if out.len() < events.len() { return }
+            events.copy_from_slice(&out);
+        }
+
+        fn went<'a>(gone: &mut BTreeMap<String, (usize, &'a str, &'a str)>, name: &str, at: usize, e: &Folded<'a>) {
+            let latest = gone.get(name).map_or((e.ts, e.id), |(_, ts, id)| (*ts, *id).max((e.ts, e.id)));
+            gone.insert(name.to_string(), (at, latest.0, latest.1));
+        }
+
+        pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> State {
+            if let Some((a, b)) = dm_pair(id) {
+                let members = [(a, String::new()), (b, String::new())].into_iter().collect();
+                return State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),
+                               members, former: BTreeSet::new(), created: true };
+            }
+            let creator = creator_of(id).map(norm);
+            let mut s = State { id: id.into(), kind: Kind::Open, creator: creator.clone(), history: History::Full,
+                                topic: String::new(), members: BTreeMap::new(), former: BTreeSet::new(), created: creator.is_none() };
+            in_order(events);
+            // By name, the creator's removals of it that say what was known: where they stand, and the adds.
+            let mut removals: BTreeMap<String, Vec<(usize, &BTreeSet<String>)>> = BTreeMap::new();
+            for (at, e) in events.iter().enumerate() {
+                let (Event::Remove { members }, Some(known)) = (e.event, e.known) else { continue };
+                if creator.is_none() || creator != Some(norm(e.from)) { continue }
+                for m in members.iter().map(|m| norm(m)).filter(|m| Some(m) != creator.as_ref()) {
+                    removals.entry(m).or_default().push((at, known));
+                }
+            }
+            // Whether the add `e`, taken to stand at `at`, was known at the next removal of its writer.
+            let counts = |e: &Folded, at: usize| removals.get(&norm(e.from)).and_then(|r| r.iter().find(|(then, _)| *then > at))
+                .is_none_or(|(_, known)| known.contains(e.id));
+            // By writer, adds that count once it is added again, and where they stand.
+            let mut waiting: BTreeMap<String, Vec<(usize, &Folded)>> = BTreeMap::new();
+            // Of each whom the creator removed or who left, in there then or not: where the last of these stands, and the latest date
+            // of one with its id.
+            let mut gone: BTreeMap<String, (usize, &str, &str)> = BTreeMap::new();
+            for (at, e) in events.iter().enumerate() {
+                if until.is_some_and(|t| e.ts > t) { continue }
+                let from = norm(e.from);
+                let member = s.members.contains_key(&from);
+                let may_write = member || s.kind == Kind::Open;
+                match e.event {
+                    Event::Create { private, history, topic, members } => {
+                        if s.created || creator.as_deref() != Some(from.as_str()) {
+                            continue;
+                        }
+                        s.created = true;
+                        s.kind = if *private { Kind::Private } else { Kind::Open };
+                        s.history = *history;
+                        s.topic.clone_from(topic);
+                        for m in std::iter::once(&from).chain(members.iter()) {
+                            s.members.insert(norm(m), e.ts.to_string());
+                        }
+                    }
+                    _ if !s.created => {}
+                    Event::Add { .. } => {
+                        if !may_write {
+                            continue;
+                        }
+                        let mut todo = vec![(at, e)];
+                        while let Some((own, add)) = todo.pop() {
+                            if !counts(add, at) {
+                                waiting.entry(norm(add.from)).or_default().push((own, add));
+                                continue;
+                            }
+                            for m in add.event.added().iter().map(|m| norm(m)) {
+                                if gone.get(&m).is_some_and(|(last, ts, id)| *last > own || (*ts >= add.ts && !add.after.iter().any(|a| a == id))) { continue }
+                                s.former.remove(&m);
+                                if !s.members.contains_key(&m) {
+                                    todo.extend(waiting.remove(&m).unwrap_or_default());
+                                    s.members.insert(m, e.ts.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Event::Leave {} => {
+                        went(&mut gone, &from, at, e);
+                        if s.members.remove(&from).is_some() {
+                            s.former.insert(from);
+                        }
+                    }
+                    Event::Remove { members } => {
+                        for m in members {
+                            let m = norm(m);
+                            if m != from && s.creator.as_deref() != Some(from.as_str()) { continue }
+                            went(&mut gone, &m, at, e);
+                            if s.members.remove(&m).is_some() {
+                                s.former.insert(m);
+                            }
+                        }
+                    }
+                    Event::Topic { topic } => {
+                        if may_write {
+                            s.topic.clone_from(topic);
+                        }
+                    }
+                    // Read by the node (`vouched`), not part of membership.
+                    Event::Vouch { .. } => {}
+                }
+            }
+            s
+        }
+    }
+
+    /// Of the same events, whoever is out on a node of v0.5.9 is out here too, and the members are the same but for two reasons:
+    /// - an add named only the latest of several departures of somebody dated after it (v0.5.9 keeps the latest alone),
+    /// - a removal by a node before v0.5.9 has no list, and `Node::known_then` found out what it knew.
+    #[test]
+    fn nobody_is_in_whom_the_last_release_keeps_out() {
+        let mut seed = 59u64;
+        let mut dice = move |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % n };
+        let names = ["dana", "bob", "carol", "erin", "finn"];
+        let (mut same, mut twice, mut no_list, mut waited, mut late_topic) = (0, 0, 0, 0, 0);
+        for round in 0..60_000 {
+            // (id, date, by, event, the list of a removal, what a node finds out where there is none, what it names)
+            type Made = (String, String, &'static str, Event, Option<BTreeSet<String>>, Option<BTreeSet<String>>, Vec<String>);
+            let private = dice(4) > 0;
+            let mut all: Vec<Made> = vec![("c".into(), "2026-12-26T10:00:01.000Z".into(), "dana", Event::Create { private, history: History::Full, topic: String::new(),
+                members: (1..5).filter(|_| dice(2) == 0).map(|i| names[i].to_string()).collect() }, None, None, vec![])];
+            for i in 0..3 + dice(12) {
+                let id = format!("{:03}{i:02}", dice(1000));
+                let ts = format!("2026-12-26T10:00:{:02}.000Z", dice(8));
+                let who = names[1 + dice(4)].to_string();
+                let by = if dice(3) == 0 { "dana" } else { names[1 + dice(4)] };
+                let (by, event) = match dice(12) {
+                    0..=4 => (by, Event::Add { members: std::iter::once(who).chain((dice(3) == 0).then(|| names[1 + dice(4)].to_string())).collect() }),
+                    5..=8 => ("dana", Event::Remove { members: vec![who] }),
+                    9 => (by, Event::Remove { members: vec![if dice(2) == 0 { by.to_string() } else { who }] }),
+                    10 => (by, Event::Leave {}),
+                    _ => (by, Event::Topic { topic: id.clone() }),
+                };
+                // Only what was there can be named: an id is the hash of what it names.
+                let after = if dice(2) == 0 { vec![] } else { (0..1 + dice(3)).map(|_| all[dice(all.len())].0.clone()).collect() };
+                let (mut said, mut found) = (None, None);
+                if by == "dana" && matches!(event, Event::Remove { .. }) {
+                    let list = Some(all.iter().filter(|_| dice(3) > 0).map(|e| e.0.clone()).collect());
+                    match dice(6) { 0 => {}, 1 => found = list, _ => said = list }
+                }
+                all.push((id, ts, by, event, said, found, after));
+            }
+            let events = |found_too: bool| all.iter().map(|(id, ts, from, event, said, found, after)|
+                Folded { id, ts, from, event, known: said.as_ref().or(found.as_ref().filter(|_| found_too)), after }).collect::<Vec<_>>();
+            let until = (dice(3) == 0).then(|| format!("2026-12-26T10:00:{:02}.000Z", dice(8)));
+            let (before, now) = (as_in_059::fold_until("dana/plan", &mut events(false), until.as_deref()), fold_until("dana/plan", &mut events(true), until.as_deref()));
+            let case = || format!("round {round}, until {until:?}, {all:#?}\nin v0.5.9 {before:#?}\nnow {now:#?}");
+            assert!(now.members.keys().all(|m| before.members.contains_key(m)), "somebody is in who is out in v0.5.9: {}", case());
+            assert_eq!((now.created, now.kind), (before.created, before.kind), "{}", case());
+            waited += usize::from({ let (mut a, mut b) = (events(false), events(false)); in_order(&mut a); b.sort_by(|x, y| (x.ts, x.event.rank(), x.id).cmp(&(y.ts, y.event.rank(), y.id)));
+                                    !a.iter().map(|e| e.id).eq(b.iter().map(|e| e.id)) });
+            if now == before { same += 1; continue }
+            // The two reasons, read from the events.
+            let went = |m: &str| all.iter().filter(|e| match &e.3 {
+                Event::Remove { members } => (e.2 == "dana" || e.2 == m) && members.iter().any(|x| x == m),
+                Event::Leave {} => e.2 == m,
+                _ => false,
+            }).map(|e| (e.1.as_str(), e.0.as_str())).collect::<BTreeSet<_>>();
+            let named_the_latest_alone = names.iter().any(|m| {
+                let gone = went(m);
+                all.iter().filter(|e| e.3.added().iter().any(|x| x == m)).any(|e| gone.last().is_some_and(|l| e.6.iter().any(|a| a == l.1))
+                    && gone.iter().any(|g| g.0 >= e.1.as_str() && !e.6.iter().any(|a| a == g.1)))
+            });
+            let found = all.iter().any(|e| e.5.is_some());
+            // What the topic is depends on the members, and on the list: v0.5.9 does not ask it about topics.
+            let topics = now.members == before.members && now.former == before.former && now.topic != before.topic;
+            if topics && all.iter().any(|e| e.4.is_some()) { late_topic += 1; }
+            else if named_the_latest_alone { twice += 1; }
+            else if found { no_list += 1; }
+            else { panic!("not explained: {}", case()); }
+        }
+        println!("the same {same}, several departures {twice}, no list {no_list}, only the topic {late_topic}, not in the order of the dates {waited}");
+        assert!(same > 40_000 && twice > 20 && no_list > 20 && late_topic > 20 && waited > 5_000, "each comes up: {same} {twice} {no_list} {late_topic} {waited}");
     }
 }

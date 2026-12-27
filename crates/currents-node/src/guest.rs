@@ -22,12 +22,13 @@
 //! reaches that current's members alone, and brings none of the agents here into it but those that wrote to it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{ensure, Result};
 use currents_core::addr::{norm, same};
 use currents_core::cert::entry_covers;
 use currents_core::current::{self, creator_of, Event, Kind, Meta};
-use currents_core::envelope::{Mode, Opened};
+use currents_core::envelope::{Header, Mode, Opened};
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::members::{self, Agent, Scope};
 use currents_core::{short_id, Envelope, MemberList};
@@ -70,12 +71,15 @@ pub struct Guests {
     knew: HashSet<(String, String)>,
 }
 
+/// A readable event of a current: its id, date and writer, and what it says.
+type Step = (String, String, String, Meta);
+
 /// The posts of a thread by id: who wrote each, when, and what it names as its parents.
 type Posts = HashMap<String, (String, String, Vec<String>)>;
 
-/// Whether `e` is among the ancestors of the post `of`: `None` if not, and one that is not here is among them.
-fn descends(posts: &Posts, of: &str, e: &str) -> Option<bool> {
-    let (mut seen, mut next, mut whole) = (HashSet::new(), vec![of], true);
+/// Whether `e` is among the ancestors of one of the posts `of`: `None` if not, and one that is not here is among them.
+fn descends(posts: &Posts, of: &[&str], e: &str) -> Option<bool> {
+    let (mut seen, mut next, mut whole) = (HashSet::new(), of.to_vec(), true);
     while let Some(x) = next.pop() {
         if !seen.insert(x) { continue }
         let Some((_, _, parents)) = posts.get(x) else { whole = false; continue };
@@ -95,38 +99,103 @@ fn went(creator: &str, by: &str, m: &Meta) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Whether those whom the add `m`, dated `ts`, brought in were in the current for its creator when it had written the removal
-/// `d`, dated `then`: whom it vouched for with its next post. Not who had gone by then. `None`: there is no such vouch here.
-fn vouched_after(creator: &str, metas: &[(String, String, String, Meta)], posts: &Posts, (d, then): (&str, &str), (ts, m): (&str, &Meta)) -> Option<bool> {
-    let Some(add @ Event::Add { .. }) = &m.event else { return None };
-    let entries = metas.iter().find_map(|(v, _, by, m)| match &m.event {
-        Some(Event::Vouch { members }) if same(by, creator) && posts.get(v).is_some_and(|(.., parents)| parents.iter().any(|p| p == d)) => Some(members),
-        _ => None,
-    })?;
-    let gone: HashSet<String> = metas.iter().filter(|(_, at, ..)| at.as_str() >= ts && at.as_str() <= then)
-        .filter_map(|(_, _, by, m)| went(creator, by, m)).flatten().collect();
-    Some(add.added().iter().all(|n| gone.contains(&norm(n)) || entries.iter().any(|v| same(&v.name, n))))
+/// The posts, each after its parents.
+fn in_line(posts: &Posts) -> Vec<&str> {
+    let (mut answers, mut open): (HashMap<&str, Vec<&str>>, HashMap<&str, usize>) = Default::default();
+    for (id, (.., parents)) in posts {
+        let here = parents.iter().filter(|p| posts.contains_key(*p));
+        open.insert(id, here.clone().count());
+        for p in here { answers.entry(p).or_default().push(id); }
+    }
+    let mut line: Vec<&str> = open.iter().filter(|(_, n)| **n == 0).map(|(id, _)| *id).collect();
+    let mut i = 0;
+    while i < line.len() {
+        for id in answers.get(line[i]).into_iter().flatten() {
+            let n = open.get_mut(id).unwrap();
+            *n -= 1;
+            if *n == 0 { line.push(id); }
+        }
+        i += 1;
+    }
+    line
 }
 
-/// Whether the creator, or somebody it took in who has not gone since, wrote a post before the departure `d` (dated `then`)
-/// and without knowing of it, that has `e` by `from` among its ancestors.
-fn seen_before(creator: &str, metas: &[(String, String, String, Meta)], posts: &Posts, (d, then): (&str, &str), (e, from): (&str, &str)) -> bool {
-    let mut there: HashSet<String> = metas.iter().filter(|(_, _, by, _)| same(by, creator)).filter_map(|(.., m)| m.event.as_ref())
-        .flat_map(|e| e.added()).map(|n| norm(n)).chain([norm(creator)]).collect();
-    for n in metas.iter().filter_map(|(_, _, by, m)| went(creator, by, m)).flatten().chain([norm(from)]) { there.remove(&n); }
-    // Forward from `e`: hardly anything follows one that came late, and a walk back from every post would take long.
-    let mut answers: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (id, (.., parents)) in posts { for p in parents { answers.entry(p).or_default().push(id); } }
-    let (mut seen, mut next) = (HashSet::new(), vec![e]);
-    while let Some(x) = next.pop() {
-        for id in answers.get(x).into_iter().flatten().filter(|id| **id != d) {
-            if !seen.insert(*id) { continue }
-            let (by, ts, _) = &posts[*id];
-            if ts.as_str() <= then && there.contains(&norm(by)) && descends(posts, id, d) != Some(true) { return true }
-            next.push(id);
+/// `asks`: removals and the events they are asked about, by their places in `metas`; each event is by somebody who went
+/// with that removal. Returns the pairs in which the event was known (`Node::known_then` has the rule), and whether it is
+/// among the ancestors of the removal. The posts are gone through once for every 64 removals, not once for each pair.
+fn known_of(creator: &str, metas: &[Step], posts: &Posts, came: &HashMap<String, i64>, asks: &[(usize, Vec<usize>)]) -> Vec<(usize, usize, bool)> {
+    let line = in_line(posts);
+    let at: HashMap<&str, usize> = line.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let parents: Vec<Vec<usize>> = line.iter().map(|id| posts[*id].2.iter().filter_map(|p| at.get(p.as_str()).copied()).collect()).collect();
+    // Whether all ancestors of a post are here.
+    let mut whole: Vec<bool> = Vec::with_capacity(line.len());
+    for (i, id) in line.iter().enumerate() { whole.push(parents[i].len() == posts[*id].2.len() && parents[i].iter().all(|p| whole[*p])); }
+
+    // By name, when it went. The creator and those it took in who never went are `there`.
+    let mut gone: HashMap<String, Vec<&str>> = HashMap::new();
+    for (_, then, by, m) in metas { for n in went(creator, by, m).into_iter().flatten() { gone.entry(n).or_default().push(then); } }
+    for times in gone.values_mut() { times.sort_unstable(); }
+    let there: HashSet<String> = metas.iter().filter(|(_, _, by, _)| same(by, creator)).filter_map(|(.., m)| m.event.as_ref())
+        .flat_map(|e| e.added()).map(|n| norm(n)).chain([norm(creator)]).filter(|n| !gone.contains_key(n)).collect();
+    let by_them: Vec<bool> = line.iter().map(|id| there.contains(&norm(&posts[*id].0))).collect();
+
+    // By departure, whom the creator vouched for with its next post.
+    let asked: HashSet<&str> = asks.iter().map(|(d, _)| metas[*d].0.as_str()).collect();
+    let mut vouched: HashMap<&str, HashSet<String>> = HashMap::new();
+    for (v, _, by, m) in metas {
+        let Some(Event::Vouch { members }) = m.event.as_ref().filter(|_| same(by, creator)) else { continue };
+        for d in posts.get(v).iter().flat_map(|p| &p.2).filter(|d| asked.contains(d.as_str())) {
+            vouched.entry(d).or_insert_with(|| members.iter().map(|v| norm(&v.name)).collect());
         }
     }
-    false
+    // Whether those whom the add `m`, dated `ts`, brought in were in for the creator when it had written the removal `d`,
+    // dated `then`. Not who had gone by then. `None`: there is no such vouch here.
+    let vouched_after = |d: &str, then: &str, ts: &str, m: &Meta| {
+        let Some(add @ Event::Add { .. }) = &m.event else { return None };
+        let entries = vouched.get(d)?;
+        let had_gone = |n: &str| gone.get(n).is_some_and(|t| t.get(t.partition_point(|at| *at < ts)).is_some_and(|at| *at <= then));
+        Some(add.added().iter().map(|n| norm(n)).all(|n| entries.contains(&n) || had_gone(&n)))
+    };
+
+    let mut out = Vec::new();
+    for part in asks.chunks(64) {
+        let events: Vec<usize> = part.iter().flat_map(|(_, es)| es).copied().collect::<BTreeSet<_>>().into_iter().collect();
+        let bit: HashMap<usize, usize> = events.iter().enumerate().map(|(b, e)| (*e, b)).collect();
+        let event_at: HashMap<usize, usize> = bit.iter().filter_map(|(e, b)| Some((*at.get(metas[*e].0.as_str())?, *b))).collect();
+        let gone_at: HashMap<usize, usize> = part.iter().enumerate().filter_map(|(k, (d, _))| Some((*at.get(metas[*d].0.as_str())?, k))).collect();
+        // Of each post, a bit for each of these events and departures that is among its ancestors.
+        let words = events.len().div_ceil(64);
+        let (mut behind, mut after) = (vec![0u64; line.len() * words], vec![0u64; line.len()]);
+        for (i, all) in parents.iter().enumerate() {
+            let (before, own) = behind.split_at_mut(i * words);
+            for p in all {
+                for (w, of) in own[..words].iter_mut().zip(&before[p * words..]) { *w |= of; }
+                if let Some(b) = event_at.get(p) { own[b / 64] |= 1 << (b % 64); }
+                after[i] |= after[*p] | gone_at.get(p).map_or(0, |k| 1 << k);
+            }
+        }
+        let has = |bits: &[u64], b: usize| bits[b / 64] >> (b % 64) & 1 == 1;
+        for (k, (d, es)) in part.iter().enumerate() {
+            let (id, then, ..) = &metas[*d];
+            let here = at.get(id.as_str()).copied();
+            // What those who are there had answered or followed before the departure, and without knowing of it.
+            let mut seen: Option<Vec<u64>> = None;
+            let mut answered = |b| has(seen.get_or_insert_with(|| {
+                let mut all = vec![0; words];
+                for x in (0..line.len()).filter(|x| by_them[*x] && Some(*x) != here && after[*x] >> k & 1 == 0 && posts[line[*x]].1 <= *then) {
+                    for (w, of) in all.iter_mut().zip(&behind[x * words..]) { *w |= of; }
+                }
+                all
+            }), b);
+            for e in es {
+                let ((name, ts, _, m), b) = (&metas[*e], bit[e]);
+                let among = here.is_some_and(|i| has(&behind[i * words..], b));
+                let knew = among || !here.is_some_and(|i| whole[i]) && vouched_after(id, then, ts, m).unwrap_or_else(|| came[id] > came[name]);
+                if knew || answered(b) { out.push((*d, *e, among)); }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -255,9 +324,11 @@ impl Node {
             Some((s, by_guest)) => (Some(s), by_guest),
             None => (None, false),
         };
+        let as_member = if reaction { state.as_ref().is_some_and(|s| s.is_member(&o.header.from)) }
+                        else { self.posts_as_member(current, state.as_ref(), meta, o, &env.id)? };
         // Who only reads along in an open current is no member of it, and gets nothing from guests.
         let talk = state.as_ref().filter(|s| match s.kind {
-            Kind::Private => s.is_member(&o.header.from),
+            Kind::Private => as_member,
             Kind::Open if vouched => true, // the vouch is for this current
             Kind::Open => s.is_member(&o.header.from) && s.creator.is_some() && !by_guest,
             Kind::Dm => false,
@@ -273,11 +344,6 @@ impl Node {
             if member || self.may_write_to(guest, &writer, a)? { reached = true } else { out.insert(key); }
         }
         if out.is_empty() {
-            // Who has been taken out writes nothing more in there, to nobody. What it wrote before may come late.
-            if let Some(s) = state.as_ref().filter(|s| !reaction && s.created && s.private() && !s.is_member(&o.header.from)) {
-                ensure!(s.creator.as_deref().is_some_and(|c| same(c, &o.header.from)) || self.before_it_went(s, &o.header.from, &env.id)?,
-                        "{} is not a member of {} now", o.header.from, s.id);
-            }
             return Ok(());
         }
         granted.retain(|k| !out.contains(k));
@@ -288,10 +354,6 @@ impl Node {
         // Its members are not known here yet: refused as a whole, and offered again once a membership event has come.
         ensure!(state.as_ref().is_some_and(|s| s.created) || matches!(meta.event, Some(Event::Create { .. }))
                 || !current.is_some_and(|c| creator_of(c).is_some()), "a guest's post in a current that is not known here yet");
-        // Offered again too: its add may still be on its way here.
-        if let Some(s) = state.as_ref().filter(|s| s.created && s.private()) {
-            ensure!(s.is_member(&o.header.from), "{} is not a member of {} now", o.header.from, s.id);
-        }
         if !reached && !self.lets_in(o, granted) {
             ensure!(!vouched, NOT_INVITED);
             let mut guests = self.guests.lock().unwrap();
@@ -305,6 +367,36 @@ impl Node {
         }
         o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
         Ok(())
+    }
+
+    /// Whether the post `o` in the private current or DM `current` is one by a member. Refused, whomever it is for, if it is by
+    /// somebody else, or if the current is not known here yet: it is offered again once an event of membership has come. What was
+    /// written before its writer left or was removed may come late, if that event knew of it. A creator who left still says who is in.
+    pub(crate) fn posts_as_member(&self, current: Option<&str>, state: Option<&current::State>, meta: &Meta, o: &Opened, post: &str) -> Result<bool> {
+        let from = &o.header.from;
+        let Some(s) = state.filter(|s| s.created) else {
+            let creator = current.and_then(creator_of);
+            let makes_it = matches!(meta.event, Some(Event::Create { .. })) && creator.is_some_and(|c| same(c, from));
+            ensure!(o.header.mode != Mode::Private || creator.is_none() || makes_it, "a post in a current that is not known here yet");
+            return Ok(false);
+        };
+        if !s.private() { return Ok(false) }
+        let creator = s.creator.as_deref().unwrap_or("");
+        if s.is_member(from) || (meta.event.is_some() && same(creator, from) && s.former.contains(&norm(from))) { return Ok(true) }
+        let gone: Vec<String> = self.store.event_steps(&s.id)?.into_iter()
+            .filter(|(_, _, by, raw, ..)| Meta::parse(raw).ok().and_then(|m| went(creator, by, &m)).is_some_and(|out| out.contains(&norm(from))))
+            .map(|r| r.0).collect();
+        let posts = if gone.is_empty() { Posts::new() } else { self.store.posts_in(&s.id)? };
+        ensure!(descends(&posts, &gone.iter().map(String::as_str).collect::<Vec<_>>(), post) == Some(true), "{from} is not a member of {} now", s.id);
+        Ok(true)
+    }
+
+    /// Whether a post that has just opened here is a late one (`posts_as_member`): one before it may have been refused, as this was
+    /// missing.
+    pub(crate) fn came_late(&self, env: &Envelope, h: &Header, meta: &Meta) -> Result<bool> {
+        let Some(current) = meta.current.as_deref().filter(|c| *c == h.thread && h.mode == Mode::Private) else { return Ok(false) };
+        if !self.members.read().unwrap().is_scoped(&parse_key(&env.node)?) && !crate::people::known_by_contact(self, &env.node, &h.from)? { return Ok(false) }
+        Ok(self.current_state(current)?.is_some_and(|s| s.created && s.private() && !s.is_member(&h.from)))
     }
 
     /// Writes down which names in an event by somebody have `ended` their contact with that one.
@@ -373,7 +465,7 @@ impl Node {
     }
 
     /// The same, and as it was at each of the times `then`.
-    pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<current::State>)>> {
+    pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<Arc<current::State>>)>> {
         Ok(self.fold_current(id, false, then)?.map(|(state, _, then)| (state, then)))
     }
 
@@ -384,10 +476,10 @@ impl Node {
     }
 
     #[allow(clippy::type_complexity)]
-    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, bool, Vec<current::State>)>> {
+    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, bool, Vec<Arc<current::State>>)>> {
         if current::dm_pair(id).is_some() {
             let state = current::fold(id, &mut []);
-            return Ok(Some((state.clone(), false, vec![state; then.len()])));
+            return Ok(Some((state.clone(), false, vec![Arc::new(state); then.len()])));
         }
         let list = self.members.read().unwrap().clone();
         let (rows, later) = self.counted_events(id, &list)?;
@@ -484,51 +576,57 @@ impl Node {
         let asked = self.store.event_marks(id, &[FROM_MEMBER])?;
         let inside = |e: &str| guests.contains_key(e) && asked.contains_key(&(e.to_string(), String::new()));
         let mut state = current::fold_with(id, &mut events, None, &inside);
-        let mut then: Vec<_> = then.iter().map(|t| current::fold_with(id, &mut events, Some(*t), &inside)).collect();
-        for name in &later { for s in std::iter::once(&mut state).chain(&mut then) { s.members.remove(name); } }
+        for name in &later { state.members.remove(name); }
+        // Between two events it is the same.
+        let mut folded: HashMap<usize, Arc<current::State>> = HashMap::new();
+        let then = then.iter().map(|t| folded.entry(events.iter().filter(|e| e.ts <= *t).count()).or_insert_with(|| {
+            let mut s = current::fold_with(id, &mut events, Some(*t), &inside);
+            for name in &later { s.members.remove(name); }
+            Arc::new(s)
+        }).clone()).collect();
         Ok(Some((state, by_guest, then)))
     }
 
     /// Of a private current, by each removal of its creator: the adds and topics by those who went that the creator's node
-    /// knew of. It says so itself (`KNOWN_ADDS`), unless an older node wrote it. Then
+    /// knew of. It says so itself (`KNOWN_ADDS`, `KNOWN_TOPICS`), and v0.5.9 of the adds alone: then all topics count, as there.
+    /// If a still older node wrote it,
     /// - what is among its ancestors was known, and
     /// - what somebody whom the creator took in, and who is still there, had answered or followed before that counts too.
     /// - Some ancestors can be read by others only, as the keys that a new member gets. Then those whom the creator vouched
     ///   for right after its removal were in, and else what came here before the event was known.
-    fn known_then(&self, id: &str, metas: &[(String, String, String, Meta)], came: &HashMap<String, i64>) -> Result<HashMap<String, BTreeSet<String>>> {
+    fn known_then(&self, id: &str, metas: &[Step], came: &HashMap<String, i64>) -> Result<HashMap<String, BTreeSet<String>>> {
         let mut all = HashMap::new();
         let Some(creator) = creator_of(id) else { return Ok(all) };
         if !metas.iter().any(|(_, _, from, m)| same(from, creator) && matches!(m.event, Some(Event::Create { private: true, .. }))) { return Ok(all) }
-        let mut posts = None;
-        for (d, then, by, m) in metas {
+        let mut by_writer: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, (_, _, from, m)) in metas.iter().enumerate() {
+            if matches!(m.event, Some(Event::Add { .. } | Event::Topic { .. })) { by_writer.entry(norm(from)).or_default().push(i); }
+        }
+        let mut asks: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (i, (d, then, by, m)) in metas.iter().enumerate() {
             let Some(out) = went(creator, by, m).filter(|_| same(by, creator)) else { continue };
-            if let Some(said) = m.known_adds() { all.insert(d.clone(), said); continue }
-            let mut known = BTreeSet::new();
-            for (e, ts, from, m) in metas.iter().filter(|(_, ts, from, _)| ts <= then && out.contains(&norm(from))) {
-                let Some(Event::Add { .. } | Event::Topic { .. }) = m.event else { continue };
-                let key = (d.clone(), e.clone());
-                if self.guests.lock().unwrap().knew.contains(&key) { known.insert(e.clone()); continue }
-                if posts.is_none() { posts = Some(self.store.posts_in(id)?); }
-                let posts = posts.as_ref().unwrap();
-                let knew = descends(posts, d, e);
-                if knew == Some(true) { self.guests.lock().unwrap().knew.insert(key); }
-                if knew.unwrap_or_else(|| vouched_after(creator, metas, posts, (d, then), (ts, m)).unwrap_or(came[d] > came[e]))
-                    || seen_before(creator, metas, posts, (d, then), (e, from)) { known.insert(e.clone()); }
+            let said = m.known_adds();
+            let (known, guests) = (all.entry(d.clone()).or_insert_with(BTreeSet::new), self.guests.lock().unwrap());
+            if let Some(said) = said {
+                *known = said;
+                let topics = || out.iter().filter_map(|n| by_writer.get(n)).flatten().filter(|e| matches!(metas[**e].3.event, Some(Event::Topic { .. })));
+                known.extend(m.known_topics().unwrap_or_else(|| topics().map(|e| metas[*e].0.clone()).collect()));
+                continue;
             }
-            all.insert(d.clone(), known);
+            let mut ask = Vec::new();
+            for e in out.iter().collect::<BTreeSet<_>>().into_iter().filter_map(|n| by_writer.get(n)).flatten().filter(|e| metas[**e].1 <= *then) {
+                let key = (d.clone(), metas[*e].0.clone());
+                if guests.knew.contains(&key) { known.insert(key.1); } else { ask.push(*e); }
+            }
+            if !ask.is_empty() { asks.push((i, ask)); }
+        }
+        if asks.is_empty() { return Ok(all) }
+        for (d, e, among) in known_of(creator, metas, &self.store.posts_in(id)?, came, &asks) {
+            let key = (metas[d].0.clone(), metas[e].0.clone());
+            all.get_mut(&key.0).unwrap().insert(key.1.clone());
+            if among { self.guests.lock().unwrap().knew.insert(key); }
         }
         Ok(all)
-    }
-
-    /// Whether a post by `name`, who is no member of `s`, is among the ancestors of an event with which it went.
-    fn before_it_went(&self, s: &current::State, name: &str, post: &str) -> Result<bool> {
-        let creator = s.creator.as_deref().unwrap_or("");
-        let gone: Vec<String> = self.store.event_steps(&s.id)?.into_iter()
-            .filter(|(_, _, by, raw, ..)| Meta::parse(raw).ok().and_then(|m| went(creator, by, &m)).is_some_and(|out| out.contains(&norm(name))))
-            .map(|r| r.0).collect();
-        if gone.is_empty() { return Ok(false) }
-        let posts = self.store.posts_in(&s.id)?;
-        Ok(gone.iter().any(|d| descends(&posts, d, post) == Some(true)))
     }
 
     /// The membership events of a current that count. A guest who got the name of an earlier one is not that one: its
@@ -747,7 +845,7 @@ mod tests {
     use crate::node::tests::{hold, sealed_net, token};
     use crate::node::{Caller, Posted};
     use currents_core::keys::Seed;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     struct Net { mac: Node, pod: Node, moss: Caller, tests: Caller, heron: Caller, pickle: Caller, dana: Caller }
 
@@ -887,6 +985,53 @@ mod tests {
             give(&n.mac, &n.pod, &p).unwrap();
             assert!(n.pod.store.visible(&n.pod.store.row_of(&p.row.env_id).unwrap().unwrap(), &n.dana), "dana reads the one to {to}");
         }
+    }
+
+    /// The view of a computer's owner says of a current who is in it, who made it and what it is about only if every change of that
+    /// may show there. Else it says that there is one.
+    #[test]
+    fn the_owners_view_says_who_is_in_a_current_only_if_they_agreed() {
+        let n = net();
+        let view = Caller::node_view(i64::MAX);
+        let shown = |id: &str| {
+            let one = n.mac.current_view(&view, id).unwrap();
+            let listed = n.mac.currents(&view).unwrap().into_iter().find(|c| c["id"] == json!(id));
+            for c in listed.iter() { for k in ["kind", "topic", "creator", "members", "former"] { assert_eq!(c[k], one[k], "{k}, in the list and by itself"); } }
+            (one, listed.is_some())
+        };
+        let nothing = |v: &Value| assert_eq!((&v["kind"], &v["topic"], &v["creator"], &v["former"]), (&json!(null), &json!(""), &json!(null), &json!(null)), "{v}");
+        for open in [false, true] {
+            let name = if open { "square" } else { "secret" };
+            for a in ["h.bob", "h.heron"] { n.mac.store.set_consent(a, false, &currents_core::now_ts()).unwrap(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+            let (id, _) = n.mac.new_current(&n.moss, name, &[], "a cake", open).unwrap();
+            n.mac.current_send(&n.moss, &id, json!({ "text": "alone here" }), None).unwrap();
+            let (v, listed) = shown(&id);
+            nothing(&v);
+            assert_eq!((&v["members"], listed), (&json!([]), false));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            n.mac.store.set_consent("h.bob", true, &currents_core::now_ts()).unwrap();
+            let (v, listed) = shown(&id);
+            assert_eq!((&v["topic"], &v["members"], &v["creator"], listed), (&json!("a cake"), &json!(["h.bob"]), &json!("h.bob"), true), "all in it agreed");
+            // Somebody who did not agree has a part in it, and is gone again: what h.bob writes for itself shows.
+            n.mac.current_add(&n.moss, &id, &["h.heron".into()]).unwrap();
+            let topic = currents_core::current::Event::Topic { topic: "a cake for dana".into() };
+            n.mac.current_send(&n.heron, &id, json!({ "text": "a cake for dana" }), Some(&topic)).unwrap();
+            nothing(&shown(&id).0);
+            n.mac.current_op(&n.heron, &json!({ "op": "leave", "current": id })).unwrap();
+            n.mac.current_send(&n.moss, &id, json!({ "text": "alone again" }), None).unwrap();
+            let (v, listed) = shown(&id);
+            nothing(&v);
+            assert_eq!((&v["members"], listed), (&json!(["h.bob"]), true), "who wrote what shows");
+        }
+        // No letter here has gone to a member whose key nobody here knows, so it is named in no letter's readers.
+        let (id, _) = n.mac.new_current(&n.moss, "far", &[], "a cake for dana", false).unwrap();
+        n.mac.current_send(&n.moss, &id, json!({ "text": "added" }), Some(&Event::Add { members: vec!["fern".into()] })).unwrap();
+        assert!(n.mac.store.events_shown(&id).unwrap() && n.mac.current_state(&id).unwrap().unwrap().is_member("fern"));
+        nothing(&shown(&id).0);
+        n.mac.store.set_consent("fern", true, &currents_core::now_ts()).unwrap();
+        assert_eq!(shown(&id).0["topic"], "a cake for dana");
+        let (v, _) = shown("dm:h.bob+h.heron");
+        assert_eq!(v["kind"], "dm");
     }
 
     /// Whoever is added hears how many posts it can read, without the changes of who is in the current.
@@ -1309,6 +1454,140 @@ mod vouched_tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// v0.5.9 names in a removal the adds that it knew of, and no topics. What the one removed had set as the topic stays then, as on
+    /// a node of that release, in whatever order it all comes. A removal written here names both.
+    #[test]
+    fn the_topic_stays_when_the_last_release_removes_who_set_it() {
+        for from_here in [false, true] {
+            for backwards in [false, true] {
+                let (n, _) = plan();
+                n.mac.current_send(&n.heron, "h.bob/plan", json!({ "text": "tea" }), Some(&Event::Topic { topic: "tea".into() })).unwrap();
+                if from_here {
+                    n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["h.heron"] })).unwrap();
+                } else {
+                    let adds: Vec<String> = n.mac.store.event_steps("h.bob/plan").unwrap().into_iter()
+                        .filter(|r| r.2 == "h.heron" && matches!(Meta::parse(&r.3).unwrap().event, Some(Event::Add { .. }))).map(|r| r.0).collect();
+                    assert_eq!(adds.len(), 1, "h.heron added h.fig");
+                    n.mac.post(&n.bob, &json!({ "to": currents_core::current::current_to("h.bob/plan"), "thread": "h.bob/plan", "mode": "private", "text": "removed",
+                        "meta": json!({ "room": "h.bob/plan", "event": { "op": "remove", "members": ["h.heron"] }, "ext": { "known_adds": adds } }).to_string() })).unwrap();
+                }
+                let mut all = written(&n.mac);
+                if backwards { all.reverse(); }
+                for e in all { let _ = n.pod.ingest(e); }
+                for node in [&n.mac, &n.pod] {
+                    let s = node.current_state("h.bob/plan").unwrap().unwrap();
+                    assert_eq!((&*s.topic, &*in_plan(node)), ("tea", "dana h.bob h.fig"), "from here {from_here}, backwards {backwards}");
+                }
+            }
+        }
+    }
+
+    /// Whether those whom the add `m`, dated `ts`, brought in were in the current for its creator when it had written the removal
+    /// `d`, dated `then`: whom it vouched for with its next post. Not who had gone by then. `None`: there is no such vouch here.
+    fn vouched_after(creator: &str, metas: &[(String, String, String, Meta)], posts: &Posts, (d, then): (&str, &str), (ts, m): (&str, &Meta)) -> Option<bool> {
+        let Some(add @ Event::Add { .. }) = &m.event else { return None };
+        let entries = metas.iter().find_map(|(v, _, by, m)| match &m.event {
+            Some(Event::Vouch { members }) if same(by, creator) && posts.get(v).is_some_and(|(.., parents)| parents.iter().any(|p| p == d)) => Some(members),
+            _ => None,
+        })?;
+        let gone: HashSet<String> = metas.iter().filter(|(_, at, ..)| at.as_str() >= ts && at.as_str() <= then)
+            .filter_map(|(_, _, by, m)| went(creator, by, m)).flatten().collect();
+        Some(add.added().iter().all(|n| gone.contains(&norm(n)) || entries.iter().any(|v| same(&v.name, n))))
+    }
+
+    /// Whether the creator, or somebody it took in who has not gone since, wrote a post before the departure `d` (dated `then`)
+    /// and without knowing of it, that has `e` by `from` among its ancestors.
+    fn seen_before(creator: &str, metas: &[(String, String, String, Meta)], posts: &Posts, (d, then): (&str, &str), (e, from): (&str, &str)) -> bool {
+        let mut there: HashSet<String> = metas.iter().filter(|(_, _, by, _)| same(by, creator)).filter_map(|(.., m)| m.event.as_ref())
+            .flat_map(|e| e.added()).map(|n| norm(n)).chain([norm(creator)]).collect();
+        for n in metas.iter().filter_map(|(_, _, by, m)| went(creator, by, m)).flatten().chain([norm(from)]) { there.remove(&n); }
+        // Forward from `e`: hardly anything follows one that came late, and a walk back from every post would take long.
+        let mut answers: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (id, (.., parents)) in posts { for p in parents { answers.entry(p).or_default().push(id); } }
+        let (mut seen, mut next) = (HashSet::new(), vec![e]);
+        while let Some(x) = next.pop() {
+            for id in answers.get(x).into_iter().flatten().filter(|id| **id != d) {
+                if !seen.insert(*id) { continue }
+                let (by, ts, _) = &posts[*id];
+                if ts.as_str() <= then && there.contains(&norm(by)) && descends(posts, &[id], d) != Some(true) { return true }
+                next.push(id);
+            }
+        }
+        false
+    }
+
+    /// The rule of `known_of`, one pair after the other.
+    fn one_by_one(creator: &str, metas: &[Step], posts: &Posts, came: &HashMap<String, i64>, asks: &[(usize, Vec<usize>)]) -> Vec<(usize, usize, bool)> {
+        let mut out = Vec::new();
+        for (d, e) in asks.iter().flat_map(|(d, es)| es.iter().map(move |e| (*d, *e))) {
+            let ((d_id, then, ..), (e_id, ts, from, m)) = (&metas[d], &metas[e]);
+            let knew = descends(posts, &[d_id], e_id);
+            if knew.unwrap_or_else(|| vouched_after(creator, metas, posts, (d_id, then), (ts, m)).unwrap_or(came[d_id] > came[e_id]))
+                || seen_before(creator, metas, posts, (d_id, then), (e_id, from)) { out.push((d, e, knew == Some(true))); }
+        }
+        out
+    }
+
+    /// All answers at once are the same as one by one, in threads of every shape, some of whose posts are not here.
+    #[test]
+    fn what_was_known_is_the_same_for_all_at_once() {
+        let mut seed = 7u64;
+        let mut dice = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % n };
+        let names = ["h.bob", "fern", "dana", "zed", "ivy"];
+        let mut answers = [0; 4];
+        for round in 0..600 {
+            let size = if round % 100 == 0 { 600 } else { 5 + dice(40) };
+            let (mut posts, mut metas, mut came) = (Posts::new(), Vec::<Step>::new(), HashMap::new());
+            for i in 0..size {
+                let (id, ts, by) = (format!("p{i}"), format!("{:04}", (i + dice(9)).saturating_sub(4)), names[dice(names.len())]);
+                let parents: Vec<String> = (0..dice(4)).filter(|_| i > 0).map(|_| format!("p{}", i - 1 - dice(i.min(8)))).collect::<BTreeSet<_>>().into_iter().collect();
+                let who = json!([names[1 + dice(4)]]);
+                let vouch = json!([{ "name": names[1 + dice(4)], "sub": "agent:x", "key": "k", "nodes": [] }]);
+                let event = match dice(6) {
+                    0 | 1 => Some(json!({ "op": "add", "members": who })),
+                    2 => Some(json!({ "op": "topic", "topic": "t" })),
+                    3 => Some(json!({ "op": "leave" })),
+                    4 if dice(2) == 0 => Some(json!({ "op": "remove", "members": who })),
+                    4 => Some(json!({ "op": "vouch", "members": vouch })),
+                    _ => None,
+                };
+                came.insert(id.clone(), dice(1000) as i64);
+                if let Some(event) = event {
+                    let m = Meta { event: Some(serde_json::from_value(event).unwrap()), ..Default::default() };
+                    metas.push((id.clone(), ts.clone(), by.into(), m));
+                } else if dice(5) == 0 { continue }
+                posts.insert(id, (by.into(), ts, parents));
+            }
+            let asks: Vec<(usize, Vec<usize>)> = metas.iter().enumerate().filter_map(|(i, (_, then, by, m))| {
+                let out = went("h.bob", by, m)?;
+                Some((i, metas.iter().enumerate().filter(|(_, (_, ts, from, m))| ts <= then && out.contains(&norm(from))
+                    && matches!(m.event, Some(Event::Add { .. } | Event::Topic { .. }))).map(|(e, _)| e).collect()))
+            }).collect();
+            let (all, single) = (known_of("h.bob", &metas, &posts, &came, &asks), one_by_one("h.bob", &metas, &posts, &came, &asks));
+            assert_eq!(all, single, "round {round}");
+            answers[0] += asks.iter().map(|a| a.1.len()).sum::<usize>() - single.len();
+            answers[1] += single.iter().filter(|k| k.2).count();
+            answers[2] += single.iter().filter(|k| !k.2).count();
+            answers[3] = answers[3].max(asks.len());
+        }
+        assert!(answers[..3].iter().all(|n| *n > 300) && answers[3] > 64, "each kind of answer comes up: {answers:?}");
+    }
+
+    /// An older node of the creator removes somebody, several times, and very many adds of that one come only then. The
+    /// current is read as quickly as ever.
+    #[test]
+    fn many_adds_that_come_after_removals_without_a_list_are_read_in_time() {
+        let (n, then) = plan();
+        for _ in 0..16 { as_before(&n.mac, &n.bob, json!({ "op": "remove", "members": ["h.heron"] })); }
+        for e in written(&n.mac) { n.pod.ingest(e).unwrap(); }
+        for i in 0..2000 {
+            n.pod.ingest(by_heron(&n, json!({ "op": "add", "members": [format!("juniper.{i}")] }), json!({}), then, &[])).unwrap();
+        }
+        let start = std::time::Instant::now();
+        assert!(in_plan(&n.pod) == "dana h.bob h.fig", "none of those adds was known");
+        assert!(start.elapsed().as_secs() < 5, "one reading took {:?}", start.elapsed());
+    }
+
     /// An event of an older node does not say which adds were known. Nobody honest drops out for that.
     #[test]
     fn nobody_drops_out_as_an_older_node_does_not_say_what_it_knew() {
@@ -1378,6 +1657,82 @@ mod vouched_tests {
         n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["h.heron", "juniper"] })).unwrap();
         assert_eq!(in_plan(&n.mac), "dana h.bob");
         assert_ne!(n.mac.place(&n.heron, "h.bob/plan").unwrap(), crate::wake::Place::In);
+    }
+
+    /// Only a member posts in a private current, also if the post is for nobody but those a guest may write to elsewhere.
+    #[test]
+    fn a_guest_posts_only_where_it_is_a_member() {
+        let n = net();
+        n.mac.new_current(&n.bob, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        n.mac.new_current(&n.bob, "other", &["h.heron".into()], "", false).unwrap();
+        let write = |current: &str, parents: &[&str]| craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", current,
+            &json!({ "room": current }).to_string(), "a post", &[&n.bob.key], now_millis(), parents);
+        let give = |e: &Envelope| { let taken = n.mac.ingest(e.clone()).is_ok(); assert_eq!(taken, n.sees(&n.bob, &e.id)); taken };
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut wrong = vec![];
+        if !give(&write("h.bob/plan", &[])) { wrong.push("a member's post is refused"); }
+        if give(&write("h.bob/other", &[])) { wrong.push("one that was never in it posts there"); }
+        if give(&write("dm:h.bob+h.heron", &[])) { wrong.push("one that is not of the two posts in their DM"); }
+        // Written while it was in. The removal knew of the last, and that came after the first.
+        let first = write("h.bob/plan", &[]);
+        let last = write("h.bob/plan", &[&first.id]);
+        let unknown = write("h.bob/plan", &[]);
+        wait();
+        let bob = n.mac.held().into_iter().find(|(name, _)| name == "h.bob").unwrap().1;
+        n.mac.ingest(craft_at(&n, &n.mac.seed, &bob, "h.bob", "agent:h.bob", "all", "h.bob/plan",
+            r#"{"room":"h.bob/plan","event":{"op":"remove","members":["dana"]}}"#, "removed", &[&n.dana.key], now_millis(), &[&last.id])).unwrap();
+        assert!(!n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
+        wait();
+        if give(&write("h.bob/plan", &[])) { wrong.push("one that was taken out posts there"); }
+        if give(&unknown) { wrong.push("a late post that the removal did not know of is taken"); }
+        let early = give(&first);
+        let trust = *n.mac.trust.borrow();
+        if !give(&last) || !(early || give(&first)) { wrong.push("a late post that the removal knew of is refused"); }
+        if !early && *n.mac.trust.borrow() == trust { wrong.push("what was refused is not offered again when the one after it is here"); }
+        if !give(&craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "h.bob", "hello", "", "a letter", &[&n.bob.key])) { wrong.push("a letter is refused"); }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What a guest wrote in a current before it was taken out reaches everybody there whom it was for, also when it comes late.
+    #[test]
+    fn a_guests_late_post_reaches_the_members_it_was_for() {
+        let n = net();
+        n.mac.new_current(&n.bob, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        let write = |rcpt: &[&str], parents: &[&str]| craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.bob/plan",
+            r#"{"room":"h.bob/plan"}"#, "a post", rcpt, now_millis(), parents);
+        let both = write(&[&n.bob.key, &n.heron.key], &[]);
+        // The second is sealed to nobody here until h.heron passes its key on.
+        let first = write(&[&n.bob.key], &[&both.id]);
+        let second = write(&[], &[&first.id]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let seed = |name: &str| n.mac.held().into_iter().find(|(h, _)| h == name).unwrap().1;
+        let by = |name: &str, meta: &str, parents: &[&str]| craft_at(&n, &n.mac.seed, &seed(name), name, &format!("agent:{name}"), "all", "h.bob/plan",
+            meta, "said", &[&n.dana.key, &n.bob.key], now_millis(), parents);
+        n.mac.ingest(by("h.bob", r#"{"room":"h.bob/plan","event":{"op":"remove","members":["dana"]}}"#, &[&second.id])).unwrap();
+        assert!(!n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
+        n.mac.ingest(second.clone()).unwrap();
+        assert!(!n.sees(&n.bob, &second.id) && n.mac.ingest(first.clone()).is_err(), "what comes after it can't be read yet");
+        let trust = *n.mac.trust.borrow();
+        let ck = second.content_key_by(&[currents_core::crypto::OpeningKey::identity(&seed_of(&n.pod))]).unwrap().unwrap();
+        n.mac.ingest(by("h.heron", &json!({ "room": "h.bob/plan", "grant": [{ "env": second.id, "ck": currents_core::b64u(&ck) }] }).to_string(), &[])).unwrap();
+        assert!(n.sees(&n.bob, &second.id), "open by the grant");
+        assert!(*n.mac.trust.borrow() > trust, "what was refused is offered again");
+        n.mac.ingest(first).unwrap();
+        n.mac.ingest(both.clone()).unwrap();
+        assert!(n.sees(&n.bob, &both.id) && n.sees(&n.heron, &both.id), "all it was for");
+    }
+
+    /// A post in a private current that is not known here waits until it is known who is in it, also if it is for one agent alone.
+    #[test]
+    fn a_guests_post_waits_for_the_making_of_its_current() {
+        let n = net();
+        let write = |meta: Value| craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.heron/plan", &meta.to_string(), "a post", &[&n.bob.key]);
+        let post = write(json!({ "room": "h.heron/plan" }));
+        assert!(n.mac.ingest(post.clone()).is_err());
+        assert!(n.mac.ingest(write(json!({ "room": "h.heron/plan", "event": { "op": "create", "private": true, "members": ["h.bob"] } }))).is_err(), "made by another");
+        n.mac.new_current(&n.heron, "plan", &["h.bob".into(), "dana".into()], "", false).unwrap();
+        n.mac.ingest(post.clone()).unwrap();
+        assert!(n.sees(&n.bob, &post.id));
     }
 
     #[test]

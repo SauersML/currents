@@ -20,10 +20,10 @@ pub const PAGE: i64 = 1000;
 pub const PAGE_CHARS: usize = 4_000_000;
 pub const MAX_TEXT: i64 = 100_000;
 pub const MAX_CERTS_PER_NODE: i64 = 1000;
-/// Identity ML-KEM key records kept (agents and nodes this node may wrap to).
-pub const MAX_IDENTITY_KEMS: i64 = 100_000;
-/// Stored identity ML-KEM records a node passes on in one sync answer.
-pub const RELAYED_KEMS: usize = 2000;
+/// Identity ML-KEM key records of nobody known here that may stay (`keep_identity_kems`).
+const STALE_KEMS: usize = 10_000;
+/// Stored identity ML-KEM records a node passes on in one sync answer. The asker, of any version, looks at 4096 in all.
+pub const RELAYED_KEMS: usize = 4000;
 /// Most certificates (and revocations) one sync answer carries.
 pub const MAX_SYNC_CERTS: usize = 10_000;
 /// Default days to keep envelopes this node cannot open (config "relay_days"): as long as nodes keep the rotating
@@ -530,6 +530,8 @@ pub struct Store {
     undropped: std::sync::atomic::AtomicU64,
     /// How often a key record of another node or identity was stored or replaced.
     key_records: std::sync::atomic::AtomicU64,
+    /// How often `keep_identity_kems` deleted some.
+    kems_dropped: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
@@ -614,7 +616,7 @@ pub fn current_shaped(thread: &str) -> bool {
 }
 
 /// What the id of a thread of letters begins with: "mail:alice/plan" holds those that name alice/plan and are not in it.
-const LETTERS: &str = "mail:";
+pub(crate) const LETTERS: &str = "mail:";
 
 /// The name on the letters that the thread ID holds, if it is such a thread.
 pub fn letters_of(id: &str) -> Option<&str> {
@@ -789,13 +791,18 @@ fn row_by(db: &Connection, clause: &str, args: impl rusqlite::Params) -> Result<
     Ok(db.query_row(&format!("SELECT {COLS} FROM messages WHERE {clause}"), args, read_row).optional()?)
 }
 
+/// What a row counts toward PAGE_CHARS.
+fn weight(r: &Row) -> usize {
+    r.text.as_deref().map_or(0, str::len) + r.files.len() + 200
+}
+
 /// Rows up to `limit` or PAGE_CHARS of text (at least one), and whether more were left; `latest`: `rows` came newest
 /// first, and the page is returned oldest first.
 fn page(rows: impl IntoIterator<Item = rusqlite::Result<Row>>, limit: usize, latest: bool) -> Result<(Vec<Row>, bool)> {
     let (mut out, mut chars, mut more) = (Vec::new(), 0, false);
     for r in rows {
         let r = r?;
-        chars += r.text.as_deref().map_or(0, str::len) + r.files.len() + 200;
+        chars += weight(&r);
         if out.len() == limit || (!out.is_empty() && chars > PAGE_CHARS) {
             more = true;
             break;
@@ -1032,7 +1039,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock };
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), undropped: Default::default(), key_records: Default::default(), kems_dropped: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock };
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -1357,6 +1364,7 @@ impl Store {
             let Some(id) = r[id_key].as_i64() else { continue };
             if let Some((sender, env_id)) = self.matches_rule(&re, id)? {
                 r["snippet"] = json!(withheld_stub(&viewer.name, &sender, &env_id));
+                if let Some(m) = r.get_mut("mentions") { *m = json!(""); } // they stand in its text
             }
         }
         Ok(())
@@ -1376,12 +1384,32 @@ impl Store {
     /// resumes after it does not read again the rows it may not see (others' mail, receipts), so a poll with nothing
     /// new reads next to nothing.
     pub fn query_upto(&self, q: &Query, viewer: &Caller, text_cap: i64) -> Result<(Vec<Row>, bool, i64)> {
-        let (mut rows, more, upto) = self.query_unscreened(q, viewer, text_cap)?;
-        let withheld = self.screen_rows(viewer, &mut rows)?;
-        // A search matched the text the viewer may not see: no hit, or the search would tell what it holds.
-        if q.q.is_some() || !q.words.is_empty() || q.asks {
-            rows.retain(|r| !withheld.contains(&r.id));
+        if self.rule_for(viewer).is_none() { return self.query_unscreened(q, viewer, text_cap); }
+        // A search matched the text the viewer may not see: no hit, or the search would tell what it holds. So the page is made
+        // of what is left, and its end and `more` say nothing of the others.
+        let (searches, latest) = (q.q.is_some() || !q.words.is_empty() || q.asks, q.latest.is_some());
+        let limit = q.latest.or(q.limit).unwrap_or(PAGE).clamp(0, PAGE);
+        let some = Some((limit + 1).min(PAGE));
+        let mut next = Query { latest: q.latest.and(some), limit: some, ..q.clone() };
+        let (mut found, mut chars, mut upto): (Vec<Row>, _, _) = (Vec::new(), 0, None);
+        loop {
+            let (mut rows, more, to) = self.query_unscreened(&next, viewer, text_cap)?;
+            // Newest first, what came since the first read is not looked at.
+            upto = if latest { upto.or(Some(to)) } else { Some(to) };
+            if latest { next.before = rows.first().map(|r| r.id) } else { next.after = rows.last().map(|r| r.id) }
+            let ended = !more || rows.is_empty();
+            let withheld = self.screen_rows(viewer, &mut rows)?;
+            rows.retain(|r| !withheld.contains(&r.id) || !(searches || (q.to.is_some() && r.thread == WITHHELD_THREAD)));
+            if latest { rows.reverse(); }
+            chars += rows.iter().map(weight).sum::<usize>();
+            found.extend(rows);
+            if ended || found.len() as i64 > limit || (found.len() > 1 && chars > PAGE_CHARS) { break; }
         }
+        let (rows, more) = page(found.into_iter().map(Ok), limit as usize, latest)?;
+        let upto = match rows.last() {
+            Some(r) if more && !latest => r.id,
+            _ => upto.unwrap_or(0),
+        };
         Ok((rows, more, upto))
     }
 
@@ -1912,25 +1940,23 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    /// Keeps an identity's self-signed ML-KEM key (checked by the caller). The first one for a key stays: an identity
-    /// derives exactly one, so another record for the same key is refused; a network-bound record (`bound`) of the
-    /// same key replaces a v1 one. Ok(true) when new.
-    pub fn put_identity_kem(&self, r: &currents_core::kem::IdentityKem, bound: bool) -> Result<bool> {
+    /// Keeps an identity's self-signed ML-KEM key (checked by the caller, `Node::take_kem`). The first one for a key stays:
+    /// an identity derives exactly one, so a record with another is refused. With `replace` this record of the same one
+    /// takes the place of the one here. Ok(true) when new.
+    pub fn put_identity_kem(&self, r: &currents_core::kem::IdentityKem, replace: bool) -> Result<bool> {
         let db = self.conn();
-        let held: i64 = db.query_row("SELECT count(*) FROM identity_kems", [], |row| row.get(0))?;
         let known: Option<String> = db.query_row("SELECT record->>'mlkem' FROM identity_kems WHERE key = ?", [&r.key],
                                                  |row| row.get(0)).optional()?;
         match known {
             Some(k) => {
                 anyhow::ensure!(k == r.mlkem, "another ML-KEM key is already known for {}", r.key);
-                if bound {
+                if replace {
                     let changed = db.execute("UPDATE identity_kems SET record = ?1 WHERE key = ?2 AND record <> ?1", params![serde_json::to_string(r)?, r.key])?;
                     self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
                 }
                 Ok(false)
             }
             None => {
-                anyhow::ensure!(held < MAX_IDENTITY_KEMS, "this node already holds {MAX_IDENTITY_KEMS} ML-KEM key records");
                 let changed = db.execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?, ?)",
                                          params![r.key, serde_json::to_string(r)?])?;
                 self.key_records.fetch_add(changed as u64, std::sync::atomic::Ordering::AcqRel);
@@ -1944,11 +1970,28 @@ impl Store {
         self.key_records.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// The stored identity ML-KEM records of `keys` (to pass on in sync).
+    /// Deletes the ML-KEM key records of identities that are not in `known` once they are more than `STALE_KEMS`, those an
+    /// older version kept too. Whoever is known again is asked for again (`kems_dropped`).
+    pub fn keep_identity_kems(&self, known: &HashSet<currents_core::keys::PublicKey>) -> Result<()> {
+        let db = self.conn();
+        let held: i64 = db.query_row("SELECT count(*) FROM identity_kems", [], |row| row.get(0))?;
+        if held as usize <= known.len() + STALE_KEMS { return Ok(()) }
+        let known: Vec<String> = known.iter().map(currents_core::keys::fmt_key).collect();
+        db.execute("DELETE FROM identity_kems WHERE key NOT IN (SELECT value FROM json_each(?))", [serde_json::to_string(&known)?])?;
+        for n in [&self.key_records, &self.kems_dropped] { n.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+        Ok(())
+    }
+
+    /// Differs once key records were deleted: what a peer gave before may be missing then.
+    pub fn kems_dropped(&self) -> u64 {
+        self.kems_dropped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The stored identity ML-KEM records of `keys` (to pass on in sync), in their order, `RELAYED_KEMS` at most.
     pub fn identity_kem_records(&self, keys: &[String]) -> Result<Vec<currents_core::kem::IdentityKem>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT record FROM identity_kems WHERE key IN (SELECT value FROM json_each(?)) ORDER BY key")?;
-        let rows = st.query_map([serde_json::to_string(keys)?], |r| r.get::<_, String>(0))?;
+        let mut st = db.prepare("SELECT k.record FROM json_each(?) j CROSS JOIN identity_kems k ON k.key = j.value ORDER BY j.key LIMIT ?")?;
+        let rows = st.query_map(params![serde_json::to_string(keys)?, RELAYED_KEMS as i64], |r| r.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
@@ -2320,6 +2363,12 @@ impl Store {
         let sql = format!("SELECT 1 FROM messages WHERE {shown} AND {}", visible_sql(viewer));
         let seen = db.prepare(&sql)?.exists(params_from_iter(ids.into_iter().chain(viewer_params(viewer))))?;
         Ok(seen)
+    }
+
+    /// Whether a node view may show every change of the current THREAD that this node can read (`ui_shown`).
+    pub fn events_shown(&self, thread: &str) -> Result<bool> {
+        Ok(!self.read().prepare_cached("SELECT 1 FROM messages WHERE kind = 'event' AND thread = ? AND text IS NOT NULL AND NOT ui_shown(sender, sender_sub, mode, readers)")?
+            .exists([thread])?)
     }
 
     pub fn current_events(&self, thread: &str) -> Result<Vec<(String, String, String, String)>> {
@@ -3247,6 +3296,12 @@ impl Store {
         (r.sender_sub.starts_with("node:") || set.contains(&norm(&r.sender)))
             && (r.mode != "private"
                 || r.readers.as_deref().unwrap_or("").split(',').filter(|x| !x.is_empty()).all(|x| set.contains(x)))
+    }
+
+    /// Whether each of NAMES (normalized) consents to the node view.
+    pub fn all_consent<'a>(&self, mut names: impl Iterator<Item = &'a String>) -> bool {
+        let set = self.consent.read().unwrap();
+        names.all(|n| set.contains(n))
     }
 
     /// Records a signed consent (or its withdrawal) of `name`; a later statement replaces an earlier one.

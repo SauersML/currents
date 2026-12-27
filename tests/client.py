@@ -2243,6 +2243,214 @@ def files_held():
     print("ok: our own files are waited for when they are refused for a moment")
 
 
+def trust_file_held():
+    """A trust file that Windows lets nobody read is not taken for an empty one: whoever needs it waits a second at most, says that
+    it is busy, and changes nothing. First with an open() that refuses; then, on Windows, with a file that another handle holds."""
+    from types import SimpleNamespace
+    a = lambda **k: SimpleNamespace(**dict(dict(config=None, prefix=None, to=None, guests=False, yes=False, name=None, node=None), **k))
+    seed, slept = "07" * 32, []
+
+    def fresh(d, relays=(), nodes=2):
+        im = load()
+        im.DIR, folder = d, os.path.join(d, "node")
+        os.makedirs(os.path.join(folder, "identities"), exist_ok=True)
+        with open(os.path.join(folder, "node.seed"), "w") as f:
+            f.write(seed)
+        me = "ed25519:" + im.b64u(im.ed25519_public(bytes.fromhex(seed)))
+        both = [{"name": "moss", "key": me, "addrs": [], "names": ["moss"]}, {"name": "fern", "key": "ed25519:" + "A" * 43, "addrs": [], "names": ["fern"]}]
+        trust = {"v": 1, "network": "N" * 43, "seq": 1, "members": [], "relays": list(relays), "nodes": both[:nodes]}
+        config = {"node_key_file": "node.seed", "members_file": "members.json", "identities_dir": os.path.join(folder, "identities"), "iroh_ip": "127.0.0.1"}
+        im.write_private(os.path.join(folder, "config.json"), json.dumps(config))
+        im.write_private(os.path.join(folder, "members.json"), json.dumps(trust))
+        im.MAIL, im.node_key, im.node_names = "http://127.0.0.1:8787", lambda: me, lambda: ["moss"]
+        im.read_node_seed = lambda path: bytes.fromhex(seed)
+        im.node_info = lambda: {"names": ["moss"], "key": me, "members_seq": 1}
+        im.main_name = lambda book=None: "moss"
+        im.identities_here = lambda: []
+        im.service_file = lambda config: None
+        im.known_nodes = lambda: {}
+        im.api = lambda ident, method, path, *x, **k: {"names": [{"name": "moss"}]}
+        return im, os.path.join(folder, "members.json")
+
+    def refuses(im, path, times):
+        # As Windows does: TIMES times, only this file.
+        left = [times]
+
+        def held(p, *x, **k):
+            if os.path.abspath(p) == path:
+                left[0] -= 1
+                if left[0] >= 0:
+                    raise PermissionError(13, "Permission denied", p)
+            return open(p, *x, **k)
+        im.open, im.os = held, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)})
+        im.os.name, im.restrict, im._CursorLock = "nt", lambda *x, **k: None, lambda *x: contextlib.nullcontext()
+        now = [time.monotonic()]
+
+        def sleep(s):
+            slept.append(s)
+            now[0] += s
+        im.time = SimpleNamespace(**dict(vars(time), sleep=sleep, monotonic=lambda: now[0]))
+
+    said = lambda e, what: "is busy" in str(e) and what in str(e)
+    cases = [("prefix_free", 2, lambda im: im.prefix_free("moss.")), ("cover_name", 2, lambda im: im.cover_name("moss.tests", {"main": "moss"})),
+             ("never_joined", 1, lambda im: im.never_joined(im.default_config())), ("default_name", 1, lambda im: im.default_name()),
+             ("left_alone", 1, lambda im: im.left_alone(im.default_config())), ("network_at", 1, lambda im: im.network_at(im.default_config())),
+             ("allow", 2, lambda im: im.cmd_allow(a(prefix="fern."))), ("allow --to", 2, lambda im: im.cmd_allow(a(prefix="fern", to=["moss"]))),
+             ("remove", 2, lambda im: im.cmd_remove(a(name="fern"))), ("forget", 2, lambda im: im.cmd_forget(a(node="moss"))),
+             ("change_trust", 2, lambda im: im.change_trust(os.path.join(im.DIR, "node", "members.json"), lambda trust, me: me["names"].append("moss.")))]
+    wrong = []
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        for i, (name, nodes, run) in enumerate(cases):
+            im, path = fresh(os.path.join(d, str(i)), nodes=nodes)
+            was = open(path, "rb").read()
+            refuses(im, path, 10 ** 6)
+            slept.clear()
+            got = None
+            try:
+                got = "it said %r" % (run(im),)
+            except im.Fail as e:
+                got = None if said(e, path) else "it said %r" % str(e)
+            except Exception as e:  # noqa: BLE001 - any other error is a fault here
+                got = repr(e)
+            if got or sum(slept) > 1.01 or open(path, "rb").read() != was:
+                wrong.append("%s: %s, waited %.1f s" % (name, got, sum(slept)))
+        im, path = fresh(os.path.join(d, "ask"))
+        assert im.may_ask() is False, "no relay"
+        refuses(im, path, 10 ** 6)
+        if im.may_ask():
+            wrong.append("may_ask: a network without a relay is let out")
+        elif "uses no relay" in im.check_clock(None, im.may_ask())[1]:
+            wrong.append("check says that it uses no relay, which it couldn't see")
+        # A letter to somebody whose key isn't here: waited for, then said why. To somebody known it goes out at once.
+        im, path = fresh(os.path.join(d, "send"))
+        refuses(im, path, 10 ** 6)
+        im.ephemeral, im.to_be_asked = lambda: False, lambda *x: ""
+        slept.clear()
+        im.check_known({"name": "moss"}, ["moss"])
+        if sum(slept) > 1.01:
+            wrong.append("a letter to somebody known waited %.1f s" % sum(slept))
+        with contextlib.redirect_stderr(io.StringIO()):
+            slept.clear()
+            try:
+                im.check_known({"name": "moss"}, ["fern"])
+                wrong.append("check_known let a letter out")
+            except im.Fail as e:
+                if not said(e, "nothing was sent") or not 19 < sum(slept) < 22:
+                    wrong.append("check_known: %s, after %.1f s" % (e, sum(slept)))
+            im, path = fresh(os.path.join(d, "soon"))
+            refuses(im, path, 30)
+            im.ephemeral, im.to_be_asked = lambda: False, lambda *x: ""
+            slept.clear()
+            try:
+                im.check_known({"name": "moss"}, ["nobody"])
+            except im.Fail as e:
+                if "nobody named nobody" not in str(e) or sum(slept) > 8:
+                    wrong.append("check_known, readable again: %s, after %.1f s" % (e, sum(slept)))
+        # A hook has its 4 seconds for everything, however many files are refused.
+        im, path = fresh(os.path.join(d, "hook"))
+        refuses(im, path, 0)
+        im.open = lambda p, *x, **k: (_ for _ in ()).throw(PermissionError(13, "Permission denied", p))
+        im._until = im.time.monotonic() + im.HOOK_TIME
+        slept.clear()
+        for i in range(8):
+            try:
+                im.open_held(os.path.join(d, "f%d" % i))
+            except PermissionError:
+                pass
+        if sum(slept) > im.HOOK_TIME + 0.1:
+            wrong.append("a hook waited %.1f s for 8 files" % sum(slept))
+        if os.name == "nt":
+            wrong += held_by_windows(*fresh(os.path.join(d, "real")))
+        else:  # as before: another user's node
+            im, path = fresh(os.path.join(d, "posix"))
+            im.open = lambda p, *x, **k: (_ for _ in ()).throw(PermissionError(13, "Permission denied", p)) if os.path.abspath(p) == path else open(p, *x, **k)
+            assert im._trust_file() is None and not im.prefix_free("moss.") and im.may_ask() is True
+    assert not wrong, "\n".join(wrong)
+    print("ok: a trust file that is busy is not taken for an empty one")
+
+
+def trust_file_changed_meanwhile():
+    """The node writes a join into the trust file while the client is about to replace it: at any moment before that, also between two
+    tries when Windows refuses the first. The change is made again on the new file, and the join stays."""
+    from types import SimpleNamespace
+    for moment in ("while the new file is written", "after a replace that was refused"):
+        im = load()
+        with tempfile.TemporaryDirectory() as im.DIR:
+            path = os.path.join(im.DIR, "members.json")
+            im.node_key, asked = lambda: "me", []
+            im.node_info = lambda: asked.append(1) or {"members_seq": 10 * len(asked)}
+            im.write_private(path, json.dumps({"seq": 1, "nodes": [{"key": "me", "names": ["moss"]}]}))
+            left = [1]
+
+            def joins():
+                if left[0]:
+                    left[0] = 0
+                    with open(path) as f:
+                        trust = json.load(f)
+                    trust["nodes"].append({"key": "new", "names": ["fern"]})
+                    with open(path, "w") as f:
+                        json.dump(trust, f)
+                    return True
+
+            def fsync(fd):
+                os.fsync(fd)
+                if moment.startswith("while"):
+                    joins()
+
+            def replace(old, new):
+                if moment.startswith("after") and joins():
+                    raise PermissionError(13, "Permission denied", new)
+                os.replace(old, new)
+            im.os = SimpleNamespace(**dict({n: getattr(os, n) for n in dir(os)}, fsync=fsync, replace=replace, name="nt"))
+            im.restrict, im._CursorLock = lambda *x, **k: None, lambda *x: contextlib.nullcontext()
+            im.change_trust(path, lambda trust, me: me["names"].append("moss."))
+            with open(path) as f:
+                names = [n["names"] for n in json.load(f)["nodes"]]
+            assert not left[0] and names == [["moss", "moss."], ["fern"]], (moment, names)
+            assert os.listdir(im.DIR) == ["members.json"], os.listdir(im.DIR)
+    print("ok: a join that comes while the client changes the trust file is not lost")
+
+
+def held_by_windows(im, path):
+    # The file held for real, by a handle that shares it with nobody.
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype, k.CloseHandle.argtypes = wintypes.HANDLE, [wintypes.HANDLE]
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+
+    @contextlib.contextmanager
+    def hold(seconds=None):
+        h = k.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)
+        assert h != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+        t = threading.Timer(seconds, k.CloseHandle, [h]) if seconds else None
+        if t:
+            t.start()
+        try:
+            yield
+        finally:
+            t.join() if t else k.CloseHandle(h)
+    wrong = []
+    with hold(0.4):
+        if not im._trust_file():
+            wrong.append("Windows: held for 0.4 s, and not waited for")
+    with hold():
+        began = time.monotonic()
+        for _ in range(3):
+            try:
+                wrong.append("Windows: held, and yet %r" % (im._trust_file(),))
+            except im.Busy:
+                pass
+        if not 0.8 < time.monotonic() - began < 3:
+            wrong.append("Windows: three reads took %.1f s" % (time.monotonic() - began))
+        if im.may_ask():
+            wrong.append("Windows: may_ask")
+    if not im._trust_file():
+        wrong.append("Windows: free again, and not read")
+    return wrong
+
+
 def networks():
     """An identity is for one network: new ones name it, and using it on another network fails until reuse is asked."""
     im = load()
@@ -4781,6 +4989,8 @@ if __name__ == "__main__":
     old_words()
     downloads()
     files_held()
+    trust_file_held()
+    trust_file_changed_meanwhile()
     networks()
     guard()
     cursor_lock_windows()

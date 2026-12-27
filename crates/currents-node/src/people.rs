@@ -1608,8 +1608,11 @@ fn offered(node: &Node, id: &str, version: u64) -> Result<()> {
     let current = current_of(id);
     // The members of an ordinary current know that they are in it.
     if node.current_state(current)?.is_some() { return Ok(()); }
-    let shared: Vec<String> = node.members.read().unwrap().scoped.iter().find(|s| s.key == home_of(id)).map(|s| s.share.clone()).unwrap_or_default();
-    for a in here(node).iter().filter(|a| shared.iter().any(|e| entry_covers(e, &a.name))) {
+    let guest = node.members.read().unwrap().scope(&currents_core::keys::parse_key(home_of(id))?);
+    let Some(mut guest) = guest else { return Ok(()) };
+    // Whom a contact with somebody else at that computer added has nothing to do with who made this current.
+    narrow(node, home_of(id), creator_of(current).unwrap_or(""), &mut guest)?;
+    for a in here(node).iter().filter(|a| guest.share.iter().any(|e| entry_covers(e, &a.name))) {
         let open = {
             let (db, name) = (node.store.conn(), norm(&a.name));
             let creator = creator_of(current).unwrap_or("");
@@ -3783,7 +3786,7 @@ mod tests {
     fn offering() -> (Node, Node, String) {
         let (_, p, b, _) = tidepool();
         agree(&p, &b);
-        edit_trust(&b, |list, _, _| { list.scoped.iter_mut().find(|s| s.key == me(&p)).unwrap().share.push("bun".into()); Ok(()) }).unwrap();
+        edit_trust(&b, |list, _, db| Ok(invited(db, list, &me(&p), &["pickle".into()], &["biscuit".into(), "bun".into()])?)).unwrap();
         let id = list_id(&me(&p), "pickle/shells");
         (p, b, id)
     }
@@ -3818,6 +3821,23 @@ mod tests {
         let (one, other) = (told(&b, "biscuit"), told(&b, "bun"));
         assert_eq!((about(&one, "You are in the current pickle/shells now").len(), about(&one, "no longer in the list").len()), (1, 1));
         assert!(about(&other, "pickle/shells").is_empty(), "{other:?}");
+    }
+
+    /// pickle and plum are at one computer. biscuit has agreed with pickle, and bun with plum.
+    #[test]
+    fn a_current_is_offered_to_those_who_know_its_maker() {
+        for by_invite in [false, true] {
+            let (k, p, b, _) = tidepool();
+            agree(&p, &b);
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            if by_invite { edit_trust(&b, |list, _, db| Ok(invited(db, list, &me(&p), &["pickle".into()], &["biscuit".into()])?)).unwrap(); }
+            let offered = |name: &str| show(&b, &who(&b, name), "", &HashSet::new()).unwrap()["offered"].clone();
+            heard(&b, &p.me(), &BTreeMap::from([(list_id(&me(&p), "pickle/shells"), 1)]));
+            assert_eq!((offered("biscuit"), offered("bun")), (json!(["pickle/shells"]), json!([])), "invite {by_invite}");
+            assert!(about(&told(&b, "bun"), "pickle/shells").is_empty());
+            heard(&b, &p.me(), &BTreeMap::from([(list_id(&me(&p), "plum/pips"), 1)]));
+            assert_eq!((offered("biscuit"), offered("bun")), (json!(["pickle/shells"]), json!(["plum/pips"])), "invite {by_invite}");
+        }
     }
 
     #[test]

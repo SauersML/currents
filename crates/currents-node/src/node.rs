@@ -5997,8 +5997,7 @@ pub(crate) mod tests {
             assert_eq!(node.store.last_id().unwrap(), before, "nothing was posted");
 
             // Somebody who joined with an invite made earlier: the inviter is told, once.
-            node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, 'h.finn', ?, 'h.eve', ?, 'k', 1)",
-                                      rusqlite::params![format!("late {id}"), id, now_millis() + 60_000]).unwrap();
+            joined_with(&node, &format!("late {id}"), "h.finn", id);
             crate::invite::complete_held(&node);
             crate::invite::complete_held(&node);
             let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap())
@@ -6017,8 +6016,8 @@ pub(crate) mod tests {
     }
 
     fn joined_with(node: &Node, nonce: &str, name: &str, current: &str) {
-        node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, ?, ?, 'h.eve', ?, 'k', 1)",
-                                  rusqlite::params![nonce, name, current, now_millis() + 60_000]).unwrap();
+        node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, ?, ?, 'h.eve', ?, ?, ?)",
+                                  rusqlite::params![nonce, name, current, now_millis() + 60_000, fmt_key(&node.me()), now_millis()]).unwrap();
     }
 
     /// Whoever joined with an invite is added also in an hour in which the inviter has written all the letters it may: the
@@ -6057,6 +6056,64 @@ pub(crate) mod tests {
             let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0 AND room = ?", [current], |r| r.get(0)).unwrap();
             assert_eq!(open, 0);
         }
+    }
+
+    /// While its add was still being tried, finn was added by hand and removed again: finn stays out.
+    #[test]
+    fn a_join_that_is_tried_again_brings_back_nobody_who_was_removed() {
+        for removed in [true, false] {
+            let (node, _, _, _) = homes();
+            let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            joined_with(&node, "f", "h.finn", "h.eve/plan");
+            node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+            crate::invite::complete_held(&node);
+            node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+            if removed {
+                node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+            }
+            crate::invite::try_again_now(&node);
+            crate::invite::complete_held(&node);
+            assert_eq!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"), !removed);
+            let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0", [], |r| r.get(0)).unwrap();
+            assert_eq!(open, 0);
+        }
+    }
+
+    /// The name went to another computer before the add was made: the invite was not for that one.
+    #[test]
+    fn a_join_adds_nobody_at_another_computer() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        node.store.conn().execute("UPDATE join_invites SET spent_by = ?", [fmt_key(&Seed::generate().public())]).unwrap();
+        crate::invite::complete_held(&node);
+        assert!(!node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
+    }
+
+    /// An add that keeps failing: whoever invited hears it once, when it comes to be tried by the hour, and it goes on.
+    #[test]
+    fn whoever_invited_hears_that_an_add_keeps_failing() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        let told = || {
+            let q = crate::store::Query { latest: Some(20), ..Default::default() };
+            node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.len()
+        };
+        for i in 0..8 {
+            crate::invite::complete_held(&node);
+            crate::invite::try_again_now(&node);
+            assert_eq!(told(), usize::from(i >= 4), "after {} times", i + 1);
+        }
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
     }
 
     /// What failed for a reason that may pass is tried again, and one that can't be added holds up none of the others.

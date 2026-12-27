@@ -3031,12 +3031,27 @@ def before_it_grows(current, now, more, people_only=False):
                      % (_name(current), then, round(letter_size(then) / 1e6), QUICK))
 
 
+def must_be_there(ident, current, done):
+    # Any word is the name of an open thread nobody has written in yet: whoever adds somebody to one, or accepts it, has mistaken the
+    # name, and the thread would be there from then on. Fail then, with DONE: what wasn't done.
+    try:
+        r = current_info(ident, current)
+        if r.get("kind") != "open" or r.get("creator") or r.get("members") or api(
+                ident, "GET", "/api/messages?" + urllib.parse.urlencode({"thread": current, "latest": 1}))["messages"]:
+            return
+    except Fail:
+        return  # the node says what is wrong when it's asked for the thing itself
+    raise Fail("there is no current %s here, or nothing in it that you can read, so %s. Yours: currents list" % (
+        _one_line(current)[:100], done))
+
+
 def cmd_current_members(a):
     # current add, remove, leave, accept, allow and vouch: one membership op, then a line saying what it did.
     ident = load_identity(a.as_)
     current = current_id(ident, a.name)
     if a.current_cmd == "add":
         want = [n.lstrip("@") for n in a.names if n.lstrip("@")]
+        must_be_there(ident, current, "nobody was added")
         try:
             r = current_info(ident, current)
             there = set(map(_addr, r.get("members") or []))
@@ -3070,6 +3085,7 @@ def cmd_current_members(a):
         forget_current_mode(ident["name"], current)
         print("left %s" % current)
     elif a.current_cmd == "accept":
+        must_be_there(ident, current, "nothing was accepted")
         try:
             r = current_op(ident, "accept", current=current)
             if r.get("people_only"):

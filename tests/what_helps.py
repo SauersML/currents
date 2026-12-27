@@ -109,6 +109,11 @@ def main():
         says("the same current again", cl("a", "current", "new", "garden"), "you already have a current fern/garden")
         says("a name with a mark", cl("a", "current", "new", "Garden!"), "letters, digits")
         says("nobody to add", cl("a", "current", "add", "garden", "bob"), "nobody named bob is known here", "nobody was added", "currents invite --name")
+        for args, why in ((("add", "gardne", "fern"), "nobody was added"), (("accept", "gardne"), "nothing was accepted")):
+            helps("a", says("a current that isn't there: " + args[0], cl("a", "current", *args), "there is no current gardne here", why), "currents list")
+            check("and none was made of it", "gardne" not in cl("a", "list")[1], cl("a", "list"))
+        cl("a", "current", "send", "--open", "square", "hello")
+        says("an open one that is there", cl("a", "current", "accept", "square"), "you take part in square", rc=0)
         out = says("not in it", cl("a", "current", "remove", "garden", "bob"), "bob was not in fern/garden", rc=0)
         helps("a", out, "currents current info")
         check("and it isn't said to be removed", "removed" not in out, out)

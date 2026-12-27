@@ -501,7 +501,7 @@ const cut = (s, marks) => { let n = s.length; while (n && marks.includes(s[n - 1
 // A browser takes ever longer for each column of a table, each mark in a line and each turn of direction in a block, and
 // stands still meanwhile. So whatever shows a letter or a file does it inside laidOut, which counts; what is over a limit
 // stands there as plain text, and nothing is left out. A list goes on in another one after so many steps.
-const COLUMNS = 100, CELLS = 100000, MARKS = 3000, STEPS = 300, LONG = 4000, READABLE = 500000;
+const COLUMNS = 100, CELLS = 100000, MARKS = 3000, STEPS = 300, LONG = 4000, LONG_CELL = 2000, READABLE = 500000;
 let marks = 0, cells = 0, over = false;
 function laidOut(box, work) {
   marks = cells = 0; over = false; work(box);
@@ -528,7 +528,7 @@ function allLines(text) {
 }
 // Long text with Hebrew or Arabic in it is laid out in parts: at the end of a line, else of a sentence, else of a word.
 const TURNS = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u, LETTER = /\p{L}/u;
-const turning = s => s.length > LONG && TURNS.test(s);
+const turning = (s, most = LONG) => s.length > most && TURNS.test(s);
 const FLOWS = new Set('p div section h3 h4 ul ol li blockquote pre table thead tbody tfoot tr th td caption dl dt dd hr'.split(' '));
 function cutAt(s, most) {
   const some = s.slice(0, most), line = some.lastIndexOf('\n') + 1;
@@ -543,15 +543,16 @@ function cutAt(s, most) {
 // `lines`: each line has a direction of its own, which goes on where the line is cut.
 function inParts(box, lines) {
   let run = [];
+  const most = box.closest('td, th') ? LONG_CELL : LONG;  // a table measures its cells several times
   const settle = next => {
-    if (turning(run.map(n => n.textContent).join(''))) {
+    if (turning(run.map(n => n.textContent).join(''), most)) {
       let part, room = 0, way = '', mid = false;
-      const start = () => { part = el('span', 'part'); if (lines && mid && way) part.dir = way; box.insertBefore(part, next); room = LONG; };
+      const start = () => { part = el('span', 'part'); if (lines && mid && way) part.dir = way; box.insertBefore(part, next); room = most; };
       start();
       for (const n of run) {
         if (n.nodeType !== 3) {
           const size = n.textContent.length;
-          if (size > room && room < LONG) { mid = true; start(); }
+          if (size > room && room < most) { mid = true; start(); }
           part.append(n); room -= size; if (!way) { const c = n.textContent.match(LETTER); if (c) way = TURNS.test(c[0]) ? 'rtl' : 'ltr'; }
           continue;
         }
@@ -559,7 +560,7 @@ function inParts(box, lines) {
         while (s) {
           const held = lines && mid && part.dir ? s.indexOf('\n') + 1 : 0;  // the rest of a cut line, then a part of its own
           if (room < 1) { mid = !/\n$/.test(part.textContent); if (!mid) way = ''; start(); }
-          const k = held && held <= room ? held : s.length <= room ? s.length : room < LONG && !/\s/.test(s.slice(0, room)) ? 0 : cutAt(s, room);
+          const k = held && held <= room ? held : s.length <= room ? s.length : room < most && !/\s/.test(s.slice(0, room)) ? 0 : cutAt(s, room);
           const some = s.slice(0, k), last = some.slice(some.lastIndexOf('\n') + 1); s = s.slice(k);
           part.append(some); room -= k;
           if (last !== some) way = '';
@@ -1214,15 +1215,19 @@ function htmlView(text) {
       if (cell && to.lastElementChild && (to.childElementCount >= COLUMNS || cells >= CELLS)) { over = true; put(to.lastElementChild, ' | '); walk(n, to.lastElementChild, pre); continue; }
       if (cell) cells++;
       if (!flows && as !== 'br') {
-        if (marks >= MARKS) over = true;
-        if (marks >= MARKS || turning(n.textContent)) { walk(n, to, pre); continue; }
+        if (marks >= MARKS) { over = true; walk(n, to, pre); continue; }
         marks++;
       }
-      const e = el(as); walk(n, e, pre || as === 'pre'); if (flows) inParts(e, true);
+      const e = el(as); walk(n, e, pre || as === 'pre');
       if (tag === 'table') { const wide = el('div', 'wide'); wide.append(e); to.append(wide); } else to.append(e);
     }
   };
-  laidOut(out, () => { walk(new DOMParser().parseFromString(some, 'text/html').body, out); inParts(out, true); });
+  laidOut(out, () => { walk(new DOMParser().parseFromString(some, 'text/html').body, out);
+    // Only now, as nothing is added any more: a cell takes the cells after it, and a bold word the address of a link in it.
+    for (const e of out.querySelectorAll('*')) if (!FLOWS.has(e.localName) && turning(e.textContent)) e.replaceWith(...e.childNodes);
+    out.normalize();
+    for (const e of [out, ...out.querySelectorAll('*')]) if (e === out || FLOWS.has(e.localName)) inParts(e, true);
+  });
   if (rest) out.prepend(rest);
   return out.textContent.trim() ? out : el('p', 'info page', 'There is no text in this page. Download it to see it as it was sent.');
 }

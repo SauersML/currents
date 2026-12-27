@@ -755,7 +755,11 @@ def not_held_up(d):
             ("all of it in turns", "('**a** `b` http://c.example \\u05d0 a \\u05d1\\n| x | y |\\n|--|--|\\n| 1 | \\u05d0 |\\n1. a\\n- b\\n> c\\n\\n').repeat(N / 77)", "asLetter"),
             ("a table file's row", "','.repeat(N)", "asTable"), ("a table file's cell in turns", both, "asTable"), ("a text file's line in turns", both, "sourceView"),
             ("an HTML file's row", "'<table><tr>' + '<td>a</td>'.repeat(N / 10)", "htmlView"), ("an HTML file's paragraph in turns", "'<p>' + " + both, "htmlView"),
-            ("an HTML file's bold words in turns", "'<p>' + '\\u05d0a <b>a</b>'.repeat(N / 11)", "htmlView")):
+            ("an HTML file's bold words in turns", "'<p>' + '\\u05d0a <b>a</b>'.repeat(N / 11)", "htmlView"),
+            ("an HTML file's cell over the row's width in turns", "'<table><tr>' + '<td>a</td>'.repeat(100) + '<td>' + " + both, "htmlView"),
+            ("an HTML file's link in turns in a bold word", "'<p><b><a href=\"https://garden.example/' + " + both + " + '\">a</a></b>'", "htmlView"),
+            ("an HTML file's picture's words in turns in a bold word", "'<table><tr><td><b><img alt=\"' + " + both + " + '\"></b>'", "htmlView"),
+            ("an HTML file's marks in marks", "'<b><i>'.repeat(250) + " + both, "htmlView")):
         some = best(text.replace("N", "25000"), how)
         all_ = best(text.replace("N", "100000"), how) if some < 20 * ordinary + 500 else None
         check("%s of 100,000 characters does not hold the page up" % what, all_ is not None and all_ < 20 * ordinary + 500,
@@ -775,6 +779,9 @@ def not_held_up(d):
                "return Math.min(...z.map(z => z.left)) - q.left < 2 ? 'ltr' : q.right - Math.max(...z.map(z => z.right)) < 2 ? 'rtl' : '?'; }; const out = [p.length > 3, x.textContent === s, copied === s.replace(/\\s+/g, ' ').trim(), "
                "p.map(way).join(' '), x.querySelectorAll('[role=link], a').length, Math.max(...p.map(e => e.textContent.length))]; x.remove(); return out; })()")
     check("long Hebrew is laid out in parts, each in its line's direction, and copied whole", got[:3] == [True, True, True] and re.fullmatch("(rtl ?)+(ltr ?)+", got[3]) and got[4] == 1 and got[5] <= 4000, got)
+    got = d.js("(() => { const s = '\\u05d0a '.repeat(3000), x = htmlView('<table><tr>' + '<td>b</td>'.repeat(99) + '<td>' + s + '</td><td>' + s + '</td></tr></table>'), c = x.querySelectorAll('td'), p = [...c[99].querySelectorAll('.part')]; "
+               "return [c.length, c[99].textContent.trim() === (s + ' | ' + s).trim(), Math.max(...p.map(e => e.textContent.length)), x.querySelectorAll('.part .part').length, p.map(e => e.textContent).join('') === c[99].textContent]; })()")
+    check("cells over a row's width are laid out in parts, once, and nothing is lost", got == [100, True, got[2], 0, True] and got[2] <= 2000, got)
     got = d.js("(() => { const x = asTable((','.repeat(99) + '\\n').repeat(1500)); return [x.querySelectorAll('tr').length, x.querySelector('.cut').textContent]; })()")
     check("of a very large table file it shows the first rows, and says so", got[0] == 1000 and got[1].startswith("The first 1000 rows. 500 more rows are"), got)
     got = d.js("[sourceView('a'.repeat(700000)), asTable('a'.repeat(700000)), htmlView('<p>' + 'a'.repeat(700000)), sourceView('a\\n'.repeat(300000))].map(x => (x.querySelector('.cut') || {}).textContent || '')")

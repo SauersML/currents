@@ -1431,6 +1431,15 @@ def cmd_remove(a):
             except Fail as e:
                 failed.append("%s could not be taken out of %s: %s" % (", ".join(there), r["id"], e))
 
+    # Before its entry goes, so that it can't come back with one in between. An invite made after this works as always.
+    closed = []
+    try:
+        for name in names:
+            if any(_addr(name) in map(_addr, i["name"].split(",")) for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]):
+                closed.append((owner_step("revoke", a.config, name, {"name": name}, path="invites/revoke")["revoked"], name))
+    except (Fail, OSError, KeyError) as e:
+        failed.append("its open invites may still work, see currents invite list: %s" % e)
+
     def drop(trust, me):
         node = theirs(trust, me)
         if node:  # else somebody else took it off meanwhile
@@ -1440,6 +1449,8 @@ def cmd_remove(a):
     print("removed the computer of %s: this node takes no more mail from it and sends it none" % ", ".join(names))
     if out:
         print("out of the currents made here: " + ", ".join(map(_name, dict.fromkeys(out))))
+    for n, name in closed:
+        print("closed %d open invite%s for %s" % (n, "" if n == 1 else "s", name))
     left = [r for r in dict.fromkeys(left) if r not in out]
     if left:
         print("still with you in currents that others made, where they may write: %s. Ask their makers, or leave them" % ", ".join(map(_name, left)))

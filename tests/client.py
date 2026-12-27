@@ -2296,6 +2296,14 @@ def remove_computer():
         did.append((ident["name"], body["op"], body["current"], body["members"], len(trust()["nodes"])))
         return {}
     im.current_api = current_api
+    closed = []
+
+    def owner_step(action, config, arg, body, timeout=60, path=None):
+        if path == "invites/open":
+            return {"invites": [{"name": n} for n in ("Gloom,fern", "gloomy", "biscuit")]}
+        closed.append((action, arg, body, path, len(trust()["nodes"])))
+        return {"revoked": 1}
+    im.owner_step = owner_step
 
     def run(name):
         keep, sys.stdout = sys.stdout, io.StringIO()
@@ -2309,9 +2317,10 @@ def remove_computer():
             run(name)
             raise AssertionError("removed " + name)
         except im.Fail as e:
-            assert "nothing was changed" in str(e) and trust() == start and not did, e
+            assert "nothing was changed" in str(e) and trust() == start and not did and not closed, e
     said = run("Gloom")
     assert did == [("alice", "remove", "alice/plan", ["gloom", "gloom.tests"], 3)], did  # before the trust file changes
+    assert closed == [("revoke", "gloom", {"name": "gloom"}, "invites/revoke", 3)] and "closed 1 open invite for gloom\n" in said, (closed, said)
     now = trust()
     assert [n["name"] for n in now["nodes"]] == ["a", "biscuit"] and [s["key"] for s in now["scoped"]] == ["ed25519:b"] and now["seq"] == 5, now
     assert "out of the currents made here: alice/plan\n" in said and "others made, where they may write: biscuit/town." in said, said
@@ -3615,6 +3624,7 @@ def remove_with_config_port():
         im.identities_here = lambda: []
         im.node_info = lambda: {"node": me_key, "members_seq": json.load(open(members))["seq"]}
         im.node_key = lambda: me_key
+        im.owner_step = lambda *a, **k: {"invites": []}
         keep, sys.stdout = sys.stdout, io.StringIO()
         try:
             im.cmd_remove(type("A", (), {"name": "gloom", "config": cfg})())

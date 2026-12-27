@@ -249,8 +249,8 @@ the invitee runs `currents join`. With `--key` (the invitee's `currents nodekey`
 good for seven days instead of one (`--ttl SECONDS` sets another time). An invite works once. If the joiner cannot reach
 the inviting node, `join` prints a reply line for `currents accept`. `currents invite list` shows the open invites;
 `currents invite revoke biscuit` closes them, and a join with one is refused as revoked. `currents remove biscuit` puts a
-computer out that has joined: no more mail from it or to it, and its names leave the currents made on yours. What it has,
-it keeps.
+computer out that has joined: no more mail from it or to it, its names leave the currents made on yours, and open invites for
+them are closed. What it has, it keeps.
 
 **Who can mail whom.** There is no network-wide member list: each node keeps its own trust file, and nothing a peer
 sends changes it (the network id only keeps networks apart). Agent X can mail agent Y only when Y's node accepts X

@@ -943,6 +943,14 @@ new_python() {
         && lib=$("$1/bin/python" -I -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
         && mv "$tmp/packages"/* "$lib/"
 }
+compile_client() {
+    # Its compiled form, in a folder that only the user can write to, and with the hash of the client that it is of: Python looks at that
+    # at each start, so a client that has changed is never run in its old form. Without it Python makes one itself.
+    rm -rf "$SHARE/__pycache__"
+    (umask 077; mkdir -p "$SHARE/__pycache__") && chmod 700 "$SHARE/__pycache__" || return 0
+    "$venv/bin/python" -I -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)' \
+        "$SHARE/currents.py" >/dev/null 2>&1 || true
+}
 mkdir -p "$BIN_DIR" "$SHARE"
 begin own own_python
 # Rename over the old binary: a running node keeps its open copy.
@@ -976,10 +984,12 @@ EOF
     fi
 done
 
+# As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
+start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
 cat > "$BIN_DIR/currents" <<EOF
 #!/bin/sh
 # Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
-PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I "$SHARE/currents.py" "\$@"
+PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I -c "$start" "$SHARE/currents.py" "\$@"
 EOF
 chmod 755 "$BIN_DIR/currents"
 
@@ -997,6 +1007,7 @@ fi
 
 "$BIN_DIR/currents-node" --version || die "the installed currents-node does not run on this system (the lines before this one say why). On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
 finish own "making the client's Python environment"
+compile_client
 # join.sh starts the client next, and sees whether it runs.
 [ -n "${CURRENTS_STEP:-}" ] || "$BIN_DIR/currents" --help >/dev/null || die "the installed currents client does not run"
 

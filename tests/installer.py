@@ -121,6 +121,7 @@ def shell(base, work):
         os.path.dirname(os.path.dirname(own)), part(r"need_python\(\)", r"\}"), part(r"find_python\(\)", r"\}"), part(r"get_python\(\)", r"\}")), PATH=bare)
     check("an older environment without uv and python3: said why, before anything is changed", rc != 0 and "needs Python" in out
           and not os.path.exists(os.path.join(there, "how")), (rc, out))
+    compiled_once(work, script)
     one_environment(work, script)
     # The signature has no connection of its own: made while the program comes over a slow line, that one is refused.
     check("the signature comes with the other small files", re.search(r"(?m)^begin files get_if_there .*\brelease\.sigstore\.json\b", script)
@@ -144,6 +145,55 @@ def shell(base, work):
     rc, out, _ = run("e", fetch + fake + "own_index() { return 1; }\nunpack_packages && echo unpacked || echo none\nsleep 0.5\n"
                      "ps -axww -o args= | grep -c '^curl .*%s-b' || true" % mark)
     check("a package's file that can't be had ends the others", rc == 0 and [line for line in out.splitlines() if line in ("unpacked", "none") or line.isdigit()] == ["none", "0"], out)   # bash may say "Terminated" in between
+
+
+def compiled_once(work, script):
+    """The command `currents` runs the client compiled, and never a compiled form of another one than the one that is there."""
+    share, bins = os.path.join(work, "a home", "share"), os.path.join(work, "a home", "bin")
+    os.makedirs(share)
+    os.mkdir(bins)
+    client, kept = os.path.join(share, "currents.py"), os.path.join(share, "__pycache__")
+    os.makedirs(os.path.join(share, "venv", "bin"))
+    with open(os.path.join(share, "venv", "bin", "python"), "w") as f:
+        f.write("#!/bin/sh\nexec '%s' \"$@\"\n" % sys.executable)
+    os.chmod(f.name, 0o755)
+    part = re.search(r'(?ms)^start=.*?^EOF\nchmod 755 "\$BIN_DIR/currents"\n', script)
+    keep = re.search(r"(?ms)^compile_client\(\) \{.*?^\}\n", script)
+    if not (part and keep):
+        return check("the command `currents` runs a client that is compiled once", False, "install.sh compiles nothing")
+    text_ = "set -euo pipefail\nSHARE='%s' BIN_DIR='%s' venv='%s'\n" % (share, bins, os.path.join(share, "venv")) + keep[0] + part[0] + "compile_client\n"
+
+    def write(what):
+        with open(client, "w") as f:
+            f.write("import sys\nprint(%r, sys.argv[1:], sys.flags.isolated, __file__)\n" % what)
+        os.utime(client, (1700000000, 1700000000))   # each time the same time and size: only what is in it differs
+
+    def install():
+        return subprocess.run(["bash", "-c", "umask 000\n" + text_], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+
+    def says(*args):
+        return subprocess.run([os.path.join(bins, "currents"), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60).stdout
+    write("one")
+    p = install()
+    there = os.listdir(kept) if os.path.isdir(kept) else []
+    check("the client is compiled at the installation, into a folder that is only the user's",
+          p.returncode == 0 and len(there) == 1 and os.stat(kept).st_mode & 0o777 == 0o700, (p.stdout, there))
+    check("and runs with -I and what it is given", says("a b", "$c", "") == "one ['a b', '$c', ''] 1 %s\n" % client, says("a b", "$c", ""))
+    before = os.stat(os.path.join(kept, there[0])).st_mtime_ns
+    says()
+    check("it isn't compiled again", os.stat(os.path.join(kept, there[0])).st_mtime_ns == before)
+    write("two")   # as after an update or going back, by an installer that knows nothing of this
+    check("another client of the same size and time is never run in the old one's form", says().startswith("two "), says())
+    write("six")
+    install()
+    check("nor after an installation", says().startswith("six "), says())
+    os.chmod(kept, 0o500)
+    write("ten")
+    check("a folder that can't be written to stops nothing", says().startswith("ten "), says())
+    os.chmod(kept, 0o700)
+    line = re.search(r'(?m)^start="(.*)"$', script)[1]
+    with open(os.path.join(REPO, "clients", "currents.py"), encoding="utf-8") as f:
+        check("it is started as the hooks start it", line == "".join(re.findall(r'"(.*?)"', re.search(r"(?ms)^START = \((.*?)\)\n", f.read())[1])), line)
 
 
 def one_environment(work, script):

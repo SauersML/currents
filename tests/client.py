@@ -4953,7 +4953,29 @@ def compiled_once():
         with open(client, "w") as f:
             f.write("print('the new one', __name__, __file__)\n")
         assert run("-c", im.START, client)[1].split() == ["the", "new", "one", "__main__", client], run("-c", im.START, client)
+        if os.name != "nt":
+            compiled_folder_is_closed(im, client, run)
     print("ok: a client that is compiled once runs as it does by its path, from any folder and after an update")
+
+
+def compiled_folder_is_closed(im, client, run):
+    # Python makes the folder of the compiled client with the umask of whoever calls. Others must not get to write there.
+    kept, mine = os.path.join(os.path.dirname(client), "__pycache__"), os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py")
+    shutil.copy(mine, client)
+    shutil.rmtree(kept)
+    before = os.umask(0)
+    try:
+        assert run("-I", "-c", im.START, client, "--help")[0] == 0
+        assert os.stat(kept).st_mode & 0o777 == 0o700, oct(os.stat(kept).st_mode)
+        # One that stood open: what lies in it may be anybody's, so it goes.
+        os.chmod(kept, 0o777)
+        for name in os.listdir(kept):
+            os.unlink(os.path.join(kept, name))
+        open(os.path.join(kept, "currents.cpython-399.pyc"), "w").close()
+        assert run("-I", client, "--help")[0] == 0
+        assert os.stat(kept).st_mode & 0o777 == 0o700 and not os.listdir(kept), os.listdir(kept)
+    finally:
+        os.umask(before)
 
 
 def hooks_start_soon():

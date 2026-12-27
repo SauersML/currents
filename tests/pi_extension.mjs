@@ -106,7 +106,7 @@ sys.exit(subprocess.call(argv))
 // Two installed mailboxes, both served by the fake client.
 const piHome = join(work, "pi-home");
 mkdirSync(join(piHome, "extensions"), { recursive: true });
-const mailbox = (name) => ({ name, python, ...(name === "bob" && { start: ["-X", "marked"] }), client: launcher, url: "http://127.0.0.1:1", dir: work });
+const mailbox = (name) => ({ name, python, start: ["-I", ...(name === "bob" ? ["-X", "marked"] : [])], client: launcher, url: "http://127.0.0.1:1", dir: work });
 const config = (preview, names = ["alice", "bob"]) => writeFileSync(join(piHome, "extensions", "pi-currents.config.json"),
 	JSON.stringify({ preview, identities: names.map(mailbox) }));
 config(true);

@@ -83,7 +83,7 @@ const folder = join(work, "plugins"), file = join(folder, "currents.js");
 mkdirSync(folder, { recursive: true });
 copyFileSync(resolve(process.argv[2] ?? "clients/opencode-currents/index.js"), file);
 writeFileSync(join(folder, "package.json"), '{"type":"module"}');
-writeFileSync(join(folder, "currents.json"), JSON.stringify({ name: "moss", python, client: launcher, url: "http://127.0.0.1:1", dir: work }));
+writeFileSync(join(folder, "currents.json"), JSON.stringify({ name: "moss", python, start: ["-I"], client: launcher, url: "http://127.0.0.1:1", dir: work }));
 process.env.CURRENTS_AS = "comet"; // of whoever started the server: not the sessions'
 const plugin = (await import(pathToFileURL(file).href)).default;
 

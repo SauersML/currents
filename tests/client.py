@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -1973,7 +1974,7 @@ def pi():
         assert rc == 0 and "installed Pi notifications for t.alice" in out, out
         assert open(ext).read() == open(os.path.join(os.path.dirname(client), "pi-currents.ts")).read()
         cfg = json.load(open(config))
-        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "start": ["-c", im.START], "client": client,
+        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "start": ["-I", "-c", im.START], "client": client,
                                                                 "url": env["CURRENTS_URL"], "dir": keys}], cfg
         body = open(skill).read()
         # Claude Code's skill as it is, then the part for Pi.
@@ -3492,7 +3493,7 @@ def opencode():
             wrote = json.load(f)
         with open(plugin, "rb") as f:
             assert wrote.pop("sha256") == hashlib.sha256(f.read()).hexdigest()
-        assert wrote == {"name": "moss", "python": sys.executable, "client": client, "url": env["CURRENTS_URL"], "dir": keys}
+        assert wrote == {"name": "moss", "python": sys.executable, "start": ["-I"], "client": client, "url": env["CURRENTS_URL"], "dir": keys}
         assert not os.path.exists(os.path.join(home, "opencode.json")), "somebody's config is not ours to write"
 
         with im.Book() as book:
@@ -4895,9 +4896,10 @@ def nothing_foreign_starts_with_the_client():
 
         lines = {"hook": im.notify_hook_command("alice"), "Antigravity's hook": im.antigravity_hook_command("alice"),
                  "Gemini CLI's hook": im.gemini_hook_command("alice")}
+        bash = r"C:\Program Files\Git\bin\bash.exe"  # not by its name alone: that may be WSL's
         for what, line in lines.items():
             if os.name == "nt":  # as Claude Code (Git Bash), Antigravity (cmd) and Gemini CLI (PowerShell) run them
-                line = {"Gemini CLI's hook": ["powershell", "-NoProfile", "-Command", line], "hook": ["bash", "-c", line]}.get(what, line)
+                line = {"Gemini CLI's hook": ["powershell", "-NoProfile", "-Command", line], "hook": [bash, "-c", line]}.get(what, line)
                 if isinstance(line, list) and not shutil.which(line[0]):
                     continue
             theirs, p = foreign(line)
@@ -4950,7 +4952,33 @@ def nothing_foreign_starts_with_the_client():
             assert argv[1] == "-I", (what, argv)
             theirs, p = foreign([sys.executable, *argv[1:argv.index("-I") + 2], "--help"])
             assert not theirs and p.returncode == 0, (what, argv, theirs, p)
-    print("PASS nothing of the current folder starts with the client, however it is started")
+    print("PASS nothing of the current folder starts with the client, however it is started: a sitecustomize.py and a site.py there, by an empty and "
+          "a relative PYTHONPATH entry; hooks, mail tools, waiter, node at login and wake lines")
+
+
+def python_without_a_cryptography_of_its_own():
+    """A Python that finds cryptography only by PYTHONPATH or in the user's own folder finds none with -I: its lines stay as they
+    were, and work, and setting up says so. With -I the client says what helps."""
+    client = os.path.abspath(load().__file__)
+    base = next((p for p in (os.path.join(sys.base_prefix, "bin", "python3"), os.path.join(sys.base_prefix, "python.exe")) if os.path.exists(p)), sys.executable)
+    if not subprocess.run([base, "-I", "-c", "import cryptography"], capture_output=True).returncode:
+        print("ok: (not played: the Python beneath this one has cryptography of its own)")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        env.update(CURRENTS_DIR=os.path.join(d, "keys"), CURRENTS_URL="http://127.0.0.1:1", HOME=d, USERPROFILE=d,
+                   PYTHONPATH=os.pathsep.join({sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}))
+
+        def run(*argv, stdin=""):
+            return subprocess.run([base, *argv], cwd=d, env=env, input=stdin, capture_output=True, encoding="utf-8", timeout=60)
+        p = run(client, "mcp", "--print")
+        entry = json.loads(p.stdout)["mcpServers"]["currents"]
+        assert entry["args"] == [client, "mcp"] and "own Python environment" in p.stderr and "pip" not in p.stderr, p
+        p = run(*entry["args"], stdin='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who","arguments":{}}}\n')
+        assert '"result"' in p.stdout and "cryptography" not in p.stdout, p  # its own second start finds it, too
+        p = run("-I", client, "--help")
+        assert p.returncode == 1 and "own Python environment" in p.stderr and "pip" not in p.stderr, p
+    print("PASS a Python without a cryptography of its own keeps lines that work, and is told of the installer")
 
 
 if __name__ == "__main__":
@@ -5021,4 +5049,5 @@ if __name__ == "__main__":
     join_sh_plist_escapes_home()
     programs_are_looked_for_on_path_only()
     nothing_foreign_starts_with_the_client()
+    python_without_a_cryptography_of_its_own()
     the_word_ID()

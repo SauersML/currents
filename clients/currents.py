@@ -89,12 +89,47 @@ MAX_TTL = 86400
 MAX_FILE = 100 * 1024 * 1024  # the nodes' attachment limit
 MAX_EVENT_LINE = 1024 * 1024
 
+NO_PACKAGE = "the installer brings Currents its own Python environment: " + (
+    "irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | iex" if os.name == "nt" else
+    "curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh | bash")
+
 try:
     from cryptography.hazmat.primitives import serialization
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 except ImportError:
+    if sys.flags.isolated:  # there pip into the user's own folder doesn't help
+        sys.exit("currents: this Python has no package cryptography of its own (one in your user folder or on PYTHONPATH isn't read here). To mend it, " + NO_PACKAGE)
     sys.exit("Install the client dependency with: python3 -m pip install cryptography")
+
+
+_isolated = {}  # python: whether it finds cryptography with -I
+
+
+def isolation(python=None):
+    # What comes first behind PYTHON (this one) in every start of the client: ["-I"]. Without it Python itself imports sitecustomize
+    # and more from the current folder before our first line, when PYTHONPATH has an empty or relative entry. [] only for a Python
+    # that has cryptography in the user's own folder or by PYTHONPATH: with -I it would find none, and nothing would work.
+    python = python or sys.executable
+    if python not in _isolated:
+        if python == sys.executable and sys.flags.isolated:
+            _isolated[python] = True
+        else:
+            try:
+                p = subprocess.run([python, "-I", "-c", "import cryptography.hazmat.primitives.asymmetric.ed25519"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=os.path.dirname(os.path.abspath(__file__)), timeout=20)
+                _isolated[python] = p.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                _isolated[python] = True  # it can't be told: as nearly everywhere
+    return ["-I"] if _isolated[python] else []
+
+
+def say_isolation():
+    # Once, where something is set up with a Python that can't be started with -I.
+    if not isolation() and "said" not in _isolated:
+        _isolated["said"] = True
+        sys.stderr.write("currents: %s has the package cryptography only from your user folder or PYTHONPATH, so Python files in the folder an agent "
+                         "works in can still run when Currents starts. To close that, %s\n" % (sys.executable, NO_PACKAGE))
 
 
 def ed25519_public(seed):
@@ -1124,8 +1159,7 @@ def named_identity(key, name, own):
 
 # For `python -c START CLIENT ...`, which does what `python CLIENT ...` does, only sooner: Python compiles a program that it is
 # given by its path anew each time, and that takes longer than most of our commands. What goes through its loader is compiled
-# once, into __pycache__ beside it. With -I in front, as in every start of the client: else Python itself imports sitecustomize
-# and more from the current folder before our first line, when PYTHONPATH has an empty or relative entry.
+# once, into __pycache__ beside it. With -I in front (isolation).
 START = ("import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);"
          "exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))")
 
@@ -4007,7 +4041,7 @@ def at_login(config):
     usual = os.path.normcase(config) == os.path.normcase(os.path.abspath(default_config())) and not env_var("DIR")
     label = "org.currents.node" + ("" if usual else "-" + hashlib.sha256(os.path.normcase(config).encode()).hexdigest()[:8])
     quiet = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    argv = [quiet if os.path.exists(quiet) else sys.executable, "-I", os.path.abspath(__file__), "run-node"]
+    argv = [quiet if os.path.exists(quiet) else sys.executable, *isolation(), os.path.abspath(__file__), "run-node"]
     return label, subprocess.list2cmdline(argv + ([] if usual else ["--config", config]))
 
 
@@ -4463,7 +4497,7 @@ def cmd_update(a):
         if r.returncode:
             raise Fail("the installer of %s stopped. It said:\n%s" % (tag, "\n".join("> " + _one_line(line) for line in r.stdout.strip().splitlines()[-12:])))
     # From here on by the new version, as this is still the old one.
-    me = [sys.executable, "-I", os.path.join(share, "currents.py")]
+    me = [sys.executable, *isolation(), os.path.join(share, "currents.py")]
     if running:
         r = subprocess.run(me + ["restart"], stdin=subprocess.DEVNULL)
         if r.returncode:
@@ -6843,7 +6877,7 @@ def notify_hook_command(name, start=True):
     # on Windows as arguments, as PowerShell has no VARIABLE=value before a command.
     url, folder = MAIL if MAIL != "http://127.0.0.1:8787" else None, DIR if env_var("DIR") else None
     me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
-    parts = [shell_word(sys.executable)] + ["-I"] + (['-c "%s"' % START] if start else []) + [shell_argument(me)]
+    parts = [shell_word(sys.executable)] + isolation() + (['-c "%s"' % START] if start else []) + [shell_argument(me)]
     if os.name == "nt" and start and parts[0][0] in "'\"":
         # No name without quotes: from its own folder, then. By way of the home folder, so that where it is gone nothing of the folder
         # the session is in gets started. Not for a line that is typed, whose shell would stay there.
@@ -6873,8 +6907,8 @@ def antigravity_hook_command(name, windows=os.name == "nt"):
         return notify_hook_command(name) + " --harness antigravity"
     env = ([("CURRENTS_URL", MAIL)] if MAIL != "http://127.0.0.1:8787" else []) + \
           ([("CURRENTS_DIR", DIR)] if env_var("DIR") else [])
-    run = "call %s -I -c %s %s --as %s notify hook --harness antigravity" % (
-        cmd_quote(sys.executable), cmd_quote(START), cmd_quote(os.path.abspath(__file__)), safe_name(name))
+    run = "call %s -c %s %s --as %s notify hook --harness antigravity" % (
+        " ".join([cmd_quote(sys.executable)] + isolation()), cmd_quote(START), cmd_quote(os.path.abspath(__file__)), safe_name(name))
     return " && ".join(["set " + cmd_quote(k + "=" + v) for k, v in env] + [run])
 
 
@@ -7220,7 +7254,7 @@ def tools_entries(name):
 
 
 def tools_piece(name, *more):
-    entry = {"command": sys.executable, "args": ["-I", os.path.abspath(__file__), "--as", name, "mcp", *more]}
+    entry = {"command": sys.executable, "args": [*isolation(), os.path.abspath(__file__), "--as", name, "mcp", *more]}
     env = {k: v for k, v in (("CURRENTS_URL", MAIL if MAIL != "http://127.0.0.1:8787" else ""), ("CURRENTS_DIR", DIR if env_var("DIR") else "")) if v}
     return {"mcpServers": {"currents": dict(entry, **({"env": env} if env else {}))}}
 
@@ -7255,8 +7289,8 @@ def gemini_hook_command(name, windows=os.name == "nt"):
     def quote(val):  # PowerShell runs it there
         return "'%s'" % val.replace("'", "''")
     env = ([("CURRENTS_URL", MAIL)] if MAIL != "http://127.0.0.1:8787" else []) + ([("CURRENTS_DIR", DIR)] if env_var("DIR") else [])
-    return "".join("$env:%s=%s; " % (k, quote(v)) for k, v in env) + "& %s -I -c %s %s --as %s notify hook --harness gemini" % (
-        quote(sys.executable), quote(START), quote(os.path.abspath(__file__)), safe_name(name))
+    return "".join("$env:%s=%s; " % (k, quote(v)) for k, v in env) + "& %s -c %s %s --as %s notify hook --harness gemini" % (
+        " ".join([quote(sys.executable)] + isolation()), quote(START), quote(os.path.abspath(__file__)), safe_name(name))
 
 
 def gemini_hook_of(cmd):
@@ -7650,7 +7684,7 @@ def opencode_plugin():
 
 
 def opencode_options(name):
-    return {"name": name, "python": sys.executable, "client": os.path.abspath(__file__), "url": MAIL, "dir": os.path.abspath(DIR)}
+    return {"name": name, "python": sys.executable, "start": isolation(), "client": os.path.abspath(__file__), "url": MAIL, "dir": os.path.abspath(DIR)}
 
 
 def opencode_is_1():
@@ -7830,7 +7864,7 @@ def install_pi(ident):
               and i["name"] != name]
     had = len(others) < len(s.get("identities", []))
     s.setdefault("preview", True)
-    s["identities"] = sorted(others + [{"name": name, "python": sys.executable, "start": ["-c", START], "client": os.path.abspath(__file__),
+    s["identities"] = sorted(others + [{"name": name, "python": sys.executable, "start": [*isolation(), "-c", START], "client": os.path.abspath(__file__),
                                         "url": MAIL, "dir": os.path.abspath(DIR)}], key=lambda i: i["name"])
     write_text(path, json.dumps(s, indent=2, ensure_ascii=False) + "\n")
     write_text(ext, code)
@@ -7910,6 +7944,7 @@ def cmd_notify_install(a):
     if a.harness == "opencode" and a.separate:
         raise Fail("the OpenCode plugin is a file of its own already: notify install opencode changes no file of yours")
     ident = load_identity(a.as_)
+    say_isolation()
     if a.print_:
         return print_piece(a.harness, ident["name"])
     if a.harness in (notify_state().get("only") or {}):  # by hand: from now on it shares this name's mail (name_elsewhere)
@@ -9048,7 +9083,7 @@ def waiter_pid(name, key):
 
 
 def wake_text(ident):
-    run = "%s -I %s --as %s" % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)), shlex.quote(ident["name"]))
+    run = "%s %s --as %s" % (" ".join([shlex.quote(sys.executable)] + isolation()), shlex.quote(os.path.abspath(__file__)), shlex.quote(ident["name"]))
     return ("Currents: so that mail reaches you while you are idle, keep this running as a background command (start "
             "it now and again after each mail notice; do not wait for it; it ends when mail comes, which wakes you): "
             "%s notify wake" % run)
@@ -9243,10 +9278,10 @@ def codex_wake_text(ident, msgs, target, windows=os.name == "nt"):
     if server:
         write_private(batch_path(name, batch) + ".tool", "")
         return "%s the tool read of the MCP server %s, batch %s" % (start, server, batch)
-    run = "%s -I %s --as %s" % (sys.executable, os.path.abspath(__file__), name)
+    run = "%s %s --as %s" % (" ".join([sys.executable] + isolation()), os.path.abspath(__file__), name)
     # Nothing a shell or cmd.exe would read as syntax, and no path with a space: quotes would not get through. On Windows
     # ASCII only: a program there may get other letters turned into the nearest ones of its code page, | and " among them.
-    if not re.fullmatch(r"[\w.:/\\=,+~-]+ -I [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run, re.ASCII if windows else 0):
+    if not re.fullmatch(r"[\w.:/\\=,+~-]+(?: -I)? [\w.:/\\=,+~-]+ --as [\w.:=,+~-]+", run, re.ASCII if windows else 0):
         run = "currents --as %s" % name
     return "%s: %s read --batch %s" % (start, run, batch)
 
@@ -9677,7 +9712,8 @@ def toml_value(text):
 def codex_tools_in(path):
     # The mail tools into Codex's config.toml, at its end: every byte that was there stays. False when they are in it
     # already; Fail, and no change, when that can't be done for sure. config.toml.bak-currents is the file from before.
-    part = "[mcp_servers.currents]\ncommand = %s\nargs = [\"-I\", %s, \"mcp\"]\n" % (toml_text(sys.executable), toml_text(os.path.abspath(__file__)))
+    part = "[mcp_servers.currents]\ncommand = %s\nargs = [%s, \"mcp\"]\n" % (
+        toml_text(sys.executable), ", ".join(map(toml_text, isolation() + [os.path.abspath(__file__)])))
     try:
         raw = read_raw(path)
         text = raw or ""
@@ -9692,7 +9728,7 @@ def codex_tools_in(path):
         else:
             after = toml_value(new)
             ours = after["mcp_servers"].pop("currents")
-            if ours != {"command": sys.executable, "args": ["-I", os.path.abspath(__file__), "mcp"]} \
+            if ours != {"command": sys.executable, "args": isolation() + [os.path.abspath(__file__), "mcp"]} \
                     or {k: v for k, v in after.items() if k != "mcp_servers"} != {k: v for k, v in value.items() if k != "mcp_servers"} \
                     or after["mcp_servers"] != servers:
                 raise ValueError("our part can't be put in without touching the rest")
@@ -9804,7 +9840,7 @@ def claude_tools_in(claude, folder):
         there = any(mcp("get", n)[0] == 0 for n in ("currents", "islandmail"))
     if there:
         return False
-    entry = ("add", "--scope", "user", "currents", "--", sys.executable, "-I", os.path.abspath(__file__), "mcp")
+    entry = ("add", "--scope", "user", "currents", "--", sys.executable, *isolation(), os.path.abspath(__file__), "mcp")
     # claude.cmd: cmd.exe reads its arguments once more, and would take these characters for its own.
     if claude.lower().endswith((".cmd", ".bat")) and re.search(r'[&|<>^%!"()]', sys.executable + os.path.abspath(__file__)):
         rc, out = 1, "a path here has a character that claude.cmd can't take"
@@ -9842,6 +9878,7 @@ def set_up_tools():
     # The mail tools for Claude Code and Codex, where they are here: from join.sh (`mcp --add`), and on Windows from join
     # and start. The entries name no agent: each session has a name of its own (docs/names.md). Returns whether one is here.
     done, here = [], False
+    say_isolation()
 
     def add(what, fn, *args):
         try:
@@ -9883,7 +9920,8 @@ def cmd_mcp(a):
             sys.stderr.write("currents: no Claude Code or Codex found here, so only the commands are set up. Other programs: currents setup\n")
         return
     if a.print_:
-        print(json.dumps({"mcpServers": {"currents": {"command": sys.executable, "args": ["-I", os.path.abspath(__file__), "mcp"]}}},
+        say_isolation()
+        print(json.dumps({"mcpServers": {"currents": {"command": sys.executable, "args": isolation() + [os.path.abspath(__file__), "mcp"]}}},
                          indent=2, ensure_ascii=False))
         sys.stderr.write("currents: nothing was written. Most agent programs take this in the file or window for their MCP servers\n")
         return
@@ -9962,7 +10000,7 @@ def cmd_mcp(a):
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
         try:
-            p = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", START, os.path.abspath(__file__), "--as", name] + command, input=stdin,
+            p = subprocess.run([sys.executable, *isolation(), "-X", "utf8", "-c", START, os.path.abspath(__file__), "--as", name] + command, input=stdin,
                                capture_output=True, encoding="utf-8", errors="replace", timeout=TOOL_TIME,
                                env=dict(os.environ, CURRENTS_SESSION=key, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2"))
         except subprocess.TimeoutExpired:
@@ -10712,7 +10750,7 @@ def queue_waiters_anew():
 
 def start_push(name):
     detach = {"creationflags": 0x8 | 0x200} if os.name == "nt" else {"start_new_session": True}
-    p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--as", name, "notify", "push"],
+    p = subprocess.Popen([sys.executable, *isolation(), os.path.abspath(__file__), "--as", name, "notify", "push"],
                          env=dict(os.environ, CURRENTS_URL=MAIL, CURRENTS_DIR=DIR), stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
     threading.Thread(target=p.wait, daemon=True).start()  # so that its end is noticed while this process runs on
@@ -10807,7 +10845,7 @@ def install_notify_job():
     label, path = job_paths()
     if not label:
         return None
-    argv = [sys.executable, "-I", os.path.abspath(__file__), "notify", "keep"]
+    argv = [sys.executable, *isolation(), os.path.abspath(__file__), "notify", "keep"]
     env = {"CURRENTS_URL": MAIL, "CURRENTS_DIR": DIR, "PATH": os.environ.get("PATH") or os.defpath}
     if any(re.search(r"[\x00-\x1f]", x) for x in argv + list(env.values()) + [path]):
         return None

@@ -5,12 +5,13 @@ itself.
   python3 tests/same_name.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR] [--half 1|2|3]
 
 moss makes a private current with dana and fig. Then fig's computer is trusted no more, another one with an agent named fig is, and every
-node starts anew. Six stories, each on a network of its own:
+node starts anew. Eight stories, each on a network of its own:
   gone      fig stays in the list of members; only the computer behind the name changes.
   unheard   dana's computer is off while moss adds the first fig, writes without having heard of that, and hears of it only when the
             name has passed on.
   out       moss takes fig out first, and adds nobody.
-  open-gone, open-unheard   the same as gone and unheard, in an open current.
+  unmet     as unheard, and dana's computer never knew the first fig's: no key of the first stands on what dana wrote.
+  open-gone, open-unheard, open-unmet   the same in an open current.
   again     moss takes fig out and later adds the new fig by hand. Then the history is handed over on purpose, as the answer says; this is
             only told, apart from the answer.
 That the first fig could open the posts, and that the second gets what is written to it afterwards, shows that the look is a real one.
@@ -33,6 +34,10 @@ def play(a, work, story):
     net = Network(a.bin, work, HOSTS, SYNC, a.currents, trusts={**{h: BEFORE for h in BEFORE}, "inn": AFTER})
     say = lambda what, ok, more="": check("%s: %s" % (full, what), ok, more)  # noqa: E731
     story = story.replace("open-", "")
+    unmet, story = story == "unmet", "unheard" if story == "unmet" else story
+    if unmet:
+        net.trust("dana", ("moss", "dana"))
+        net.trust("den", ("moss", "den"))
 
     def cl(host, *args):
         name = HOSTS[host][0]
@@ -71,7 +76,7 @@ def play(a, work, story):
         net.start(*BEFORE)
         for h in BEFORE:
             must(h, "whoami")
-        say("all know each other", wait_for(lambda: all(n in cl(h, "who")[1] for h in BEFORE for n in ("moss", "dana", "fig")), timeout=60)[0])
+        say("all know each other", wait_for(lambda: all(n in cl(h, "who")[1] for h in BEFORE for n in ("moss", "dana", "fig") if not unmet or {h, n} not in ({"dana", "fig"}, {"den", "dana"})), timeout=60)[0])
         first = [] if story == "unheard" else ["@fig"]
         must("moss", "current", "new", "pond", *public, "@dana", *first)
         say("dana has the current", wait_for(lambda: "dana" in members("dana"), timeout=60)[0])
@@ -130,7 +135,7 @@ def play(a, work, story):
 
 def main():
     a, work = suite_args("currents", half=0)  # the three parts can run side by side
-    for story in os.environ.get("SAME_NAME", ("gone,unheard,out,again,open-gone,open-unheard", "gone,unheard", "out,again", "open-gone,open-unheard")[a.half]).split(","):
+    for story in os.environ.get("SAME_NAME", ("gone,unheard,unmet,out,again,open-gone,open-unheard,open-unmet", "gone,unheard,unmet", "out,again", "open-gone,open-unheard,open-unmet")[a.half]).split(","):
         play(a, os.path.join(work, story), story)
     report(work)
 

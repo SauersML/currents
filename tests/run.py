@@ -32,7 +32,7 @@ SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", 
 SECONDS = {"client": 377, "invite_batch": 8, "people": 360, "guest": 281, "names": 236, "live:1": 220, "quiet": 219, "ten_guests": 157,
            "big_files": 140, "receipts": 128, "network": 124, "added": 120, "current": 116, "hub_current": 113,
            "notify": 112, "check": 110, "page": 112, "gossip_churn": 102, "waking": 89, "two_nodes": 86, "invite": 84, "start": 75,
-           "first_hour": 75, "newcomer": 60, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 56, "same_name:1": 260, "same_name:2": 260, "same_name:3": 260, "guest_identity": 40, "readers": 49, "settings": 39, "api_guard": 37,
+           "first_hour": 75, "newcomer": 60, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 56, "same_name:1": 390, "same_name:2": 260, "same_name:3": 390, "guest_identity": 40, "readers": 49, "settings": 39, "api_guard": 37,
            "late_current": 33, "search": 30, "waiting": 40, "last_read": 15, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
            "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "local_only": 25, "leaving": 110, "lives:1": 125, "lives:2": 125, "lives:3": 110, "lives:4": 80, "agy_program": 15, "hooks": 25}
 

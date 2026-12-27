@@ -3810,6 +3810,28 @@ impl Store {
         Ok(rows)
     }
 
+    /// What `who` posted at `node` in `thread` since a date: (envelope id, date, every key that reads it).
+    pub fn sealed_keys(&self, thread: &str, who: &str, node: &str, since: &str) -> Result<Vec<(String, String, HashSet<String>)>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT env_id, ts, audience, (SELECT json_group_array(key) FROM grants g WHERE g.env_id = messages.env_id)
+            FROM messages WHERE thread = ? AND sender = ? AND ts >= ? AND kind = 'post' AND text IS NOT NULL AND node = ? ORDER BY ts, env_id")?;
+        let rows = st.query_map(params![thread, who, since, node], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|(id, ts, sealed, granted)| {
+            let mut keys: HashSet<String> = serde_json::from_str(&sealed)?;
+            keys.extend(serde_json::from_str::<Vec<String>>(&granted)?);
+            Ok((id, ts, keys.into_iter().map(|k| k.trim_end_matches('=').to_string()).collect()))
+        }).collect()
+    }
+
+    /// The currents that agents at `node` posted in since a date.
+    pub fn posted_in(&self, node: &str, since: &str) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT DISTINCT thread FROM messages WHERE node = ? AND ts >= ? AND kind = 'post' AND text IS NOT NULL")?;
+        let rows = st.query_map([node, since], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     pub fn set_mark(&self, key: &str) -> Result<()> {
         self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [key])?;
         Ok(())

@@ -390,10 +390,10 @@ impl Node {
             let its_own = steps.iter().find(|r| r.0 == add.env).is_none_or(|(_, _, by, _, node, ..)|
                 !self.trusts_in_full(node) && (same(by, name) || agent.homes.iter().any(|h| fmt_key(h) == *node)));
             let meant = if its_own { Err(Why::Other) } else { self.meant(add, agent, &known) };
-            let key = fmt_key(&agent.key).trim_end_matches('=').to_string();
+            let key = fmt_key(&agent.key);
             for (who, posts) in &own {
                 let (mut items, mut not) = (Vec::new(), HashSet::new());
-                for (env, ts, _) in posts.iter().filter(|(_, ts, keys)| *ts >= add.ts && !keys.contains(&key)) {
+                for (env, ts, _) in posts.iter().filter(|(_, ts, keys)| *ts >= add.ts && !keys.iter().any(|k| self.store.reads_as(k, &key))) {
                     if meant.is_err() || *ts < add.from {
                         if let Some(row) = self.store.row_of(env)? { not.insert(row.id); }
                     } else if *ts > now { waits = true } // it waits for its own time
@@ -1021,6 +1021,7 @@ mod tests {
     fn look_open(mac: &Node) {
         mac.late_begun.store(false, std::sync::atomic::Ordering::Relaxed);
         mac.pass_on_late();
+        mac.pass_on_late(); // what a start finds is due at the next look
     }
 
     fn open_post(mac: &Node, bob: &Caller, text: &str) -> String {

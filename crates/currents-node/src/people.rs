@@ -86,6 +86,8 @@ const LOOK: Duration = Duration::from_secs(90);
 const LEFT_AGAIN_MS: i64 = 3 * DAY_MS;
 /// How many ids one request or answer names.
 const NAMED: usize = 2000;
+/// Taken out this soon after its join, by a version that did not look twice, somebody was still joining (`back_in`).
+const JUST_JOINED_MS: i64 = 5000;
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
@@ -134,6 +136,8 @@ pub fn init(db: &Connection) -> Result<()> {
         -- open lets nobody from there in. The agent's own yes to that name, or its ask, takes that one out.
         CREATE TABLE IF NOT EXISTS people_ended (me TEXT NOT NULL, node TEXT NOT NULL, them TEXT NOT NULL, how TEXT NOT NULL, at INTEGER NOT NULL,
             PRIMARY KEY (me, node, them)) WITHOUT ROWID;")?;
+    // 0: taken out by a version that did not look twice (`back_in`). Adding it again fails harmlessly.
+    let _ = db.execute("ALTER TABLE people_out ADD COLUMN sure INTEGER NOT NULL DEFAULT 0", []);
     note_added_before(db)
 }
 
@@ -636,7 +640,7 @@ fn exclude(node: &Node, tx: &Connection, id: &str, who: &[Place]) -> Result<bool
     publish(node, tx, id, |tx, at| {
         for (name, key) in who {
             if entries(tx, id)?.iter().any(|e| e.card.node == *key && norm(&e.card.name) == *name) { drop_entry(tx, id, name, at)?; }
-            tx.execute("INSERT OR REPLACE INTO people_out (grp, node, name, at) VALUES (?, ?, ?, ?)", params![id, key, name, at as i64])?;
+            tx.execute("INSERT OR REPLACE INTO people_out (grp, node, name, at, sure) VALUES (?, ?, ?, ?, 1)", params![id, key, name, at as i64])?;
             tx.execute("DELETE FROM people_members WHERE grp = ? AND name = ? AND node = ?", [id, name, key])?;
         }
         Ok(!who.is_empty())
@@ -669,6 +673,29 @@ fn by_current(node: &Node, id: &str) -> Result<Option<Vec<Place>>> {
     Ok(Some(names.into_iter().filter_map(|n| node_of(node, &list, &n).map(|k| (n, k))).collect()))
 }
 
+/// Until 0.5.9 `follow` could take somebody out of a list for finding people who was just joining. Whoever is still trusted here
+/// is in it again, once. Nothing noted then who did it: whoever was taken out later than `JUST_JOINED_MS` after its join was
+/// taken out on purpose, and stays out.
+fn back_in(node: &Node, id: &str) -> Result<()> {
+    if !node.store.read().prepare_cached("SELECT 1 FROM people_out WHERE grp = ? AND sure = 0")?.exists([id])? { return Ok(()); }
+    let _still = crate::invite::trust_stands_still();
+    let list = node.members.read().unwrap().clone();
+    let mut db = node.store.conn();
+    let tx = db.transaction()?;
+    let who: Vec<(String, String, i64)> = tx.prepare("SELECT o.name, o.node, MIN(o.at - i.spent_ms) FROM people_out o JOIN join_invites i ON i.spent_by = o.node
+            WHERE o.grp = ?1 AND o.sure = 0 AND lower(i.room) = lower(?2) AND instr(',' || lower(i.name) || ',', ',' || lower(o.name) || ',') > 0
+            AND o.at - i.spent_ms BETWEEN 0 AND ?3 AND NOT EXISTS (SELECT 1 FROM people_members m WHERE m.grp = o.grp AND m.name = o.name)
+            GROUP BY o.name, o.node")?
+        .query_map(params![id, current_of(id), JUST_JOINED_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    tx.execute("UPDATE people_out SET sure = 1 WHERE grp = ?", [id])?;
+    for (name, key, after) in who.iter().filter(|(n, k, _)| node_of(node, &list, n).as_ref() == Some(k)) {
+        admit(node, &tx, id, name, key)?;
+        tracing::info!("people: {name} was taken out of {} {after} ms after its join and is in it again", current_of(id));
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Brings the lists this node keeps in line with who is in the current and what the trust file says.
 fn follow(node: &Node) -> Result<()> {
     let ours: Vec<Group> = groups(&node.store.read())?.into_iter().filter(|c| c.ours(node)).collect();
@@ -692,6 +719,7 @@ fn follow(node: &Node) -> Result<()> {
         Ok(Some((lost, want.into_iter().filter(|w| !have.contains(w)).collect())))
     };
     for c in ours {
+        if c.only { back_in(node, &c.id)?; }
         let Some((mut lost, mut new)) = compare(&c)? else { continue };
         // Whoever joins just now is in the list before it is trusted here. So nobody is taken out before it was looked at
         // again while nobody can join.
@@ -4090,7 +4118,73 @@ mod tests {
         edit_trust(&k, |list, _, _| { list.nodes.retain(|n| n.key != key); list.scoped.retain(|n| n.key != key); Ok(()) }).unwrap();
         follow(&k).unwrap();
         assert_eq!(members(&k), 0);
-        fetch(&k, &g);
+        // And so it is if that happens during a look: at the next one at the latest.
+        join(&k, &key);
+        assert_eq!(members(&k), 1);
+        let who = key.clone();
+        MEANWHILE.lock().unwrap().insert(format!("follow {}", me(&k)), Box::new(move |k| {
+            edit_trust(k, |list, _, _| { list.nodes.retain(|n| n.key != who); list.scoped.retain(|n| n.key != who); Ok(()) }).unwrap();
+        }));
+        follow(&k).unwrap();
+        follow(&k).unwrap();
+        assert_eq!(members(&k), 0);
+        assert!(fetch(&k, &g).pass.is_some());
+    }
+
+    /// Versions before `sure` could take somebody out who was just joining. Such a one comes back by itself, once; whoever was
+    /// taken out on purpose does not.
+    #[test]
+    fn whoever_was_taken_out_while_joining_is_in_the_list_again() {
+        let (k, _, _, _) = tidepool();
+        let id = tide(&k);
+        let nodes: Vec<Node> = ["snail", "limpet", "whelk", "cockle", "urchin"].iter().map(|n| node(&network(&k), &Seed::generate(), &[n], &[(&k.seed, &["moss"], false)])).collect();
+        let names = ["snail", "limpet", "whelk", "cockle", "urchin"];
+        let trust = |i: usize| edit_trust(&k, |list, _, _| {
+            list.nodes.push(NodeEntry { name: names[i].into(), key: me(&nodes[i]), addrs: vec![], names: vec![names[i].into()] });
+            list.scoped.push(ScopedNode { key: me(&nodes[i]), share: vec!["moss".into()] });
+            Ok(())
+        }).unwrap();
+        let now = now_millis();
+        // Joined this long before it was taken out, by an older version: limpet was in the list for a minute, and whelk is no
+        // longer trusted here.
+        for (i, before) in [(0, 40), (1, 60_000), (2, 40)] {
+            if i != 2 { trust(i); }
+            let db = k.store.conn();
+            db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?1, ?1, 'moss/tidepool', 'moss', 0, ?2, ?3)", params![names[i], me(&nodes[i]), now - before]).unwrap();
+        }
+        {
+            let db = k.store.conn();
+            let _ = db.execute("ALTER TABLE people_out DROP COLUMN sure", []);
+            for i in 0..3 { db.execute("INSERT INTO people_out (grp, node, name, at) VALUES (?, ?, ?, ?)", params![id, me(&nodes[i]), names[i], now]).unwrap(); }
+            init(&db).unwrap();
+        }
+        // Cockle joins now and is taken out at once by whoever made the current. Urchin was put out, and never had an invite.
+        for i in [3, 4] {
+            trust(i);
+            let mut db = k.store.conn();
+            let tx = db.transaction().unwrap();
+            if i == 3 { tx.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('c', 'cockle', 'moss/tidepool', 'moss', 0, ?, ?)", params![me(&nodes[i]), now_millis()]).unwrap(); }
+            admit(&k, &tx, &id, names[i], &me(&nodes[i])).unwrap();
+            tx.commit().unwrap();
+            drop(db);
+            remove_only(&k, &who(&k, "moss"), &id, &[names[i].to_string()]).unwrap();
+        }
+        let there = || -> Vec<bool> { nodes.iter().map(|n| !members_at(&k.store.read(), &id, &me(n)).unwrap().is_empty()).collect() };
+        // The one that was put out hears so, and later that there is something new.
+        heard(&nodes[0], &k.me(), &versions_for(&k, &nodes[0].me()).unwrap());
+        follow(&k).unwrap();
+        assert_eq!(there(), [true, false, false, false, false]);
+        heard(&nodes[0], &k.me(), &versions_for(&k, &nodes[0].me()).unwrap());
+        assert!(asks_the_keeper(&nodes[0], &id));
+        fetch(&k, &nodes[0]);
+        assert_eq!(names_seen(&nodes[0], "snail"), ["biscuit", "pickle"]);
+        // Once: trusted again later is not in the list again, and who is put out from now on stays out.
+        trust(2);
+        remove_only(&k, &who(&k, "moss"), &id, &["snail".to_string()]).unwrap();
+        follow(&k).unwrap();
+        init(&k.store.conn()).unwrap();
+        follow(&k).unwrap();
+        assert_eq!(there(), [false; 5]);
     }
 
     /// Off the trust file and on it again, by the owner's hand: nobody was put out, so the same list is fetched again.

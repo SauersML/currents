@@ -53,7 +53,7 @@ tmp=$(mktemp -d)
 case "$tmp" in /*) ;; *) tmp="$PWD/$tmp" ;; esac
 tidy() {   # also what is still downloading, when another part has failed
     local pid
-    for pid in $(jobs -p); do { pkill -P "$pid"; kill "$pid"; wait "$pid"; } 2>/dev/null || true; done
+    for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
     rm -rf "$tmp"
 }
 trap tidy EXIT
@@ -71,7 +71,9 @@ step() { [ -z "${CURRENTS_STEP:-}" ] || printf '%s\t%s\n' "$1" "$tmp" >"$CURRENT
 begin() {
     local name=$1
     shift
+    set -m   # a process group of its own, which can be ended as a whole
     ( trap - EXIT; "$@" ) >"$tmp/$name.said" 2>&1 </dev/null &
+    set +m
     printf -v "pid_$name" %s "$!"
 }
 finish() {
@@ -82,26 +84,32 @@ finish() {
 
 no_download() { die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"; }
 get() {  # release files, into $tmp
-    local f dl=()
-    if [ -n "$FROM" ]; then
-        for f in "$@"; do cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; done
-    else
-        for f in "$@"; do dl+=(-o "$tmp/$f" "$base/$f"); done
-        "${CURL[@]}" --max-time 300 "${dl[@]}" || no_download
-    fi
+    local f one
+    for f in "$@"; do
+        if [ -n "$FROM" ]; then cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; continue; fi
+        # Once more: curl's own --retry leaves out a connection that ends before any answer, as on a line that is full.
+        one=(--max-time 300 -o "$tmp/$f" "$base/$f")
+        "${CURL[@]}" "${one[@]}" || { sleep 3; "${CURL[@]}" "${one[@]}"; } || no_download
+    done
 }
-get_if_there() {  # the same, but a file that this release doesn't have is left out
-    local f dl=() codes code
+get_if_there() {  # the same over one connection, but a file that this release doesn't have is left out
+    local f dl=() codes code said errors missing=0
     if [ -n "$FROM" ]; then
         for f in "$@"; do [ ! -f "$FROM/$f" ] || cp "$FROM/$f" "$tmp/$f"; done
-    else
-        for f in "$@"; do dl+=(-o "$tmp/$f" "$base/$f"); done
-        if ! codes=$("${CURL[@]}" --max-time 300 -w '%{http_code}\n' "${dl[@]}"); then
-            # Not by curl's exit code: for a file that isn't there it is 22 or 56, and 56 also for a broken line.
-            for code in ${codes:-000}; do case "$code" in 200|404) ;; *) no_download ;; esac; done
-            case "$codes" in *404*) ;; *) no_download ;; esac   # all are there, and one broke off on its way
-        fi
+        return
     fi
+    for f in "$@"; do dl+=(-o "$tmp/$f" "$base/$f"); done
+    said="$tmp/curl.$1"
+    codes=$("${CURL[@]}" --max-time 300 -w '%{http_code}\n' "${dl[@]}" 2>"$said") || true
+    cat "$said" >&2
+    # curl's exit code is that of the last file alone, but each that failed has its line of error. 000: a connection without an answer.
+    for code in ${codes:-000}; do case "$code" in 404) missing=$((missing + 1)) ;; 200|000) ;; *) no_download ;; esac; done
+    errors=$(grep -c '^curl: (' "$said" || true)
+    for code in ${codes:-000}; do
+        # More of them than files that aren't there: something broke off and may be cut short, so what is there is fetched again.
+        if [ "$code" = 404 ]; then rm -f "$tmp/$1"; elif [ "$errors" -gt "$missing" ]; then get "$1"; fi
+        shift
+    done
 }
 if [ -n "$FROM" ]; then
     say "Installing currents ($plat) from $FROM"
@@ -129,20 +137,6 @@ fi
 get_program() {   # packed, which is a fifth to download; releases before v0.5.9 have it only as it is
     get_if_there "currents-node-$plat.xz"
     [ -f "$tmp/currents-node-$plat.xz" ] || get_if_there "currents-node-$plat"
-}
-get_signature() {
-    local code
-    if [ -n "$FROM" ]; then
-        [ ! -f "$FROM/release.sigstore.json" ] || cp "$FROM/release.sigstore.json" "$tmp/"
-        return
-    fi
-    code=$(curl -sSL --retry 3 --retry-delay 1 --connect-timeout 10 --max-time 60 -o "$tmp/signature" -w '%{http_code}' "$base/release.sigstore.json") \
-        || die "could not download the signature of $TAG: try again later. Nothing was changed"
-    case "$code" in
-        200) mv "$tmp/signature" "$tmp/release.sigstore.json" ;;
-        404) ;;   # the check says what that means: for a release from before there was one, or for a newer one
-        *) die "could not download the signature of $TAG (GitHub answered ${code:-nothing}): try again later. Nothing was changed" ;;
-    esac
 }
 listed() { awk -v n="$1" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS"; }
 if command -v sha256sum >/dev/null; then sum() { sha256sum "$1" | cut -d' ' -f1; }
@@ -203,9 +197,9 @@ unpack_packages() {
     addresses=$("$py" -I -B "$tmp/get_packages.py" list 2>/dev/null) || return 1
     mkdir -p "$tmp/wheels"
     for address in $addresses; do
-        curl -fsSL --retry 1 --connect-timeout 5 --max-time 120 -o "$tmp/wheels/${address##*/}" "$address" & pids="$pids $!"
+        curl -fsSL --retry 1 --connect-timeout 5 --max-time 300 -o "$tmp/wheels/${address##*/}" "$address" & pids="$pids $!"
     done
-    for pid in $pids; do wait "$pid" || return 1; done
+    for pid in $pids; do wait "$pid" || { kill $pids 2>/dev/null || true; return 1; }; done
     "$py" -I -B "$tmp/get_packages.py" unpack "$tmp/wheels" "$tmp/packages"
 }
 
@@ -215,7 +209,7 @@ unpack_packages() {
 get_python() {
     local own="$SHARE/venv/bin/python" py="" usable=""
     if "$own" -I -B "$tmp/get_packages.py" there 2>/dev/null; then echo there >"$tmp/how"; return; fi
-    if "$own" -I -B -c 'import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null; then usable=1; fi
+    if "$own" -I -B -c 'from cryptography import x509; import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null; then usable=1; fi
     if ! command -v uv >/dev/null; then
         if [ -n "$usable" ]; then py=$(find_python >/dev/null 2>&1; echo "$py"); else find_python; fi
         if [ -n "$py" ] && unpack_packages; then echo "packages $py" >"$tmp/how"; return; fi
@@ -864,8 +858,7 @@ WHAT_FOR="It is for checking the signature; nothing was changed. "
 [ -z "$FROM" ] || [ -n "$TAG" ] || [ -f "$FROM/release.sigstore.json" ] || WHAT_FOR="Nothing was changed. "
 begin program get_program
 begin python get_python
-begin signature get_signature
-begin files get_if_there SHA256SUMS currents.py requirements.txt pi-currents.ts opencode-currents.js
+begin files get_if_there SHA256SUMS release.sigstore.json currents.py requirements.txt pi-currents.ts opencode-currents.js
 
 finish files "downloading from github.com"
 [ -s "$tmp/SHA256SUMS" ] || get SHA256SUMS   # says what is wrong
@@ -894,7 +887,6 @@ say "  checksums match SHA256SUMS"
 
 # Then their signature: finds files that somebody else put there. Until it is right, nothing outside $tmp is touched, and
 # nothing of the release runs.
-finish signature "downloading the signature"
 read -r how py <"$tmp/how"
 checker=("$SHARE/venv/bin/python" -I -B)
 [ "$how" != venv ] || checker=("$tmp/venv/bin/python" -I -B)

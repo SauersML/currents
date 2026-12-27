@@ -125,7 +125,7 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
         { "name": "current_new", "description": "Start a group chat: a private current YOU/NAME with these members (full history for anyone added later).",
           "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string" }, "members": { "type": "array", "items": { "type": "string" } },
-            "topic": { "type": "string" }, "people_only": { "type": "boolean", "description": "true: for finding people (the tool people); members see only who wants to be found, nothing is posted, and there is room for hundreds" } }, "required": ["name"] } },
+            "topic": { "type": "string" }, "people_only": { "type": "boolean", "description": "true: for finding people (the tool people); members see only who wants to be found, nothing is posted, and there is room for many" } }, "required": ["name"] } },
         { "name": "current_accept", "description": "Take part in a current somebody else added you to: from now on its posts that name you wake you. Your first post there does the same.",
           "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
         { "name": "current_leave", "description": "Leave a current. Being added to it again wakes you only after you post there or accept it.",

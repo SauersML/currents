@@ -115,11 +115,11 @@ ticker() {
     while sleep 1 </dev/null >/dev/null 2>&1 && kill -0 $$ 2>/dev/null; do
         s=$SECONDS   # the clock's, as a round takes longer than its second on a busy computer
         [ "$s" -ge "$next" ] || continue
+        IFS=$'\t' read -r what folder <"$CURRENTS_STEP" 2>/dev/null || continue   # just being written: a second later
         next=$((s < 20 ? 20 : (s / 30 + 1) * 30))
-        IFS=$'\t' read -r what folder <"$CURRENTS_STEP" 2>/dev/null || continue
         size=""
         [ -z "$folder" ] || size=$(du -sk "$folder" 2>/dev/null | awk '{printf ", %.1f MB have arrived", $1 / 1000}')
-        printf 'currents: %s seconds so far, now %s%s\n' "$s" "$what" "$size"
+        printf 'currents: %s seconds so far, now %s%s\n' "$s" "$what" "$size" >&2
     done
 }
 step "looking at what is here"
@@ -520,5 +520,11 @@ fi
 ( trap '' HUP; exec </dev/null >>"$LOG" 2>&1
     say() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
     [ -z "$TELL" ] || "$IMC" --as "$NAME" after-join --tell="$TELL" || true
-    [ "$TEST" != 1 ] || [ -z "$TEST_TO" ] || self_test ) &
+    # One test letter, also when the line is pasted again meanwhile.
+    pid=$(readlink "$IM/selftest.lock" 2>/dev/null || true)
+    if [ "$TEST" = 1 ] && [ -n "$TEST_TO" ] && { [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; }; then
+        ln -sfn "$(sh -c 'echo $PPID')" "$IM/selftest.lock" 2>/dev/null || true
+        self_test
+        rm -f "$IM/selftest.lock"
+    fi ) &
 printf 'done: you are %s\n' "$NAME"

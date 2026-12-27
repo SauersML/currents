@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Parts of the installers, taken out of install.sh and install.ps1 as they stand: a download that breaks off is fetched again and never
+taken for a whole file; a file that a release doesn't have is left out; each download has its own time; when one part fails, nothing
+goes on in the background; on Windows an environment that is in use gets its new packages. A server here stands for GitHub.
+
+  python3 tests/installer.py [--workdir DIR]
+"""
+import http.server
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WINDOWS = os.name == "nt"
+failed = []
+WHOLE = b"whole " * 20000
+
+
+def check(what, ok, said=""):
+    print("%s %s%s" % ("PASS" if ok else "FAIL", what, "" if ok else "  " + str(said)[-900:]), flush=True)
+    if not ok:
+        failed.append(what)
+
+
+class Files(http.server.BaseHTTPRequestHandler):
+    breaks = {}   # name -> how often its line still breaks off after some bytes
+    asked = []
+
+    def do_GET(self):
+        name = self.path.rpartition("/")[2]
+        Files.asked.append(name)
+        if name.startswith("reset") and Files.asked.count(name) == 1:   # as on a line that is full: no answer at all
+            self.close_connection = True
+            return None
+        if name.startswith("missing"):
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(WHOLE)))
+        self.end_headers()
+        if name.startswith("never"):
+            time.sleep(60)
+        cut = Files.breaks.get(name, 0)
+        if cut:
+            Files.breaks[name] = cut - 1
+        try:
+            self.wfile.write(WHOLE[:17] if cut else WHOLE)
+        except OSError:
+            pass
+        self.close_connection = True
+
+    def log_message(self, *a):
+        pass
+
+
+def text_of(name):
+    with open(os.path.join(REPO, name), encoding="utf-8") as f:
+        return f.read()
+
+
+def whole(folder, name):
+    try:
+        with open(os.path.join(folder, name), "rb") as f:
+            return f.read() == WHOLE
+    except OSError:
+        return False
+
+
+def shell(base, work):
+    script = text_of("install.sh")
+
+    def part(start, end):
+        m = re.search(r"(?ms)^%s.*?^%s" % (start, end), script)
+        assert m, start
+        return m[0] + "\n"
+    head = ("set -euo pipefail\nFROM='' REPO=x TAG=v1 base='%s' tmp=\"$1\"\nmkdir -p \"$tmp\"\ndie() { echo \"error: $*\" >&2; exit 1; }\n" % base
+            + part(r"CURL=", r"") .split("\n")[0] + "\n" + part(r"tidy\(\)", r"trap tidy EXIT") + part(r"step\(\)", r"get_program\(\)").rpartition("\nif [ -n \"$FROM\" ]")[0] + "\n")
+
+    def run(name, body, **env):
+        folder = os.path.join(work, name)
+        keep = os.path.join(work, name + "-kept")
+        p = subprocess.run(["bash", "-c", head + body + '\ncp -R "$tmp" "%s"\n' % keep, "x", folder], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, timeout=120, env=dict(os.environ, **env))
+        return p.returncode, p.stdout, keep
+
+    Files.breaks = {"once": 1}
+    rc, out, there = run("a", "get_if_there once")
+    check("a download that broke off is fetched again", rc == 0 and whole(there, "once"), out)
+    Files.breaks = {"always": 99}
+    rc, out, there = run("b", "get_if_there always")
+    check("one that breaks off each time is said to be no download, not a wrong file", rc != 0 and "could not download" in out, (rc, out))
+    Files.breaks = {"second": 1}
+    rc, out, there = run("c", "get_if_there first missing-1 second")
+    check("a file that isn't there is left out, beside one that broke off", rc == 0 and whole(there, "first") and whole(there, "second")
+          and not os.path.exists(os.path.join(there, "missing-1")), out)
+
+    Files.breaks = {"middle": 1}   # curl's exit code is that of the last file alone
+    rc, out, there = run("g", "get_if_there one middle missing-1 last")
+    check("one that broke off before others that arrived is noticed", rc == 0 and all(whole(there, n) for n in ("one", "middle", "last")), out)
+    rc, out, there = run("f", "get_if_there reset-1 missing-1 fine\nget reset-2")
+    check("a connection that ends before any answer is made again", rc == 0 and all(whole(there, n) for n in ("reset-1", "reset-2", "fine")), out)
+    # The signature has no connection of its own: made while the program comes over a slow line, that one is refused.
+    check("the signature comes with the other small files", re.search(r"(?m)^begin files get_if_there .*\brelease\.sigstore\.json\b", script)
+          and "get_signature" not in script)
+
+    # One part fails while another still downloads, on a computer without pkill.
+    few = os.path.join(work, "few")
+    os.mkdir(few)
+    for name in ("bash", "sh", "curl", "rm", "mkdir", "cat", "cp", "sleep"):
+        os.symlink(shutil.which(name), os.path.join(few, name))
+    mark = "never-%d" % os.getpid()
+    began = time.monotonic()
+    rc, out, _ = run("d", "begin slow get_if_there %s\nsleep 1\nbegin bad false\nfinish bad 'the bad one'" % mark, PATH=few)
+    took = time.monotonic() - began
+    left = [line for line in subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True).stdout.splitlines() if mark in line and "curl" in line]
+    check("when one part fails, what still downloads ends with it", rc != 0 and not left and took < 20, (rc, took, left, out))
+
+    # The packages' files: one fails, and the others don't go on.
+    fetch = part(r"own_index\(\)", r"\}") + part(r"unpack_packages\(\)", r"\}")
+    fake = "py=lists\nlists() { printf '%%s\\n' '%s/missing-2' '%s/%s-b'; }\n" % (base, base, mark)
+    rc, out, _ = run("e", fetch + fake + "own_index() { return 1; }\nunpack_packages && echo unpacked || echo none\nsleep 0.5\n"
+                     "ps -axww -o args= | grep -c '^curl .*%s-b' || true" % mark)
+    check("a package's file that can't be had ends the others", rc == 0 and out.splitlines()[-2:] == ["none", "0"], out)
+
+
+def windows(base, work, exe):
+    script = text_of("install.ps1")
+    m = re.search(r"(?ms)^function Start-Download.*?^# A release file on its way", script)
+    put = re.search(r"(?ms)^function Put-Packages.*?^\}", script)
+    head = "$ErrorActionPreference = 'Stop'\nfunction Die([string]$m) { Write-Host \"error: $m\"; exit 1 }\n" + (m[0] if m else "") + "\n"
+
+    def run(name, body):
+        path = os.path.join(work, name + ".ps1")
+        with open(path, "w", encoding="utf-8-sig") as f:
+            f.write(head + body)
+        p = subprocess.run([exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           encoding="utf-8", errors="replace", timeout=180)
+        return p.returncode, p.stdout
+    at = lambda n: os.path.join(work, n)  # noqa: E731
+    Files.breaks = {"once": 1}
+    rc, out = run("a", "$r = Wait-Download (Start-Download '%s/once' '%s') 'it'; Write-Host \"got $r\"" % (base, at("once")))
+    check("a download that broke off is fetched again", rc == 0 and "got True" in out and whole(work, "once"), out)
+    rc, out = run("b", "$r = Wait-Download (Start-Download '%s/missing-1' '%s') 'it'; Write-Host \"got $r\"" % (base, at("missing-1")))
+    check("a file that isn't there is left out", rc == 0 and "got False" in out, out)
+    # Five minutes are over, as on a slow line, and one download breaks off.
+    late = "$Began = [Diagnostics.Stopwatch]::StartNew()\n$Began | Add-Member -MemberType NoteProperty -Name Elapsed -Value ([TimeSpan]::FromSeconds(400)) -Force\n"
+    Files.breaks = {"late": 1}
+    rc, out = run("c", late + "$r = Wait-Download (Start-Download '%s/late' '%s') 'it'; Write-Host \"got $r\"" % (base, at("late")))
+    check("a download that begins late has its own time", rc == 0 and "got True" in out and whole(work, "late"), out)
+
+    # New packages while a program of the environment runs that has the old ones open.
+    share, new = os.path.join(work, "share"), os.path.join(work, "new")
+    lib = os.path.join(share, "venv", "Lib", "site-packages")
+    for folder, version in ((lib, "1"), (new, "2")):
+        os.makedirs(os.path.join(folder, "pack"))
+        os.makedirs(os.path.join(folder, "pack-%s.dist-info" % version))
+        for f in ("pack/__init__.py", "pack-%s.dist-info/METADATA" % version):
+            with open(os.path.join(folder, *f.split("/")), "w") as g:
+                g.write("version = %s\n" % version)
+        shutil.copy(os.path.join(sys.base_prefix, "DLLs", "_ctypes.pyd"), os.path.join(folder, "pack", "part.pyd"))
+        with open(os.path.join(folder, "pack", "part.pyd"), "ab") as g:
+            g.write(version.encode())
+    holder = subprocess.Popen([sys.executable, "-c", "import ctypes, sys; ctypes.WinDLL(sys.argv[1]); print('open', flush=True); sys.stdin.read()",
+                               os.path.join(lib, "pack", "part.pyd")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        holder.stdout.readline()
+        rc, out = run("d", "$Share = '%s'\n%s\nPut-Packages '%s' '%s'\nWrite-Host 'put'" % (share, put[0] if put else "", new, lib))
+        with open(os.path.join(lib, "pack", "__init__.py")) as f, open(os.path.join(lib, "pack", "part.pyd"), "rb") as g:
+            now = f.read(), g.read()[-1:]
+        check("packages in use are replaced", rc == 0 and "put" in out and now == ("version = 2\n", b"2") and sorted(os.listdir(lib)) == ["pack", "pack-2.dist-info"],
+              (rc, out, now, os.listdir(lib)))
+    finally:
+        holder.stdin.close()
+        holder.wait()
+
+
+def half_an_environment(work):
+    # An installation that broke off while the packages were exchanged: the next one must not take what is left for the check.
+    folder = os.path.join(work, "half")
+    os.makedirs(os.path.join(folder, "cryptography"))
+    for name, text in (("__init__.py", "__version__ = '99.0'\n"), ("x509.py", "import part_of_cffi\n")):
+        with open(os.path.join(folder, "cryptography", name), "w") as f:
+            f.write(text)
+
+    def usable(code):
+        return subprocess.run([sys.executable, "-S", "-B", "-c", code], env=dict(os.environ, PYTHONPATH=folder), cwd=work, stderr=subprocess.DEVNULL).returncode == 0
+    for name in ("install.sh", "install.ps1"):
+        code = re.search(r"""(["'])([^"'\n]*\bimport cryptography, sys; sys\.exit\(.*? < 42\))\1""", text_of(name))
+        code = code[2] if code else "import nothing_found"
+        half = usable(code)
+        with open(os.path.join(folder, "part_of_cffi.py"), "w"):
+            pass
+        whole_one = usable(code)
+        os.unlink(os.path.join(folder, "part_of_cffi.py"))
+        check("%s: an environment with half of its packages isn't used for the check, a whole one is" % name, whole_one and not half, (code, whole_one, half))
+
+
+def main():
+    with tempfile.TemporaryDirectory() as work:
+        half_an_environment(work)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Files)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % server.server_port
+    if not WINDOWS:
+        with tempfile.TemporaryDirectory() as work:
+            shell(base, work)
+    for exe in ("powershell", "pwsh") if WINDOWS else ():
+        if shutil.which(exe):
+            print("---- " + exe)
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+                windows(base, work, exe)
+    print("%d failed" % len(failed))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

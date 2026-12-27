@@ -42,7 +42,7 @@ class Files(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(WHOLE)))
         self.end_headers()
-        if name.startswith("never"):
+        if name.startswith("never") or name.startswith("still") and Files.asked.count(name) == 1:
             time.sleep(60)
         cut = Files.breaks.get(name, 0)
         if cut:
@@ -71,7 +71,7 @@ def whole(folder, name):
 
 
 def shell(base, work):
-    script = text_of("install.sh")
+    script = text_of("install.sh").replace("--speed-time 30", "--speed-time 3")
 
     def part(start, end):
         m = re.search(r"(?ms)^%s.*?^%s" % (start, end), script)
@@ -103,6 +103,23 @@ def shell(base, work):
     check("one that broke off before others that arrived is noticed", rc == 0 and all(whole(there, n) for n in ("one", "middle", "last")), out)
     rc, out, there = run("f", "get_if_there reset-1 missing-1 fine\nget reset-2")
     check("a connection that ends before any answer is made again", rc == 0 and all(whole(there, n) for n in ("reset-1", "reset-2", "fine")), out)
+    began = time.monotonic()
+    rc, out, there = run("h", "get_if_there still-1 fine\nget still-2")
+    check("a connection on which nothing comes any more is made again", rc == 0 and time.monotonic() - began < 45
+          and all(whole(there, n) for n in ("still-1", "still-2", "fine")), (time.monotonic() - began, out))
+    # The client's environment is there and right for the check, only older, and there is neither uv nor python3: it goes on with that one.
+    own = os.path.join(work, "own", "venv", "bin")
+    os.makedirs(own)
+    with open(os.path.join(own, "python"), "w") as f:
+        f.write('#!/bin/sh\ncase "$*" in *get_packages*) exit 1;; esac\n')
+    os.chmod(os.path.join(own, "python"), 0o755)
+    bare = os.path.join(work, "bare")
+    os.mkdir(bare)
+    for name in ("bash", "sh", "rm", "mkdir", "cat", "cp", "uname"):
+        os.symlink(shutil.which(name), os.path.join(bare, name))
+    rc, out, there = run("i", "WHAT_FOR='' os=Linux SHARE='%s'\n%s%s%sget_python" % (
+        os.path.dirname(os.path.dirname(own)), part(r"need_python\(\)", r"\}"), part(r"find_python\(\)", r"\}"), part(r"get_python\(\)", r"\}")), PATH=bare)
+    check("without uv and python3 the older environment does for the check", rc == 0 and open(os.path.join(there, "how")).read() == "old\n", (rc, out))
     # The signature has no connection of its own: made while the program comes over a slow line, that one is refused.
     check("the signature comes with the other small files", re.search(r"(?m)^begin files get_if_there .*\brelease\.sigstore\.json\b", script)
           and "get_signature" not in script)
@@ -124,11 +141,11 @@ def shell(base, work):
     fake = "py=lists\nlists() { printf '%%s\\n' '%s/missing-2' '%s/%s-b'; }\n" % (base, base, mark)
     rc, out, _ = run("e", fetch + fake + "own_index() { return 1; }\nunpack_packages && echo unpacked || echo none\nsleep 0.5\n"
                      "ps -axww -o args= | grep -c '^curl .*%s-b' || true" % mark)
-    check("a package's file that can't be had ends the others", rc == 0 and out.splitlines()[-2:] == ["none", "0"], out)
+    check("a package's file that can't be had ends the others", rc == 0 and [line for line in out.splitlines() if line in ("unpacked", "none") or line.isdigit()] == ["none", "0"], out)   # bash may say "Terminated" in between
 
 
 def windows(base, work, exe):
-    script = text_of("install.ps1")
+    script = text_of("install.ps1").replace("$Quiet = 30 ", "$Quiet = 3 ")
     m = re.search(r"(?ms)^function Start-Download.*?^# A release file on its way", script)
     put = re.search(r"(?ms)^function Put-Packages.*?^\}", script)
     head = "$ErrorActionPreference = 'Stop'\nfunction Die([string]$m) { Write-Host \"error: $m\"; exit 1 }\n" + (m[0] if m else "") + "\n"
@@ -151,6 +168,18 @@ def windows(base, work, exe):
     Files.breaks = {"late": 1}
     rc, out = run("c", late + "$r = Wait-Download (Start-Download '%s/late' '%s') 'it'; Write-Host \"got $r\"" % (base, at("late")))
     check("a download that begins late has its own time", rc == 0 and "got True" in out and whole(work, "late"), out)
+
+    began = time.monotonic()
+    rc, out = run("s", "$r = Wait-Download (Start-Download '%s/still-%s' '%s') 'it'; Write-Host \"got $r\"" % (base, exe, at("still")))
+    check("a download on which nothing comes any more is made again", rc == 0 and "got True" in out and whole(work, "still") and time.monotonic() - began < 45, out)
+
+    # The installer waits for the program twice: it comes once.
+    for name, times in (("twice", 1), ("late-twice", 2)):
+        Files.breaks = {"late-twice": 1}
+        del Files.asked[:]
+        rc, out = run("w", "$d = Start-Download '%s/%s' '%s'; $a = Wait-Download $d 'it'; $b = Wait-Download $d 'it'; Write-Host \"got $a $b\"" % (base, name, at(name)))
+        check("waited for twice, a file is fetched once" + (", also after a new try" if times == 2 else ""),
+              rc == 0 and "got True True" in out and whole(work, name) and len(Files.asked) == times, (Files.asked, out))
 
     # New packages while a program of the environment runs that has the old ones open.
     share, new = os.path.join(work, "share"), os.path.join(work, "new")

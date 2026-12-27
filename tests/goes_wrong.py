@@ -82,7 +82,8 @@ builtins.open = look2"""
     session = {"CODEX_THREAD_ID": "0a1b2c3d-1111-2222-3333-444455556666"}
     for args in (("read",), ("--as", "moss", "whoami")):
         rc, out = patched(net, "a", shut, *args, **session)
-        check("%s in a sandbox says that it is in one, and what to do" % args[-1], rc == 1 and "sandbox" in out and "mail tools" in out, out)
+        check("%s in a sandbox says that it is in one, and what to do" % args[-1], rc == 1 and "sandbox" in out and "mail tools" in out
+              and "outside the sandbox" not in out and "asks its user" not in out, out)
     rc, out = patched(net, "a", shut, "check", **session)
     check("check in a sandbox blames no other program", rc == 1 and "another program" not in out and "sandbox" in out and " N8" in out, out)
 

@@ -465,8 +465,9 @@ def main():
     told = setup(remove=True)
     check("  setup --remove gives back the very files", {f: load(f) for f in theirs} == {f: t.encode() for f, t in theirs.items()}
           and "exit" not in told and not os.path.exists(im.opencode_paths()[0]) and not os.path.exists(im.pi_paths()[0]), told)
+    check("  which `check` doesn't call a fault", im.taken_out())
     setup()
-    check("  and setup puts it in again", now == {f: load(f) for f in theirs}, load(gemini))
+    check("  and setup puts it in again", now == {f: load(f) for f in theirs} and not im.taken_out(), load(gemini))
     setup(remove=True)
     write(tools, '{"mcpServers": {"currents": {"command": "/their/own"}}}')
     write(gemini, REFUSED["comments"])

@@ -3668,7 +3668,8 @@ mod tests {
             let who = a.verify(&crate::node::tests::token(&alice, "alice", &a)).unwrap();
             let letters = std::thread::spawn(move || {
                 let mut took = Vec::new();
-                while !end.load(Relaxed) {
+                // A node takes 120 letters an hour from one sender.
+                while !end.load(Relaxed) && took.len() < 120 {
                     let t = std::time::Instant::now();
                     letters.post(&who, &serde_json::json!({ "to": "bert", "mode": "private", "text": format!("letter {}", took.len()) })).unwrap();
                     took.push(t.elapsed());

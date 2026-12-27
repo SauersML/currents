@@ -1130,6 +1130,7 @@ mod tests {
         for (from, to) in [(&ops, &pod), (&pod, &ops), (&mac, &ops)] {
             for r in from.kem_records(None) { to.store.put_identity_kem(&r, false).unwrap(); }
         }
+        for c in pod.store.certs_at(None, i64::MAX).unwrap() { let _ = ops.take_cert(&c); }
         mac.new_current(&bob, "town", &["dana".into()], "", true).unwrap();
         // The post goes out without ops, whose key isn't here at that time.
         mac.opts.envelope_v2_only = true;
@@ -1147,6 +1148,7 @@ mod tests {
             hand_on(by, &ops);
         };
         grant(&pod, &dana);
+        assert!(count(&ops, "text LIKE 'key grant%'") > 0, "her grant is there");
         assert_eq!(reads(&ops), None, "opened by a grant of somebody who only reads it");
         grant(&mac, &bob);
         assert_eq!(reads(&ops).as_deref(), Some("hello"));

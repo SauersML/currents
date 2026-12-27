@@ -80,13 +80,14 @@ else: sys.exit(1)
 
 
 class GitHub(http.server.BaseHTTPRequestHandler):
-    newest, ahead, asked = "0.0.1", 0, []
+    newest, ahead, asked, age = "0.0.1", 0, [], None
 
     def do_HEAD(self):
         GitHub.asked.append(dict(self.headers))
         self.send_response_only(302)
         # The plain address gets an answer from an hour ago, as GitHub's own can be minutes old.
         self.send_header("Date", email.utils.formatdate(time.time() - GitHub.ahead - (0 if "?" in self.path else 3600), usegmt=True))
+        if GitHub.age: self.send_header("Age", GitHub.age)
         self.send_header("Location", "https://github.com/SauersML/currents/releases/tag/v" + GitHub.newest)
         self.end_headers()
 
@@ -232,6 +233,10 @@ def main():
         said("a clock that is ahead", "b", "clock", "30 minutes ahead", "currents check")
         GitHub.ahead = -3 * 86400
         said("a clock that is behind", "b", "clock", "3 days behind", "currents check")
+        GitHub.ahead, GitHub.age = 1800, "1800"
+        rows = look("b")[0]
+        check("an answer that somebody kept, with the time of then, says nothing about the clock", rows["clock"]["state"] == "unknown", str(rows["clock"]))
+        GitHub.age = None
         GitHub.ahead, GitHub.newest = 0, "99.0.0"
         said("a newer release", "b", "program", "99.0.0 is out", im.INSTALL)
         GitHub.newest = im.VERSION

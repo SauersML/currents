@@ -26,6 +26,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use currents_core::cert::{self, valid_name, valid_namespace_entry};
 use currents_core::keys::{fmt_key, parse_key};
@@ -1229,9 +1230,10 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
         st.query_map([inviter], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))
             .map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
     };
-    static FAILED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    // Those whose agents are here, by current.
+    let mut ready: Vec<(String, Vec<Join>)> = Vec::new();
     for (nonce, names, current, from) in rows {
-        if FAILED.lock().unwrap().as_ref().is_some_and(|f| f.contains(&nonce)) { continue; }
+        if node.join_retry.lock().unwrap().get(&nonce).is_some_and(|(next, _)| *next > Instant::now()) { continue; }
         if crate::people::only_list(node, &current).is_ok_and(|l| l.is_some()) {
             // In it since the join (`people::joined`).
             let _ = joined_seen(node, &from, &nonce);
@@ -1243,40 +1245,75 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
         let Some(who) = currents_core::members::named(&agents, &from)
             .map(|a| crate::node::Caller { key: fmt_key(&a.key), name: a.name.clone(), sub: a.sub.clone(), exp_ms: i64::MAX })
             .find(|w| node.local_key(w).is_some()) else { continue };
-        match node.current_add(&who, &current, &names) {
-            Ok(note) => {
-                let _ = joined_seen(node, &from, &nonce);
-                tracing::info!("added {} to {current} for {from}, who invited them{note}", names.join(", "));
-            }
-            // A joined agent's ML-KEM key arrives with a later sync than its certificate: try again on the next pass
-            // (the add event is the first post and is refused whole, so nothing is posted twice).
-            Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) => {
-                tracing::debug!("adding {} to {current} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
-            }
-            // The inviter's letters for this hour are used up, as when hundreds join at once: on a later pass.
-            Err(e) if e.status == 429 => {
-                tracing::debug!("adding {} to {current} for {from}: later ({})", names.join(", "), e.message);
-                return;
-            }
-            // No room: whoever invited them has to know, or the current stays closed to them without a word.
-            Err(e) if node.current_state(&current).ok().flatten()
-                .is_some_and(|s| currents_core::current::fits(&s, &names).is_err()) => {
-                let text = format!("{} joined with your invite, but isn't in {current}: {}. When there is room: currents current add {current} {}",
-                                   names.join(", "), e.message, names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
-                match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(&current)) {
-                    Ok(row) => {
-                        let _ = joined_seen(node, &from, &nonce);
-                        if let Some(row) = row { let _ = node.events.send(row.id); }
-                    }
-                    Err(e) => tracing::warn!("could not tell {from}: {e:#}"),
-                }
-            }
-            // Once per join: the agent's own client adds them on its next run instead.
-            Err(e) => if FAILED.lock().unwrap().get_or_insert_default().insert(nonce) {
-                tracing::warn!("adding {} to {current} for {from}: {}", names.join(", "), e.message);
-            },
+        let join = Join { nonce, names, from, who };
+        match ready.iter_mut().find(|(c, _)| *c == current) {
+            Some((_, all)) => all.push(join),
+            None => ready.push((current, vec![join])),
         }
     }
+    for (current, joins) in ready {
+        for some in joins.chunks(TOGETHER) {
+            // With one that can't be added none of them is, so then each by itself.
+            if some.len() > 1 && add_joined(node, &current, some).is_ok() { continue }
+            for one in some.chunks(1) {
+                if let Err(e) = add_joined(node, &current, one) { not_added(node, &current, &one[0], e); }
+            }
+        }
+    }
+}
+
+/// So many joins come into a current with one add, one vouch and one round of grants.
+pub(crate) const TOGETHER: usize = 50;
+
+struct Join { nonce: String, names: Vec<String>, from: String, who: crate::node::Caller }
+
+fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError> {
+    let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().cloned()).collect();
+    let note = node.current_add_joined(&joins[0].who, current, &names)?;
+    for j in joins {
+        node.join_retry.lock().unwrap().remove(&j.nonce);
+        let _ = joined_seen(node, &j.from, &j.nonce);
+    }
+    tracing::info!("added {} to {current} for {}, who invited them{note}", names.join(", "), joins[0].from);
+    Ok(())
+}
+
+/// A join whose add was refused: what may pass is tried again, first soon and then once an hour, and what can't is told to
+/// whoever invited, or the current stays closed to them without a word.
+fn not_added(node: &Node, current: &str, join: &Join, e: ApiError) {
+    let Join { nonce, names, from, who } = join;
+    let names = names.join(", ");
+    // A joined agent's ML-KEM key arrives with a later sync than its certificate: try again on the next pass
+    // (the add event is the first post and is refused whole, so nothing is posted twice).
+    if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) {
+        tracing::debug!("adding {names} to {current} for {from}: waiting for an ML-KEM key ({})", e.message);
+        return;
+    }
+    if e.status >= 500 || e.status == 409 || e.status == 429 {
+        let mut all = node.join_retry.lock().unwrap();
+        let (next, wait) = all.entry(nonce.clone()).or_insert((Instant::now(), Duration::from_secs(5)));
+        *next = Instant::now() + *wait;
+        tracing::warn!("adding {names} to {current} for {from}: {}; again in {} s", e.message, wait.as_secs());
+        *wait = (*wait * 4).min(Duration::from_secs(3600));
+        return;
+    }
+    let full = node.current_state(current).ok().flatten().is_some_and(|s| currents_core::current::fits(&s, &join.names).is_err());
+    let text = format!("{names} joined with your invite, but isn't in {current}: {}. {}: currents current add {current} {}", e.message.trim_end_matches('.'),
+                       if full { "When there is room" } else { "Once that is mended" },
+                       join.names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
+    match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(current)) {
+        Ok(row) => {
+            let _ = joined_seen(node, from, nonce);
+            if let Some(row) = row { let _ = node.events.send(row.id); }
+        }
+        Err(e) => tracing::warn!("could not tell {from}: {e:#}"),
+    }
+}
+
+/// Every join whose add failed is tried at the next pass.
+#[cfg(test)]
+pub(crate) fn try_again_now(node: &Node) {
+    node.join_retry.lock().unwrap().clear();
 }
 
 /// POST /api/invites/joined {nonce}: this agent has seen (and done the add to the current for) that join.

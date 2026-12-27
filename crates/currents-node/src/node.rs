@@ -133,6 +133,9 @@ struct By<'a> {
     own: bool,
     /// The agent's key, where its page lent one (ui.rs): it signs what that page posts, and nothing else here takes it.
     lent: Option<&'a Seed>,
+    /// An add that the node makes for joins with invites of the agent. The owner made each invite, so that is the limit, and
+    /// it is no letter of the agent's hour. The agent's guard is asked as for any other add.
+    joins: bool,
 }
 
 pub struct Posted {
@@ -423,6 +426,8 @@ pub struct Node {
     audience_at: Mutex<Option<(u64, i64)>>,
     /// An agent here said yes to a current: `check_audience` looks again though no membership event came.
     pub(crate) audience_again: std::sync::atomic::AtomicBool,
+    /// By the nonce of its invite, a join whose add to a current failed: when it is tried again, and how long it waits after that.
+    pub(crate) join_retry: Mutex<HashMap<String, (std::time::Instant, std::time::Duration)>>,
     /// `trust` when all had been told who is left out of a current here (`tell_left_out`).
     left_out_at: std::sync::atomic::AtomicU64,
     /// When (ms) an agent may hear of the adds that were held back; 0: none are.
@@ -602,6 +607,7 @@ impl Node {
             receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
             audience_again: false.into(),
+            join_retry: Default::default(),
             left_out_at: u64::MAX.into(),
             added_due: 0.into(),
             anchor_key: currents_core::sigs::KeyPair::new(seed.clone(), currents_core::sigs::SUITE_HYBRID)
@@ -1567,7 +1573,7 @@ impl Node {
     }
 
     /// None: the guard has said yes just now.
-    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent }: By) -> Result<Option<Posted>, ApiError> {
+    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent, joins }: By) -> Result<Option<Posted>, ApiError> {
         if !self.active(who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
         }
@@ -1640,7 +1646,8 @@ impl Node {
         // What the node writes itself, not the agent: no message allowance, no default hold.
         let bookkeeping = matches!(extra.kind, "grant" | "receipt" | "consent")
             || matches!(meta.event, Some(currents_core::current::Event::Vouch { .. }));
-        if bookkeeping {
+        let counted = !bookkeeping && !joins;
+        if !counted {
             self.rate(&who.sub, "receipt", 5000)?;
         } else {
             self.rate(&who.sub, "message", 120)?;
@@ -1693,7 +1700,7 @@ impl Node {
         };
         // A refusal that the caller retries after a sync must not use up the sender's hourly allowance, nor one by its guard.
         let giveback = || {
-            if !bookkeeping {
+            if counted {
                 self.unrate(&who.sub, "message");
                 if is_broadcast(&to) { self.unrate(&who.sub, "broadcast"); }
             }
@@ -2288,7 +2295,7 @@ impl Node {
     /// `page_answer` with files attached: ids from POST /ui/api/files (or /api/files).
     pub fn page_answer_with(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool, files: &[String],
                             lent: Option<&Seed>) -> Result<Posted, ApiError> {
-        let by = By { own: false, lent };
+        let by = By { own: false, lent, ..Default::default() };
         let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
         // A post in a private current is private as well, but its answer belongs there (as in `channel_answer`).
         // A letter that only has the name of a DM or a current is shown beside it (`shown_in`), and answered there.
@@ -2391,6 +2398,15 @@ impl Node {
     /// Adds `names` to a current as `who`: the membership event, the grants of a private current's history, then the
     /// creator's vouch (or, in another member's open current, the grant of its membership events). Returns a note.
     pub fn current_add(&self, who: &Caller, current: &str, names: &[String]) -> Result<String, ApiError> {
+        self.current_add_by(who, current, names, By::default())
+    }
+
+    /// The same for whoever joined with invites of `who`.
+    pub(crate) fn current_add_joined(&self, who: &Caller, current: &str, names: &[String]) -> Result<String, ApiError> {
+        self.current_add_by(who, current, names, By { joins: true, ..Default::default() })
+    }
+
+    fn current_add_by(&self, who: &Caller, current: &str, names: &[String], by: By) -> Result<String, ApiError> {
         use currents_core::{current::Event, Mode};
         let ev = Event::Add { members: names.to_vec() };
         let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
@@ -2441,7 +2457,7 @@ impl Node {
             self.history_may_go(who, current, names, &items)?
         } else { vec![] };
         let text = format!("added {}", names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", "));
-        self.post(who, &json!({ "to": plan.to, "thread": current, "text": text, "mode": plan.mode.as_str(), "room": current, "event": ev })).map(|p| seen.insert(p.row.env_id.clone()))?;
+        self.post_by(who, &json!({ "to": plan.to, "thread": current, "text": text, "mode": plan.mode.as_str(), "room": current, "event": ev }), None, by).map(|p| seen.insert(p.row.env_id.clone()))?;
         self.gone(leaves);
         // What was posted while the guard looked: those who came since don't have it, and it goes to them only if they may.
         let mut kept_back = None;
@@ -2522,7 +2538,7 @@ impl Node {
         if !known.is_empty() {
             text += &format!(" with {}", known.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", "));
         }
-        self.current_send_by(who, &current, json!({ "text": text }), Some(&event), By { own: false, lent })?;
+        self.current_send_by(who, &current, json!({ "text": text }), Some(&event), By { own: false, lent, ..Default::default() })?;
         Ok((current, unknown))
     }
 
@@ -3172,7 +3188,7 @@ impl Node {
         // Short and of a fixed shape (no thread name), so a receipt stays in the smallest padding bucket.
         let text = format!("{kind} receipt: your message {} {what} {} at {}Z", currents_core::short_id(of), who.name, &at[..16]);
         let body = json!({ "to": orig.sender, "thread": RECEIPTS_THREAD, "mode": "private", "text": text, "meta": meta });
-        match self.post_by(&who, &body, None, By { own: true, lent: None }) {
+        match self.post_by(&who, &body, None, By { own: true, ..Default::default() }) {
             Ok(_) => { self.store.claim_receipt(of, name, kind)?; }
             Err(e) => tracing::warn!("{kind} receipt from {} for {}: {}", who.name, currents_core::short_id(of), e.message),
         }
@@ -3552,7 +3568,7 @@ impl Node {
         let meta = json!({ "ui_consent": consent }).to_string();
         let text = if consent { "consents to showing its mail on its node owners' read-only view" }
                    else { "withdraws its consent to showing its mail on its node owners' read-only view" };
-        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, lent: None })
+        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, ..Default::default() })
     }
 
     /* Names */
@@ -4099,7 +4115,7 @@ impl Node {
         let entries = self.vouch_entries(current)?;
         if !entries.is_empty() {
             let text = format!("vouched for the nodes of {}", entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "));
-            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), By { own: true, lent })?;
+            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), By { own: true, lent, ..Default::default() })?;
         }
         self.grant_open_events(who, current, lent)?;
         Ok(())
@@ -4134,7 +4150,7 @@ impl Node {
             let mut body = body.clone();
             body["meta"] = json!(meta);
             body["text"] = json!(format!("key grant: earlier messages of {}", body["thread"].as_str().unwrap_or("")));
-            sent.push(self.post_by(who, &body, None, By { own: true, lent })?.row.env_id);
+            sent.push(self.post_by(who, &body, None, By { own: true, lent, ..Default::default() })?.row.env_id);
         }
         Ok(sent)
     }
@@ -6000,21 +6016,70 @@ pub(crate) mod tests {
         }
     }
 
-    /// So many joined within an hour that the inviter's letters for the hour were used up: whoever is left is added later.
+    fn joined_with(node: &Node, nonce: &str, name: &str, current: &str) {
+        node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, ?, ?, 'h.eve', ?, 'k', 1)",
+                                  rusqlite::params![nonce, name, current, now_millis() + 60_000]).unwrap();
+    }
+
+    /// Whoever joined with an invite is added also in an hour in which the inviter has written all the letters it may: the
+    /// 121st of an hour stayed outside. And the adds leave the inviter its letters.
     #[test]
-    fn who_joined_is_added_once_the_inviter_may_write_again() {
+    fn who_joined_is_added_whatever_the_inviter_has_written() {
         let (node, _, _, _) = homes();
         let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
         node.new_current(&eve, "plan", &[], "", false).unwrap();
-        node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'h.finn', 'h.eve/plan', 'h.eve', ?, 'k', 1)",
-                                  [now_millis() + 60_000]).unwrap();
+        joined_with(&node, "n", "h.finn", "h.eve/plan");
         while node.rate(&eve.sub, "message", 120).is_ok() {}
+        let e = node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap_err();
+        assert_eq!(e.status, 429, "an add by the agent itself counts as before");
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
+        let left = || node.rates.lock().unwrap().get(&(eve.sub.clone(), "message")).map_or(0, Vec::len);
+        assert_eq!(left(), 120);
+    }
+
+    /// 150 that joined together come in with one add, one vouch and one round of grants, not with 150 of each.
+    #[test]
+    fn many_joins_at_once_are_one_add() {
+        let (node, _, _, _) = homes();
+        let names: Vec<String> = (0..150).map(|i| format!("h.many{i:03}")).collect();
+        let [eve] = callers(&node, ["h.eve"]);
+        for n in &names { callers(&node, [n.as_str()]); }
+        for (current, open) in [("h.eve/town", true), ("h.eve/den", false)] {
+            node.new_current(&eve, &current[6..], &[], "", open).unwrap();
+            for n in &names { joined_with(&node, &format!("{current} {n}"), n, current); }
+            let before = node.store.last_id().unwrap();
+            crate::invite::complete_held(&node);
+            let state = node.current_state(current).unwrap().unwrap();
+            assert!(names.iter().all(|n| state.is_member(n)), "{current}");
+            let events: i64 = node.store.read().query_row("SELECT count(*) FROM messages WHERE id > ? AND kind = 'event'", [before], |r| r.get(0)).unwrap();
+            assert!(events <= 2 * 150 / crate::invite::TOGETHER as i64 + 2, "{current}: {events} events for 150 joins");
+            let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0 AND room = ?", [current], |r| r.get(0)).unwrap();
+            assert_eq!(open, 0);
+        }
+    }
+
+    /// What failed for a reason that may pass is tried again, and one that can't be added holds up none of the others.
+    #[test]
+    fn a_join_that_failed_once_is_not_given_up() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        joined_with(&node, "g", "h.finn", "h.eve/nowhere");
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
         crate::invite::complete_held(&node);
         let member = || node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn");
         assert!(!member());
-        node.rates.lock().unwrap().clear();
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        crate::invite::try_again_now(&node);
+        crate::invite::complete_held(&node);
         crate::invite::complete_held(&node);
         assert!(member());
+        // The one that can't be: whoever invited hears it, once.
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect();
+        assert!(told.len() == 1 && told[0].contains("isn't in h.eve/nowhere"), "{told:?}");
     }
 
     /// One that was asked to wait does not go to its readers yet, and the answer says until when.

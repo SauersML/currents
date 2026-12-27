@@ -753,6 +753,8 @@ def not_held_up(d):
             ("Hebrew and English in turns", both, "asLetter"), ("Arabic", arabic, "asLetter"), ("the same in code", "'```\\n' + " + both + " + '\\n```'", "asLetter"),
             ("the same in bold", "'**' + " + both + " + '**'", "asLetter"), ("the same in a cell", "'| a |\\n|---|\\n| ' + " + both + " + ' |'", "asLetter"),
             ("all of it in turns", "('**a** `b` http://c.example \\u05d0 a \\u05d1\\n| x | y |\\n|--|--|\\n| 1 | \\u05d0 |\\n1. a\\n- b\\n> c\\n\\n').repeat(N / 77)", "asLetter"),
+            ("Chinese characters with blanks", "'\\u6f22 '.repeat(N / 2)", "asLetter"), ("Japanese", "'\\u6f22\\u5b57\\u306e\\u6587\\u7ae0\\u3067\\u3059\\u3002'.repeat(N / 8)", "asLetter"),
+            ("Thai", "'\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27'.repeat(N / 7)", "asLetter"), ("Chinese characters in a cell", "'\\u6f22 '.repeat(N / 2)", "asTable"),
             ("a table file's row", "','.repeat(N)", "asTable"), ("a table file's cell in turns", both, "asTable"), ("a text file's line in turns", both, "sourceView"),
             ("an HTML file's row", "'<table><tr>' + '<td>a</td>'.repeat(N / 10)", "htmlView"), ("an HTML file's paragraph in turns", "'<p>' + " + both, "htmlView"),
             ("an HTML file's bold words in turns", "'<p>' + '\\u05d0a <b>a</b>'.repeat(N / 11)", "htmlView"),
@@ -779,6 +781,8 @@ def not_held_up(d):
                "return Math.min(...z.map(z => z.left)) - q.left < 2 ? 'ltr' : q.right - Math.max(...z.map(z => z.right)) < 2 ? 'rtl' : '?'; }; const out = [p.length > 3, x.textContent === s, copied === s.replace(/\\s+/g, ' ').trim(), "
                "p.map(way).join(' '), x.querySelectorAll('[role=link], a').length, Math.max(...p.map(e => e.textContent.length))]; x.remove(); return out; })()")
     check("long Hebrew is laid out in parts, each in its line's direction, and copied whole", got[:3] == [True, True, True] and re.fullmatch("(rtl ?)+(ltr ?)+", got[3]) and got[4] == 1 and got[5] <= 4000, got)
+    got = d.js("(() => { const s = '\\u6f22\\u5b57\\u306e\\u6587\\u7ae0\\u3067\\u3059\\u3002'.repeat(2000), x = asLetter(s), p = [...x.querySelectorAll('.part')]; return [p.length, x.textContent === s, p.every(e => e.textContent.endsWith('\\u3002'))]; })()")
+    check("long Japanese is laid out in parts, each to the end of a sentence, and whole", got == [4, True, True], got)
     got = d.js("(() => { const s = '\\u05d0a '.repeat(3000), x = htmlView('<table><tr>' + '<td>b</td>'.repeat(99) + '<td>' + s + '</td><td>' + s + '</td></tr></table>'), c = x.querySelectorAll('td'), p = [...c[99].querySelectorAll('.part')]; "
                "return [c.length, c[99].textContent.trim() === (s + ' | ' + s).trim(), Math.max(...p.map(e => e.textContent.length)), x.querySelectorAll('.part .part').length, p.map(e => e.textContent).join('') === c[99].textContent]; })()")
     check("cells over a row's width are laid out in parts, once, and nothing is lost", got == [100, True, got[2], 0, True] and got[2] <= 2000, got)

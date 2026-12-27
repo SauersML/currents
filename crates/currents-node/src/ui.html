@@ -526,15 +526,16 @@ function allLines(text) {
   for (let i = 0; i < text.length - 1; i++) { const c = text.charCodeAt(i); if (c === 10 || c === 13 && text.charCodeAt(i + 1) !== 10) n++; }
   return n;
 }
-// Long text with Hebrew or Arabic in it is laid out in parts: at the end of a line, else of a sentence, else of a word.
+// Long text with Hebrew or Arabic in it, or of a script that needs fonts of its own (Chinese, Thai), is laid out in parts: at the end of a line, else of a sentence, else of a word.
 const TURNS = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u, LETTER = /\p{L}/u;
-const turning = (s, most = LONG) => s.length > most && TURNS.test(s);
+const SLOW = /[\u0590-\u1dff\u2e80-\ud7ff\uf900-\ufaff\ufb1d-\ufdff\ufe70-\ufefc\uff00-\uffef\u{10800}-\u{10fff}\u{1e800}-\u{1efff}\u{20000}-\u{3ffff}]/u;
+const turning = (s, most = LONG) => s.length > most && SLOW.test(s);
 const FLOWS = new Set('p div section h3 h4 ul ol li blockquote pre table thead tbody tfoot tr th td caption dl dt dd hr'.split(' '));
 function cutAt(s, most) {
   const some = s.slice(0, most), line = some.lastIndexOf('\n') + 1;
   if (line) return line;
   let n = 0;
-  for (const m of some.matchAll(/[.!?\u061f\u06d4]\s+/g)) n = m.index + m[0].length;
+  for (const m of some.matchAll(/[.!?\u061f\u06d4]\s+|[\u3002\uff01\uff1f]\s*/g)) n = m.index + m[0].length;
   if (n < most / 2) n = Math.max(n, some.search(/\s\S*$/) + 1);
   if (n) return n;
   n = most; while (n > 1 && n > most - 50 && /[\p{M}\u200d\udc00-\udfff]/u.test(s[n])) n--;

@@ -1425,6 +1425,7 @@ mod tests {
         let another: String = currents_core::keys::Seed::generate().bytes().iter().map(|b| format!("{b:02x}")).collect();
         let r = ui_session(State(state.clone()), h.clone(), Bytes::from(json!({ "post": true, "seed": another }).to_string())).await;
         assert_eq!(r.map_err(|e| e.status).err(), Some(400), "another key than the caller's");
+        h.insert(header::AUTHORIZATION, format!("Bearer {}", crate::node::tests::agent_token(&alice, &me)).parse().unwrap()); // each counts once
         let r = ui_session(State(state.clone()), h, Bytes::from(json!({ "post": true, "seed": hex }).to_string())).await.unwrap();
         let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
         let key = v["key"].as_str().unwrap().to_string();

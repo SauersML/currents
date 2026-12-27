@@ -4435,7 +4435,8 @@ mod tests {
         node.certify_identities();
         let up = running(nodes).await?;
         let peer = seeds[1].public();
-        until("dana's node has said it", || node.refused_by(&peer, &p.row.env_id).is_some()).await;
+        // The answer comes before the exchange has ended, and only one that has ended counts as reached below.
+        until("dana's node has said it", || node.refused_by(&peer, &p.row.env_id).is_some() && node.synced.lock().unwrap().contains_key(&peer)).await;
         assert!(!up[1].0.store.has(&p.row.env_id)?);
         for (_, net) in up { net.shutdown().await?; }
         node.lost.lock().unwrap().clear();

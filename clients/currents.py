@@ -3075,6 +3075,22 @@ def node_config(path):
     return path, cfg, fix(cfg["node_key_file"]), fix(cfg["members_file"])
 
 
+def change_config(path, change):
+    # CHANGE(text) gives the new text of the node's config at PATH, or None to leave it as it is. A person or another command may write
+    # it too: then the change is made again on what is there now, as in change_trust.
+    for _ in range(50):
+        text = read_held(path)
+        new = change(text)
+        if new is None:
+            return False
+        try:
+            write_private(path, new, still=lambda: read_held(path) == text)
+            return True
+        except Changed:
+            time.sleep(0.1)
+    raise Fail("the node's config %s keeps changing, so it was left as it is; try again" % path)
+
+
 def own_node():
     # This computer's own node, wherever its API listens, unless CURRENTS_URL names one.
     if env_var("URL") is None and os.path.exists(default_config()):
@@ -3506,22 +3522,30 @@ def left_alone(config):
 def change_network(config, inv, a):
     # The unused network of this computer (left_alone) makes room: the node goes on with the same key and address, with a trust file and a
     # store of their own for the network of INV. What was there stays beside them.
-    with open(config, encoding="utf-8") as f:
-        was = f.read()
-    folder, cfg = os.path.dirname(config), json.loads(was)
-    old = node_config(config)[3]
+    folder, old = os.path.dirname(config), node_config(config)[3]
     node = json.loads(read_held(old))["nodes"][0]
     n = next(n for n in range(2, 1000) if not any(os.path.lexists(os.path.join(folder, w % n)) for w in ("members-%d.json", "data-%d")))
     trust = {"v": 1, "network": inv["network"], "seq": 1, "members": [], "relays": [r for r in inv["relay"] if r != "n0"],
              "nodes": [dict(node, name=inv["names"][0], names=inv["names"])]}
-    cfg.update(data_dir="data-%d" % n, members_file="members-%d.json" % n, relay=["n0"] if "n0" in inv["relay"] else [])
-    write_private(os.path.join(folder, cfg["members_file"]), json.dumps(trust, indent=1), create=True)
-    write_private(config, json.dumps(cfg, indent=1))
+    new, texts = dict(data_dir="data-%d" % n, members_file="members-%d.json" % n, relay=["n0"] if "n0" in inv["relay"] else []), []
+    write_private(os.path.join(folder, new["members_file"]), json.dumps(trust, indent=1), create=True)
+
+    def switch(text):
+        texts[:] = text, json.dumps(dict(json.loads(text), **new), indent=1)
+        return texts[1]
+
+    def back(text):
+        was, wrote = texts
+        if text == wrote:
+            return was
+        kept = {k: v for k, v in json.loads(was).items() if k in new}  # somebody changed something else since: that stays
+        return json.dumps(dict({k: v for k, v in json.loads(text).items() if k not in new}, **kept), indent=1)
+    change_config(config, switch)
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             cmd_restart(argparse.Namespace(config=config, bin=a.bin))
     except BaseException:  # Ctrl-C, too: the old network is whole again
-        write_private(config, was)
+        change_config(config, back)
         raise
     finally:
         _node_info.clear()  # it said the old network, and what is signed next is for the new one
@@ -3952,17 +3976,21 @@ def note_proxy(config):
     found = system_proxy()
     if not found or not has_config(config):
         return False
-    cfg, note = node_config(config)[1], os.path.join(os.path.dirname(config), "system-proxy")
+    note = os.path.join(os.path.dirname(config), "system-proxy")
+    node_config(config)  # says so if it is damaged
     try:
         with open(note, encoding="utf-8") as f:
             ours = f.read()
     except OSError:
         ours = None
-    if "proxy" in cfg and cfg["proxy"] in (found, None) or cfg.get("proxy", ours) != ours:
-        return False
-    write_private(note, found)
-    write_private(config, json.dumps(dict(cfg, proxy=found), indent=1))
-    return True
+
+    def add(text):
+        cfg = json.loads(text)
+        if "proxy" in cfg and cfg["proxy"] in (found, None) or cfg.get("proxy", ours) != ours:
+            return None
+        write_private(note, found)
+        return json.dumps(dict(cfg, proxy=found), indent=1)
+    return change_config(config, add)
 
 
 def windows_setting(name):

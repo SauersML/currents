@@ -2412,6 +2412,57 @@ def trust_file_changed_meanwhile():
     print("ok: a join that comes while the client changes the trust file is not lost")
 
 
+def config_changed_meanwhile():
+    """Somebody changes the node's config while the client is about to replace it: their change stays, beside the client's."""
+    from types import SimpleNamespace
+
+    def fresh(d):
+        im = load()
+        im.DIR, folder = d, os.path.join(d, "node")
+        config = os.path.join(folder, "config.json")
+        im.write_private(config, json.dumps({"node_key_file": "node.seed", "members_file": "members.json", "data_dir": "data", "relay": ["n0"]}))
+        im.write_private(os.path.join(folder, "members.json"), json.dumps({"nodes": [{"key": "me", "names": ["moss"]}]}))
+        left = [1]
+
+        def fsync(fd):
+            os.fsync(fd)
+            if left[0]:
+                left[0] = 0
+                with open(config) as f:
+                    cfg = dict(json.load(f), iroh_ip="192.0.2.7")
+                with open(config, "w") as f:
+                    json.dump(cfg, f)
+        im.os = SimpleNamespace(**dict({n: getattr(os, n) for n in dir(os)}, fsync=lambda fd: fsync(fd) if im.armed else os.fsync(fd)))
+        im.identities_here, im.armed = lambda: [], False
+        return im, config, lambda: json.load(open(config))
+    inv = {"network": "new", "names": ["wren"], "relay": []}
+    with tempfile.TemporaryDirectory() as d:
+        im, config, now = fresh(os.path.join(d, "proxy"))
+        im.system_proxy = lambda: "http://proxy.work:3128"
+        real = im.write_private
+        im.write_private = lambda path, *a, **k: (setattr(im, "armed", path == config), real(path, *a, **k))[1]
+        assert im.note_proxy(config) is True
+        assert now()["proxy"] == "http://proxy.work:3128" and now()["iroh_ip"] == "192.0.2.7", now()
+        for fails in (False, True):
+            im, config, now = fresh(os.path.join(d, "network-%s" % fails))
+            real, was = im.write_private, now()
+
+            def restart(a, real=real, im=im, now=now):
+                if fails:
+                    raise im.Fail("it doesn't start")
+            im.cmd_restart = restart
+            im.write_private = lambda path, *a, im=im, config=config, real=real, **k: (setattr(im, "armed", path == config), real(path, *a, **k))[1]
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    im.change_network(config, inv, types.SimpleNamespace(bin=None))
+                    assert not fails
+                except im.Fail as e:
+                    assert fails, e
+            right = was if fails else dict(was, data_dir="data-2", members_file="members-2.json", relay=[])
+            assert now() == dict(right, iroh_ip="192.0.2.7"), (fails, now())
+    print("ok: what somebody writes into the config while the client changes it stays")
+
+
 def held_by_windows(im, path):
     # The file held for real, by a handle that shares it with nobody.
     import ctypes
@@ -4991,6 +5042,7 @@ if __name__ == "__main__":
     files_held()
     trust_file_held()
     trust_file_changed_meanwhile()
+    config_changed_meanwhile()
     networks()
     guard()
     cursor_lock_windows()

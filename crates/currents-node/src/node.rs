@@ -2981,8 +2981,29 @@ impl Node {
         (homes, sends)
     }
 
+    /// Of a post's readers, `names`: who came into its private current only after it and got its key then. It was not sent to
+    /// them, so nobody waits for their receipt.
+    fn added_after(&self, r: &Row, names: &[String], agents: &[Agent]) -> HashSet<String> {
+        if names.is_empty() { return HashSet::new() }
+        // `wrapped_to` of a row has the keys of those who were let in later, too.
+        let keys = match self.store.audience_of(&r.env_id) {
+            Ok(keys) => keys,
+            Err(e) => { tracing::warn!("audience of {}: {e:#}", currents_core::short_id(&r.env_id)); return HashSet::new() }
+        };
+        let sent_to = names_with_keys(&self.reader_agents(agents), &keys);
+        let others: Vec<&String> = names.iter().filter(|n| !sent_to.contains(n)).collect();
+        let Some(current) = crate::reactions::posted_in(r).filter(|_| !others.is_empty()) else { return HashSet::new() };
+        // A member of then whose key is a new one now is in `others`, too: the events tell the two apart.
+        match self.current_states(&current, &[&r.ts]) {
+            Ok(Some((now, then))) if now.private() => others.into_iter().filter(|n| !then[0].is_member(n)).cloned().collect(),
+            Ok(_) => HashSet::new(),
+            Err(e) => { tracing::warn!("members at {}: {e:#}", currents_core::short_id(&r.env_id)); HashSet::new() }
+        }
+    }
+
     /// The receipts of a message for its sender: one entry per reader (name, host, delivered, read), readers with
-    /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it).
+    /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it, "added_later" for a
+    /// member who came after it).
     pub fn receipts_json(&self, r: &Row) -> Value {
         let readers = self.receipt_readers(r);
         let got = self.store.receipts_for(&r.env_id).unwrap_or_default();
@@ -2992,10 +3013,12 @@ impl Node {
         let missing: Vec<&String> = readers.iter().filter(|n| !got.iter().any(|g| g.0 == **n)).collect();
         if !missing.is_empty() {
             let (agents, firsts) = (self.agents(), self.store.receipt_nodes_first().unwrap_or_default());
+            let later = self.added_after(r, &readers, &agents);
             out.extend(missing.into_iter().map(|n| {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, r, n);
                 let left = crate::people::carry::is_left(self, r, &homes.iter().cloned().collect());
                 let mut one = json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left });
+                if later.contains(n) { one["added_later"] = json!(true); }
                 if let Some(names) = self.not_let_in(&r.sender, n, &agents) { one["not_let_in"] = json!(names); }
                 if let Some(why) = self.no_way_to(n, &agents).filter(|_| !left) { one["no_way"] = json!(why); }
                 one
@@ -3024,7 +3047,8 @@ impl Node {
         for env_id in due.iter().cloned() {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             if self.told_turned_away(&env_id) { continue }
-            let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
+            let mut got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
+            got.extend(self.added_after(&row, &self.receipt_readers(&row), &agents));
             let mut off = HashSet::new();
             let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, &n);
@@ -7016,6 +7040,38 @@ pub(crate) mod tests {
         drop(mac);
         let again = Store::open(&path).unwrap();
         assert!(again.receipts_since().unwrap() > 0);
+    }
+
+    /// A post in a private current with full history, and a member added within the ten minutes before the notice: nobody waits
+    /// for a receipt from who wasn't there. Who was there and has not got it is named all the same.
+    #[test]
+    fn who_is_added_after_a_post_is_no_missing_receipt() {
+        use currents_core::current::{Event, History};
+        for there in [false, true] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            mac.receipt_node(&fmt_key(&pod.seed.public()));
+            let members = if there { vec!["dana".to_string()] } else { vec![] };
+            let event = Event::Create { private: true, history: History::Full, topic: String::new(), members };
+            mac.current_send(&bob, "h.bob/plan", json!({ "text": "a current" }), Some(&event)).unwrap();
+            mac.store.conn().execute("DELETE FROM alarms", []).unwrap();
+            let post = mac.current_send(&bob, "h.bob/plan", json!({ "text": "hello" }), None).unwrap().row;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if !there {
+                assert!(mac.receipts_json(&post).as_array().unwrap().is_empty());
+                mac.current_op(&bob, &json!({ "op": "add", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+            }
+            let row = mac.store.row_of(&post.env_id).unwrap().unwrap();
+            assert!(row.readers.as_deref().unwrap().contains(",dana,"), "dana can read it");
+            // As if a reader had been there who has a receipt to send: the alarm of the post, due now.
+            mac.store.conn().execute("DELETE FROM alarms", []).unwrap();
+            mac.store.conn().execute("INSERT INTO alarms (env_id, due) VALUES (?, 0)", [&post.env_id]).unwrap();
+            mac.check_alarms();
+            let told: i64 = mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get(0)).unwrap();
+            assert_eq!(told, there as i64, "there from the start: {there}");
+            let shown = mac.receipts_json(&row);
+            assert_eq!((shown[0]["to"].as_str(), shown[0]["added_later"] == json!(true)), (Some("dana"), !there), "{shown}");
+        }
     }
 
     /// A reader's node the sender's node never synced with (one met through a hub or a current's vouch) can deliver no

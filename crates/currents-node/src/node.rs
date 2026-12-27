@@ -1630,7 +1630,7 @@ impl Node {
             Some(Value::String(m)) => m.clone(),
             Some(Value::Null) | None => build_meta(body, &text, &thread, &who.name, |current| {
                 self.current_state(current).ok().flatten().map(|s| s.members.keys().cloned().collect()).unwrap_or_default()
-            }).and_then(|raw| self.with_known_events(raw, &who.name))?,
+            }).and_then(|raw| self.with_means(raw)).and_then(|raw| self.with_known_events(raw, &who.name))?,
             Some(_) => return Err(ApiError::new(400, "meta must be the JSON text of the current's fields")),
         };
         let meta = currents_core::current::Meta::parse(&meta_raw).map_err(|e| ApiError::new(400, format!("{e}")))?;
@@ -1959,6 +1959,29 @@ impl Node {
         let waits = if bookkeeping { vec![] } else { self.waits_for(&row, &agents) };
         let no_way = if bookkeeping { vec![] } else { self.without_way(&row, &agents) };
         Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits, no_way }))
+    }
+
+    /// The fields of an add or a create in a private current, with the key and the computers that it means for each name.
+    /// By this computer's own knowledge, not by a vouch. Of a name that it isn't sure of it says nothing.
+    fn with_means(&self, raw: String) -> Result<String, ApiError> {
+        use currents_core::current::{Event, Meta, MAX_VOUCH_NODES, MEANS};
+        let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
+        let private = match (&meta.current, &meta.event) {
+            (Some(_), Some(Event::Create { private, .. })) => *private,
+            (Some(current), Some(Event::Add { .. })) => self.current_state(current)?.is_some_and(|s| s.private()),
+            _ => false,
+        };
+        if !private { return Ok(raw) }
+        let agents = self.agents();
+        let means: serde_json::Map<String, Value> = meta.event.iter().flat_map(|e| e.added()).filter_map(|name| {
+            let mut its = members::named(&agents, name);
+            let (Some(a), None) = (its.next(), its.next()) else { return None };
+            if !(1..=MAX_VOUCH_NODES).contains(&a.homes.len()) || agents.iter().any(|o| o.key == a.key && !currents_core::addr::same(&o.name, name)) { return None }
+            Some((norm(name), json!(std::iter::once(&a.key).chain(&a.homes).map(fmt_key).collect::<Vec<_>>())))
+        }).collect();
+        if means.is_empty() { return Ok(raw) }
+        meta.ext.insert(MEANS.into(), Value::Object(means));
+        serde_json::to_string(&meta).map_err(|e| ApiError::from(anyhow::Error::from(e)))
     }
 
     /// The fields of a change of a current's members, with what this node knows of it that the dates can't say
@@ -4648,14 +4671,19 @@ impl Node {
     pub fn current_absent(&self, name: &str, id: &str) -> String {
         use currents_core::current::{creator_of, Event, Meta};
         let me = norm(name);
-        let listed = self.store.current_events(id).unwrap_or_default().iter().any(|(_, _, _, raw)| {
-            match Meta::stored(raw).ok().and_then(|m| m.event) {
+        let mut means = false;
+        let listed = self.store.current_events(id).unwrap_or_default().iter().fold(false, |any, (_, _, _, raw)| {
+            let meta = Meta::stored(raw).ok();
+            means |= meta.as_ref().is_some_and(|m| m.means(&me).is_some());
+            any | match meta.and_then(|m| m.event) {
                 Some(Event::Create { members, .. }) | Some(Event::Add { members }) => members.iter().any(|m| norm(m) == me),
                 Some(Event::Vouch { members }) => members.iter().any(|v| norm(&v.name) == me),
                 _ => false,
             }
         });
         let creator = creator_of(id).unwrap_or("its creator");
+        let then = if means { "Then it comes by itself".to_string() }
+            else { format!("Then {creator} adds you once more, so that you get what was written since: currents current add {id} @{name}") };
         let unknown = format!(
             "no current {id} on this host: check the id (currents list shows yours); private currents are invite-only, and if \
              {creator} added you, this host hasn't received it yet: it comes as the nodes sync, or ask {creator} to run: \
@@ -4667,8 +4695,7 @@ impl Node {
             _ if listed && creator_of(id).is_some_and(|c| members::named(&self.agents(), c).next().is_none()
                 && !self.members.read().unwrap().nodes.iter().any(|n| n.covers(c))) => format!(
                 "{name} was added to {id}, but this computer doesn't know that of {creator}, who made it, and takes nothing from there. What helps: \
-                 {creator} invites you (currents invite --name {name}), and you join with that (currents join). Then {creator} adds you \
-                 once more, so that you get what was written since: currents current add {id} @{name}"),
+                 {creator} invites you (currents invite --name {name}), and you join with that (currents join). {then}"),
             _ if listed => format!(
                 "{name} is a member of {id}, but this host hasn't received the current's keys yet; they come when {creator} \
                  next adds someone or vouches (or ask {creator} to run: currents current vouch {id})"),

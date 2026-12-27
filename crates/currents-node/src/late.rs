@@ -1,14 +1,16 @@
 //! Members of a private current whom this computer has no key for: what is said of them, and what they get when the key comes.
 //!
-//! No add says yet which key it means for a name. Who reads it doesn't tell: that is everybody who was in there then. So when a key
-//! comes for the name, nothing is handed over by itself, as it may be somebody else by the same name; the writer is told, and what
-//! helps. Nobody is added here, and nothing is kept of whom to wait for.
+//! The add says whom it means: in its signed part stand, for each name, the key and the computers it was at (`MEANS`). When a key
+//! comes for the name, by a certificate that counts, the trust file or the creator's vouch, and it is that key, with no computer
+//! beside those, this node hands over the letters that its own agents wrote since that add came. Otherwise nothing, as it may be
+//! somebody else by the same name, and the writer is told what helps; so it is with an add by a version before 0.5.10, which doesn't
+//! say it. Nobody is added here, and nothing is kept of whom to wait for.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use currents_core::addr::{norm, same};
-use currents_core::current::{creator_of, current_to, Event, GrantItem, History, Kind, State, VouchEntry};
+use currents_core::current::{creator_of, current_to, Event, GrantItem, History, Kind, Meta, State, VouchEntry};
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::members::Agent;
 use currents_core::{now_ts, ts_from_millis};
@@ -138,10 +140,10 @@ impl Node {
         let steps = self.store.event_steps(current)?;
         let steps: HashMap<&str, &crate::store::Step> = steps.iter().map(|r| (r.0.as_str(), r)).collect();
         Ok(names.iter().filter_map(|n| {
-            let (env, ts, .., received, row) = steps.get(adds.stay.get(n)?.first()?.as_str())?;
+            let (env, ts, _, meta, _, received, row) = steps.get(adds.stay.get(n)?.first()?.as_str())?;
             // The date is its writer's word, so when it came here counts, less what clocks differ.
             let from = ts_from_millis(received - THEIRS_AHEAD_MS).max(ts.clone());
-            Some((n.clone(), Added { env: env.clone(), row: *row, ts: ts.clone(), from, means: None }))
+            Some((n.clone(), Added { env: env.clone(), row: *row, ts: ts.clone(), from, means: Meta::stored(meta).ok().and_then(|m| m.means(n)) }))
         }).collect())
     }
 
@@ -407,7 +409,7 @@ impl Node {
         let list = away.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
         let invites = away.iter().map(|n| format!("currents invite --name {n}")).collect::<Vec<_>>().join(", ");
         format!("{list}: only once their computer and that of {creator}, who made this current, know each other, which can't be seen from here. If \
-                 they don't yet, {creator} invites them ({invites}) and then adds them once more (currents current add {current} @NAME)")
+                 they don't yet, {creator} invites them ({invites}), and then it comes by itself")
     }
 }
 
@@ -500,7 +502,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn a_member_gets_what_was_written_here_since_the_add_once_its_key_comes() {
         let (mac, pod, bob, dana) = two();
         let before = post(&mac, &bob, "before the add");
@@ -568,7 +569,6 @@ mod tests {
 
     /// A member who was taken out writes adds that don't count: they keep nothing from anybody and open nothing.
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn an_add_that_does_not_count_changes_nothing() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -671,7 +671,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn a_vouch_for_a_late_one_names_no_other_with_a_key_that_was_not_meant() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -684,7 +683,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn a_vouch_that_would_drop_a_member_is_not_sent() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -700,7 +698,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn a_letter_that_waits_for_its_time_goes_when_that_has_come() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -717,7 +714,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn who_is_added_again_gets_what_was_written_since_then() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -737,7 +733,6 @@ mod tests {
 
     /// The writer hadn't heard of the add yet, whose date is earlier.
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn a_letter_that_crossed_with_the_add_goes_too() {
         let (mac, pod, bob, dana) = two();
         let before = post(&mac, &bob, "before the add");
@@ -765,7 +760,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn a_removal_by_somebody_who_may_not_changes_nothing() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");
@@ -818,6 +812,44 @@ mod tests {
         assert!(grants(&mac, &p.row.env_id) > 0 && mac.current_view(&bob, PLAN).unwrap()["not_reached"].is_null());
     }
 
+    /// Whoever is in there can write a further add for a name. It says nothing of whom the first one meant.
+    #[test]
+    fn a_further_add_with_another_key_means_nobody() {
+        let (mac, pod, bob, dana) = two();
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        let id = post(&mac, &bob, "for the first one");
+        std::thread::sleep(Duration::from_millis(5));
+        let (first, other) = (seed_at(&pod, "dana.lab").public(), Seed::generate());
+        pod.opts.identities.write().unwrap().retain(|(n, _)| n != "dana.lab");
+        pod.take_revocation(&currents_core::cert::Revocation::sign(&pod.seed, None, "dana.lab", &first, &now_ts())).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        hold(&pod, "dana.lab", &other);
+        pod.certify_identities();
+        assert_eq!(currents_core::members::named(&pod.agents(), "dana.lab").map(|a| a.key).collect::<Vec<_>>(), [other.public()]);
+        pod.current_add(&dana, PLAN, &["dana.lab".into()]).unwrap();
+        hand_on(&pod, &mac);
+        certified(&mac, 1, &pod, "dana.lab", &other);
+        look(&mac);
+        assert_eq!(grants(&mac, &id), 0);
+        assert_eq!(mac.current_view(&bob, PLAN).unwrap()["not_reached"][0]["name"], "dana.lab");
+    }
+
+    /// What an add and a create say of whom they mean, and that an open current's say nothing.
+    #[test]
+    fn an_add_and_a_create_name_key_and_computers() {
+        let (mac, pod, bob, dana) = two();
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        mac.new_current(&bob, "town", &["dana".into()], "", true).unwrap();
+        let of = |n: &Node, current: &str, name: &str| -> Vec<Option<Vec<String>>> {
+            n.store.event_steps(current).unwrap().iter().map(|r| Meta::parse(&r.3).unwrap()).filter(|m| m.event.as_ref().unwrap().added().iter().any(|a| a == name))
+                .map(|m| m.means(name)).collect()
+        };
+        let its = |seed: &Seed| Some(vec![fmt_key(&seed.public()), fmt_key(&pod.me())]);
+        assert_eq!(of(&mac, PLAN, "dana.lab"), [its(&seed_at(&pod, "dana.lab"))]);
+        assert_eq!(of(&mac, PLAN, "dana"), [its(&seed_at(&pod, "dana"))]);
+        assert_eq!(of(&mac, "h.bob/town", "dana"), [None]);
+    }
+
     /// Everybody who was in there then reads the add. One of them, taken out since, whose computer certifies its key for the new
     /// member's name is not who was added.
     #[test]
@@ -847,7 +879,6 @@ mod tests {
 
     /// The date in an add is its writer's word: by somebody who has left, say, and dated before that.
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn an_add_dated_back_opens_nothing_from_before_it_came() {
         let (mac, pod, bob, dana) = two();
         let at = |min: i64| currents_core::ts_from_millis(currents_core::now_millis() - min * 60_000);
@@ -876,7 +907,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "nothing goes by itself yet"]
     fn two_looks_at_once_give_it_once() {
         let (mac, pod, bob, dana) = two();
         dana_adds(&mac, &pod, &dana, "dana.lab");

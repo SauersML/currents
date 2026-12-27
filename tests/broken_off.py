@@ -133,7 +133,7 @@ def main():
             shutil.rmtree(venv, ignore_errors=True)
             code, said = install(script, dist)
             assert code == 0 and whole(), said
-    enough = step > 10
+    enough = step > 8   # 9 on a Mac, 11 on Linux, 15 on Windows: as many as there are packages, and four renames or removals
     print("%s %d steps, and the whole exchange goes through" % ("PASS" if enough and whole() else "FAIL", step - 1))
     failed += not (enough and whole())
     shutil.rmtree(work, ignore_errors=True)

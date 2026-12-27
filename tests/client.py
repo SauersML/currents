@@ -2477,6 +2477,19 @@ def a_large_current_is_announced():
     print("ok: a current that grows large is announced, with the size of a letter")
 
 
+def pages_agree():
+    # Two sentences that a rewrite of one page had brought back, against another page.
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs")
+    page = {}
+    for name in ("harnesses", "invite", "join"):
+        with open(os.path.join(here, name + ".md"), encoding="utf-8") as f:
+            page[name] = " ".join(f.read().split())
+    assert "The node decides which letters wake an agent" in page["harnesses"] and "never in the node" not in page["harnesses"]
+    size = re.search(r"Together that is \d+ to (\d+) MB", page["join"])[1]
+    assert "(up to %s MB, needs Python)" % size in page["invite"], size
+    print("ok: the pages say the same of who decides what wakes, and of the size")
+
+
 def every_code_is_explained():
     # Each code of `currents check` stands in docs/networks.md, once, and each finds the answer it is for in the client's own words.
     im = load()
@@ -4740,6 +4753,7 @@ if __name__ == "__main__":
     one_process_only()
     the_systems_proxy()
     every_code_is_explained()
+    pages_agree()
     a_recovered_key_has_no_predecessor()
     a_large_current_is_announced()
     the_view_can_be_read()

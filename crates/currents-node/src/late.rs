@@ -832,6 +832,35 @@ mod tests {
         assert_eq!((count(&pod, "kind = 'event'"), count(&pod, "thread = 'joined'")), (events, 1));
     }
 
+    /// Where nothing goes without the ML-KEM key, an add that must wait for it is told so before the guard is asked.
+    #[test]
+    fn an_add_asks_the_guard_only_once_the_key_of_the_new_member_is_here() {
+        for v2_only in [true, false] {
+            let (_mac, mut pod, _bob, dana) = two();
+            let old = Seed::generate();
+            pod.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "old".into(), key: fmt_key(&old.public()), names: vec!["a.".into()], addrs: vec![] });
+            pod.take_cert(&currents_core::cert::Cert::issue(&old, None, "a.owl", &Seed::generate().public(), &now_ts())).unwrap();
+            post(&pod, &dana, "before the add");
+            let dir = std::env::temp_dir().join(format!("currents-late-guard-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            crate::private_fs::create_dir(&dir.join("guard")).unwrap();
+            pod.opts.identities_dir = vec![dir.join("identities")];
+            pod.opts.data_dir = Some(dir.join("data"));
+            pod.opts.envelope_v2_only = v2_only;
+            crate::private_fs::write(&dir.join("guard/dana.json"), json!({ "command": ["/bin/sh", "-c", "cat > /dev/null; echo once >> asked"], "cwd": dir }).to_string().as_bytes()).unwrap();
+            assert!(pod.guarded("dana"));
+            let asked = || std::fs::read_to_string(dir.join("asked")).map_or(0, |t| t.lines().count());
+            for _ in 0..3 {
+                let e = pod.current_add(&dana, PLAN, &["a.owl".into()]).unwrap_err();
+                assert!(e.status == 503 && e.message.starts_with(NO_KEM), "{} {}", e.status, e.message);
+            }
+            assert_eq!(asked(), 0, "v2 only: {v2_only}");
+            assert!(!pod.current_state(PLAN).unwrap().unwrap().is_member("a.owl"));
+            crate::node::tests::knows(&pod, &[&old]);
+            pod.current_add(&dana, PLAN, &["a.owl".into()]).unwrap();
+            assert!(asked() > 0, "v2 only: {v2_only}");
+        }
+    }
+
     /// The same computer took a new key for the name since: its next join is an add of its own, which means the new key.
     #[test]
     fn a_new_key_at_the_same_computer_gets_in_by_its_own_join() {

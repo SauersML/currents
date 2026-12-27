@@ -2422,6 +2422,57 @@ mod vouched_tests {
         assert!(!n.sees(&n.heron, &id));
     }
 
+    /// Every grant that waits gets its look, also if somebody new counts, or an event comes, between any two rounds.
+    #[test]
+    fn a_waiting_grant_gets_its_look_however_often_trust_changes() {
+        // With none before it, and with more than two looks take.
+        for before in [0, 5] { its_look_after(before); }
+    }
+
+    fn its_look_after(before: usize) {
+        let n = net();
+        let of_pod = |on: &Node| on.members.write().unwrap().nodes.iter_mut().find(|e| e.key == fmt_key(&n.pod.me())).unwrap().names.push("dana.".into());
+        of_pod(&n.pod);
+        let (kite, mole) = (Seed::generate(), Seed::generate());
+        hold(&n.pod, "dana.kite", &kite);
+        n.pod.certify_identities();
+        n.pod.new_current(&n.dana, "x", &["h.bob".into(), "dana.kite".into()], "", false).unwrap();
+        sync(&n.pod, &n.mac);
+        // Both are sealed for the pod alone, and their writers don't count at the mac.
+        let sealed = |from: &str, seed: &Seed| {
+            let e = craft(&n, &n.pod.seed, seed, from, &format!("agent:{from}"), "all", "dana/x", r#"{"room":"dana/x"}"#, "hello", &[&fmt_key(&n.pod.me())]);
+            let ck = e.content_key_by(&n.pod.opening_keys(e.ts_ms())).unwrap().unwrap();
+            let item = current::GrantItem { env: e.id.clone(), ck: currents_core::b64u(&ck) };
+            n.mac.ingest(e).unwrap();
+            assert_eq!(n.mac.store.env_state(&item.env).unwrap().map(|s| s.1), Some(false), "{from}: here, and sealed");
+            item
+        };
+        let grant = |item: &current::GrantItem| {
+            n.pod.post_grants(&n.dana, json!({ "to": "h.bob", "thread": "dana/x", "mode": "private" }), None, std::slice::from_ref(item), None).unwrap();
+        };
+        let never = sealed("dana.mole", &mole);
+        for _ in 0..before { grant(&never); }
+        let late = sealed("dana.kite", &kite);
+        grant(&late);
+        sync(&n.pod, &n.mac);
+        assert_eq!(n.mac.store.grants_waiting(0, 100).unwrap().len(), before + 1);
+
+        of_pod(&n.mac);
+        for c in n.pod.store.certs_at(None, i64::MAX).unwrap() { n.mac.take_cert(&c).unwrap(); }
+        assert_eq!(currents_core::members::named(&n.mac.agents(), "dana.kite").count(), 1);
+        for i in 0..10 {
+            let trust = *n.mac.trust.borrow();
+            n.pod.current_send(&n.dana, "dana/x", json!({ "text": "tea" }), Some(&Event::Topic { topic: format!("tea {i}") })).unwrap();
+            sync(&n.pod, &n.mac);
+            assert_ne!(*n.mac.trust.borrow(), trust);
+            n.mac.retake_waiting().unwrap();
+        }
+        assert_eq!(n.mac.store.env_state(&late.env).unwrap().map(|s| s.1), Some(true), "{before} grants before it: dana.kite counts now, and its letter stays sealed");
+        // And each once more after the last change, then no more.
+        while n.mac.retake_waiting().unwrap() > 0 {}
+        assert_eq!(n.mac.retake_waiting().unwrap(), 0);
+    }
+
     #[test]
     fn an_agent_made_later_is_no_member_by_an_earlier_add_of_somebody_vouched_for() {
         for private in [false, true] {

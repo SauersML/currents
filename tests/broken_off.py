@@ -98,6 +98,8 @@ def main():
             there = os.path.join(work, "there.py")
             with open(there, "w", encoding="utf-8") as g:
                 g.write(f.read())
+        if not os.path.exists(python):   # ended between the two renames
+            return False
         return (not packages or run([python, "-I", "-B", there, "there"])[0] == 0) and run([client, "--help"])[0] == 0
 
     def make_older():

@@ -141,7 +141,7 @@ def shell(base, work):
     fake = "py=lists\nlists() { printf '%%s\\n' '%s/missing-2' '%s/%s-b'; }\n" % (base, base, mark)
     rc, out, _ = run("e", fetch + fake + "own_index() { return 1; }\nunpack_packages && echo unpacked || echo none\nsleep 0.5\n"
                      "ps -axww -o args= | grep -c '^curl .*%s-b' || true" % mark)
-    check("a package's file that can't be had ends the others", rc == 0 and out.splitlines()[-2:] == ["none", "0"], out)
+    check("a package's file that can't be had ends the others", rc == 0 and [line for line in out.splitlines() if line in ("unpacked", "none") or line.isdigit()] == ["none", "0"], out)   # bash may say "Terminated" in between
 
 
 def windows(base, work, exe):

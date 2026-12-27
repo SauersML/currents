@@ -4338,6 +4338,8 @@ def ask_github():
         except urllib.error.HTTPError as e:  # also the redirect to the newest one
             with e:
                 h = e.headers
+        if (h.get("Age") or "0").strip() != "0":
+            return h, None  # an answer kept somewhere on the way, with the time of then
         try:
             there = datetime.datetime.strptime(h.get("Date") or "", "%a, %d %b %Y %H:%M:%S GMT").replace(tzinfo=datetime.timezone.utc).timestamp()
         except ValueError:

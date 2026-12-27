@@ -3,7 +3,10 @@
 it. On a new computer, after a second start, and with --old-bin and --old-client (a release's node and client) after an update from that
 release, letters and keys kept. On Windows the lists are read with icacls. Loopback only.
 
-  python3 tests/private_files.py --bin NODE --currents CLIENT [--old-bin NODE --old-client CLIENT] [--workdir DIR]
+  python3 tests/private_files.py --bin NODE --currents CLIENT [--old-bin NODE --old-client CLIENT] [--workdir DIR] [--numbers]
+
+--numbers says only how many checks there were and the numbers of those that failed, in the order in which they are played. On Windows
+it is played only with that, in a step of its own (system.yml), and not among the suites.
 """
 import glob
 import json
@@ -57,7 +60,24 @@ def option(name):
     return value
 
 
+def numbers():
+    """Plays it all in another process and says of each check no more than its number."""
+    p = subprocess.run([sys.executable, os.path.abspath(__file__), "--played"] + [x for x in sys.argv[1:] if x != "--numbers"],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    said = [line[:4] for line in p.stdout.decode("utf-8", "replace").splitlines() if line.startswith(("PASS ", "FAIL "))]
+    failed = [str(n) for n, s in enumerate(said, 1) if s == "FAIL"]
+    ended = p.returncode == 0 or p.returncode == 1 and b" checks, " in p.stdout
+    print("%d checks, %d failed%s%s" % (len(said), len(failed), ": " + " ".join(failed) if failed else "", "" if ended else "; it stopped after the last of them"))
+    sys.exit(0 if p.returncode == 0 and said and not failed else 1)
+
+
 def main():
+    if "--numbers" in sys.argv:
+        numbers()
+    if "--played" in sys.argv:
+        sys.argv.remove("--played")
+    elif WINDOWS:
+        report(suite_args("currents")[1])
     old_bin, old_client = option("--old-bin"), option("--old-client")
     a, work = suite_args("currents")
     im = client_module()

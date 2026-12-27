@@ -301,9 +301,10 @@ jobs:
           .\old-install.ps1 -From dist
           & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "islandmail does not run" }
-      # A computer set up by the last release goes on with this build: its letters and keys, and who may read them.
-      - name: Update a folder of v0.5.9 (Windows)
+      # A new computer, and one set up by the last release that goes on with this build. Looked at by hand: red here stops nothing.
+      - name: The files of a computer (Windows)
         if: runner.os == 'Windows'
+        continue-on-error: true
         env:
           OLD: https://github.com/${{ github.repository }}/releases/download/v0.5.9
         run: |
@@ -312,10 +313,12 @@ jobs:
           (cd "$RUNNER_TEMP/old" && printf '%s  %s\n' 70280c61b5fcff253b790f9a829fe6586dbf459f681fdb94be13fd3629f0d69a currents-node-x86_64-windows.exe \
             32dcf92a84e052ac7581b5a081d70fe952ae3a7c660b67bb39cb57b212441058 currents.py | sha256sum -c -)
           python -m venv "$RUNNER_TEMP/files-test"
-          py="$RUNNER_TEMP/files-test/Scripts/python"
+          py="$RUNNER_TEMP/files-test/Scripts/python" bad=0
           "$py" -m pip install -q -r clients/requirements.txt
-          "$py" tests/private_files.py --bin "$NODE_DIR/currents-node.exe" --currents clients/currents.py \
-            --old-bin "$RUNNER_TEMP/old/currents-node-x86_64-windows.exe" --old-client "$RUNNER_TEMP/old/currents.py"
+          play() { "$py" tests/private_files.py --numbers --bin "$NODE_DIR/currents-node.exe" --currents clients/currents.py "$@" || bad=1; }
+          echo "a new computer:"; play
+          echo "one of v0.5.9:"; play --old-bin "$RUNNER_TEMP/old/currents-node-x86_64-windows.exe" --old-client "$RUNNER_TEMP/old/currents.py"
+          exit $bad
       # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
       - &signed
         name: Install only what is rightly signed

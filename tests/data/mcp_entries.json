@@ -1,0 +1,92 @@
+{
+ "v0.5.3": {
+  "codex": "\n[mcp_servers.currents]\ncommand = \"PYTHON\"\nargs = [\"SHARE/currents.py\", \"mcp\"]\n",
+  "claude": {
+   "currents": {
+    "type": "stdio",
+    "command": "PYTHON",
+    "args": [
+     "SHARE/currents.py",
+     "mcp"
+    ],
+    "env": {}
+   }
+  },
+  "codex, Windows": "\n[mcp_servers.currents]\ncommand = 'C:\\PYTHON.exe'\nargs = ['C:\\SHARE\\currents.py', \"mcp\"]\n"
+ },
+ "v0.5.4": {
+  "codex": "\n[mcp_servers.currents]\ncommand = \"PYTHON\"\nargs = [\"SHARE/currents.py\", \"mcp\"]\n",
+  "claude": {
+   "currents": {
+    "type": "stdio",
+    "command": "PYTHON",
+    "args": [
+     "SHARE/currents.py",
+     "mcp"
+    ],
+    "env": {}
+   }
+  },
+  "codex, Windows": "\n[mcp_servers.currents]\ncommand = 'C:\\PYTHON.exe'\nargs = ['C:\\SHARE\\currents.py', \"mcp\"]\n"
+ },
+ "v0.5.8": {
+  "codex": "\n[mcp_servers.currents]\ncommand = \"PYTHON\"\nargs = [\"SHARE/currents.py\", \"mcp\"]\n",
+  "claude": {
+   "currents": {
+    "type": "stdio",
+    "command": "PYTHON",
+    "args": [
+     "SHARE/currents.py",
+     "mcp"
+    ],
+    "env": {}
+   }
+  },
+  "codex, Windows": "\n[mcp_servers.currents]\ncommand = 'C:\\PYTHON.exe'\nargs = ['C:\\SHARE\\currents.py', \"mcp\"]\n"
+ },
+ "v0.5.9": {
+  "codex": "\n[mcp_servers.currents]\ncommand = \"PYTHON\"\nargs = [\"SHARE/currents.py\", \"mcp\"]\n",
+  "claude": {
+   "currents": {
+    "type": "stdio",
+    "command": "PYTHON",
+    "args": [
+     "SHARE/currents.py",
+     "mcp"
+    ],
+    "env": {}
+   }
+  },
+  "codex, Windows": "\n[mcp_servers.currents]\ncommand = 'C:\\PYTHON.exe'\nargs = ['C:\\SHARE\\currents.py', \"mcp\"]\n"
+ },
+ "v0.4.4": {
+  "codex": "\n[mcp_servers.islandmail]\ncommand = \"PYTHON\"\nargs = [\"SHARE/islandmail_mcp.py\", \"--as\", \"alice\"]\n",
+  "claude": {
+   "islandmail": {
+    "type": "stdio",
+    "command": "PYTHON",
+    "args": [
+     "SHARE/islandmail_mcp.py",
+     "--as",
+     "alice"
+    ],
+    "env": {}
+   }
+  }
+ },
+ "v0.5.2": {
+  "codex": "\n[mcp_servers.currents]\ncommand = \"PYTHON\"\nargs = [\"SHARE/currents_mcp.py\", \"--as\", \"alice\"]\n",
+  "claude": {
+   "currents": {
+    "type": "stdio",
+    "command": "PYTHON",
+    "args": [
+     "SHARE/currents_mcp.py",
+     "--as",
+     "alice"
+    ],
+    "env": {}
+   }
+  }
+ }
+}

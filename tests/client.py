@@ -3,6 +3,8 @@
 reconnects. Run: python3 tests/client.py"""
 import alone  # noqa: F401 - first: a home folder of its own
 from in_time import in_time
+import argparse
+import ast
 import importlib.util
 import base64
 import contextlib
@@ -14,10 +16,12 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -32,6 +36,7 @@ def load():
     spec = importlib.util.spec_from_file_location("im", os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"))
     im = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(im)
+    im._isolated[sys.executable] = True  # so that nothing is asked where a test stands in for subprocess
     im.found_proxy, im.system_proxy = im.system_proxy, lambda: None  # what this computer's settings say is nobody's business here
     return im
 
@@ -1377,7 +1382,7 @@ def antigravity():
             check("notify install gemini", rc == 0 and "nothing can wake" in out.lower(), out)
             with open(os.path.join(d, "gem & home", ".gemini", "settings.json"), encoding="utf-8") as f:
                 gem = json.load(f)
-            check("Gemini CLI gets the mail tools under the same name", gem["mcpServers"]["currents"]["args"][1:] == ["--as", "t.alice", "mcp", "--for", "gemini"]
+            check("Gemini CLI gets the mail tools under the same name", gem["mcpServers"]["currents"]["args"][2:] == ["--as", "t.alice", "mcp", "--for", "gemini"]
                   and gem["mcpServers"]["currents"]["env"] == {"CURRENTS_URL": url, "CURRENTS_DIR": keys}, gem)
 
             def gemini(kind, **more):
@@ -1970,7 +1975,7 @@ def pi():
         assert rc == 0 and "installed Pi notifications for t.alice" in out, out
         assert open(ext).read() == open(os.path.join(os.path.dirname(client), "pi-currents.ts")).read()
         cfg = json.load(open(config))
-        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "start": ["-c", im.START], "client": client,
+        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "start": ["-I", "-c", im.START], "client": client,
                                                                 "url": env["CURRENTS_URL"], "dir": keys}], cfg
         body = open(skill).read()
         # Claude Code's skill as it is, then the part for Pi.
@@ -3489,7 +3494,7 @@ def opencode():
             wrote = json.load(f)
         with open(plugin, "rb") as f:
             assert wrote.pop("sha256") == hashlib.sha256(f.read()).hexdigest()
-        assert wrote == {"name": "moss", "python": sys.executable, "client": client, "url": env["CURRENTS_URL"], "dir": keys}
+        assert wrote == {"name": "moss", "python": sys.executable, "start": ["-I"], "client": client, "url": env["CURRENTS_URL"], "dir": keys}
         assert not os.path.exists(os.path.join(home, "opencode.json")), "somebody's config is not ours to write"
 
         with im.Book() as book:
@@ -4624,6 +4629,7 @@ def words_for_cmd():
         with tempfile.TemporaryDirectory() as d:
             im.DIR, im.__dict__["__file__"] = d, os.path.join(os.sep, "Jos\u00e9", "currents.py")
             im.sys = types.SimpleNamespace(executable="/bin/python3")
+            im._isolated["/bin/python3"] = True
             line = lambda windows: im.codex_wake_text({"name": "t.alice"}, [{"id": "aaaa1111"}], {"harness": "antigravity"}, windows=windows)
             assert "Jos\u00e9" in line(False) and line(True).isascii() and ": currents --as t.alice read --batch " in line(True), line(True)
     finally:
@@ -4853,6 +4859,130 @@ def the_word_ID():
     print("PASS the word ID in a command is no letter's ID")
 
 
+def nothing_foreign_starts_with_the_client():
+    """Every line that starts the client, played in a folder with somebody else's sitecustomize.py or site.py, which Python
+    itself imports before our first line when PYTHONPATH has an empty or a relative entry: neither runs, by -I."""
+    im = load()
+    client, seen = os.path.abspath(im.__file__), []
+
+    class Seen(Exception):
+        pass
+
+    def note(argv, **more):
+        seen.append((argv, more.get("env") or {}))
+        raise Seen
+    with tempfile.TemporaryDirectory() as d:
+        ran, folder = os.path.join(d, "ran"), os.path.join(d, "a folder")
+        os.makedirs(os.path.join(folder, "part"))
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        clean.update(CURRENTS_DIR=os.path.join(d, "keys"), CURRENTS_URL="http://127.0.0.1:1", HOME=d, USERPROFILE=d)
+
+        def foreign(argv, stdin="{}", **more):  # what of theirs ran when ARGV was started there, and how it went
+            theirs, last = [], None
+            for name in ("sitecustomize.py", "site.py"):
+                for entry, at in (("", folder), ("part", os.path.join(folder, "part"))):
+                    file = os.path.join(at, name)
+                    with open(file, "w", encoding="utf-8") as f:
+                        f.write("open(%r, 'w').close()\n" % ran)
+                    p = subprocess.run(argv, cwd=folder, env=dict(clean, PYTHONPATH=entry + os.pathsep + os.path.join(d, "none"), **more.get("env", {})),
+                                       input=stdin, capture_output=True, encoding="utf-8", timeout=60, shell=isinstance(argv, str))
+                    if os.path.exists(ran):
+                        os.unlink(ran)
+                        theirs.append((name, entry))
+                    else:
+                        last = p
+                    os.unlink(file)
+            return theirs, last
+        theirs = foreign([sys.executable, client, "--help"])[0]  # since Python 3.11 site.py is built in and only the other one is found
+        assert [t for t in theirs if t[0] != "site.py"] == [("sitecustomize.py", ""), ("sitecustomize.py", "part")], ("this test measures nothing", theirs)
+
+        lines = {"hook": im.notify_hook_command("alice"), "Antigravity's hook": im.antigravity_hook_command("alice"),
+                 "Gemini CLI's hook": im.gemini_hook_command("alice")}
+        bash = r"C:\Program Files\Git\bin\bash.exe"  # not by its name alone: that may be WSL's
+        for what, line in lines.items():
+            if os.name == "nt":  # as Claude Code (Git Bash), Antigravity (cmd) and Gemini CLI (PowerShell) run them
+                line = {"Gemini CLI's hook": ["powershell", "-NoProfile", "-Command", line], "hook": [bash, "-c", line]}.get(what, line)
+                if isinstance(line, list) and not shutil.which(line[0]):
+                    continue
+            theirs, p = foreign(line)
+            assert not theirs and p.returncode == 0 and "Error" not in p.stderr, (what, line, theirs, p)
+
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(io.StringIO()):
+            im.cmd_mcp(argparse.Namespace(add=False, print_=True, remove=None))
+        starts = {"mcp --print": json.loads(shown.getvalue())["mcpServers"]["currents"],
+                  "Antigravity's tools": im.tools_piece("alice")["mcpServers"]["currents"],
+                  "Gemini CLI's tools": im.tools_piece("alice", "--for", "gemini")["mcpServers"]["currents"]}
+        starts = {k: [e["command"]] + e["args"] for k, e in starts.items()}
+        toml = os.path.join(d, "config.toml")
+        assert im.codex_tools_in(toml) is True
+        with open(toml, encoding="utf-8") as f:
+            text = f.read()
+        starts["Codex's tools"] = [sys.executable] + ast.literal_eval(re.search(r"(?m)^args = (.*)$", text)[1].replace("'%s'" % client, repr(client)))
+        assert im.codex_tools_out(toml) is True
+        with open(toml, "w", encoding="utf-8") as f:
+            f.write(text.replace('"-I", ', ""))
+        assert im.codex_tools_out(toml) is True, "the entry of an older version is no longer ours"
+        orig = im.subprocess.run
+        im.subprocess.run = lambda argv, **more: seen.append((argv, {})) or types.SimpleNamespace(returncode=int("get" in argv), stdout=b"", stderr=b"")
+        try:
+            assert im.claude_tools_in("claude", d) is True
+        finally:
+            im.subprocess.run = orig
+        add = next(argv for argv, _ in seen if "add" in argv)
+        starts["Claude Code's tools"] = add[add.index("--") + 1:]
+        for what, argv in starts.items():
+            theirs, p = foreign(argv, '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n')
+            assert not theirs and '"tools"' in p.stdout, (what, argv, theirs, p)
+
+        # The client's own second starts: what it hands to subprocess, played with --help instead of what they do for long.
+        seen.clear()
+        popen, im.subprocess.Popen = im.subprocess.Popen, note
+        try:
+            with contextlib.suppress(Seen):
+                im.start_push("alice")
+        finally:
+            im.subprocess.Popen = popen
+        own = {"push": seen[-1][0]}
+        own["run-node"] = [w for w in im.shlex.split(im.at_login(os.path.join(d, "node.json"))[1].replace("\\", "/"))]
+        wake = im.wake_text({"name": "alice"})
+        own["wake"] = shlex.split(re.search(r"\S*%s.*? --as alice" % re.escape(shlex.quote(sys.executable)), wake)[0])
+        im.codex_mail_server = lambda target: None
+        im.keep_batch = lambda ident, msgs: "b1"
+        own["codex wake"] = im.codex_wake_text({"name": "alice"}, [{}], {}).split(" with: ")[1].split() if " " not in sys.executable + client else [sys.executable, "-I", client]
+        for what, argv in own.items():
+            assert argv[1] == "-I", (what, argv)
+            theirs, p = foreign([sys.executable, *argv[1:argv.index("-I") + 2], "--help"])
+            assert not theirs and p.returncode == 0, (what, argv, theirs, p)
+    print("PASS nothing of the current folder starts with the client, however it is started: a sitecustomize.py and a site.py there, by an empty and "
+          "a relative PYTHONPATH entry; hooks, mail tools, waiter, node at login and wake lines")
+
+
+def python_without_a_cryptography_of_its_own():
+    """A Python that finds cryptography only by PYTHONPATH or in the user's own folder finds none with -I: its lines stay as they
+    were, and work, and setting up says so. With -I the client says what helps."""
+    client = os.path.abspath(load().__file__)
+    base = next((p for p in (os.path.join(sys.base_prefix, "bin", "python3"), os.path.join(sys.base_prefix, "python.exe")) if os.path.exists(p)), sys.executable)
+    if not subprocess.run([base, "-I", "-c", "import cryptography"], capture_output=True).returncode:
+        print("ok: (not played: the Python beneath this one has cryptography of its own)")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        env.update(CURRENTS_DIR=os.path.join(d, "keys"), CURRENTS_URL="http://127.0.0.1:1", HOME=d, USERPROFILE=d,
+                   PYTHONPATH=os.pathsep.join({sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}))
+
+        def run(*argv, stdin=""):
+            return subprocess.run([base, *argv], cwd=d, env=env, input=stdin, capture_output=True, encoding="utf-8", timeout=60)
+        p = run(client, "mcp", "--print")
+        entry = json.loads(p.stdout)["mcpServers"]["currents"]
+        assert entry["args"] == [client, "mcp"] and "own Python environment" in p.stderr and "pip" not in p.stderr, p
+        p = run(*entry["args"], stdin='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who","arguments":{}}}\n')
+        assert '"result"' in p.stdout and "cryptography" not in p.stdout, p  # its own second start finds it, too
+        p = run("-I", client, "--help")
+        assert p.returncode == 1 and "own Python environment" in p.stderr and "pip" not in p.stderr, p
+    print("PASS a Python without a cryptography of its own keeps lines that work, and is told of the installer")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -4920,4 +5050,6 @@ if __name__ == "__main__":
     join_sh_cron_temp_cleaned()
     join_sh_plist_escapes_home()
     programs_are_looked_for_on_path_only()
+    nothing_foreign_starts_with_the_client()
+    python_without_a_cryptography_of_its_own()
     the_word_ID()

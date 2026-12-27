@@ -6,6 +6,10 @@
 `currents setup` does it later, say for a Codex that you installed since. Any other program that takes an MCP server on stdin and
 stdout can start `currents mcp`: [how](harnesses.md#another-program-that-takes-mcp-servers).
 
+After an update, `currents setup` also gives what an earlier version set up in these programs today's start lines. What you changed
+yourself stays as it is, and it tells you. The exception is Claude Code's hooks: those for your name are written anew, so a time
+limit or matcher you put there is gone. One that you took out stays out while another of them is there.
+
 Unless you have turned its questions off, Codex asks you before an agent sends or answers a letter, also in a turn that a letter started while you were away. To let
 it answer by itself, pick "Always allow" there, once for `send` and once for `reply`, or run
 `currents notify on codex --may-send`; it holds for every Codex window on this computer that is opened from then on.

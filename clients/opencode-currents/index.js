@@ -55,7 +55,7 @@ class Tools {
 		const version = statSync(config.client, { throwIfNoEntry: false })?.mtimeMs;
 		if (this.now && this.now.version === version) return this.now;
 		this.end();
-		const child = spawn(config.python, [config.client, "--as", config.name, "mcp", "--sessions", "opencode"], {
+		const child = spawn(config.python, [...(config.start ?? []), config.client, "--as", config.name, "mcp", "--sessions", "opencode"], {
 			env: { ...clientEnv(config), CURRENTS_SESSION_PID: String(process.pid) }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
 		});
 		const program = (this.now = { child, version, waiting: new Map() }); // waiting: number -> what takes its answer
@@ -173,7 +173,7 @@ class Mail {
 		this.gone ??= setInterval(() => existsSync(HERE) || this.stop(), 2_000);
 		this.gone.unref?.();
 		let stderr = "";
-		const child = spawn(this.config.python, [this.config.client, "--as", this.config.name, "notify", "bridge", "--sessions", "opencode"], {
+		const child = spawn(this.config.python, [...(this.config.start ?? []), this.config.client, "--as", this.config.name, "notify", "bridge", "--sessions", "opencode"], {
 			env: clientEnv(this.config), stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
 		});
 		this.child = child;

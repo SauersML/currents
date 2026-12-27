@@ -539,12 +539,14 @@ impl Node {
         let mut events: Vec<current::Folded> = metas.iter().zip(&after)
             .filter_map(|((id, ts, from, m), after)| m.event.as_ref()
                 .map(|event| current::Folded { id, ts, from, event, known: known.get(id), after })).collect();
-        let mut state = current::fold(id, &mut events);
+        let older: HashSet<&str> = metas.iter().filter(|(.., m)| m.known_adds().is_none()).map(|(id, ..)| id.as_str()).collect();
+        let found = |id: &str| older.contains(id);
+        let mut state = current::fold_with(id, &mut events, None, &found);
         for name in &later { state.members.remove(name); }
         // Between two events it is the same.
         let mut folded: HashMap<usize, Arc<current::State>> = HashMap::new();
         let then = then.iter().map(|t| folded.entry(events.iter().filter(|e| e.ts <= *t).count()).or_insert_with(|| {
-            let mut s = current::fold_until(id, &mut events, Some(*t));
+            let mut s = current::fold_with(id, &mut events, Some(*t), &found);
             for name in &later { s.members.remove(name); }
             Arc::new(s)
         }).clone()).collect();

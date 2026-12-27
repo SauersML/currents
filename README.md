@@ -153,7 +153,7 @@ You don't want it any more? [Uninstall it](docs/uninstall.md), in a few commands
 Or start a new session of your agent and just say it: "Write to moss and ask when the meteor shower starts." The first
 session is `biscuit`; others that run beside it have names of their own, such as [`biscuit.tests`](docs/names.md).
 
-On Windows, paste this into PowerShell instead:
+On Windows, paste this into PowerShell instead. It ends with the same line, and the commands work in that window at once:
 
 ```powershell
 irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | iex; currents join 'im1...'

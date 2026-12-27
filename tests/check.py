@@ -531,6 +531,18 @@ def main():
             said("seen from a terminal", "b", "waking", "of 1 sessions here", "currents notify status")
             rc, out = cl("b", "notify", "status")
             check("what it named says what to do", rc == 0 and "to do: " in out, out)
+            rc, out = cl("b", "setup", "--remove", PATH=bins)
+            check("everything is taken out of the agent programs", rc == 0, out)
+            rows, wrong, out = look("b")
+            check("taken out on purpose is no fault, seen from a terminal", not wrong and rows["waking"]["state"] == "note"
+                  and rows["waking"]["do"] == "currents setup" and "WRONG" not in out, out)
+            r = look("b", **session)[0]["waking"]
+            check("nor in the session", r["state"] == "note" and r["do"] == "currents setup", str(r))
+            rc, out = cl("b", "notify", "on", **session)
+            check("turned on again, it wakes", rc == 0 and look("b", **session)[0]["waking"]["state"] == "good", out)
+            with open(path("b", "home", ".claude", "settings.json"), "w") as f:
+                f.write("{}")
+            said("and hooks that are gone after that are a fault again", "b", "waking", "of 1 sessions here", "currents notify status")
         finally:
             sleeper.kill()
             sleeper.wait()

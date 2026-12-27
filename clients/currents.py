@@ -7321,7 +7321,7 @@ def notify_state_path():
 
 def notify_state():
     try:
-        with open(notify_state_path()) as f:
+        with _while_open_elsewhere(open, notify_state_path()) as f:
             s = json.load(f)
     except FileNotFoundError:
         return {}

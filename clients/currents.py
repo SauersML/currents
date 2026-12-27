@@ -1922,7 +1922,7 @@ class Barred(Unreached):
 
 
 IN_A_SANDBOX = ("This command runs in a sandbox, as Codex gives its commands, and that keeps it from Currents, which may be running well. An "
-                "agent takes its mail tools instead (send, read, reply), or asks its user to let this command run outside the sandbox")
+                "agent takes its mail tools instead (send, read, reply)")
 
 
 def why_barred(e):

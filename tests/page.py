@@ -775,6 +775,10 @@ def not_held_up(d):
     got = d.js("['| ' + 'c | '.repeat(20) + '\\n|' + '--|'.repeat(20) + '\\n' + ('| ' + '12 | '.repeat(20) + '\\n').repeat(300), '```\\n' + 'a line of a log\\n'.repeat(5000) + '```', "
                "'The beans are up. '.repeat(5000), '\\u05d0\\u05d1 '.repeat(1300)].map(s => { const x = asLetter(s); return [x.querySelectorAll('.over, .part').length, x.querySelectorAll('td').length]; })")
     check("a large table, a long log, long prose and a Hebrew letter are laid out as ever", got == [[0, 6000], [0, 0], [0, 0], [0, 0]], got)
+    got = d.js("(() => { const row = (c, n) => ('| ' + c + ' ').repeat(n) + '|\\n', table = (c, n, k) => row('c', n) + row('--', n) + row(c, n).repeat(k), "
+               "all = asLetter(table('`12`', 20, 300)), bold = asLetter(table('**' + '\\u05d0a '.repeat(1000) + '**', 2, 1)), page = htmlView('<table><tr><td><b>' + '\\u05d0a '.repeat(1000) + '</b></td></tr></table>'); "
+               "return [all.querySelectorAll('code').length, all.querySelectorAll('.over').length, bold.querySelectorAll('strong').length, page.querySelectorAll('strong, b').length]; })()")
+    check("a mark in each of 6,000 cells is shown, and a long bold one in a cell is laid out in parts", got == [6000, 0, 0, 0], got)
     got = d.js("(() => { const x = asLetter('`a` '.repeat(4000)); return [x.querySelectorAll('code').length, (x.querySelector('.over') || {}).textContent || '', x.lastChild.textContent.match(/a/g).length]; })()")
     check("after very many marks it goes on as plain text, says so, and nothing is lost", got[0] == 3000 and "plain text" in got[1] and got[2] == 4000, got)
     got = d.js("(() => { const s = ('\\u05d0\\u05d1\\u05d2 one two. ').repeat(900) + '\\nand here it is English ' + 'word \\u05d0. '.repeat(900) + 'https://garden.example/a and on', x = lay(s, asLetter)[1], p = [...x.querySelectorAll('.part')], "

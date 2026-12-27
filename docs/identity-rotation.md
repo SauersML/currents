@@ -11,9 +11,12 @@ sign-rotation FILE` on the standby and `identity submit SIGNED` on the agent's h
 at once, then rotate with `--compromised`. `identity show` prints the log.
 
 Both keys lost: `identity recover`, and within 5 minutes the operators of enough witnesses run `identity vouch`. A
-witness vouches for one recovery only, so a second `recover` is refused in those 5 minutes, and later while a vouch for the
-first is held. After them the node asks every witness first; when one can't be reached, nothing is changed, for it may have
-vouched. `--replace` makes a new recovery all the same, for a witness that is gone for good.
+witness vouches for one recovery only. So a second `recover` is refused for 10 minutes, as a witness's clock may be 5
+minutes behind. After them the node asks every witness first. If the first recovery has too few vouches and enough witnesses
+have not vouched, a second is made. If a witness can't be reached, nothing is changed; `--replace` is for one that is gone for
+good. Whether that one had vouched makes no difference then: with the thresholds below, two recoveries never both have enough
+vouches of witnesses that vouch once, so the second stands on every node, and the first on none. With two witnesses both must
+vouch within the time: if only one does, the log can't be recovered any more.
 
 Before `identity incept`, update the nodes that will be witnesses: one older than 0.2.0 can't confirm a rotation, which then
 waits until enough witnesses are updated. `--no-witnesses`, or `--witness` with updated nodes, avoids this.

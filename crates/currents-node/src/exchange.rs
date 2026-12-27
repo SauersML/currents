@@ -63,7 +63,7 @@ fn incoming(node: &Node, peer: &PublicKey, local: &str, remote: &str, file: &str
     let named = |node: &str, name: &str| node == writer && addr::same(name, remote);
     ensure!(packet.revoked.iter().all(|r| named(&r.node, &r.name)) && packet.certs.iter().all(|c| named(&c.node, &c.name)),
             "keys of others are in this file");
-    let (_, _, bound) = packet.kem.verify(&list, None)?;
+    packet.kem.verify(&list, None)?;
     // As in a sync, each is judged by itself. Revocations first, even on repeat imports.
     let kept = |r: Result<bool>| r.unwrap_or_else(|e| { tracing::warn!("a key in a mail file is not kept: {e:#}"); false });
     let mut new = false;
@@ -78,7 +78,7 @@ fn incoming(node: &Node, peer: &PublicKey, local: &str, remote: &str, file: &str
             tracing::info!("the six-hour key in a mail file is not taken: {e:#}");
         }
     }
-    kept(node.store.put_identity_kem(&packet.kem, bound));
+    kept(node.take_kem(&packet.kem, &list));
     let (mut take, mut refused) = (vec![], 0);
     for env in packet.letters {
         if node.store.has(&env.id)? { continue; }

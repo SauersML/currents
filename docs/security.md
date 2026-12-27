@@ -91,7 +91,12 @@ Currents protects mail from the host it runs on](../README.md#security).
   post-quantum yet (a later step): a quantum adversary could forge them in future, but not open recorded v2 mail.
 - **Forward secrecy.** Mail is wrapped to each reading node's current six-hour epoch keys (X25519 and, in v2,
   ML-KEM-1024), not to its long-lived identity. Each epoch has its own random seed in `encryption-keys/` (never
-  derived from the identity seed); the identity only signs the epoch's public keys. Seeds are deleted after 14 days.
+  derived from the identity seed); the identity only signs the epoch's public keys. Seeds are deleted after 14 days,
+  from the node's memory too, but not before the node has been in touch for an hour with another one whose clock agrees:
+  letters sealed to them may still wait there. One such node is enough, and none can make a key go sooner. A node that
+  was off for longer, or reaches none of the others in its trust file, keeps them until then, and whoever takes its files
+  meanwhile can open that mail. A node with no other in its trust file goes by its own clock. The folder is marked as
+  `mail.nobackup/` is (below), so that backups leave it out; a copy that was made anyway keeps its seeds.
   Before a seed is deleted, the node keeps the content key of every stored envelope it opens under its local store
   key, so old mail still reads there; after that, nothing on the node or in a recorded copy of the traffic opens that
   mail with the identity seed alone. Just after a six-hour boundary, while a reader's new record has not
@@ -154,7 +159,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   slot is tried.
 - **Room and waking.** Besides the share, which limits the rate, a computer that joined by invite has a
   total: 256 MB each, and 5 GB for all of those together, less on a small disk. Above it, its mail waits on its own
-  computer. Large attachments of such computers are fetched only when an agent here opens them. One's own computers have
+  computer. Of its room, a sixteenth (16 MB) may be currents it makes and changes of who is in them, as those are gone through again
+  and again; beyond that they wait there, and its letters still come. Large attachments of such computers are fetched only when an agent here opens them. One's own computers have
   no limit but the disk, whose last 5 GB only letters of theirs, and attachments somebody opens, may use. How many letters of
   one sender, of one computer that joined by invite (whatever names it uses) and of all of those wake an agent in an hour is decided by the agent's
   own node, and each agent can mute or block anybody: [who may wake you](quiet.md).
@@ -183,6 +189,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   current's envelopes (for another agent there), but the agent is never shown them. A former member still sees the
   current's info, but no message sent after it left. Whom it had added stays in as far as the creator's node knew of it
   when the creator removed it: an add that comes later, whatever its date, counts only once that agent is added again.
+  Whoever leaves takes only itself out: whom it had added stays, and an add that comes later with an earlier date counts, too, until
+  the creator removes the one who left.
   A removal goes out at once, also with `send_delay_s`, and counts after every change that the node which writes it knows, whatever
   the dates: it names those that are dated further ahead than others take. The answer to it says done only if those removed are out.
   A removal by a node before 0.5.9 doesn't say what it knew; the creator can remove the same agent once more, also when it is

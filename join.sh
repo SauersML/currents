@@ -384,19 +384,12 @@ if [ "$SERVICE" = 1 ]; then
             elif other_service; then
                 say "autostart: the node already runs under another service; no new launchd job"
             else
-                cat >"$plist.new" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
- <key>Label</key><string>$LABEL</string>
- <key>ProgramArguments</key><array><string>$NODE_BIN</string><string>run</string><string>$CONFIG</string></array>
- <key>RunAtLoad</key><true/>
- <key>KeepAlive</key><true/>
- <key>ThrottleInterval</key><integer>10</integer>
- <key>StandardOutPath</key><string>$IM/node/node.log</string>
- <key>StandardErrorPath</key><string>$IM/node/node.log</string>
-</dict></plist>
-EOF
+                pyq 'import plistlib, sys
+label, node, config, log, new = sys.argv[1:]
+with open(new, "wb") as f:
+    plistlib.dump({"Label": label, "ProgramArguments": [node, "run", config], "RunAtLoad": True, "KeepAlive": True,
+                   "ThrottleInterval": 10, "StandardOutPath": log, "StandardErrorPath": log}, f)' \
+                    "$LABEL" "$NODE_BIN" "$CONFIG" "$IM/node/node.log" "$plist.new"
                 proxy plist "$plist.new" --old "$plist"
                 if no_password "not set up"; then rm -f "$plist.new"
                 elif mv -f "$plist.new" "$plist"; stop_bg_node; run launchctl bootstrap "gui/$(id -u)" "$plist"; then
@@ -435,7 +428,7 @@ EOF
                 fi
             elif command -v crontab >/dev/null; then
                 line="@reboot $start >>$(printf %q "$IM/node/node.log") 2>&1"
-                table=$(mktemp) was=" already set"
+                table="$WORK/crontab" was=" already set"   # it may hold a password: gone at the end, however that comes
                 crontab -l >"$table" 2>/dev/null || true
                 grep '^@reboot ' "$table" | grep -qF " run $(printf %q "$CONFIG") " || { was=""; echo "$line" >>"$table"; }
                 proxy cron "$table"
@@ -443,7 +436,6 @@ EOF
                     if [ -z "$was" ] || [ "$PROXY" != same ]; then crontab "$table" || die "crontab refused the line; after a reboot run: $start"; fi
                     say "autostart: cron @reboot$was"; proxy_said
                 fi
-                rm -f "$table"
             else
                 say "autostart: no systemd --user or cron here; after a reboot run: $start"
             fi ;;

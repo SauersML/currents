@@ -764,9 +764,9 @@ def not_held_up(d):
                "return [[...x.querySelectorAll('td')].map(c => c.textContent), [...x.querySelectorAll('li')].every((l, i) => l.value === i + 1), x.querySelectorAll('li').length]; })()")
     check("what is over a table's width stays readable, and the steps count on", got == [["1", "2 | 3 | 4"], True, 700], got)
     # An honest long letter looks as before: nothing is plain in it, cut, or in parts.
-    got = d.js("['| ' + 'c | '.repeat(20) + '\\n|' + '--|'.repeat(20) + '\\n' + ('| ' + '`1` | '.repeat(20) + '\\n').repeat(100), '```\\n' + 'a line of a log\\n'.repeat(5000) + '```', "
+    got = d.js("['| ' + 'c | '.repeat(20) + '\\n|' + '--|'.repeat(20) + '\\n' + ('| ' + '12 | '.repeat(20) + '\\n').repeat(300), '```\\n' + 'a line of a log\\n'.repeat(5000) + '```', "
                "'The beans are up. '.repeat(5000), '\\u05d0\\u05d1 '.repeat(1300)].map(s => { const x = asLetter(s); return [x.querySelectorAll('.over, .part').length, x.querySelectorAll('td').length]; })")
-    check("a large table, a long log, long prose and a Hebrew letter are laid out as ever", got == [[0, 2000], [0, 0], [0, 0], [0, 0]], got)
+    check("a large table, a long log, long prose and a Hebrew letter are laid out as ever", got == [[0, 6000], [0, 0], [0, 0], [0, 0]], got)
     got = d.js("(() => { const x = asLetter('`a` '.repeat(4000)); return [x.querySelectorAll('code').length, (x.querySelector('.over') || {}).textContent || '', x.lastChild.textContent.match(/a/g).length]; })()")
     check("after very many marks it goes on as plain text, says so, and nothing is lost", got[0] == 3000 and "plain text" in got[1] and got[2] == 4000, got)
     got = d.js("(() => { const s = ('\\u05d0\\u05d1\\u05d2 one two. ').repeat(900) + '\\nand here it is English ' + 'word \\u05d0. '.repeat(900) + 'https://garden.example/a and on', x = lay(s, asLetter)[1], p = [...x.querySelectorAll('.part')], "

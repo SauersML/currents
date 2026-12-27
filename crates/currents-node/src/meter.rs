@@ -26,7 +26,7 @@ pub enum Verdict {
 pub struct Meter(HashMap<PublicKey, (Cost, i64)>);
 
 impl Meter {
-    fn level(&self, writer: &PublicKey, now: i64) -> Cost {
+    pub(crate) fn level(&self, writer: &PublicKey, now: i64) -> Cost {
         let Some((cost, at)) = self.0.get(writer) else { return [0.0; 2] };
         let decay = 0.5f64.powf((now - at).max(0) as f64 / HALF_LIFE_MS as f64);
         cost.map(|c| c * decay)

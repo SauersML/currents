@@ -334,6 +334,7 @@ impl Event {
         let net = r.array::<32>()?;
         let aid = r.array::<32>()?;
         let (sn, prev, ts) = (r.u32()?, r.array::<32>()?, r.u64()?);
+        ensure!(ts <= crate::MAX_TS_MS as u64, "event timestamp out of range");
         let payload = match kind {
             KIND_INCEPTION => {
                 ensure!(aid == [0; 32] && sn == 0 && prev == [0; 32], "inception has sn 0 and zero aid and prev");
@@ -349,7 +350,9 @@ impl Event {
                 Payload::Rotation { reveal, key, next, witnesses, cosigned: flags == 1 }
             }
             KIND_RECOVERY => {
-                Payload::Recovery { key: r.key()?, next: r.array()?, witnesses: Witnesses::decode(&mut r)?, eff: r.u64()? }
+                let (key, next, witnesses, eff) = (r.key()?, r.array()?, Witnesses::decode(&mut r)?, r.u64()?);
+                ensure!(eff <= crate::MAX_TS_MS as u64, "recovery effective timestamp out of range");
+                Payload::Recovery { key, next, witnesses, eff }
             }
             k => bail!("unknown key event kind {k}"),
         };
@@ -497,6 +500,7 @@ impl Receipt {
         let out = Receipt { kind, aid: r.array()?, sn: r.u32()?, digest: r.array()?, witness: r.array()?, ts: r.u64()?,
                             sig: r.array()? };
         r.done()?;
+        ensure!(out.ts <= crate::MAX_TS_MS as u64, "receipt timestamp out of range");
         keys::x25519_public(&out.witness)?;
         ensure!(keys::verify(&out.witness, &out.message(), &out.sig), "receipt signature does not verify");
         Ok(out)

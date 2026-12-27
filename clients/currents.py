@@ -348,7 +348,8 @@ def write_private(path, data, *, create=False, create_dirs=True):
 
 def _while_open_elsewhere(fn, *args):
     # Windows refuses to replace or remove a file another process has open (a concurrent command reading it, or the
-    # new key linked a moment ago under this temporary name). Those readers are brief: retry for a few seconds.
+    # new key linked a moment ago under this temporary name), and to open one that is being replaced. All of that is brief:
+    # retry for a few seconds.
     for i in range(100):
         try:
             return fn(*args)
@@ -695,7 +696,7 @@ def read_book():
     #  "names": {name: {"session": who holds it, "own": it is the name that session writes as, not only one it used}},
     #  "sessions": {session: {"pids": {pid: when it started}, "seen": time, "dir": its folder, "had": a name it lost}}}
     try:
-        with open(book_path(), encoding="utf-8") as f:
+        with _while_open_elsewhere(lambda: open(book_path(), encoding="utf-8")) as f:
             b = json.load(f)
     except FileNotFoundError:
         b = {}
@@ -1453,10 +1454,27 @@ def cmd_remove(a):
                 left.append(r["id"])
                 continue
             try:
-                current_op(ident, "remove", current=r["id"], members=there)
+                note = current_op(ident, "remove", current=r["id"], members=there).get("note")
                 out.append(r["id"])
+                if note:
+                    failed.append("%s: %s" % (r["id"], _one_line(note)))
             except Fail as e:
                 failed.append("%s could not be taken out of %s: %s" % (", ".join(there), r["id"], e))
+
+    # Before its entry goes, so that it can't come back with one in between. An invite made after this works as always.
+    # A call closes every invite with the name, whomever else it is for.
+    closed, count, others = [], 0, []
+    try:
+        for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]:
+            invited = i["name"].split(",")
+            its = [n for n in invited if any(_covers(e, n) for e in names)]
+            if its:
+                others += [n for n in invited if n not in its]
+                if not {_addr(n) for n in invited} & set(map(_addr, closed)):
+                    count += owner_step("revoke", a.config, its[0], {"name": its[0]}, path="invites/revoke")["revoked"]
+                    closed.append(its[0])
+    except (Fail, OSError, KeyError) as e:
+        failed.append("its open invites may still work, see currents invite list: %s" % e)
 
     def drop(trust, me):
         node = theirs(trust, me)
@@ -1467,6 +1485,9 @@ def cmd_remove(a):
     print("removed the computer of %s: this node takes no more mail from it and sends it none" % ", ".join(names))
     if out:
         print("out of the currents made here: " + ", ".join(map(_name, dict.fromkeys(out))))
+    if closed:
+        print("closed %d open invite%s for %s%s" % (count, "" if count == 1 else "s", ", ".join(closed), ". One was for %s as well: to let them in, make a new one" % (
+            ", ".join(dict.fromkeys(others))) if others else ""))
     left = [r for r in dict.fromkeys(left) if r not in out]
     if left:
         print("still with you in currents that others made, where they may write: %s. Ask their makers, or leave them" % ", ".join(map(_name, left)))
@@ -1955,7 +1976,7 @@ def known_nodes_path():
 def known_nodes():
     # URL -> the key of the node this client saw there first.
     try:
-        with open(known_nodes_path()) as f:
+        with _while_open_elsewhere(open, known_nodes_path()) as f:
             known = json.load(f)
         if not isinstance(known, dict):
             raise ValueError
@@ -2487,7 +2508,7 @@ def cmd_send(a):
         check_known(ident, [n for n in a.to.replace(",", " ").split() if not n.endswith(".") and _addr(n) not in ("all", "*") and "@" not in n])
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
-    print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
+    print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"], r.get("waits_until"))) + (
         IT_IS_OPEN if mode == "members" else ""), flush=True)
     sealed_note(r)
     if mode == "private":
@@ -2553,12 +2574,14 @@ def name_list(names):
 IT_IS_OPEN = ". It is open: besides those it is for, every agent on this computer and on those it trusts in full can read it"
 
 
-def send_note(reaches, to):
+def send_note(reaches, to, waits=None):
     # The node has stored the message; it says nothing about whether the recipients' nodes are online yet.
     if reaches is None:
         return ""
     if not reaches:
         return "; warning: no other trusted agent currently matches %s" % to
+    if waits:
+        return "; it waits here until %s and only then goes to %s" % (_name(waits), name_list(reaches))
     return "; stored here for %s, copied to their nodes as they sync" % name_list(reaches)
 
 
@@ -2643,7 +2666,9 @@ def current_post(ident, current, text, paths=None, reply_to=None, quiet=False, e
             r = legacy_post(ident, None, None, text, files, None, current=current, reply_to=reply_to)
     m, who = r["message"], r.get("reaches")
     if not quiet:
-        print("posted %s in %s%s" % (m["id"], current_label(ident, current), who_reads(m, who)), flush=True)
+        waits = r.get("waits_until")
+        print("posted %s in %s%s%s" % (m["id"], current_label(ident, current), who_reads(m, who),
+                                       "; it waits here until %s and only then goes out" % _name(waits) if waits else ""), flush=True)
     sealed_note(r)
     return m
 
@@ -2910,14 +2935,15 @@ def cmd_current_members(a):
         note = current_op(ident, "add", current=current, members=want)["note"]
         print("added %s to %s%s%s" % (", ".join(a.names), current, note, "" if "/" in current else IT_IS_OPEN))
     elif a.current_cmd == "remove":
-        current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")])
-        print("removed %s from %s" % (", ".join(a.names), current))
+        note = current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")]).get("note")
+        print("removed %s from %s%s" % (", ".join(a.names), current, "; but " + _one_line(note) if note else ""))
     elif a.current_cmd == "leave":
-        if current_op(ident, "leave", current=current).get("people_only"):
+        r = current_op(ident, "leave", current=current)
+        if r.get("people_only"):
             print("you said no to %s: it is not offered to you again" % current)
             return
         forget_current_mode(ident["name"], current)
-        print("left %s" % current)
+        print("left %s%s" % (current, "; but " + _one_line(r["note"]) if r.get("note") else ""))
     elif a.current_cmd == "accept":
         try:
             r = current_op(ident, "accept", current=current)
@@ -2940,7 +2966,8 @@ def cmd_current_members(a):
             raise
         print("%s %s is let into %s on this computer%s" % (
             "already allowed:" if r.get("already") else "allowed:", _one_line(a.agent), current,
-            "" if r.get("already") else ". If its computer leaves you out for the same reason, you read each other once you are let in there, too"))
+            ("" if r.get("already") else ". If its computer leaves you out for the same reason, you read each other once you are let in there, too")
+            + _one_line(r.get("note") or "")))
     else:
         current_op(ident, "vouch", current=current)
         print("vouched in %s" % current)
@@ -5756,7 +5783,7 @@ def own_watcher(ident, name):
 
 
 def read_cursor(path):
-    with open(path, "rb") as f:
+    with _while_open_elsewhere(open, path, "rb") as f:
         cursor = f.read(32)
     if not re.fullmatch(rb"[0-9]{1,19}\s*", cursor) or len(cursor) == 32 or int(cursor) > 2**63 - 1:
         raise Fail("invalid watch cursor in %s" % path)
@@ -6672,6 +6699,11 @@ def notify_hook_command(name, start=True):
     url, folder = MAIL if MAIL != "http://127.0.0.1:8787" else None, DIR if env_var("DIR") else None
     me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
     parts = [shell_word(sys.executable)] + (['-c "%s"' % START] if start else []) + [shell_argument(me)]
+    if os.name == "nt" and start and parts[0][0] in "'\"":
+        # No name without quotes: from its own folder, then. By way of the home folder, so that where it is gone nothing of the folder
+        # the session is in gets started. Not for a line that is typed, whose shell would stay there.
+        there, program = os.path.split(os.path.abspath(sys.executable))
+        parts[0] = "cd ~ ; cd %s ; ./%s" % (shell_argument(there.replace("\\", "/")), program)
     if os.name == "nt":
         parts += ["--url", shell_argument(url)] if url else []
         parts += ["--dir", shell_argument(os.path.abspath(folder).replace("\\", "/"))] if folder else []
@@ -9669,7 +9701,7 @@ def set_up_tools():
         for folder in claude_dirs():
             add("Claude Code" + ("" if folder == claude_dir() else " in " + folder), claude_tools_in, claude, folder)
     config = codex_config()
-    if shutil.which("codex") or os.path.isdir(os.path.dirname(config)):
+    if program_on_path("codex") or os.path.isdir(os.path.dirname(config)):
         here = True
         add("Codex", codex_tools_in, config)
     if done:
@@ -9914,12 +9946,16 @@ def live_rounds(a, path):
     # One connection; with --again another after each break, and in an offer after whatever ended the last. Returns the
     # exit code.
     code, why, seen, since, told, times = 1, "lost", False, time.time(), set(), 1  # 1: the first try, then 2
+    failed = 0  # how many times in a row an offered program ended soon and by itself, with an error
     while True:
         try:
             code, why = live_pipe(a, path + "&again=%d" % (a.again and times) + ("&quiet=1" if seen else "")
                                   + ("&until=%d" % a.until if a.until else ""))
             seen, since = True, time.time()
             told.clear()
+            failed = failed + 1 if a.offer and a.failed else 0
+            if failed:
+                sys.stderr.write("%sthe program ended by itself with exit code %d; it can start again in %d s\n" % (a.tag, a.failed, min(2 ** failed, 60)))
         except (Fail, OSError) as e:
             # The other side, or this node, is not back; or, the first time, the other side is not there yet.
             # 410: closed during the break. 412: the other agent has another key now.
@@ -9941,7 +9977,7 @@ def live_rounds(a, path):
             continue  # who comes back at once finds it: only a guest's visit brings the next round
         # The longer it has been away, the less often it is asked.
         away = time.time() - since
-        time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))
+        time.sleep(min(2 ** failed, 60) if failed else min(max(1, away / 10), 30 if away < 86400 else 600))
 
 
 def _live_time(ms):
@@ -9996,7 +10032,8 @@ def live_pipe(a, path):
     # program: its exit code) and 1 when it was cut short, and why it ended ("": this side wants no more).
     out, source, sys.stdout = sys.stdout.buffer, sys.stdin.buffer, sys.stderr
     send, receive = node_socket(load_identity(a.as_), path, REQUEST_TTL)
-    program, over = None, threading.Event()
+    program, over, began, a.failed = None, threading.Event(), 0, 0
+    writing = 0  # since when the program is given what arrived; 0: it has taken all
     say = lambda text: sys.stderr.write("%s%s\n" % (a.tag, text))  # noqa: E731
 
     def nobody_yet(who):  # an agent without `live` gets the letter too, and can only wonder at it
@@ -10025,12 +10062,29 @@ def live_pipe(a, path):
                 except OSError:
                     pass
 
+    def unread(guest):
+        # A program that reads no more hides from this process that its guest has left. The node knows; from it (0.5.10) an
+        # offer hears it, ends that program and is open for the guest again.
+        while not over.wait(5):
+            if not writing or time.time() - writing < 10:
+                continue
+            try:
+                mine = api(load_identity(a.as_), "GET", "/api/live")["connections"]
+            except (Fail, OSError):
+                continue
+            if any(c.get("over") and c["with"] == guest and c["id"].endswith("/" + a.name) for c in mine):
+                program.terminate()
+                if not over.wait(10):
+                    program.kill()
+                return
+
     code, why = 1, ""
     try:
         while True:
             binary, data = receive(True)
             if binary:
                 try:
+                    writing = time.time()
                     out.write(data)
                     out.flush()
                 except OSError as e:
@@ -10039,6 +10093,7 @@ def live_pipe(a, path):
                         raise Fail("what took the bytes here has stopped reading, so this end is closed" if e.errno in (errno.EPIPE, errno.EINVAL)
                                    else "can't write what arrives (%s), so this end is closed" % e.strerror) from None
                     out = open(os.devnull, "wb")  # it has read enough
+                writing = 0
                 continue
             m = json.loads(data)
             a.until = m.get("until") or a.until
@@ -10055,10 +10110,13 @@ def live_pipe(a, path):
                 a.ways = ways
                 say("connected with %s%s" % (_one_line(m["joined"]), _live_ends(m)))
                 if a.program:
+                    began = time.time()
                     argv = [typed_program(a.program[0]) or a.program[0]] + a.program[1:] if os.name == "nt" else a.program
                     program = subprocess.Popen(argv, env={**os.environ, "CURRENTS_WITH": m["joined"], "ISLANDMAIL_WITH": m["joined"]},
                                                stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
                     out, source = program.stdin, program.stdout
+                    if a.offer:
+                        threading.Thread(target=unread, args=(m["joined"],), daemon=True).start()
                 if m["puts"] or program:
                     threading.Thread(target=put, args=(m["puts"],), daemon=True).start()
             elif "eof" in m:
@@ -10079,6 +10137,7 @@ def live_pipe(a, path):
     over.set()
     sys.stderr.flush()
     if program:
+        a.failed = time.time() - began < 10 and program.poll() or 0  # it was gone before its input ended
         live_shut(out)
         code = (live_leave(program) if a.offer else program.wait()) or code
     return code, why
@@ -10111,9 +10170,10 @@ def cmd_live(a):
         if r["path"]:
             way += ", " + r["path"] + (", %.4g ms there and back" % r["rtt_ms"] if r["rtt_ms"] else "")
         last = "the last at " + _live_time(r["last"]) if r["last"] else "nothing yet"
+        ends = "; it has ended: " + _one_line(r["ended"]) if r.get("ended") else _live_ends(r)
         print("%s  %s %s since %s, %s; %d bytes sent, %d received, now %d a second, %s%s%s" % (
             _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
-            _live_time(r["since"]), way, r["sent"], r["received"], r["sent_per_second"] + r["received_per_second"], last, unread, _live_ends(r)))
+            _live_time(r["since"]), way, r["sent"], r["received"], r["sent_per_second"] + r["received_per_second"], last, unread, ends))
     if not rows:
         print("no live connections")
 
@@ -11317,7 +11377,7 @@ def hook_name(key, given, look=False):
 
 
 def claude_code_here():
-    return bool(os.environ.get("CLAUDECODE")) or os.path.isdir(claude_dir()) or bool(shutil.which("claude"))
+    return bool(os.environ.get("CLAUDECODE")) or os.path.isdir(claude_dir()) or bool(program_on_path("claude"))
 
 
 def set_up_programs(name, waking=True):
@@ -12358,7 +12418,7 @@ def main():
     p = command(rsub, "new", cmd_current_new, "name", help="a group chat: private current YOU/NAME with @members, in one line")
     p.add_argument("members", nargs="*", help="@name ... (names not on this network get an invite)")
     p.add_argument("--topic")
-    p.add_argument("--open", action="store_true", help="an open current anyone on the network can join")
+    p.add_argument("--open", action="store_true", help="an open current: whoever is on a computer trusted in full can join, a guest is in it once it is added")
     p.add_argument("--people-only", action="store_true", help="for finding people (currents people): members see only who wants "
                    "to be found, nothing is posted, and there is room for hundreds")
     p.add_argument("--config", help="this node's config, to sign invites (default ~/.currents/node/config.json)")

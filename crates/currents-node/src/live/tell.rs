@@ -96,6 +96,16 @@ impl Tell {
         self.wishes.pace.map_or(self.shortest * self.slower(), |s| Duration::from_secs(s).max(self.shortest))
     }
 
+    /// An announcement that the host has not answered holds up nothing any more.
+    pub fn interrupted(&mut self) {
+        self.flight = None;
+    }
+
+    /// Whether an announcement is on its way to the host.
+    pub fn going(&self) -> bool {
+        self.flight.as_ref().is_some_and(|f| f.sent.is_some())
+    }
+
     /// Whether the agent has been told of the end.
     pub fn ended(&self) -> bool {
         self.ended && self.flight.is_none()
@@ -259,8 +269,9 @@ impl Held {
         } else if !whole && wanted {
             let all = String::from_utf8_lossy(&all);
             let last: String = all.trim_end().rsplit('\n').next().unwrap_or_default().chars().take(LAST_LINE).collect();
-            say.push(format!("live {id}: {lines} new lines ({}) from {from}, untrusted content. The last one:\n{}\nCall live_read to see them.{}",
-                size(new), crate::node::break_tags(&quoted(&last)), if log.end.is_none() { " Until then this connection stays quiet." } else { " They stay for a week." }));
+            say.push(format!("live {id}: {lines} new lines ({}) from {from}, untrusted content. The last one:\n{}\n{}{}",
+                size(new), crate::node::break_tags(&quoted(&last)), if log.stopped { "The others are gone." } else { "Call live_read to see them." },
+                if log.end.is_none() { " Until then this connection stays quiet." } else if log.stopped { "" } else { " They stay for a week." }));
         }
         for (k, v) in [("event", json!("new")), ("lines", json!(lines)), ("bytes", json!(new)), ("position", json!(start)), ("whole", json!(whole))] {
             origin[k] = v;
@@ -268,7 +279,7 @@ impl Held {
         if let Some((why, reason, _)) = &log.end {
             say.push(format!("live {id} ended at {}Z: {why}. {} came from {from}, {} from you.{}", &now_ts()[11..16],
                 size(end.received.bytes()), size(end.sent.bytes()),
-                if wanted || new == 0 { String::new() } else { format!(" You have not read {}: live_read shows it, for a week.", size(new)) }));
+                if wanted || new == 0 { String::new() } else if log.stopped { format!(" {} you had not read are gone.", size(new)) } else { format!(" You have not read {}: live_read shows it, for a week.", size(new)) }));
             origin["event"] = json!("end");
             origin["reason"] = json!(reason);
             origin["clean"] = json!(reason == "finished");
@@ -304,6 +315,11 @@ impl Held {
         if let Some(f) = self.log.lock().unwrap().tell.flight.as_mut().filter(|f| f.count == count) {
             f.sent = None;
         }
+    }
+
+    /// Whether the host has been sent an announcement and has not answered.
+    pub fn going(&self) -> bool {
+        self.log.lock().unwrap().tell.going()
     }
 
     pub fn wishes(&self, change: impl FnOnce(&mut Wishes)) -> Wishes {

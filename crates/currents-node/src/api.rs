@@ -155,7 +155,9 @@ fn from_another_page(req: &axum::extract::Request) -> bool {
     let socket = req.headers().contains_key(header::UPGRADE);
     if !socket && (req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD) { return false }
     let own = word(header::HOST).map(|h| format!("http://{h}"));
-    word(header::ORIGIN).is_some_and(|o| Some(&o) != own.as_ref() && (!socket || o.starts_with("http")))
+    // A program may name an origin of its own making for a WebSocket; a page's is one of these.
+    let page = |o: &str| o == "null" || ["http:", "https:", "file:"].iter().any(|s| o.starts_with(s));
+    word(header::ORIGIN).is_some_and(|o| Some(&o) != own.as_ref() && (!socket || page(&o)))
 }
 
 pub fn guarded(app: Router, allowed: Vec<String>) -> Router {
@@ -585,10 +587,7 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
         }
         // Nothing yet: the next read starts where this one ended.
         q.after = Some(upto);
-        match tokio::time::timeout_at(deadline, events.recv()).await {
-            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-            _ => break (rows, more, upto),
-        }
+        if !matches!(tokio::time::timeout_at(deadline, new_rows(&mut events)).await, Ok(true)) { break (rows, more, upto) }
     };
     let (msgs, last) = blocking(&s.node, move |n| {
         if seen {
@@ -599,6 +598,14 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
     // upto: every row up to this local id was considered. A poller resumes after it (not after its last message), so
     // it does not read again the rows it may not see.
     Ok(json_resp(json!({ "messages": msgs, "more": more, "upto": upto, "last_seq": last }), 200))
+}
+
+/// Waits for new rows in the store; false when there will be none. One read of the store finds all that came until then,
+/// so they are one wakeup together.
+async fn new_rows(events: &mut tokio::sync::broadcast::Receiver<i64>) -> bool {
+    let closed = matches!(events.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed));
+    *events = events.resubscribe();
+    !closed
 }
 
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
@@ -613,6 +620,9 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);
+    }
+    if let Some(ts) = p.waits_until() {
+        out["waits_until"] = json!(ts);
     }
     if !p.waits.is_empty() {
         out["not_let_in"] = p.waits.iter().map(|(to, names)| json!({ "to": to, "as": names })).collect();
@@ -685,7 +695,8 @@ async fn questions(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
         _ => return Err(ApiError::new(400, "from=me or to=me")),
     };
     let since = p.get("since").cloned();
-    Ok(json_resp(blocking(&s.node, move |n| n.questions_json(&who, side, since.as_deref())).await?, 200))
+    // It looks at many letters: as a search, it leaves connections to the others.
+    Ok(json_resp(blocking(&s.node, move |n| in_lane(Lane::Background, || n.questions_json(&who, side, since.as_deref()))).await?, 200))
 }
 
 /// POST /api/reactions {id, text}: the caller's reaction to a letter it can read (`Node::react`). Without `text`, or with
@@ -1023,7 +1034,7 @@ async fn stream(
             if more { break; }
             tokio::select! {
                 // A notification is only a wakeup. SQLite supplies committed messages in cursor order.
-                event = rx.recv() => if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; },
+                more = new_rows(&mut rx) => if !more { break; },
                 _ = beat.tick() => chunk.push_str(": ping\n\n"),
                 // A waiter looks at its rules when this says so, not every few seconds (`stream_over` in the client).
                 said = rules.recv() => match said {
@@ -1097,6 +1108,21 @@ mod tests {
         assert!(loopback_host(&HeaderMap::new()).is_err(), "no Host at all");
     }
 
+    /// Many rows at once are one read of the store for everyone who waits for new ones, and a later row is another.
+    #[tokio::test]
+    async fn many_new_rows_at_once_are_one_wakeup() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4096);
+        for many in [1, 2_000, 10_000] { // the last are more than are kept
+            for id in 0..many { tx.send(id).unwrap(); }
+            assert!(new_rows(&mut rx).await);
+            assert!(tokio::time::timeout(Duration::from_millis(50), new_rows(&mut rx)).await.is_err(), "{many} rows are one wakeup");
+        }
+        tx.send(1).unwrap();
+        assert!(new_rows(&mut rx).await, "one that comes later");
+        drop(tx);
+        assert!(!new_rows(&mut rx).await);
+    }
+
     #[test]
     fn a_page_of_another_origin_sends_nothing() {
         let foreign = |method: &str, origin: Option<&str>, upgrade: bool| {
@@ -1111,6 +1137,8 @@ mod tests {
             assert!(foreign("POST", Some(o), false), "{o}");
         }
         assert!(foreign("GET", Some("https://gloom.example"), true) && !foreign("GET", Some("https://gloom.example"), false));
+        for o in ["null", "file://", "http://127.0.0.1:9999"] { assert!(foreign("GET", Some(o), true), "{o} on a WebSocket"); }
+        assert!(!foreign("GET", Some("http://127.0.0.1:8787"), true) && !foreign("GET", Some("myhost://agent"), true));
     }
 
     /// One request over TCP: the status code.

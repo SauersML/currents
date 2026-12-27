@@ -54,10 +54,56 @@ const GET_BUDGET: usize = 32 << 20;
 /// session cut off is not all for nothing.
 const HOLD_BYTES: usize = 64 << 20;
 const HOLD_TIME: Duration = Duration::from_secs(60);
+/// Most concurrent outbound `Req::Pull` hint dials at once, so a burst on a hub with hundreds of scoped guests
+/// does not open hundreds of simultaneous connections.
+const MAX_PULL_SENDS: usize = 16;
+
+/// Clears a peer from the in-flight pull-hint set when its task ends or panics.
+struct BusyGuard(Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>>>, [u8; 32]);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        let _ = self.0.lock().map(|mut b| b.remove(&self.1));
+    }
+}
+
+/// Peers to offer to gossip: full member nodes only. Scoped peers (and nodes whose guest this one is) are refused at
+/// `MemberGate`, so offering them to gossip only makes HyParView dial and drop them on every sync round.
+fn gossip_peers(node: &Node, peers: &[EndpointId]) -> Vec<EndpointId> {
+    let members = node.members.read().unwrap();
+    let accepts_pull = node.accepts_pull.lock().unwrap();
+    peers.iter().copied().filter(|p| !members.is_scoped(p.as_bytes()) && !accepts_pull.contains(p.as_bytes())).collect()
+}
 /// A `Compared` day is compared anew after this: a peer whose `relay_days` changed lists more, and no hash shows it.
 const COMPARED_FOR: Duration = Duration::from_secs(6 * 3600);
 /// Most ids kept in `Compared` for one peer, which names the days and the ids; a day counts as at least one.
 const COMPARED_IDS: usize = 100_000;
+/// Most day keys accepted in one `Days` answer (> 10 years of mail).
+const MAX_SYNC_DAYS: usize = 4000;
+/// Most `Ids` pages fetched from a peer in one sync session (512 * 200 = 102,400 ids; larger backlogs continue next sync).
+const MAX_ID_PAGES: usize = 512;
+/// Most `Req::Pull` hints accepted from one peer per `PULL_WINDOW`: bursts wake at once, floods fall back to periodic sync.
+const MAX_PULL_HINTS: usize = 12;
+const PULL_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+pub(crate) struct PullBudget(HashMap<[u8; 32], Vec<std::time::Instant>>);
+
+impl PullBudget {
+    pub(crate) fn allow(&mut self, peer: [u8; 32], now: std::time::Instant) -> bool {
+        let seen = self.0.entry(peer).or_default();
+        seen.retain(|t| now.saturating_duration_since(*t) < PULL_WINDOW);
+        if seen.len() >= MAX_PULL_HINTS { return false; }
+        seen.push(now);
+        true
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&[u8; 32]) -> bool) {
+        self.0.retain(|k, _| keep(k));
+    }
+}
+/// Most KEL pages fetched in one sync session; larger logs resume from the saved rowid watermark on the next sync.
+const MAX_KEL_PAGES: usize = 64;
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Req {
@@ -145,6 +191,10 @@ struct Resp {
     /// for (`guest`). Older nodes skip the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     turned_away: Vec<String>,
+    /// For `certs`: letters the asker wrote that were refused here because their sender does not count, and why
+    /// (`refusals`). Older nodes skip the field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused: BTreeMap<String, String>,
     /// For `certs`: the names this node takes from the asker's (`Node::known_as`). Older nodes don't say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     known_as: Vec<String>,
@@ -364,7 +414,7 @@ struct JoinProto {
 struct Stranger {
     conn: Connection,
     node: [u8; 32],
-    address: String,
+    address: Option<String>,
 }
 
 const JOIN_READ: Duration = Duration::from_secs(10);
@@ -379,18 +429,33 @@ const MAX_JOINS_PER_INVITE: usize = 2;
 /// The close code of a join there is no place for now (HTTP's "429 Too Many Requests").
 const JOIN_BUSY: u32 = 429;
 
-/// Where a connection comes from: its IPv4 address, its IPv6 /64 (what one host is given), or its relay.
-fn address_of(conn: &Connection) -> String {
-    let paths = conn.paths();
-    let path = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
-    match path.as_ref().map(|p| p.remote_addr()) {
-        Some(iroh::TransportAddr::Ip(a)) => match a.ip().to_canonical() {
+/// Where a direct connection comes from: its IPv4 address or IPv6 /64 (what one host is given).
+/// Relayed connections share the relay's address across unrelated NAT'd peers, so they have none.
+fn remote_address(addr: Option<&iroh::TransportAddr>) -> Option<String> {
+    match addr {
+        Some(iroh::TransportAddr::Ip(a)) => Some(match a.ip().to_canonical() {
             std::net::IpAddr::V6(ip) => format!("{:x?}", &ip.segments()[..4]),
             ip => ip.to_string(),
-        },
-        Some(other) => format!("{other:?}"),
-        None => String::new(),
+        }),
+        Some(iroh::TransportAddr::Relay(_)) | None => None,
+        Some(other) => Some(format!("{other:?}")),
     }
+}
+
+fn address_of(conn: &Connection) -> Option<String> {
+    let paths = conn.paths();
+    let path = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
+    remote_address(path.as_ref().map(|p| p.remote_addr()))
+}
+
+/// Which stranger loses its place when a new one arrives from `node` and `address`, if any.
+fn evict_stranger<T>(list: &[T], node: [u8; 32], address: Option<&str>, key: impl Fn(&T) -> ([u8; 32], Option<&str>)) -> Option<usize> {
+    let too_many = |max: usize, of: &dyn Fn(&T) -> bool| {
+        if list.iter().filter(|s| of(s)).count() < max { None } else { list.iter().position(of) }
+    };
+    too_many(MAX_STRANGERS_PER_NODE, &|s| key(s).0 == node)
+        .or_else(|| address.and_then(|a| too_many(MAX_STRANGERS_PER_ADDRESS, &|s| key(s).1 == Some(a))))
+        .or_else(|| too_many(MAX_STRANGERS, &|_| true))
 }
 
 /// Takes its entry off a list when dropped.
@@ -420,13 +485,9 @@ fn join_busy(conn: &Connection) {
 fn among(strangers: &Arc<std::sync::Mutex<Vec<Stranger>>>, conn: &Connection) -> impl Send + use<> {
     let new = Stranger { conn: conn.clone(), node: *conn.remote_id().as_bytes(), address: address_of(conn) };
     let mut list = strangers.lock().unwrap();
-    let too_many = |max: usize, of: &dyn Fn(&Stranger) -> bool| {
-        if list.iter().filter(|s| of(s)).count() < max { None } else { list.iter().position(of) }
-    };
-    let gone = too_many(MAX_STRANGERS_PER_NODE, &|s| s.node == new.node)
-        .or_else(|| too_many(MAX_STRANGERS_PER_ADDRESS, &|s| s.address == new.address))
-        .or_else(|| too_many(MAX_STRANGERS, &|_| true));
-    if let Some(i) = gone { join_busy(&list.remove(i).conn); }
+    if let Some(i) = evict_stranger(&list, new.node, new.address.as_deref(), |s| (s.node, s.address.as_deref())) {
+        join_busy(&list.remove(i).conn);
+    }
     list.push(new);
     let id = conn.stable_id();
     Place(strangers.clone(), move |s: &Stranger| s.conn.stable_id() == id)
@@ -953,6 +1014,10 @@ impl SyncProto {
             answer(&node, &peer, &req)
         }).await?
     }
+
+    fn prune(&self, peers: &[EndpointId]) {
+        self.each.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
+    }
 }
 
 impl ProtocolHandler for SyncProto {
@@ -1035,7 +1100,10 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     let since = if let Req::CertsSince { mark } = &req { Some(mark.clone()) } else { None };
     match req {
         Req::Pull => {
-            if node.pull.lock().unwrap().insert(*peer) {
+            let mut pull = node.pull.lock().unwrap();
+            if !pull.contains(peer) && node.pull_budget.lock().unwrap().allow(*peer, std::time::Instant::now()) {
+                pull.insert(*peer);
+                drop(pull);
                 node.pull_due.notify_one();
             }
         }
@@ -1110,7 +1178,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Anchors { .. } | Req::DayIds { .. } if scope.is_some() => {}
         Req::Anchors { days } => for (day, digest) in days.into_iter().take(ANCHOR_DAYS_PER_REQ) {
             let held = node.store.anchors(&[day])?;
-            if currents_core::anchor::digest(&held) != digest {
+            if currents_core::anchor::digest(&held) != digest && currents_core::anchor::digest_with_ts(&held) != digest {
                 r.anchors.extend(held);
             }
         },
@@ -1136,6 +1204,7 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
     r.people = crate::people::versions_for(node, peer)?;
     r.known_as = node.members.read().unwrap().node_by_key(peer).map(|n| n.names.clone()).unwrap_or_default();
     r.relays = Some(relay_entries(&node.members.read().unwrap(), &node.opts.relay));
+    r.refused = node.refusals_for(peer);
     let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
     if let Some(scope) = scope {
         r.caps.push("scoped".into());
@@ -1170,7 +1239,8 @@ fn seen_by(node: &Node, trust: &Resp, at: &key_records::Id, served: &crate::stor
 /// and expect its delivery receipts), "fetches_receipts" (it fetches its agents' receipts with `receipts`; older builds
 /// take them as mail) and "day_anchors" (it takes the `anchors` and `dayids` requests).
 /// "pull" accepts a prompt to sync instead of waiting for the periodic timer.
-const CAPS: [&str; 4] = ["receipts", "fetches_receipts", "day_anchors", "pull"];
+/// "anchor_ts" understands `anchor::digest_with_ts` so earlier signing times for the same anchor converge.
+const CAPS: [&str; 5] = ["receipts", "fetches_receipts", "day_anchors", "pull", "anchor_ts"];
 
 impl Resp {
     /// Says `caps` at `now`: as the list and, before v1 closes, as the booleans builds before it read.
@@ -1230,8 +1300,33 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Backstop for a whole sync session with one peer. Sessions run independently per peer, so a long one delays no other.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(3600);
 
+/// Most bytes accepted for each sync answer: only `Blob` needs `MAX_RESP` (~134 MiB); small control
+/// answers are bounded tightly so a misbehaving peer cannot allocate hundreds of megabytes per RPC.
+fn max_resp(req: &Req) -> usize {
+    match req {
+        Req::Pull => 16 << 10,
+        Req::Ids { .. } | Req::DayIds { .. } => 256 << 10,
+        Req::Receipts { .. } => 512 << 10,
+        Req::Days => 2 << 20,
+        Req::CertsFor { .. } => 4 << 20,
+        Req::Kel { .. } => (4 * crate::kel::SYNC_PAGE_BYTES.div_ceil(3) + (1 << 20)).max(8 << 20),
+        Req::Anchors { .. } => 16 << 20,
+        Req::Certs | Req::CertsSince { .. } => 64 << 20,
+        Req::Get { .. } => (GET_BUDGET * 2).max(64 << 20),
+        Req::Blob { .. } => MAX_RESP,
+    }
+}
+
+fn check_days(days: &BTreeMap<String, String>) -> Result<()> {
+    anyhow::ensure!(days.len() <= MAX_SYNC_DAYS, "oversize day list ({} > {MAX_SYNC_DAYS})", days.len());
+    for day in days.keys() {
+        currents_core::anchor::day_end_ms(day).with_context(|| format!("invalid day key {day:?}"))?;
+    }
+    Ok(())
+}
+
 async fn call(conn: &Connection, network: &str, req: &Req) -> Result<Resp> {
-    call_within(conn, network, req, MAX_RESP).await
+    call_within(conn, network, req, max_resp(req)).await
 }
 
 /// `call`, for an answer of at most `most` bytes: the rest of a longer one is not read.
@@ -1651,11 +1746,12 @@ fn gossip_received(node: &Node, content: &[u8]) {
 
 /// Stores `env` from `source` unless it was refused and nothing changed since; remembers a refusal.
 fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Row>> {
-    let (id, v1) = (env.id.clone(), env.v == currents_core::envelope::V1);
+    let (id, writer, v1) = (env.id.clone(), env.node.clone(), env.v == currents_core::envelope::V1);
     let trust = *node.trust.borrow();
     if node.refused_from(source, &id) { return None; }
     node.ingest(env).unwrap_or_else(|e| {
         let e = if v1 && e.downcast_ref::<OneCopy>().is_none() { e.context(OneCopy::V1) } else { e };
+        node.keep_refusal(&writer, &id, &e);
         node.note_refused(&id, source, trust, &e);
         None
     })
@@ -1693,10 +1789,11 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             failed = true;
         }
     }
+    let dropped = had.as_ref().map_or_else(|| node.store.kems_dropped(), |h| h.dropped);
     let before = had.and_then(|h| h.unknown);
     let mark = trust.keys_mark.clone().filter(|m| m.len() <= 64);
     if trust.hybrid_keys.is_empty() && trust.kems.is_empty() {
-        return mark.filter(|_| !failed).map(|mark| Had { mark, unknown: before });
+        return mark.filter(|_| !failed).map(|mark| Had { mark, unknown: before, dropped });
     }
     // Every six-hour record before any identity's: `Node::wrap_targets` relies on this order, so that a message written
     // meanwhile does not go to a node's long-lived key.
@@ -1710,6 +1807,8 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
                 return Ok(());
             }
             record.verify(&n, network, currents_core::now_millis())?;
+            // The first of an interval stays. Another is no reason to ask for all records again.
+            if !node.store.peer_hybrid_keys(std::slice::from_ref(&record.node), record.epoch)?.is_empty() { return Ok(()); }
             node.store.remember_hybrid_key(record)
         });
         if let Err(e) = checked {
@@ -1720,7 +1819,8 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
     let kems = take_kems(node, &trust.kems, &peer.fmt_short().to_string());
     (failed, unknown) = (failed || kems.0, unknown || kems.1);
     let mark = mark.filter(|_| !failed)?;
-    Some(Had { mark, unknown: before.or_else(|| unknown.then(|| key_records::known(&whom(node.known_identities(), &member_nodes)))) })
+    let unknown = before.or_else(|| unknown.then(|| key_records::known(&whom(node.known_identities(), &member_nodes))));
+    Some(Had { mark, unknown, dropped })
 }
 
 /// Only records of identities this node may wrap to: a member node minting identities cannot fill the table. Whether one
@@ -1729,18 +1829,14 @@ pub(crate) fn take_kems(node: &Node, kems: &[currents_core::kem::IdentityKem], f
     let (mut failed, mut unknown) = (false, false);
     let members = node.members.read().unwrap().clone();
     let known = node.known_identities();
+    if let Err(e) = node.store.keep_identity_kems(&known) { tracing::warn!("deleting ML-KEM key records of nobody known: {e:#}"); }
     for record in kems.iter().take(MAX_KEMS) {
         let key = parse_key(&record.key).ok();
         if key.is_some_and(|k| !known.contains(&k)) {
             unknown = true;
             continue;
         }
-        let hybrid = key.and_then(|k| node.kel_view().hybrid_key(&k));
-        let checked = record.verify(&members, hybrid.as_ref()).and_then(|(key, _, bound)| {
-            anyhow::ensure!(known.contains(&key), "not an identity this node knows");
-            node.store.put_identity_kem(record, bound)
-        });
-        if let Err(e) = checked {
+        if let Err(e) = node.take_kem(record, &members) {
             tracing::debug!("refused an ML-KEM key record from {from}: {e:#}");
             failed = true;
         }
@@ -1761,7 +1857,7 @@ fn ask_trust(node: &Node, had: &mut Option<Had>) -> (Req, Option<Had>) {
         let nodes = node.members.read().unwrap().node_keys().into_iter().collect();
         *digest == key_records::known(&whom(node.known_identities(), &nodes))
     };
-    match had.take().filter(|h| h.unknown.as_ref().is_none_or(same)) {
+    match had.take().filter(|h| h.dropped == node.store.kems_dropped() && h.unknown.as_ref().is_none_or(same)) {
         Some(h) => (Req::CertsSince { mark: h.mark.clone() }, Some(h)),
         None => (Req::Certs, None),
     }
@@ -1779,6 +1875,8 @@ struct Kept {
     quiet: Option<Quiet>,
     /// The peer said that there is something new.
     prompted: bool,
+    /// Resume position for multi-page KEL sync (`Req::Kel { after }`), with the trust generation and time it began.
+    kel: Option<(i64, u64, std::time::Instant)>,
 }
 
 /// After a whole sync on a connection that stays open (`Lines`): what the next one asks first.
@@ -2088,9 +2186,11 @@ impl Ctx {
         }
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
+        let anchor_ts = trust.can("anchor_ts", now);
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         block_in_place(|| crate::people::heard(node, peer.as_bytes(), &trust.people));
         node.note_known_as(peer.as_bytes(), std::mem::take(&mut trust.known_as));
+        node.hear_refusals(peer.as_bytes(), std::mem::take(&mut trust.refused));
         if let Some(theirs) = trust.relays.take() {
             if let Err(e) = block_in_place(|| note_relays(node, &key, &theirs)) { tracing::warn!("keeping which relays a peer uses: {e:#}"); }
         }
@@ -2120,8 +2220,11 @@ impl Ctx {
         }
         let began = currents_core::now_millis();
         // Key event logs before envelopes (mail from a rotated key needs the rotation), paged.
-        let (mut kel, mut more) = (kel_first, kel_more);
+        let mut kel_complete = true;
+        let (mut kel, mut more, mut prev_after) = (kel_first, kel_more, 0i64);
+        let resume = kept.kel.filter(|&(_, trust, at)| trust == trust_before && at.elapsed() < WHOLE_EVERY);
         let mut pages = 0;
+        let mut resumed = false;
         loop {
             anyhow::ensure!(kel.len() <= crate::kel::SYNC_PAGE, "oversize key event log page");
             let n = node.clone();
@@ -2139,11 +2242,45 @@ impl Ctx {
                 }
             }).await?;
             pages += 1;
-            let Some(after) = more.filter(|_| pages < 64) else { break };
-            let page = call(&conn, &network, &Req::Kel { after }).await?;
-            (kel, more) = (page.kel, page.kel_more);
+            let Some(next_after) = more else {
+                kept.kel = if pages == 1 {
+                    None
+                } else {
+                    Some((prev_after, trust_before, resume.map_or_else(std::time::Instant::now, |r| r.2)))
+                };
+                break;
+            };
+            anyhow::ensure!(next_after > prev_after, "non-increasing kel_more");
+            if pages >= MAX_KEL_PAGES {
+                kept.kel = Some((next_after, trust_before, resume.map_or_else(std::time::Instant::now, |r| r.2)));
+                kel_complete = false;
+                break;
+            }
+            let ask_after = if !resumed {
+                resumed = true;
+                match resume {
+                    Some((saved, ..)) if saved > next_after => saved,
+                    _ => next_after,
+                }
+            } else {
+                next_after
+            };
+            let page = call(&conn, &network, &Req::Kel { after: ask_after }).await?;
+            if ask_after > next_after && page.kel.is_empty() && page.kel_more.is_none() {
+                // Peer's KEL rowids shrank (e.g. recreated store): restart from page 2.
+                kept.kel = None;
+                prev_after = next_after;
+                let page = call(&conn, &network, &Req::Kel { after: next_after }).await?;
+                (kel, more) = (page.kel, page.kel_more);
+            } else {
+                prev_after = ask_after;
+                (kel, more) = (page.kel, page.kel_more);
+            }
         }
+        // Before the days are compared: each of these is among this node's then.
+        let unlisted = block_in_place(|| node.unlisted(peer.as_bytes()))?;
         let theirs = call(&conn, &network, &Req::Days).await?.days;
+        check_days(&theirs)?;
         // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff:
         // old mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good
         // (`Compared`).
@@ -2151,6 +2288,12 @@ impl Ctx {
         let mine = tokio::task::spawn_blocking(move || {
             n2.store.served_day_hashes(&crate::store::Served { cutoff_ms: 0, ..n2.served_for(&peer_key) })
         }).await??;
+        for (day, id) in unlisted {
+            // Alike: it has all that this node has of that day.
+            let listed = theirs.contains_key(&day) && theirs.get(&day) == mine.get(&day)
+                || call(&conn, &network, &Req::Ids { day, after: id[..id.len() - 1].into() }).await?.ids.contains(&id);
+            if listed { block_in_place(|| node.note_listed(peer.as_bytes(), &id))?; }
+        }
         let differ: Vec<String> = theirs.iter().filter(|(d, h)| mine.get(*d) != Some(*h)).map(|(d, _)| d.clone()).collect();
         if day_anchors {
             let now = currents_core::now_millis();
@@ -2158,14 +2301,14 @@ impl Ctx {
             let mut days: Vec<String> = recent.chain(differ.iter().cloned()).collect();
             days.sort();
             days.dedup();
-            self.take_anchors(&conn, &network, &days).await?;
+            self.take_anchors(&conn, &network, &days, anchor_ts).await?;
             for day in &days {
                 self.prove_day(&conn, &network, day, theirs.get(day)).await?;
             }
         }
         kept.compared.retain(|d, c| theirs.get(d) == Some(&c.theirs) && mine.get(d) == c.mine.as_ref()
                                     && c.undropped == undropped && c.at.elapsed() < COMPARED_FOR);
-        let (mut added, mut remembered) = (0, true);
+        let (mut added, mut remembered) = (0, kel_complete);
         let source = source(&peer);
         // Agents read mail in the order it was stored, and ids, the order it is fetched in, are random.
         let (mut held, mut bytes, mut since) = (Vec::new(), 0, std::time::Instant::now());
@@ -2177,13 +2320,21 @@ impl Ctx {
         // the first part, not after every older day. Within a part it comes last, so when a writer is over its share
         // (`Node::charge`), its newest mail is what waits.
         let fetched: Result<()> = async {
-            for day in differ.into_iter().rev() {
+            let mut id_pages = 0usize;
+            'days: for day in differ.into_iter().rev() {
                 let (mut after, mut left) = (String::new(), Vec::new());
                 let known = kept.compared.get(&day).map(|c| &c.left);
                 loop {
                     let page: Vec<String> = match known {
                         Some(ids) => ids[ids.partition_point(|id| *id <= after)..].iter().take(IDS_PER_GET).cloned().collect(),
-                        None => call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids,
+                        None => {
+                            if id_pages >= MAX_ID_PAGES {
+                                remembered = false;
+                                break 'days;
+                            }
+                            id_pages += 1;
+                            call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids
+                        }
                     };
                     anyhow::ensure!(page.len() <= IDS_PER_GET, "oversize id page");
                     for id in &page {
@@ -2252,25 +2403,25 @@ impl Ctx {
                 let (cap, trust) = (block_in_place(|| node.store.blob_cap(&id))?, *node.trust.borrow());
                 if !kept.lacking.due(&id, cap, std::time::Instant::now()) || node.refused_from(&source, &id) { continue; }
                 if !block_in_place(|| node.fetch_now(&id, cap))? { continue; }
-                let full = cap as f64;
-                if let Err(e) = block_in_place(|| node.charge_blob(&id, full)) {
-                    node.note_refused(&id, &source, trust, &e);
-                    continue;
-                }
+                let charged = match block_in_place(|| node.charge_blob(&id, cap as f64)) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        node.note_refused(&id, &source, trust, &e);
+                        continue;
+                    }
+                };
                 let most = 4 * cap.div_ceil(3) + (1 << 20);
                 let answer = call_within(&conn, &network, &Req::Blob { id: id.clone() }, most).await;
                 if answer.is_err() { // larger than its letter says, or the line broke
-                    let _ = block_in_place(|| node.charge_blob(&id, -full));
                     kept.lacking.missed(id.clone(), cap, std::time::Instant::now());
                 }
                 let Some(b64) = answer?.blob else {
-                    let _ = block_in_place(|| node.charge_blob(&id, -full));
                     kept.lacking.missed(id, cap, std::time::Instant::now());
                     continue;
                 };
                 let data = block_in_place(|| currents_core::b64u_decode(&b64)
                     .filter(|d| (40..=cap).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id));
-                let _ = block_in_place(|| node.charge_blob(&id, data.as_ref().map_or(0, Vec::len) as f64 - full));
+                charged.came(data.as_ref().map_or(0, Vec::len));
                 match data {
                     Some(data) => {
                         block_in_place(|| node.store.put_blob(&id, &data, currents_core::now_millis()))?;
@@ -2336,14 +2487,18 @@ impl Ctx {
         }
     }
 
-    /// The peer's anchors for `days` where its set differs from this node's (`anchor::digest`).
-    async fn take_anchors(&self, conn: &Connection, network: &str, days: &[String]) -> Result<()> {
+    /// The peer's anchors for `days` where its set differs from this node's (`anchor::digest` or `digest_with_ts`).
+    async fn take_anchors(&self, conn: &Connection, network: &str, days: &[String], anchor_ts: bool) -> Result<()> {
         let trusted: std::collections::HashSet<String> =
             self.node.members.read().unwrap().full_node_keys().iter().map(currents_core::keys::fmt_key).collect();
         for chunk in days.chunks(ANCHOR_DAYS_PER_REQ) {
             let (n2, c) = (self.node.clone(), chunk.to_vec());
             let mine = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>> {
-                c.into_iter().map(|d| Ok((d.clone(), currents_core::anchor::digest(&n2.store.anchors(&[d])?)))).collect()
+                c.into_iter().map(|d| {
+                    let held = n2.store.anchors(&[d.clone()])?;
+                    let dig = if anchor_ts { currents_core::anchor::digest_with_ts(&held) } else { currents_core::anchor::digest(&held) };
+                    Ok((d, dig))
+                }).collect()
             }).await??;
             // A peer whose trust file lists more nodes sends their anchors too: only this trust file's count, and an
             // answer over two per node and day is cut, not the session (it carries mail too).
@@ -2481,20 +2636,44 @@ fn relay_mode(entries: &[String]) -> Result<RelayMode> {
     Ok(RelayMode::Custom(map))
 }
 
-/// Moves to the current epoch's encryption keys. Seeds past retention are deleted only after the node has kept,
-/// under its store key, the content key of every stored envelope they open (an error keeps them for the next try).
-fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
-    let retiring = keys.retiring(now)?;
-    if !retiring.is_empty() {
-        let n = node.rekey_before_retire(&retiring).context("keeping content keys before deleting old encryption keys")?;
+/// How long a seed past retention stays once the node is in touch, so that what waited at other nodes too comes first.
+pub(crate) const RETIRE_WAIT: Duration = Duration::from_secs(3600);
+
+/// Since when, on a clock that nobody sets, the seeds of these intervals were found past retention with the node in touch.
+#[derive(Default)]
+pub(crate) struct Retiring(std::collections::HashMap<i64, std::time::Instant>);
+
+impl Retiring {
+    /// Deletes the seeds past retention, RETIRE_WAIT after the node was `in_touch`: a letter sealed to one may still wait
+    /// at another node, and this node's clock alone doesn't say that the time is over. Before that the node keeps, under
+    /// its store key, the content key of every stored envelope they open (an error keeps them for the next try).
+    pub(crate) fn look(&mut self, node: &Node, keys: &crate::encryption_keys::EncryptionKeys, now: i64, at: std::time::Instant) -> Result<()> {
+        let past: Vec<i64> = node.epoch_keys.read().unwrap().iter().map(|(e, _)| *e).filter(|e| crate::encryption_keys::EncryptionKeys::past(*e, now)).collect();
+        if past.is_empty() || !node.in_touch(now)? { return Ok(()) }
+        self.0.retain(|e, _| past.contains(e));
+        for e in past { self.0.entry(e).or_insert(at); }
+        let mut over = keys.retiring(now)?;
+        over.retain(|(e, _)| self.0.get(e).is_some_and(|since| at.saturating_duration_since(*since) >= RETIRE_WAIT));
+        if over.is_empty() { return Ok(()) }
+        let n = node.rekey_before_retire(&over).context("keeping content keys before deleting old encryption keys")?;
         if n > 0 {
             tracing::info!("kept the content keys of {n} envelopes before deleting their epoch keys");
         }
+        keys.delete(&over.iter().map(|(e, _)| *e).collect::<Vec<_>>())?;
+        *node.epoch_keys.write().unwrap() = keys.retained()?;
+        node.forget_ended_keys();
+        Ok(())
     }
+}
+
+/// Moves to the current epoch's encryption keys.
+pub(crate) fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
     let (classical, hybrid) = keys.rotate(&node.seed, network, now)?;
+    // Before the new key is taken as done (`chores`): an error here is tried again soon, not in six hours.
+    *node.epoch_keys.write().unwrap() = keys.retained()?;
+    node.forget_ended_keys();
     *node.encryption_key.write().unwrap() = Some(classical);
     *node.hybrid_key.write().unwrap() = Some(hybrid);
-    *node.epoch_keys.write().unwrap() = keys.retained()?;
     Ok(())
 }
 
@@ -2582,9 +2761,15 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
 
     let rotating = node.clone();
     tasks.push(tokio::spawn(async move {
+        let mut retiring = Retiring::default();
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
+            // Also on a node that gets no mail, and for what a letter opened just then put back.
+            block_in_place(|| rotating.forget_ended_keys());
             let now = currents_core::now_millis();
+            if let Err(e) = block_in_place(|| retiring.look(&rotating, &keys, now, std::time::Instant::now())) {
+                tracing::error!("deleting old encryption keys: {e:#}");
+            }
             let epoch = now.div_euclid(currents_core::node_key::ROTATION_MS);
             if rotating.encryption_key.read().unwrap().as_ref().is_some_and(|k| k.epoch == epoch) { continue; }
             if let Err(e) = block_in_place(|| rotate(&rotating, &keys, &network, now)) {
@@ -2664,7 +2849,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     *node.dialer.lock().unwrap() = Some(Dialer { endpoint: endpoint.clone(), lookup: lookup.clone(), relays: in_use.clone(), since: std::time::Instant::now() });
 
     let topic = TopicId::from_bytes(node.members.read().unwrap().topic());
-    let first = peers(&node, &lookup, &relays);
+    let first = gossip_peers(&node, &peers(&node, &lookup, &relays));
     let (sender, mut receiver) = gossip.subscribe(topic, first).await?.split();
     let ctx = Ctx { endpoint: endpoint.clone(), node: node.clone(), lookup, relays: in_use,
                     local_relay: cfg.relay.clone(), sender, gate, sync };
@@ -2702,13 +2887,11 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     let mut rows = node.events.subscribe();
     tasks.push(tokio::spawn(async move {
         let mut sends = tokio::task::JoinSet::new();
-        let mut busy = std::collections::BTreeSet::new();
+        let busy = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<[u8; 32]>::new()));
         let mut again = std::collections::BTreeSet::<[u8; 32]>::new();
         loop {
             tokio::select! {
-                result = sends.join_next(), if !sends.is_empty() => {
-                    if let Some(Ok(peer)) = result { busy.remove(&peer); }
-                }
+                _ = sends.join_next(), if !sends.is_empty() => {}
                 event = rows.recv() => {
                     let mut ids = match event {
                         Ok(id) => vec![id],
@@ -2735,16 +2918,20 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 }
             }
             again.retain(|key| {
-                if busy.contains(key) { return true; }
+                let mut active = busy.lock().unwrap();
+                if active.contains(key) || active.len() >= MAX_PULL_SENDS { return true; }
                 let key = *key;
                 let Ok(peer) = EndpointId::from_bytes(&key) else { return false };
                 if !c.node.members.read().unwrap().is_node(&key) { return false; }
                 let (endpoint, line) = (c.endpoint.clone(), c.sync.lines.get(&peer));
                 let network = c.node.members.read().unwrap().network.clone();
-                busy.insert(key);
+                active.insert(key);
+                drop(active);
+                let guard = BusyGuard(busy.clone(), key);
                 sends.spawn(async move {
+                    let _guard = guard;
                     if let Some(conn) = line {
-                        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), call(&conn, &network, &Req::Pull)).await { return key; }
+                        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), call(&conn, &network, &Req::Pull)).await { return; }
                     }
                     let _ = tokio::time::timeout(Duration::from_secs(3), async {
                         let conn = endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN).await?;
@@ -2752,7 +2939,6 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                         conn.close(0u32.into(), b"done");
                         anyhow::Ok(())
                     }).await;
-                    key
                 });
                 false
             });
@@ -2829,7 +3015,11 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             hints.extend(c.node.pull.lock().unwrap().drain());
             let relays = c.relays.read().unwrap().urls::<Vec<_>>();
             let peers = peers(&c.node, &c.lookup, &relays);
+            left.retain(|p, _| peers.contains(p));
+            c.sync.prune(&peers);
             c.node.lost.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
+            c.node.accepts_pull.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
+            c.node.pull_budget.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
             if periodic { round.begin(&peers, every); }
             let now = tokio::time::Instant::now();
             let due = if periodic || now >= step { step = now + Round::STEP; round.next() } else { vec![] };
@@ -2844,9 +3034,12 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 kept.prompted = prompted;
                 sessions.start(peer, async move {
                     let began = std::time::Instant::now();
-                    let ended = match tokio::time::timeout(SESSION_TIMEOUT, c.sync_with(peer, &mut kept)).await {
+                    let longest = SESSION_TIMEOUT;
+                    #[cfg(test)]
+                    let longest = if tests::cut_off(&c.node) { Duration::from_secs(2) } else { longest };
+                    let ended = match tokio::time::timeout(longest, c.sync_with(peer, &mut kept)).await {
                         Ok(r) => r.map_err(|e| format!("{e:#}")),
-                        Err(_) => Err(format!("not done after {} s", SESSION_TIMEOUT.as_secs())),
+                        Err(_) => Err(format!("not done after {} s", longest.as_secs())),
                     };
                     let key = peer.as_bytes();
                     let dialable = relayed || c.node.members.read().unwrap().node_by_key(key).is_some_and(|n| !n.addrs.is_empty())
@@ -2857,7 +3050,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             }
             hints.retain(|k| sessions.has(k));
             // Bounded: this loop is also what dials every peer again.
-            if periodic && tokio::time::timeout(Duration::from_secs(10), c.sender.join_peers(peers)).await.is_err() {
+            if periodic && tokio::time::timeout(Duration::from_secs(10), c.sender.join_peers(gossip_peers(&c.node, &peers))).await.is_err() {
                 tracing::warn!("gossip did not take the peers to join within 10 s; syncing goes on");
             }
             // A hint during an unfinished pull stays queued. Coalesce bursts and keep
@@ -3858,7 +4051,7 @@ mod tests {
         assert_eq!(keys, None);
         assert!(matches!(ask_trust(&pod, &mut keys).0, Req::Certs));
         // One put back to an older build cannot answer: the mark is used up, so the next sync asks `certs`.
-        let mut keys = Some(Had { mark: "m".into(), unknown: None });
+        let mut keys = Some(Had { mark: "m".into(), unknown: None, dropped: 0 });
         assert!(matches!(ask_trust(&pod, &mut keys).0, Req::CertsSince { .. }));
         assert!(matches!(ask_trust(&pod, &mut keys).0, Req::Certs));
     }
@@ -3885,6 +4078,125 @@ mod tests {
         forged.sig = mac.seed.kem_record(None).sig;
         let r = Resp { keys_mark: Some("m".into()), kems: vec![forged], ..Default::default() };
         assert_eq!(take_keys(&pod, peer, &network, &r, currents_core::now_millis(), None), None);
+    }
+
+    /// The key records of trusted computers and agents come first in an answer, and what is left is shared among those who
+    /// vouch, however many keys one of them names. 500 newcomers fit in beside 5400 keys.
+    #[test]
+    fn trusted_keys_come_first_and_each_voucher_has_a_share() {
+        use currents_core::current::{Event, VouchEntry};
+        use currents_core::kem::IdentityKem;
+        let (mac, pod, ops, bob) = crate::node::tests::sealed_net();
+        let seed = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
+        let dana = pod.verify(&crate::node::tests::token(&seed, "dana", &pod)).unwrap();
+        // Keys in the order of FIRST, the first byte: only their form is looked at.
+        let keys = |first: u8, n: usize| -> Vec<String> {
+            (0u32..).map(|i| { let mut k = [0; 32]; k[0] = first; k[1..5].copy_from_slice(&i.to_be_bytes()); fmt_key(&k) })
+                .filter(|k| parse_key(k).is_ok()).take(n).collect()
+        };
+        let vouch = |at: &Node, who: &crate::node::Caller, with: &str, name: &str, keys: &[String], each: usize| {
+            for (c, part) in keys.chunks(200 * each).enumerate() {
+                let id = at.new_current(who, &format!("{name}{c}"), &[with.into()], "", false).unwrap().0;
+                let members = part.chunks(each).enumerate().map(|(i, k)| {
+                    let n = format!("{name}{c}x{i}");
+                    VouchEntry { sub: format!("agent:{n}"), name: n, key: k[0].clone(), nodes: k[1..].to_vec() }
+                }).collect();
+                at.current_send(who, &id, serde_json::json!({ "text": "vouched" }), Some(&Event::Vouch { members })).unwrap();
+            }
+        };
+        let (many, newcomers) = (keys(0, 5400), keys(0xf0, 1000));
+        vouch(&mac, &bob, "dana", "many", &many, 9);
+        vouch(&pod, &dana, "h.bob", "new", &newcomers, 2);
+        let sent: Vec<String> = pod.store.read().prepare("SELECT env_id FROM messages WHERE day != 'local' AND node = ? ORDER BY id").unwrap()
+            .query_map([fmt_key(&pod.me())], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        for e in pod.store.envelopes(&sent).unwrap() { mac.ingest(serde_json::from_str(&e).unwrap()).unwrap(); }
+        for key in many.iter().chain(&newcomers) {
+            mac.store.put_identity_kem(&IdentityKem { key: key.clone(), mlkem: "x".into(), sig: "x".into() }, false).unwrap();
+        }
+        mac.store.put_identity_kem(&seed.kem_record(None), false).unwrap();
+        let known = mac.known_identities();
+        assert!(many.iter().chain(&newcomers).all(|k| known.contains(&parse_key(k).unwrap())), "all are known");
+        let given: Vec<String> = mac.kem_records(None).into_iter().map(|r| r.key).collect();
+        assert!(given.len() <= MAX_KEMS, "{}: a peer looks at no more", given.len());
+        let at = |k: &String| given.iter().position(|g| g == k);
+        let first = given.iter().position(|k| many.contains(k) || newcomers.contains(k)).unwrap();
+        for k in [pod.me(), ops.me(), seed.public()] { assert!(at(&fmt_key(&k)).is_some_and(|i| i < first), "a trusted one: {}", at(&fmt_key(&k)).is_some()); }
+        assert_eq!(newcomers.iter().filter(|k| at(k).is_some()).count(), 1000);
+    }
+
+    /// Key records of nobody known here go once they are many, and there is room for a member's. Should one of them be
+    /// somebody's again, the peers are asked for all.
+    #[test]
+    fn key_records_of_nobody_known_make_room() {
+        let (mac, pod, ops, _) = crate::node::tests::sealed_net();
+        let dana = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
+        let fill = |from: i64, to: i64| mac.store.conn().execute("WITH RECURSIVE c(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM c WHERE i < ?2)
+            INSERT INTO identity_kems SELECT 'nobody' || i, json_object('key', 'nobody' || i, 'mlkem', 'x', 'sig', 'x') FROM c", [from, to]).unwrap();
+        let strangers = || -> i64 { mac.store.conn().query_row("SELECT count(*) FROM identity_kems WHERE key LIKE 'nobody%'", [], |r| r.get(0)).unwrap() };
+        let mut keys = None;
+        for _ in 0..3 { trust_from(&pod, &mac, &mut keys); }
+        let newcomer = |name: &str| {
+            let s = Seed::generate();
+            mac.members.write().unwrap().members.push(currents_core::Member {
+                name: name.into(), sub: format!("agent:{name}"), key: fmt_key(&s.public()), aid: None, kel_sn: None });
+            take_kems(&mac, &[s.kem_record(None)], "pod");
+            let list = mac.members.read().unwrap().clone();
+            mac.store.identity_kem(&s.public(), &list, None).unwrap().is_some()
+        };
+        fill(1, 100);
+        assert!(newcomer("fern"));
+        assert_eq!(strangers(), 100, "a few stay");
+        keys.as_mut().unwrap().unknown = None;
+        assert!(matches!(ask_trust(&mac, &mut keys.clone()).0, Req::CertsSince { .. }));
+        fill(101, 100_000);
+        let known: Vec<String> = mac.kem_records(None).into_iter().map(|r| r.key).collect();
+        assert!([pod.me(), ops.me(), dana.public()].iter().all(|k| known.contains(&fmt_key(k))));
+        assert!(newcomer("moss"), "there is room for a member's");
+        assert_eq!(strangers(), 0);
+        let still: Vec<String> = mac.kem_records(None).into_iter().map(|r| r.key).collect();
+        assert!(known.iter().all(|k| still.contains(k)), "of whoever is known, none goes");
+        assert!(matches!(ask_trust(&mac, &mut keys).0, Req::Certs));
+        assert!(newcomer("fig"));
+    }
+
+    /// An identity's key record is written once, in one form, however often others of the same key come: only a bound one
+    /// replaces an unbound one. A second key of one identity, or of a node in one interval, does not end the mark.
+    #[test]
+    fn a_key_record_is_written_once_in_one_form() {
+        use currents_core::kem::IdentityKem;
+        use currents_core::node_key::{NodeHybridKey, ROTATION_MS};
+        let (mac, pod, ops, _) = crate::node::tests::sealed_net();
+        let list = pod.members.read().unwrap().clone();
+        let padded = |r: &IdentityKem| IdentityKem { sig: format!("{}==", r.sig), ..r.clone() };
+        let (old, bound) = (ops.seed.kem_record(None), ops.seed.kem_record(Some(&list.network)));
+        let held = || pod.store.identity_kem_records(std::slice::from_ref(&bound.key)).unwrap().remove(0);
+        assert_eq!(held(), old);
+        assert_eq!(take_kems(&pod, &[padded(&bound)], "mac"), (false, false));
+        assert_eq!(held(), bound, "bound now, and in the one form");
+        let version = pod.store.key_records_version();
+        for _ in 0..3 {
+            for r in [&bound, &padded(&bound), &old, &padded(&old)] { assert_eq!(take_kems(&pod, std::slice::from_ref(r), "mac"), (false, false)); }
+        }
+        assert_eq!((held(), pod.store.key_records_version()), (bound.clone(), version));
+        // As a node before 0.5.10 may have stored it: it counts, and is written in the one form when that comes.
+        pod.store.conn().execute("UPDATE identity_kems SET record = ?1 WHERE key = ?2", [&serde_json::to_string(&padded(&bound)).unwrap(), &bound.key]).unwrap();
+        assert!(pod.store.identity_kem(&ops.me(), &list, None).unwrap().is_some());
+        take_kems(&pod, std::slice::from_ref(&old), "mac");
+        assert_eq!(held(), padded(&bound), "not by an unbound one");
+        take_kems(&pod, std::slice::from_ref(&bound), "mac");
+        assert_eq!(held(), bound);
+        // Another ML-KEM key, signed by the same identity: the first stays, and the peer's mark counts on.
+        let mut other = IdentityKem { mlkem: Seed::generate().kem_record(None).mlkem, ..bound.clone() };
+        other.sig = currents_core::b64u(&ops.seed.sign(&currents_core::signed(currents_core::wire::IDENTITY_MLKEM, &list.network, &[other.key.as_bytes(), other.mlkem.as_bytes()])));
+        assert!(other.verify(&list, None).is_ok());
+        assert_eq!(take_kems(&pod, &[other], "mac"), (false, false));
+        assert_eq!(held(), bound);
+        let peer = EndpointId::from_bytes(&mac.me()).unwrap();
+        let epoch = currents_core::now_millis().div_euclid(ROTATION_MS);
+        for _ in 0..2 {
+            let r = Resp { keys_mark: Some("m".into()), hybrid_keys: vec![NodeHybridKey::issue(&ops.seed, &list.network, epoch, &Seed::generate())], ..Default::default() };
+            assert!(take_keys(&pod, peer, &list.network, &r, currents_core::now_millis(), None).is_some());
+        }
     }
 
     /// A session that panics (or is stopped) leaves its peer free for the next one.
@@ -3980,6 +4292,197 @@ mod tests {
         Ok(())
     }
 
+    /// Nodes of moss (n0), of `at_1` and of `at_2`, not started yet, which know each other's agents, and moss's key.
+    fn moss_and_others(at_1: &[&str], at_2: &[&str]) -> Result<(Seed, Vec<Seed>, Vec<Stopped>)> {
+        let seeds = vec![Seed::generate(), Seed::generate(), Seed::generate()];
+        let mut list = on_loopback(&[&seeds[0], &seeds[1], &seeds[2]], "");
+        for (entry, names) in list.nodes.iter_mut().zip([&["moss"][..], at_1, at_2]) { entry.names = names.iter().map(|n| n.to_string()).collect(); }
+        let nodes = stopped(&[list.clone(), list.clone(), list], &seeds, &[])?;
+        let moss = Seed::generate();
+        for ((node, ..), names) in nodes.iter().zip([&["moss"][..], at_1, at_2]) {
+            for n in names { crate::node::tests::hold(node, n, if *n == "moss" { &moss } else { Box::leak(Box::new(Seed::generate())) }); }
+            node.certify_identities();
+        }
+        for (from, ..) in &nodes {
+            for (to, ..) in nodes.iter().filter(|(to, ..)| to.me() != from.me()) {
+                for c in from.store.certs_at(None, i64::MAX)? { to.take_cert(&c)?; }
+                for r in from.kem_records(None) { to.store.put_identity_kem(&r, false)?; }
+                to.receipt_node(&fmt_key(&from.me()));
+            }
+        }
+        Ok((moss, seeds, nodes))
+    }
+
+    /// What the mailbox has said of letters that did not arrive, once the time for it has come for all.
+    fn told_undelivered(node: &Node) -> Vec<String> {
+        node.store.conn().execute("UPDATE alarms SET due = 0", []).unwrap();
+        node.check_alarms();
+        let db = node.store.conn();
+        let mut st = db.prepare("SELECT text FROM messages WHERE thread = 'undelivered' ORDER BY id").unwrap();
+        let all = st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        all
+    }
+
+    /// moss got a new key while its letter waited: dana's node was reached and refuses it. The notice says so, and what to do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn who_wrote_a_refused_letter_reads_that_it_was_refused() -> Result<()> {
+        let (moss, seeds, mut nodes) = moss_and_others(&["dana"], &["eve"])?;
+        nodes.pop();
+        let node = nodes[0].0.clone();
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", &node)).unwrap();
+        let p = node.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": "hello" })).unwrap();
+        let network = node.bound_network(&node.members.read().unwrap());
+        let gone = currents_core::Revocation::sign(&seeds[0], network.as_deref(), "moss", &moss.public(), &currents_core::now_ts());
+        node.take_revocation(&gone)?;
+        node.opts.identities.write().unwrap().clear();
+        crate::node::tests::hold(&node, "moss", &Seed::generate());
+        node.certify_identities();
+        let up = running(nodes).await?;
+        let peer = seeds[1].public();
+        until("dana's node has said it", || node.refused_by(&peer, &p.row.env_id).is_some()).await;
+        assert!(!up[1].0.store.has(&p.row.env_id)?);
+        for (_, net) in up { net.shutdown().await?; }
+        node.lost.lock().unwrap().clear();
+        let again = |n: &Node| n.store.conn().execute("INSERT INTO alarms (env_id, due) VALUES (?, 0)", [&p.row.env_id]).unwrap();
+        let told = told_undelivered(&node);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("The computer n1 was reached and refused the message: it is signed with the key moss had before") && told[0].contains("Send it again"), "{told:?}");
+        for wrong in ["may be down", "stays queued", "goes out"] { assert!(!told[0].contains(wrong), "{wrong}: {told:?}"); }
+
+        // A node of an older release says nothing of it.
+        node.hear_refusals(&peer, Default::default());
+        again(&node);
+        let told = told_undelivered(&node);
+        assert!(told[1].contains("n1 can be reached but has not confirmed the message") && !told[1].contains("may be down"), "{told:?}");
+        // Nobody has reached it since.
+        node.synced.lock().unwrap().clear();
+        again(&node);
+        let told = told_undelivered(&node);
+        assert!(told[2].contains("it may be down or unreachable. The message stays queued"), "{told:?}");
+        Ok(())
+    }
+
+    /// A guest hears why a letter was refused only under its own names, by what it is when it asks, and nobody hears of a letter
+    /// that another node wrote. Its writers read the same of a name that is here and of one that is not.
+    #[test]
+    fn a_refusal_tells_a_guest_nothing_of_other_names() {
+        use crate::node::tests::{hold, token};
+        // The host lets node 0 in for the exact name moss. fern and moss.tests are here, nobody and moss.lamps nowhere.
+        const OTHERS: [&str; 4] = ["fern", "nobody", "moss.tests", "moss.lamps"];
+        let (moss, seeds, nodes) = moss_and_others(&["dana", "fern", "moss.tests"], &["eve"]).unwrap();
+        let (guest, host) = (nodes[0].0.clone(), nodes[1].0.clone());
+        let me = seeds[0].public();
+        let as_guest = |yes: bool| host.members.write().unwrap().scoped =
+            if yes { vec![currents_core::ScopedNode { key: fmt_key(&me), share: vec!["dana".into()] }] } else { vec![] };
+        as_guest(true);
+        // At home the guest calls its agents what it likes, and knows nothing of the host's.
+        guest.members.write().unwrap().nodes[0].names.extend(OTHERS.map(String::from));
+        guest.store.conn().execute("DELETE FROM certs WHERE lname IN ('fern', 'moss.tests')", []).unwrap();
+        guest.refresh();
+        let letter = |name: &str, seed: &Seed| {
+            let who = guest.verify(&token(seed, name, &guest)).unwrap();
+            let p = guest.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("from {name}") })).unwrap();
+            serde_json::from_str::<Envelope>(&guest.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap()[0]).unwrap()
+        };
+        let others = OTHERS.map(|n| {
+            let seed = Seed::generate();
+            hold(&guest, n, &seed);
+            guest.certify_identities();
+            letter(n, &seed)
+        });
+        for e in &others {
+            assert!(take(&host, e.clone(), "test").is_none() && host.refused_now(&e.id), "refused");
+            assert!(host.refusals_for(&me).is_empty(), "and not a word of it");
+        }
+        // moss is its own name: its key was taken back, and only the host has heard of that.
+        let own = letter("moss", &moss);
+        let network = host.bound_network(&host.members.read().unwrap());
+        host.take_revocation(&currents_core::Revocation::sign(&seeds[0], network.as_deref(), "moss", &moss.public(), &currents_core::now_ts())).unwrap();
+        assert!(take(&host, own.clone(), "test").is_none());
+        let only_own = BTreeMap::from([(own.id.clone(), "unknown".to_string())]);
+        assert_eq!(host.refusals_for(&me), only_own);
+
+        // What the guest's agents read: of all four other names the same.
+        guest.hear_refusals(&seeds[1].public(), host.refusals_for(&me));
+        guest.synced.lock().unwrap().insert(seeds[1].public(), i64::MAX);
+        let told = told_undelivered(&guest);
+        let of = |id: &str| told.iter().find(|t| t.contains(&currents_core::short_id(id))).unwrap().split_once(" has no ").unwrap().1.to_string();
+        assert!(of(&own.id).contains("was reached and refused the message"), "{told:?}");
+        let texts: std::collections::HashSet<String> = others.iter().map(|e| of(&e.id)).collect();
+        assert!(texts.len() == 1 && texts.iter().all(|t| t.contains("has not confirmed the message")), "{told:?}");
+
+        // Trusted in full it knows all names anyway. A guest again, or off the trust file, it hears no more than such a one.
+        as_guest(false);
+        let all = host.refusals_for(&me);
+        assert_eq!(others.each_ref().map(|e| all[&e.id].as_str()), ["key", "unknown", "key", "unknown"]);
+        as_guest(true);
+        assert_eq!(host.refusals_for(&me), only_own);
+        as_guest(false);
+        host.members.write().unwrap().nodes.retain(|n| n.key != fmt_key(&me));
+        assert!(host.refusals_for(&me).is_empty());
+
+        // A letter that names another node as its writer, without that node's signature.
+        let mut made_up = others[0].clone();
+        made_up.node = fmt_key(&seeds[2].public());
+        assert!(host.ingest(made_up.clone()).is_err_and(|e| { host.keep_refusal(&made_up.node, &made_up.id, &e); true }));
+        assert!(host.refusals_for(&seeds[2].public()).is_empty());
+    }
+
+    /// Refused while its node was trusted in full, asked for as a guest and off the trust file.
+    #[test]
+    fn a_refusal_filed_in_full_trust_is_not_told_to_a_guest() {
+        use currents_core::envelope::NotASender;
+        for off in [false, true] {
+            let (_, seeds, nodes) = moss_and_others(&["dana", "fern"], &["eve"]).unwrap();
+            let (host, me, id) = (nodes[1].0.clone(), seeds[0].public(), "a".repeat(64));
+            host.keep_refusal(&fmt_key(&me), &id, &NotASender::OtherKey("fern".into()).into());
+            assert_eq!(host.refusals_for(&me).len(), 1, "trusted in full");
+            {
+                let mut m = host.members.write().unwrap();
+                if off { m.nodes.retain(|n| n.key != fmt_key(&me)); }
+                else { m.scoped = vec![currents_core::ScopedNode { key: fmt_key(&me), share: vec!["dana".into()] }]; }
+            }
+            assert!(host.refusals_for(&me).is_empty(), "off the trust file: {off}");
+        }
+    }
+
+    /// More readers than get receipts: one notice, with a number and a few names, for those whose computer is off. None for a
+    /// second post that only they are missing, and none for somebody added after the post.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_post_to_many_says_how_many_have_not_got_it() -> Result<()> {
+        use currents_core::current::{Event, History};
+        let there: Vec<String> = (1..=9).map(|i| format!("d{i}")).collect();
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        let (moss, seeds, mut nodes) = moss_and_others(&there, &["e1", "e2", "e3", "e4", "e5"])?;
+        nodes.pop();
+        let node = nodes[0].0.clone();
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", &node)).unwrap();
+        let up = running(nodes).await?;
+        let arrives = |id: String| { let (node, home) = (node.clone(), vec![fmt_key(&seeds[1].public())]);
+                                     async move { until("n1 lists it", || node.has_listed(&id, &home)).await } };
+        let post = |to: &str, text: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": text })).unwrap().row.env_id.clone();
+        let all = format!("{},e1,e2,e3,e4,e5", there.join(","));
+        arrives(post(&all, "one")).await;
+        let told = told_undelivered(&node);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("is not known to have arrived for 5 of 14: e1, e2, e3 and 2 more. ") && !told[0].contains("d1 "), "{told:?}");
+        arrives(post(&all, "two")).await;
+        assert_eq!(told_undelivered(&node).len(), 1, "the same are missing");
+        arrives(post(&there.join(","), "three")).await;
+        assert_eq!(told_undelivered(&node).len(), 1, "all have it");
+
+        let event = Event::Create { private: true, history: History::Full, topic: String::new(), members: there.iter().map(|n| n.to_string()).collect() };
+        node.current_send(&who, "moss/plan", serde_json::json!({ "text": "a current" }), Some(&event)).unwrap();
+        let id = node.current_send(&who, "moss/plan", serde_json::json!({ "text": "hello" }), None).unwrap().row.env_id.clone();
+        node.current_op(&who, &serde_json::json!({ "op": "add", "current": "moss/plan", "members": ["e1"] })).unwrap();
+        arrives(id.clone()).await;
+        assert!(node.store.row_of(&id)?.unwrap().readers.unwrap().contains(",e1,"), "e1 can read it");
+        node.store.conn().execute("DELETE FROM alarms WHERE env_id != ?", [&id])?;
+        assert_eq!(told_undelivered(&node).len(), 1, "e1 came after it");
+        for (_, net) in up { net.shutdown().await?; }
+        Ok(())
+    }
+
     const CLOSELY: Watch = Watch { look: Duration::from_millis(100), still: Duration::from_secs(600), frozen: Duration::from_secs(600), alone: Duration::from_secs(600), longest: Duration::from_secs(600) };
 
     /// `stopped` nodes under a `Keeper` each, as the program runs them.
@@ -4030,6 +4533,113 @@ mod tests {
         until("both have synced again", || synced(0, 1) && synced(1, 0)).await;
         for (_, keeper) in up { keeper.shutdown().await; }
         Ok(())
+    }
+
+    /// A letter to a node whose key for the interval of `at` is this one, by a.alice at `writer`, dated `at`.
+    fn sealed_to(key: &Seed, writer: &Seed, list: &currents_core::MemberList, alice: &Seed, text: &str, at: i64) -> Envelope {
+        let ts = currents_core::ts_from_millis(at);
+        let e = crate::node::tests::envelope_at(writer, list, alice, text, ts.clone(), "");
+        let o = e.open_by(&[currents_core::crypto::OpeningKey::identity(alice)]).unwrap().unwrap();
+        Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts, from: "a.alice", to: "all", mode: Mode::Members, body: &o.body, blobs: vec![],
+            attest: o.header.attest.clone(), recipients: &list.all_keys() }, writer, &[currents_core::crypto::OpeningKey::epoch(key).target()]).unwrap()
+    }
+
+    /// `peer` has finished a sync that began at `began`, and its key for the interval of `epoch_at` came with it.
+    fn in_touch_with(node: &Node, peer: &Seed, network: &str, began: i64, epoch_at: i64) {
+        let epoch = epoch_at.div_euclid(currents_core::node_key::ROTATION_MS);
+        node.store.remember_hybrid_key(&currents_core::node_key::NodeHybridKey::issue(peer, network, epoch, &Seed::from_bytes([7; 32]))).unwrap();
+        node.synced.lock().unwrap().insert(peer.public(), began);
+    }
+
+    /// A computer that was off for weeks opens what waited for it, and then deletes the keys.
+    #[test]
+    fn letters_that_waited_for_weeks_open_and_then_the_keys_go() {
+        for days in [15, 60] {
+            let (node, alice, other, list, _rx) = crate::node::tests::setup();
+            let dir = std::env::temp_dir().join(format!("currents-days-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+            let (now, hour) = (currents_core::now_millis(), 3_600_000);
+            let off = now - days * 24 * hour;
+            rotate(&node, &keys, &list.network, off).unwrap();
+            let key = node.epoch_keys.read().unwrap()[0].1.clone();
+            let letter = |text: &str, at: i64| sealed_to(&key, &other, &list, &alice, text, at);
+            let (first, second) = (letter("just after", off), letter("hours later", off + 6 * hour));
+
+            // It is on again. What was sealed to its last key comes while it is in touch, and from another node a bit later.
+            rotate(&node, &keys, &list.network, now).unwrap();
+            let (mut retiring, start) = (Retiring::default(), std::time::Instant::now());
+            retiring.look(&node, &keys, now, start + 2 * RETIRE_WAIT).unwrap();
+            in_touch_with(&node, &other, &list.network, off, now);
+            retiring.look(&node, &keys, now, start + 4 * RETIRE_WAIT).unwrap();
+            assert_eq!(node.ingest(first.clone()).unwrap().unwrap().text.as_deref(), Some("just after"), "{days} days");
+            in_touch_with(&node, &other, &list.network, now, now);
+            let start = start + 5 * RETIRE_WAIT;
+            retiring.look(&node, &keys, now, start).unwrap();
+            retiring.look(&node, &keys, now, start + RETIRE_WAIT - Duration::from_secs(1)).unwrap();
+            assert_eq!(node.ingest(second.clone()).unwrap().unwrap().text.as_deref(), Some("hours later"), "{days} days");
+
+            retiring.look(&node, &keys, now, start + RETIRE_WAIT).unwrap();
+            assert_eq!(keys.retained().unwrap().len(), 1, "only today's is left");
+            for e in [&first, &second] {
+                assert!(e.open_by(&node.opening_keys(e.ts_ms())).unwrap().is_none());
+                assert!(node.store.content_key(&e.id).unwrap().is_some(), "still read here");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A clock that is weeks ahead for a moment, or for hours, costs no key: the other nodes go by another time.
+    #[test]
+    fn a_clock_weeks_ahead_costs_no_key_in_use() {
+        let (node, alice, other, list, _rx) = crate::node::tests::setup();
+        let dir = std::env::temp_dir().join(format!("currents-days-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let (now, day) = (currents_core::now_millis(), 86_400_000);
+        rotate(&node, &keys, &list.network, now).unwrap();
+        let key = node.epoch_keys.read().unwrap()[0].1.clone();
+        for ahead in [15 * day, 400 * day] {
+            // It syncs meanwhile, and the other node's key is one of today.
+            in_touch_with(&node, &other, &list.network, now + ahead, now);
+            rotate(&node, &keys, &list.network, now + ahead).unwrap();
+            let (mut retiring, start) = (Retiring::default(), std::time::Instant::now());
+            for hours in 0..5 { retiring.look(&node, &keys, now + ahead, start + hours * RETIRE_WAIT).unwrap(); }
+            rotate(&node, &keys, &list.network, now).unwrap();
+            let e = sealed_to(&key, &other, &list, &alice, &format!("{ahead} ahead"), now);
+            assert!(node.ingest(e).unwrap().unwrap().text.is_some(), "{} days ahead", ahead / day);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A node alone goes by its own clock. With others, one whose clock agrees is enough, however many disagree. No other
+    /// node makes a key go that is young by this node's own clock.
+    #[test]
+    fn nobody_else_holds_old_keys_or_hurries_young_ones() {
+        let (now, day) = (currents_core::now_millis(), 86_400_000);
+        let left = |alone: bool, others: &[i64], made: i64| {
+            let (mut node, pod, ops, list) = crate::node::tests::homes();
+            let peers = [Seed::from_bytes(*pod.seed.bytes()), ops];
+            if alone {
+                let me = fmt_key(&node.me());
+                node.members.get_mut().unwrap().nodes.retain(|n| n.key == me);
+            }
+            let dir = std::env::temp_dir().join(format!("currents-days-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+            rotate(&node, &keys, &list.network, made).unwrap();
+            rotate(&node, &keys, &list.network, now).unwrap();
+            for (peer, off) in peers.iter().zip(others) { in_touch_with(&node, peer, &list.network, now, now + off); }
+            let (mut retiring, start) = (Retiring::default(), std::time::Instant::now());
+            for hours in 0..4 { retiring.look(&node, &keys, now, start + hours * RETIRE_WAIT).unwrap(); }
+            let left = keys.retained().unwrap().len();
+            std::fs::remove_dir_all(dir).unwrap();
+            left
+        };
+        let (old, young) = (now - 15 * day, now - 13 * day);
+        assert_eq!(left(true, &[], old), 1, "alone");
+        assert_eq!(left(true, &[], young), 2, "alone, a young key");
+        assert_eq!(left(false, &[], old), 2, "others that were not reached");
+        assert_eq!(left(false, &[-40 * day], old), 2, "one, and its clock is wrong");
+        assert_eq!(left(false, &[-40 * day, 0], old), 1, "one of two agrees");
+        for off in [15, 400] { assert_eq!(left(false, &[off * day, off * day], young), 2, "all others are {off} days ahead"); }
     }
 
     /// While its only peer is off, a node opens its network anew, seldom; the peer is found once it is there.
@@ -4736,17 +5346,40 @@ mod tests {
     /// An attachment whose fetch breaks off costs its writer nothing: more of them than a writer's share holds are all asked for.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fetch_that_breaks_off_is_not_charged_to_the_writer() -> Result<()> {
+        breaking_off(false).await
+    }
+
+    /// The same where the peer never ends its answer and the time for the whole sync runs out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fetch_that_is_cut_off_is_not_charged_to_the_writer() -> Result<()> {
+        breaking_off(true).await
+    }
+
+    static CUT_OFF: std::sync::Mutex<Vec<PublicKey>> = std::sync::Mutex::new(Vec::new());
+
+    /// Whether the syncs of NODE have two seconds instead of an hour.
+    pub(super) fn cut_off(node: &Node) -> bool {
+        CUT_OFF.lock().unwrap().contains(&node.me())
+    }
+
+    /// ENDLESS: the peer goes on with its answer for ever.
+    async fn breaking_off(endless: bool) -> Result<()> {
         use crate::node::tests::{junk, throwaway};
         /// Answers a question for an attachment with half an answer, and tells what it is asked.
         #[derive(Debug)]
-        struct Peer(mpsc::UnboundedSender<String>);
+        struct Peer(mpsc::UnboundedSender<String>, bool);
         impl ProtocolHandler for Peer {
             async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                     let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
                     let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let half = matches!(req, Req::Blob { .. });
                     let resp = if let Req::Blob { id } = req { let _ = self.0.send(id); b"{\"blob\":\"".to_vec() } else { serde_json::to_vec(&Resp::default()).unwrap() };
                     send.write_all(&resp).await.map_err(AcceptError::from_err)?;
+                    while half && self.1 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        send.write_all(b"A").await.map_err(AcceptError::from_err)?;
+                    }
                     send.finish().map_err(AcceptError::from_err)?;
                 }
                 Ok(())
@@ -4762,7 +5395,8 @@ mod tests {
         let peer = endpoint_builder(false, false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
         let (tx, mut asked) = mpsc::unbounded_channel();
-        let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx)).spawn();
+        let router = Router::builder(peer).accept(SYNC_ALPN, Peer(tx, endless)).spawn();
+        if endless { CUT_OFF.lock().unwrap().push(node.me()); }
         let nodes = running(nodes).await?;
         let mut seen = std::collections::BTreeSet::new();
         let all = tokio::time::timeout(Duration::from_secs(90), async {
@@ -5050,5 +5684,293 @@ mod tests {
         });
         drop(node);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Relayed joiners share one relay URL across unrelated NAT'd machines, so they must not collide under
+    /// `MAX_STRANGERS_PER_ADDRESS`; per-node, direct-IP and total caps still apply.
+    #[test]
+    fn relayed_strangers_do_not_collide_under_per_address_cap() {
+        let relay: RelayUrl = "https://use1-1.relay.n0.iroh.link/".parse().unwrap();
+        let relayed = remote_address(Some(&iroh::TransportAddr::Relay(relay)));
+        assert_eq!(relayed, None, "a relay URL identifies the relay, not one peer's host");
+        assert_eq!(remote_address(None), None);
+        let direct = remote_address(Some(&iroh::TransportAddr::Ip("203.0.113.7:41234".parse().unwrap())));
+        assert_eq!(direct.as_deref(), Some("203.0.113.7"));
+
+        fn entry_key(s: &([u8; 32], Option<String>)) -> ([u8; 32], Option<&str>) { (s.0, s.1.as_deref()) }
+        // 200 distinct relayed peers fit without triggering the 128 per-address eviction.
+        let mut list: Vec<([u8; 32], Option<String>)> = Vec::new();
+        for i in 0..200u16 {
+            let mut node = [0u8; 32];
+            node[..2].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(evict_stranger(&list, node, None, entry_key), None, "relayed peer {i} should not evict");
+            list.push((node, None));
+        }
+        // Per-node cap (MAX_STRANGERS_PER_NODE = 4) still evicts for relayed peers.
+        let flood_node = [99u8; 32];
+        for _ in 0..MAX_STRANGERS_PER_NODE {
+            assert_eq!(evict_stranger(&list, flood_node, None, entry_key), None);
+            list.push((flood_node, None));
+        }
+        assert_eq!(evict_stranger(&list, flood_node, None, entry_key), Some(200));
+
+        // Total cap (MAX_STRANGERS = 256) still evicts oldest overall.
+        let mut full: Vec<([u8; 32], Option<String>)> = (0..MAX_STRANGERS as u16).map(|i| {
+            let mut node = [1u8; 32];
+            node[..2].copy_from_slice(&i.to_le_bytes());
+            (node, None)
+        }).collect();
+        assert_eq!(evict_stranger(&full, [255u8; 32], None, entry_key), Some(0));
+        full.clear();
+
+        // Direct IP per-address cap (MAX_STRANGERS_PER_ADDRESS = 128) still evicts oldest from that IP.
+        for i in 0..MAX_STRANGERS_PER_ADDRESS as u16 {
+            let mut node = [2u8; 32];
+            node[..2].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(evict_stranger(&full, node, direct.as_deref(), entry_key), None);
+            full.push((node, direct.clone()));
+        }
+        assert_eq!(evict_stranger(&full, [254u8; 32], direct.as_deref(), entry_key), Some(0));
+    }
+
+    /// Sync client response caps, day validation, per-peer pull hint rate limiting, and `Ids` page cap.
+    #[test]
+    fn sync_client_caps_and_pull_budget() {
+        assert!(max_resp(&Req::Pull) <= (16 << 10));
+        assert!(max_resp(&Req::Days) <= (2 << 20));
+        assert!(max_resp(&Req::Ids { day: "2026-12-26".into(), after: String::new() }) <= (256 << 10));
+        assert!(max_resp(&Req::Receipts { ack: vec![], since: None }) <= (512 << 10));
+        assert!(max_resp(&Req::Certs) < MAX_RESP);
+        assert_eq!(max_resp(&Req::Blob { id: "x".into() }), MAX_RESP);
+
+        let mut ok_days = BTreeMap::new();
+        ok_days.insert("2026-12-26".into(), "1:abc".into());
+        assert!(check_days(&ok_days).is_ok());
+
+        let mut bad_day = BTreeMap::new();
+        bad_day.insert("not-a-day".into(), "1:abc".into());
+        assert!(check_days(&bad_day).is_err());
+
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_SYNC_DAYS {
+            let day = currents_core::anchor::day_of(1_700_000_000_000 - (i as i64) * 86_400_000);
+            too_many.insert(day, "1:abc".into());
+        }
+        assert!(check_days(&too_many).is_err());
+
+        // Pull hints: bursts up to MAX_PULL_HINTS wake at once; floods within PULL_WINDOW are ignored per peer.
+        let (node, _, peer, list, _rx) = crate::node::tests::setup();
+        let req = serde_json::to_vec(&(&list.network, Req::Pull)).unwrap();
+        for i in 0..MAX_PULL_HINTS {
+            answer(&node, &peer.public(), &req).unwrap();
+            assert!(node.pull.lock().unwrap().remove(&peer.public()), "pull hint {i} should be accepted");
+        }
+        answer(&node, &peer.public(), &req).unwrap();
+        assert!(!node.pull.lock().unwrap().contains(&peer.public()), "excess pull hint should be rate-limited");
+
+        // Another peer's budget is independent, and advancing past PULL_WINDOW refills the first peer's budget.
+        let mut budget = PullBudget::default();
+        let start = std::time::Instant::now();
+        let p1 = [1u8; 32];
+        let p2 = [2u8; 32];
+        for _ in 0..MAX_PULL_HINTS { assert!(budget.allow(p1, start)); }
+        assert!(!budget.allow(p1, start + Duration::from_secs(1)));
+        assert!(budget.allow(p2, start + Duration::from_secs(1)));
+        assert!(budget.allow(p1, start + PULL_WINDOW + Duration::from_secs(1)));
+    }
+
+    /// A malicious peer returning endless valid sorted `Ids` pages stops at `MAX_ID_PAGES` instead of looping for an hour.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_stops_at_max_id_pages_against_endless_peer() -> Result<()> {
+        #[derive(Debug)]
+        struct EndlessIds { cur: Arc<AtomicU64>, peak: Arc<AtomicU64> }
+        impl ProtocolHandler for EndlessIds {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let mut resp = Resp::default();
+                    match req {
+                        Req::Days => {
+                            self.cur.store(0, Relaxed);
+                            resp.days = [("2026-12-26".to_string(), "999999:fake".into())].into();
+                        }
+                        Req::Ids { .. } => {
+                            let p = self.cur.fetch_add(1, Relaxed);
+                            self.peak.fetch_max(p + 1, Relaxed);
+                            let base = p * IDS_PER_GET as u64;
+                            resp.ids = (0..IDS_PER_GET as u64).map(|i| format!("{:064x}", base + i + 1)).collect();
+                        }
+                        Req::Get { ids } => resp.taken = Some(ids.len()),
+                        _ => {}
+                    }
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c) = (Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&a, &c], "olga");
+        let mut nodes = stopped(&[list.clone(), list], &[a, c.clone()], &[])?;
+        let (_, addr, ..) = nodes.pop().unwrap();
+        let (cur, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, EndlessIds { cur, peak: peak.clone() }).spawn();
+        let nodes = running(nodes).await?;
+        until("sync hits the page cap and completes a session", || nodes[0].0.synced.lock().unwrap().contains_key(&c.public())).await;
+        assert_eq!(peak.load(Relaxed), MAX_ID_PAGES as u64, "each session should stop cleanly at MAX_ID_PAGES");
+        for (_, net) in nodes { net.shutdown().await?; }
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// `Node::take_trust` refreshes the trust cache once per batch instead of once per certificate/revocation.
+    #[test]
+    fn take_trust_refreshes_once_for_many_certs() {
+        let (node, _, peer, mut list, _rx) = crate::node::tests::setup();
+        list.nodes.iter_mut().find(|n| n.key == fmt_key(&peer.public())).unwrap().names.push("b.".into());
+        *node.members.write().unwrap() = list.clone();
+        let now = currents_core::now_ts();
+        let net = node.bound_network(&list);
+        let certs: Vec<_> = (0..40).map(|i| {
+            let s = Seed::generate();
+            currents_core::Cert::issue(&peer, net.as_deref(), &format!("b.a{i}"), &s.public(), &now)
+        }).collect();
+        let revs: Vec<_> = (0..10).map(|i| {
+            let s = Seed::generate();
+            currents_core::Revocation::sign(&peer, net.as_deref(), &format!("b.r{i}"), &s.public(), &now)
+        }).collect();
+        let before = *node.trust.borrow();
+        assert!(node.take_trust(&revs, &certs).unwrap() > 0);
+        assert_eq!(*node.trust.borrow(), before + 1, "trust cache should refresh once for the whole batch");
+        assert_eq!(node.take_trust(&revs, &certs).unwrap(), 0, "re-applying identical trust batch is a no-op");
+        assert_eq!(*node.trust.borrow(), before + 1);
+    }
+
+    /// Scoped peers and pull-only peers are excluded from gossip joins; removed peers are pruned from SyncProto and PullBudget;
+    /// BusyGuard clears its key even if a spawned hint task unwinds.
+    #[test]
+    fn scaling_gossip_filter_prune_and_busy_guard() {
+        let (node, _, full_peer, mut list, _rx) = crate::node::tests::setup();
+        let scoped_peer = Seed::generate();
+        let pull_peer = Seed::generate();
+        list.nodes.push(NodeEntry { name: "scoped".into(), key: fmt_key(&scoped_peer.public()), addrs: vec![], names: vec!["s".into()] });
+        list.nodes.push(NodeEntry { name: "pull".into(), key: fmt_key(&pull_peer.public()), addrs: vec![], names: vec!["p".into()] });
+        list.scoped.push(currents_core::ScopedNode { key: fmt_key(&scoped_peer.public()), share: vec!["a".into()] });
+        *node.members.write().unwrap() = list;
+        node.accepts_pull.lock().unwrap().insert(pull_peer.public());
+
+        let full_id = EndpointId::from_bytes(&full_peer.public()).unwrap();
+        let scoped_id = EndpointId::from_bytes(&scoped_peer.public()).unwrap();
+        let pull_id = EndpointId::from_bytes(&pull_peer.public()).unwrap();
+        let all = vec![full_id, scoped_id, pull_id];
+        assert_eq!(gossip_peers(&node, &all), vec![full_id]);
+
+        let proto = SyncProto::new(Arc::new(node));
+        proto.each.lock().unwrap().insert(full_peer.public(), Arc::new(tokio::sync::Semaphore::new(ANSWERS_EACH)));
+        proto.each.lock().unwrap().insert(scoped_peer.public(), Arc::new(tokio::sync::Semaphore::new(ANSWERS_EACH)));
+        proto.prune(&[full_id]);
+        assert!(proto.each.lock().unwrap().contains_key(&full_peer.public()));
+        assert!(!proto.each.lock().unwrap().contains_key(&scoped_peer.public()));
+
+        let mut budget = PullBudget::default();
+        let now = std::time::Instant::now();
+        assert!(budget.allow(full_peer.public(), now));
+        assert!(budget.allow(scoped_peer.public(), now));
+        budget.retain(|k| k == &full_peer.public());
+        assert_eq!(budget.0.len(), 1);
+        assert!(budget.0.contains_key(&full_peer.public()));
+
+        let scoped_pub = scoped_peer.public();
+        let busy = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        busy.lock().unwrap().insert(scoped_pub);
+        let b2 = busy.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = BusyGuard(b2, scoped_pub);
+            panic!("boom");
+        }));
+        assert!(res.is_err());
+        assert!(!busy.lock().unwrap().contains(&scoped_pub), "BusyGuard must release key on panic");
+    }
+
+    /// A peer with more than `MAX_KEL_PAGES` pages of KEL objects still delivers later objects by resuming across syncs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kel_sync_resumes_past_max_kel_pages_across_syncs() -> Result<()> {
+        use currents_core::kel::{commitment, Event, Payload, Witnesses, ROLE_KEY};
+        use currents_core::sigs::KeyPair;
+        #[derive(Debug)]
+        struct ManyKelPages { first: String, tail: String, total: i64 }
+        impl ProtocolHandler for ManyKelPages {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let mut resp = Resp::default();
+                    match req {
+                        Req::Certs | Req::CertsSince { .. } => {
+                            resp.kel = vec![self.first.clone()];
+                            resp.kel_more = Some(1);
+                        }
+                        Req::Kel { after } => {
+                            let next = after + 1;
+                            if next < self.total {
+                                resp.kel = vec![self.first.clone()];
+                                resp.kel_more = Some(next);
+                            } else if next == self.total {
+                                resp.kel = vec![self.tail.clone()];
+                                resp.kel_more = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c, olga, olga2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let mut list = on_loopback(&[&a, &c], "olga");
+        list.nodes[1].names.push("olga2".into());
+        let now = currents_core::now_millis();
+        let certs = [
+            currents_core::Cert::issue(&c, None, "olga", &olga.public(), &currents_core::ts_from_millis(now - 86_400_000)),
+            currents_core::Cert::issue(&c, None, "olga2", &olga2.public(), &currents_core::ts_from_millis(now - 86_400_000)),
+        ];
+        let mut nodes = stopped(&[list.clone(), list.clone()], &[a, c.clone()], &certs)?;
+        let (writer, addr, ..) = nodes.pop().unwrap();
+        let mk_icp = |name: &str, seed: &Seed| {
+            let k = KeyPair::ed25519(seed.clone());
+            let r = KeyPair::ed25519(Seed::generate());
+            let mut e = Event {
+                net: currents_core::b64u_decode(&list.network).unwrap().try_into().unwrap(),
+                aid: [0; 32], sn: 0, prev: [0; 32], ts: now as u64,
+                payload: Payload::Inception { name: name.into(), sub: format!("agent:{name}"), key: k.spec(),
+                                              next: commitment(&r.spec()), witnesses: Witnesses::default() },
+                sigs: vec![],
+            };
+            e.aid = e.digest();
+            e.sign(ROLE_KEY, &k);
+            e
+        };
+        let icp1 = mk_icp("olga", &olga);
+        let icp2 = mk_icp("olga2", &olga2);
+        drop(writer);
+        let handler = ManyKelPages {
+            first: currents_core::b64u(&icp1.encode()),
+            tail: currents_core::b64u(&icp2.encode()),
+            total: (MAX_KEL_PAGES as i64) + 5,
+        };
+        let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, handler).spawn();
+        let nodes = running(nodes).await?;
+        let tail_raw = icp2.encode();
+        until("the KEL object past MAX_KEL_PAGES arrives on a subsequent sync", || nodes[0].0.store.kel_has(&tail_raw).unwrap()).await;
+        for (_, net) in nodes { net.shutdown().await?; }
+        router.shutdown().await?;
+        Ok(())
     }
 }

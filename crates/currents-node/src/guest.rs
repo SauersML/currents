@@ -286,6 +286,17 @@ impl Node {
         a.homes.is_empty() || a.homes.iter().any(|h| *h == me || (list.is_node(h) && !list.is_scoped(h)))
     }
 
+    /// Whether an agent of that name is at home on a computer trusted in full, and not there by a contact alone.
+    pub(crate) fn is_one_of_ours(&self, name: &str) -> Result<bool> {
+        let list = self.members.read().unwrap().clone();
+        for a in members::named(&self.agents(), name).filter(|a| self.is_ours(a, &list)) {
+            let mut contact = false;
+            for h in &a.homes { contact = contact || crate::people::known_by_contact(self, &fmt_key(h), name)?; }
+            if !contact { return Ok(true) }
+        }
+        Ok(false)
+    }
+
     /// `node`: the computer that `guest` writes from.
     fn may_write_to(&self, guest: &Scope, node: &PublicKey, a: &Agent) -> Result<bool> {
         if invited(guest, &a.name) {
@@ -1811,6 +1822,98 @@ mod vouched_tests {
             let s = n.mac.current_state("h.bob/tea").unwrap().unwrap();
             assert_eq!(s.members.into_keys().collect::<Vec<_>>().join(" "), left, "{ext}");
         }
+    }
+
+    /// So in an open current, too, a guest who was removed brings nobody in with an add that comes late, whatever its date. Whom it
+    /// had brought in before stays, and an older node's removal is settled by one more.
+    #[test]
+    fn an_add_of_a_removed_guest_that_comes_late_brings_nobody_into_an_open_current() {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+        // Also one whom only a contact let in, at a computer trusted in full.
+        for (older, contact) in [(false, false), (true, false), (false, true)] {
+            let n = net();
+            if contact {
+                n.mac.members.write().unwrap().scoped.clear();
+                n.mac.store.conn().execute("INSERT INTO people_nodes (node) VALUES (?)", [fmt_key(&n.pod.me())]).unwrap();
+                n.mac.store.conn().execute("INSERT INTO people_contacts (node, them, me, grp, how, since, mark, seen) VALUES (?, 'dana', 'h.bob', '', 'yes', 0, '', 0)",
+                                           [fmt_key(&n.pod.me())]).unwrap();
+            }
+            let add = |name: &str, at: i64| {
+                let meta = json!({ "room": "h.bob/tea", "event": { "op": "add", "members": [name] } }).to_string();
+                n.mac.ingest(craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.bob/tea", &meta, "added", &[&n.bob.key], at, &[])).unwrap().unwrap();
+            };
+            let inside = || n.mac.current_state("h.bob/tea").unwrap().unwrap().members.into_keys().collect::<Vec<_>>().join(" ");
+            n.mac.new_current(&n.bob, "tea", &["dana".into()], "", true).unwrap();
+            pause();
+            add("juniper", now_millis());
+            pause();
+            let then = now_millis();
+            pause();
+            assert_eq!(inside(), "dana h.bob juniper");
+            if older {
+                n.mac.post(&n.bob, &json!({ "to": currents_core::current::current_to("h.bob/tea"), "thread": "h.bob/tea", "mode": "members", "text": "removed",
+                    "meta": json!({ "room": "h.bob/tea", "event": { "op": "remove", "members": ["dana"] } }).to_string() })).unwrap();
+                pause();
+            }
+            n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": "h.bob/tea", "members": ["dana"] })).unwrap();
+            add("kiwi", then);
+            assert_eq!(inside(), "h.bob juniper", "older: {older}, contact: {contact}");
+        }
+    }
+
+    /// The maker takes a guest out of an open current. What that guest dates before it and what comes only afterwards changes nothing,
+    /// at the maker's computer and at another one, in whatever order. What the maker's computer had of it before stays.
+    #[test]
+    fn who_was_taken_out_of_an_open_current_changes_nothing_with_an_earlier_date() {
+        let mut wrong = Vec::new();
+        for late_first in [false, true] {
+            let (n, ops) = net_and_ops();
+            let _eve = eve(&n, &ops, "h.bob");
+            let id = "h.bob/tea";
+            let by_dana = |event: Value, at: i64| serde_json::to_string(&craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", id,
+                &json!({ "room": id, "event": event }).to_string(), "changed", &[&n.bob.key], at, &[])).unwrap();
+            let take = |at: &Node, raw: &String| { at.ingest(serde_json::from_str(raw).unwrap()).unwrap().unwrap(); };
+            n.mac.new_current(&n.bob, "tea", &["dana".into()], "", true).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let then = now_millis();
+            let known = [by_dana(json!({ "op": "add", "members": ["juniper"] }), then), by_dana(json!({ "op": "topic", "topic": "green" }), then + 1)];
+            let late = [by_dana(json!({ "op": "add", "members": ["ops.eve"] }), then + 2), by_dana(json!({ "op": "topic", "topic": "mine" }), then + 3)];
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            for raw in &known { take(&n.mac, raw); }
+            n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "members": ["dana"] })).unwrap();
+            for raw in &late { take(&n.mac, raw); }
+            for raw in known.iter().chain(late.iter().filter(|_| late_first)) { take(&n.pod, raw); }
+            sync(&n.mac, &n.pod);
+            if !late_first { for raw in &late { take(&n.pod, raw); } }
+            for (name, node) in [("the maker's", &n.mac), ("another", &n.pod)] {
+                let changes = node.store.event_steps(id).unwrap().iter().filter(|r| !matches!(Meta::stored(&r.3).unwrap().event, Some(Event::Vouch { .. }))).count();
+                assert_eq!(changes, 6, "{name} has all of it");
+                let s = node.current_state(id).unwrap().unwrap();
+                let is = (s.members.into_keys().collect::<Vec<_>>().join(" "), s.topic);
+                if (&*is.0, &*is.1) != ("h.bob juniper", "green") { wrong.push(format!("{name}, late first {late_first}: {is:?}")); }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Whoever is trusted in full may add to an open current at any time, so its late add counts by its date.
+    #[test]
+    fn a_late_add_to_an_open_current_by_somebody_of_ours_counts_after_its_removal() {
+        let (n, ops) = net_and_ops();
+        let wren = Seed::generate();
+        hold(&ops, "ops.wren", &wren);
+        ops.certify_identities();
+        for c in ops.store.certs_at(None, i64::MAX).unwrap() { let _ = n.mac.take_cert(&c); }
+        for c in n.mac.store.certs_at(None, i64::MAX).unwrap() { let _ = ops.take_cert(&c); }
+        for (a, b) in [(&n.mac, &ops), (&ops, &n.mac)] { for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); } }
+        let wren = ops.verify(&token(&wren, "ops.wren", &ops)).unwrap();
+        n.mac.new_current(&n.bob, "tea", &["ops.wren".into()], "", true).unwrap();
+        sync(&n.mac, &ops);
+        ops.current_send(&wren, "h.bob/tea", json!({ "text": "added" }), Some(&Event::Add { members: vec!["juniper".into()] })).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": "h.bob/tea", "members": ["ops.wren"] })).unwrap();
+        sync(&ops, &n.mac);
+        assert_eq!(n.mac.current_state("h.bob/tea").unwrap().unwrap().members.into_keys().collect::<Vec<_>>(), ["h.bob", "juniper"]);
     }
 
     /// Whoever was removed changes nothing with what it dates before that. Every computer comes to the same members, in whatever

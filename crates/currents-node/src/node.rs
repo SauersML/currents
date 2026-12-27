@@ -4071,6 +4071,8 @@ impl Node {
     fn pass_on_late_in(&self, current: &str, from: &str) -> Result<bool, ApiError> {
         if currents_core::current::creator_of(current).is_none() { return Ok(false) }
         let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok(true) };
+        // Not in a private current: a name alone doesn't say whom the add meant, and a grant can't be taken back.
+        if state.private() { return Ok(false) }
         let me = self.me();
         let mut own = Vec::new();
         for who in self.local_agents() {

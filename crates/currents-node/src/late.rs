@@ -122,13 +122,15 @@ impl Node {
         let mut late: Vec<(String, Why)> = self.unmeant.lock().unwrap().get(&(current.to_string(), norm(who))).into_iter().flatten()
             .map(|(n, (why, _))| (n.clone(), *why)).collect();
         late.sort_by(|a, b| a.0.cmp(&b.0));
+        let open = self.current_state(current)?.is_some_and(|s| !s.private());
         out.extend(late.into_iter().map(|(n, why)| {
             let why = match why {
                 Why::Unsaid => format!("what you wrote before {n}'s key came here doesn't go there by itself, as the add doesn't say which key it means"),
                 Why::Other => format!("the key or computer that {n} has now isn't the one it was added with, so what you wrote before that came doesn't go there"),
                 Why::Early => format!("what you wrote before this computer heard that {n} was added doesn't go there by itself"),
             };
-            json!({ "why": format!("{why}. If it is the {n} you mean and they lack it: currents current add {current} @{n}"), "name": n })
+            let helps = if open { format!("If {n} is to read it, send it again") } else { format!("If it is the {n} you mean and they lack it: currents current add {current} @{n}") };
+            json!({ "why": format!("{why}. {helps}"), "name": n })
         }));
         Ok(out)
     }
@@ -213,7 +215,8 @@ impl Node {
         let state = self.current_state(current)?.filter(|s| s.created && s.kind == Kind::Private);
         let mine: Vec<&Caller> = here.iter().filter(|w| state.as_ref().is_some_and(|s| s.is_member(&w.name))).collect();
         let Some(state) = state.filter(|_| !mine.is_empty()) else {
-            self.unmeant.lock().unwrap().retain(|(c, _), _| c != current);
+            // What is said of an open one is `late_in_open`'s.
+            if !self.current_state(current)?.is_some_and(|s| s.created && !s.private()) { self.unmeant.lock().unwrap().retain(|(c, _), _| c != current); }
             return Ok(true);
         };
         let names: Vec<String> = state.members.keys().cloned().collect();
@@ -324,32 +327,112 @@ impl Node {
             }
         };
         if items.is_empty() { return Ok(no()?) } // none of them can be shown to the guard
-        // Asked right before the sealing, and the guard may have taken its time: what holds then counts. Sealed to nobody but whom
-        // the add meant, whoever else has the name by then.
-        let keys = || {
-            let gone = || ApiError::new(409, format!("{name} is not who was added any more"));
-            let (known, vouched) = self.known_in(current)?;
-            let in_it = self.current_state(current)?.is_some_and(|s| s.is_member(name) && s.is_member(&who.name));
-            let (now, _) = Self::the_one(name, &known, &vouched).filter(|(a, _)| in_it && a.key == agent.key).ok_or_else(gone)?;
-            if self.added(current, &[norm(name)])?.get(&norm(name)) != Some(add) || self.meant(add, now, &known).is_err() { return Err(gone()) }
-            let mut keys: Vec<PublicKey> = std::iter::once(now.key).chain(now.homes.iter().copied()).collect();
-            keys.extend(known.iter().filter(|a| same(&a.name, &who.name)).flat_map(|a| a.homes.iter().copied().chain([a.key])));
-            // Whom only the vouch lets in is reached by way of the creator's computer, which has the letters: as far as they were
-            // sealed to it.
-            if let Some((c, _)) = creator_of(current).filter(|_| by_vouch).and_then(|c| Self::the_one(c, &known, &vouched)) {
-                for k in c.homes.iter().copied().chain([c.key]) {
-                    let own = fmt_key(&k);
-                    if items.iter().try_fold(true, |all, i| Ok::<_, anyhow::Error>(all && self.store.sealed_to(&i.env, &own)?))? { keys.push(k); }
-                }
-            }
-            keys.sort();
-            keys.dedup();
-            Ok(keys)
-        };
+        let keys = || self.keys_of_late(current, who, (agent, by_vouch), add, &items);
         let (to, meta) = if by_vouch { (current_to(current), Some(current)) } else { (name.to_string(), None) };
         self.post_grants_to(who, json!({ "to": to, "thread": current, "mode": "private" }), meta, &items, None, Some(&keys))?;
         self.gone(leaves);
         tracing::info!("{current}: {name} got the keys of {} letters of {}, as its own key came later", items.len(), who.name);
+        Ok(())
+    }
+
+    /// Whom a grant of `items` to `agent` is sealed to. Asked right before the sealing, and the guard may have taken its time: what
+    /// holds then counts. Nobody but whom the add meant, whoever else has the name by then.
+    fn keys_of_late(&self, current: &str, who: &Caller, (agent, by_vouch): (&Agent, bool), add: &Added, items: &[GrantItem]) -> Result<Vec<PublicKey>, ApiError> {
+        let name = agent.name.as_str();
+        let gone = || ApiError::new(409, format!("{name} is not who was added any more"));
+        let (known, vouched) = self.known_in(current)?;
+        let in_it = self.current_state(current)?.is_some_and(|s| s.is_member(name) && s.is_member(&who.name));
+        let (now, _) = Self::the_one(name, &known, &vouched).filter(|(a, _)| in_it && a.key == agent.key).ok_or_else(gone)?;
+        if self.added(current, &[norm(name)])?.get(&norm(name)) != Some(add) || self.meant(add, now, &known).is_err() { return Err(gone()) }
+        let mut keys: Vec<PublicKey> = std::iter::once(now.key).chain(now.homes.iter().copied()).collect();
+        keys.extend(known.iter().filter(|a| same(&a.name, &who.name)).flat_map(|a| a.homes.iter().copied().chain([a.key])));
+        // Whom only the vouch lets in is reached by way of the creator's computer, which has the letters: as far as they were
+        // sealed to it.
+        if let Some((c, _)) = creator_of(current).filter(|_| by_vouch).and_then(|c| Self::the_one(c, &known, &vouched)) {
+            for k in c.homes.iter().copied().chain([c.key]) {
+                let own = fmt_key(&k);
+                if items.iter().try_fold(true, |all, i| Ok::<_, anyhow::Error>(all && self.store.sealed_to(&i.env, &own)?))? { keys.push(k); }
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    /// In an open current: a post that a member here wrote before the add of somebody was known here is sealed without that one,
+    /// who gets its key now, by the same rule as in a private one: only the key and the computers that the add means (`meant`),
+    /// and only what was written since the add came here, less what clocks differ (`Added::from`). An add by which a guest brings
+    /// in itself, or somebody at its own computer, hands out nothing. What doesn't go is said to the writer (`said_of_late`).
+    /// Each member gets its own grant, so that one without an ML-KEM key holds up nobody. Whether something is still on its way.
+    pub(crate) fn late_in_open(&self, current: &str, state: &State, from: &str) -> Result<bool, ApiError> {
+        // Until the old grants are looked at, what was handed out before seems to be missing.
+        if !self.store.grants_counted() { return Ok(true) }
+        let me = self.me();
+        let mut own = Vec::new();
+        for who in self.local_agents().into_iter().filter(|w| state.is_member(&w.name)) {
+            let posts = self.store.sealed_keys(current, &who.name, &fmt_key(&me), from)?;
+            if !posts.is_empty() { own.push((who, posts)); }
+        }
+        if own.is_empty() { return Ok(false) }
+        let (known, vouched) = self.known_in(current)?;
+        let names: Vec<String> = state.members.keys().cloned().collect();
+        let adds = self.added(current, &names)?;
+        let steps = self.store.event_steps(current)?;
+        let (now, mut waits, mut unmeant) = (now_ts(), false, Unmeant::new());
+        for name in &names {
+            let Some((agent, by_vouch)) = Self::the_one(name, &known, &vouched) else {
+                waits |= !known.iter().chain(&vouched).any(|a| same(&a.name, name));
+                continue
+            };
+            // Whoever is at home here reads this store.
+            if agent.homes.contains(&me) { continue }
+            let Some(add) = adds.get(name) else { continue };
+            let its_own = steps.iter().find(|r| r.0 == add.env).is_none_or(|(_, _, by, _, node, ..)|
+                !self.trusts_in_full(node) && (same(by, name) || agent.homes.iter().any(|h| fmt_key(h) == *node)));
+            let meant = if its_own { Err(Why::Other) } else { self.meant(add, agent, &known) };
+            let key = fmt_key(&agent.key).trim_end_matches('=').to_string();
+            for (who, posts) in &own {
+                let (mut items, mut not) = (Vec::new(), HashSet::new());
+                for (env, ts, _) in posts.iter().filter(|(_, ts, keys)| *ts >= add.ts && !keys.contains(&key)) {
+                    if meant.is_err() || *ts < add.from {
+                        if let Some(row) = self.store.row_of(env)? { not.insert(row.id); }
+                    } else if *ts > now { waits = true } // it waits for its own time
+                    else if let Some(ck) = self.store.content_key(env)? { items.push(GrantItem { env: env.clone(), ck: currents_core::b64u(&ck) }); }
+                }
+                if !not.is_empty() {
+                    unmeant.entry((current.to_string(), norm(&who.name))).or_default().insert(name.clone(), (meant.err().unwrap_or(Why::Early), not));
+                }
+                if items.is_empty() { continue }
+                match self.give_in_open(current, who, (agent, by_vouch), add, &items) {
+                    Ok(()) => tracing::info!("{current}: {} posts of {} went to {name}, whose add came here after they were written", items.len(), who.name),
+                    Err(e) if e.status == 503 && e.message.starts_with(NO_KEM) || e.status == 429 => waits = true,
+                    // The guard's answer stands.
+                    Err(e) => tracing::warn!("{current}: posts of {} did not go to {name}: {}", who.name, e.message),
+                }
+            }
+        }
+        // This look may have begun later than one before it, whose words stay as long as the member does.
+        let mut all = self.unmeant.lock().unwrap();
+        for ((c, _), of) in all.iter_mut() { if c == current { of.retain(|name, _| state.members.contains_key(name)); } }
+        for (at, of) in unmeant {
+            let before = all.entry(at).or_default();
+            for (name, (why, rows)) in of {
+                let of = before.entry(name).or_insert_with(|| (why, HashSet::new()));
+                of.0 = why;
+                of.1.extend(rows);
+            }
+        }
+        Ok(waits)
+    }
+
+    /// Grants `items`, posts of `who` in the open `current`, to `agent` alone, if it is still whom `add` means and in there.
+    fn give_in_open(&self, current: &str, who: &Caller, (agent, by_vouch): (&Agent, bool), add: &Added, items: &[GrantItem]) -> Result<(), ApiError> {
+        let name = agent.name.as_str();
+        let leaves = self.history_may_go(who, current, &[name.to_string()], items)?;
+        let keys = || self.keys_of_late(current, who, (agent, by_vouch), add, items);
+        let (to, meta) = if by_vouch { (current_to(current), Some(current)) } else { (name.to_string(), None) };
+        self.post_grants_to(who, json!({ "to": to, "thread": current, "mode": "private" }), meta, items, None, Some(&keys))?;
+        self.gone(leaves);
         Ok(())
     }
 
@@ -918,6 +1001,182 @@ mod tests {
         std::thread::scope(|s| for _ in 0..4 { s.spawn(|| { mac.late_keys().unwrap(); mac.pass_on_late(); }); });
         assert!(grants(&mac, &id) > 0);
         assert_eq!((count(&mac, "kind = 'grant' AND recipient = 'dana.lab'"), count(&mac, "kind = 'event' AND meta LIKE '%vouch%'")), (1, vouches + 1));
+    }
+
+    const TOWN: &str = "h.bob/town";
+
+    /// h.bob's open current TOWN with dana, two hours old here, and a post of his in it from an hour ago.
+    fn town() -> (Node, Node, Caller, Caller, String) {
+        let (mac, pod, bob, dana) = two();
+        mac.new_current(&bob, "town", &["dana".into()], "", true).unwrap();
+        hand_on(&mac, &pod);
+        let early = mac.current_send(&bob, TOWN, json!({ "text": "early", "open": true }), None).unwrap().row.env_id;
+        let at = |min: i64| ts_from_millis(currents_core::now_millis() - min * 60_000);
+        mac.store.conn().execute("UPDATE messages SET ts = ?, received = received - 7200000 WHERE thread = ? AND kind = 'event'", [&at(120), TOWN]).unwrap();
+        mac.store.conn().execute("UPDATE messages SET ts = ?, received = received - 3600000 WHERE env_id = ?", [&at(60), &early]).unwrap();
+        (mac, pod, bob, dana, early)
+    }
+
+    /// As after a start: all of the last days is looked at.
+    fn look_open(mac: &Node) {
+        mac.late_begun.store(false, std::sync::atomic::Ordering::Relaxed);
+        mac.pass_on_late();
+    }
+
+    fn open_post(mac: &Node, bob: &Caller, text: &str) -> String {
+        std::thread::sleep(Duration::from_millis(5));
+        mac.current_send(bob, TOWN, json!({ "text": text, "open": true }), None).unwrap().row.env_id
+    }
+
+    /// dana.lab is added by dana, and the mac hears of it with the date moved back by MIN minutes.
+    fn added_with_date(mac: &Node, pod: &Node, dana: &Caller, min: i64) {
+        hold(pod, "dana.lab", &Seed::generate());
+        pod.certify_identities();
+        pod.current_add(dana, TOWN, &["dana.lab".into()]).unwrap();
+        trusted(mac, pod);
+        let before = mac.store.last_id().unwrap();
+        hand_on(pod, mac);
+        if min > 0 {
+            let ts = ts_from_millis(currents_core::now_millis() - min * 60_000);
+            assert!(mac.store.conn().execute("UPDATE messages SET ts = ? WHERE id > ? AND thread = ? AND kind = 'event'", rusqlite::params![ts, before, TOWN]).unwrap() > 0);
+        }
+        assert!(mac.current_state(TOWN).unwrap().unwrap().is_member("dana.lab"));
+    }
+
+    /// The date in an add is its writer's word. One dated right after the current was made hands out nothing from before it came.
+    #[test]
+    fn an_add_dated_back_opens_no_earlier_post_of_an_open_current() {
+        let (mac, pod, bob, dana, early) = town();
+        let crossed = open_post(&mac, &bob, "crossed with the add");
+        added_with_date(&mac, &pod, &dana, 90);
+        look_open(&mac);
+        assert_eq!(grants(&mac, &early), 0, "the archive went out for a date");
+        assert!(grants(&mac, &crossed) > 0, "what crossed with the add goes");
+        let said = mac.said_of_late(TOWN, &bob.name).unwrap();
+        assert!(said.len() == 1 && said[0]["name"] == "dana.lab" && said[0]["why"].as_str().unwrap().contains("before this computer heard"), "{said:?}");
+        let last = mac.store.last_id().unwrap();
+        look_open(&mac);
+        assert_eq!(mac.store.last_id().unwrap(), last, "and once");
+    }
+
+    /// An add that a guest wrote for somebody at its own computer hands out nothing at all.
+    #[test]
+    fn a_guests_add_of_its_own_hands_out_nothing_in_an_open_current() {
+        let (mac, pod, bob, dana, early) = town();
+        let crossed = open_post(&mac, &bob, "crossed with the add");
+        added_with_date(&mac, &pod, &dana, 1);
+        mac.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
+        assert!(mac.current_state(TOWN).unwrap().unwrap().is_member("dana.lab"));
+        look_open(&mac);
+        assert_eq!((grants(&mac, &early), grants(&mac, &crossed)), (0, 0));
+    }
+
+    /// A member without an ML-KEM key gets nothing yet, and the others get theirs.
+    #[test]
+    fn one_without_a_key_holds_up_no_other_in_an_open_current() {
+        let (mut mac, pod, bob, dana, _) = town();
+        let ops = Seed::generate(); // a computer that has sent no ML-KEM key
+        let crossed = open_post(&mac, &bob, "crossed with the add");
+        added_with_date(&mac, &pod, &dana, 1);
+        let key = Seed::generate();
+        mac.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "old".into(), key: fmt_key(&ops.public()), names: vec!["old.".into()], addrs: vec![] });
+        mac.take_cert(&currents_core::cert::Cert::issue(&ops, None, "old.owl", &key.public(), &now_ts())).unwrap();
+        mac.opts.envelope_v2_only = true; // letters to all go without that one
+        mac.current_add(&bob, TOWN, &["old.owl".into()]).unwrap();
+        look_open(&mac);
+        assert!(grants(&mac, &crossed) > 0);
+    }
+
+    /// A member that takes a new key is not somebody who lacks the posts of the last days.
+    #[test]
+    fn a_changed_key_is_granted_nothing_anew_in_an_open_current() {
+        let (mac, pod, bob, dana, _) = town();
+        added_with_date(&mac, &pod, &dana, 0);
+        look_open(&mac);
+        let id = open_post(&mac, &bob, "sealed to the first key");
+        std::thread::sleep(Duration::from_millis(5));
+        let first = seed_at(&pod, "dana.lab").public();
+        mac.take_revocation(&currents_core::cert::Revocation::sign(&pod.seed, None, "dana.lab", &first, &now_ts())).unwrap();
+        certified(&mac, 1, &pod, "dana.lab", &Seed::generate());
+        assert_eq!(mac.agents().iter().filter(|a| a.name == "dana.lab").count(), 1);
+        look_open(&mac);
+        assert_eq!(grants(&mac, &id), 0);
+        let said = mac.said_of_late(TOWN, &bob.name).unwrap();
+        assert!(said[0]["why"].as_str().unwrap().contains("isn't the one it was added with"), "{said:?}");
+    }
+
+    /// Added, and removed again before the keys went out: nothing goes.
+    #[test]
+    fn who_was_removed_before_the_grant_gets_nothing_in_an_open_current() {
+        for removed in [true, false] {
+            let (mac, pod, bob, dana, _) = town();
+            let crossed = open_post(&mac, &bob, "crossed with the add");
+            added_with_date(&mac, &pod, &dana, 1);
+            if removed {
+                std::thread::sleep(Duration::from_millis(5));
+                mac.current_op(&bob, &json!({ "op": "remove", "current": TOWN, "members": ["dana.lab"] })).unwrap();
+            }
+            look_open(&mac);
+            assert_eq!(grants(&mac, &crossed) == 0, removed);
+        }
+    }
+
+    /// dana reads bob's post and has its key. A grant of hers, right in all else, opens it for nobody: only one by the computer
+    /// that wrote the post does.
+    #[test]
+    fn a_grant_by_another_computer_opens_no_post_of_an_open_current() {
+        let (mut mac, pod, ops, bob, dana) = three();
+        for (from, to) in [(&ops, &pod), (&pod, &ops), (&mac, &ops)] {
+            for r in from.kem_records(None) { to.store.put_identity_kem(&r, false).unwrap(); }
+        }
+        mac.new_current(&bob, "town", &["dana".into()], "", true).unwrap();
+        // The post goes out without ops, whose key isn't here at that time.
+        mac.opts.envelope_v2_only = true;
+        mac.store.conn().execute("DELETE FROM identity_kems WHERE key = ?", [fmt_key(&ops.me())]).unwrap();
+        let id = open_post(&mac, &bob, "hello");
+        hand_on(&mac, &pod);
+        hand_on(&mac, &ops);
+        let reads = |n: &Node| n.store.row_of(&id).unwrap().and_then(|r| r.text.clone());
+        assert_eq!((reads(&pod).as_deref(), reads(&ops)), (Some("hello"), None));
+        for r in ops.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        let grant = |by: &Node, who: &Caller| {
+            let items = [GrantItem { env: id.clone(), ck: currents_core::b64u(&by.store.content_key(&id).unwrap().unwrap()) }];
+            let keys = || Ok(vec![by.me(), ops.me(), parse_key(&who.key).unwrap()]);
+            by.post_grants_to(who, json!({ "to": current_to(TOWN), "thread": TOWN, "mode": "private" }), Some(TOWN), &items, None, Some(&keys)).unwrap();
+            hand_on(by, &ops);
+        };
+        grant(&pod, &dana);
+        assert_eq!(reads(&ops), None, "opened by a grant of somebody who only reads it");
+        grant(&mac, &bob);
+        assert_eq!(reads(&ops).as_deref(), Some("hello"));
+    }
+
+    /// The mac never knew the dana.lab that was added, and by now another key has the name: it gets nothing, and bob is told.
+    #[test]
+    fn another_holder_of_a_name_never_known_here_gets_nothing_in_an_open_current() {
+        let (mac, pod, bob, dana, _) = town();
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.certify_identities();
+        pod.current_add(&dana, TOWN, &["dana.lab".into()]).unwrap();
+        let crossed = open_post(&mac, &bob, "crossed with the add");
+        hand_on(&pod, &mac);
+        certified(&mac, 1, &pod, "dana.lab", &Seed::generate());
+        look_open(&mac);
+        assert_eq!(grants(&mac, &crossed), 0);
+        assert!(mac.said_of_late(TOWN, &bob.name).unwrap().iter().any(|m| m["name"] == "dana.lab"));
+    }
+
+    /// An add by a version before 0.5.10 doesn't say whom it means: nothing goes by itself, and bob is told.
+    #[test]
+    fn an_add_that_does_not_say_whom_it_means_hands_out_nothing_in_an_open_current() {
+        let (mac, pod, bob, dana, _) = town();
+        let crossed = open_post(&mac, &bob, "crossed with the add");
+        added_with_date(&mac, &pod, &dana, 1);
+        assert_eq!(mac.store.conn().execute("UPDATE messages SET meta = json_remove(meta, '$.ext.means') WHERE thread = ? AND kind = 'event' AND meta LIKE '%dana.lab%'", [TOWN]).unwrap(), 1);
+        look_open(&mac);
+        assert_eq!(grants(&mac, &crossed), 0);
+        let said = mac.said_of_late(TOWN, &bob.name).unwrap();
+        assert!(said.iter().any(|m| m["why"].as_str().unwrap().contains("doesn't say which key")), "{said:?}");
     }
 
     /// A busy current with many members: a new post there doesn't make every earlier one be read again for each of them.

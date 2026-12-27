@@ -430,7 +430,7 @@ pub struct Node {
     pub(crate) audience_again: std::sync::atomic::AtomicBool,
     /// Currents whose members changed at a time that posts from here may lie after (`pass_on_late`).
     joined_late: Mutex<HashMap<String, Joined>>,
-    late_begun: std::sync::atomic::AtomicBool,
+    pub(crate) late_begun: std::sync::atomic::AtomicBool,
     /// `trust` when all had been told who is left out of a current here (`tell_left_out`).
     left_out_at: std::sync::atomic::AtomicU64,
     /// When (ms) an agent may hear of the adds that were held back; 0: none are.
@@ -4097,7 +4097,7 @@ impl Node {
     }
 
     /// Whoever writes in a current before it is known there that somebody was added seals the post without that one. Once the
-    /// add is here, the new member gets the keys of what agents here posted since its date, and of nothing before it.
+    /// add is here, the new member gets the keys of what members here posted about then (`late_in_open`), and of nothing before.
     pub(crate) fn pass_on_late(&self) {
         let now = std::time::Instant::now();
         // The first time also what a stop came between.
@@ -4122,52 +4122,13 @@ impl Node {
         }
     }
 
-    /// The same for one current and the posts since `from`. Whether a member's key is still on its way.
+    /// The same for one current and the posts since `from`. Whether something is still on its way.
     fn pass_on_late_in(&self, current: &str, from: &str) -> Result<bool, ApiError> {
         if currents_core::current::creator_of(current).is_none() { return Ok(false) }
         let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok(true) };
-        // Not in a private current: a name alone doesn't say whom the add meant, and a grant can't be taken back. `late_keys` does it there.
+        // `late_keys` does it in private ones.
         if state.private() { return Ok(false) }
-        let me = self.me();
-        let mut own = Vec::new();
-        for who in self.local_agents() {
-            if state.private() && !state.is_member(&who.name) { continue }
-            let posts = self.store.sealed_keys(current, &who.name, &fmt_key(&me), from)?;
-            if !posts.is_empty() { own.push((who, posts)); }
-        }
-        if own.is_empty() { return Ok(false) }
-        let members = self.members.read().unwrap().clone();
-        let mut known = self.agents();
-        known.extend(self.current_vouched(current, &members)?);
-        // The grant goes to all members of now. Where history starts with one's own join, that is only for posts that they all
-        // may read.
-        let all_since = (state.private() && state.history != currents_core::current::History::Full)
-            .then(|| state.members.values().max().cloned()).flatten();
-        let mut waits = false;
-        for (who, posts) in own {
-            let mut items = Vec::new();
-            for (env, ts, keys) in &posts {
-                if all_since.as_ref().is_some_and(|s| ts < s) { continue }
-                let lacks = state.members.iter().filter(|(_, since)| *since <= ts).any(|(name, _)| {
-                    let theirs: Vec<&Agent> = known.iter().filter(|a| norm(&a.name) == *name).collect();
-                    waits |= theirs.is_empty();
-                    // Whoever is at home here reads this store.
-                    !theirs.is_empty() && !theirs.iter().any(|a| a.homes.contains(&me) || keys.contains(&fmt_key(&a.key)))
-                });
-                if !lacks { continue }
-                if let Some(ck) = self.store.content_key(env)? { items.push(GrantItem { env: env.clone(), ck: currents_core::b64u(&ck) }); }
-            }
-            if items.is_empty() { continue }
-            match self.history_may_go(&who, current, &state.members.keys().cloned().collect::<Vec<_>>(), &items) {
-                Ok(mark) => self.gone(mark),
-                // The guard's answer stands.
-                Err(e) => { tracing::warn!("{current}: posts of {} did not go to a new member: {}", who.name, e.message); continue }
-            }
-            let mode = if state.private() { "private" } else { "members" };
-            self.post_grants(&who, json!({ "to": currents_core::current::current_to(current), "thread": current, "mode": mode }), Some(current), &items, None)?;
-            tracing::info!("{current}: {} posts of {} went to who was added before they were written", items.len(), who.name);
-        }
-        Ok(waits)
+        self.late_in_open(current, &state, from)
     }
 
     /// Tells the members of each current at this computer, once per key and quietly, who is left out of it here for the name.

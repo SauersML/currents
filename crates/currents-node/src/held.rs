@@ -311,7 +311,9 @@ impl Node {
             if names.iter().any(|n| there.contains(n) && same_one(n, key)) { continue }
             let Ok(k) = parse_key(key) else { unknown = true; continue };
             let readers = self.readers_in((&row.sender, &row.recipient), meta, Some(current), &list, &agents, &[k])?;
-            out.extend(names.into_iter().filter(|n| readers.contains(n)));
+            // The writer is not among its readers: a key that has none left still holds it back.
+            let some = names.iter().any(|n| readers.contains(n));
+            out.extend(names.into_iter().filter(|n| !some || readers.contains(n)));
         }
         out.sort();
         out.dedup();
@@ -746,8 +748,8 @@ mod tests {
         }
     }
 
-    /// Two members by one key: the post was for both, and one of them is out. Of one who only came in since and went, the key is still a
-    /// member's.
+    /// Two members by one key: the post was for both, and one of them is out. For one who only came in since and went it goes out as of now,
+    /// as the key is still a member's. (The computer of the one who went got the post's key by the grant, too, and is not looked at.)
     #[test]
     fn a_member_with_the_same_key_stands_in_for_nobody_who_is_out() {
         let (mac, pod, bob) = net();

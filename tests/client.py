@@ -2451,6 +2451,24 @@ def a_recovered_key_has_no_predecessor():
     print("ok: a recovered key is not kept as its own predecessor")
 
 
+def a_witness_too_old_to_tell_is_named_at_once():
+    # On a guest's computer: a witness before 0.5.10 gives a guest no vouch, and waiting for its word would be in vain.
+    im = load()
+    asked = []
+    im.kel_submit = lambda *o, **k: asked.append(k)
+    log = {"sn": 0, "tv": 2, "status": "live", "witnesses": ["a", "b"], "objects": [], "heard": {"a": False, "b": 1e18}}
+    im.kel_state = lambda name: log
+    im.time = types.SimpleNamespace(time=time.time, sleep=lambda s: (_ for _ in ()).throw(AssertionError("it waits")))
+    p = {"recovery": True, "sn": 1, "id": "first", "digest": "d", "made": time.time() - 700}
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            im.before_another_recovery(types.SimpleNamespace(replace=False), {"name": "moss"}, p, log)
+        raise AssertionError("not refused")
+    except im.Fail as e:
+        assert "a is too old to tell this computer" in str(e) and asked == [{"ask": True}], e
+    print("ok: a witness too old to tell a guest of its vouch is named at once")
+
+
 def a_large_current_is_announced():
     # What a letter to many costs is said before the 51st member comes, and again only where it doubles.
     im = load()
@@ -4844,6 +4862,7 @@ if __name__ == "__main__":
     the_systems_proxy()
     every_code_is_explained()
     a_recovered_key_has_no_predecessor()
+    a_witness_too_old_to_tell_is_named_at_once()
     a_large_current_is_announced()
     the_view_can_be_read()
     limits_allow_for_the_machine()

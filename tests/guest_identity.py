@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """An identity on a computer that joined by invite (docs/identity-rotation.md): fern's node g is a guest at a and b, which trust
 each other in full. They are the witnesses of fern's log. Each gives g its receipt for fern's rotation, so that it stands, and
-g hears nothing of the log of alice at a. A computer that g has not reached is no witness.
+g hears nothing of the log of alice at a. Their vouches for a recovery of fern's log come to g as well. A computer that g has not reached is no witness.
 
   python3 tests/guest_identity.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
@@ -56,6 +56,29 @@ def main():
         rc, out = cl("g", "identity", "rotate", "--compromised", "--rotation-key", key("f2"), "--next-out", key("f3"), "--wait", "90")
         check("after a theft she gets out as well", rc == 0 and "rotated to" in out, out)
         check("g knows nothing of alice's log", state("a", "alice") and not state("g", "alice"), state("g", "alice"))
+
+        # fern's file is lost with both keys. Each witness's word comes to g from that witness, with the recovery.
+        os.rename(net.ident("g", "fern"), os.path.join(work, "fern.lost"))
+        made = os.path.join(work, "fern.event")
+        rc, out = cl("g", "--as", "fern", "identity", "recover", "--out", made, "--next-out", key("f4"))
+        check("without her file fern builds a recovery", rc == 0 and "too old" not in out, out)
+
+        def vouch(h):
+            return cl(h, "identity", "vouch", made, "--config", os.path.join(net.dir(h), "node", "config.json"))
+
+        def held():
+            return len(state("g", "fern")["objects"])
+        before = held()
+        rc, out = vouch("a")
+        check("a's operator vouches", rc == 0, out)
+        check("g has the vouch and the recovery", wait_for(lambda: held() == before + 2, timeout=60)[0], (before, held()))
+        rc, out = cl("g", "--as", "fern", "identity", "recover", "--out", made + "2", "--next-out", key("f5"))
+        check("a second is refused, with how far the first is", rc != 0 and "1 of the 2 witnesses it needs have vouched" in out, out)
+        rc, out = vouch("b")
+        check("b's does", rc == 0, out)
+        check("the recovery is on its way at g as at a", wait_for(lambda: state("g", "fern").get("pending_recovery")
+              and state("g", "fern")["pending_recovery"] == state("a", "fern").get("pending_recovery"), timeout=60)[0], state("g", "fern"))
+        check("g still knows nothing of alice's log", state("a", "alice") and not state("g", "alice"), state("g", "alice"))
     finally:
         net.stop()
     report(work)

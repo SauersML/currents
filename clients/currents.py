@@ -12113,7 +12113,8 @@ def ask_witnesses(name, wait=45):
         state = kel_state(name)
         heard = state.get("heard") or {}
         silent = [w for w in state["witnesses"] if (heard.get(w) or 0) < asked * 1000]
-        if not silent or not 0 <= time.time() - asked < wait:
+        # false: too old to tell a guest, however long this waits
+        if all(heard.get(w) is False for w in silent) or not 0 <= time.time() - asked < wait:
             return state, silent
         time.sleep(1)
 
@@ -12146,6 +12147,10 @@ def before_another_recovery(a, ident, p, state):
     silent = [w for w in silent if w not in spent]
     free = [w for w in state["witnesses"] if w not in spent and w not in silent]
     enough = len(free) >= state["tv"] > len(by) + len(silent)  # for another, and never for the first
+    old = [w for w in silent if (state.get("heard") or {}).get(w) is False]
+    if old and not (enough and a.replace):
+        raise Fail("nothing was changed: %s is too old to tell this computer, a guest there, whether it vouched for the recovery to %s. Try "
+                   "again when Currents is updated there" % (name_list(old), p["id"]))
     if silent and not (enough and a.replace):
         raise Fail("nothing was changed: it isn't known whether %s vouched for the recovery to %s, as this node can't hear from there now. "
                    "Try again when it can. %s" % (name_list(silent), p["id"], "If that computer is gone for good: --replace" if enough else
@@ -12206,6 +12211,10 @@ def cmd_identity_recover(a):
     print("recovery to %s built. Within 5 minutes, %d of the operators of %s run: currents identity vouch %s "
           "--config THEIR_NODE_CONFIG\nIt takes effect 72 hours after now; this identity moves to the new key then."
           % (new_id, state["tv"], ", ".join(state["witnesses"]), a.out or ev))
+    old = [w for w in state["witnesses"] if (state.get("heard") or {}).get(w) is False]
+    if old:
+        print("%s: too old to tell this computer, a guest there, that it vouched. Until Currents is updated there, the recovery can't take "
+              "effect here" % name_list(old))
 
 
 def cmd_identity_vouch(a):

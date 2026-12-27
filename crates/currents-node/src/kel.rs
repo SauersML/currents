@@ -603,26 +603,33 @@ impl Node {
     }
 
     /// When each witness of `s` had last told this node all it says of recoveries (milliseconds); null where it has not since
-    /// this node started, or doesn't tell it.
+    /// this node started, false where it is too old to tell a guest.
     fn witnesses_heard(&self, s: &State) -> Value {
         let (synced, tells) = (self.synced.lock().unwrap().clone(), self.tells_vouches.lock().unwrap().clone());
         let list = self.members.read().unwrap();
         s.witnesses.nodes.iter().map(|w| {
-            let at = if *w == self.me() { Some(currents_core::now_millis()) }
-                else { synced.get(w).filter(|_| tells.contains(w) && list.is_node(w)).copied() };
-            (fmt_key(w), json!(at))
+            let at = synced.get(w).filter(|_| list.is_node(w));
+            (fmt_key(w), if *w == self.me() { json!(currents_core::now_millis()) } else if at.is_some() && !tells.contains(w) { json!(false) } else { json!(at) })
         }).collect::<serde_json::Map<_, _>>().into()
     }
 
-    /// This node's receipts for the logs of the names in `own`, a guest's, from where each log stands: all that a guest is
-    /// told of key events. It has the rotations themselves, and without the receipts of its witnesses they never stand.
-    pub fn receipts_for_guest(&self, own: &[String]) -> Result<Vec<String>> {
-        let (view, me, mut out) = (self.kel_view(), self.me(), Vec::new());
+    /// What this node, as a witness, said of the logs of `guest`, from where each log stands: all that a guest is told of key
+    /// events. Its receipts, for rotations, which the guest has; and its vouches, each with the recovery that it is for. The
+    /// logs are those of names in `own`, the guest's, begun with a key that the guest certified.
+    pub fn said_to_guest(&self, guest: &PublicKey, own: &[String]) -> Result<Vec<String>> {
+        let (view, me, guest, mut out) = (self.kel_view(), self.me(), fmt_key(guest), Vec::new());
         for s in view.states.values().filter(|s| own.iter().any(|e| currents_core::cert::entry_covers(e, &s.name))) {
+            let Some(first) = s.eras.first() else { continue };
+            if self.store.cert(&guest, &fmt_key(&first.key.id()))?.is_none() { continue; }
             let log = self.store.kel_log(&s.aid)?;
-            out.extend(log.receipts.iter().filter(|r| r.witness == me && r.kind == kel::RECEIPT && r.sn >= s.sn).map(|r| b64u(&r.encode())));
+            for r in log.receipts.iter().filter(|r| r.witness == me && r.sn >= s.sn) {
+                let of = log.events.get(&r.digest).filter(|_| r.kind == kel::VOUCH).map(|c| b64u(&c[0].encode()));
+                out.push((b64u(&r.encode()), of));
+            }
         }
         out.sort(); // `net::seen_by` digests them
+        // A recovery is taken only after a vouch for it.
+        let mut out: Vec<String> = out.into_iter().flat_map(|(said, of)| std::iter::once(said).chain(of)).collect();
         out.truncate(SYNC_PAGE);
         Ok(out)
     }
@@ -939,6 +946,16 @@ pub(crate) mod tests {
         if let Some(c) = cur {
             e.sign(ROLE_PRIOR, &kp(c));
         }
+        e
+    }
+
+    /// A recovery to `key` after `head`, made now.
+    pub(crate) fn recover(head: &Event, key: &Seed, w: Witnesses) -> Event {
+        let (kp, ts) = (KeyPair::ed25519(key.clone()), now());
+        let mut e = Event { net: head.net, aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts,
+                            payload: Payload::Recovery { key: kp.spec(), next: [1; 32], witnesses: w, eff: ts + kel::RECOVERY_WAIT_MS },
+                            sigs: vec![] };
+        e.sign(ROLE_KEY, &kp);
         e
     }
 

@@ -925,18 +925,23 @@ own_python() {
     if ! cmp -s "$tmp/requirements.txt" "$tmp/requirements-check.txt"; then how=other; fi   # another release than this script's
     case "$how" in
         there) return ;;
-        packages)
-            # No pip in it, which nobody needs here and which takes several seconds. Beside one that is there already.
+        packages|venv)   # beside one that is there already
             [ ! -e "$venv" ] || { new="$venv.new"; rm -rf "$new"; }
-            if "$py" -I -B -m venv --without-pip "$new" >/dev/null 2>&1 \
-                && lib=$("$new/bin/python" -I -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
-                && mv "$tmp/packages"/* "$lib/" && "$new/bin/python" -I -B "$tmp/get_packages.py" there; then
+            if new_python "$new" && "$new/bin/python" -I -B "$tmp/get_packages.py" there; then
                 [ "$new" = "$venv" ] || { rm -rf "$venv.old"; mv "$venv" "$venv.old"; mv "$new" "$venv"; rm -rf "$venv.old"; }
                 return
             fi
             rm -rf "$new" ;;
     esac
     make_venv "$venv" -r "$tmp/requirements.txt"
+}
+new_python() {
+    # The one made for the check goes on as the client's: its python finds what is beside it, wherever it is.
+    if [ "$how" = venv ]; then mv "$tmp/venv" "$1"; return; fi
+    # No pip in it, which nobody needs here and which takes several seconds.
+    "$py" -I -B -m venv --without-pip "$1" >/dev/null 2>&1 \
+        && lib=$("$1/bin/python" -I -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
+        && mv "$tmp/packages"/* "$lib/"
 }
 mkdir -p "$BIN_DIR" "$SHARE"
 begin own own_python

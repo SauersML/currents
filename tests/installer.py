@@ -121,6 +121,7 @@ def shell(base, work):
         os.path.dirname(os.path.dirname(own)), part(r"need_python\(\)", r"\}"), part(r"find_python\(\)", r"\}"), part(r"get_python\(\)", r"\}")), PATH=bare)
     check("an older environment without uv and python3: said why, before anything is changed", rc != 0 and "needs Python" in out
           and not os.path.exists(os.path.join(there, "how")), (rc, out))
+    one_environment(work, script)
     # The signature has no connection of its own: made while the program comes over a slow line, that one is refused.
     check("the signature comes with the other small files", re.search(r"(?m)^begin files get_if_there .*\brelease\.sigstore\.json\b", script)
           and "get_signature" not in script)
@@ -143,6 +144,34 @@ def shell(base, work):
     rc, out, _ = run("e", fetch + fake + "own_index() { return 1; }\nunpack_packages && echo unpacked || echo none\nsleep 0.5\n"
                      "ps -axww -o args= | grep -c '^curl .*%s-b' || true" % mark)
     check("a package's file that can't be had ends the others", rc == 0 and [line for line in out.splitlines() if line in ("unpacked", "none") or line.isdigit()] == ["none", "0"], out)   # bash may say "Terminated" in between
+
+
+def one_environment(work, script):
+    """#270: the environment that was made for the check becomes the client's own. If it isn't right, or the release has other packages,
+    one is made as before."""
+    fn = "".join(m[0] for m in re.finditer(r"(?ms)^(own|new)_python\(\) \{.*?^\}\n", script))
+    for name, same, right, earlier, want in (("a new computer", True, True, False, "checked "), ("an update", True, True, True, "checked "),
+                                             ("one that is not right", True, False, True, "earlier made "), ("a release with other packages", False, True, False, "made "),
+                                             ("such a release over an earlier one", False, True, True, "earlier made ")):
+        base = os.path.join(work, "env " + name)
+        os.makedirs(os.path.join(base, "tmp", "venv", "bin"))
+        with open(os.path.join(base, "tmp", "venv", "bin", "python"), "w") as f:
+            f.write("#!/bin/sh\nexit %d\n" % (0 if right else 1))
+        os.chmod(f.name, 0o755)
+        for file, text in (("requirements.txt", "a"), ("requirements-check.txt", "a" if same else "b"), ("venv/mark", "checked ")):
+            with open(os.path.join(base, "tmp", file), "w") as f:
+                f.write(text)
+        venv = os.path.join(base, "venv")
+        if earlier:
+            os.mkdir(venv)
+            with open(os.path.join(venv, "mark"), "w") as f:
+                f.write("earlier ")
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\ntmp='%s' venv='%s' how=venv py=''\nmake_venv() { mkdir -p \"$1\"; printf 'made ' >>\"$1/mark\"; }\n%sown_python"
+                            % (os.path.join(base, "tmp"), venv, fn)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        with open(os.path.join(venv, "mark")) as f:
+            got = f.read()
+        left = [n for n in os.listdir(base) if n.startswith("venv.")]
+        check("one Python environment, %s" % name, p.returncode == 0 and got == want and not left, (p.stdout, got, left))
 
 
 def windows(base, work, exe):

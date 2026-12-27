@@ -20,6 +20,7 @@ SESSION = "7c0a5f0e-3f0b-4f43-9a55-0d3b6a1f2c11"
 COUNT = """import os, re, runpy, socket, sys
 out, client = sys.argv[1:3]
 sys.argv = sys.argv[2:]
+sys.addaudithook(lambda event, args: event == "subprocess.Popen" and args[1] and args[1][0] == "ps" and note("ps"))
 def note(line):
     with open(out, "a") as f:
         f.write(line + "\\n")
@@ -52,8 +53,11 @@ def main():
         "antigravity": ("moss.antigravity", {"hookEventName": "PreInvocation", "conversationId": SESSION, "rootConversationId": SESSION}),
         "gemini": ("moss.gemini", {"hook_event_name": "BeforeAgent", "session_id": SESSION, "prompt": "hello"})}
 
+    looks = 0  # how often the last hook started `ps`, which macOS needs to say since when a process runs
+
     def hook(program):
         """(what it printed, the requests, how many connections)"""
+        nonlocal looks
         name, event = events[program]
         open(log, "w").close()
         env = dict(net.env("m"), CLAUDE_PID=str(os.getpid()), PYTHONUTF8="1", ANTIGRAVITY_CONFIG_DIR=os.path.join(work, "agy"))
@@ -64,7 +68,8 @@ def main():
             lines = f.read().split("\n")[:-1]
         if p.returncode:
             check("the hook of %s ends well" % program, False, p.stderr[-600:])
-        return p.stdout, [x for x in lines if x != "connection"], lines.count("connection")
+        looks = lines.count("ps")
+        return p.stdout, [x for x in lines if x not in ("connection", "ps")], lines.count("connection")
 
     def write(to, text):
         rc, out = net.client("m", "--as", "fern", "send", "--to", to, text)[:2]
@@ -83,6 +88,7 @@ def main():
             most = 3 if older else 2
             check("%s: a prompt with nothing new costs %s" % (program, "%d requests on one connection" % most),
                   out.strip() in ("", "{}") and len(asked) <= most and lines == 1, "%d, %d %s" % (len(asked), lines, out))
+            check("%s: the system is asked at most once about the program" % program, looks <= 1, looks)
             word = "word" + uuid.uuid4().hex[:8]
             write(name, word)
             out, asked, lines = hook(program)

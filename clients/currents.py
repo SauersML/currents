@@ -891,12 +891,12 @@ def own_name(book, key):
     return next((n for n, x in book["names"].items() if x.get("session") == key and x.get("own")), None)
 
 
-def seen_session(book, key, pid=None, goes_on=None):
+def seen_session(book, key, pid=None, goes_on=None, now=None):
     # Session KEY is here, in process PID. A Claude Code process has one session at a time: another one it had is no
     # longer running, and if this one goes on from it (GOES_ON: /clear, which empties a session and gives it a new ID;
-    # None: not known), it keeps the name.
+    # None: not known), it keeps the name. NOW: what proc_start just said of PID.
     s = book["sessions"].setdefault(key, {})
-    now = proc_start(pid) if pid else ""
+    now = (now or proc_start(pid)) if pid else ""
     if key.startswith("claude-code:") and pid:
         for other, o in list(book["sessions"].items()):
             if other != key and other.startswith("claude-code:") and same_start(o.get("pids", {}).pop(str(pid), None), now):
@@ -11796,7 +11796,7 @@ def cmd_notify_hook(a):
         # Looked up once, here: a window closed while this hook is still starting would else count as open for good.
         key, pid = "claude-code:" + (sid if _SESSION_ID.fullmatch(sid) else "unknown-session"), int(named) if started else claude_pid()
         with Book() as book:
-            seen_session(book, key, pid, goes_on=event.get("source") == "clear")
+            seen_session(book, key, pid, goes_on=event.get("source") == "clear", now=started)
         if kind in ("SessionStart", "Stop"):
             began = time.time()
             superseded, release = waiter_slot(a.as_ or "session", sid or "default")

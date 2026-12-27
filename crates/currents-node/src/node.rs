@@ -2677,18 +2677,29 @@ impl Node {
             let full = self.current_state(current)?.is_some_and(|s| s.history == currents_core::current::History::Full);
             let mut keys = self.current_keys(who, current)?;
             if looks { keys.retain(|k| k["env"].as_str().is_some_and(|e| seen.contains(e))); }
+            let all: Vec<GrantItem> = keys.iter().filter_map(|k| serde_json::from_value(k.clone()).ok()).collect();
+            // The keys are also those of the membership changes, which nobody posted.
+            let events: HashSet<String> = self.store.current_event_ids(current)?.into_iter().collect();
             let mut v1_only = Vec::new();
+            // The membership changes make the current there for somebody. All get those keys before anybody gets those of a long history.
+            let (mut first, mut then) = (Vec::new(), Vec::new());
             for n in names {
-                let keys: Vec<Value> = if classical.contains(n) {
-                    let v1: Vec<Value> = keys.iter().filter(|k| self.stored_version(k["env"].as_str().unwrap_or(""))
-                        < currents_core::envelope::V2).cloned().collect();
+                let mut items: Vec<&GrantItem> = if classical.contains(n) {
+                    let v1: Vec<&GrantItem> = all.iter().filter(|i| self.stored_version(&i.env) < currents_core::envelope::V2).collect();
                     tracing::warn!("{current}: {n} has no ML-KEM key here (an older currents-node?): granted {} v1 \
                                     messages, not the {} v2 ones it could not read", v1.len(), keys.len() - v1.len());
                     v1_only.push(format!("{n} {}", v1.len()));
                     v1
-                } else { keys.clone() };
-                let mut items: Vec<GrantItem> = keys.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+                } else { all.iter().collect() };
                 if joins { let had = had(n)?; items.retain(|i| !had.contains(&i.env)); }
+                items.sort_by_key(|i| !events.contains(&i.env));
+                // Filled up with letters, so that it takes no more grants than in one go.
+                let with_events = items.iter().filter(|i| events.contains(&i.env)).count().next_multiple_of(GRANT_CHUNK);
+                then.push((n, items.split_off(with_events.min(items.len()))));
+                first.push((n, items));
+            }
+            for (n, items) in first.into_iter().chain(then) {
+                let items: Vec<GrantItem> = items.into_iter().cloned().collect();
                 match self.post_grants(who, json!({ "to": n, "thread": current, "mode": "private" }), None, &items, None) {
                     Ok(_) => {}
                     Err(e) if joins => { undone.insert(n.clone(), e); }
@@ -2697,8 +2708,6 @@ impl Node {
             }
             let older = if v1_only.is_empty() { String::new() }
                         else { format!(" (on an older node, fewer: {})", v1_only.join(", ")) };
-            // The keys are also those of the membership changes, which nobody posted.
-            let events: HashSet<String> = self.store.current_event_ids(current)?.into_iter().collect();
             let posts = keys.iter().filter(|k| k["env"].as_str().is_some_and(|e| !events.contains(e))).count();
             note = if full && posts == 0 { "; nothing was posted there before".into() }
                    else if full { format!("; they can read its {posts} earlier message{}{older}", if posts == 1 { "" } else { "s" }) }
@@ -6495,8 +6504,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// Three join a current with a long history together. Each has its membership changes, without which it isn't there for them, before
+    /// anybody gets the rest of the letters.
+    #[test]
+    fn all_who_join_together_have_the_current_before_the_first_has_all_its_letters() {
+        let (node, _, _, _) = homes();
+        let [eve, _gus, finn, hal, ida] = callers(&node, ["h.eve", "h.gus", "h.finn", "h.hal", "h.ida"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        for i in 0..GRANT_CHUNK + 6 { node.rates.lock().unwrap().clear(); node.current_send(&eve, "h.eve/plan", json!({ "text": format!("letter {i}") }), None).unwrap(); }
+        node.current_add(&eve, "h.eve/plan", &["h.gus".into()]).unwrap(); // later than one grant's worth of letters
+        let events: HashSet<String> = node.store.current_event_ids("h.eve/plan").unwrap().into_iter().collect();
+        assert!(events.len() > 1);
+        let before = node.store.last_id().unwrap();
+        let who = [finn, hal, ida];
+        for c in &who { joined_with(&node, &c.name, &c.name, "h.eve/plan"); }
+        crate::invite::complete_held(&node);
+        let grants: Vec<(String, String)> = node.store.read().prepare("SELECT recipient, env_id FROM messages WHERE kind = 'grant' AND id > ? ORDER BY id").unwrap()
+            .query_map([before], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(grants.len(), 6, "two each, as before: {grants:?}");
+        for c in &who {
+            let first = grants[..3].iter().find(|g| g.0 == c.name).unwrap_or_else(|| panic!("{} waits for the letters of others: {grants:?}", c.name));
+            let its: HashSet<String> = node.store.read().prepare("SELECT env_id FROM grants WHERE grant_env = ? AND key = ?").unwrap()
+                .query_map([&first.1, &c.key], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            assert!(events.is_subset(&its), "{}", c.name);
+            let had = node.store.keys_had("h.eve/plan", [c.key.clone()].into_iter()).unwrap();
+            assert!(node.store.current_keys("h.eve/plan", &eve, false).unwrap().iter().all(|(e, _)| had.contains(e)), "{} has all in the end", c.name);
+        }
+    }
+
     /// Fifty join together, and what the inviter may send in an hour is less than the earlier letters need for all. Each hour gets
-    /// some further, and nothing is sent twice: one add, one vouch, each key once for each.
+    /// some further, first with the current itself and then with its letters, and nothing is sent twice: one add, one vouch, each key
+    /// once for each.
     #[test]
     fn a_batch_that_needs_more_than_an_hour_gets_everything_in_the_end() {
         const OF: usize = 5000;
@@ -6507,9 +6545,10 @@ pub(crate) mod tests {
         let earlier: Vec<String> = node.store.current_keys("h.eve/plan", &eve, false).unwrap().into_iter().map(|k| k.0).collect();
         let who: Vec<(String, Caller)> = (0..50).map(|i| { let [c] = callers(&node, [&*format!("h.n{i:02}").leak()]); (c.name.clone(), c) }).collect();
         for (n, _) in &who { joined_with(&node, n, n, "h.eve/plan"); }
-        let complete = || who.iter().filter(|(_, c)| {
+        let events = node.store.current_event_ids("h.eve/plan").unwrap();
+        let have = |what: &[String]| who.iter().filter(|(_, c)| {
             let had = node.store.keys_had("h.eve/plan", [c.key.clone()].into_iter()).unwrap();
-            earlier.iter().all(|e| had.contains(e))
+            what.iter().all(|e| had.contains(e))
         }).count();
         let mut rounds = Vec::new();
         for _ in 0..8 {
@@ -6520,11 +6559,12 @@ pub(crate) mod tests {
             }
             crate::invite::try_again_now(&node);
             crate::invite::complete_held(&node);
-            rounds.push(complete());
+            rounds.push((have(&events), have(&earlier)));
             if crate::invite::inviters(&node).is_empty() { break }
         }
-        assert!(rounds[0] > 0 && rounds[0] < 50 && rounds.len() > 1, "{rounds:?}");
-        assert_eq!(rounds.last(), Some(&50), "{rounds:?}");
+        assert!(rounds.len() > 2 && rounds[0].0 > 25 && rounds[0].1 < 50, "{rounds:?}");
+        assert!(rounds[1].0 == 50 && rounds[1].1 > 0 && rounds[1].1 < 50, "{rounds:?}");
+        assert_eq!(rounds.last(), Some(&(50, 50)), "{rounds:?}");
         let n = |what: &str| node.store.read().query_row(&format!("SELECT count(*) FROM messages WHERE {what}"), [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(n(r#"kind = 'event' AND meta LIKE '%"add"%'"#), 1);
         // Two grants each: the keys of the letters and events of before are more than one holds.

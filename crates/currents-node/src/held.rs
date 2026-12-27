@@ -283,11 +283,15 @@ impl Node {
                 _ => "its current can't be found here any more".into(),
             })),
         };
-        let mut known = agents;
+        let mut known = agents.clone();
         known.extend(self.current_vouched(current, &list)?);
         let known = self.reader_agents(&known);
         let keys: Vec<String> = plan.keys.iter().map(fmt_key).collect();
-        let mut there: HashSet<String> = names_with_keys(&known, &keys).into_iter().chain(plan.names.unwrap_or_default()).collect();
+        // In a private current its members alone, and not what else somebody calls one of their keys.
+        let mut there: HashSet<String> = match plan.names {
+            Some(names) => names.into_iter().collect(),
+            None => names_with_keys(&known, &keys).into_iter().collect(),
+        };
         there.insert(norm(&row.sender));
         // Whoever came in after this was written can be somebody else by the name of one who went. Then the key says it.
         let adds = self.added(current, &there.iter().cloned().collect::<Vec<_>>())?;
@@ -303,7 +307,11 @@ impl Node {
         for key in self.store.granted_to(&row.env_id)?.iter().filter(|k| !keys.contains(k)) {
             let names = names_with_keys(&known, std::slice::from_ref(key));
             unknown |= names.is_empty() && !parse_key(key).is_ok_and(|k| list.is_node(&k));
-            out.extend(names.into_iter().filter(|n| !there.contains(n) || !same_one(n, key)));
+            // One of its names is enough: whoever is in may have it, and a guest can have given it another.
+            if names.iter().any(|n| there.contains(n) && same_one(n, key)) { continue }
+            let Ok(k) = parse_key(key) else { unknown = true; continue };
+            let readers = self.readers_in((&row.sender, &row.recipient), meta, Some(current), &list, &agents, &[k])?;
+            out.extend(names.into_iter().filter(|n| readers.contains(n)));
         }
         out.sort();
         out.dedup();
@@ -324,16 +332,30 @@ impl Node {
            && log.era(&key).is_some_and(|e| e.from_ms <= at && e.until.is_none_or(|(t, _)| at < t) && e.killed.is_none_or(|t| at < t)))
     }
 
-    /// Whom a letter to `keys` goes to, for `Waits::who`.
-    pub(crate) fn sealed_whom(&self, keys: &[PublicKey], current: Option<&str>, list: &MemberList, agents: &[Agent]) -> Result<Who> {
+    /// Whom a letter of `from` to `to` that is sealed to `keys` goes to, for `Waits::who`: its readers, as its writer is told
+    /// (`called_in`), and `from`. In a private current a key goes by those of its names that are members, if it has one: another name
+    /// of it, that somebody gave it, can be taken back while the letter waits, and its reader is still in.
+    pub(crate) fn sealed_whom(&self, (from, to): (&str, &str), meta: &Meta, current: Option<&str>, list: &MemberList, agents: &[Agent], keys: &[PublicKey]) -> Result<Who> {
         let mut known = agents.to_vec();
         if let Some(c) = current { known.extend(self.current_vouched(c, list)?); }
+        let readers = self.readers_in((from, to), meta, current, list, agents, keys)?;
+        let state = match current.filter(|c| dm_pair(c).is_none()) { Some(c) => self.current_state(c)?.filter(|s| s.private()), None => None };
+        let inside = |n: &str| same(n, from) || state.as_ref().is_some_and(|s| s.is_member(n));
         let (keys, mut out): (HashSet<&PublicKey>, Who) = (keys.iter().collect(), Who::new());
-        for a in self.reader_agents(&known).iter().filter(|a| keys.contains(&a.key)) {
+        let its: Vec<Agent> = self.reader_agents(&known).into_iter()
+            .filter(|a| keys.contains(&a.key) && (same(&a.name, from) || readers.contains(&norm(&a.name)))).collect();
+        let by_member: HashSet<PublicKey> = its.iter().filter(|a| inside(&a.name)).map(|a| a.key).collect();
+        for a in its.iter().filter(|a| state.is_none() || inside(&a.name) || !by_member.contains(&a.key)) {
             let its = out.entry(norm(&a.name)).or_default();
             if !its.contains(&fmt_key(&a.key)) { its.push(fmt_key(&a.key)); }
         }
         Ok(out)
+    }
+
+    /// The readers that `called_in` finds. A reaction doesn't say itself in which `current` its letter is.
+    fn readers_in(&self, (from, to): (&str, &str), meta: &Meta, current: Option<&str>, list: &MemberList, agents: &[Agent], keys: &[PublicKey]) -> Result<Vec<String>> {
+        let meta = Meta { current: current.map(String::from), ..meta.clone() };
+        Ok(self.called_in(from, to, &meta, agents, list, keys)?.0)
     }
 }
 
@@ -605,6 +627,181 @@ mod tests {
                 }
             }
         }
+        assert!(told(&mac).is_empty());
+    }
+
+    /// The computer HOST, a guest's or trusted in full, for the names under HOST. It certifies each of `keys` for a name.
+    fn calls(n: &Node, host: &str, full: bool, keys: &[(&str, PublicKey)]) -> Seed {
+        let home = Seed::generate();
+        let mut list = n.members.read().unwrap().clone();
+        list.seq += 1;
+        list.nodes.push(currents_core::NodeEntry { name: host.into(), key: fmt_key(&home.public()), names: vec![format!("{host}.")], addrs: vec![] });
+        if !full { list.scoped.push(currents_core::ScopedNode { key: fmt_key(&home.public()), share: vec!["h.bob".into()] }); }
+        assert!(n.reload_members(&list).unwrap());
+        crate::node::tests::knows(n, &[&home]);
+        for (name, key) in keys {
+            n.take_cert(&currents_core::cert::Cert::issue(&home, None, name, key, &currents_core::now_ts())).unwrap();
+            assert!(n.agents().iter().any(|a| a.name == *name && a.key == *key));
+        }
+        home
+    }
+
+    /// The key of an agent that can read.
+    fn reads(n: &Node) -> PublicKey {
+        let s = Seed::generate();
+        crate::node::tests::knows(n, &[&s]);
+        s.public()
+    }
+
+    fn dana_of(pod: &Node) -> PublicKey { pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1.public() }
+
+    fn takes_back(n: &Node, home: &Seed, name: &str, key: &PublicKey) {
+        n.take_revocation(&currents_core::cert::Revocation::sign(home, None, name, key, &currents_core::now_ts())).unwrap();
+        assert!(!n.agents().iter().any(|a| a.name == name));
+    }
+
+    /// The computer `home` leaves the trust file, and nobody else there has the names of `also`.
+    fn leaves(n: &Node, home: &PublicKey, also: &[&str]) {
+        let mut list = n.members.read().unwrap().clone();
+        list.seq += 1;
+        list.nodes.retain(|x| x.key != fmt_key(home));
+        list.scoped.retain(|x| x.key != fmt_key(home));
+        for x in &mut list.nodes { x.names.retain(|x| !also.contains(&x.as_str())); }
+        assert!(n.reload_members(&list).unwrap());
+    }
+
+    fn letter(n: &Node, bob: &Caller, to: &str) -> Row {
+        n.post(bob, &json!({ "to": to, "mode": "private", "thread": "t", "text": "a letter", "delay_s": 300 })).unwrap().row
+    }
+
+    /// How many of `sent` stay here once their time has come.
+    fn stay(n: &Node, sent: &[Row]) -> usize {
+        std::thread::sleep(Duration::from_millis(5));
+        n.release_due(now_millis() + 301_000);
+        n.store.not_out(sent.iter().map(|r| &r.env_id)).unwrap().len()
+    }
+
+    /// The name that a guest gives to a reader's key counts neither against the reader nor for it, also where the guest reads along: taken
+    /// back, it holds up nothing, and once the reader's computer is removed, it lets nothing out.
+    #[test]
+    fn the_name_that_a_guest_gave_to_a_readers_key_decides_nothing() {
+        for (along, removed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mac, pod, bob) = net();
+            let dana = dana_of(&pod);
+            let owl = reads(&mac);
+            let evil = calls(&mac, "evil", false, &[("evil.decoy", dana), ("evil.owl", owl)]);
+            if along { mac.current_add(&bob, "h.bob/plan", &["evil.owl".into()]).unwrap(); }
+            let dm = currents_core::current::dm_id("dana", "h.bob");
+            let mut sent: Vec<Row> = ["h.bob/plan", dm.as_str()].map(|c| mac.current_send(&bob, c, later(c), None).unwrap().row).into();
+            sent.push(letter(&mac, &bob, if along { "dana,evil.owl" } else { "dana" }));
+            std::thread::sleep(Duration::from_millis(5));
+            if removed {
+                remove(&mac, &bob, "h.bob/plan", "dana");
+                leaves(&mac, &pod.me(), &["dana"]);
+            } else {
+                takes_back(&mac, &evil, "evil.decoy", &dana);
+            }
+            assert_eq!(stay(&mac, &sent), if removed { 3 } else { 0 }, "{along} {removed}: {:?}", told(&mac));
+            assert!(!told(&mac).iter().any(|t| t.contains("evil.decoy")), "{:?}", told(&mac));
+        }
+    }
+
+    /// The guest's computer leaves the trust file. What was for its agent, too, stays here, and what was for the reader alone goes out.
+    #[test]
+    fn a_guest_who_goes_holds_up_only_what_was_for_the_guest() {
+        let (mac, pod, bob) = net();
+        let owl = reads(&mac);
+        let evil = calls(&mac, "evil", false, &[("evil.decoy", dana_of(&pod)), ("evil.owl", owl)]);
+        let sent = [letter(&mac, &bob, "dana"), letter(&mac, &bob, "dana,evil.owl"), mac.current_send(&bob, "h.bob/plan", later("later"), None).unwrap().row];
+        leaves(&mac, &evil.public(), &[]);
+        assert_eq!(stay(&mac, &sent), 1, "{:?}", told(&mac));
+        assert!(mac.store.not_out([&sent[1].env_id]).unwrap().len() == 1 && told(&mac)[0].contains("evil.owl"), "{:?}", told(&mac));
+    }
+
+    /// Where the made-up name is the only one of a computer that gets a copy, it was written to by that name. Taken back it holds up nothing;
+    /// once the computer is off the trust file, the letter that it has a copy of stays here.
+    #[test]
+    fn a_letter_to_the_made_up_name_itself_waits_for_no_certificate() {
+        for gone in [false, true] {
+            let (mac, pod, bob) = net();
+            let dana = dana_of(&pod);
+            let evil = calls(&mac, "evil", false, &[("evil.decoy", dana)]);
+            let sent = [letter(&mac, &bob, "dana"), letter(&mac, &bob, "dana,evil.decoy")];
+            if gone { leaves(&mac, &evil.public(), &[]); } else { takes_back(&mac, &evil, "evil.decoy", &dana); }
+            assert_eq!(stay(&mac, &sent), usize::from(gone), "{:?}", told(&mac));
+            assert!(mac.store.not_out([&sent[0].env_id]).unwrap().is_empty());
+        }
+    }
+
+    /// A second name for a member's key by a computer trusted in full is no second member.
+    #[test]
+    fn a_second_name_for_a_members_key_holds_up_nothing() {
+        for back in [false, true] {
+            let (mac, pod, bob) = net();
+            let dana = dana_of(&pod);
+            let lab = calls(&mac, "lab", true, &[("lab.dana", dana)]);
+            let sent = [mac.current_send(&bob, "h.bob/plan", later("later"), None).unwrap().row];
+            if back { takes_back(&mac, &lab, "lab.dana", &dana); }
+            assert_eq!(stay(&mac, &sent), 0, "{back}: {:?}", told(&mac));
+        }
+    }
+
+    /// Two members by one key: the post was for both, and one of them is out. Of one who only came in since and went, the key is still a
+    /// member's.
+    #[test]
+    fn a_member_with_the_same_key_stands_in_for_nobody_who_is_out() {
+        let (mac, pod, bob) = net();
+        calls(&mac, "evil", false, &[("evil.decoy", dana_of(&pod))]);
+        mac.current_add(&bob, "h.bob/plan", &["evil.decoy".into()]).unwrap();
+        let sent = [mac.current_send(&bob, "h.bob/plan", later("later"), None).unwrap().row];
+        remove(&mac, &bob, "h.bob/plan", "dana");
+        assert_eq!(stay(&mac, &sent), 1);
+        assert!(told(&mac)[0].contains("dana is no longer in its current"), "{:?}", told(&mac));
+
+        mac.new_current(&bob, "tea", &["evil.decoy".into()], "", false).unwrap();
+        let sent = [mac.current_send(&bob, "h.bob/tea", later("tea"), None).unwrap().row];
+        mac.current_add(&bob, "h.bob/tea", &["dana".into()]).unwrap();
+        remove(&mac, &bob, "h.bob/tea", "dana");
+        assert_eq!(stay(&mac, &sent), 0, "{:?}", told(&mac));
+    }
+
+    /// Somebody is in the current by another name now, and the old one was taken out: the post stays here, and its writer is told how it goes
+    /// to those who are in.
+    #[test]
+    fn a_post_from_before_a_member_changed_names_is_sent_again() {
+        let (mac, pod, bob) = net();
+        let sent = [mac.current_send(&bob, "h.bob/plan", later("later"), None).unwrap().row];
+        calls(&mac, "lab", true, &[("lab.dana", dana_of(&pod))]);
+        mac.current_add(&bob, "h.bob/plan", &["lab.dana".into()]).unwrap();
+        remove(&mac, &bob, "h.bob/plan", "dana");
+        assert_eq!(stay(&mac, &sent), 1);
+        let told = &told(&mac)[0];
+        assert!(told.contains("dana is no longer in its current") && told.contains("Sent again it goes to those who are in the current now: currents current send h.bob/plan TEXT"), "{told}");
+        let again = mac.current_send(&bob, "h.bob/plan", json!({ "text": "later" }), None).unwrap().row;
+        assert!(again.readers.unwrap().contains("lab.dana"));
+    }
+
+    /// The same for the key of somebody added since, which their key event log has replaced by now.
+    #[test]
+    fn the_name_that_a_guest_gave_to_a_replaced_key_holds_up_nothing() {
+        let (mut mac, pod, _ops, bob) = sealed_net();
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        mac.opts.fixed_hold_ms = Some(120_000);
+        mac.store.bind_roster(&mac.me(), &mac.members.read().unwrap()).unwrap();
+        let (_, dana) = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap();
+        let (next, new, after) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = crate::kel::tests::incept(&pod, "dana", &pod.agents().iter().find(|a| a.name == "dana").unwrap().sub, &dana, &next, Default::default());
+        for n in [&pod, &mac] { n.take_kel(&icp.encode(), true).unwrap(); }
+        mac.new_current(&bob, "plan", &[], "", false).unwrap();
+        let held = mac.current_send(&bob, "h.bob/plan", later("later"), None).unwrap().row;
+        mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+        assert!(mac.store.granted_to(&held.env_id).unwrap().contains(&fmt_key(&dana.public())));
+        calls(&mac, "evil", false, &[("evil.decoy", dana.public())]);
+        let rot = crate::kel::tests::rotate(&icp, Some(&dana), &next, &new, &after, Default::default(), now_millis() as u64);
+        hold(&pod, "dana", &new);
+        for n in [&pod, &mac] { n.take_kel(&rot.encode(), true).unwrap(); }
+        mac.take_cert(&pod.store.cert(&fmt_key(&pod.me()), &fmt_key(&new.public())).unwrap().unwrap()).unwrap();
+        assert_eq!(stay(&mac, &[held]), 0, "{:?}", told(&mac));
         assert!(told(&mac).is_empty());
     }
 

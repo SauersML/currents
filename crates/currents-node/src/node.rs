@@ -1885,7 +1885,7 @@ impl Node {
                 Some(of) => self.store.row_of(&of)?.and_then(|l| crate::reactions::posted_in(&l)),
                 None => meta.current.clone(),
             };
-            Ok::<_, anyhow::Error>(crate::held::Waits { due: 0, who: self.sealed_whom(&recipients, current.as_deref(), &members, &agents)? })
+            Ok::<_, anyhow::Error>(crate::held::Waits { due: 0, who: self.sealed_whom((&who.name, &to), &meta, current.as_deref(), &members, &agents, &recipients)? })
         }).transpose()?;
         // Sent no later for that, and what this node writes next has its own date.
         let t = match (&meta.current, &meta.event) {

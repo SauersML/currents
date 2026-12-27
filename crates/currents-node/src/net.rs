@@ -6051,16 +6051,19 @@ mod tests {
         Ok(())
     }
 
-    /// Letters with old dates that somebody else spread don't come between two nodes: the letter of today arrives. Both have
+    /// Letters with old dates that others spread don't come between two nodes: the letter of today arrives. Both have
     /// more days than a sync goes by then, and neither takes the ones left out for missing: no old letter goes out again.
     #[tokio::test(flavor = "multi_thread")]
     async fn old_dates_of_a_third_node_come_between_no_two_others() -> Result<()> {
-        let s: Vec<Seed> = (0..3).map(|_| Seed::generate()).collect();
-        let list = on_loopback(&[&s[0], &s[1], &s[2]], "olga");
+        // One writer alone would be over its share (`Node::charge`).
+        let s: Vec<Seed> = (0..10).map(|_| Seed::generate()).collect();
+        let mut list = on_loopback(&s.iter().collect::<Vec<_>>(), "olga");
+        list.nodes[2..].iter_mut().for_each(|n| n.addrs.clear()); // they are off
+        let old = |i: i64| letter_back(&s[2 + i as usize % 8], i);
         let nodes = stopped(&[list.clone(), list], &s[..2], &[])?;
         let (a, b) = (nodes[0].0.clone(), nodes[1].0.clone());
-        for i in [MAX_SYNC_DAYS as i64 + 10, MAX_SYNC_DAYS as i64 + 20] { a.ingest(letter_back(&s[2], i))?.context("an old date is taken in")?; }
-        for i in 1..=MAX_SYNC_DAYS as i64 + 1 { b.ingest(letter_back(&s[2], i))?.context("an old date is taken in")?; }
+        for i in [MAX_SYNC_DAYS as i64 + 10, MAX_SYNC_DAYS as i64 + 20] { a.ingest(old(i))?.context("an old date is taken in")?; }
+        for i in 1..=MAX_SYNC_DAYS as i64 + 1 { b.ingest(old(i))?.context("an old date is taken in")?; }
         let env = letter_back(&s[1], 0);
         b.ingest(env.clone())?.context("a letter of its own")?;
         assert!(b.store.day_hashes()?.len() > MAX_SYNC_DAYS);

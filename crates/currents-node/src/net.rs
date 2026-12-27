@@ -2043,6 +2043,22 @@ struct Ctx {
     sync: SyncProto,
     /// The peers that are being dialled for a sync, and since when.
     dialling: Arc<std::sync::Mutex<HashMap<EndpointId, std::time::Instant>>>,
+    /// The connection that the running sync with each peer asks on.
+    asking: Asking,
+}
+
+/// By peer: the connection, and whether `Ctx::doubt` is looking whether anybody is there.
+type Asking = Arc<std::sync::Mutex<HashMap<EndpointId, (Connection, bool)>>>;
+
+/// Takes a peer off `Ctx::asking` when its sync ends.
+struct Asks(Asking, EndpointId);
+
+impl Asks {
+    fn on(&self, conn: &Connection) { self.0.lock().unwrap().insert(self.1, (conn.clone(), false)); }
+}
+
+impl Drop for Asks {
+    fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); }
 }
 
 /// Takes a peer off `Ctx::dialling`, also when the sync is given up.
@@ -2060,7 +2076,33 @@ fn source(peer: &EndpointId) -> String {
 /// A second that took this long by the clock: the program stood still. The other side has given up its connections by then.
 pub(crate) const STOOD_STILL: Duration = Duration::from_secs(30);
 
+/// Fewer bytes than this within `DOUBTED_WAIT` are no attachment that is still coming.
+const NOTHING_COMES: u64 = 2048;
+
 impl Ctx {
+    /// `peer` has just said that it has something, while a sync with it runs. If its program was ended in the middle of that one and runs
+    /// again, as in a sandbox after each command, nobody answers on that connection any more, and what it has would wait until the
+    /// connection times out. So a small question goes there; where neither an answer nor anything else comes back, the connection is
+    /// closed, and with it that sync ends.
+    fn doubt(&self, peer: EndpointId, network: String) {
+        let conn = match self.asking.lock().unwrap().get_mut(&peer) {
+            Some((conn, looking)) if !*looking => { *looking = true; conn.clone() }
+            _ => return,
+        };
+        let (lines, asking) = (self.sync.lines.clone(), self.asking.clone());
+        tokio::spawn(async move {
+            let before = conn.stats().udp_rx.bytes;
+            let answered = matches!(tokio::time::timeout(DOUBTED_WAIT, call(&conn, &network, &Req::Get { ids: vec![] })).await, Ok(Ok(_)));
+            if !answered && conn.stats().udp_rx.bytes - before < NOTHING_COMES {
+                tracing::debug!("nobody is there any more on the connection of the sync with {}", peer.fmt_short());
+                lines.end(&conn);
+            }
+            if let Some((c, looking)) = asking.lock().unwrap().get_mut(&peer) {
+                if c.stable_id() == conn.stable_id() { *looking = false; }
+            }
+        });
+    }
+
     fn thawed(&self) {
         tracing::info!("this program stood still for a while; connecting anew");
         let lines: Vec<Connection> = self.sync.lines.0.lock().unwrap().values().cloned().collect();
@@ -2111,6 +2153,8 @@ impl Ctx {
         let (quiet, prompted) = (kept.quiet.take(), std::mem::take(&mut kept.prompted));
         let trust_before = *node.trust.borrow();
         let mut open = lines.get(&peer);
+        let asks = Asks(self.asking.clone(), peer);
+        if let Some(conn) = &open { asks.on(conn); }
         let wait = if self.sync.doubted.lock().unwrap().remove(&peer) { DOUBTED_WAIT } else { LINE_WAIT };
         // First whether anything is new there; that also shows whether the other end is still there. A peer that has just
         // said that there is something is asked for it at once.
@@ -2162,6 +2206,7 @@ impl Ctx {
                     .await.context("connect timed out")??;
                 drop(dialling);
                 opened = Opened(conn, lines.clone());
+                asks.on(&opened.0);
                 let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
                 (opened.0.clone(), call(&opened.0, &network, &ask).await?, had)
             }
@@ -2772,7 +2817,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     let first = peers(&node, &lookup, &relays);
     let (sender, mut receiver) = gossip.subscribe(topic, first).await?.split();
     let ctx = Ctx { endpoint: endpoint.clone(), node: node.clone(), lookup, relays: in_use,
-                    local_relay: cfg.relay.clone(), sender, gate, sync, dialling: Default::default() };
+                    local_relay: cfg.relay.clone(), sender, gate, sync, dialling: Default::default(), asking: Default::default() };
 
     // Background tasks (`chores` has those that go on without a network); Net::shutdown stops them so none keeps the node (and its open store) alive.
     let mut tasks = Vec::new();
@@ -2957,7 +3002,10 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             let due = if periodic || now >= step { step = now + Round::STEP; round.next() } else { vec![] };
             for &peer in &peers {
                 if !due.contains(&peer) && !hints.contains(peer.as_bytes()) { continue; }
-                if sessions.has(peer.as_bytes()) { continue; }
+                if sessions.has(peer.as_bytes()) {
+                    if hints.contains(peer.as_bytes()) { c.doubt(peer, c.node.members.read().unwrap().network.clone()); }
+                    continue;
+                }
                 round.left.retain(|p| *p != peer);
                 let prompted = hints.remove(peer.as_bytes());
                 let relayed = !relays.is_empty();
@@ -4823,6 +4871,18 @@ mod tests {
             assert!(na.store.has(&letter).unwrap(), "{n}: {done}");
             assert!(began.elapsed() < Duration::from_secs(8), "{n}: {:?}, {done}", began.elapsed());
         }
+        // The same while the inviting node is in the middle of a sync on the old connection.
+        let [there, old] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
+        net_c.sync.lines.0.lock().unwrap().remove(&net_a.endpoint.id());
+        net_c.sync.silent.store(old.stable_id() as u64, Relaxed);
+        ended.extend([there, old]);
+        na.resync.notify_one();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": "in between" })).unwrap().row.env_id.clone();
+        let began = std::time::Instant::now();
+        let done = sync_now(&nc, Duration::from_secs(60)).await;
+        until("the letter is there", || na.store.has(&letter).unwrap()).await;
+        assert!(began.elapsed() < Duration::from_secs(8), "{:?}, {done}", began.elapsed());
         // The computer stood still: the node says so to the next command, and connects anew.
         assert!(!nc.stood_still());
         let [there, before] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");

@@ -216,7 +216,11 @@ get_python() {
         if [ -n "$usable" ]; then py=$(find_python >/dev/null 2>&1; echo "$py") || true; else find_python; fi
         if [ -n "$py" ] && unpack_packages; then echo "packages $py" >"$tmp/how"; return; fi
     fi
-    if [ -n "$usable" ]; then echo old >"$tmp/how"; return; fi
+    if [ -n "$usable" ]; then
+        # Its packages are of another version and get exchanged later. Without a Python for that it is said now, while nothing is changed.
+        command -v uv >/dev/null || [ -n "$py" ] || find_python
+        echo old >"$tmp/how"; return
+    fi
     PYTHONPYCACHEPREFIX="$tmp/pyc" make_venv "$tmp/venv" -r "$tmp/requirements-check.txt"   # Apple's python3 would leave a cache in the home
     echo venv >"$tmp/how"
 }

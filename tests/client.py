@@ -2197,7 +2197,21 @@ def files_held():
             if ok is not True:
                 wrong.append("%s: %r" % (name, ok))
         assert not wrong, wrong
-        im.os, im.open = os, open
+        slept = []
+        im.time = SimpleNamespace(**dict(vars(time), sleep=slept.append))
+        for name, _, _, read, _ in files:
+            slept.clear()
+            for _ in range(5):
+                times[0] = 10 ** 6
+                try:
+                    read()
+                    wrong.append(name + " was read though it is refused")
+                except PermissionError:
+                    pass
+            if not 0 < sum(slept) <= 1.01:
+                wrong.append("%s, refused for good: five reads waited %.1f s" % (name, sum(slept)))
+        assert not wrong, wrong
+        im.time, im.os, im.open = time, os, open
         for name, path, text, read, right in files:
             until, got, reads = time.time() + 1.5, [], [0]
 

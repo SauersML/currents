@@ -384,6 +384,33 @@ def main():
         write(f, load(f).decode() + "// mine\n")
     changed, told = [load(f) for f in (plugin, extension)], setup()
     check("  so do plugins that somebody changed", changed == [load(f) for f in (plugin, extension)] and told.count("was changed since currents wrote it") == 2, told)
+    told = quiet(im.install_pi, {"name": "bob.pi"})
+    check("  `notify install pi` keeps a changed extension beside the new one, and says where", load(extension) == settled[extension]
+          and load(extension + ".changed") == changed[1] and extension + ".changed" in told, told)
+    os.unlink(extension + ".changed")
+    quiet(im.install_pi, {"name": "bob.pi"})
+    check("  and one that nobody changed leaves no copy", not os.path.exists(extension + ".changed"))
+    claude_folder, claude_was = os.path.join(work, "claude-of-setup"), (im.claude_dir, im.claude_dirs)
+    im.claude_dir, im.claude_dirs, own_claude = lambda: claude_folder, lambda: [claude_folder], os.path.join(claude_folder, "settings.json")
+    os.environ["CLAUDECODE"] = "1"
+    os.makedirs(claude_folder)
+    write(own_claude, '{"model": "opus"}')
+    setup()
+    value = json.loads(load(own_claude))
+    three = sorted(value["hooks"])
+    value["hooks"].pop("SessionStart")
+    write(own_claude, json.dumps(value).replace(" -I ", " "))
+    setup()
+    now_claude = json.loads(load(own_claude))
+    check("  Claude Code: one hook that was taken out stays out, the others get today's line", len(three) == 3 and sorted(now_claude["hooks"]) == ["Stop", "UserPromptSubmit"]
+          and load(own_claude).count(b" -I ") == 2, now_claude)
+    im.change_notify_state(lambda state: state["agents"]["bob"].update(off=True))
+    was = load(own_claude)
+    setup()
+    check("  and with its waking off nothing changes", load(own_claude) == was)
+    im.change_notify_state(lambda state: state["agents"].pop("bob"))
+    im.claude_dir, im.claude_dirs = claude_was
+    os.environ.pop("CLAUDECODE")
     folder, im.DIR = im.DIR, os.path.join(work, "another-client")
     for f in (agy_file, gemini):
         write(f, texts[f])

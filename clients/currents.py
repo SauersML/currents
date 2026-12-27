@@ -7568,15 +7568,19 @@ def remove_separate(harness, path, name):
     return had
 
 
-def write_hooks(harness, path, name, separate=False):
+def write_hooks(harness, path, name, separate=False, keep=False):
     # NAME's hooks into PATH, HARNESS's settings or hooks file, or into a folder of our own beside it: with SEPARATE, and
     # whenever that folder is there already, until notify off. Never into both: that would only run them twice.
+    # With KEEP one of Claude Code's that somebody took out, while others of NAME are there, stays out.
     # Returns (whether NAME had hooks there, the file).
     claude, there = harness == "claude-code", separate_ours(harness, path)
     ours, piece = (claude_entries, claude_piece(name)) if claude else (antigravity_entries, antigravity_piece(name))
+    manifest, hooks = separate_paths(harness, path)
+    if claude and keep:
+        found = {event for _, event, _ in json_find(read_settings(hooks if there else path, need_hooks=False), ours(name))}
+        piece = {"hooks": {event: h for event, h in piece["hooks"].items() if event in found or not found}}
     if not separate and not there:
         return change_settings(path, name, ours, piece), shown_path(path)
-    manifest, hooks = separate_paths(harness, path)
     if there is False:
         raise Fail("%s is not a file currents wrote" % (hooks if os.path.lexists(hooks) else manifest))
     try:
@@ -7590,12 +7594,12 @@ def write_hooks(harness, path, name, separate=False):
     return change_settings(hooks, name, ours, piece) or had, hooks
 
 
-def install_claude_code(ident, separate=False):
+def install_claude_code(ident, separate=False, keep=False):
     name, had, done, skills = ident["name"], False, [], []
     for folder in claude_dirs():
         path = os.path.join(folder, "settings.json")
         try:
-            was, where = write_hooks("claude-code", path, name, separate)
+            was, where = write_hooks("claude-code", path, name, separate, keep)
             had = was or had
             done.append((folder, where))
         except (Fail, OSError) as e:
@@ -7736,6 +7740,10 @@ def opencode_changed(plugin, config, removing=False):
             pass
     if hashlib.sha256(code).hexdigest() == wrote:
         return None
+    return keep_changed(plugin, code)
+
+
+def keep_changed(plugin, code):
     n, kept = 1, plugin + ".changed"
     while os.path.lexists(kept):
         n, kept = n + 1, "%s.changed-%d" % (plugin, n + 1)
@@ -7857,6 +7865,9 @@ def install_pi(ident):
         with open(ext, encoding="utf-8") as f:
             if f.readline().rstrip("\n") != PI_EXTENSION_MARK:
                 raise Fail("%s is not the one currents wrote; move it away, then run notify install pi again" % ext)
+        if pi_changed(ext, code):
+            with open(ext, "rb") as f:
+                sys.stderr.write("currents: %s\n" % keep_changed(ext, f.read()))
     except FileNotFoundError:
         pass
     move_old_pi()
@@ -10100,8 +10111,15 @@ def tools_as_ours(path, name):
     return args[1:] in (["--as", name, "mcp"], ["--as", name, "mcp", "--for", "gemini"])
 
 
-PI_EXTENSIONS = (  # of 0.5.0 to 0.5.5, 0.5.6 to 0.5.8, and 0.5.9
+PI_EXTENSIONS = (  # the hash of the file of each release, for telling whether somebody changed it: 0.5.0 to 0.5.5, 0.5.6 to 0.5.8, and 0.5.9
     "3947039bdbdbcc89bcd6589cfb2c1eaef4a52a1fb475232d3c1452b6b06a6428", "2c930344cd117529111b81963c4a5ecb0581463f1c8f8a8508ec36b9e0330f3a", "f2311f5da8be0aace47694761e8d3c5d9ae207492ff6948768b4028cc5ffa909")
+
+
+def pi_changed(ext, code):
+    # Whether the extension at EXT is neither CODE, this version's, nor that of a release.
+    with open(ext, encoding="utf-8") as f:
+        there = f.read()
+    return there != code and hashlib.sha256(there.encode()).hexdigest() not in PI_EXTENSIONS
 
 
 def renew_pi(name):
@@ -10113,16 +10131,16 @@ def renew_pi(name):
     start = [*isolation(), "-c", START]
     if not mine or not os.path.exists(ext):
         return []
-    with open(ext, encoding="utf-8") as f:
-        there = f.read()
-    if there != code and hashlib.sha256(there.encode()).hexdigest() not in PI_EXTENSIONS:
-        return ["%s was changed since currents wrote it, so it stays, and may start Python without -I. To have it written anew: currents --as %s notify "
-                "install pi" % (ext, name)]
+    if pi_changed(ext, code):
+        return ["%s was changed since currents wrote it, so it stays, and may start Python without -I. To have it written anew (yours is kept beside "
+                "it): currents --as %s notify install pi" % (ext, name)]
     old = [i for i in mine if i.get("start") in (None, ["-c", START], ["-I", "-c", START]) and i.get("start") != start]
     for i in old:
         i["start"] = start
     if old:
         write_text(path, json.dumps(s, indent=2, ensure_ascii=False) + "\n")
+    with open(ext, encoding="utf-8") as f:
+        there = f.read()
     if there != code:
         write_text(ext, code)
     return []
@@ -11881,11 +11899,11 @@ def set_up_programs(name, waking=True):
             fails["claude-code"] = ["the command claude isn't on the PATH, so it has no mail tools yet"]
         if not waking:
             return "its waking is turned off (currents notify on claude-code)"
-        got = attempt("claude-code", install_claude_code, identity(name))
+        got = attempt("claude-code", install_claude_code, identity(name), False, True)
         if got:
             had, others, skill, path = got
-            tell("Claude Code notifications on for %s: %s hooks SessionStart, Stop and UserPromptSubmit in %s (new mail wakes the "
-                 "session). Opt out: currents --as %s notify off; or join with --no-notify" % (name, "updated" if had else "added", path, name))
+            tell("Claude Code notifications on for %s: %s in %s (new mail wakes the session). Opt out: currents --as %s notify off; or join "
+                 "with --no-notify" % (name, "updated its hooks" if had else "added hooks SessionStart, Stop and UserPromptSubmit", path, name))
             if skill:
                 tell("%s (send, reply, dm, current, watch, wait, ask; notify off removes it too)" % skill)
             if others:

@@ -5566,6 +5566,49 @@ mod tests {
         Ok(())
     }
 
+    /// Triggers are off on one connection for a moment while a grant is written (`put_grants`). They are on again after an error in
+    /// that moment, and when the program ended in it: the store is as before, and what is written next gets its entries.
+    #[test]
+    fn triggers_are_on_again_whatever_ends_the_writing_of_a_grant() -> Result<()> {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER;
+        let mut s = derived_store()?;
+        let who = |name: &str, key: &str| Caller { key: key.into(), name: name.into(), sub: format!("agent:{name}"), exp_ms: i64::MAX };
+        let all = [who("a.alice", "kA"), who("a.bob", "kB"), who("a.dora", "kD")];
+        let post = |s: &Store, id: &str| put_row(s, id, "2026-12-27T10:00:00.000Z", "a.alice/r", "private", "post", "a.alice", Some("post"),
+                                                 Some(",a.alice,a.bob,"), &["kA", "kB"], None, "n");
+        let whole = |s: &Store, posts: i64| -> Result<()> {
+            assert!(s.conn().db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER)?);
+            assert_eq!(s.conn().query_row("SELECT count(*) FROM room_vis WHERE readers = ',a.alice,a.bob,'", [], |r| r.get::<_, i64>(0))?, 2 * posts);
+            assert!(s.current_rows(&all[2], 500)?.is_empty());
+            assert_current_lists_match(s, &all)
+        };
+        post(&s, "p1")?;
+        whole(&s, 1)?;
+        // An error between off and on: the entries can't be written.
+        s.conn().execute_batch("CREATE TEMP TABLE room_vis (other TEXT)")?;
+        let fit = [Fit { env_id: "p1".into(), ck: "ck".into(), names: vec!["a.dora".into()], keys: vec!["kD".into()] }];
+        assert!(s.put_grants(&["kD".to_string()], "g", "a.alice/r", &fit).is_err());
+        s.conn().execute_batch("DROP TABLE temp.room_vis")?;
+        whole(&s, 1)?;
+        post(&s, "p2")?;
+        whole(&s, 2)?;
+        // The end of the program between off and on.
+        let path = std::path::PathBuf::from(s.conn().path().context("a file")?);
+        {
+            let db = s.conn();
+            db.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+            db.execute_batch("BEGIN; UPDATE messages SET readers = ',a.alice,a.bob,a.dora,' WHERE env_id = 'p1'")?;
+        }
+        drop(s);
+        s = Store::open(&path)?;
+        whole(&s, 2)?;
+        post(&s, "p3")?;
+        whole(&s, 3)?;
+        s.put_grants(&["kD".to_string()], "g", "a.alice/r", &fit)?;
+        assert_eq!(s.current_rows(&all[2], 500)?.len(), 1);
+        assert_current_lists_match(&s, &all)
+    }
+
     /// Anti-entropy hashes from `day_hash_cache` (closed days) and the day index (today on) equal a hash of every row,
     /// unserved, served (mail held back left out) and for a scoped peer (`row_keys`), as rows and drops come and go.
     #[test]

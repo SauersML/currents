@@ -393,6 +393,10 @@ def open_held(path, *args, **more):
             time.sleep(0.05)
 
 
+BUSY = ("the file %s is busy: another program has it open, and Windows lets nobody else read it meanwhile. Try again; if it stays so, "
+        "look whether this user may read that file")
+
+
 def read_held(path):
     # The text of the trust file or the node's config at PATH. Busy when it is refused for good: nobody may take that for an empty one.
     try:
@@ -401,8 +405,7 @@ def read_held(path):
     except PermissionError:
         if os.name != "nt":
             raise
-        raise Busy("the file %s is busy: another program has it open, and Windows lets nobody else read it meanwhile. Try again; if it "
-                   "stays so, look whether this user may read that file" % path) from None
+        raise Busy(BUSY % path) from None
 
 
 def safe_name(name):
@@ -7110,12 +7113,16 @@ def json_rest(value, ours, path=()):
 
 
 def read_raw(path):
-    # A settings file's text with its line ends as they are; None when there is no file.
+    # A settings file's text with its line ends as they are; None when there is no file. Its program or an editor may have it open.
     try:
-        with open(path, encoding="utf-8", newline="") as f:
+        with open_held(path, encoding="utf-8", newline="") as f:
             return f.read()
     except FileNotFoundError:
         return None
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        raise PermissionError(BUSY % path) from None
 
 
 def checked_settings(path, raw, need_hooks):
@@ -7177,9 +7184,9 @@ def change_settings(path, name, ours, piece=None):
                 or len(json_find(json_value(new), ours(name))) != len(want):
             raise ValueError("the change would touch more than our own entry")
         if made and not json_value(new):
-            os.unlink(real)
+            _while_open_elsewhere(os.unlink, real)
         elif new != raw:
-            write_text(path, new, newline="")
+            write_text(path, new, newline="", was=raw)
         if put:
             notes[real] = {"made": made, "pieces": pieces, "put": put}
         else:
@@ -7208,10 +7215,15 @@ def shown_path(path):
     return "%s (a link to %s)" % (path, os.path.realpath(path)) if os.path.islink(path) else path
 
 
-def write_text(path, text, newline=None):
+def write_text(path, text, newline=None, was=...):
     # Claude Code's files (not ours, so not made owner-only): replaced whole, keeping the file's mode. A link (into
     # somebody's own collection of settings) stays one: the file it leads to is replaced, beside itself. A file that isn't
-    # writable is meant to stay as it is, though replacing it would work.
+    # writable is meant to stay as it is, though replacing it would work. WAS: what read_raw gave, on which TEXT rests. When
+    # somebody else has written the file since, also between two tries on Windows, theirs stays.
+    def replace():
+        if was is not ... and read_raw(path) != was:
+            raise OSError("another program changed it at this moment. Try again")
+        os.replace(tmp, path)
     if os.path.islink(path):
         path = os.path.realpath(path)
         if not os.path.isdir(os.path.dirname(path)):
@@ -7230,10 +7242,16 @@ def write_text(path, text, newline=None):
             f.write(text)
         if mode is not None:
             os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        try:
+            _while_open_elsewhere(replace)
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            raise PermissionError("another program has %s open, and Windows lets nobody replace it meanwhile. Close that program or "
+                                  "wait a moment, then try again" % path) from None
     finally:
         if os.path.exists(tmp):
-            os.unlink(tmp)
+            _while_open_elsewhere(os.unlink, tmp)
 
 
 def claude_entries(name):
@@ -9738,8 +9756,8 @@ def codex_tools_in(path):
         if raw is not None:
             if not os.access(path, os.W_OK):
                 raise PermissionError("it is not writable")
-            shutil.copy2(path, path + ".bak-currents")
-        write_text(path, new, newline="")
+            _while_open_elsewhere(shutil.copy2, path, path + ".bak-currents")
+        write_text(path, new, newline="", was=raw)
         return True
     except (OSError, ValueError) as e:
         raise Fail("%s was left as it is: %s. To give Codex the mail tools, add at its end:\n\n%s" % (path, e, part)) from None
@@ -9755,7 +9773,8 @@ def codex_tools_out(path):
     # about our tools ("Always allow"): every other byte stays, so a file that had no line end at its end has none again.
     # False when nothing of ours is there; Fail, and no change, when somebody has added to our part.
     try:
-        text = read_raw(path) or ""
+        raw = read_raw(path)
+        text = raw or ""
         if not re.search(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)[\].]", text):
             return False
         text = re.sub(CODEX_APPROVAL % (r"\w+", r"\w+"), "", text)
@@ -9770,7 +9789,7 @@ def codex_tools_out(path):
             raise ValueError("there is more in the part for Currents than join wrote")
         glue = "\n" if before and after and not before.endswith("\n") and not after.startswith(("\n", "\r\n")) else ""
         if before or after or os.path.exists(path + ".bak-currents"):
-            write_text(path, before + glue + after, newline="")
+            write_text(path, before + glue + after, newline="", was=raw)
         else:  # join made it: there was no file, so there is no copy of it either
             os.unlink(os.path.realpath(path))
         return True
@@ -9799,7 +9818,8 @@ def codex_may_send(path, on):
         return "".join('\n[mcp_servers.%s.tools.%s]\napproval_mode = "approve"\n' % (name, t) for t in ("send", "reply"))
     name = "currents"
     try:
-        text = read_raw(path) or ""
+        raw = read_raw(path)
+        text = raw or ""
         base = re.sub(CODEX_APPROVAL % ("send|reply", "approve"), "", text)
         server = re.search(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)\]", text)
         if not server and on:
@@ -9813,7 +9833,7 @@ def codex_may_send(path, on):
                 raise ValueError("it has other settings for these tools")
             new = base + ("" if base.endswith("\n") else "\n") + tables(name).replace("\n", "\r\n" if "\r\n" in base else "\n")
             toml_value(new)
-        write_text(path, new, newline="")
+        write_text(path, new, newline="", was=raw)
         return True
     except (OSError, ValueError) as e:
         raise Fail("%s was left as it is: %s. By hand, %s:\n%s" % (path, e, "add at its end" if on else "take out", tables(name))) from None

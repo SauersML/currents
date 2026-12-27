@@ -2243,6 +2243,91 @@ def files_held():
     print("ok: our own files are waited for when they are refused for a moment")
 
 
+def refused(im, path, times, what="open"):
+    # As Windows does while another program has PATH open: open() of it, or os.replace() onto it, is refused TIMES times. Returns the waits.
+    from types import SimpleNamespace
+    left, slept, now = [times], [], [time.monotonic()]
+
+    def refuse(p):
+        if os.path.abspath(p) == path:
+            left[0] -= 1
+            if left[0] >= 0:
+                raise PermissionError(13, "Permission denied", p)
+
+    def held(p, *x, **k):
+        refuse(p) if what == "open" else None
+        return open(p, *x, **k)
+
+    def replace(a, b):
+        refuse(b) if what == "replace" else None
+        os.replace(a, b)
+
+    def sleep(s):
+        slept.append(s)
+        now[0] += s
+    im.open, im.os = held, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)})
+    im.os.name, im.os.replace, im.restrict, im._CursorLock = "nt", replace, lambda *x, **k: None, lambda *x: contextlib.nullcontext()
+    im.time = SimpleNamespace(**dict(vars(time), sleep=sleep, monotonic=lambda: now[0]))
+    return slept
+
+
+def settings_held():
+    """The settings file of an agent program that has it open for a moment: waited for. Open for good: the file stays, and it is said why."""
+    wrong, was = [], '{\n  "theme": "dark"\n}\n'
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        for what in ("open", "replace"):
+            for times in (3, 10 ** 6):
+                im, name = load(), "%s, %d times" % (what, times)
+                im.DIR = os.path.join(d, what + str(times))
+                os.makedirs(im.DIR)
+                path = os.path.join(im.DIR, "settings.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(was)
+                piece = im.claude_piece("moss")
+                slept, said = refused(im, path, times, what), ""
+                try:
+                    im.change_settings(path, "moss", im.claude_entries, piece)
+                except im.Fail as e:
+                    said = str(e)
+                with open(path, encoding="utf-8") as f:
+                    now = f.read()
+                if times == 3 and (said or "notify hook" not in now or '"theme": "dark"' not in now):
+                    wrong.append("%s: %s" % (name, said or now))
+                if times > 3 and (now != was or "was left as it is" not in said or not re.search("another program has (it|%s) open" % re.escape(path), said)
+                                  or "ry again" not in said):
+                    wrong.append("%s: %s" % (name, said or now))
+                if not 0 < sum(slept) < 11:
+                    wrong.append("%s: waited %.1f s" % (name, sum(slept)))
+                left = [f for f in os.listdir(im.DIR) if f.startswith(".currents-")]
+                if left:
+                    wrong.append("%s: left %s" % (name, left))
+        # Its program writes it between two tries: what it wrote stays.
+        im, path = load(), os.path.join(d, "meanwhile.json")
+        im.DIR = os.path.join(d, "meanwhile")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(was)
+        piece, theirs, said = im.claude_piece("moss"), '{"theme": "light"}', ""
+        refused(im, path, 1, "replace")
+        sleep = im.time.sleep
+
+        def writes(s):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(theirs)
+            sleep(s)
+        im.time.sleep = writes
+        try:
+            im.change_settings(path, "moss", im.claude_entries, piece)
+        except im.Fail as e:
+            said = str(e)
+        with open(path, encoding="utf-8") as f:
+            now = f.read()
+        if now != theirs or "changed it at this moment" not in said:
+            wrong.append("written meanwhile: %s, %s" % (now, said))
+    assert not wrong, "\n".join(wrong)
+    print("ok: a settings file that its program has open is waited for")
+
+
 def trust_file_held():
     """A trust file that Windows lets nobody read is not taken for an empty one: whoever needs it waits a second at most, says that
     it is busy, and changes nothing. First with an open() that refuses; then, on Windows, with a file that another handle holds."""
@@ -4991,6 +5076,7 @@ if __name__ == "__main__":
     files_held()
     trust_file_held()
     trust_file_changed_meanwhile()
+    settings_held()
     networks()
     guard()
     cursor_lock_windows()

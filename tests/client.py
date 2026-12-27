@@ -16,6 +16,7 @@ import queue
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -3014,6 +3015,58 @@ def slow_start():
     print("ok: a node that answers late at its start is waited for")
 
 
+def cut_off_by_the_move():
+    # The node goes away for the move to the new name while it is asked: it closes the connection, resets it, or stops in the middle
+    # of its answer. Each time the command says that the move did it, and what may be asked twice is asked again.
+    im = load()
+    was, how, asked = (im.moving, im.let_it_move, im.MOVE_WAIT), ["end"], []
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(5)
+    url = "http://127.0.0.1:%d/api/node" % s.getsockname()[1]
+
+    def node():
+        while True:
+            try:
+                k = s.accept()[0]
+            except OSError:
+                return
+            with k:
+                asked.append(how[0])
+                k.settimeout(5)
+                k.recv(65536)
+                if how[0] == "reset":
+                    k.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+                elif how[0] == "half":
+                    k.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"a":')
+                elif how[0] == "whole":
+                    k.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+
+    threading.Thread(target=node, daemon=True).start()
+    ask = lambda: im.http("GET", url, timeout=5)
+    try:
+        for kind in ("end", "reset", "half"):
+            how[0], im.moving = kind, lambda: True
+            try:
+                im.when_back(ask)
+                raise AssertionError(kind + ": half an answer passed for one")
+            except (im.Fail, OSError) as e:
+                assert isinstance(e, im.Cut) and str(e) == im.CUT, (kind, repr(e))
+            im.let_it_move = lambda: how.__setitem__(0, "whole")
+            asked.clear()
+            assert im.when_back(ask, True) == {} and asked == [kind, "whole"], (kind, asked)
+            how[0], im.moving = kind, lambda: False
+            try:
+                ask()
+                raise AssertionError(kind + ": half an answer passed for one")
+            except (im.Fail, OSError) as e:
+                assert not isinstance(e, im.Cut), (kind, repr(e))
+    finally:
+        im.moving, im.let_it_move, im.MOVE_WAIT = was
+        s.close()
+    print("ok: a request that the move cuts off says so, however the connection ends")
+
+
 def still_starting():
     """The same join again, while the node from the first try is still starting: it waits for that node. Where the program
     has ended, it starts the node, or says that it is not running if a service should do that."""
@@ -4813,6 +4866,7 @@ if __name__ == "__main__":
     words_for_cmd()
     push_that_fails()
     slow_start()
+    cut_off_by_the_move()
     still_starting()
     hosted_mail()
     restarting()

@@ -1815,7 +1815,7 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
             if len(out) > limit:
                 raise Fail("response exceeds %d bytes" % limit)
             if expected is not None and len(out) != expected:
-                raise Fail("incomplete response")
+                raise Cut(CUT) if moving() else Fail("incomplete response")
             return out if raw else json.loads(out or b"{}")
     except urllib.error.HTTPError as e:
         raise http_error(e)
@@ -1829,6 +1829,10 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
         if moving():
             raise (Refused(MOVING) if refused else Cut(CUT)) from None
         raise (Refused if refused else Unreached)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
+    except ConnectionError as e:  # reset, after the request went out
+        if moving():
+            raise Cut(CUT) from e
+        raise
     except (TimeoutError, socket.timeout) as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
         raise TimeoutError("%s did not answer within %d s" % (urllib.parse.urlsplit(url).netloc, timeout)) from e

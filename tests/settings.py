@@ -376,10 +376,33 @@ def main():
     check("  a name whose waking is turned off keeps what is there, and stays off", hooks_of(load(gemini).decode()) == hooks_of(texts[gemini]) and im.notify_is_off("bob.two")
           and json.dumps(line[agy_file]("bob.two"))[1:-1] not in load(agy_file).decode() and json.dumps(line[agy_file]("bob.antigravity"))[1:-1] in load(agy_file).decode())
     im.change_notify_state(lambda state: [state["agents"].pop(n) for n in ("bob.gemini", "bob.two")])
-    entry = json.dumps({"mcpServers": {"currents": {"command": sys.executable, "args": [im.__file__, "--as", "bob.antigravity", "mcp"], "env": {"MINE": "1"}}}})
-    write(tools, entry)
-    told = setup()
-    check("  mail tools with something of somebody's own stay", load(tools).decode() == entry and "something of somebody's own" in told, told)
+    right = json.loads(settled[tools])["mcpServers"]["currents"]
+    old = dict(right, args=right["args"][1:])
+    elsewhere, python = os.path.join(work, "checkout", "currents.py"), os.path.join(work, "another-python")
+    os.makedirs(os.path.dirname(elsewhere))
+    write(elsewhere, "")
+    write(python, "")
+    env = right.get("env", {})
+    for what, servers in (("a variable", {"currents": dict(old, env=dict(env, MINE="1"))}), ("another node", {"currents": dict(old, env=dict(env, CURRENTS_URL="http://127.0.0.1:2"))}),
+                          ("another folder", {"currents": dict(old, env=dict(env, CURRENTS_DIR="/theirs"))}),
+                          ("a client elsewhere", {"currents": dict(old, args=[elsewhere] + old["args"][1:])}), ("another Python", {"currents": dict(old, command=python)}),
+                          ("another option", {"currents": dict(old, timeout=7)}),
+                          ("both names, the old one with a variable", {"currents": old, "islandmail": dict(old, env=dict(env, MINE="1"))}),
+                          ("both names, the new one with a variable", {"currents": dict(old, env=dict(env, MINE="1")), "islandmail": old})):
+        for f, more in ((tools, []), (gemini, ["--for", "gemini"])):
+            theirs_now = json.loads(json.dumps(servers).replace("bob.antigravity", "bob.gemini")) if more else servers
+            for e in theirs_now.values():
+                e["args"] = e["args"] + more
+            text = json.dumps(dict(json.loads(settled[f]), mcpServers=theirs_now))
+            write(f, text)
+            told = setup()
+            check("  mail tools in %s with %s stay, and it says so" % (os.path.basename(f), what), load(f).decode() == text and "something of somebody's own" in told, (told, load(f)))
+            write(f, settled[f])
+    for what, servers in (("both names, as ours", {"currents": old, "islandmail": old}), ("a Python that is gone", {"currents": dict(old, command=python + "-gone")}),
+                          ("a client that is gone", {"currents": dict(old, args=[elsewhere + "-gone/currents.py"] + old["args"][1:])})):
+        write(tools, json.dumps({"mcpServers": servers}))
+        told = setup()
+        check("  %s: today's entry, once" % what, json.loads(load(tools))["mcpServers"] == {"currents": right}, (told, load(tools)))
     for f in (plugin, extension):
         write(f, load(f).decode() + "// mine\n")
     changed, told = [load(f) for f in (plugin, extension)], setup()
@@ -411,7 +434,7 @@ def main():
     im.change_notify_state(lambda state: state["agents"].pop("bob"))
     im.claude_dir, im.claude_dirs = claude_was
     os.environ.pop("CLAUDECODE")
-    folder, im.DIR = im.DIR, os.path.join(work, "another-client")
+    folder, im.DIR, was_set = im.DIR, os.path.join(work, "another-client"), os.environ.get("CURRENTS_DIR")
     for f in (agy_file, gemini):
         write(f, texts[f])
     before_other = {f: load(f) for f in (agy_file, gemini, config, pi_names)}
@@ -420,7 +443,10 @@ def main():
         im.renew_hooks(program, name)
     im.renew_opencode()
     im.renew_pi("bob.pi")
-    im.DIR = os.environ["CURRENTS_DIR"] = folder
+    im.DIR = folder
+    os.environ.pop("CURRENTS_DIR")
+    if was_set is not None:
+        os.environ["CURRENTS_DIR"] = was_set
     check("  and what was set up for another CURRENTS_DIR", before_other == {f: load(f) for f in before_other})
     # A Python that finds no cryptography with -I keeps the lines that work.
     for f in every:

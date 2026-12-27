@@ -10098,17 +10098,24 @@ def renew_hooks(program, name):
 
 
 def tools_as_ours(path, name):
-    # Whether the mail tools in the JSON file at PATH may be written anew for NAME: none there, or just what some version of ours wrote.
-    servers = read_settings(path, need_hooks=False).get("mcpServers")
-    entry = servers.get("currents", servers.get("islandmail")) if isinstance(servers, dict) else None
-    if entry is None:
-        return True
-    env = entry.get("env", {}) if isinstance(entry, dict) else None
-    if not isinstance(env, dict) or not set(entry) <= {"command", "args", "env"} or not set(env) <= {"CURRENTS_URL", "CURRENTS_DIR"} \
-            or env.get("CURRENTS_DIR") != (DIR if env_var("DIR") else None) or not isinstance(entry.get("args"), list):
-        return False
-    args = entry["args"][int(entry["args"][:1] == ["-I"]):]
-    return args[1:] in (["--as", name, "mcp"], ["--as", name, "mcp", "--for", "gemini"])
+    # Whether the mail tools in the JSON file at PATH may be written anew for NAME: none there, or under each of their two names just
+    # what some version wrote for this client, Python, node and folder. A client or Python that is gone counts as this one.
+    servers, want = read_settings(path, need_hooks=False).get("mcpServers"), tools_piece(name)["mcpServers"]["currents"]
+    for entry in [servers[n] for n in ("currents", "islandmail") if n in servers] if isinstance(servers, dict) else []:
+        if not isinstance(entry, dict) or not set(entry) <= {"command", "args", "env"} or entry.get("env", {}) != want.get("env", {}):
+            return False
+        python, args = entry.get("command"), entry.get("args")
+        if not isinstance(python, str) or not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+            return False
+        client, *rest = args[int(args[:1] == ["-I"]):] or [""]
+        if rest not in (["--as", name, "mcp"], ["--as", name, "mcp", "--for", "gemini"]) or not os.path.isabs(python) or not os.path.isabs(client) \
+                or os.path.basename(client) not in ("currents.py", "islandmail.py"):
+            return False
+        if python != sys.executable and os.path.exists(python):
+            return False
+        if os.path.exists(client) and not os.path.samefile(os.path.dirname(client), os.path.dirname(os.path.abspath(__file__))):
+            return False
+    return True
 
 
 PI_EXTENSIONS = (  # the hash of the file of each release, for telling whether somebody changed it: 0.5.0 to 0.5.5, 0.5.6 to 0.5.8, and 0.5.9
@@ -11957,8 +11964,8 @@ def set_up_programs(name, waking=True):
                         for line in attempt(program, *((renew_pi, n) if program == "pi" else (renew_hooks, program, n))) or []:
                             tell(line)
                 if tools and attempt(program, tools_as_ours, gemini_settings() if program == "gemini" else antigravity_tools_path(), mine) is False:
-                    tell("the mail tools in %s have something of somebody's own, so they stay as they are" % shown_path(
-                        gemini_settings() if program == "gemini" else antigravity_tools_path()))
+                    tell("the mail tools in %s have something of somebody's own, so they stay as they are. To have them written anew: currents "
+                         "--as %s notify install %s" % (shown_path(gemini_settings() if program == "gemini" else antigravity_tools_path()), mine, program))
                 elif tools and (have or find_program("agy" if program == "antigravity" else program)):
                     attempt(program, tools, mine)
                 return "as %s; %s" % (mine, "its waking is turned off (currents --as %s notify on %s)" % (mine, program) if off else said)

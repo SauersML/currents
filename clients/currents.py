@@ -69,7 +69,19 @@ def env_var(name, default=None):
 def home_folder():
     # ~/.currents, or the ~/.islandmail an install under the old name made, which is used where it is.
     new, old = os.path.expanduser("~/.currents"), os.path.expanduser("~/.islandmail")
-    return old if os.path.isdir(old) and not os.path.isdir(new) else new
+    return old if os.path.isdir(old) and not arrived(old, new) else new
+
+
+def arrived(old, new):
+    # Whether NEW is the folder in use. One without a node and without a key, that a program made for a log or a lock while the
+    # folder had its old name, is not, beside an old one that has them.
+    def used(folder):
+        try:
+            return os.path.lexists(os.path.join(folder, "node", "config.json")) or \
+                any(f.endswith(".json") for f in os.listdir(os.path.join(folder, "identities")))
+        except OSError:
+            return False
+    return os.path.isdir(new) and (used(new) or not used(old))
 
 
 if __name__ == "__main__":
@@ -4147,13 +4159,15 @@ def cmd_autostart(a):
 
 def cmd_run_node(a):
     # What Windows starts at login, without a window: the node, if none answers yet. Then this ends, and the node goes on.
+    if sys.stderr is None:  # pythonw has none, and what is said would end this
+        sys.stderr = sys.stdout = open(os.devnull, "w")
     if not a.config and os.path.exists(moving_path()):
         # The computer went off while `restart` brought the folder over. A node with half of that would make a second folder.
         if moving():
             return
         try:
             finish_move()
-        except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
+        except Exception as e:  # whatever it is, the node is to start
             notify_log("an earlier restart was cut off, and at login it could not be finished: %s" % _one_line(e))
     config = os.path.abspath(a.config or default_config())
     folder = os.path.dirname(config)
@@ -4492,8 +4506,8 @@ def what_is_old():
     # What `restart` would bring over, and why not by itself: (plan, by_hand). The plan is None when folder and start at login have
     # nothing from before the new name, or can't be brought over at all.
     old, new = old_and_new()
-    folder = os.path.isdir(old) and not os.path.isdir(new)
-    if os.path.realpath(DIR) not in (os.path.realpath(old), os.path.realpath(new)) or os.path.isdir(new) and os.path.realpath(DIR) != os.path.realpath(new):
+    folder = os.path.isdir(old) and not arrived(old, new)
+    if os.path.realpath(DIR) not in (os.path.realpath(old), os.path.realpath(new)) or arrived(old, new) and os.path.realpath(DIR) != os.path.realpath(new):
         return None, False
     starts = starts_at_login(old, new) if folder or same_place(old, new) or not os.path.lexists(old) else []
     if not folder:  # it has moved: a file made by hand goes on by the link
@@ -4621,6 +4635,8 @@ def unlink_folder(path, other):
 def swap_folders(m, old, new):
     # The folder OLD gets the name NEW, and OLD becomes a link to it. On macOS and Linux in one step, where the disk can: until then NEW
     # is a link to itself, which nobody takes for a folder.
+    if os.path.isdir(new) and not same_place(old, new):
+        gather(new, old)
     if os.name != "nt":
         if os.path.islink(new):
             os.unlink(new)
@@ -4648,12 +4664,12 @@ def swap_folders(m, old, new):
 
 def moved(m):
     if m["folder"]:
-        return os.path.isdir(m["new"])
+        return arrived(m["old"], m["new"])
     return any(s["to"] != s["from"] and not os.path.lexists(s["from"]) for s in m["starts"] if s["from"])
 
 
 def moving_config(m):
-    return os.path.join(m["new"] if os.path.isdir(m["new"]) else m["old"], "node", "config.json")
+    return os.path.join(m["new"] if arrived(m["old"], m["new"]) else m["old"], "node", "config.json")
 
 
 def renamed_config(raw, old, new):
@@ -4890,26 +4906,23 @@ def go_forward(m, exe):
     global DIR
     stop_for_move(m)
     move_step("stopped")
-    # One that was killed after it had stopped the job starts it, too: else no session would be woken until the next login.
-    keeper = m["folder"] and (stop_keeper() or os.name == "nt" and notify_job())
-    try:
-        if m["folder"] and not os.path.isdir(m["new"]):
-            with store_held(moving_config(m)):
-                move_step("held")
-                swap_folders(m, m["old"], m["new"])
-        move_step("moved")
-        if m["folder"]:
-            link_folder(m, m["old"], m["new"])
-            DIR = m["new"]
-        config_over(m)
-        move_step("config")
-        start_files_over(m)
-        move_step("login")
-        start_moved(m, exe)
-        move_step("started")
-    finally:
-        if keeper:
-            start_keeper()
+    keeper = m["folder"] and stop_keeper()
+    if m["folder"] and not moved(m):
+        with store_held(moving_config(m)):
+            move_step("held")
+            swap_folders(m, m["old"], m["new"])
+    move_step("moved")
+    if m["folder"]:
+        link_folder(m, m["old"], m["new"])
+        DIR = m["new"]
+    config_over(m)
+    move_step("config")
+    start_files_over(m)
+    move_step("login")
+    start_moved(m, exe)
+    move_step("started")
+    if keeper:  # where something goes wrong, go_back starts it, for the old folder: under the new name it would make that one again
+        start_keeper()
 
 
 def go_back(m, exe, start=True):
@@ -4922,9 +4935,9 @@ def go_back(m, exe, start=True):
     move_step("back-login")
     config_over(m, back=True)
     move_step("back-config")
+    keeper = m["folder"] and stop_keeper()
     if m["folder"]:
-        if os.path.isdir(m["new"]):
-            keeper = stop_keeper()
+        if moved(m):
             if os.name != "nt" and os.path.islink(m["old"]) and os.environ.get("CURRENTS_TEST_KILL_AT") != "back-unlinked" \
                     and swap_names(m["old"], m["new"]):
                 pass
@@ -4936,29 +4949,25 @@ def go_back(m, exe, start=True):
                 _while_open_elsewhere(os.rename, m["new"], m["old"])
             DIR = m["old"]
             move_step("back-moved")
-            if keeper:
-                start_keeper()
+        if os.path.isdir(m["new"]) and not same_place(m["new"], m["old"]):
+            gather(m["new"], m["old"])
         unlink_folder(m["new"], m["old"])
         DIR = m["old"]
     clean_move(m)
     move_step("back-done")
-    if start:
-        start_moved(m, exe, back=True)
+    try:
+        if start:
+            start_moved(m, exe, back=True)
+    finally:
+        if keeper:
+            start_keeper()
 
 
 def stop_keeper():
-    # On Windows: the job that keeps waiters running has a file in the folder open. True when it ran.
+    # On Windows: the job that keeps waiters running has a file in the folder open. True when it is to be started again: it ran, or
+    # it is set up, and a move that was cut off had ended it. Else no session would be woken until the next login.
     if os.name != "nt":
         return False
-    try:
-        with open(os.path.join(DIR, "notify", "keep.lock"), "a+") as f:
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-            return False
-    except FileNotFoundError:
-        return False
-    except OSError:
-        pass
     said = _quiet("powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | "
                   "ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }", errors="replace").stdout
     ended = False
@@ -4968,7 +4977,7 @@ def stop_keeper():
             with contextlib.suppress(OSError):
                 os.kill(int(pid), signal.SIGTERM)
                 ended = True
-    return ended
+    return ended or notify_job()
 
 
 def start_keeper():
@@ -5287,7 +5296,7 @@ def check_old_name():
         return "wrong", "bringing this installation over to the new name was cut off. To finish", "currents restart"
     if env_var("DIR") and os.path.realpath(DIR) not in (os.path.realpath(old), os.path.realpath(new)):
         return None
-    if os.path.isdir(old) and os.path.isdir(new) and not same_place(old, new):
+    if os.path.isdir(old) and arrived(old, new) and not same_place(old, new):
         return ("note", "a second folder from before the new name, ~/%s, is still here, and nothing uses it. It may hold keys and mail, so nothing brings "
                 "it over by itself: look into it, and delete it when you need nothing in it" % OLD_FOLDER, None)
     plan, by_hand = what_is_old()
@@ -5296,7 +5305,7 @@ def check_old_name():
                 "To bring it over", "currents restart --bring-over")
     if plan or renewals():
         return "note", "something here still has the name from before 0.5. To bring it over", "currents restart"
-    if os.path.isdir(old) and not os.path.isdir(new):
+    if os.path.isdir(old) and not arrived(old, new):
         return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over", None
     return None
 
@@ -9534,8 +9543,8 @@ def waiting_line(ident, news=None):
 
 
 def notify_log(msg):
+    # It never makes the folder: a program that runs on while the folder gets another name would make a second one.
     try:
-        os.makedirs(DIR, mode=0o700, exist_ok=True)
         with open(os.path.join(DIR, "notify.log"), "a", encoding="utf-8", errors="backslashreplace") as f:
             f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg))
     except OSError:

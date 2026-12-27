@@ -28,7 +28,7 @@ OLD, NEW, BIN, SHARE = (os.path.join(HOME, *p) for p in ((".islandmail",), (".cu
 KEPT = os.path.join(os.environ.get("RUNNER_TEMP") or "C:\\", "real-login")
 CLAUDE = os.path.join(HOME, ".claude")
 WOKEN = os.path.join(KEPT, "woken.txt")
-STEPS = ["planned", "preparing config", "prepared", "stopped", "renamed", "moved", "config", "login", "started", "cleaning", "done"]
+STEPS = ["planned", "prepared", "stopped", "renamed", "moved", "config", "login", "started", "cleaning", "done"]
 BACK = ["back", "back-stopped", "back-login", "back-config", "back-unlinked", "back-moved", "back-done"]
 THREAD = "0199a0b1-0000-7000-8000-0000000000a1"
 NODE, JOB = "org.currents.node", "org.currents.notify"
@@ -151,8 +151,10 @@ def fresh():
 count = [0]
 
 
-def works(what, new, extra=()):
+def works(what, new, extra=(), programs=None):
     """All of it: the mail, one node, one folder that both names lead to, both entries, the job, its waiter, and a letter that wakes."""
+    # PROGRAMS: whether hooks and entries lead to the new program, where that isn't the same as the folder's name.
+    programs = new if programs is None else programs
     ok = waited(lambda: cl("--as", "moss", "whoami")[0] == 0, 90)
     said = cl("--as", "moss.tea", "read", "--latest", "50")[1]
     ok = check("%s: all mail is there once, and one node runs" % what, ok and len(running(NODES)[0]) == 1
@@ -161,14 +163,14 @@ def works(what, new, extra=()):
     ok = check("%s: one folder, where it belongs" % what, os.path.isdir(here) and not link(here) and (link(OLD) and os.path.samefile(OLD, NEW) if new else not os.path.lexists(there))
                and not [f for f in os.listdir(HOME) if f.startswith(".currents-moving")], os.listdir(HOME)) and ok
     run = entries()
-    ok = check("%s: both entries lead to the %s name" % (what, ("old", "new")[new]), sorted(run) == [NODE, JOB]
-               and all(("islandmail" in v) != new for v in run.values()), run) and ok
+    ok = check("%s: both entries lead to the %s name" % (what, ("old", "new")[programs]), sorted(run) == [NODE, JOB]
+               and all(("islandmail" in v) != programs for v in run.values()), run) and ok
     ok = check("%s: the job that keeps waiters runs, once, and its waiter" % what,
                waited(lambda: len(running(JOBS)[0]) == 1 and len(running(WAITERS)[0]) == 1, 60), (running(JOBS), running(WAITERS))) and ok
     with open(os.path.join(CLAUDE, "settings.json"), encoding="utf-8") as f:
         settings = f.read()
-    ok = check("%s: Claude Code's hooks lead to the %s name" % (what, ("old", "new")[new]), "notify hook" in settings and '"opus"' in settings
-               and ("share/islandmail/" in settings) != new, settings) and ok
+    ok = check("%s: Claude Code's hooks lead to the %s name" % (what, ("old", "new")[programs]), "notify hook" in settings and '"opus"' in settings
+               and ("share/islandmail/" in settings) != programs, settings) and ok
     count[0] += 1
     before = os.path.getsize(WOKEN) if os.path.exists(WOKEN) else 0
     rc, sent = cl("--as", "moss.tea", "send", "--to", "moss", "wake %d" % count[0])
@@ -256,7 +258,7 @@ def main():
     fresh()
     rc, said = broken("start_moved", 1, "restart")
     check("a start that goes wrong: everything is as it was", rc == 0 and "Everything is as it was" in said, said)
-    works("after a start that went wrong", False)
+    works("after a start that went wrong", False, programs=True)
     rc, said = cl("restart")
     check("and the next restart brings it over", rc == 0 and "under Currents" in said, said)
     works("after that", True)

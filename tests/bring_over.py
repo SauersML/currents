@@ -217,6 +217,7 @@ class Home:
         rc, out = self.cl("start", "moss", "--no-relay", "--listen", "127.0.0.1:%d" % self.udp, "--api", "127.0.0.1:%d" % self.api, "--no-notify")
         check("%s, %s: a home with the old folder" % (version, by), rc == 0 and os.listdir(self.old) and not os.path.lexists(self.new), "" if rc == 0 else out)
         self.cl("--as", "moss.tea", "whoami")
+        self.env["CURRENTS_URL"] = "http://127.0.0.1:%d" % self.api  # a client that has lost its folder must not ask the real node here
         sent = [self.cl("--as", "moss", "send", "--to", "moss.tea", text) for text in LETTERS]
         check("%s, %s: letters in its store" % (version, by), all(rc == 0 for rc, _ in sent), [o for rc, o in sent if rc])
         self.stop_all()
@@ -563,6 +564,29 @@ def made_meanwhile(h):
             h.whole("%s: all of it is there" % what)
 
 
+def undone_and_made(h):
+    # The move is undone, and a program that began under the new name goes on and makes that folder again, for a log or a lock. That
+    # is not this computer's mail: the commands go on with the real one, and the next restart takes in what is there.
+    # Killed at back-moved there is a link to itself elsewhere, in which nobody can make anything.
+    for step in (None, "back-moved", "back-done") if WINDOWS else (None, "back-done"):
+        what = "~/.currents made again after the move was undone" + (", killed when %s" % step if step else "")
+        h.fresh()
+        rc, out = h.cl("restart", broken=("start_moved", 1), **({"CURRENTS_TEST_KILL_AT": step} if step else {}))
+        check("%s: undone" % what, rc == (9 if step else 0) and not os.path.lexists(h.new), (rc, out[-300:]))
+        os.makedirs(os.path.join(h.new, "notify"))
+        for name in ("notify.log", os.path.join("notify", "keep.lock")):
+            with open(os.path.join(h.new, name), "w") as f:
+                f.write("the kettle")
+        if not step:
+            rc, out = h.cl("--as", "moss", "whoami")
+            check("%s: the commands go on" % what, rc == 0 and len(h.running()) == 1, out[-400:])
+        rc, out = h.cl("restart")
+        check("%s: the next restart brings it over" % what, rc == 0 and "under Currents" in out, out[-500:])
+        with open(os.path.join(h.new, "made-meanwhile" if os.path.exists(os.path.join(h.new, "made-meanwhile", "notify.log")) else "", "notify.log")) as f:
+            check("%s: and what was written there is kept" % what, "the kettle" in f.read())
+        h.whole("%s: all of it is there" % what)
+
+
 def only_login(h):
     # The folder has the new name already, and the start at login the old one.
     if h.by not in ("launchd", "systemd"):
@@ -831,6 +855,7 @@ def main():
         killed_back(h, [s for s in BACK if login or s != "back-put"])
         changed_meanwhile(h)
         made_meanwhile(h)
+        undone_and_made(h)
         only_login(h)
         goes_wrong(h)
         held_by_others(h)

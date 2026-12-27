@@ -1993,19 +1993,35 @@ impl Node {
         let who = if out.is_empty() { meta.event.iter().flat_map(|e| e.added()).map(|m| norm(m)).chain([norm(by)]).collect() } else { out.clone() };
         let far = ts_from_millis(now + currents_core::envelope::FUTURE_SKEW_MS);
         let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
-        // (whether it concerns them, id, date, writer). A removal names only what concerns those who go, so nothing else fills it.
-        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.iter().filter(|r| r.1 >= theirs)
-            .filter_map(|r| {
-                let e = Meta::stored(&r.3).ok()?.event.filter(|e| !matches!(e, Event::Vouch { .. }))?;
-                Some((Self::concerns(current, &e, &r.2, &who), r.0.clone(), r.1.clone(), r.2.clone()))
+        let steps = self.store.event_steps(current)?;
+        let metas: Vec<Meta> = steps.iter().map(|r| Meta::stored(&r.3).unwrap_or_default()).collect();
+        let named: Vec<Vec<String>> = metas.iter().map(Meta::after).collect();
+        // What is dated before that counts later than its date if it waits for something itself. So it is named, too.
+        let wait = Self::waiting(&steps, &named, &ts_from_millis(now));
+        // (whether it concerns them, id, date, writer, whether it adds nobody who is there). A removal names only what concerns those
+        // who go, so nothing else fills it.
+        let state = if out.is_empty() { None } else { self.current_state(current)? };
+        let (mut own, mut after): (Vec<_>, Vec<_>) = steps.iter().zip(&metas).enumerate().filter(|(i, (r, _))| r.1 >= theirs || wait[*i])
+            .filter_map(|(_, (r, m))| {
+                let e = m.event.as_ref().filter(|e| !matches!(e, Event::Vouch { .. }))?;
+                let idle = !state.as_ref().is_some_and(|s| e.added().iter().any(|m| s.is_member(m) && !out.contains(&norm(m))));
+                Some((Self::concerns(current, e, &r.2, &who), r.0.clone(), r.1.clone(), r.2.clone(), idle))
             })
-            .filter(|r| r.0 || out.is_empty())
+            .filter(|r| r.0 || (out.is_empty() && r.2 >= theirs))
             .partition(|r| out.contains(&norm(&r.3)));
+        // An add need not name what comes before another one that it names, or every change would name all that wait. A removal
+        // relies on nothing in between: not every computer may have that.
+        if out.is_empty() {
+            let before = Self::named_by(&steps, &named, after.iter().map(|r| r.1.as_str()));
+            after.retain(|r| r.2 >= theirs || !before.contains(&r.1));
+        }
+        own.sort_by_key(|r| r.4);
         // First what is dated so far ahead that only a clock of this computer can have done it: all of that has to fit. Of what
         // others can write at any time as much as fits; if that leaves somebody in, `are_out` says so.
-        after.sort_by_key(|r| (r.2 < far, !r.0));
+        after.sort_by_key(|r| (r.2 < far, !r.0, r.2 < theirs));
         let must = after.iter().filter(|r| r.2 >= far).count();
-        // Those of whoever goes count only if named. However many they are, they keep nobody in.
+        // Those of whoever goes count only if named. However many they are, they keep nobody in. Those that brought in somebody who
+        // stays come first; who falls out as they are too many, the remover is told (`fell_out`).
         let after: Vec<String> = after.into_iter().chain(own).take(MAX_AFTER).map(|r| r.1).collect();
         if must > MAX_AFTER {
             return Err(ApiError::new(409, format!("not done: {} changes of {current} are dated days ahead, from a time when a clock was wrong, and \
@@ -2014,6 +2030,37 @@ impl Node {
         if after.is_empty() { return self.with_known_adds(raw, by) }
         meta.ext.insert(AFTER.into(), json!(after));
         self.with_known_adds(serde_json::to_string(&meta).map_err(anyhow::Error::from)?, by)
+    }
+
+    /// Which of `steps` count later than their own date, and perhaps later than `now`: what one of them names (`named`) is dated
+    /// `now` or later, or isn't here, or waits itself.
+    fn waiting(steps: &[crate::store::Step], named: &[Vec<String>], now: &str) -> Vec<bool> {
+        let at: HashMap<&str, usize> = steps.iter().enumerate().map(|(i, r)| (r.0.as_str(), i)).collect();
+        let (mut wait, mut next, mut by) = (vec![false; steps.len()], vec![], vec![vec![]; steps.len()]);
+        for (i, ids) in named.iter().enumerate() {
+            for id in ids {
+                match at.get(id.as_str()) {
+                    Some(j) if steps[*j].1.as_str() < now => by[*j].push(i),
+                    _ if !wait[i] => { wait[i] = true; next.push(i); }
+                    _ => {}
+                }
+            }
+        }
+        while let Some(j) = next.pop() {
+            for i in &by[j] { if !std::mem::replace(&mut wait[*i], true) { next.push(*i); } }
+        }
+        wait
+    }
+
+    /// Those of `steps` that one of `ids` names, itself or by what it names.
+    fn named_by<'a>(steps: &[crate::store::Step], named: &'a [Vec<String>], ids: impl Iterator<Item = &'a str>) -> HashSet<String> {
+        let at: HashMap<&str, usize> = steps.iter().enumerate().map(|(i, r)| (r.0.as_str(), i)).collect();
+        let (mut next, mut out): (Vec<&str>, HashSet<String>) = (ids.collect(), HashSet::new());
+        while let Some(id) = next.pop() {
+            let Some(i) = at.get(id) else { continue };
+            for id in &named[*i] { if out.insert(id.clone()) { next.push(id); } }
+        }
+        out
     }
 
     /// The date of what this node writes at `now`, and for how many ms it is held back: as long as it was asked to, and no
@@ -2059,6 +2106,20 @@ impl Node {
         if still.is_empty() { return Ok(()) }
         Err(ApiError::new(409, format!("not done: {} still in {current} and can read what is posted there. To go on without them, \
             make a new current", if still.len() == 1 { format!("{} is", still[0]) } else { format!("{} are", still.join(", ")) })))
+    }
+
+    /// `answer`, and who was in the current `before` `names` went, and now is out as well: whoever removed them has to add those again.
+    fn fell_out(&self, current: &str, before: Option<currents_core::current::State>, names: &[String], mut answer: Value) -> Result<Value, ApiError> {
+        let (Some(before), Some(now)) = (before, self.current_state(current)?) else { return Ok(answer) };
+        let fell: Vec<&str> = before.members.keys().filter(|m| !now.is_member(m) && !names.iter().any(|n| currents_core::addr::same(n, m))).map(String::as_str).collect();
+        if fell.is_empty() { return Ok(answer) }
+        let shown = &fell[..fell.len().min(10)];
+        let more = if fell.len() > shown.len() { format!(" and {} more", fell.len() - shown.len()) } else { String::new() };
+        let note = format!("{}{more} fell out with it, as too many changes there wait for others. Whoever is in it can add them again: currents current add {current} {}",
+                           shown.join(", "), shown.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(" "));
+        answer["note"] = json!(answer["note"].as_str().map_or(note.clone(), |n| format!("{note}. And {n}")));
+        answer["fell"] = json!(fell);
+        Ok(answer)
     }
 
     /// Who of `names`, just taken out of a current, stays in it by the dates alone, which are all that a node before 0.5.9 goes
@@ -2407,15 +2468,17 @@ impl Node {
                 if !creator && !open && members.iter().any(|m| !currents_core::addr::same(m, &who.name)) {
                     return Err(ApiError::new(403, "only the creator removes others; use leave"));
                 }
+                let before = self.current_state(current)?;
                 self.current_send(who, current, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members: members.clone() }))?;
                 self.are_out(current, &members)?;
-                self.stay_by_date(current, &members)
+                self.fell_out(current, before, &members, self.stay_by_date(current, &members)?)
             }
             "leave" if crate::people::decline(self, who, current)? => Ok(json!({ "people_only": true })),
             "leave" => {
+                let before = self.current_state(current)?;
                 self.current_send(who, current, json!({ "text": "left the current" }), Some(&Event::Leave {}))?;
                 self.are_out(current, std::slice::from_ref(&who.name))?;
-                self.stay_by_date(current, std::slice::from_ref(&who.name))
+                self.fell_out(current, before, std::slice::from_ref(&who.name), self.stay_by_date(current, std::slice::from_ref(&who.name))?)
             }
             "vouch" => {
                 if !currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
@@ -8553,5 +8616,133 @@ pub(crate) mod tests {
         let named = mac.store.event_steps("h.bob/plan").unwrap().iter().map(|r| Meta::parse(&r.3).unwrap())
             .find(|m| matches!(m.event, Some(Event::Remove { .. }))).unwrap().after();
         assert_eq!(named.len(), 1, "the add of dana");
+    }
+
+    fn after_of(n: &Node, id: &str) -> Vec<String> {
+        let steps = n.store.event_steps("h.bob/plan").unwrap();
+        let mut out = currents_core::current::Meta::parse(&steps.iter().find(|r| r.0 == id).unwrap().3).unwrap().after();
+        out.sort();
+        out
+    }
+
+    /// A change of h.bob's current as if `from` had made it at `ts`.
+    fn change(mac: &Node, bob: &Caller, event: &currents_core::current::Event, from: &str, ts: &str) -> String {
+        let id = mac.current_send(bob, "h.bob/plan", json!({ "text": "a change" }), Some(event)).unwrap().row.env_id;
+        mac.store.conn().execute("UPDATE messages SET sender = ?1, ts = ?2, day = substr(?2, 1, 10) WHERE env_id = ?3", [from, ts, &id]).unwrap();
+        id
+    }
+
+    /// Dana added heron, and its add names a topic of pickle, whose clock is minutes ahead. Whoever takes dana out, or dana when it
+    /// leaves, takes out nobody else. Without such a topic nothing is named.
+    #[test]
+    fn a_removal_leaves_in_whom_the_removed_one_added() {
+        use currents_core::current::Event;
+        for (ahead, leaves) in [(599_000, false), (0, false), (599_000, true)] {
+            let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+            mac.current_add(&bob, "h.bob/plan", &["h.pickle".into()]).unwrap();
+            if ahead > 0 { change(&mac, &bob, &Event::Topic { topic: "tea".into() }, "h.pickle", &ts_from_millis(now_millis() + ahead)); }
+            let add = change(&mac, &bob, &Event::Add { members: vec!["h.heron".into()] }, "dana", &ts_from_millis(now_millis()));
+            assert_eq!(after_of(&mac, &add).len(), usize::from(ahead > 0));
+            assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron", "h.pickle"]);
+            let named = if leaves {
+                let raw = mac.with_known_events(r#"{"room":"h.bob/plan","event":{"op":"leave"}}"#.into(), "dana").unwrap();
+                currents_core::current::Meta::parse(&raw).unwrap().after()
+            } else {
+                let r = mac.current_op(&bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+                assert!(r["fell"].is_null(), "{r}");
+                assert_eq!(in_plan(&mac), ["h.bob", "h.heron", "h.pickle"], "{ahead}");
+                let id = mac.store.event_steps("h.bob/plan").unwrap().iter().find(|r| r.3.contains("\"remove\"")).unwrap().0.clone();
+                after_of(&mac, &id)
+            };
+            assert_eq!(named, if ahead > 0 { vec![add] } else { vec![] }, "{ahead}, leaves: {leaves}");
+        }
+    }
+
+    /// Heron was taken out and added again by dana, whose add names that removal and a topic dated ahead. The next removal of heron
+    /// comes after both.
+    #[test]
+    fn a_second_removal_comes_after_an_add_that_waits() {
+        use currents_core::current::Event;
+        let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+        mac.current_add(&bob, "h.bob/plan", &["h.pickle".into(), "h.heron".into()]).unwrap();
+        take_out(&mac, &bob, "h.heron");
+        change(&mac, &bob, &Event::Topic { topic: "tea".into() }, "h.pickle", &ts_from_millis(now_millis() + 599_000));
+        let add = change(&mac, &bob, &Event::Add { members: vec!["h.heron".into()] }, "dana", &ts_from_millis(now_millis()));
+        assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron", "h.pickle"]);
+        let r = mac.current_send(&bob, "h.bob/plan", json!({ "text": "out" }), Some(&Event::Remove { members: vec!["h.heron".into()] })).unwrap();
+        assert_eq!(after_of(&mac, &r.row.env_id), [add]);
+        assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.pickle"]);
+    }
+
+    /// Bob's clock was days ahead when it took dana out, and is right again: it added heron and then dana. Heron left, minutes
+    /// ahead. Dana's add of heron names its own add, too, which waits for that removal, so it counts.
+    #[test]
+    fn an_add_comes_after_what_waits_and_brought_in_its_writer() {
+        use currents_core::current::Event;
+        let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+        let add = |who: &str| Event::Add { members: vec![who.into()] };
+        let at = |ms: i64| ts_from_millis(now_millis() + ms);
+        let out = change(&mac, &bob, &Event::Remove { members: vec!["dana".into()] }, "h.bob", &at(3 * 86_400_000));
+        let heron = change(&mac, &bob, &add("h.heron"), "h.bob", &at(-2000));
+        let dana = change(&mac, &bob, &add("dana"), "h.bob", &at(-1000));
+        let left = change(&mac, &bob, &Event::Remove { members: vec!["h.heron".into()] }, "h.bob", &at(360_000));
+        mac.store.conn().execute("UPDATE messages SET meta = json_set(meta, '$.ext.after', json_array(?1)) WHERE env_id = ?2", [&heron, &left]).unwrap();
+        let raw = mac.with_known_events(r#"{"room":"h.bob/plan","event":{"op":"add","members":["h.heron"]}}"#.into(), "dana").unwrap();
+        let mut named = currents_core::current::Meta::parse(&raw).unwrap().after();
+        named.sort();
+        let mut all = vec![out, dana, left];
+        all.sort();
+        assert_eq!(named, all, "and not the add of heron, which the removal of heron names");
+        let id = change(&mac, &bob, &add("h.heron"), "dana", &at(0));
+        mac.store.conn().execute("UPDATE messages SET meta = json_set(meta, '$.ext.after', json(?1)) WHERE env_id = ?2", [&json!(named).to_string(), &id]).unwrap();
+        assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron"]);
+    }
+
+    /// Every change after one that is dated far ahead waits for it. The next does not name them all, and once that date is past, none.
+    #[test]
+    fn the_changes_that_wait_do_not_pile_up() {
+        use currents_core::current::{Event, Meta};
+        let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+        let far = change(&mac, &bob, &Event::Topic { topic: "tea".into() }, "h.bob", &ts_from_millis(now_millis() + 86_400_000));
+        for _ in 0..12 {
+            mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+            take_out(&mac, &bob, "h.heron");
+            assert_eq!(in_plan(&mac), ["dana", "h.bob"]);
+        }
+        let most = |of: &str| mac.store.event_steps("h.bob/plan").unwrap().iter().filter(|r| r.3.contains(of)).map(|r| Meta::parse(&r.3).unwrap().after().len()).max().unwrap();
+        assert!(most("\"add\"") <= 3, "{}", most("\"add\""));
+        mac.store.conn().execute("UPDATE messages SET ts = ?1, day = substr(?1, 1, 10) WHERE env_id = ?2", [&ts_from_millis(now_millis() - 60_000), &far]).unwrap();
+        mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+        let last = mac.store.event_steps("h.bob/plan").unwrap().iter().filter(|r| r.3.contains("\"add\"")).max_by_key(|r| r.6).unwrap().0.clone();
+        assert!(after_of(&mac, &last).is_empty());
+    }
+
+    /// Dana has more changes that wait than a removal can name. It is out all the same. Whom it had brought in stays, as those that
+    /// brought in somebody who is there are named first. If there are too many of these, too, whoever removes dana is told who
+    /// fell out with it.
+    #[test]
+    fn many_waiting_adds_of_the_removed_one_stop_no_removal() {
+        use currents_core::current::{Event, MAX_AFTER};
+        for (whom, ahead) in [("h.nobody", false), ("h.pickle", false), ("h.nobody", true), ("h.pickle", true)] {
+            let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+            mac.current_add(&bob, "h.bob/plan", &["h.pickle".into()]).unwrap();
+            change(&mac, &bob, &Event::Topic { topic: "tea".into() }, "h.pickle", &ts_from_millis(now_millis() + 599_000));
+            let add = change(&mac, &bob, &Event::Add { members: vec!["h.heron".into()] }, "dana", &ts_from_millis(now_millis()));
+            let many = mac.store.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, node, received, kind, meta, audience) \
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2) \
+                SELECT printf('%064x', i), substr(coalesce(?4, ts), 1, 10), coalesce(?4, ts), sender, sender_sub, recipient, thread, mode, text, readers, '[]', node, received, kind, \
+                json_set(meta, '$.event.members', json_array(?3)), audience FROM n, messages WHERE env_id = ?1",
+                rusqlite::params![add, 2 * MAX_AFTER as i64, whom, ahead.then(|| ts_from_millis(now_millis() + 540_000))]).unwrap();
+            assert_eq!(many, 2 * MAX_AFTER);
+            assert!(in_plan(&mac).contains(&"h.heron".to_string()));
+            let r = mac.current_op(&bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+            let there = in_plan(&mac);
+            assert!(!there.contains(&"dana".to_string()));
+            let steps = mac.store.event_steps("h.bob/plan").unwrap();
+            assert_eq!(after_of(&mac, &steps.iter().find(|r| r.3.contains("\"remove\"")).unwrap().0).len(), MAX_AFTER);
+            if whom == "h.nobody" { assert!(there.contains(&"h.heron".to_string()), "{there:?}"); }
+            let told = r["fell"].as_array().is_some_and(|f| f.contains(&json!("h.heron"))) && r["note"].as_str().is_some_and(|n| n.contains("h.heron"));
+            assert_eq!(told, !there.contains(&"h.heron".to_string()), "{there:?} {r}");
+        }
     }
 }

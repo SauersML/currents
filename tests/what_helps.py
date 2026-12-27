@@ -8,11 +8,13 @@ it was printed.
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 from two_nodes import check, client_env, free_port, report, suite_args, wait_for
@@ -128,6 +130,22 @@ def main():
         out = says("identity, not begun", cl("a", "identity", "rotate"), "has no key event log here yet")
         check("which starts one", "currents --as fern identity incept" in out, out)
         helps("a", says("nobody to allow", cl("a", "allow", "bob"), "No other computer is let in here"), "currents invite --name bob")
+
+        # What watch is to run.
+        says("watch, a program that isn't there", cl("a", "watch", "--until", "--exec", "nosuch-program x"), "there is no program nosuch-program here")
+        if posix:
+            script = home("a", "told.sh")
+            with open(script, "w") as f:
+                f.write("#!/bin/sh\ncat > %s\n" % shlex.quote(script + ".got"))
+            helps("a", says("watch, a script that can't be run", cl("a", "watch", "--until", "--exec", shlex.quote(script)), "it can't be run"), "chmod +x")
+            got = []
+            t = threading.Thread(target=lambda: got.append(cl("a", "watch", "--until", "--exec", shlex.quote(script))))
+            t.start()
+            while t.is_alive():
+                cl("a", "send", "--to", "fern", "for the script")
+                t.join(1)
+            says("and then it runs", got[0], "for the script", rc=0)
+            check("with the letter", os.path.exists(script + ".got"))
 
         # A second one.
         invite = re.search(r"im1[\w-]+", cl("a", "invite", "--name", "bob")[1]).group(0)

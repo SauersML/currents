@@ -6601,6 +6601,12 @@ def arrival_hooks(a):
             argv = [x[1:-1] if len(x) > 1 and x[0] == x[-1] and x[0] in "\"'" else x for x in argv]
         if not argv:
             raise Fail("--exec needs a command")
+        # Said now, not when the first letter comes. Windows looks beside this Python, too.
+        if not shutil.which(argv[0]) and not (os.name == "nt" and shutil.which(argv[0], path=os.path.dirname(sys.executable))):
+            if os.path.dirname(argv[0]) and os.path.isfile(argv[0]):
+                raise Fail("--exec: %s is there, but it can't be run%s" % (
+                    argv[0], "" if os.name == "nt" else ". This lets it: chmod +x %s" % shlex.quote(argv[0])))
+            raise Fail("--exec: there is no program %s here, so nothing would run when a letter comes" % argv[0])
 
         def run_exec(ident, m):
             p = hook_payload(ident, m)

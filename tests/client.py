@@ -1576,6 +1576,50 @@ def fake_node(im, state, live=False):
     return srv
 
 
+def crontab_stays():
+    """Setting the job up and taking it out leaves every other line of a crontab byte for byte, and one that can't be read alone."""
+    if os.name == "nt":
+        return
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        table, fault, tool = (os.path.join(d, n) for n in ("table", "fault", "crontab"))
+        with open(tool, "w") as f:
+            f.write("""#!/bin/sh
+[ "$1" = - ] && exec /bin/cat > '%s'
+[ -f '%s' ] && { /bin/cat '%s' >&2; exit 1; }
+exec /bin/cat '%s'
+""" % (table, fault, fault, table))
+        os.chmod(tool, 0o755)
+
+        def write(path, data):
+            with open(path, "wb") as f:
+                f.write(data)
+
+        def read():
+            with open(table, "rb") as f:
+                return f.read()
+        own = b"# caf\xe9 \x0c \xe2\x80\xa8 beds\n0 5 * * * water\r\n\n@daily seeds"
+        had = os.environ["PATH"], sys.platform, im.job_paths
+        os.environ["PATH"], sys.platform = d, "linux"
+        im.job_paths = lambda: ("currents-test", os.path.join(d, "none.service"))
+        try:
+            write(table, own)
+            assert im.install_notify_job() == "cron" and im.install_notify_job() == "cron"
+            now = read()
+            assert now.startswith(own + b"\n# currents-test\n@reboot ") and now.count(b"@reboot") == 1, now
+            assert im.notify_job()
+            im.remove_notify_job()
+            assert read() == own + b"\n", read()
+            write(fault, b"crontab: you are not allowed to use this program")
+            assert im.install_notify_job() is None and read() == own + b"\n", read()
+            for none in (b"no crontab for moss", b"crontab: can't open 'moss': No such file or directory"):
+                write(fault, none)
+                assert im.install_notify_job() == "cron" and read().startswith(b"# currents-test\n@reboot "), read()
+        finally:
+            os.environ["PATH"], sys.platform, im.job_paths = had
+    print("ok: the other lines of a crontab stay as they are")
+
+
 def hook_in_each_shell():
     """Windows: the command of Claude Code's hooks starts the client, with an address and a folder of one's own, too, when Python and the
     client lie in a folder with a space and an accent in its name: in Git Bash, both PowerShells and cmd. Where the drive has no short
@@ -4556,6 +4600,7 @@ if __name__ == "__main__":
     every_command_in_help()
     current_wake()
     antigravity()
+    crontab_stays()
     hook_in_each_shell()
     pushes()
     pi()

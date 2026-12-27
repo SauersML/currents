@@ -3799,6 +3799,25 @@ def one_line_per_command():
     print("ok: one connection for all of a command's requests, proven once, and a new one is proven before a token goes out on it")
 
 
+def joins_only_when_there_are_any():
+    # Whether somebody has joined with this agent's invite comes with its key log, which every command asks for: the joins
+    # themselves are asked for only then (#261). A node before 0.5.11 doesn't say: it is asked each time.
+    im = load()
+    ident = {"name": "moss", "kel": {"aid": "x"}}
+    asked = []
+    im.this_session, im.old_tools, im.use_at_terminal = lambda: (None, None), lambda name=None: None, lambda *a: None
+    im._load_identity = lambda name, create=True: ident
+    im.check_log = lambda *a: None
+    im.complete_joins = lambda ident: asked.append(1)
+    im.MAIL = "http://127.0.0.1:9"
+    for state, times in (({"joins": False}, 0), ({"joins": True}, 1), ({}, 1), (None, 1)):
+        im.kel_state = lambda name: state and dict(state, status="live") if state is None or state else {"status": "live"}
+        del asked[:]
+        im._joins_checked = False
+        assert im.load_identity(None) is ident and len(asked) == times, (state, asked)
+    print("ok: joins are asked for only when there are any")
+
+
 def ps_only_for_old_tools():
     # The mail tools of up to 0.5.2 are looked for only where they were installed once (#261).
     if os.name == "nt":
@@ -5279,6 +5298,7 @@ if __name__ == "__main__":
     restarting()
     one_line_per_command()
     ps_only_for_old_tools()
+    joins_only_when_there_are_any()
     queue_batches()
     remove_computer()
     wake_currents()

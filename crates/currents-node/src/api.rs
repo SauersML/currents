@@ -484,13 +484,19 @@ async fn kel_vouch(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -
     Ok(json_resp(out, 200))
 }
 
-/// GET /api/kel?name=NAME: the key event log this node accepts for NAME (its state and objects); 404 if none.
+/// GET /api/kel?name=NAME: the key event log this node accepts for NAME (its state and objects); 404 if none. `joins`: whether NAME has
+/// joins to look at (GET /api/invites/joined). Its client asks for its log with every command, and for those only then.
 async fn kel_get(State(s): State<AppState>, headers: HeaderMap, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     loopback_host(&headers)?;
     let q = raw.unwrap_or_default();
     let name = url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "name").map(|(_, v)| v.into_owned())
         .ok_or_else(|| ApiError::new(400, "GET /api/kel?name=NAME"))?;
-    match blocking(&s.node, move |n| Ok(n.kel_info(&name)?)).await? {
+    let info = move |n: &Node| -> Result<Option<Value>, ApiError> {
+        let Some(mut v) = n.kel_info(&name)? else { return Ok(None) };
+        v["joins"] = json!(crate::invite::has_joined(n, &name)?);
+        Ok(Some(v))
+    };
+    match blocking(&s.node, info).await? {
         Some(v) => Ok(json_resp(v, 200)),
         None => Err(ApiError::new(404, "no key event log for that name here")),
     }

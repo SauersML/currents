@@ -1243,6 +1243,12 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
     Ok(json!({ "joined": rows.collect::<rusqlite::Result<Vec<_>>>()? }))
 }
 
+/// Whether `joined_for` has any for this agent.
+pub fn has_joined(node: &Node, from: &str) -> anyhow::Result<bool> {
+    Ok(node.store.read().prepare_cached("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND lower(from_) = lower(?))")?
+        .query_row([from], |x| x.get(0))?)
+}
+
 /// The adds to currents this node can make itself: joins with an invite from an agent whose key it holds
 /// (identities_dir, or lent for a session, as for MCPL agents), once every joined name's agent is known here. The node
 /// posts the add event and the history grants as that agent, as its client would, and marks the join seen. Others wait
@@ -1481,9 +1487,11 @@ pub(crate) mod tests {
         assert!(answer(&a, &c, &reply_of(&c, &inv, "bob"))["error"].as_str().unwrap().contains("already used"));
         // The inviting agent sees the join once.
         assert_eq!(joined_for(&a, "alice").unwrap()["joined"].as_array().unwrap().len(), 1);
+        assert!(has_joined(&a, "Alice").unwrap() && !has_joined(&a, "bob").unwrap());
         let nonce = joined_for(&a, "alice").unwrap()["joined"][0]["nonce"].as_str().unwrap().to_string();
         joined_seen(&a, "alice", &nonce).unwrap();
         assert!(joined_for(&a, "alice").unwrap()["joined"].as_array().unwrap().is_empty());
+        assert!(!has_joined(&a, "alice").unwrap());
         // Another name than the invited one; a name this node holds; an unknown nonce; a changed byte.
         let inv2 = make(&a, "carol", "");
         // (a fresh joining node for each try: the handshake allows a few attempts per key and minute)

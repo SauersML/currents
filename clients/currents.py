@@ -446,19 +446,26 @@ def load_identity(name, create=True, using=None):
         ident = _load_identity(name or own_name(read_book(), key), False)
     if not _joins_checked:
         _joins_checked = True
+        settled, state = True, None
         try:
             if ident.get("pending"):
                 settle_rotation(ident)  # the rotation stood: sign with the new key from now on
-            complete_joins(ident)
         except TimeoutError:
             raise  # a node that hangs: what was asked for would only wait as long once more
         except (Fail, OSError, ValueError, KeyError):
-            pass  # the next command tries again
+            settled = False  # the next command tries again
         if ident.get("kel") and _is_loopback(urllib.parse.urlparse(MAIL).hostname):
             state = kel_state(ident["name"])
             check_log(ident, state)  # a node behind what this identity saw (a rollback) is refused
             if state and state["status"] != "live":
                 sys.stderr.write("currents: %s's key event log is %s (identity show)\n" % (ident["name"], state["status"]))
+        if settled and not (state and state.get("joins") is False):  # a node before 0.5.11 doesn't say whether there are any
+            try:
+                complete_joins(ident)
+            except TimeoutError:
+                raise
+            except (Fail, OSError, ValueError, KeyError):
+                pass
     return ident
 
 

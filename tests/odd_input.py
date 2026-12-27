@@ -412,12 +412,12 @@ def main():
         sent_and_unread(net)
         odd_words_around(net)
         rotation_tried_again(net, a.bin)
-        letters_in_any_locale(net, im)
         log_in_any_code_page(net)
         take_after_as(net)
         what_is_so(net, im)
         folder_that_is_not_there(net)
         exec_that_is_no_command(net)
+        letters_in_any_locale(net, im)  # last: it leaves names here, and from then on a command must say --as
     finally:
         net.stop()
     report(work)

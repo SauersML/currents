@@ -683,6 +683,91 @@ pub(crate) mod tests {
         assert!(mac.store.notices(ADDED_THREAD).unwrap().is_empty());
     }
 
+    /// h.bob at the mac, ops.carol at ops, dana and dana.lab at the pod: all know each other. Also a private current of
+    /// h.bob's with ops.carol and dana.lab.
+    fn plan() -> (Node, Node, Node, Caller) {
+        let (mac, pod, ops, bob) = sealed_net();
+        for n in [&mac, &pod, &ops] {
+            let key = fmt_key(&pod.me());
+            for x in n.members.write().unwrap().nodes.iter_mut().filter(|x| x.key == key) { x.names.push("dana.".into()); }
+        }
+        hold(&pod, "dana.lab", &Seed::generate());
+        hold(&ops, "ops.carol", &Seed::generate());
+        for n in [&pod, &ops] { n.certify_identities(); }
+        for a in [&mac, &pod, &ops] {
+            for b in [&mac, &pod, &ops] {
+                for c in a.store.certs_at(None, i64::MAX).unwrap() { b.take_cert(&c).unwrap(); }
+                for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
+            }
+        }
+        mac.new_current(&bob, "plan", &["ops.carol".into(), "dana.lab".into()], "", false).unwrap();
+        for n in [&pod, &ops] { sync(&mac, n); }
+        (mac, pod, ops, bob)
+    }
+
+    /// Added from elsewhere first, and then by a session on its own computer, too: that one counts as a yes all the same.
+    #[test]
+    fn an_add_on_this_computer_counts_after_one_from_elsewhere() {
+        let (mac, pod, _ops, bob) = plan();
+        let (dana, lab) = (agent(&pod, "dana"), agent(&pod, "dana.lab"));
+        mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+        sync(&mac, &pod);
+        assert_eq!(pod.place(&dana, "h.bob/plan").unwrap(), Place::Added);
+        pod.current_add(&lab, "h.bob/plan", &["dana".into()]).unwrap();
+        assert_eq!(pod.place(&dana, "h.bob/plan").unwrap(), Place::In);
+        assert!(says(&mac, &pod, &bob, "h.bob/plan", "breakfast"));
+    }
+
+    /// Before the rule a guest's node added it, and then one trusted in full, too: it goes on as it was.
+    #[test]
+    fn what_was_there_before_goes_on_after_a_guests_add() {
+        let (mac, pod, ops, bob) = plan();
+        let (dana, carol) = (agent(&pod, "dana"), agent(&ops, "ops.carol"));
+        pod.members.write().unwrap().scoped.push(currents_core::ScopedNode { key: fmt_key(&ops.me()), share: vec!["dana".into()] });
+        let place = || {
+            pod.store.conn().execute("DELETE FROM settings WHERE k = 'added_after'", []).unwrap();
+            init(&pod.store.conn()).unwrap();
+            *pod.places.lock().unwrap() = Default::default();
+            pod.place(&dana, "h.bob/plan").unwrap()
+        };
+        ops.current_add(&carol, "h.bob/plan", &["dana".into()]).unwrap();
+        sync(&ops, &pod);
+        assert!(pod.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
+        assert_eq!(place(), Place::Added);
+        sync(&ops, &mac);
+        mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+        sync(&mac, &pod);
+        assert_eq!(place(), Place::In);
+    }
+
+    /// An add on this computer counts for that stay alone, also where the clock was set back when the removal came.
+    #[test]
+    fn an_add_on_this_computer_ends_with_the_removal() {
+        for first in [false, true] {
+            for set_back in [false, true] {
+                let (mac, pod, _ops, bob) = plan();
+                let (dana, lab) = (agent(&pod, "dana"), agent(&pod, "dana.lab"));
+                if !first {
+                    mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+                    sync(&mac, &pod);
+                }
+                pod.current_add(&lab, "h.bob/plan", &["dana".into()]).unwrap();
+                sync(&pod, &mac);
+                mac.current_op(&bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+                sync(&mac, &pod);
+                if set_back {
+                    let n = pod.store.conn().execute("UPDATE messages SET received = 1000 WHERE kind = 'event' AND meta LIKE '%\"op\":\"remove\"%'", []).unwrap();
+                    assert_eq!(n, 1);
+                }
+                mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+                sync(&mac, &pod);
+                assert!(pod.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
+                assert_eq!(pod.place(&dana, "h.bob/plan").unwrap(), Place::Added, "first {first}, set back {set_back}");
+                assert!(!says(&mac, &pod, &bob, "h.bob/plan", "breakfast"));
+            }
+        }
+    }
+
     /// An add from before the rule by a node trusted in full goes on as it was, until the agent leaves.
     #[test]
     fn what_was_there_before_goes_on() {

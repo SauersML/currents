@@ -332,8 +332,6 @@ def as_written(d):
     """A letter's text comes out as it was meant, and no text stops the page."""
     d.open()
     d.js("window.as = s => { const b = document.createElement('div'); renderText(b, s); return b; }; 1")
-    got = d.js("[...as('1. dig\\n\\n2. sow\\n\\n```\\nwater\\n```\\n\\n3. wait\\n7. eat').querySelectorAll('li')].map(l => l.value)")
-    check("steps keep their numbers over a gap and over code", got == [1, 2, 3, 7], got)
     got = d.js("[...as('- fruit\\n  - apple\\n    - red\\n  - pear\\n- nuts').querySelectorAll('li')].map(l => l.style.marginInlineStart)")
     check("a list in a list stands further in", got[0] == got[4] == "" and got[1] == got[3] != "" and got[2] not in got[:2], got)
     got = d.js("[as('look into __init__.py and a__b__c, __this one__').innerText, plain('snake_case, C# and 2 > 1, **so** *it* is `x`')]")

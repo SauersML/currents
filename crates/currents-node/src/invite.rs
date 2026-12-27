@@ -1236,11 +1236,11 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
     let mut ready: Vec<(String, Vec<Join>)> = Vec::new();
     for (nonce, names, current, from, by, at) in rows {
         let names: Vec<String> = names.split(',').map(String::from).collect();
-        match over(node, &names, &current, &by, at) {
-            Ok(None) => {}
-            Ok(Some((whom, why))) => { ends(node, &nonce, &from, &current, &whom, why); continue }
+        let names = match still_open(node, names, &current, &by, at) {
+            Ok(Ok(names)) => names,
+            Ok(Err((whom, why))) => { ends(node, &nonce, &from, &current, &whom, why); continue }
             Err(e) => { tracing::warn!("{current}: whether a join is still open: {e:#}"); continue }
-        }
+        };
         if node.join_retry.lock().unwrap().get(&nonce).is_some_and(|(next, _)| *next > Instant::now()) { continue; }
         if crate::people::only_list(node, &current).is_ok_and(|l| l.is_some()) {
             // In it since the join (`people::joined`).
@@ -1292,28 +1292,31 @@ fn elsewhere(node: &Node, names: &[String], by: &str) -> bool {
         || node.agents().iter().any(|a| names.iter().any(|m| currents_core::addr::same(m, &a.name)) && a.homes.iter().any(|h| fmt_key(h) != by))
 }
 
-/// Why a join that waits for its add is over, if it is, and for whom of `names` the inviter has to hear it. It ends with the trust in
-/// that computer for that name, and doesn't come back with it: whoever lets the computer in again says anew into which current.
-fn over(node: &Node, names: &[String], current: &str, by: &str, at: i64) -> anyhow::Result<Option<(Vec<String>, &'static str)>> {
-    let left = covered(node, names, by);
-    if left.len() < names.len() {
-        return Ok(Some((left, "of the names in that invite, not all are let in any more")));
-    }
+/// For whom of `names` a join still waits for its add; or that it is over, for whom of them the inviter has to hear it, and why. It
+/// ends with the trust in that computer for that name, and doesn't come back with it: whoever lets the computer in again says anew
+/// into which current.
+fn still_open(node: &Node, mut names: Vec<String>, current: &str, by: &str, at: i64) -> anyhow::Result<Result<Vec<String>, (Vec<String>, &'static str)>> {
     // One person can hold invites into several currents and use them all before the first add: each of them counts. (A removal in
-    // between has ended the earlier ones: `end_put_out`.) One into the same current takes the place of the earlier. One into
-    // none can be from a time when a removal ended nothing; then the inviter is asked.
-    let later: Vec<String> = {
+    // between has ended the earlier ones: `end_put_out`.) One into the same current takes the place of the earlier, for the names
+    // that are in both; the others go on waiting. One into none can be from a time when a removal ended nothing; then the inviter is asked.
+    let later: Vec<(String, String)> = {
         let db = node.store.read();
         let mut st = db.prepare("SELECT name, room FROM join_invites WHERE spent_by = ? AND spent_ms > ?")?;
         let rows = st.query_map(rusqlite::params![by, at], |x| Ok((x.get::<_, String>(0)?, x.get::<_, String>(1)?)))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter()
-            .filter(|(n, _)| n.split(',').any(|n| names.iter().any(|m| currents_core::addr::same(m, n)))).map(|(_, room)| room).collect()
+        rows.collect::<rusqlite::Result<_>>()?
     };
-    if later.iter().any(|room| room == current) { return Ok(Some((vec![], "a later invite into the same current took its place"))); }
-    if later.iter().any(String::is_empty) {
-        return Ok(Some((names.to_vec(), "their computer has used a later invite since, which was for no current")));
+    let again = |name: &str, into: &str| later.iter().any(|(n, room)| room == into && n.split(',').any(|n| currents_core::addr::same(n, name)));
+    names.retain(|n| !again(n, current));
+    if names.is_empty() { return Ok(Err((names, "a later invite into the same current took its place"))); }
+    let left = covered(node, &names, by);
+    if left.len() < names.len() {
+        return Ok(Err((left, "of the names in that invite, not all are let in any more")));
     }
-    Ok((now_millis() - at > JOIN_MS).then(|| (names.to_vec(), "their computer sent no key for them within 14 days")))
+    if names.iter().any(|n| again(n, "")) {
+        return Ok(Err((names, "their computer has used a later invite since, which was for no current")));
+    }
+    if now_millis() - at > JOIN_MS { return Ok(Err((names, "their computer sent no key for them within 14 days"))); }
+    Ok(Ok(names))
 }
 
 /// A join is over without its add; whoever invited hears it, if `whom` names anybody.

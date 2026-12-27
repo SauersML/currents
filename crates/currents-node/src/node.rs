@@ -6597,6 +6597,28 @@ pub(crate) mod tests {
         assert!(!node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
     }
 
+    /// An invite for finn and gus, and then one for gus alone: into the same current it takes gus' place only, and finn is added as
+    /// well. Into none, whoever invited hears of both.
+    #[test]
+    fn a_later_invite_for_one_of_two_names_drops_nobody_in_silence() {
+        for into in ["h.eve/plan", ""] {
+            let (node, _, _, _) = homes();
+            let [eve, _finn, _gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            joined_with(&node, "f", "h.finn,h.gus", "h.eve/plan");
+            node.store.conn().execute("UPDATE join_invites SET spent_ms = spent_ms - 9", []).unwrap();
+            joined_with(&node, "g", "h.gus", into);
+            for _ in 0..2 { crate::invite::complete_held(&node); }
+            let state = node.current_state("h.eve/plan").unwrap().unwrap();
+            let q = crate::store::Query { latest: Some(20), ..Default::default() };
+            let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect();
+            let both = !into.is_empty();
+            assert_eq!((state.is_member("h.finn"), state.is_member("h.gus")), (both, both), "{told:?}");
+            assert!(if both { told.is_empty() } else { told.len() == 1 && told[0].contains("@h.finn @h.gus") }, "{told:?}");
+            assert!(crate::invite::inviters(&node).is_empty());
+        }
+    }
+
     /// What ends a join that waits for its add: another computer has the name too; a later invite; the name is let in no more; 14 days.
     /// And out and in again with the same key, between two looks. The add would have shown all of the current.
     #[test]

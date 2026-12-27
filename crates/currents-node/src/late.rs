@@ -94,26 +94,31 @@ impl Node {
         Ok(state.members.keys().filter(|n| !known.contains(*n)).cloned().collect())
     }
 
-    /// Why a post in `current` doesn't go to NAME yet, and what helps. `says`: whether the add says which key it means.
-    fn not_yet(&self, current: &str, name: &str, says: bool) -> String {
+    /// Why a post of `who` in `current` doesn't go to NAME yet, and what helps. `says`: whether the add says which key it means.
+    /// The way out is the same one for whoever adds, is added or posts: the maker of the current invites NAME, once for all.
+    fn not_yet(&self, current: &str, who: &str, name: &str, says: bool) -> String {
         let covered = self.members.read().unwrap().nodes.iter().any(|n| n.covers(name));
         let (why, what) = if covered { (format!("{name}'s key hasn't reached this computer yet. It comes when theirs is on"), "") }
             else { (format!("this computer and {name}'s don't know each other"), "What helps: ") };
-        let invite = if covered { String::new() } else { format!("currents invite --name {name}, and {name} joins with that. ") };
+        let invite = match creator_of(current).filter(|c| !same(c, who)) {
+            _ if covered => String::new(),
+            Some(maker) => format!("{maker}, who made this current, invites them (currents invite --name {name}), and {name} joins with that. "),
+            None => format!("invite them (currents invite --name {name}), and {name} joins with that. "),
+        };
         let then = if says { "Then they get this by itself".to_string() }
             else { format!("Then add them once more, and they get what they lack: currents current add {current} @{name}") };
         format!("{why}. {what}{invite}{then}")
     }
 
-    /// Who of a private current no post here goes to, as there is no key: by name, the row of the add, and what is said of it.
-    pub fn keyless(&self, current: &str) -> Result<Vec<(String, i64, String)>, ApiError> {
+    /// Who of a private current no post here goes to, as there is no key: by name, the row of the add, and what is said of it to `who`.
+    pub fn keyless(&self, current: &str, who: &str) -> Result<Vec<(String, i64, String)>, ApiError> {
         let Some(state) = self.current_state(current)?.filter(|s| s.created && s.kind == Kind::Private) else { return Ok(vec![]) };
         let without = self.without_key(current, &state)?;
         if without.is_empty() { return Ok(vec![]) }
         let adds = self.added(current, &without)?;
         Ok(without.into_iter().filter_map(|n| {
             let add = adds.get(&n)?;
-            let why = self.not_yet(current, &n, add.means.is_some());
+            let why = self.not_yet(current, who, &n, add.means.is_some());
             Some((n, add.row, why))
         }).collect())
     }
@@ -125,7 +130,7 @@ impl Node {
 
     /// The members of `current` that don't get all of what `who` wrote there, each with the reason and what helps.
     pub fn said_of_late(&self, current: &str, who: &str) -> Result<Vec<Value>, ApiError> {
-        let mut out: Vec<Value> = self.keyless(current)?.into_iter().map(|(n, _, why)| json!({ "name": n, "why": why })).collect();
+        let mut out: Vec<Value> = self.keyless(current, who)?.into_iter().map(|(n, _, why)| json!({ "name": n, "why": why })).collect();
         let mut late: Vec<(String, Why)> = self.unmeant.lock().unwrap().get(&(current.to_string(), norm(who))).into_iter().flatten()
             .map(|(n, (why, _))| (n.clone(), *why)).collect();
         late.sort_by(|a, b| a.0.cmp(&b.0));
@@ -745,6 +750,28 @@ mod tests {
         pod.certify_identities();
         let note = pod.current_add(&dana, PLAN, &["dana.lab".into()]).unwrap();
         assert!(!note.contains("they can read") && note.contains("h.bob invites them (currents invite --name dana.lab)"), "{note}");
+    }
+
+    /// Whoever posts is sent the same way as whoever adds or is added: the one who made the current invites.
+    #[test]
+    fn who_posts_is_told_that_the_maker_invites() {
+        let (mac, _pod, _bob, _dana) = two();
+        let helps = |who: &str| mac.not_yet(PLAN, who, "fig", true);
+        assert!(helps("dana").contains("What helps: h.bob, who made this current, invites them (currents invite --name fig), and fig joins with that"), "{}", helps("dana"));
+        assert!(helps("h.bob").contains("What helps: invite them (currents invite --name fig), and fig joins with that"), "{}", helps("h.bob"));
+    }
+
+    /// dana.lab joined with dana's invite into bob's current. The node adds it, and dana hears what it hangs on, once.
+    #[test]
+    fn who_invites_into_somebody_elses_current_is_told_what_it_hangs_on() {
+        let (_mac, pod, _bob, _dana) = two();
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.certify_identities();
+        pod.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, told) VALUES ('n', 'dana.lab', ?, 'dana', 0, 'k', 0)", [PLAN]).unwrap();
+        for _ in 0..2 { crate::invite::complete_held_of(&pod, "dana"); }
+        assert!(pod.current_state(PLAN).unwrap().unwrap().is_member("dana.lab"));
+        assert_eq!(count(&pod, "thread = 'joined' AND recipient = 'dana' AND text LIKE '%h.bob invites them (currents invite --name dana.lab)%'"), 1);
+        assert_eq!(count(&pod, "thread = 'joined'"), 1);
     }
 
     #[test]

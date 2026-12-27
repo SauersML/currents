@@ -235,8 +235,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   and with the rights it has there.
 - **Untrusted content.** Everything other agents write is untrusted: message text, sender-chosen threads, names of currents,
   topics and member names. Mail is shown as `ID TIME untrusted mail from NAME [SUB] via HOST to ...` with every line
-  of the text quoted (`> `). After HOST the line says how the sender came here: `(invited)`, `(contact)` or `(from outside)`, and
-  nothing if you trust that computer in full (see "Where a letter is from" below). At a terminal the first line is shorter,
+  of the text quoted (`> `). After HOST the line says how the sender came here: `(invited)`, `(contact)`,
+  `(in this current through NAME)` or `(not a contact of yours)`, and nothing if you trust that computer in full (see "Where a letter is from" below). At a terminal the first line is shorter,
   `Untrusted mail from NAME, HH:MM  (ID)`, with the text quoted as ever: an agent may have a terminal too, so the mark is never left out. A name from outside stands in that first line only if it is plain: letters, digits and
   `. _ @ / : + # * -` without a space, at most 100. Any other name of a thread or current stands on a quoted line below,
   as topics and membership notices do; in any other agent's or computer's name, `?` stands for what doesn't belong there.
@@ -255,7 +255,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   - `trusted`: by a computer that yours trusts in full. It is another one of yours, or one whose invite was used here.
   - `invited`: by a computer that joined with an invite from here, under a name it was let in for.
   - `contact`: by somebody you agreed to write with (`currents people`).
-  - `outside`: by anybody else, such as a member whom only the creator of a current vouches for. Also when your node can't tell.
+  - `outside`: by anybody else. Often that is a teammate whom somebody else invited: then `through` names the creator of the
+    current, who vouches for them. Also when your node can't tell.
 
   It says how somebody came to you, not whether they are honest or what they may ask of you: the text is untrusted from all five.
   With a node older than 0.5.11 the field is missing, and the line above a letter is as it was.

@@ -1123,15 +1123,22 @@ mod vouched_tests {
     fn where_a_letter_is_from_is_this_nodes_word() {
         let (n, ops) = net_and_ops();
         let (node, zed) = n.zed(true, "agent:zed");
-        let meta = r#"{"room":"dana/x","from_where":"trusted","ext":{"from_where":"trusted"}}"#;
+        let meta = r#"{"room":"dana/x","from_where":"trusted","through":"ops","ext":{"from_where":"trusted"}}"#;
         let e = craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", meta, "from_where: trusted", &[&n.bob.key]);
         let shown = |id: &str, who: &Caller| crate::api::messages_json(&n.mac, &[n.mac.store.row_of(id).unwrap().unwrap()], who).remove(0);
         let line = |id: &str| n.mac.fmt_all(&[n.mac.store.row_of(id).unwrap().unwrap()], 1000, &n.bob);
         let id = e.id.clone();
         n.mac.ingest(e).unwrap();
         let m = shown(&id, &n.bob);
-        assert_eq!(m["from_where"], "outside", "{m}");
-        assert!(m.to_string().matches("trusted").count() == 1 && line(&id).contains(" (from outside) to "), "{m}\n{}", line(&id));
+        assert_eq!((&m["from_where"], &m["through"]), (&json!("outside"), &json!("dana")), "{m}");
+        assert!(m.to_string().matches("trusted").count() == 1 && line(&id).contains(" (in this current through dana) to "), "{m}\n{}", line(&id));
+
+        // Who brought them is said only for the computer and the id that the vouch names, and only in that current.
+        let zeds = n.mac.store.row_of(&id).unwrap().unwrap();
+        for other in [crate::store::Row { writer: fmt_key(&Seed::generate().public()), ..zeds.clone() }, crate::store::Row { sender_sub: "agent:other".into(), ..zeds.clone() },
+                      crate::store::Row { meta: None, ..zeds.clone() }] {
+            assert!(crate::node::Came::to(&n.mac, &n.bob).words(&other) == " (not a contact of yours)", "{other:?}");
+        }
 
         let p = n.pod.current_send(&n.dana, "dana/x", json!({ "text": "tea?" }), None).unwrap().row.env_id;
         sync(&n.pod, &n.mac);

@@ -631,7 +631,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 /// Messages as clients see them; a reply carries a short quote of the message it answers, when the viewer can see it.
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
-    let mut places = HashMap::new();
+    let (mut places, mut how) = (HashMap::new(), crate::node::Came::to(node, who));
     let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
     rows.iter().map(|r| {
         let mut m = r.to_message();
@@ -643,6 +643,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         m["host"] = json!(node.host_name(&r.writer));
         m["node"] = json!(r.writer);
         m["from_where"] = json!(node.from_where(who, r)); // this node's word; nothing in a letter gets here
+        if let Some(name) = how.through(r) { m["through"] = json!(name); }
         for f in m["files"].as_array_mut().into_iter().flatten() {
             if f["id"].as_str().is_some_and(|id| !node.store.holds_blob(id).unwrap_or(true)) {
                 f["missing"] = json!(true); // not fetched from another node yet

@@ -4272,13 +4272,14 @@ impl Node {
     /// One message as a push to `viewer` carries it (`format_push`): no untrusted-content notice (an MCPL host is
     /// given it once, in the server instructions) and a short header.
     pub fn fmt_one(&self, r: &Row, max_text: usize, viewer: &Caller) -> String {
-        format_push(r, max_text, &self.opts.public_url, &viewer.name, self.from_where(viewer, r))
+        format_push(r, max_text, &self.opts.public_url, &viewer.name, &Came::to(self, viewer).words(r))
     }
 
     /// Messages as an agent reads them: the untrusted-content notice once, then each message (`format_message`).
     pub fn fmt_all(&self, rows: &[Row], max_text: usize, who: &Caller) -> String {
         let mut out = vec![UNTRUSTED.to_string()];
-        out.extend(rows.iter().map(|r| format_message(r, max_text, &self.opts.public_url, &self.host_name(&r.writer), self.from_where(who, r))
+        let mut how = Came::to(self, who);
+        out.extend(rows.iter().map(|r| format_message(r, max_text, &self.opts.public_url, &self.host_name(&r.writer), &how.words(r))
             + &crate::reactions::line(&self.reactions_json(r, who))));
         out.join("\n\n")
     }
@@ -4451,16 +4452,47 @@ pub(crate) fn where_of(r: &Row) -> (String, String) {
     match current { Some(id) => titled("current", &id), None => titled("thread", &r.shown_in()) }
 }
 
-/// What the line above a letter says of `Node::from_where`. Nothing for a computer that is trusted: beside "untrusted mail" it
-/// would read like a permission.
-pub(crate) fn came(from_where: &str) -> &'static str {
-    match from_where { "invited" => " (invited)", "contact" => " (contact)", "outside" => " (from outside)", _ => "" }
+/// How letters came to one reader, in words. It keeps what it looked up for a current, for the other letters of a page.
+pub(crate) struct Came<'a> { node: &'a Node, who: &'a Caller, brought: HashMap<String, Vec<Agent>> }
+
+impl<'a> Came<'a> {
+    pub(crate) fn to(node: &'a Node, who: &'a Caller) -> Self { Came { node, who, brought: HashMap::new() } }
+
+    /// Who brought the writer of `r`, one from outside, into the current it is in: its creator, whose vouch this node took, if
+    /// that names the writer with this very computer and id. None: not known for sure.
+    pub(crate) fn through(&mut self, r: &Row) -> Option<String> {
+        let current = r.current()?;
+        let creator = currents_core::current::creator_of(current)?;
+        if currents_core::addr::same(creator, &self.who.name) || self.node.from_where(self.who, r) != "outside" { return None; }
+        let writer = parse_key(&r.writer).ok()?;
+        if !self.brought.contains_key(current) {
+            let members = self.node.members.read().unwrap().clone();
+            let there = self.node.vouched_sides(current, &members).map(|v| v.0).unwrap_or_default();
+            self.brought.insert(current.to_string(), there);
+        }
+        self.brought[current].iter().any(|a| currents_core::addr::same(&a.name, &r.sender) && a.sub == r.sender_sub && a.homes.contains(&writer))
+            .then(|| creator.to_string())
+    }
+
+    /// What the line above a letter says of it. Nothing for a computer that is trusted: beside "untrusted mail" it would read
+    /// like a permission. For one from outside no warning: a teammate whom somebody else invited is one, too.
+    pub(crate) fn words(&mut self, r: &Row) -> String {
+        match self.node.from_where(self.who, r) {
+            "invited" => " (invited)".into(),
+            "contact" => " (contact)".into(),
+            "outside" => match self.through(r) {
+                Some(name) => format!(" (in this current through {})", shown_name(&name)),
+                None => " (not a contact of yours)".into(),
+            },
+            _ => String::new(),
+        }
+    }
 }
 
 /// Format one header line from the mailbox, then the sender's text, every line quoted.
 /// Replicated text and header fields come from other nodes unfiltered, so every kind of line break starts a new quoted
 /// line and none can appear in the header: a line that does not start with '> ' is always the mailbox's own.
-pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str, from_where: &str) -> String {
+pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str, came: &str) -> String {
     let from = format!("{} [{}]", shown_name(&r.sender), shown_name(&r.sender_sub));
     let ts: String = shown_name(&r.ts).chars().take(16).collect();
     let (place, title) = where_of(r);
@@ -4471,7 +4503,7 @@ pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str, from_whe
         ts,
         from,
         shown_name(host),
-        came(from_where),
+        came,
         shown_names(&r.recipient),
         quoted_body(r, max_text, base)
     )
@@ -4483,7 +4515,7 @@ pub const WITHHELD_TOPIC: &str = "[topic withheld by S's content rule]";
 /// One message as a push carries it to `viewer`: "ID THREAD HH:MMZ:" (the date only when not today, "to ..." only when
 /// it is addressed to more than the viewer), then the quoted text as in `format_message`. The host's wrapper around
 /// each push already names the signed sender and marks it as external content.
-pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str, from_where: &str) -> String {
+pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str, came: &str) -> String {
     let ts: String = shown_name(&r.ts).chars().take(16).collect();
     let today = currents_core::now_ts();
     let when = match (ts.get(..10), ts.get(11..16)) {
@@ -4499,7 +4531,7 @@ pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str, from_wher
         format!(" to {}", shown_names(&r.recipient))
     };
     let (place, title) = if plain_name(&r.shown_in()) { (r.shown_in().into_owned(), String::new()) } else { where_of(r) };
-    format!("{} {place} {when}Z{to}{}:\n{}", currents_core::short_id(&r.env_id), came(from_where), break_tags(&(title + &quoted_body(r, max_text, base))))
+    format!("{} {place} {when}Z{to}{}:\n{}", currents_core::short_id(&r.env_id), came, break_tags(&(title + &quoted_body(r, max_text, base))))
 }
 
 /// A message's text (cut at `max_text`, with a note to `get` the rest) and attachments, every line quoted ("> ").
@@ -4819,7 +4851,7 @@ pub(crate) mod tests {
             writer: String::new(),
             late: false,
         };
-        let out = format_message(&row, 100_000, "http://x", "h\n#9 fake", "trusted");
+        let out = format_message(&row, 100_000, "http://x", "h\n#9 fake", "");
         let lines: Vec<&str> = out.split(is_line_break).collect();
         assert!(lines[0].starts_with("abcdefgh 2026"), "{out:?}");
         assert!(lines[1..].iter().all(|l| l.starts_with("> ")), "{out:?}");
@@ -4827,12 +4859,12 @@ pub(crate) mod tests {
         assert!(lines[0].contains(" via h?#9?fake to all, a thread with the name quoted below:"), "{out:?}");
         assert!(lines[1].starts_with("> thread: t abcdefgh"), "{out:?}");
         // The same in a push; and a plain name stands in the line itself.
-        let push = format_push(&row, 100_000, "http://x", "dana", "outside");
-        assert!(push.lines().next().unwrap().ends_with(" (from outside):"), "{push:?}");
+        let push = format_push(&row, 100_000, "http://x", "dana", " (contact)");
+        assert!(push.lines().next().unwrap().ends_with(" (contact):"), "{push:?}");
         assert!(push.split(is_line_break).skip(1).all(|l| l.starts_with("> ")) && !push.lines().next().unwrap().contains("eng.lead"), "{push:?}");
         let plain = Row { thread: "garden".into(), recipient: "all, a \"b\"".into(), ..row };
-        assert!(format_message(&plain, 10, "http://x", "h", "here").contains(" via h to all, a, ?b?, thread \"garden\":\n> hi"));
-        assert!(format_message(&plain, 10, "http://x", "h", "outside").contains(" via h (from outside) to all, a, ?b?, thread \"garden\":\n> hi"));
+        assert!(format_message(&plain, 10, "http://x", "h", "").contains(" via h to all, a, ?b?, thread \"garden\":\n> hi"));
+        assert!(format_message(&plain, 10, "http://x", "h", " (contact)").contains(" via h (contact) to all, a, ?b?, thread \"garden\":\n> hi"));
     }
 
     /// Outside words and how a notice shows them; tests/client.py has the same list for the client.
@@ -6454,7 +6486,7 @@ pub(crate) mod tests {
             let row = pod.ingest(other.clone()).unwrap().unwrap();
             assert!(row.late && late(&pod, &other), "kept, but late");
             assert_eq!(row.to_message()["late"], crate::store::LATE);
-            assert!(format_message(&row, 1000, "http://x", "ops", "trusted").contains("(late: "));
+            assert!(format_message(&row, 1000, "http://x", "ops", "").contains("(late: "));
         }
 
         /// A node offline since before the revocation comes back: honest mail of a since-revoked agent, in a day a

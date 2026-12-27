@@ -3349,6 +3349,17 @@ def nobody_waits_for_the_inviter():
         im.time = type("Clock", (), {"monotonic": staticmethod(lambda: clock[0]), "sleep": staticmethod(lambda s: None)})
         try:
             assert im.tell_inviter({"name": "moss"}, "fern") is None and clock[0] <= 40, clock
+            # What the node refuses for good is asked once; what may still come, until it is there.
+            for says, tries in (("400", 1), ("403", 1), ("404", 1), ("409", 3), ("503", 3), ("429", 3)):
+                asked = []
+
+                def refused(*a, **k):
+                    asked.append(1)
+                    if len(asked) < 3:
+                        raise im.Fail(says + " /api/messages: no")
+                    return "sent"
+                im.current_post = refused
+                assert im.tell_inviter({"name": "moss"}, "fern") == (None if tries == 1 else "sent") and len(asked) == tries, (says, asked)
         finally:
             im.time = real
     print("ok: nobody who joins waits for the line to whoever invited")

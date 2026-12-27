@@ -5384,8 +5384,9 @@ def tell_inviter(ident, inviter):
     while True:
         try:
             return current_post(ident, dm_id(ident["name"], inviter), "joined with your invite (node %s)" % node_key(), quiet=True)
-        except (Fail, OSError):
-            if time.monotonic() > until:
+        except (Fail, OSError) as e:
+            # A key that is still coming is 409 or 503. These say no, and would say it each time.
+            if time.monotonic() > until or re.match(r"(400|403|404|413) ", str(e)):
                 return None
             time.sleep(0.2)
 

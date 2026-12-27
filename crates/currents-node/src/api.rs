@@ -665,8 +665,9 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         }
         // Members of its current who had no key here, and don't have it yet.
         if let Some(current) = r.current().filter(|_| r.mode == "private" && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)) {
-            let without = missing.entry(current.to_string()).or_insert_with(|| node.not_reached(current).unwrap_or_default());
-            let its: Vec<&String> = without.iter().filter(|(_, add)| r.id > *add).map(|(n, _)| n).collect();
+            let without = missing.entry(current.to_string()).or_insert_with(|| node.keyless(current).unwrap_or_default());
+            let mut its: Vec<String> = without.iter().filter(|(_, add)| r.id > *add).map(|(n, _)| n.clone()).collect();
+            its.extend(node.unmeant_in(current, &who.name).into_iter().filter(|(_, rows)| rows.contains(&r.id)).map(|(n, _)| n));
             if !its.is_empty() { m["not_reached"] = json!(its); }
         }
         if reacted.contains(&r.env_id) {

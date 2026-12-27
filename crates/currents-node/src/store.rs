@@ -3812,31 +3812,36 @@ impl Store {
         Ok(self.read().prepare_cached("SELECT 1 FROM messages m, json_each(m.audience) a WHERE m.env_id = ? AND reads_as(a.value, ?)")?.exists([env_id, key])?)
     }
 
-    /// What `who` wrote in the private current `thread` at this node `node` after the row `after`, not dated before `since`, that is
-    /// neither sealed nor granted to `key` and hasn't reached `name` with another key: (row, envelope, content key).
-    #[allow(clippy::too_many_arguments)]
-    pub fn owed(&self, thread: &str, who: &Caller, node: &str, name: &str, key: &str, after: i64, since: &str) -> Result<Vec<(i64, String, String)>> {
-        let filter = format!("mode = 'private' AND kind != 'mail' AND {} AND node = ? AND lower(sender) = ? AND id > ? AND ts >= ? \
+    /// What `who` wrote in the private current `thread` at this node `node` after the row, or since the date, of `add`, not dated
+    /// before `since`, that is neither sealed nor granted to `key` and hasn't reached `name` with another key: (row, date, envelope,
+    /// content key). Also what waits for its time, which has a later date than now. Only rows after `has`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn owed(&self, thread: &str, who: &Caller, node: &str, name: &str, key: &str, add: (i64, &str), since: &str, has: i64) -> Result<Vec<(i64, String, String, String)>> {
+        let filter = format!("mode = 'private' AND kind != 'mail' AND {} AND node = ? AND lower(sender) = ? AND id > ? AND (id > ? OR ts >= ?) AND ts >= ? \
                               AND NOT EXISTS (SELECT 1 FROM json_each(audience) a WHERE reads_as(a.value, ?)) \
                               AND NOT EXISTS (SELECT 1 FROM grants o WHERE o.env_id = messages.env_id AND reads_as(o.key, ?)) \
                               AND instr(coalesce(readers, ''), ?) = 0", visible_sql(who));
-        let keys = self.content_keys(&filter, params![thread, format!(",{},", norm(&who.name)), who.key, who.key, node, norm(&who.name), after, since,
+        let keys = self.content_keys(&filter, params![thread, format!(",{},", norm(&who.name)), who.key, who.key, node, norm(&who.name), has, add.0, add.1, since,
                                                       key, key, format!(",{},", norm(name))])?;
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT id FROM messages WHERE env_id = ?")?;
-        keys.into_iter().map(|(env, ck)| Ok((st.query_row([&env], |r| r.get(0))?, env, ck))).collect()
+        let mut st = db.prepare_cached("SELECT id, ts FROM messages WHERE env_id = ?")?;
+        keys.into_iter().map(|(env, ck)| {
+            let (row, ts) = st.query_row([&env], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok((row, ts, env, ck))
+        }).collect()
     }
 
-    /// Up to which row the guard of `who` said no to handing its letters in `current` to a late `key`.
-    pub fn late_no(&self, current: &str, who: &str, key: &str) -> Result<i64> {
+    /// Up to which row the guard of `who` said no to handing its letters in `current` to a late `key`, and the rows before that
+    /// which it wasn't asked about.
+    pub fn late_no(&self, current: &str, who: &str, key: &str) -> Result<(i64, Vec<i64>)> {
         let v: Option<String> = self.read().prepare_cached("SELECT v FROM settings WHERE k = ?")?
             .query_row([format!("late_no:{current} {} {key}", norm(who))], |r| r.get(0)).optional()?;
-        Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
+        Ok(v.map(|v| serde_json::from_str(&v)).transpose()?.unwrap_or_default())
     }
 
-    pub fn set_late_no(&self, current: &str, who: &str, key: &str, row: i64) -> Result<()> {
+    pub fn set_late_no(&self, current: &str, who: &str, key: &str, row: i64, but: &[i64]) -> Result<()> {
         self.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
-                            params![format!("late_no:{current} {} {key}", norm(who)), row.to_string()])?;
+                            params![format!("late_no:{current} {} {key}", norm(who)), serde_json::to_string(&(row, but))?])?;
         Ok(())
     }
 

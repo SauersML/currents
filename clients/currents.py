@@ -5900,7 +5900,7 @@ def cmd_sent(a):
                                           " (unread by %s)" % _names(unread_by(m)) if a.unread_after is not None else ""))
         if title:
             print(title, end="")
-        late = "not gone to %s yet, this computer has no key for them" % _names(m["not_reached"]) if m.get("not_reached") else ""
+        late = "not gone to %s; why, and what helps: currents current info %s" % (_names(m["not_reached"]), _name(m.get("current") or "")) if m.get("not_reached") else ""
         for line in filter(None, (receipt_line(m).strip(), late, reaction_line(m).strip())):
             print("  " + line)
 

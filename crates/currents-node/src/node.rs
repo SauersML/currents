@@ -372,6 +372,7 @@ pub struct Node {
     pub(crate) heard_at: Mutex<HashMap<PublicKey, std::time::Instant>>,
     /// What the last look for late members found (`late_keys`).
     pub(crate) looked: Mutex<crate::late::Looked>,
+    pub(crate) unmeant: Mutex<crate::late::Unmeant>,
     /// Row of the key grant that failed last in `retake_grants`.
     grant_failed: std::sync::atomic::AtomicI64,
     /// Who was trusted (`trust`) when `retake_waiting` last looked, and the last grant it looked at; None before the first time.
@@ -585,6 +586,7 @@ impl Node {
             lost: Mutex::default(),
             heard_at: Mutex::default(),
             looked: Mutex::default(),
+            unmeant: Mutex::default(),
             grant_failed: Default::default(),
             grants_waiting: Default::default(),
             guests: Mutex::default(),
@@ -796,7 +798,11 @@ impl Node {
     pub(crate) fn kemless(&self, who: &Caller, to: &str) -> Result<Vec<PublicKey>, ApiError> {
         let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
         let recipients = Self::recipients(&members, &agents, to, &who.name, currents_core::Mode::Private)?;
-        Ok(self.wrap_targets(&members, &agents, &recipients, true)?.into_iter()
+        self.kemless_keys(&members, &agents, &recipients)
+    }
+
+    pub(crate) fn kemless_keys(&self, members: &MemberList, agents: &[Agent], recipients: &[PublicKey]) -> Result<Vec<PublicKey>, ApiError> {
+        Ok(self.wrap_targets(members, agents, recipients, true)?.into_iter()
             .filter(|w| w.target.kem.is_none()).map(|w| w.key).collect())
     }
 
@@ -2267,7 +2273,7 @@ impl Node {
             }
         }
         posted.reaches = self.current_reaches(current, who);
-        for (name, _) in self.not_reached(current)? {
+        for (name, _) in self.keyless(current)? {
             posted.reaches.retain(|n| *n != name);
             posted.no_way.retain(|(n, _)| *n != name);
             posted.no_way.push((name.clone(), self.not_yet(&name)));
@@ -4095,6 +4101,8 @@ impl Node {
     fn pass_on_late_in(&self, current: &str, from: &str) -> Result<bool, ApiError> {
         if currents_core::current::creator_of(current).is_none() { return Ok(false) }
         let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok(true) };
+        // In a private one it goes by whom the add meant, not by the name (`late_keys`).
+        if state.private() { return Ok(false) }
         let me = self.me();
         let mut own = Vec::new();
         for who in self.local_agents() {
@@ -4228,7 +4236,10 @@ impl Node {
     /// Post the creator's vouch for `current`'s members (after it created the current or changed who is in it), then
     /// (open current) the grant of its membership events.
     fn send_vouch(&self, who: &Caller, current: &str, lent: Option<&Seed>) -> Result<(), ApiError> {
-        let entries = self.vouch_entries(current)?;
+        self.send_vouch_for(who, current, self.vouch_entries(current)?, lent)
+    }
+
+    pub(crate) fn send_vouch_for(&self, who: &Caller, current: &str, entries: Vec<currents_core::current::VouchEntry>, lent: Option<&Seed>) -> Result<(), ApiError> {
         if !entries.is_empty() {
             let text = format!("vouched for the nodes of {}", entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "));
             self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), By { own: true, lent })?;
@@ -4258,6 +4269,12 @@ impl Node {
     /// Posts key grants in chunks of GRANT_CHUNK, each meta padded to one length, so a grant's size says nothing of
     /// how many messages it grants: a current's history shows only to the nearest chunk.
     pub(crate) fn post_grants(&self, who: &Caller, body: Value, current: Option<&str>, items: &[GrantItem], lent: Option<&Seed>) -> Result<Vec<String>, ApiError> {
+        self.post_grants_to(who, body, current, items, lent, None)
+    }
+
+    /// The same, sealed to `keys` alone if they are given, whatever `to` says.
+    pub(crate) fn post_grants_to(&self, who: &Caller, body: Value, current: Option<&str>, items: &[GrantItem], lent: Option<&Seed>, keys: Option<&Keys>)
+                                 -> Result<Vec<String>, ApiError> {
         let mut sent = Vec::new();
         for chunk in items.chunks(GRANT_CHUNK) {
             let mut meta = serde_json::to_string(&Meta { current: current.map(String::from), grant: chunk.to_vec(), ..Default::default() })
@@ -4266,7 +4283,7 @@ impl Node {
             let mut body = body.clone();
             body["meta"] = json!(meta);
             body["text"] = json!(format!("key grant: earlier messages of {}", body["thread"].as_str().unwrap_or("")));
-            sent.push(self.post_by(who, &body, None, By { own: true, lent })?.row.env_id);
+            sent.push(self.post_by(who, &body, keys, By { own: true, lent })?.row.env_id);
         }
         Ok(sent)
     }
@@ -4611,7 +4628,7 @@ impl Node {
             return Err(ApiError::new(404, self.current_absent(&who.name, current)));
         }
         if info["member"] == true {
-            let without: Vec<Value> = self.not_reached(current)?.into_iter().map(|(n, _)| json!({ "name": n, "why": self.not_yet(&n) })).collect();
+            let without = self.said_of_late(current, &who.name)?;
             if !without.is_empty() { info["not_reached"] = json!(without); }
         }
         Ok(info)

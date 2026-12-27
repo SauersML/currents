@@ -14,10 +14,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 
 use anyhow::Result;
 use currents_core::addr::{norm, same};
-use currents_core::current::{creator_of, dm_pair, fold_adds, Event, FoldAdds, Folded, Meta};
+use currents_core::current::{creator_of, dm_pair, Event, FoldAdds, Meta};
 use currents_core::keys::{fmt_key, parse_key};
 use currents_core::{now_millis, now_ts, ts_from_millis};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -168,17 +169,17 @@ impl Node {
 
     /// Picks the effective Create/Add event that brought `name` into its current stay, preferring an unblocked
     /// authorized add from the same stay if the first effective adder is blocked by `name`.
-    fn pick_add(&self, name: &str, parsed: &[(String, String, String, Event, Option<std::collections::BTreeSet<String>>, Vec<String>, String, i64, i64)],
+    fn pick_add(&self, name: &str, parsed: &[(String, String, String, Event, String, i64, i64)],
                 adds: &FoldAdds, remote_only: bool, here: &str) -> Option<usize> {
         let me = norm(name);
         let find = |env: &str| parsed.iter().position(|p| p.0 == env);
         let last_env = adds.effective.get(&me)?.last()?;
         let last_idx = find(last_env)?;
-        if remote_only && (parsed[last_idx].6 == here || same(&parsed[last_idx].2, name)) {
+        if remote_only && (parsed[last_idx].4 == here || same(&parsed[last_idx].2, name)) {
             return None;
         }
         let is_blocked = |idx: usize| -> bool {
-            self.store.blocked_by(&parsed[idx].2, &parsed[idx].6).unwrap_or_default().contains(&me)
+            self.store.blocked_by(&parsed[idx].2, &parsed[idx].4).unwrap_or_default().contains(&me)
         };
         if !is_blocked(last_idx) {
             return Some(last_idx);
@@ -187,7 +188,7 @@ impl Node {
             let places: std::collections::HashMap<&str, usize> = parsed.iter().enumerate().rev().map(|(i, p)| (p.0.as_str(), i)).collect();
             for env in stay {
                 if let Some(&idx) = places.get(env.as_str()) {
-                    if (!remote_only || (parsed[idx].6 != here && !same(&parsed[idx].2, name))) && !is_blocked(idx) {
+                    if (!remote_only || (parsed[idx].4 != here && !same(&parsed[idx].2, name))) && !is_blocked(idx) {
                         return Some(idx);
                     }
                 }
@@ -196,19 +197,13 @@ impl Node {
         Some(last_idx)
     }
 
-    fn folded_steps(&self, current: &str) -> Result<(Vec<(String, String, String, Event, Option<std::collections::BTreeSet<String>>, Vec<String>, String, i64, i64)>, FoldAdds)> {
+    /// The events of a current as they are in the store, and the adds that count (`Node::state_and_adds`).
+    fn folded_steps(&self, current: &str) -> Result<(Vec<(String, String, String, Event, String, i64, i64)>, Arc<FoldAdds>)> {
         let parsed: Vec<_> = self.store.event_steps(current)?.iter().cloned().filter_map(|(env, ts, from, raw, node, received, id)| {
             let meta = Meta::stored(&raw).ok()?;
-            let event = meta.event.clone()?;
-            let known = meta.known_adds();
-            let after = meta.after();
-            Some((env, ts, from, event, known, after, node, received, id))
+            Some((env, ts, from, meta.event?, node, received, id))
         }).collect();
-        let mut folded: Vec<Folded<'_>> = parsed.iter().map(|(env, ts, from, event, known, after, _, _, _)| {
-            Folded { id: env, ts, from, event, known: known.as_ref(), after }
-        }).collect();
-        let (_, adds) = fold_adds(current, &mut folded);
-        Ok((parsed, adds))
+        Ok((parsed, self.state_and_adds(current)?.map(|(_, adds)| adds).unwrap_or_default()))
     }
 
     /// Who brought `name` (normalized) into `current` in the effective create or add event for its current stay.
@@ -224,7 +219,7 @@ impl Node {
         let (parsed, adds) = self.folded_steps(current)?;
         let effective: HashSet<&str> = adds.effective.get(&norm(name)).into_iter().flatten().map(String::as_str).collect();
         let mut s = Steps::default();
-        for (env, ts, from, event, _, _, node, received, id) in &parsed {
+        for (env, ts, from, event, node, received, id) in &parsed {
             let mine = same(from, name);
             let names = |l: &[String]| l.iter().any(|m| same(m, name));
             match event {
@@ -250,7 +245,7 @@ impl Node {
             }
         }
         if let Some(idx) = self.pick_add(name, &parsed, &adds, true, &here) {
-            let (env, ts, from, _, _, _, node, _, id) = &parsed[idx];
+            let (env, ts, from, _, node, _, id) = &parsed[idx];
             s.added = Some(((ts.clone(), env.clone()), from.clone(), self.trusts(node), *id));
         }
         Ok(s)

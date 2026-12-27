@@ -221,7 +221,9 @@ def client_env(client_dir, port, **extra):
 def run_client(script, env, *args, timeout=60, **kw):
     # The client SCRIPT with ENV: its exit code and its stdout and stderr together.
     p = subprocess.run([sys.executable, script, *args], env=env, capture_output=True, text=True, timeout=timeout, **kw)
-    return p.returncode, (p.stdout + p.stderr).strip()
+    out = (p.stdout + p.stderr).strip()
+    # The client says why it fails. If it doesn't, something else ended it, and the code tells what.
+    return p.returncode, out if out or not p.returncode else "(nothing said, exit code %d)" % p.returncode
 
 
 class Network:

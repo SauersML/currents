@@ -1639,7 +1639,7 @@ def hook_in_each_shell():
         subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder], check=True)
         client, keys = os.path.join(folder, "currents.py"), os.path.join(folder, "my & keys")
         with open(client, "w") as f:
-            f.write("import json, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
+            f.write("import json, os, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\nsys.exit(int(os.environ.get('ENDS_WITH', 0)))\n")
         try:
             drive, rest = os.path.splitdrive(folder)
             here = dict(HOME=folder, USERPROFILE=folder, HOMEDRIVE=drive, HOMEPATH=rest)
@@ -1664,6 +1664,13 @@ def hook_in_each_shell():
                     for shell, run in lines:
                         p = subprocess.run(run, input=b"what the hook is told", capture_output=True, timeout=60)
                         assert p.returncode == 0 and json.loads(p.stdout) == [want, "what the hook is told"], (shell, line, p)
+                    # The line in Claude Code's settings hands on the code that wakes a session, 2, and no other in its place.
+                    wakes = im.claude_piece("t.alice")["hooks"]["Stop"][0]["hooks"][0]["command"]
+                    assert im.is_notify_hook(wakes, "t.alice") and not im.is_notify_hook(wakes, "t.bob"), wakes
+                    for code in (2, 0):
+                        for shell in shells:
+                            p = subprocess.run(shell + [wakes], input=b"{}", capture_output=True, timeout=60, env=dict(os.environ, ENDS_WITH=str(code)))
+                            assert p.returncode == code and json.loads(p.stdout) == [want, "{}"], (shell, wakes, code, p)
             repo = os.path.join(d, "repo")   # with a python.exe of its own; START would run what it is given
             os.makedirs(repo)
             shutil.copy2(os.path.join(os.environ["SystemRoot"], "System32", "whoami.exe"), os.path.join(repo, "python.exe"))
@@ -2197,7 +2204,21 @@ def files_held():
             if ok is not True:
                 wrong.append("%s: %r" % (name, ok))
         assert not wrong, wrong
-        im.os, im.open = os, open
+        slept = []
+        im.time = SimpleNamespace(**dict(vars(time), sleep=slept.append))
+        for name, _, _, read, _ in files:
+            slept.clear()
+            for _ in range(5):
+                times[0] = 10 ** 6
+                try:
+                    read()
+                    wrong.append(name + " was read though it is refused")
+                except PermissionError:
+                    pass
+            if not 0 < sum(slept) <= 1.01:
+                wrong.append("%s, refused for good: five reads waited %.1f s" % (name, sum(slept)))
+        assert not wrong, wrong
+        im.time, im.os, im.open = time, os, open
         for name, path, text, read, right in files:
             until, got, reads = time.time() + 1.5, [], [0]
 
@@ -2349,6 +2370,23 @@ if hasattr(os, "killpg"):
 os.kill(os.getppid(), 0)
 print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True, start_new_session=os.name != "nt")
     assert (said.returncode, said.stdout.split()) == (0, ["still", "here"]), said
+    if os.name == "nt":  # nor what another suite started: a number may have gone to it since
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            said = subprocess.run([sys.executable, "-c", """import sys; sys.path.insert(0, sys.argv[1])
+import alone, os, signal, subprocess
+mine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+os.kill(mine.pid, signal.SIGTERM)
+mine.wait(30)
+try:
+    os.kill(int(sys.argv[2]), signal.SIGTERM)
+    print("sent")
+except ProcessLookupError:
+    print("kept")""", os.path.dirname(os.path.abspath(__file__)), str(other.pid)], capture_output=True, text=True, timeout=60)
+            assert (said.returncode, said.stdout.split()) == (0, ["kept"]) and other.poll() is None, said
+        finally:
+            other.kill()
+            other.wait()
     print("ok: a suite's signal reaches one process")
 
 
@@ -2966,7 +3004,7 @@ def still_starting():
 
         def join():
             try:
-                im.cmd_join(im.argparse.Namespace(config=config, invite="im1x", reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
+                im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
             except im.Fail as e:
                 return str(e)
         p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2], "run", config])

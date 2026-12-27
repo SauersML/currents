@@ -647,7 +647,7 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         .map_err(|e| ApiError::new(400, format!("no invite was made: it {e}")))?;
     for n in &names {
         if let Some(h) = holder(&node.members.read().unwrap(), n, None) {
-            return Err(ApiError::new(409, format!("{n} is already held here by {h}; invite with a name nobody holds")));
+            return Err(ApiError::new(409, format!("{n} is taken: {h} has it. Every computer needs a name of its own, so take another one")));
         }
         if let Some((_, why)) = looks_like(&held(&node.members.read().unwrap()), n, full) {
             return Err(ApiError::new(409, format!("{why}, which is here already: letters from the two would be hard to tell apart. Nobody was invited; take another name")));

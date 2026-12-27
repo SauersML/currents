@@ -75,6 +75,7 @@ def main():
     def make_older():
         """One package seems to be of an older version, so that they are all exchanged."""
         info = glob.glob(os.path.join(glob.escape(venv), "**", "cffi-*.dist-info"), recursive=True)
+        info = sorted({os.path.realpath(i) for i in info})   # on Linux lib64 is a link to lib
         assert len(info) == 1, info
         meta = os.path.join(info[0], "METADATA")
         with open(meta, encoding="utf-8") as f:

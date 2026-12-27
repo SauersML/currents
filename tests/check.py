@@ -458,7 +458,7 @@ def main():
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             def bound():
                 try:
-                    s.bind(("0.0.0.0", ports["d"][1]))
+                    s.bind(("127.0.0.1", ports["d"][1]))  # where d listens: Windows gives that away beside 0.0.0.0
                 except OSError:
                     return False
                 return True

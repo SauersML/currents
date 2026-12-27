@@ -227,7 +227,7 @@ def main():
         rc, out = go("moss", "start", "YOUR-NAME", "--no-relay")
         check("a word of the examples is no name", rc == 1 and "only stands for a name" in out and not os.path.exists(at("moss", ".currents", "node")), out)
         rc, out = go("moss", "start", "moss", "--no-relay")
-        check("moss starts a network, and hears what to do if a friend has one", rc == 0 and "currents join --put-aside 'im1...'" in out, out)
+        check("moss starts a network, and hears what to do if a friend has one", rc == 0 and "currents join 'im1...'" in out, out)
         rc, out = go("moss", "invite", "--name", "your-agent-name")
         check("nor is it one in an invite", rc == 1 and "only stands for a name" in out, out)
         line, out = invite("biscuit")
@@ -337,11 +337,12 @@ def main():
 
         end("new")
         rc, out = go("moss", "send", "--to", "biscuit", "one more")
-        rc, out = go("new", "read")
+        rc, showed = go("new", "read")
         end("new")
         rc, out = go("moss", "sent", "--json")
+        said = [m["receipts"] for m in json.loads(out) if m["text"] == "one more"]
         check("that a letter was read is known at the other computer when read is done",
-              [x.get("read") for m in json.loads(out) if m["text"] == "one more" for x in m["receipts"]][-1:] not in ([], [None]), out)
+              [x.get("read") for r in said for x in r][-1:] not in ([], [None]), "%s\n%s" % (said, showed))
         end("moss")
         began = time.monotonic()
         rc, out = go("new", "send", "--to", "moss", "are you off?")

@@ -617,6 +617,9 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     if p.repeated {
         out["repeated"] = json!(true);
     }
+    if let Some(ts) = p.waits_until() {
+        out["waits_until"] = json!(ts);
+    }
     if !p.waits.is_empty() {
         out["not_let_in"] = p.waits.iter().map(|(to, names)| json!({ "to": to, "as": names })).collect();
     }

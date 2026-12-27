@@ -160,7 +160,7 @@ def join_in_cmd():
     """Windows: the invite in single quotes, as `currents check` prints it, typed into cmd, which leaves them on."""
     line = "cmd /d /s /c \"\"%s\" join 'im1abc'\"" % os.path.join(HOME, ".local", "bin", "currents.cmd")
     said = subprocess.run(line, env=ENV, cwd=HOME, capture_output=True).stderr.decode("utf-8", "replace")
-    check("cmd: an invite in single quotes is taken for one", "an invite is cut short" in said, said[-600:])
+    check("cmd: an invite in single quotes is taken for one", "this invite is not whole" in said, said[-600:])
 
 
 def held(install):
@@ -317,7 +317,7 @@ def main():
         ENV.update(USERPROFILE=other, HOMEPATH=os.path.splitdrive(other)[1])
         check("the installer runs in a home with an accent", terminal(install)[0] == 0)
     # Fewer than on the day this was written: they are no longer printed, or no longer found.
-    check("all of them were found", len(done) >= (3 if WINDOWS else 6), done)
+    check("all of them were found", len(done) >= (3 if WINDOWS else 5), done)
     print("%d printed commands, failed: %s" % (len(done), failed))
     return 1 if failed else 0
 

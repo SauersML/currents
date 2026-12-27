@@ -12,6 +12,8 @@ import io
 import json
 import os
 import re
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -137,10 +139,93 @@ def short_answers():
     check("before a text ok is an ID as ever, asked for once", reply("ok", "agreed") is None and sent == ["ok", "agreed"] and asked == ["ok"], (sent, asked))
 
 
+def pasted():
+    # The invite as it comes out of a mail program, and what is none.
+    im, line = client_module(), "im1" + "aZ9" * 60
+    for text in (line, "\u2018%s\u2019" % line, " %s\n%s " % (line[:70], line[70:]), "curl -fsSL https://x.example/join.sh | bash -s -- '%s'" % line):
+        check("the invite is found in %.24r" % text, im.whole_invite(text) == line)
+    for text, says in (("im1...", "currents start NAME"), ("imr1abcim1", "currents accept"), ("hello", "begins with im1")):
+        try:
+            said = im.whole_invite(text)
+        except im.BadInvite as e:
+            said = str(e)
+        check("%s is no invite, and what to do is said" % text, says in said, said)
+
+
+def changed_network(work):
+    # The join after it is signed for the new network, also when the node is back so fast that no connection was refused.
+    im, folder = client_module(), os.path.join(work, "changed", "node")
+    os.makedirs(folder)
+    config, kept = os.path.join(folder, "config.json"), (im.MAIL, im.restart_node, im.identities_here)
+    for name, what in (("config.json", {"data_dir": "data", "members_file": "members.json", "node_key_file": "node.key", "api_listen": "127.0.0.1:9"}),
+                       ("members.json", {"v": 1, "network": "old", "seq": 1, "members": [], "nodes": [{"name": "wren", "key": "ed25519:x", "addrs": [], "names": ["wren"]}]})):
+        with open(os.path.join(folder, name), "w") as f:
+            json.dump(what, f)
+    try:
+        im.MAIL, im.restart_node, im.identities_here = "http://127.0.0.1:9", lambda a, config: None, lambda: []
+        im._node_info[im.MAIL] = {"network": "old"}
+        im.change_network(config, {"network": "new", "names": ["wren"], "relay": []}, argparse.Namespace(bin=None))
+        check("what the node said of its old network is forgotten with it", im.MAIL not in im._node_info and im.network_at(config) == "new", im._node_info)
+        # And what it goes on in is part of the network: --put-aside, `forget` and the next try take it along.
+        for d in ("data", "data-2"):
+            os.makedirs(os.path.join(folder, d), exist_ok=True)
+        im.set_aside(config)
+        left = [n for n in os.listdir(folder) if n.startswith(("data", "members", "config"))]
+        check("its new folder of mail goes along when it is put aside", not left, left)
+    finally:
+        im._node_info.clear()
+        im.MAIL, im.restart_node, im.identities_here = kept
+
+
+def two_networks(a, work):
+    # wren started a network of their own, nobody came, and then an invite comes from moss, who has one, too. And an invite that is used up.
+    urls, home = {}, lambda who: os.path.join(work, "2n-" + who)
+
+    def cl(who, *args, **env):
+        urls.setdefault(who, "127.0.0.1:%d" % free_port())
+        fresh = ("--no-notify", "--no-autostart", "--bin", a.bin, "--api", urls[who], "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM)) \
+            if args[0] in ("start", "join") else ()
+        os.makedirs(home(who), exist_ok=True)
+        p = subprocess.run([sys.executable, a.currents, *args, *fresh], cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, env=dict(
+            {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}, HOME=home(who), USERPROFILE=home(who),
+            CURRENTS_DIR=os.path.join(home(who), "c"), CURRENTS_URL="http://" + urls[who]))
+        return p.returncode, p.stdout + p.stderr
+
+    def invite(name):
+        return re.search(r"^im1\w{50,}", cl("moss2", "invite", name)[1], re.M)[0]
+    try:
+        cl("moss2", "start", "moss2", "--no-relay")
+        cl("wren", "start", "wren", "--no-relay")
+        first = invite("wren")
+        rc, out = cl("wren", "join", first)
+        check("an unused network of one's own gives way to an invite", rc == 0 and "joined as wren" in out and "network of its own" in out, out)
+        rc, out = cl("wren", "send", "--to", "moss2", "hello")
+        check("and the first letter goes", rc == 0 and "posted" in out, out)
+        rc, out = cl("rook", "join", first)
+        check("an invite that is used up: the reason, then where to look", rc == 1 and "already used" in out and "currents check" in out.partition("already used")[2], out)
+        rc, out = cl("rook", "read")
+        check("and no mail or key is made out of it", rc == 1 and "nobody has let this computer in" in out and not os.path.exists(os.path.join(home("rook"), "c", "identities", "wren.json")), out)
+        cl("ash", "start", "ash", "--no-relay")
+        cl("ash", "current", "new", "party")
+        cl("ash", "current", "send", "party", "mine")
+        rc, out = cl("ash", "join", invite("ash"))
+        check("a network that is in use stays, and what to do is said", rc == 1 and "currents invite --name" in out and "party" in cl("ash", "list")[1], out)
+    finally:
+        for who in urls:
+            try:
+                with open(os.path.join(home(who), "c", "node", "node.pid")) as f:
+                    os.kill(int(f.read()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+
+
 def main():
+    pasted()
     pages()
     short_answers()
     a, work = suite_args("currents")
+    changed_network(work)
+    two_networks(a, work)
     net = Network(a.bin, work, {"mac": ["moss", "moss."], "pod": ["biscuit", "biscuit."]}, 1, a.currents)
     net.start()
     net.agent("mac", "moss")

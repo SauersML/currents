@@ -166,9 +166,10 @@ async fn run(path: &Path) -> Result<()> {
     for a in &cfg.api_also { addresses.push(loopback(a, "api_also")?); }
     let ui_listen = cfg.ui_listen.as_deref().map(|a| loopback(a, "ui_listen")).transpose()?;
     let mut tries = if restart::count() > 0 { 100 } else { 0 };
+    let wait = std::time::Duration::from_secs(if tries > 0 { 0 } else { 10 });
     // Ours from here on, but open only once the node can answer: until then no client gets a connection.
     let reserved = loop {
-        match port::reserve(listen) {
+        match port::reserve_within(listen, wait).await {
             // The program before this one is just ending.
             Err(_) if tries > 0 => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!("binding {listen}: {}", port::taken(listen)),
@@ -194,7 +195,8 @@ async fn run(path: &Path) -> Result<()> {
         members.nodes.len(),
         identities.len()
     );
-    let mut store = store::Store::open(&cfg.data_dir.join("mail.sqlite"))?;
+    // The port is free, so no node runs with this config. The one before may still be closing its files.
+    let mut store = store::Store::open_within(&cfg.data_dir.join("mail.sqlite"), std::time::Duration::from_secs(5))?;
     store.set_cache_mb(cfg.cache_mb)?;
     if let Some(rules) = &cfg.withhold {
         store.set_withhold(rules)?;

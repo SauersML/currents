@@ -116,10 +116,10 @@ def main():
               and took < 40, "%.0f s\n%s" % (took, out))
         rc, out, _ = go("biscuit", "check", "--json")
         rows = {c["what"]: c for c in json.loads(out)["checks"]}
-        check("check knows it, too", rc == 1 and rows["others"]["code"] == "O8" and rows["joined"]["code"] == "J6" 
+        check("check knows it, too", rc == 1 and rows["others"]["code"] == "O9" and rows["joined"]["code"] == "J6"
               and "those of your network's own relays" in rows["others"]["says"] and "invalid" not in rows["others"]["says"], out)
         with open(os.path.join(ROOT, "docs", "networks.md"), encoding="utf-8") as f:
-            check("  and docs/networks.md has its code", "| O8 |" in f.read())
+            check("  and docs/networks.md has its code", "| O9 |" in f.read())
         rc, out, _ = go("biscuit", "join", invites["biscuit"])
         check("the same line again says the same", rc == 1 and told(out, "currents: not connected yet: "), out)
 

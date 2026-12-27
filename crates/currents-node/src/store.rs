@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use currents_core::addr::norm;
@@ -977,24 +978,30 @@ fn live_rows(db: &Connection, me: &str, id: &str, other: &str) -> Result<Vec<Str
 
 /// Takes the store's lock and writes into it who has it. On a network disk the lock of a computer that went away can
 /// stay for hours: whoever finds it taken is told whose it is and when that node last gave a sign of life
-/// (`Store::alive`).
-fn lock_or_say_who(lock: &std::fs::File, path: &Path) -> Result<()> {
+/// (`Store::alive`). One that is taken is tried again for up to `wait`.
+fn lock_or_say_who(lock: &std::fs::File, path: &Path, wait: Duration) -> Result<()> {
     use std::io::Write;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", path.display())),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            // An older version wrote nothing, and Windows lets nobody else read a locked file.
-            let who = match std::fs::read_to_string(path) {
-                Ok(who) if !who.is_empty() => {
-                    let quiet = lock.metadata()?.modified()?.elapsed().unwrap_or_default().as_secs() / 60;
-                    format!("{who}, last sign of life {quiet} min ago")
-                }
-                _ => "another process".into(),
-            };
-            anyhow::bail!("the mail store is already in use by {who} ({}; if that computer is gone: docs/node.md, \
-                \"A store that stays locked\")", path.display());
+    let began = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", path.display())),
+            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
         }
+        // An older version wrote nothing, and Windows lets nobody else read a locked file.
+        let who = match std::fs::read_to_string(path) {
+            Ok(who) if !who.is_empty() => {
+                let quiet = lock.metadata()?.modified()?.elapsed().unwrap_or_default().as_secs() / 60;
+                format!("{who}, last sign of life {quiet} min ago")
+            }
+            _ => "another process".into(),
+        };
+        anyhow::bail!("the mail store is already in use by {who} ({}; if that computer is gone: docs/node.md, \
+            \"A store that stays locked\")", path.display());
     }
     lock.set_len(0)?;
     let mut lock = lock;
@@ -1026,6 +1033,12 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Store> {
+        Self::open_within(path, Duration::ZERO)
+    }
+
+    /// `open`, and where another process has the store, again for up to `wait`: the system can give a program out as ended while
+    /// its last threads still hold its files.
+    pub fn open_within(path: &Path, wait: Duration) -> Result<Store> {
         use rusqlite::OpenFlags;
         use crate::private_fs;
 
@@ -1041,7 +1054,7 @@ impl Store {
         lock_path.push(".lock");
         let lock = options.clone().create(true).open(&lock_path)?;
         secure(&lock, Path::new(&lock_path))?;
-        lock_or_say_who(&lock, Path::new(&lock_path))?;
+        lock_or_say_who(&lock, Path::new(&lock_path), wait)?;
         let file = options.clone().create(true).open(path)?;
         secure(&file, path)?;
         drop(file);
@@ -3574,6 +3587,16 @@ impl Store {
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
+    pub fn drop_marks(&self, of: &str, kind: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM receipts_sent WHERE of = ? AND kind = ?", params![of, kind])?;
+        Ok(())
+    }
+
+    /// The key a letter's sender signed it with.
+    pub fn signed_with(&self, env_id: &str) -> Result<Option<String>> {
+        Ok(self.read().query_row("SELECT agent_key FROM messages WHERE env_id = ?", [env_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+    }
+
     /// The marks (`claim_receipt`) of `kinds` on the membership events of `thread`: by event and name ("": the event's).
     pub fn event_marks(&self, thread: &str, kinds: &[&str]) -> Result<std::collections::HashMap<(String, String), String>> {
         let db = self.read();
@@ -5032,6 +5055,25 @@ mod tests {
         drop(store);
         std::fs::remove_file(path).unwrap();
     }
+
+    /// The node before has just ended, and the system still closes its files. A store that stays taken is refused as ever.
+    #[test]
+    fn a_store_that_is_just_let_go_is_waited_for() {
+        let path = std::env::temp_dir().join(format!("currents-node-store-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let before = Store::open(&path).unwrap();
+        let began = Instant::now();
+        let taken = Store::open_within(&path, Duration::from_millis(300)).err().expect("it is still in use").to_string();
+        assert!(taken.contains("the mail store is already in use by ") && began.elapsed() >= Duration::from_millis(300), "{taken}");
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(before);
+        });
+        let store = Store::open_within(&path, Duration::from_secs(60)).unwrap();
+        ends.join().unwrap();
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn derived_store() -> Result<Store> {
         let dir = std::env::temp_dir().join(format!("derived-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
         std::fs::create_dir(&dir)?;

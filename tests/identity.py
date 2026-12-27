@@ -3,31 +3,35 @@
 CURRENTS_DIR, no node) holding alice's rotation keys.
 
 - The standby makes a rotation key (identity next) and alice at a incepts against its commitment; the witnesses
-  proposed by default are the other trusted nodes, b and c.
+  proposed by default are the other nodes trusted in full, b and c. A guest is no witness.
 - Rotation, standby flow: a builds the rotation (K, P) with the revealed key the standby names; the standby adds R
   (sign-rotation) and refuses a second, different rotation at the same sn; a submits it, b and c receipt it, and
   alice's client moves to the new key. Mail she then sends reaches bob at b, also once a's owner has revoked the old key.
 - Offline-file flow: the rotation key file at hand (--rotation-key), the following one written to --next-out.
 - A kill ends the key at once; a --compromised rotation brings her back.
 - The spent rotation key signs a second rotation: her key signs nothing, and her next rotation settles it.
-- Recovery: the witnesses' operators vouch (identity vouch); a node that is no witness refuses; it is pending 72 h.
+- Recovery: the witnesses' operators vouch (identity vouch); a node that is no witness refuses; it is pending 72 h, and
+  asked for again it is not made anew. Nor is it, where the identity file was lost, before every witness has said that it
+  vouched for none: one may have, with its word still on its way.
 - Refusals: a rotation key file in the identities folder; a node behind the identity's log (rollback).
 
   python3 tests/identity.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import time
 
-from two_nodes import Network, check, client_env, free_port, report, req, suite_args, wait_for, write_private_json
+from two_nodes import Network, check, client_env, free_port, report, req, run, suite_args, wait_for, write_private_json
 
 
 def main():
     a, work = suite_args("currents")
     hosts = {"a": "alice", "b": "bob", "c": "carol"}
-    net = Network(a.bin, work, {h: [name] for h, name in hosts.items()}, 2, a.currents)
+    net = Network(a.bin, work, {h: [name] + ["erin"] * (h == "c") for h, name in hosts.items()}, 2, a.currents)
     for h in hosts:
         # The client finds its node's config where join puts it (for the default witnesses and refused folders).
         os.makedirs(os.path.join(net.dir(h), "node"))
@@ -66,12 +70,31 @@ def main():
         check("a rotation key in the identities folder is refused", rc != 0 and "must not go in" in err, err[-200:])
         check("and nothing was sent", state("a") is None)
 
+        # A computer let in with an invite: it is told nothing of key events, so as a witness it would hold up every rotation.
+        guest = run(a.bin, "keygen", os.path.join(work, "keys", "guest.seed"))
+        trust = net.trust("a", hosts, seq=2)
+        with open(trust) as f:
+            body = json.load(f)
+        body["nodes"].append({"name": "g", "key": guest, "addrs": ["127.0.0.1:%d" % free_port(socket.SOCK_DGRAM)], "names": ["dan"]})
+        body["scoped"] = [{"key": guest}]
+        with open(trust + ".tmp", "w") as f:
+            json.dump(body, f)
+        os.replace(trust + ".tmp", trust)
+        def reached():
+            nodes = req("GET", net.api["a"], "/api/readers", token=net.token("a"))[1]["nodes"]
+            return {net.pub["b"], net.pub["c"]} <= {n["key"] for n in nodes if n["witness"]}
+        check("alice's node has heard from b and c", wait_for(reached, timeout=30)[0])
+        rc, out, err = cl("a", "identity", "incept", "--no-rotation-key", "--witness", net.pub["b"], "--witness", guest)
+        check("a guest is refused as a witness", rc != 0 and "is a guest here" in err, out + err)
+        check("and no log is begun with it", state("a") is None)
+
         rc, c1, err = cl("standby", "identity", "next", "--for", "alice")
         check("the standby makes a rotation key and prints only its commitment", rc == 0 and len(c1) == 43, c1 + err)
         rc, out, err = cl("a", "identity", "incept", "--next=" + c1)
         s = state("a")
         check("alice incepts against the standby's commitment", rc == 0 and s and s["sn"] == 0, out + err)
-        check("the default witnesses are the other trusted nodes",
+        check("she is told what two witnesses mean", "only two witnesses" in out and "--witness KEY" in out, out)
+        check("the default witnesses are the other nodes trusted in full",
               s and sorted(s["witnesses"]) == sorted([net.pub["b"], net.pub["c"]]) and s["tr"] == 2 and s["tv"] == 2, s and s["witnesses"])
         entry = ident().get("kel", {}).get(net.id, {})
         check("the identity records its log under the network", entry.get("aid") == s["aid"] and entry.get("sn") == 0, entry)
@@ -105,6 +128,7 @@ def main():
         unsigned = os.path.join(work, "rot1.event")
         rc, out, err = cl("a", "identity", "rotate", "--reveal=" + reveal, "--next=" + c2, "--out", unsigned)
         check("alice builds the rotation for the standby", rc == 0 and os.path.exists(unsigned), out + err)
+        check("and is told again of the two witnesses", "only two witnesses" in out, out)
         check("and is told that the old key still counts for a while, and how to end it", "still counts" in out
               and "currents-node revoke CONFIG alice" in out, out)
         rc, signed, err = cl("standby", "identity", "sign-rotation", unsigned)
@@ -250,6 +274,10 @@ def main():
             check("%s's operator vouches" % h, rc == 0 and "vouched" in out, out + err)
         ok, _ = wait_for(lambda: (state("a") or {}).get("pending_recovery"), timeout=30)
         check("alice's node sees the recovery pending for 72 hours", ok, state("a") and state("a").get("pending_recovery"))
+        waiting = ident()["pending"]
+        rc, out, err = cl("a", "identity", "recover", "--out", rec_file + "2", "--next-out", os.path.join(offhost, "n6.json"))
+        check("a second recovery is refused, and the key of the first is kept", rc != 0 and "2 of the 2 witnesses it needs have vouched" in err
+              and ident().get("pending") == waiting and not os.path.exists(rec_file + "2"), out + err)
         rc, out, err = cl("a", "identity", "show")
         check("identity show says when it takes effect", rc == 0 and "takes effect" in out, out + err)
 
@@ -257,6 +285,104 @@ def main():
             rc, out, _ = cl("a", "read", "--json", "--latest", "20")
             return rc == 0 and any(m.get("thread") == "readers" and "recovery" in m.get("text", "") for m in json.loads(out))
         check("alice's node tells her, while she can still stop it with her rotation key", wait_for(told, timeout=60, every=1)[0])
+
+        # carol, then bob, lost the identity file with both keys. The new file knows of the recovery it was made for.
+        def lose(h, name):
+            rc, out, err = cl(h, "--as", name, "identity", "incept", "--next-out", os.path.join(offhost, name + "0.json"))
+            check("%s begins a log" % name, rc == 0, out + err)
+            os.rename(net.ident(h, name), os.path.join(work, name + ".lost"))
+
+        def recover(h, name, n, *more):
+            return cl(h, "--as", name, "identity", "recover", "--out", os.path.join(work, "%s%d.event" % (name, n)),
+                      "--next-out", os.path.join(offhost, "%s%d.json" % (name, n)), *more)
+
+        def file(h, name):
+            with open(net.ident(h, name)) as f:
+                return json.load(f)
+
+        def vouch(h, name="carol"):
+            return cl(h, "identity", "vouch", os.path.join(work, name + "1.event"), "--config",
+                      os.path.join(work, "client-%s" % h, "node", "config.json"))
+
+        def carol():
+            return req("GET", net.api["c"], "/api/kel?name=carol")[1]
+        lose("c", "carol")
+        rc, out, err = recover("c", "carol", 1)
+        check("without her file carol builds a recovery", rc == 0, out + err)
+        made = file("c", "carol")
+        ok, _ = wait_for(lambda: vouch("a")[0] == 0, timeout=30, every=2)
+        check("a's operator vouches for carol", ok)
+        ok, _ = wait_for(lambda: len(carol()["objects"]) >= 3, timeout=30)  # the inception, the recovery, a's word
+        rc, out, err = recover("c", "carol", 2)
+        check("a second is refused, with how far the first is, and its key is kept", ok and rc != 0
+              and "1 of the 2 witnesses it needs have vouched" in err and file("c", "carol") == made, out + err)
+        os.rename(net.ident("c", "carol"), os.path.join(work, "carol.aside"))
+        rc, out, err = recover("c", "carol", 2)
+        check("nor where the file is lost once more: too few witnesses are left", rc != 0 and "1 of its 2 witnesses vouched for one already" in err
+              and not os.path.exists(net.ident("c", "carol")), out + err)
+        os.rename(os.path.join(work, "carol.aside"), net.ident("c", "carol"))
+        rc, out, err = vouch("b")
+        ok, _ = wait_for(lambda: carol().get("pending_recovery"), timeout=30)
+        check("with b's word it is on its way", rc == 0 and ok, out + err)
+        os.rename(net.ident("c", "carol"), os.path.join(work, "carol.lost2"))
+        rc, out, err = recover("c", "carol", 3)
+        check("where the file is lost once more, no other is begun", rc != 0 and "not made with this file" in err
+              and not os.path.exists(net.ident("c", "carol")), out + err)
+
+        # a's operator vouches for bob's while neither b nor c hears it, and then a is off.
+        def older(h, name):
+            # As if the recovery had been made eleven minutes ago.
+            i = file(h, name)
+            i["pending"]["made"] = int(time.time()) - 660
+            write_private_json(net.ident(h, name), i)
+            return i
+        lose("b", "bob")
+        ok, _ = wait_for(lambda: all(req("GET", net.api[h], "/api/kel?name=bob")[0] == 200 for h in hosts), timeout=30)
+        rc, out, err = recover("b", "bob", 1)
+        check("without his file bob builds a recovery", ok and rc == 0, out + err)
+        made = file("b", "bob")
+        check("the file has the key of that alone", made["id"] == made["pending"]["id"] and "previous" not in made)
+        rc, out, err = recover("b", "bob", 2)
+        check("a second is refused at once, with the time left", rc != 0 and re.search(r"others still can for 9 min \d+ s", err)
+              and file("b", "bob") == made, out + err)
+        ahead = file("b", "bob")
+        ahead["pending"]["made"] = int(time.time()) + 60
+        write_private_json(net.ident("b", "bob"), ahead)
+        rc, out, err = recover("b", "bob", 2)
+        check("also where the clock was set back since", rc != 0 and "others still can for 10 min 0 s" in err and file("b", "bob") == ahead, out + err)
+        write_private_json(net.ident("b", "bob"), made)
+        net.nodes["b"].stop()
+        net.nodes["c"].stop()
+        rc, out, err = vouch("a", "bob")
+        check("a's operator vouches for bob", rc == 0, out + err)
+        net.nodes["a"].stop()
+        net.start("b", "c")
+        made = older("b", "bob")
+        rc, out, err = recover("b", "bob", 2)
+        check("after them too, while a can't be asked", rc != 0 and "isn't known whether %s vouched" % net.pub["a"] in err
+              and file("b", "bob") == made, out + err)
+        net.start("a")
+        rc, out, err = recover("b", "bob", 2)
+        check("a is back: its word is heard, and too few are left for a second", rc != 0 and "1 of its 2 witnesses vouched for one already" in err
+              and file("b", "bob") == made, out + err)
+
+        # Nobody has vouched for erin's.
+        check("erin is certified at c", cl("c", "--as", "erin", "whoami")[0] == 0)
+        lose("c", "erin")
+        rc, out, err = recover("c", "erin", 1)
+        check("erin builds a recovery", rc == 0, out + err)
+        old = older("c", "erin")
+        rc, out, err = recover("c", "erin", 2)
+        made = file("c", "erin")
+        check("and another, when all witnesses have said that they vouched for none", rc == 0 and made["id"] == made["pending"]["id"] != old["id"]
+              and "previous" not in made, out + err)
+        older("c", "erin")
+        net.nodes["a"].stop()
+        rc, out, err = recover("c", "erin", 3)
+        check("not while a is off", rc != 0 and net.pub["a"] in err and file("c", "erin")["id"] == made["id"], out + err)
+        rc, out, err = recover("c", "erin", 4, "--replace")
+        check("nor with --replace: without a there are too few witnesses", rc != 0 and "too few witnesses for another" in err
+              and file("c", "erin")["id"] == made["id"], out + err)
     finally:
         net.stop()
     report(work)

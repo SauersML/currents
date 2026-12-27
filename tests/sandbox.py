@@ -233,6 +233,8 @@ def main():
         no_ps = "mount --bind /dev/null /usr/bin/ps; "   # small systems have none
         got = turn(alone, me + "start clover", no_ps)
         check("a network of one's own", got[0] == 0 and in_time(got), got[1])
+        got = turn(alone, me + "send --to clover 'a note'", no_ps)
+        check("(a note in it)", got[0] == 0 and in_time(got), got[1])
         got = turn(alone, me + "join '%s'" % line)
         command = re.search(r"currents (join --put-aside .*)$", got[1], re.M)
         check("an invite then: refused, with the command that takes it", got[0] != 0 and command, got[1])
@@ -241,6 +243,14 @@ def main():
             check("that one joins", got[0] == 0 and in_time(got) and "joined as biscuit" in got[1], got[1])
             got = turn(alone, me + "send --to moss 'hello from biscuit'", no_ps)
             check("and the letter goes out", got[0] == 0 and in_time(got) and "delivered to moss's computer" in got[1] and has("hello from biscuit", 5), got[1])
+
+        unused = home("unused")
+        line = invite("sorrel")
+        turn(unused, get + "install.sh | bash -s -- --tag " + tag)
+        newer(unused)
+        turn(unused, me + "start sorrel", no_ps)
+        got = turn(unused, me + "join '%s'" % line, no_ps)
+        check("a network that nobody has used gives way by itself", got[0] == 0 and in_time(got) and "joined as sorrel" in got[1], got[1])
 
         print("\n==== a proxy that opens the connections to the relays, too", flush=True)
         box.proxy.open_relays()
@@ -255,7 +265,7 @@ def main():
         dotted = sorted({w for w, _ in box.proxy.asked if ".:" in w})
         check("no name was asked for with a dot at its end", not dotted, dotted)
         if bad:
-            for of in (moss, fern, by_file, alone, opened):
+            for of in (moss, fern, by_file, alone, unused, opened):
                 log = os.path.join(of, ".currents/node/node.log")
                 if os.path.exists(log):
                     print("\n-- the node's log, %s\n%s" % (os.path.basename(of), open(log, errors="replace").read()[-5000:]))

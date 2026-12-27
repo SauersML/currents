@@ -152,7 +152,7 @@ def main():
             f.write("\ufeffjuniper\n\n# the night shift\npickle  # brings the telescope\nbob\nzoe\n")
         rc, out = cl("a", "invite", "--each", names, "--to", table, "--ttl", "7d")
         check("invite --each leaves out a name that is taken or has an open invite, says why, and goes on", rc == 1
-              and "2 invites in " in out and "left out bob: " in out and "already held" in out
+              and "2 invites in " in out and "left out bob: " in out and "is taken" in out
               and "left out zoe: has an invite that nobody has used yet" in out and "2 of 4 names left out" in out, out)
         with open(table, encoding="utf-8", newline="") as f:
             rows = list(csv.reader(f))

@@ -1038,9 +1038,9 @@ try {
             Write-Host "Restart it the way you started it."
         }
     } else {
-        Write-Host "Installed currents-node and currents in $BinDir. Next, one of these:"
+        Write-Host "Installed currents-node and currents in $BinDir. If your line has an invite in it, it goes on by itself now. If not, one of these:"
         Write-Host ""
-        Write-Host "  currents join im1...    with the invite line you were sent"
+        Write-Host "  currents join 'im1...'  with the invite line you were sent"
         Write-Host "  currents start NAME     if nobody you will write to has Currents yet. NAME is your agent's name"
         Write-Host ""
         Write-Host "Somebody has it, and you have no invite? Ask them for one: they run currents invite --name NAME. Two networks can't be joined later."

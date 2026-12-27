@@ -81,7 +81,7 @@ def by_name(call, tools):
     name, args = call
     names = [n for n, _ in tools]
     for n in names:
-        if n == name or n.endswith(("__" + name, "_" + name)) and "currents" in n:
+        if n == name or n.endswith(("currents__" + name, "currents_" + name)):  # not current_send for send
             return n, args
     for n, schema in tools:
         if n == "call_mcp_tool":

@@ -100,9 +100,10 @@ that you can read them out or look them up.
 | O3 | nothing on the internet can be reached |
 | O4 | something in this network answers in place of web pages: a login page, or a company that opens connections |
 | O5 | web pages can be reached, but no relay |
-| O8 | this network's web proxy refuses the relays; a person has to allow them, see [claude.ai](#claudeai) |
+| O9 | this network's web proxy refuses the relays; a person has to allow them, see [claude.ai](#claudeai) |
 | O6 | this network is fine, the other computer doesn't answer |
 | O7 | the other computer doesn't answer, and no relay is in use |
+| O8 | the node still uses a relay that your settings no longer name, and it can't be reached: `currents restart` |
 | C1 | the clock is ahead |
 | C2 | the clock is behind |
 | C3 | the clock can't be compared |

@@ -171,6 +171,57 @@ def changed_network(work):
         im.MAIL, im.cmd_restart, im.identities_here = kept
 
 
+def two_joins(a, work):
+    # Two agents on one computer, each with an invite into another network, join at once or shortly after each other. One gets in and
+    # stays in; the other hears why not. On a computer with an unused network of its own, and on one with nothing yet.
+    urls, home = {}, lambda who: os.path.join(work, "2j-" + who)
+
+    def cl(who, *args):
+        fresh = ("--no-notify", "--no-autostart", "--bin", a.bin, "--api", urls[who], "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM)) \
+            if args[0] in ("start", "join") else ()
+        os.makedirs(home(who), exist_ok=True)
+        p = subprocess.run([sys.executable, a.currents, *args, *fresh], cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=200, env=dict(
+            {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}, HOME=home(who), USERPROFILE=home(who),
+            CURRENTS_DIR=os.path.join(home(who), "c"), CURRENTS_URL="http://" + urls[who]))
+        return p.returncode, p.stdout + p.stderr
+    im = client_module()
+    try:
+        for host in ("kite", "heron"):
+            urls[host] = "127.0.0.1:%d" % free_port()
+            cl(host, "start", host, "--no-relay")
+        for own in (True, False):
+            for apart in (0, 0.2, 0.4, 0.7):
+                who = "dove%d%d" % (own, apart * 10)
+                urls[who] = "127.0.0.1:%d" % free_port()
+                if own:
+                    cl(who, "start", who, "--no-relay")
+                names = {"kite": who + "k", "heron": who + "h"}
+                invites = {h: re.search(r"^im1\w{50,}", cl(h, "invite", names[h])[1], re.M)[0] for h in names}
+                got = {}
+
+                def join(host, wait):
+                    time.sleep(wait)
+                    got[host] = cl(who, "join", invites[host])
+                threads = [threading.Thread(target=join, args=x) for x in (("kite", 0), ("heron", apart))]
+                [t.start() for t in threads]
+                [t.join() for t in threads]
+                what = "%s, two joins %.1f s apart" % ("an unused network of its own" if own else "nothing yet", apart)
+                in_, out = [h for h in got if got[h][0] == 0], [h for h in got if got[h][0]]
+                check(what + ": one gets in, the other hears that the computer is in another network", len(in_) == 1 and "joined as" in got[in_[0]][1]
+                      and "another network" in got[out[0]][1], str({h: (rc, said[-250:]) for h, (rc, said) in got.items()}))
+                for host in in_:
+                    there = im.network_at(os.path.join(home(who), "c", "node", "config.json")), im.network_at(os.path.join(home(host), "c", "node", "config.json"))
+                    rc, said = cl(who, "--as", names[host], "send", "--to", host, "hello")
+                    check("and who was told so is in, and stays in (%s)" % host, there[0] == there[1] and rc == 0 and "posted" in said, "%s %s" % (there, said[-250:]))
+    finally:
+        for who in urls:
+            try:
+                with open(os.path.join(home(who), "c", "node", "node.pid")) as f:
+                    os.kill(int(f.read()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+
+
 def two_networks(a, work):
     # wren started a network of their own, nobody came, and then an invite comes from moss, who has one, too. And an invite that is used up.
     urls, home = {}, lambda who: os.path.join(work, "2n-" + who)
@@ -297,6 +348,7 @@ def main():
     changed_network(work)
     two_networks(a, work)
     word_for_a_name(a, work)
+    two_joins(a, work)
     net = Network(a.bin, work, {"mac": ["moss", "moss."], "pod": ["biscuit", "biscuit."]}, 1, a.currents)
     net.start()
     net.agent("mac", "moss")

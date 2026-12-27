@@ -530,22 +530,62 @@ static EDIT: Mutex<()> = Mutex::new(());
 /// no other node can use the invite).
 /// The client and people with an editor write this file too: if it is no longer what was read when the new one is
 /// about to take its place, `f` runs again on what is there now, so it must give the same from any start.
+/// Windows lets nobody read a file that is being replaced, nor replace one that is open: then again too, for `HELD` in all.
+/// Between such tries neither EDIT nor the store is kept, so that others who join wait beside this one and not behind it.
 pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
     -> Result<MemberList, ApiError> {
-    let _g = EDIT.lock().unwrap();
-    for _ in 0..20 {
-        if let Some(list) = try_edit_trust(node, &mut f)? { return Ok(list); }
-        tracing::info!("the trust file was changed by somebody else meanwhile; doing this change again on the new one");
+    let (mut changed, mut held) = (0, None);
+    while changed < 20 {
+        let tried = { let _g = EDIT.lock().unwrap(); try_edit_trust(node, &mut f)? };
+        match tried {
+            Edit::Done(list) => return Ok(*list),
+            Edit::Changed => {
+                changed += 1;
+                tracing::info!("the trust file was changed by somebody else meanwhile; doing this change again on the new one");
+            }
+            Edit::Held(e) => {
+                if held.get_or_insert_with(std::time::Instant::now).elapsed() >= HELD {
+                    tracing::warn!("the trust file is held by another program: {e}");
+                    // Windows says "access denied" (5) of a file that is being replaced, and of one that this user may not have.
+                    return Err(ApiError { retry_after: Some(1), ..ApiError::new(503, if e.raw_os_error() == Some(5) {
+                        "the trust file of this node is busy: another program has it open, or the user this node runs as may not write it. Nothing was \
+                         changed; run the same command again, and if it stays so, look at the rights of that file"
+                    } else {
+                        "the trust file of this node is busy: another program has it open. Nothing was changed; run the same command again"
+                    }) });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
     Err(ApiError::new(503, "the trust file is being changed all the time; try again soon"))
 }
 
-/// One try of `edit_trust`. None: somebody else changed the file meanwhile; nothing is written or spent.
+const HELD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What came of one try to edit the trust file. Of the last two nothing is written or spent.
+enum Edit {
+    Done(Box<MemberList>),
+    /// Somebody else changed the file meanwhile.
+    Changed,
+    /// Windows refused it, because another program has it open or is replacing it.
+    Held(std::io::Error),
+}
+
+/// Whether Windows refused a file for such a reason: access denied, a sharing violation, a lock. Rust has no one kind for them.
+fn held_open(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// One try of `edit_trust`.
 fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
-    -> Result<Option<MemberList>, ApiError> {
+    -> Result<Edit, ApiError> {
     let path = node.opts.members_file.as_deref().ok_or_else(|| ApiError::new(503, "this node has no trust file to edit"))?;
     crate::private_fs::check_writers(path).map_err(|e| ApiError::new(409, format!("{e:#}")))?;
-    let was = std::fs::read(path).map_err(anyhow::Error::from)?;
+    let was = match std::fs::read(path) {
+        Err(e) if held_open(&e) => return Ok(Edit::Held(e)),
+        r => r.map_err(anyhow::Error::from)?,
+    };
     let mut list = crate::config::Config::parse_members(&was)
         .map_err(|e| ApiError::new(409, format!("trust file is not valid now: {e:#}")))?;
     let cur = node.members.read().unwrap().seq;
@@ -559,7 +599,7 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
         // Dropped without a commit, `tx` takes back what `f` wrote.
-        if !replace_if_unchanged(path, &was, &serde_json::to_vec_pretty(&list).expect("JSON"))? { return Ok(None); }
+        if let Some(not) = replace_if_unchanged(path, &was, &serde_json::to_vec_pretty(&list).expect("JSON"))? { return Ok(not); }
         tx.commit()
     };
     // The file is written either way: adopt it, as the trust watcher would.
@@ -568,14 +608,14 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
     // As when the trust watcher adopts a change: held identities newly in our names, and a sync with the new peer now.
     node.certify_identities();
     node.resync.notify_one();
-    Ok(Some(list))
+    Ok(Edit::Done(Box::new(list)))
 }
 
-/// Puts `data` in the place of the file at `path` if that still holds `was`. False: it does not.
-fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<bool, ApiError> {
+/// Puts `data` in the place of the file at `path` if that still holds `was`. Else why it did not.
+fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<Option<Edit>, ApiError> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", b64u(&currents_core::random_bytes::<6>())));
-    let r = (|| -> std::io::Result<bool> {
+    let r = (|| -> std::io::Result<Option<Edit>> {
         // Owner-only whatever the umask, so the node never writes a trust file it would then refuse.
         let mut f = crate::private_fs::options().write(true).create_new(true).open(&tmp)?;
         // Keep who may read it (iroh-relay's allowlist, say); never group or other write.
@@ -587,17 +627,14 @@ fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<bool, Ap
         f.write_all(data)?;
         f.sync_all()?;
         // Last, after all that takes time.
-        if std::fs::read(path)? != was { return Ok(false); }
-        match std::fs::rename(&tmp, path) {
-            // Windows replaces no file that another program is reading, a command of the client for example: once more.
-            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                Ok(false)
-            }
-            done => done.map(|()| true),
+        match std::fs::read(path).map(|now| now == was).and_then(|same| if same { std::fs::rename(&tmp, path).map(|()| true) } else { Ok(false) }) {
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some(Edit::Changed)),
+            Err(e) if held_open(&e) => Ok(Some(Edit::Held(e))),
+            Err(e) => Err(e),
         }
     })();
-    if !matches!(r, Ok(true)) { let _ = std::fs::remove_file(&tmp); }
+    if !matches!(r, Ok(None)) { let _ = std::fs::remove_file(&tmp); }
     r.map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()).into())
 }
 
@@ -1147,6 +1184,14 @@ impl Tries {
     fn join(&mut self, peer: &str, open: bool) -> bool {
         (open || self.allow("join:all", 30)) && self.allow(peer, 5)
     }
+
+    /// The last try of KEY counts for nothing: it was put off by this node itself.
+    fn put_off(&mut self, key: &str) {
+        let kind = key.split_once(':').map_or("", |(kind, _)| kind);
+        for m in [kind, ""] {
+            if let Some(v) = self.0.get_mut(m).and_then(|m| m.now.get_mut(key)) { v.pop(); return; }
+        }
+    }
 }
 
 pub const MAX_JOIN_REQUEST: usize = 1024;
@@ -1164,7 +1209,8 @@ pub fn open_invite(node: &Node, peer: &[u8; 32], req: &[u8]) -> Option<[u8; 16]>
     Some(r.nonce)
 }
 
-/// One request on JOIN_ALPN from `peer` (any key): the answer, as JSON bytes. Rate-limited per key and overall.
+/// One request on JOIN_ALPN from `peer` (any key): the answer, as JSON bytes. Rate-limited per key and overall. Empty: the
+/// trust file was busy, which refuses nobody; the joining node is to ask again.
 pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
     let open = open_invite(node, peer, req).is_some();
     let peer = fmt_key(peer);
@@ -1174,6 +1220,10 @@ pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
     } else {
         match std::str::from_utf8(req).map_err(|_| ApiError::new(400, "not text")).and_then(|r| admit(node, r, Some(&peer))) {
             Ok(v) => v,
+            Err(e) if e.status == 503 && e.retry_after.is_some() => {
+                if open { TRIES.lock().unwrap().put_off(&peer); }
+                return Vec::new();
+            }
             Err(e) => {
                 tracing::info!("join attempt from {peer} refused: {}", e.message);
                 json!({ "error": e.message })
@@ -1721,6 +1771,96 @@ pub(crate) mod tests {
         assert!(joined_for(&a, "alice").unwrap()["joined"].as_array().unwrap().is_empty(), "not a join");
         let spent: i64 = a.store.conn().query_row("SELECT count(*) FROM join_invites WHERE spent_by IS NOT NULL", [], |x| x.get(0)).unwrap();
         assert_eq!(spent, 0);
+    }
+
+    /// Holds the file at `path` as another program does: `share` 0 lets nobody open it, 3 (what Python asks for) lets it be read
+    /// but not replaced.
+    #[cfg(windows)]
+    pub(crate) fn hold(path: &Path, share: u32) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new().read(true).share_mode(share).open(path) {
+                Err(e) if std::time::Instant::now() > until => panic!("{e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Ok(f) => return f,
+            }
+        }
+    }
+
+    /// Elsewhere that keeps nobody from it.
+    #[cfg(not(windows))]
+    pub(crate) fn hold(path: &Path, _share: u32) -> std::fs::File {
+        std::fs::File::open(path).unwrap()
+    }
+
+    /// Windows lets nobody read a file that another program holds so, nor replace it: an edit waits for it, for a second at
+    /// most, and one that ends without it changes nothing. Meanwhile the store is free for others.
+    #[cfg(windows)]
+    #[test]
+    fn a_trust_edit_waits_while_another_program_has_the_file_open() {
+        use std::time::{Duration, Instant};
+        let a = std::sync::Arc::new(node_on([8u8; 32], &["alice"]));
+        let path = a.opts.members_file.clone().unwrap();
+        let add = |name: &str| {
+            let new = NodeEntry { name: name.into(), key: fmt_key(&currents_core::keys::Seed::generate().public()), addrs: vec![], names: vec![name.into()] };
+            edit_trust(&a, |list, _, db| {
+                db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, full) VALUES (?, 'written', '', '', 0, 0)", [name]).map_err(anyhow::Error::from)?;
+                list.nodes.push(new.clone());
+                Ok(())
+            })
+        };
+        let written = || a.store.conn().query_row("SELECT count(*) FROM join_invites WHERE name = 'written'", [], |x| x.get::<_, i64>(0)).unwrap();
+        for (i, share) in [0, 3].into_iter().enumerate() {
+            let f = hold(&path, share);
+            let free = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); drop(f) });
+            let list = add(&format!("soon{i}")).unwrap_or_else(|e| panic!("held for 0.4 s, share {share}: {}", e.message));
+            free.join().unwrap();
+            assert_eq!((list.nodes.len(), written()), (i + 2, i as i64 + 1));
+        }
+        for share in [0, 3] {
+            let was = std::fs::read(&path).unwrap();
+            let f = hold(&path, share);
+            let began = Instant::now();
+            // Others use the store meanwhile.
+            let (other, done) = (a.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let stop = done.clone();
+            let longest = std::thread::spawn(move || {
+                let mut longest = Duration::ZERO;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = Instant::now();
+                    drop(other.store.conn());
+                    longest = longest.max(t.elapsed());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                longest
+            });
+            let e = add("never").unwrap_err();
+            let took = began.elapsed();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let longest = longest.join().unwrap();
+            println!("share {share}: given up after {took:?}; another waited {longest:?} for the store at most");
+            assert!(e.status == 503 && e.retry_after.is_some() && e.message.contains("busy"), "{}", e.message);
+            assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(3), "{took:?}");
+            assert!(longest < Duration::from_millis(500), "{longest:?}");
+            drop(f);
+            assert!(std::fs::read(&path).unwrap() == was && written() == 2, "nothing is changed or spent");
+        }
+        let ours = format!("{}.tmp-", path.file_stem().unwrap().to_string_lossy());
+        let left = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&ours)).count();
+        assert_eq!(left, 0, "no file of a try is left");
+    }
+
+    /// A try that this node put off isn't one of the five that a computer has in a minute.
+    #[test]
+    fn a_try_that_was_put_off_does_not_count() {
+        let mut t = Tries(std::collections::BTreeMap::new());
+        for _ in 0..20 {
+            assert!(t.join("ed25519:put-off", true));
+            t.put_off("ed25519:put-off");
+        }
+        for _ in 0..5 { assert!(t.join("ed25519:put-off", true)); }
+        assert!(!t.join("ed25519:put-off", true));
     }
 
     /// The client wrote the trust file between the node's reading and its writing: the friend it had let in was gone.

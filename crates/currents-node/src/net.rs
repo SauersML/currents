@@ -478,6 +478,7 @@ impl JoinProto {
             let _turn = turn;
             crate::invite::handshake(&node, &peer, &req)
         }).await?;
+        if resp.is_empty() { join_busy(conn); return Ok(()); }
         tokio::time::timeout(JOIN_READ, async {
             send.write_all(&resp).await?;
             send.finish()?;
@@ -3276,6 +3277,93 @@ mod tests {
         println!("{} joins one after another at the inviting node: {:?}", more.len(), began.elapsed());
         assert_eq!(a.members.read().unwrap().nodes.len(), N + 1 + more.len());
         router.shutdown().await?;
+        Ok(())
+    }
+
+    /// 50 nodes join at the same moment while other programs open the trust file again and again, once for longer than an edit
+    /// waits: nobody is refused for it, and who writes a letter meanwhile doesn't wait for it. Elsewhere than on Windows an open file
+    /// is read and replaced all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fifty_joins_while_other_programs_have_the_trust_file_open() -> Result<()> {
+        const N: usize = 50;
+        for busy in [false, true] {
+            let a = Arc::new(invites::node_on(currents_core::random_bytes(), &["alice", "bert"]));
+            let (alice, bert) = (Seed::generate(), Seed::generate());
+            crate::node::tests::hold(&a, "alice", &alice);
+            crate::node::tests::hold(&a, "bert", &bert);
+            a.certify_identities();
+            let ep = local_endpoint(Some(&a.seed)).await?;
+            let router = Router::builder(ep.clone()).accept(JOIN_ALPN, JoinProto::new(a.clone())).spawn();
+            let to = entry(&a.seed, &ep);
+            let mut new = Vec::new();
+            for i in 0..N {
+                let (j, reply) = newcomer(&a, &format!("agent{i}")).await?;
+                let d = j.dialer.lock().unwrap().clone().unwrap();
+                new.push((d, reply));
+            }
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(!busy));
+            let (stop, path) = (done.clone(), a.opts.members_file.clone().unwrap());
+            let first = busy.then(|| invites::hold(&path, 0));
+            let other = std::thread::spawn(move || {
+                if first.is_some() { std::thread::sleep(Duration::from_millis(2500)); }
+                drop(first);
+                let mut times = 0;
+                while !stop.load(Relaxed) {
+                    let f = invites::hold(&path, [0, 3][times % 2]);
+                    std::thread::sleep(Duration::from_millis(10));
+                    drop(f);
+                    std::thread::sleep(Duration::from_millis(10));
+                    times += 1;
+                }
+                times
+            });
+            let (letters, ended) = (a.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let end = ended.clone();
+            let who = a.verify(&crate::node::tests::token(&alice, "alice", &a)).unwrap();
+            let letters = std::thread::spawn(move || {
+                let mut took = Vec::new();
+                while !end.load(Relaxed) {
+                    let t = std::time::Instant::now();
+                    letters.post(&who, &serde_json::json!({ "to": "bert", "mode": "private", "text": format!("letter {}", took.len()) })).unwrap();
+                    took.push(t.elapsed());
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                took.sort();
+                took
+            });
+            let began = std::time::Instant::now();
+            let joins: Vec<_> = new.iter().cloned().map(|(d, reply)| {
+                let to = to.clone();
+                tokio::spawn(async move {
+                    let mut again = 0;
+                    loop {
+                        match try_join(&d, &to, &reply, &Default::default()).await {
+                            Try::Answered(v) if v["ok"] == true => return Ok((began.elapsed(), again)),
+                            Try::Answered(v) => return Err(v.to_string()),
+                            Try::Busy if began.elapsed() < Duration::from_secs(90) => again += 1,
+                            Try::Busy => return Err("busy".into()),
+                            Try::Cut(e) | Try::Unreachable(e) => return Err(format!("{e:#}")),
+                        }
+                        tokio::time::sleep(Duration::from_millis(500 + currents_core::random_bytes::<1>()[0] as u64 * 4)).await;
+                    }
+                })
+            }).collect();
+            let (mut took, mut failed) = (Vec::new(), Vec::new());
+            for j in joins { match j.await? { Ok(t) => took.push(t), Err(e) => failed.push(e) } }
+            done.store(true, Relaxed);
+            ended.store(true, Relaxed);
+            let times = other.join().unwrap();
+            let letters = letters.join().unwrap();
+            println!("{} letters beside them: middle {:?}, longest {:?}", letters.len(), letters.get(letters.len() / 2), letters.last());
+            took.sort();
+            println!("{} of {N} joins, the file held {times} times: first {:?}, middle {:?}, last {:?} (after, asked again)", took.len(), took.first(), took.get(N / 2), took.last());
+            assert!(failed.is_empty(), "{} of {N} joins failed: {failed:?}", failed.len());
+            assert_eq!(a.members.read().unwrap().nodes.len(), N + 1);
+            // Mostly 0.1 s. On a slow Windows machine a letter waited 1.6 s and 3.9 s, as each try to edit writes to the disk with the store
+            // taken. The limit is what we promise for hooks; the line above prints the real time.
+            assert!(letters.last().is_some_and(|t| *t < Duration::from_secs(4)), "a letter waited: {:?}", letters.last());
+            router.shutdown().await?;
+        }
         Ok(())
     }
 

@@ -211,6 +211,11 @@ class Fail(Exception):
     pass
 
 
+class Busy(Fail):
+    # A file that Windows let nobody read for a second. That says nothing about what is in it.
+    pass
+
+
 # Owner-only files. POSIX: mode 600 (folders 700). Windows: a protected access list with one entry, the current user;
 # a file passes when every allow entry names that user, the file's owner, SYSTEM or Administrators.
 _SDDL_ACE = re.compile(r"\(([^;()]*);[^;()]*;[^;()]*;[^;()]*;[^;()]*;([^;()]*)[^()]*\)")
@@ -323,7 +328,18 @@ def others_with_access(fd):
     return ("mode %o" % mode) if mode & 0o077 else None
 
 
-def write_private(path, data, *, create=False, create_dirs=True):
+class Changed(Exception):
+    # Somebody else wrote the file that was about to be replaced.
+    pass
+
+
+def write_private(path, data, *, create=False, create_dirs=True, still=None):
+    # STILL is asked right before each try to replace the file at PATH, which can take a while on Windows; if it says no, the file
+    # stays as it is (Changed).
+    def replace():
+        if still and not still():
+            raise Changed(path)
+        os.replace(tmp, path)
     folder = os.path.dirname(path) or "."
     if create_dirs and not os.path.isdir(folder):
         os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -346,7 +362,7 @@ def write_private(path, data, *, create=False, create_dirs=True):
                 os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
                 _while_open_elsewhere(os.replace, tmp, path)
         else:
-            _while_open_elsewhere(os.replace, tmp, path)
+            _while_open_elsewhere(replace)
     finally:
         try:
             _while_open_elsewhere(os.unlink, tmp)
@@ -378,10 +394,22 @@ def open_held(path, *args, **more):
             _refused.discard(path)
             return f
         except PermissionError:
-            if os.name != "nt" or i == 20 or path in _refused:
+            if os.name != "nt" or i == 20 or path in _refused or _until is not None and time.monotonic() >= _until:
                 _refused.add(path)
                 raise
             time.sleep(0.05)
+
+
+def read_held(path):
+    # The text of the trust file or the node's config at PATH. Busy when it is refused for good: nobody may take that for an empty one.
+    try:
+        with open_held(path, encoding="utf-8") as f:
+            return f.read()
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        raise Busy("the file %s is busy: another program has it open, and Windows lets nobody else read it meanwhile. Try again; if it "
+                   "stays so, look whether this user may read that file" % path) from None
 
 
 def safe_name(name):
@@ -962,15 +990,16 @@ def own_prefix(book=None):
 
 def _trust_file(config=None):
     # (path, trust file, this node's entry on it) of the node MAIL answers for, when its config is in the usual place (or
-    # at CONFIG) and this user can write it; None otherwise.
+    # at CONFIG) and this user can write it; None otherwise. Busy when it can't be read now.
     try:
         _, cfg, _, path = node_config(config)
         if "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:") != MAIL:
             return None
-        with open(path, encoding="utf-8") as f:
-            trust = json.load(f)
+        trust = json.loads(read_held(path))
         me = next((n for n in trust["nodes"] if n["key"] == node_key()), None)
         return (path, trust, me) if me and os.access(path, os.W_OK) else None
+    except Busy:
+        raise
     except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -992,17 +1021,22 @@ def change_trust(path, change):
     # may a person: when it isn't what was read any more, the change is made again on what is there now.
     for _ in range(50):
         with _CursorLock(path):
-            with open(path, "rb") as f:
-                raw = f.read()
+            raw = read_held(path)
             trust = json.loads(raw)
             change(trust, next(n for n in trust["nodes"] if n["key"] == node_key()))
             _node_info.pop(MAIL, None)
             trust["seq"] = max(int(trust.get("seq") or 0), int(node_info().get("members_seq") or 0)) + 1
-            with open(path, "rb") as f:
-                same = f.read() == raw
-            if same:  # closed by now: Windows replaces no file that is open, here either
-                write_private(path, json.dumps(trust, indent=1))
+            try:
+                # Asked last, after all that takes time: a join that the node wrote meanwhile would be gone.
+                write_private(path, json.dumps(trust, indent=1), still=lambda: read_held(path) == raw)
                 break
+            except Changed:
+                pass
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+                raise Busy("the trust file %s is busy: another program has it open, so it was left as it is; try again. If it "
+                           "stays so, look whether this user may write that file" % path) from None
         time.sleep(0.1)
     else:
         raise Fail("the trust file %s keeps changing, so it was left as it is; try again" % path)
@@ -1025,7 +1059,10 @@ def cover_name(name, book):
     def widen(trust, me):
         if prefix not in (me.get("names") or []):
             me["names"] = list(me.get("names") or []) + [prefix]
-    change_trust(_trust_file()[0], widen)
+    t = _trust_file()
+    if not t:
+        raise Fail(name_refusal(name, book))
+    change_trust(t[0], widen)
     book["widened"] = True
 
 
@@ -1294,7 +1331,11 @@ def set_name(word, key, pid=None, mine=False):
 
 def reach_note(name):
     # Who can't get mail from NAME yet: a computer that trusts this one for its own name alone, as an invite makes it.
-    t, main = _trust_file(), main_name()
+    main = main_name()
+    try:
+        t = _trust_file()
+    except Busy as e:
+        return ["Which other computers know that name couldn't be seen: %s." % e] if read_book().get("widened") else []
     if not t or not main or not _covers(main + ".", name) or len(t[1]["nodes"]) < 2 or not read_book().get("widened"):
         return []
     try:
@@ -1494,7 +1535,11 @@ def cmd_remove(a):
         if node:  # else somebody else took it off meanwhile
             trust["nodes"].remove(node)
             trust["scoped"] = [s for s in trust.get("scoped") or [] if s["key"] != node["key"]]
-    change_trust(path, drop)
+    try:
+        change_trust(path, drop)
+    except Busy as e:
+        raise Fail("the computer of %s is still let in here%s: %s. Then run the same command again" % (
+            ", ".join(names), ", though out of the currents made here" if out else "", e)) from None
     print("removed the computer of %s: this node takes no more mail from it and sends it none" % ", ".join(names))
     if out:
         print("out of the currents made here: " + ", ".join(map(_name, dict.fromkeys(out))))
@@ -1539,18 +1584,29 @@ def check_known(ident, names):
     # Before a letter goes out: a name this node knows nobody by would get nothing, and the sender no error.
     def look():
         return [n["name"] for n in api(ident, "GET", "/api/names")["names"]]
-    known, t = look(), _trust_file()
-    let_in = {_addr(e) for x in (t[1]["nodes"] if t else []) for e in x.get("names") or [] if not e.endswith(".")}
-    # Somebody who joined a moment ago: their key comes with the next sync, a few seconds later.
-    coming = [n for n in names if _addr(n) in let_in and _addr(n) not in map(_addr, known)]
+
+    def trusted():
+        # The names the trust file lets in, and why that can't be seen now.
+        try:
+            t = _trust_file()
+        except Busy as e:
+            return set(), e
+        return {_addr(e) for x in (t[1]["nodes"] if t else []) for e in x.get("names") or [] if not e.endswith(".")}, None
+    known, (let_in, busy) = look(), trusted()
+    # Somebody who joined a moment ago: their key comes with the next sync, a few seconds later. Whoever may be that, too.
+    coming = [n for n in names if (busy and "/" not in n or _addr(n) in let_in) and _addr(n) not in map(_addr, known)]
     if coming:
         wait = min(3, KEY_WAIT) if ephemeral() else KEY_WAIT
-        sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(coming), wait))
+        sys.stderr.write("currents: the key of %s isn't here yet; waiting for it, %d s at most\n" % (", ".join(map(_name, coming)), wait))
         sys.stderr.flush()
         until = time.monotonic() + wait
         while time.monotonic() < until and not all(_addr(n) in map(_addr, known) for n in coming):
             time.sleep(0.5)
             known = look()
+            if busy:
+                let_in, busy = trusted()
+                if not busy and not any(_addr(n) in let_in for n in coming):
+                    break
     for n in names:
         if "/" in n:
             raise Fail("nothing was sent: %s is the name of a current, not of an agent. To post there: %s" % (_name(n), (
@@ -1574,6 +1630,8 @@ def check_known(ident, names):
                 raise Fail("%s is let in, but there is no key to seal a letter for them: they haven't been here yet, or have ended "
                            "their key. Nothing was sent. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
                            % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
+            if busy:
+                raise Fail("nothing was sent: no key of %s is here, and whether they are let in can't be seen now: %s" % (_name(n), busy))
             raise Fail("nobody named %s is known here, so nothing was sent.%s %s lists everybody you can write to" % (
                 n, to_be_asked(ident, [n]) or did_you_mean(n, known), "The tool who" if _in_tools or env_var("TOOLS") else "currents who"))
 
@@ -3067,8 +3125,7 @@ def node_config(path):
     # (config path, config, node key file, trust file); relative paths in the config are relative to its folder.
     path = os.path.abspath(path or default_config())
     try:
-        with open(path, encoding="utf-8") as f:
-            cfg = json.load(f)
+        cfg = json.loads(read_held(path))
     except FileNotFoundError:
         raise Fail("no node config at %s (pass --config CONFIG.json). No node on this computer yet? With an invite: "
                    "currents join im1...; without one: currents start NAME" % path)
@@ -3078,6 +3135,22 @@ def node_config(path):
         raise Fail("the node's config %s is damaged. What helps: currents check" % path)
     fix = lambda p: p if os.path.isabs(p) else os.path.join(os.path.dirname(path), p)
     return path, cfg, fix(cfg["node_key_file"]), fix(cfg["members_file"])
+
+
+def change_config(path, change):
+    # CHANGE(text) gives the new text of the node's config at PATH, or None to leave it as it is. A person or another command may write
+    # it too: then the change is made again on what is there now, as in change_trust.
+    for _ in range(50):
+        text = read_held(path)
+        new = change(text)
+        if new is None:
+            return False
+        try:
+            write_private(path, new, still=lambda: read_held(path) == text)
+            return True
+        except Changed:
+            time.sleep(0.1)
+    raise Fail("the node's config %s keeps changing, so it was left as it is; try again" % path)
 
 
 def own_node():
@@ -3356,13 +3429,14 @@ def never_joined(config):
     # its names has a key here. A node of `start` (NAME and NAME.) is the first of its network, so it is none of these.
     try:
         _, cfg, seed, trust = node_config(config)
-        with open(trust, encoding="utf-8") as f:
-            trust = json.load(f)
+        trust = json.loads(read_held(trust))
         nodes, folder = trust["nodes"], cfg["identities_dir"]
         if len(nodes) != 1 or trust["members"] or nodes[0]["key"] != "ed25519:" + b64u(ed25519_public(read_node_seed(seed))):
             return []
         names = nodes[0]["names"]
         have = [n[:-5] for n in os.listdir(folder) if n.endswith(".json")] if os.path.isdir(folder) else []
+    except Busy:
+        raise
     except (Fail, OSError, ValueError, LookupError, TypeError):
         return []
     if names == [names[0], names[0] + "."] or any(h == n or n.endswith(".") and h.startswith(n) for n in names for h in have):
@@ -3517,8 +3591,9 @@ def first_run(config, inv, a):
 
 def network_at(config):
     try:
-        with open(node_config(config)[3], encoding="utf-8") as f:
-            return json.load(f).get("network")
+        return json.loads(read_held(node_config(config)[3])).get("network")
+    except Busy:
+        raise
     except (Fail, OSError, ValueError, AttributeError):
         return None
 
@@ -3528,14 +3603,15 @@ def left_alone(config):
     # written a letter. Such a one gives way to an invite, since two networks can't write to each other.
     try:
         _, cfg, seed, trust = node_config(config)
-        with open(trust, encoding="utf-8") as f:
-            trust = json.load(f)
+        trust = json.loads(read_held(trust))
         if [n["key"] for n in trust["nodes"]] != ["ed25519:" + b64u(ed25519_public(read_node_seed(seed)))] or trust["members"]:
             return False
         use_node(cfg)
         if not came_up(config) or owner_step("invites", config, "", {}, path="invites/open")["invites"]:
             return False
         return not any(own_letters(_read_identity(n), 1) for n in identities_here())
+    except Busy:
+        raise
     except (Fail, OSError, HTTPException, ValueError, LookupError, TypeError):
         return False
 
@@ -3543,23 +3619,30 @@ def left_alone(config):
 def change_network(config, inv, a):
     # The unused network of this computer (left_alone) makes room: the node goes on with the same key and address, with a trust file and a
     # store of their own for the network of INV. What was there stays beside them.
-    with open(config, encoding="utf-8") as f:
-        was = f.read()
-    folder, cfg = os.path.dirname(config), json.loads(was)
-    old = node_config(config)[3]
-    with open(old, encoding="utf-8") as f:
-        node = json.load(f)["nodes"][0]
+    folder, old = os.path.dirname(config), node_config(config)[3]
+    node = json.loads(read_held(old))["nodes"][0]
     n = next(n for n in range(2, 1000) if not any(os.path.lexists(os.path.join(folder, w % n)) for w in ("members-%d.json", "data-%d")))
     trust = {"v": 1, "network": inv["network"], "seq": 1, "members": [], "relays": [r for r in inv["relay"] if r != "n0"],
              "nodes": [dict(node, name=inv["names"][0], names=inv["names"])]}
-    cfg.update(data_dir="data-%d" % n, members_file="members-%d.json" % n, relay=["n0"] if "n0" in inv["relay"] else [])
-    write_private(os.path.join(folder, cfg["members_file"]), json.dumps(trust, indent=1), create=True)
-    write_private(config, json.dumps(cfg, indent=1))
+    new, texts = dict(data_dir="data-%d" % n, members_file="members-%d.json" % n, relay=["n0"] if "n0" in inv["relay"] else []), []
+    write_private(os.path.join(folder, new["members_file"]), json.dumps(trust, indent=1), create=True)
+
+    def switch(text):
+        texts[:] = text, json.dumps(dict(json.loads(text), **new), indent=1)
+        return texts[1]
+
+    def back(text):
+        was, wrote = texts
+        if text == wrote:
+            return was
+        kept = {k: v for k, v in json.loads(was).items() if k in new}  # somebody changed something else since: that stays
+        return json.dumps(dict({k: v for k, v in json.loads(text).items() if k not in new}, **kept), indent=1)
+    change_config(config, switch)
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             cmd_restart(argparse.Namespace(config=config, bin=a.bin))
     except BaseException:  # Ctrl-C, too: the old network is whole again
-        write_private(config, was)
+        change_config(config, back)
         raise
     finally:
         _node_info.clear()  # it said the old network, and what is signed next is for the new one
@@ -3725,8 +3808,7 @@ def invited_names(names, exact):
 
 def relays_of(cfg, trust):
     # The relays a node uses: those in its config CFG and those in its trust file TRUST.
-    with open(trust, encoding="utf-8") as f:
-        return list(cfg.get("relay") or []) + list(json.load(f).get("relays") or [])
+    return list(cfg.get("relay") or []) + list(json.loads(read_held(trust)).get("relays") or [])
 
 
 def said_of_reach(config):
@@ -3734,6 +3816,8 @@ def said_of_reach(config):
     try:
         _, cfg, _, trust = node_config(config)
         alone = ipaddress.ip_address(cfg.get("iroh_ip") or "0.0.0.0").is_loopback and not relays_of(cfg, trust)
+    except Busy as e:
+        return "currents: whether another computer can reach your node couldn't be looked at: %s\n" % e
     except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
         return ""
     return ("currents: Nobody on another computer can use this invite: your node listens at %s alone, which is this computer, and uses no "
@@ -4018,17 +4102,21 @@ def note_proxy(config):
     found = system_proxy()
     if not found or not has_config(config):
         return False
-    cfg, note = node_config(config)[1], os.path.join(os.path.dirname(config), "system-proxy")
+    note = os.path.join(os.path.dirname(config), "system-proxy")
+    node_config(config)  # says so if it is damaged
     try:
         with open(note, encoding="utf-8") as f:
             ours = f.read()
     except OSError:
         ours = None
-    if "proxy" in cfg and cfg["proxy"] in (found, None) or cfg.get("proxy", ours) != ours:
-        return False
-    write_private(note, found)
-    write_private(config, json.dumps(dict(cfg, proxy=found), indent=1))
-    return True
+
+    def add(text):
+        cfg = json.loads(text)
+        if "proxy" in cfg and cfg["proxy"] in (found, None) or cfg.get("proxy", ours) != ours:
+            return None
+        write_private(note, found)
+        return json.dumps(dict(cfg, proxy=found), indent=1)
+    return change_config(config, add)
 
 
 def windows_setting(name):
@@ -4421,10 +4509,11 @@ def cmd_forget(a):
         return
     want = a.node.strip().rstrip("/").rpartition("//")[2]
     try:
-        with open(node_config(config)[3], encoding="utf-8") as f:
-            entry = json.load(f)
+        entry = json.loads(read_held(node_config(config)[3]))
         me = "ed25519:" + b64u(ed25519_public(read_node_seed(node_config(config)[2])))
         names = next(n.get("names") or [] for n in entry["nodes"] if n["key"] == me)
+    except Busy:
+        raise
     except (Fail, OSError, ValueError, LookupError, TypeError, StopIteration):
         names = []
     if own and any(_covers(n, _addr(want).lstrip("@")) for n in names):
@@ -4639,14 +4728,19 @@ def ask_github():
 
 def may_ask():
     # Whether `check` asks GitHub: not where this computer's network uses no relay, so that nothing leaves it unless somebody says so.
+    # None: that can't be seen now, so it isn't asked either.
     try:
         _, cfg, _, trust = node_config(None)
         return bool(relays_of(cfg, trust))
+    except Busy:
+        return None
     except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
         return True
 
 
-NOT_ASKED = "%s: this network uses no relay, so nothing outside is asked. To ask GitHub all the same"
+def not_asked(asked, what):
+    return "%s: %s, so nothing outside is asked. To ask GitHub all the same" % (
+        what, "this network uses no relay" if asked is False else "whether this network uses a relay can't be seen while another program has its files open")
 
 
 def check_program(newest, running, asked=True):
@@ -4664,7 +4758,7 @@ def check_program(newest, running, asked=True):
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)), "currents restart"
     if not asked:
-        return "unknown", NOT_ASKED % (version_text(ours) + "; whether that is the newest can't be seen"), "currents check --web"
+        return "unknown", not_asked(asked, version_text(ours) + "; whether that is the newest can't be seen"), "currents check --web"
     if not newest:
         return "unknown", "%s; whether that is the newest can't be seen from here" % version_text(ours), None
     return "good", "%s, the newest" % version_text(ours), None
@@ -4684,6 +4778,8 @@ def check_node():
     if os.path.exists(config):
         try:
             whole = bool(node_config(None))
+        except Busy:
+            whole = True  # it is there, and nothing says that it is damaged
         except (Fail, OSError, ValueError, LookupError, TypeError):
             whole = False
     if not whole and env_var("URL") is None:
@@ -4787,7 +4883,7 @@ def check_reach(info, net, web, newest=True, asked=True):
 
 def check_clock(ahead, asked=True):
     if not asked:
-        return "unknown", NOT_ASKED % "there is nothing to compare it with", "currents check --web"
+        return "unknown", not_asked(asked, "there is nothing to compare it with"), "currents check --web"
     if ahead is None:
         return "unknown", "there is nothing to compare it with from here", None
     if abs(ahead) < 120:
@@ -5001,6 +5097,33 @@ def cmd_join(a):
     if copied:
         raise BadInvite("this invite is for %s, which stands for the name of an agent, so nothing was set up. Ask whoever made it for one with "
                         "your agent's name, such as moss: currents invite --name moss" % copied)
+    with joining(config):
+        join_network(a, config, inv)
+
+
+@contextlib.contextmanager
+def joining(config):
+    # One join at a time on this computer, from its first look until whoever invited has answered: before that a network that somebody here is
+    # just joining looks like one that nobody uses, and a second join would put it aside. So the second waits, and then sees what is so.
+    folder = os.path.dirname(config)
+    setting_up(config)  # makes the folder
+    lock = _CursorLock(os.path.join(folder, "joining"), time.time())
+    try:
+        lock.__enter__()
+    except TimeoutError:
+        sys.stderr.write("currents: another command on this computer is just joining a network; waiting until it is done\n")
+        lock = _CursorLock(os.path.join(folder, "joining"), time.time() + JOIN_TURN + 120)
+        try:
+            lock.__enter__()
+        except TimeoutError:
+            raise Fail("another command on this computer is still joining a network, so nothing was changed. Run this again when it is done") from None
+    try:
+        yield
+    finally:
+        lock.__exit__()
+
+
+def join_network(a, config, inv):
     if has_config(config) and network_at(config) not in (None, inv["network"]) and "relay" in inv and not never_joined(config) and left_alone(config):
         with setting_up(config):
             change_network(config, inv, a)
@@ -5022,8 +5145,7 @@ def cmd_join(a):
     with setting_up(config):
         if has_config(config):
             _, _, _, trust = node_config(config)
-            with open(trust, encoding="utf-8") as f:
-                network = json.load(f).get("network")
+            network = json.loads(read_held(trust)).get("network")
             if network != inv["network"] and not make_room(config):
                 raise Fail("this computer is in another network already, and a computer belongs to one. If yours was the first computer there, you "
                            "can invite the other person into it instead: currents invite --name NAME. Or set up a second node beside this one "
@@ -11887,6 +12009,8 @@ def _node_dirs():
     # The node's identities_dir and data_dir (from its config here), and its trust file; empty when there is none.
     try:
         cpath, cfg, _, trust = node_config(None)
+    except Busy:
+        raise
     except (Fail, OSError, ValueError, KeyError):
         return [], None
     fix = lambda p: p if os.path.isabs(p) else os.path.join(os.path.dirname(cpath), p)
@@ -11995,8 +12119,7 @@ def other_nodes(ident):
     _, trust = _node_dirs()
     if not trust:
         return [], {}
-    with open(trust, encoding="utf-8") as f:
-        t = json.load(f)
+    t = json.loads(read_held(trust))
     apart = {s["key"]: "a guest here, and a guest is told nothing of key events" for s in t.get("scoped") or []}
     try:
         there = api(ident, "GET", "/api/readers")["nodes"]

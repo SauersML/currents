@@ -382,7 +382,7 @@ pub struct Node {
     pub(crate) unmeant: Mutex<crate::late::Unmeant>,
     /// Row of the key grant that failed last in `retake_grants`.
     grant_failed: std::sync::atomic::AtomicI64,
-    /// Who was trusted (`trust`) when `retake_waiting` last looked, and the last grant it looked at; None before the first time.
+    /// Who was trusted (`trust`) when the look of `retake_waiting` began, and the last grant it looked at; None before the first time.
     grants_waiting: Mutex<Option<(u64, i64)>>,
     /// Whom the guests' nodes may write to here (`guest`).
     pub(crate) guests: Mutex<crate::guest::Guests>,

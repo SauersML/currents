@@ -6672,6 +6672,11 @@ def notify_hook_command(name, start=True):
     url, folder = MAIL if MAIL != "http://127.0.0.1:8787" else None, DIR if env_var("DIR") else None
     me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
     parts = [shell_word(sys.executable)] + (['-c "%s"' % START] if start else []) + [shell_argument(me)]
+    if os.name == "nt" and start and parts[0][0] in "'\"":
+        # No name without quotes: from its own folder, then. By way of the home folder, so that where it is gone nothing of the folder
+        # the session is in gets started. Not for a line that is typed, whose shell would stay there.
+        there, program = os.path.split(os.path.abspath(sys.executable))
+        parts[0] = "cd ~ ; cd %s ; ./%s" % (shell_argument(there.replace("\\", "/")), program)
     if os.name == "nt":
         parts += ["--url", shell_argument(url)] if url else []
         parts += ["--dir", shell_argument(os.path.abspath(folder).replace("\\", "/"))] if folder else []

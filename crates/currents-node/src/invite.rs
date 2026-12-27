@@ -1194,6 +1194,12 @@ impl Tries {
         (open.is_some_and(|nonce| self.allow(&format!("invite:{}", b64u(nonce)), 10)) || self.allow("join:all", 30)) && self.allow(peer, 5)
     }
 
+    /// The last try of PEER with the invite OPEN counts for nothing, neither for PEER nor for the invite.
+    fn put_off_join(&mut self, peer: &str, open: &[u8; 16]) {
+        self.put_off(peer);
+        self.put_off(&format!("invite:{}", b64u(open)));
+    }
+
     /// The last try of KEY counts for nothing: it was put off by this node itself.
     fn put_off(&mut self, key: &str) {
         let kind = key.split_once(':').map_or("", |(kind, _)| kind);
@@ -1234,7 +1240,7 @@ pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
         match std::str::from_utf8(req).map_err(|_| ApiError::new(400, "not text")).and_then(|r| admit(node, r, Some(&peer))) {
             Ok(v) => v,
             Err(e) if e.status == 503 && e.retry_after.is_some() => {
-                if open { TRIES.lock().unwrap().put_off(&peer); }
+                if let Some(nonce) = &open { TRIES.lock().unwrap().put_off_join(&peer, nonce); }
                 return Vec::new();
             }
             Err(e) => {
@@ -1807,6 +1813,18 @@ pub(crate) mod tests {
         assert!(!tries.join(&key(300), None) && tries.join(&key(301), Some(&[2; 16])));
     }
 
+    /// While the trust file is busy, whoever asks again and again uses up neither the tries of the invite nor those of the strangers.
+    #[test]
+    fn a_try_that_is_put_off_counts_for_nobody() {
+        let mut tries = Tries(Default::default());
+        let key = |i: usize| fmt_key(&std::array::from_fn(|b| (i >> (8 * (b % 4))) as u8));
+        for i in 0..60 {
+            assert!(tries.join(&key(i % 3), Some(&[1; 16])), "{i}");
+            tries.put_off_join(&key(i % 3), &[1; 16]);
+        }
+        assert_eq!((10..60).filter(|i| tries.join(&key(*i), Some(&[1; 16]))).count(), 40);
+    }
+
     /// However the keys look, few kinds of them are kept, and each key still counts.
     #[test]
     fn counting_tries_keeps_few_kinds_of_keys() {
@@ -2096,11 +2114,11 @@ pub(crate) mod tests {
     fn a_try_that_was_put_off_does_not_count() {
         let mut t = Tries(std::collections::BTreeMap::new());
         for _ in 0..20 {
-            assert!(t.join("ed25519:put-off", true));
-            t.put_off("ed25519:put-off");
+            assert!(t.join("ed25519:put-off", Some(&[1; 16])));
+            t.put_off_join("ed25519:put-off", &[1; 16]);
         }
-        for _ in 0..5 { assert!(t.join("ed25519:put-off", true)); }
-        assert!(!t.join("ed25519:put-off", true));
+        for _ in 0..5 { assert!(t.join("ed25519:put-off", Some(&[1; 16]))); }
+        assert!(!t.join("ed25519:put-off", Some(&[1; 16])));
     }
 
     /// The client wrote the trust file between the node's reading and its writing: the friend it had let in was gone.

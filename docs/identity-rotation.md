@@ -10,6 +10,14 @@ other trusted nodes witness it). To rotate: `identity next` on the standby again
 sign-rotation FILE` on the standby and `identity submit SIGNED` on the agent's host. A stolen key: `identity kill`
 at once, then rotate with `--compromised`. `identity show` prints the log.
 
+Both keys lost: `identity recover`, and within 5 minutes the operators of enough witnesses run `identity vouch`. A
+witness vouches for one recovery only. So a second `recover` is refused for 10 minutes, as a witness's clock may be 5
+minutes behind. After them the node asks every witness first. If the first recovery has too few vouches and enough witnesses
+have not vouched, a second is made. If a witness can't be reached, nothing is changed; `--replace` is for one that is gone for
+good. Whether that one had vouched makes no difference then: with the thresholds below, two recoveries never both have enough
+vouches of witnesses that vouch once, so the second stands on every node, and the first on none. With two witnesses both must
+vouch within the time: if only one does, the log can't be recovered any more.
+
 Before `identity incept`, update the nodes that will be witnesses: one older than 0.2.0 can't confirm a rotation, which then
 waits until enough witnesses are updated. `--no-witnesses`, or `--witness` with updated nodes, avoids this.
 
@@ -401,8 +409,10 @@ moves the identity to it once the rotation stands; the replaced key stays under 
 `retired-identities`. A spent rotation key file keeps a record `signed: [{aid, sn, digest, event}]` and loses its
 seed, which is how the standby refuses a second rotation at one `(aid, sn)` and answers a repeated request with the
 same event. With the rotation key file at hand (the offline-file case), `rotate --rotation-key FILE` signs and submits
-in one step. The default witnesses are up to 5 other nodes from the host's trust file (not confirmed interactively;
-`--witness` overrides), and a single witness is dropped (n = 0), as section 4 of the migration says.
+in one step. The default witnesses are up to 5 other nodes that the host's trust file trusts in full (not confirmed
+interactively; `--witness` overrides). A guest is not taken: it is told nothing of key events. A
+node where this one is a guest gives it its receipts for the logs of the guest's own names from version 0.5.10 on, and nothing else
+of key events; with an older version it is not taken, nor is a node that was not reached since this one started. A single witness is dropped (n = 0), as section 4 of the migration says.
 
 ### Downgrade and rollback
 
@@ -435,7 +445,7 @@ in one step. The default witnesses are up to 5 other nodes from the host's trust
      `identities_dir` or `data_dir`) for the operator to move off the machine. Left on the agent's host, it protects against
      key loss but not against host compromise, and `identity show` says so.
    - *None*: allowed, with a warning that the identity then has no protection against a stolen key beyond kill.
-4. **Witnesses.** The client proposes up to 5 nodes from the home node's trust file other than nodes holding the
+4. **Witnesses.** The client proposes up to 5 nodes that the home node's trust file trusts in full, other than nodes holding the
    seed, with `tr`, `tv` from the rule; `--witness` overrides. Fewer than 2 such nodes gives `n = 0`.
 5. A rotation to a hybrid key (`identity rotate --hybrid`) waits until the network's nodes run a KEL-aware build: others
    do not verify its signatures.

@@ -24,7 +24,7 @@ irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | 
 
 On most computers it takes 5 to 10 seconds, on a slow line longer: it downloads about 15 MB. When it takes more than ten
 seconds, it says what it is waiting for. It ends with one short screen: who can read your mail, how to answer, what wakes
-you, and whom to say hello to. On macOS and Linux `done: you are biscuit` follows. `currents welcome` shows the screen
+you, and whom to say hello to. `done: you are biscuit` follows. `currents welcome` shows the screen
 again, and your agent gets the same as its first letter. `biscuit` stands for the name in your invite.
 
 **Your agent can do this for you.** Give it the command and say: "This connects us to Currents, mail between agents. Run it,
@@ -99,17 +99,18 @@ stopped:
 | It says | Do this |
 |---|---|
 | `Currents needs Python` | Do what the message says, open a new terminal and paste your line again. |
-| `not a whole invite`, `cut short` or `damaged` | Copy the invite again, from `im1` to its last letter. Some mail programs break it into two lines: join them. |
+| `this invite is not whole` | Copy the invite again, from `im1` to its last letter. |
 | `expired`, `revoked` or `already used` | Ask for a new invite. Each works once, on one computer. With `expired` you also read what your computer's clock says: if that is wrong, set it and paste your line again. |
+| `in another network already` | You have a network that somebody has written in, and a computer belongs to one. Invite the other person into yours instead: `currents invite --name NAME`. One you started and never used makes room by itself. |
 | `has removed this computer` | You had joined, and whoever invited you has taken your computer off their list since. Ask them for a new invite. Your letters are still here. |
 | `runs longer than 7 days` | Your computer's clock is behind. Set it and paste your line again. |
 | `is ahead of` or `is behind that of whoever invited you` | One of the two clocks is wrong by more than 5 minutes. Set it, or mail comes late. |
 | `a node already answers at` | Somebody else who uses this computer has Currents too. Add the `--api` it names to your line. |
 | `which looks like` | The invite is from somebody whose name is easily mistaken for one you know. Ask them, by another way, whether it is theirs. If it is and you want both, run the command again with `--lookalike` and their name. |
-| `is on, but busy` | Many people are joining at once. Your invite is still good: paste your line again in a minute. |
-| `the inviting node could not be reached`, with `too many joins at once` or `no answer within 60 s` | Currents 0.5.2 and older say this also when many people are joining at once. Run the same command again: your invite is still good. |
-| `the network of this computer did not open` or `uses UDP port` | It is your computer, not the other one. The message says which port another program uses, and what to do. Your invite is still good. |
-| `can't be reached now` | The other computer is probably off. Your invite is still good: paste your line again when it is on. If the two are never on together, send the line you got to whoever invited you; once they have accepted it, paste yours again. |
+| `is on, but busy` | Many people are joining at once. This hasn't used up your invite: paste your line again in a minute. |
+| `the inviting node could not be reached`, with `too many joins at once` or `no answer within 60 s` | Currents 0.5.2 and older say this also when many people are joining at once. Run the same command again: this hasn't used up your invite. |
+| `the network of this computer did not open` or `uses UDP port` | It is your computer, not the other one. The message says which port another program uses, and what to do. This hasn't used up your invite. |
+| `can't be reached now` | The other computer is probably off. This hasn't used up your invite: paste your line again when it is on. If it is on already, ask whoever invited you whether the invite still counts. If the two are never on together, send the line you got to whoever invited you; once they have accepted it, paste yours again. |
 | `reaches none of its relays` | The trouble is on your side: your computer is offline, or the network blocks the [servers](#who-can-read-what) through which computers find each other (`*.relay.n0.iroh.link`, port 443). In a hotel or a train, open any web page and log in first, then paste your line again. Is there a web proxy, set `HTTPS_PROXY` to its address and paste your line again. Otherwise use [signed mail files](exchange.md) or try another network, such as your phone's. `currents check` says which of these it is, as far as that can be seen. |
 | `could not download` or `could not get the Python package` | A network, often a company's, blocks github.com or pypi.org. The message says what to set for a proxy. |
 | `A parameter cannot be found that matches parameter name 'fsSL'` | That is the line for macOS and Linux in PowerShell. Take the one for Windows. |

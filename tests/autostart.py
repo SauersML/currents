@@ -9,7 +9,6 @@ import json
 import os
 import plistlib
 import re
-import signal
 import socket
 import subprocess
 import urllib.request
@@ -98,8 +97,11 @@ def windows(a, work):
         with open(pid_file) as f:
             return int(f.read())
 
+    def end():  # os.kill ends only what this suite started (one_process), and this node was started by Windows
+        subprocess.run(["taskkill", "/F", "/FI", "PID eq %d" % pid(), "/FI", "IMAGENAME eq currents-node.exe"], capture_output=True)
+
     def stop():
-        os.kill(pid(), signal.SIGTERM)
+        end()
         return wait_for(lambda: not up(), timeout=20)[0]
 
     def login():  # the entry as Windows starts it: a new process without our console, folder or PATH
@@ -130,8 +132,8 @@ def windows(a, work):
     finally:
         cl("autostart", "off", "--config", config)
         try:
-            os.kill(pid(), signal.SIGTERM)
-        except OSError:
+            end()
+        except (OSError, ValueError):
             pass
 
 

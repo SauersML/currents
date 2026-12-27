@@ -833,7 +833,9 @@ impl Conn {
                         currents_core::short_id(&m.env_id), m.recipient, m.thread, m.ts
                     ));
                 }
-                let reach = if p.reaches.is_empty() {
+                let reach = if let Some(ts) = p.waits_until().filter(|_| !p.reaches.is_empty()) {
+                    format!("it waits here until {ts} and only then goes to {}", crate::node::shown_names(&p.reaches.join(",")))
+                } else if p.reaches.is_empty() {
                     "no one who has used the mailbox matches that address yet".to_string()
                 } else if p.reaches.len() > 12 {
                     format!("stored here for {} and {} more, copied to their nodes as they sync", p.reaches[..12].join(", "), p.reaches.len() - 12)
@@ -953,7 +955,8 @@ impl Conn {
                                       currents_core::short_id(&p.row.env_id), current, p.row.ts));
                 }
                 let all = if p.row.mode == "members" { " Every trusted agent and node can read it." } else { "" };
-                Ok(format!("Posted {} in current {}.{all}{}", currents_core::short_id(&p.row.env_id), current, sealed_note(&p)))
+                let waits = p.waits_until().map(|ts| format!(" It waits here until {ts} and only then goes out.")).unwrap_or_default();
+                Ok(format!("Posted {} in current {}.{all}{waits}{}", currents_core::short_id(&p.row.env_id), current, sealed_note(&p)))
             }
             "get" => {
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
@@ -1433,7 +1436,7 @@ pub fn readers_text(r: &Value) -> String {
             if !title.is_empty() { out.push(title.trim_end().into()) }
         }
     }
-    out.push(format!("Open currents and threads you are in: {} (every trusted node and agent can read them)", r["open_rooms"]));
+    out.push(format!("Open currents and threads you are in: {} (besides their members, every agent on this computer and on those it trusts in full can read them)", r["open_rooms"]));
     out.push(if r["receipts"]["send"] == true { "Read receipts: on".into() }
              else if r["receipts"]["node_sends"] == false { "Read receipts: off (this node sends none for anyone)".into() }
              else { "Read receipts: off".into() });
@@ -1657,6 +1660,31 @@ mod tests {
     /// The answer of a tool that has it at once.
     fn called(c: &Conn, name: &str, args: &Value) -> Result<String, ApiError> {
         match c.call_tool(name, args) { live::tools::Call::Now(r) => r, live::tools::Call::Later(_) => panic!("{name} takes its time") }
+    }
+
+    /// A live tool that is given something it can't use says so. It said "Taken." of a text that never went.
+    #[tokio::test]
+    async fn live_tools_say_what_they_cannot_use() {
+        let (_node, _who, c) = registered_conn();
+        for (tool, args, why) in [
+            ("live_write", json!({ "id": "x" }), "live_write needs \"text\""),
+            ("live_write", json!({ "id": "x", "text": ["a"] }), "\"text\" must be a text"),
+            ("live_write", json!({ "id": "x", "text": "a", "end": "maybe" }), "\"end\" must be true or false"),
+            ("live_wake", json!({ "id": "x", "wake": "loud" }), "\"wake\" must be one of quiet, new"),
+            ("live_wake", json!({ "id": "x", "pace": -4 }), "\"pace\" must be a whole number"),
+            ("live_read", json!({ "id": "x", "before": "soon" }), "\"before\" must be a whole number"),
+            ("live_open", json!({ "name": "x" }), "live_open needs \"agent\""),
+            ("live_open", json!({ "name": "x", "agent": "bob", "way": "in" }), "\"way\" must be one of send, receive, both"),
+            ("live_close", json!({}), "live_close needs \"id\""),
+        ] {
+            let said = match c.call_tool(tool, &args) { live::tools::Call::Now(r) => r.unwrap_err().message, live::tools::Call::Later(_) => "it began".into() };
+            assert!(said.contains(why), "{tool} {args}: {said}");
+        }
+        // What can only mean one thing is taken as that.
+        for args in [json!({ "id": "x", "text": 5 }), json!({ "id": "x", "text": "a", "end": "true" }), json!({ "id": "x", "end": true }), json!({ "id": "@x", "text": "a", "soon": null })] {
+            let said = called(&c, "live_write", &args).unwrap_err().message;
+            assert!(said.contains("no live connection a.alice/x"), "{args}: {said}");
+        }
     }
 
     fn sent(c: &mut Conn) -> Vec<Value> {

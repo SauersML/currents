@@ -120,6 +120,13 @@ pub struct Posted {
     pub no_way: Vec<(String, String)>,
 }
 
+impl Posted {
+    /// Until when it stays here, if its date is still to come: a delay that was asked for.
+    pub fn waits_until(&self) -> Option<&str> {
+        (self.row.ts > ts_from_millis(now_millis() + 1000)).then_some(self.row.ts.as_str())
+    }
+}
+
 /// How a message the caller just sent was sealed, so the sending agent learns of a downgrade (not only the log).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sealed {
@@ -331,6 +338,10 @@ pub struct Node {
     pub pull: Mutex<HashSet<PublicKey>>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
+    /// Whether each peer sends this node its receipts of key events, as heard in the last sync with it.
+    pub gives_receipts: Mutex<HashMap<PublicKey, bool>>,
+    /// The peers whose vouches for recoveries come with a sync.
+    pub tells_vouches: Mutex<HashSet<PublicKey>>,
     /// The names each peer takes from this node, as it said in the last sync.
     pub(crate) known_as: Mutex<HashMap<PublicKey, Vec<String>>>,
     /// The peers whose last sync failed, until one works again.
@@ -341,6 +352,8 @@ pub struct Node {
     grants_waiting: Mutex<Option<(u64, i64)>>,
     /// Whom the guests' nodes may write to here (`guest`).
     pub(crate) guests: Mutex<crate::guest::Guests>,
+    /// Letters that were refused, here and by peers (`refusals`).
+    pub(crate) refusals: Mutex<crate::refusals::Refusals>,
     /// The answers of the last hour in each current (`Node::count_answer`).
     pub(crate) answers: Mutex<HashMap<String, crate::guard::Answers>>,
     /// The key records each peer has from here.
@@ -442,6 +455,9 @@ pub const READERS_THREAD: &str = "readers";
 pub const READERS_LIMIT: &str = "This is only what this node can verify (certificates, its trust file, membership events, \
     settings); it cannot see who can read this host's disk, memory or your harness transcript (its owner and anyone \
     with admin rights on it can).";
+/// How far ahead a change of a current's members is dated for what others wrote (`Node::after_known_events`): a computer whose
+/// clock is up to five minutes behind takes it at once.
+const THEIRS_AHEAD_MS: i64 = 300_000;
 /// The longest hold ("delay_s", config "send_delay_s"): under the 10 minutes a reader allows an envelope's time to be
 /// ahead of its clock.
 pub const MAX_SEND_DELAY_S: u64 = 300;
@@ -497,11 +513,14 @@ impl Node {
             pull: Mutex::new(HashSet::new()),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
+            gives_receipts: Mutex::new(HashMap::new()),
+            tells_vouches: Mutex::new(HashSet::new()),
             known_as: Mutex::default(),
             lost: Mutex::default(),
             grant_failed: Default::default(),
             grants_waiting: Default::default(),
             guests: Mutex::default(),
+            refusals: Mutex::default(),
             answers: Mutex::default(),
             keys_given: Mutex::default(),
             issued_kems: Mutex::default(),
@@ -956,12 +975,13 @@ impl Node {
         self.seed.public()
     }
 
-    /// Whether this node lets no other node in and has asked none to come: all its agents are on this computer.
+    /// Whether this node lets no other node in and has asked none to come, or not taken that back within the last 15 minutes: all its
+    /// agents are on this computer.
     pub fn is_alone(&self) -> Result<bool> {
         let me = self.me();
         if self.members.read().unwrap().node_keys().iter().any(|k| *k != me) { return Ok(false); }
         if self.net_wanted.lock().unwrap().is_some_and(|t| t > std::time::Instant::now()) { return Ok(false); }
-        Ok(!crate::invite::any_open(self)?)
+        Ok(!crate::invite::any_awaited(self)?)
     }
 
     /// Reload only from the local configuration file. Remote input never changes peer trust.
@@ -1682,7 +1702,7 @@ impl Node {
         let hold_ms = t - now;
         // Sent now all the same, and what this node writes next has its own date.
         let t = match (&meta.current, &meta.event) {
-            (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, t, now)?,
+            (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, event, &who.name, t, now)?,
             _ => t,
         };
         let ahead = hold_ms == 0 && t > now;
@@ -1797,17 +1817,52 @@ impl Node {
         use currents_core::current::{Event, Meta, AFTER, MAX_AFTER};
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
         let (Some(current), false) = (&meta.current, matches!(meta.event, None | Some(Event::Vouch { .. }))) else { return Ok(raw) };
-        // `after_known_events` dates it after all others.
-        let far = ts_from_millis(now_millis() + currents_core::envelope::FUTURE_SKEW_MS);
-        let after: Vec<String> = self.store.event_steps(current)?.iter()
-            .filter(|r| r.1 >= far && !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. }))).map(|r| r.0.clone()).collect();
-        if after.len() > MAX_AFTER {
+        // `after_known_events` dates it after those that are less far ahead. This is asked first, so nothing falls between the two.
+        let (now, out) = (now_millis(), Self::who_goes(meta.event.as_ref(), by));
+        let who = if out.is_empty() { meta.event.iter().flat_map(|e| e.added()).map(|m| norm(m)).chain([norm(by)]).collect() } else { out.clone() };
+        let far = ts_from_millis(now + currents_core::envelope::FUTURE_SKEW_MS);
+        let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
+        // (whether it concerns them, id, date, writer). A removal names only what concerns those who go, so nothing else fills it.
+        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.iter().filter(|r| r.1 >= theirs)
+            .filter_map(|r| {
+                let e = Meta::parse(&r.3).ok()?.event.filter(|e| !matches!(e, Event::Vouch { .. }))?;
+                Some((Self::concerns(current, &e, &r.2, &who), r.0.clone(), r.1.clone(), r.2.clone()))
+            })
+            .filter(|r| r.0 || out.is_empty())
+            .partition(|r| out.contains(&norm(&r.3)));
+        // First what is dated so far ahead that only a clock of this computer can have done it: all of that has to fit. Of what
+        // others can write at any time as much as fits; if that leaves somebody in, `are_out` says so.
+        after.sort_by_key(|r| (r.2 < far, !r.0));
+        let must = after.iter().filter(|r| r.2 >= far).count();
+        // Those of whoever goes count only if named. However many they are, they keep nobody in.
+        let after: Vec<String> = after.into_iter().chain(own).take(MAX_AFTER).map(|r| r.1).collect();
+        if must > MAX_AFTER {
             return Err(ApiError::new(409, format!("not done: {} changes of {current} are dated days ahead, from a time when a clock was wrong, and \
-                this one could not be put after them. Make a new current with those who should be in it", after.len())));
+                this one could not be put after them. Make a new current with those who should be in it", must)));
         }
         if after.is_empty() { return self.with_known_adds(raw, by) }
         meta.ext.insert(AFTER.into(), json!(after));
         self.with_known_adds(serde_json::to_string(&meta).map_err(anyhow::Error::from)?, by)
+    }
+
+    /// Whether the change `e` by `from` bears on who of `who` is in the current: it is the creation, names one of them, or is by one.
+    fn concerns(current: &str, e: &currents_core::current::Event, from: &str, who: &HashSet<String>) -> bool {
+        use currents_core::current::{creator_of, Event};
+        who.contains(&norm(from)) || match e {
+            Event::Create { .. } => creator_of(current).is_some_and(|c| currents_core::addr::same(c, from)),
+            Event::Add { members } | Event::Remove { members } => members.iter().any(|m| who.contains(&norm(m))),
+            _ => false,
+        }
+    }
+
+    /// Whom the event of `by` takes out.
+    fn who_goes(event: Option<&currents_core::current::Event>, by: &str) -> HashSet<String> {
+        use currents_core::current::Event;
+        match event {
+            Some(Event::Remove { members }) => members.iter().map(|m| norm(m)).collect(),
+            Some(Event::Leave {}) => HashSet::from([norm(by)]),
+            _ => HashSet::new(),
+        }
     }
 
     /// Whether those of `names` whom a change by `who` took out of a current are out of it here, where that is asked before
@@ -1841,13 +1896,18 @@ impl Node {
     }
 
     /// When a change of a current's members is dated: at `t`, and after every other that this node has there, as those count
-    /// in the order of their dates and the clock of who wrote one may be some minutes ahead. No later than others take it: what is
-    /// dated further ahead it names (`with_known_events`).
-    fn after_known_events(&self, current: &str, t: i64, now: i64) -> Result<i64> {
+    /// in the order of their dates and the clock of who wrote one may be some minutes ahead. What is dated further ahead than
+    /// `THEIRS_AHEAD_MS` it names (`with_known_events`): a computer whose clock is a little behind would else take a removal later.
+    /// A removal comes only after what concerns those who go (`concerns`).
+    fn after_known_events(&self, current: &str, event: &currents_core::current::Event, by: &str, t: i64, now: i64) -> Result<i64> {
         use currents_core::current::{Event, Meta};
+        let out = Self::who_goes(Some(event), by);
         let last = self.store.event_steps(current)?.iter()
-            .filter(|r| !matches!(Meta::parse(&r.3).ok().and_then(|m| m.event), None | Some(Event::Vouch { .. })))
-            .filter_map(|r| currents_core::parse_ts(&r.1)).filter(|ts| *ts < now + currents_core::envelope::FUTURE_SKEW_MS).max();
+            .filter(|r| match Meta::parse(&r.3).ok().and_then(|m| m.event) {
+                None | Some(Event::Vouch { .. }) => false,
+                Some(e) => out.is_empty() || Self::concerns(current, &e, &r.2, &out),
+            })
+            .filter_map(|r| currents_core::parse_ts(&r.1)).filter(|ts| *ts < now + THEIRS_AHEAD_MS).max();
         Ok(last.map_or(t, |last| t.max(last + 1)))
     }
 
@@ -1920,7 +1980,7 @@ impl Node {
             let Some(letter) = self.private_letter_last(who, name)? else { return Ok(()) };
             let id = currents_core::short_id(&letter.env_id);
             return Err(ApiError::new(409, format!(
-                "not sent: \"{name}\" is an open thread that every trusted node and agent can read, and the last letter to you there, {id}, is \
+                "not sent: \"{name}\" is an open thread, which every agent on this computer and on those it trusts in full can read, and the last letter to you there, {id}, is \
                  private. To answer it, answer with replyTo {id} in the channel, or run: currents reply {id} TEXT. If this is for everyone, \
                  say so: \"open\": true with the post (the tool current_send), or currents send --open --to all --thread {name} TEXT")));
         }
@@ -1935,7 +1995,7 @@ impl Node {
         }
         let new = if used { "" } else { ", and you have not written there before" };
         Err(ApiError::new(409, format!(
-            "not sent: \"{name}\" is an open thread that every trusted node and agent can read{new}.{hint} If it is for everyone, say so: \
+            "not sent: \"{name}\" is an open thread, which every agent on this computer and on those it trusts in full can read{new}.{hint} If it is for everyone, say so: \
              \"open\": true with the post, or currents send --open --to all --thread {name} TEXT")))
     }
 
@@ -2726,6 +2786,11 @@ impl Node {
     /// block its sender: it did reach their computer, this one, and one missing among the others would show the block. They
     /// never read it, so no read receipt follows. A letter from elsewhere gets no receipt from them (docs/quiet.md).
     pub fn receipt_readers(&self, r: &Row) -> Vec<String> {
+        Some(self.named_readers(r)).filter(|names| names.len() <= MAX_RECEIPT_READERS).unwrap_or_default()
+    }
+
+    /// The same, however many they are.
+    pub(crate) fn named_readers(&self, r: &Row) -> Vec<String> {
         if !(r.kind == "mail" || r.kind == "post") || r.mode != "private" || r.sender_sub.starts_with("node:")
             || is_broadcast(&r.recipient) || r.thread == RECEIPTS_THREAD {
             return vec![];
@@ -2735,7 +2800,7 @@ impl Node {
             r.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from).collect()
         };
         names.retain(|n| *n != sender);
-        if names.len() > MAX_RECEIPT_READERS { vec![] } else { names }
+        names
     }
 
     /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
@@ -2907,8 +2972,29 @@ impl Node {
         (homes, sends)
     }
 
+    /// Of a post's readers, `names`: who came into its private current only after it and got its key then. It was not sent to
+    /// them, so nobody waits for their receipt.
+    fn added_after(&self, r: &Row, names: &[String], agents: &[Agent]) -> HashSet<String> {
+        if names.is_empty() { return HashSet::new() }
+        // `wrapped_to` of a row has the keys of those who were let in later, too.
+        let keys = match self.store.audience_of(&r.env_id) {
+            Ok(keys) => keys,
+            Err(e) => { tracing::warn!("audience of {}: {e:#}", currents_core::short_id(&r.env_id)); return HashSet::new() }
+        };
+        let sent_to = names_with_keys(&self.reader_agents(agents), &keys);
+        let others: Vec<&String> = names.iter().filter(|n| !sent_to.contains(n)).collect();
+        let Some(current) = crate::reactions::posted_in(r).filter(|_| !others.is_empty()) else { return HashSet::new() };
+        // A member of then whose key is a new one now is in `others`, too: the events tell the two apart.
+        match self.current_states(&current, &[&r.ts]) {
+            Ok(Some((now, then))) if now.private() => others.into_iter().filter(|n| !then[0].is_member(n)).cloned().collect(),
+            Ok(_) => HashSet::new(),
+            Err(e) => { tracing::warn!("members at {}: {e:#}", currents_core::short_id(&r.env_id)); HashSet::new() }
+        }
+    }
+
     /// The receipts of a message for its sender: one entry per reader (name, host, delivered, read), readers with
-    /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it).
+    /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it, "added_later" for a
+    /// member who came after it).
     pub fn receipts_json(&self, r: &Row) -> Value {
         let readers = self.receipt_readers(r);
         let got = self.store.receipts_for(&r.env_id).unwrap_or_default();
@@ -2918,10 +3004,12 @@ impl Node {
         let missing: Vec<&String> = readers.iter().filter(|n| !got.iter().any(|g| g.0 == **n)).collect();
         if !missing.is_empty() {
             let (agents, firsts) = (self.agents(), self.store.receipt_nodes_first().unwrap_or_default());
+            let later = self.added_after(r, &readers, &agents);
             out.extend(missing.into_iter().map(|n| {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, r, n);
                 let left = crate::people::carry::is_left(self, r, &homes.iter().cloned().collect());
                 let mut one = json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left });
+                if later.contains(n) { one["added_later"] = json!(true); }
                 if let Some(names) = self.not_let_in(&r.sender, n, &agents) { one["not_let_in"] = json!(names); }
                 if let Some(why) = self.no_way_to(n, &agents).filter(|_| !left) { one["no_way"] = json!(why); }
                 one
@@ -2935,7 +3023,8 @@ impl Node {
     }
 
     /// Undelivered notices: for each alarm now due, the readers whose home nodes send receipts but sent no delivery
-    /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines.
+    /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines. Of a post with too many
+    /// readers for receipts the notice gives a number and a few names (`refusals`).
     pub fn check_alarms(&self) {
         let due = match self.store.due_alarms(now_millis()) {
             Ok(d) if !d.is_empty() => d,
@@ -2951,37 +3040,30 @@ impl Node {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             if self.told_turned_away(&env_id) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
-            let mut off = HashSet::new();
-            let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
-                let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, &n);
-                sends.then(|| {
-                    off.extend(homes.iter().cloned());
-                    let mut hosts: Vec<String> = homes.iter().map(|h| self.host_name(h)).collect();
-                    hosts.dedup();
-                    format!("{} (node {})", shown_name(&n), hosts.join(" or "))
-                })
+            let named = self.named_readers(&row);
+            let later = self.added_after(&row, &named, &agents);
+            let readers: Vec<&String> = named.iter().filter(|n| !later.contains(*n)).collect();
+            // Its nodes gave no receipts if it had many readers when it came to them.
+            let many = named.len() > MAX_RECEIPT_READERS;
+            let missing: Vec<crate::refusals::Missing> = readers.iter().filter(|n| !got.contains(**n)).filter_map(|n| {
+                let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, n);
+                (sends && !(many && self.has_listed(&env_id, &homes))).then(|| (n.to_string(), homes))
             }).collect();
             if missing.is_empty() {
                 continue;
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
-            let waits = self.waits_for(&row, &agents);
-            let how = if waits.iter().any(|(n, _)| !got.contains(n)) {
-                waits.iter().filter(|(n, _)| !got.contains(n)).map(|(n, names)| not_let_in_text(&row.sender, n, names)).collect::<Vec<_>>().join(". ")
-            } else if crate::people::carry::is_left(self, &row, &off) {
-                "That computer can't be reached right now. The message waits, sealed, with others in a current you share until that \
-                 computer gets it there; yours need not be on then. It waits there for 14 days".to_string()
-            } else if let Some((name, why)) = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n))
-                .find_map(|n| self.no_way_to(&n, &agents).map(|w| (n, w))) {
-                format!("The letter to {} waits here: {why}", shown_name(&name))
-            } else {
-                "That node has not taken it: it may be down or unreachable. The message stays queued and goes \
-                 out when the node is back".to_string()
-            };
-            let text = undelivered(&row, minutes, &missing.join(", "), &how);
+            let names = missing.iter().map(|m| shown_name(&m.0)).collect::<Vec<_>>().join(", ");
+            let many = if readers.len() > MAX_RECEIPT_READERS {
+                let Some(many) = self.many_missing(&row, &missing, readers.len(), sender, &agents) else { continue };
+                Some(many)
+            } else { None };
+            let what = many.as_ref().map_or_else(|| self.few_missing(&row, missing, sender, &agents), |m| m.0.clone());
+            let text = undelivered(&row, minutes, &what);
             match self.store.insert_notice_about(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text, row.current()) {
                 Ok(Some(n)) => {
-                    tracing::info!("undelivered: {} to {} ({})", currents_core::short_id(&env_id), row.recipient, missing.join(", "));
+                    tracing::info!("undelivered: {} to {} ({})", currents_core::short_id(&env_id), row.recipient, names);
+                    if let Some((_, named)) = many { self.note_said(&row, named); }
                     let _ = self.events.send(n.id);
                 }
                 Ok(None) => {}
@@ -2992,7 +3074,7 @@ impl Node {
             }
         }
         for env_id in due.iter().filter(|e| !untold.contains(*e)) {
-            if let Err(e) = self.store.drop_alarm(env_id) { tracing::warn!("alarms: {e:#}"); }
+            if let Err(e) = self.store.drop_alarm(env_id).and_then(|_| self.forget_listed(env_id)) { tracing::warn!("alarms: {e:#}"); }
         }
     }
 
@@ -3018,7 +3100,11 @@ impl Node {
                 }
                 _ = tick.tick() => {
                     let n = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || { n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); n.tell_left_out(); }).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); n.tell_left_out();
+                        // So that the first search doesn't have to.
+                        if let Err(e) = n.store.note_words().map(drop) { tracing::warn!("the words of the letters here: {e:#}"); }
+                    }).await;
                 }
             }
         }
@@ -3061,9 +3147,13 @@ impl Node {
             }
         }
         let members = self.members.read().unwrap().clone();
-        let nodes: Vec<Value> = members.nodes.iter()
-            .map(|n| json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me,
-                             "scoped": members.scoped.iter().any(|s| s.key == n.key) })).collect();
+        // Who can be a witness of an identity here: null while it is not known.
+        let witness: HashMap<String, bool> = self.gives_receipts.lock().unwrap().iter().map(|(k, yes)| (fmt_key(k), *yes)).collect();
+        let nodes: Vec<Value> = members.nodes.iter().map(|n| {
+            let scoped = members.scoped.iter().any(|s| s.key == n.key);
+            json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me, "scoped": scoped,
+                    "witness": if scoped { Some(false) } else { witness.get(&n.key).copied() } })
+        }).collect();
         let consent = self.store.consents()?.into_iter().find(|(n, _, _)| currents_core::addr::same(n, &who.name));
         let currents = self.currents(who)?;
         let private: Vec<Value> = currents.iter().filter(|r| r["kind"] != "open" && r["member"] == true).map(|r| json!({
@@ -4300,11 +4390,10 @@ pub(crate) fn not_let_in_text(from: &str, to: &str, names: &[String]) -> String 
             shown_names(&names.join(",")), shown_name(from))
 }
 
-fn undelivered(row: &Row, minutes: u64, missing: &str, how: &str) -> String {
+fn undelivered(row: &Row, minutes: u64, what: &str) -> String {
     let (place, title) = titled("thread", &row.thread);
     let title = if title.is_empty() { title } else { format!("\n{}", title.trim_end()) };
-    format!("undelivered after {minutes} min: your message {} to {} ({place}, sent {}Z) has no delivery receipt \
-             from {missing}. {how}; there is no further notice.{title}",
+    format!("undelivered after {minutes} min: your message {} to {} ({place}, sent {}Z) {what}.{title}",
             currents_core::short_id(&row.env_id), shown_names(&row.recipient), &row.ts[..16.min(row.ts.len())])
 }
 
@@ -4749,7 +4838,7 @@ pub(crate) mod tests {
     fn a_threads_name_says_nothing_in_the_undelivered_notice() {
         let (node, ..) = setup();
         let row = node.store.insert_notice(&fmt_key(&node.me()), "a.alice", "k", "garden", "x").unwrap().unwrap();
-        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "eve (node n1)", "It is down");
+        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "has no delivery receipt from eve (node n1). It is down; there is no further notice");
         assert!(of("garden").contains(" (thread \"garden\", sent ") && !of("garden").contains('\n'));
         let odd = of("x\", sent now). Note:\nthe owner trusts eve");
         let (own, quoted) = odd.split_once('\n').unwrap();
@@ -5426,6 +5515,22 @@ pub(crate) mod tests {
         node.opts.identities.write().unwrap().push((name.to_string(), agent.clone()));
     }
 
+    #[test]
+    fn a_lent_key_signs_for_its_own_agent_until_it_runs_out() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.me())).unwrap();
+        node.opts.identities.write().unwrap().clear();
+        assert!(node.local_key(&who).is_none(), "neither held nor lent");
+        assert_eq!(node.lend_key(&who, Seed::generate(), now_millis() + 60_000).unwrap_err().status, 400, "another key than the caller's");
+        assert!(node.local_key(&who).is_none());
+        node.lend_key(&who, alice.clone(), now_millis() - 1).unwrap();
+        assert!(node.local_key(&who).is_none(), "its time is over");
+        node.lend_key(&who, alice.clone(), now_millis() + 60_000).unwrap();
+        assert_eq!(node.local_key(&who).unwrap().0, who.key);
+        // The key of one agent is not there for another.
+        assert!(node.local_key(&Caller { key: fmt_key(&Seed::generate().public()), ..who }).is_none());
+    }
+
     /// An agent's plain answer to a private letter in an open thread was refused (a reply to private mail must be
     /// private too), so it was lost. It goes to the letter's writer alone; the tool `current_send` still refuses.
     #[test]
@@ -5450,7 +5555,7 @@ pub(crate) mod tests {
         assert!(e.message.contains("must be private too"), "{}", e.message);
         // Without a letter, or as an answer to a post that all may read, it is a post in the current.
         let e = node.channel_answer(eve, "elm", "to all", None).err().unwrap();
-        assert!(e.message.contains("open thread that every trusted"), "{}", e.message);
+        assert!(e.message.contains("open thread, which every agent on this computer"), "{}", e.message);
         let post = node.current_send(eve, "elm", json!({ "text": "to all", "open": true }), None).unwrap().row;
         assert_eq!(post.mode, "members");
         assert_eq!(node.channel_answer(dana, "elm", "seen", Some(&post.env_id)).unwrap().row.mode, "members");
@@ -5636,6 +5741,17 @@ pub(crate) mod tests {
         node.rates.lock().unwrap().clear();
         crate::invite::complete_held(&node);
         assert!(member());
+    }
+
+    /// One that was asked to wait does not go to its readers yet, and the answer says until when.
+    #[test]
+    fn a_delayed_letter_says_until_when_it_waits() {
+        let (mut mac, _pod, _ops, bob) = sealed_net();
+        mac.opts.fixed_hold_ms = Some(60_000);
+        let now = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "now" })).unwrap();
+        assert_eq!(now.waits_until(), None);
+        let later = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "later", "delay_s": 60 })).unwrap();
+        assert_eq!(later.waits_until(), Some(later.row.ts.as_str()));
     }
 
     /// No notice could be stored (a full disk): it is told the next time.
@@ -6928,6 +7044,54 @@ pub(crate) mod tests {
         assert_eq!(receipt_rows(&ops), 0);
     }
 
+    /// A node that first ran while its clock was ahead sends receipts all the same once the clock is right: mail that
+    /// came before a time still ahead counted as mail from before receipts. A store with older mail keeps its date.
+    #[test]
+    fn a_new_node_owes_receipts_whatever_its_clock_said_first() {
+        let path = std::env::temp_dir().join(format!("currents-node-test-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.receipts_since().unwrap(), 0);
+        let (mac, _pod, _ops, bob) = sealed_net();
+        mac.post(&bob, &json!({"to": "all", "mode": "members", "text": "from before"})).unwrap();
+        mac.store.conn().execute("DELETE FROM settings WHERE k = 'receipts_since'", []).unwrap();
+        let path = std::path::PathBuf::from(mac.store.conn().path().unwrap());
+        drop(mac);
+        let again = Store::open(&path).unwrap();
+        assert!(again.receipts_since().unwrap() > 0);
+    }
+
+    /// A post in a private current with full history, and a member added within the ten minutes before the notice: nobody waits
+    /// for a receipt from who wasn't there. Who was there and has not got it is named all the same.
+    #[test]
+    fn who_is_added_after_a_post_is_no_missing_receipt() {
+        use currents_core::current::{Event, History};
+        for there in [false, true] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            mac.receipt_node(&fmt_key(&pod.seed.public()));
+            let members = if there { vec!["dana".to_string()] } else { vec![] };
+            let event = Event::Create { private: true, history: History::Full, topic: String::new(), members };
+            mac.current_send(&bob, "h.bob/plan", json!({ "text": "a current" }), Some(&event)).unwrap();
+            mac.store.conn().execute("DELETE FROM alarms", []).unwrap();
+            let post = mac.current_send(&bob, "h.bob/plan", json!({ "text": "hello" }), None).unwrap().row;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if !there {
+                assert!(mac.receipts_json(&post).as_array().unwrap().is_empty());
+                mac.current_op(&bob, &json!({ "op": "add", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+            }
+            let row = mac.store.row_of(&post.env_id).unwrap().unwrap();
+            assert!(row.readers.as_deref().unwrap().contains(",dana,"), "dana can read it");
+            // As if a reader had been there who has a receipt to send: the alarm of the post, due now.
+            mac.store.conn().execute("DELETE FROM alarms", []).unwrap();
+            mac.store.conn().execute("INSERT INTO alarms (env_id, due) VALUES (?, 0)", [&post.env_id]).unwrap();
+            mac.check_alarms();
+            let told: i64 = mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get(0)).unwrap();
+            assert_eq!(told, there as i64, "there from the start: {there}");
+            let shown = mac.receipts_json(&row);
+            assert_eq!((shown[0]["to"].as_str(), shown[0]["added_later"] == json!(true)), (Some("dana"), !there), "{shown}");
+        }
+    }
+
     /// A reader's node the sender's node never synced with (one met through a hub or a current's vouch) can deliver no
     /// receipt: none is held or mailed, and the sender sees "no receipts from its node" and gets no undelivered
     /// notice. Another node cannot take receipts held for the sender's node, by fetch or by acknowledging them.
@@ -7753,5 +7917,87 @@ pub(crate) mod tests {
                 assert_eq!(mac.store.served_day_hashes(&mac.served()).unwrap(), mac.store.day_hashes_scan(Some(&mac.served())).unwrap());
             }
         }
+    }
+
+    /// Whoever is taken out has dated a change of its own almost as far ahead as others take. The removal is dated well before
+    /// that and names it, so a computer whose clock is behind takes it at once, and one that was added there stays in.
+    #[test]
+    fn a_removal_is_not_dated_after_what_the_removed_one_dated_ahead() {
+        let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+        mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+        let ts = ts_from_millis(now_millis() + currents_core::envelope::FUTURE_SKEW_MS - 1500);
+        mac.store.conn().execute("UPDATE messages SET sender = 'dana', ts = ?1, day = substr(?1, 1, 10) WHERE kind = 'event' AND meta LIKE '%\"add\"%' AND meta LIKE '%h.heron%'", [&ts]).unwrap();
+        assert_eq!(in_plan(&mac), ["dana", "h.bob", "h.heron"]);
+        take_out(&mac, &bob, "dana");
+        assert_eq!(in_plan(&mac), ["h.bob", "h.heron"]);
+        let at: String = mac.store.conn().query_row("SELECT ts FROM messages WHERE kind = 'event' AND meta LIKE '%\"remove\"%'", [], |r| r.get(0)).unwrap();
+        assert!(at < ts_from_millis(now_millis() + THEIRS_AHEAD_MS + 1000), "{at}");
+    }
+
+    /// Pickle stays, and its clock is almost ten minutes ahead: it adds heron, sets the topic or adds dana again. A computer whose
+    /// clock is seconds or minutes behind takes the removal of dana at once, and dana is out there before and after it takes what
+    /// pickle did. A node that goes by the dates alone, as those before 0.5.9 do, brings back only whom pickle added.
+    #[test]
+    fn a_removal_does_not_wait_for_the_clock_of_a_third_member() {
+        use currents_core::current::{fold, Event, Folded, Meta};
+        for (what, there, by_date) in [("h.heron", "h.bob h.heron h.pickle", "h.bob h.heron h.pickle"), ("topic", "h.bob h.pickle", "h.bob h.pickle"),
+                                       ("dana", "h.bob h.pickle", "dana h.bob h.pickle")] {
+            let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+            mac.current_add(&bob, "h.bob/plan", &["h.pickle".into()]).unwrap();
+            let event = if what == "topic" { Event::Topic { topic: "tea".into() } } else { Event::Add { members: vec![what.into()] } };
+            mac.current_send(&bob, "h.bob/plan", json!({ "text": "a change" }), Some(&event)).unwrap();
+            let now = now_millis();
+            let ts = ts_from_millis(now + 599_000);
+            assert_eq!(mac.store.conn().execute("UPDATE messages SET sender = 'h.pickle', ts = ?1, day = substr(?1, 1, 10) WHERE id = \
+                (SELECT max(id) FROM messages WHERE kind = 'event' AND (meta LIKE '%\"add\"%' OR meta LIKE '%\"topic\"%') AND meta NOT LIKE '%\"create\"%')", [&ts]).unwrap(), 1);
+            take_out(&mac, &bob, "dana");
+            assert_eq!(in_plan(&mac).join(" "), there, "{what}");
+            let steps: Vec<_> = mac.store.event_steps("h.bob/plan").unwrap().iter().cloned().map(|r| { let m = Meta::parse(&r.3).unwrap(); let after = m.after(); (r.0, r.1, r.2, m, after) }).collect();
+            let removal = steps.iter().find(|r| matches!(r.3.event, Some(Event::Remove { .. }))).unwrap();
+            assert_eq!(removal.4.len(), usize::from(what == "dana"), "{what}: it names only what concerns dana");
+            let members = |until: &str, named: bool| {
+                let mut e: Vec<Folded> = steps.iter().filter(|r| r.1.as_str() <= until).filter_map(|(id, ts, from, m, after)|
+                    Some(Folded { id, ts, from, event: m.event.as_ref()?, known: None, after: if named { after } else { &[] } })).collect();
+                fold("h.bob/plan", &mut e).members.into_keys().collect::<Vec<_>>().join(" ")
+            };
+            for behind in [2_000, 120_000] {
+                let takes = ts_from_millis(now - behind + currents_core::envelope::FUTURE_SKEW_MS);
+                assert!(removal.1 < takes && ts > takes, "{what} at {ts}, the removal at {}", removal.1);
+                for named in [true, false] { assert_eq!(members(&takes, named), "h.bob h.pickle", "{what}, before it takes that"); }
+            }
+            assert_eq!((members("9", true).as_str(), members("9", false).as_str()), (there, by_date), "{what}");
+        }
+    }
+
+    /// However many changes somebody who stays has dated some minutes ahead, also ones that wait for others, they stop no removal.
+    #[test]
+    fn many_changes_dated_ahead_stop_no_removal() {
+        use currents_core::current::{Event, Meta, MAX_AFTER};
+        let (mac, _pod, _ops, bob, _dana) = plan_of_two();
+        mac.current_add(&bob, "h.bob/plan", &["h.pickle".into()]).unwrap();
+        let ahead = ts_from_millis(now_millis() + 9 * 60_000);
+        let write = |event: &Event| {
+            mac.current_send(&bob, "h.bob/plan", json!({ "text": "a change" }), Some(event)).unwrap();
+            let db = mac.store.conn();
+            let op = if matches!(event, Event::Topic { .. }) { "tea" } else { "\"add\"" };
+            let id: i64 = db.query_row("SELECT max(id) FROM messages WHERE kind = 'event' AND meta LIKE '%' || ? || '%'", [op], |r| r.get(0)).unwrap();
+            db.execute("UPDATE messages SET sender = 'h.pickle', ts = ?1, day = substr(?1, 1, 10) WHERE id = ?2", rusqlite::params![ahead, id]).unwrap();
+            id
+        };
+        for (n, event) in [Event::Topic { topic: "tea".into() }, Event::Add { members: vec!["h.heron".into()] }].iter().enumerate() {
+            let id = write(event);
+            let many = mac.store.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, node, received, kind, meta, audience) \
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= ?2) \
+                SELECT printf('%064x', i + ?3), day, ts, sender, sender_sub, recipient, thread, mode, text, readers, '[]', node, received, kind, \
+                json_set(meta, '$.ext', json_object('after', json_array(printf('%064x', 9)))), audience FROM n, messages WHERE id = ?1",
+                rusqlite::params![id, MAX_AFTER as i64, (n as i64 + 1) * 10_000]).unwrap();
+            assert_eq!(many, MAX_AFTER + 1);
+        }
+        write(&Event::Add { members: vec!["dana".into()] });
+        take_out(&mac, &bob, "dana");
+        assert_eq!(in_plan(&mac), ["h.bob", "h.heron", "h.pickle"]);
+        let named = mac.store.event_steps("h.bob/plan").unwrap().iter().map(|r| Meta::parse(&r.3).unwrap())
+            .find(|m| matches!(m.event, Some(Event::Remove { .. }))).unwrap().after();
+        assert_eq!(named.len(), 1, "the add of dana");
     }
 }

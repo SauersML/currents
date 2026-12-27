@@ -97,7 +97,7 @@ fn meta_of(r: &Row) -> Meta {
 }
 
 /// The current a letter was posted in; None for one that at most has the name of a current on it.
-fn posted_in(letter: &Row) -> Option<String> {
+pub(crate) fn posted_in(letter: &Row) -> Option<String> {
     meta_of(letter).current.filter(|c| *c == letter.thread)
 }
 

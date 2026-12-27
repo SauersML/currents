@@ -564,7 +564,12 @@ impl Node {
     /// The readers of ROW, written here, that it does not reach for its sender's name.
     pub(crate) fn waits_for(&self, row: &crate::store::Row, agents: &[Agent]) -> Vec<(String, Vec<String>)> {
         if self.known_as.lock().unwrap().is_empty() { return vec![]; }
-        self.receipt_readers(row).into_iter().filter_map(|n| self.not_let_in(&row.sender, &n, agents).map(|names| (n, names))).collect()
+        self.not_reached(&row.sender, self.receipt_readers(row), agents)
+    }
+
+    /// Those of `readers` that a letter of `sender` does not reach for its name.
+    pub(crate) fn not_reached(&self, sender: &str, readers: Vec<String>, agents: &[Agent]) -> Vec<(String, Vec<String>)> {
+        readers.into_iter().filter_map(|n| self.not_let_in(sender, &n, agents).map(|names| (n, names))).collect()
     }
 
     /// Why a letter doesn't reach TO, if no computer of TO has a way to this one (`net::no_way`).
@@ -1515,6 +1520,11 @@ mod vouched_tests {
             n.mac.current_add(&n.bob, "dana/x", &["dana".into()]).unwrap();
             assert_eq!(names(), ["dana", "h.bob", "h.heron"]);
             assert_eq!(hears(write("all", "dana/x", r#"{"room":"dana/x"}"#)), (true, true));
+            // From then on it may add somebody, too.
+            let e = craft(&n, &pod.seed, &seed, "dana", &dana.sub, "all", "dana/x", r#"{"room":"dana/x","event":{"op":"add","members":["zed"]}}"#,
+                          "event", &[&n.bob.key]);
+            n.mac.ingest(e).unwrap();
+            assert_eq!(names(), ["dana", "h.bob", "h.heron", "zed"]);
         }
     }
 

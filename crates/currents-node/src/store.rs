@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use currents_core::addr::norm;
@@ -455,6 +456,8 @@ pub struct Query {
     pub by: Option<String>,
     /// Letters and posts that have each of these words (`small`): `search`.
     pub words: Vec<String>,
+    /// Of the letters up to an id only these may have the words (`words::Marks::may_have`).
+    pub among: Option<(Vec<i64>, i64)>,
     /// Letters and posts that ask something (`questions::asking`).
     pub asks: bool,
 }
@@ -637,6 +640,8 @@ impl<T: Clone> Kept<T> {
         }
         let new = work()?;
         let mut k = kept.lock().unwrap();
+        // Work that took long ends after a change: what others found out since then stays.
+        if k.at.0 > at.0 || k.at.1 > at.1 { return Ok(new); }
         if k.at != at || k.of.len() >= most { *k = Kept { at, of: HashMap::new() }; }
         k.of.insert(key.into(), new.clone());
         Ok(new)
@@ -663,6 +668,9 @@ pub struct Store {
     kept_steps: Mutex<Kept<std::sync::Arc<Vec<Step>>>>,
     kept_rows: Mutex<Kept<std::sync::Arc<Vec<serde_json::Value>>>>,
     kept_firsts: Mutex<Kept<std::sync::Arc<HashMap<String, i64>>>>,
+    /// Which letters a search has to read (`words`), and the rows changed since that was worked out.
+    marks: Mutex<crate::words::Marks>,
+    marks_changed: crate::words::Changed,
     /// How often a key grant undid a drop (`put_grant`).
     undropped: std::sync::atomic::AtomicU64,
     /// How often a key record of another node or identity was stored or replaced.
@@ -970,24 +978,30 @@ fn live_rows(db: &Connection, me: &str, id: &str, other: &str) -> Result<Vec<Str
 
 /// Takes the store's lock and writes into it who has it. On a network disk the lock of a computer that went away can
 /// stay for hours: whoever finds it taken is told whose it is and when that node last gave a sign of life
-/// (`Store::alive`).
-fn lock_or_say_who(lock: &std::fs::File, path: &Path) -> Result<()> {
+/// (`Store::alive`). One that is taken is tried again for up to `wait`.
+fn lock_or_say_who(lock: &std::fs::File, path: &Path, wait: Duration) -> Result<()> {
     use std::io::Write;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", path.display())),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            // An older version wrote nothing, and Windows lets nobody else read a locked file.
-            let who = match std::fs::read_to_string(path) {
-                Ok(who) if !who.is_empty() => {
-                    let quiet = lock.metadata()?.modified()?.elapsed().unwrap_or_default().as_secs() / 60;
-                    format!("{who}, last sign of life {quiet} min ago")
-                }
-                _ => "another process".into(),
-            };
-            anyhow::bail!("the mail store is already in use by {who} ({}; if that computer is gone: docs/node.md, \
-                \"A store that stays locked\")", path.display());
+    let began = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", path.display())),
+            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
         }
+        // An older version wrote nothing, and Windows lets nobody else read a locked file.
+        let who = match std::fs::read_to_string(path) {
+            Ok(who) if !who.is_empty() => {
+                let quiet = lock.metadata()?.modified()?.elapsed().unwrap_or_default().as_secs() / 60;
+                format!("{who}, last sign of life {quiet} min ago")
+            }
+            _ => "another process".into(),
+        };
+        anyhow::bail!("the mail store is already in use by {who} ({}; if that computer is gone: docs/node.md, \
+            \"A store that stays locked\")", path.display());
     }
     lock.set_len(0)?;
     let mut lock = lock;
@@ -1019,6 +1033,12 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Store> {
+        Self::open_within(path, Duration::ZERO)
+    }
+
+    /// `open`, and where another process has the store, again for up to `wait`: the system can give a program out as ended while
+    /// its last threads still hold its files.
+    pub fn open_within(path: &Path, wait: Duration) -> Result<Store> {
         use rusqlite::OpenFlags;
         use crate::private_fs;
 
@@ -1034,7 +1054,7 @@ impl Store {
         lock_path.push(".lock");
         let lock = options.clone().create(true).open(&lock_path)?;
         secure(&lock, Path::new(&lock_path))?;
-        lock_or_say_who(&lock, Path::new(&lock_path))?;
+        lock_or_say_who(&lock, Path::new(&lock_path), wait)?;
         let file = options.clone().create(true).open(path)?;
         secure(&file, path)?;
         drop(file);
@@ -1127,7 +1147,11 @@ impl Store {
         }
         let (aliases, consent) = (Aliases::default(), Consent::default());
         add_functions(&db, &aliases, &consent)?;
-        db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('receipts_since', ?)", [currents_core::now_millis().to_string()])?;
+        // A store that holds no mail yet has none from before: its receipts wait for no clock, which may have been ahead
+        // when the node first ran.
+        db.execute("INSERT OR IGNORE INTO settings (k, v)
+                    SELECT 'receipts_since', CASE WHEN EXISTS (SELECT 1 FROM messages) THEN ? ELSE '0' END",
+                   [currents_core::now_millis().to_string()])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) SELECT node, seen FROM receipt_nodes", [])?;
         {
             let mut st = db.prepare("SELECT name FROM ui_consent WHERE consent = 1")?;
@@ -1154,13 +1178,14 @@ impl Store {
         let mut wal = full.into_os_string();
         wal.push("-wal");
         let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), changed: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
-                                kept_firsts: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock,
+                                kept_firsts: Default::default(), marks: Default::default(), marks_changed: Default::default(), undropped: Default::default(), key_records: Default::default(), ck_key, consent, aliases, withhold: Default::default(), lock,
                                 #[cfg(test)] counts: Box::leak(Box::default()) };
         #[cfg(test)]
         {
             let readers = store.readers.get_mut().unwrap();
             for db in readers.free.iter().chain([&*store.db.get_mut().unwrap(), &*store.trust.get_mut().unwrap()]) { store.counts.watch(db); }
         }
+        crate::words::watch(store.db.get_mut().unwrap(), &store.marks_changed)?;
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -1559,7 +1584,24 @@ impl Store {
         in_lane(Lane::Background, || self.search_pages(q, viewer))
     }
 
+    /// Works out which letters have which words, as far as that isn't known yet: at the first time of all of them.
+    pub fn note_words(&self) -> Result<std::sync::MutexGuard<'_, crate::words::Marks>> {
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        let known = {
+            // With the writer in hand every change noted so far is in the store, or was taken back.
+            let _writer = self.db.lock().unwrap();
+            self.marks_changed.lock().unwrap_or_else(|e| e.into_inner()).replace(Default::default())
+        };
+        let changed = known.unwrap_or_default();
+        if let Err(e) = marks.catch_up(&self.read(), changed) {
+            *marks = Default::default(); // from the start, the next time
+            return Err(e);
+        }
+        Ok(marks)
+    }
+
     fn search_pages(&self, q: &Query, viewer: &Caller) -> Result<(Vec<Row>, bool)> {
+        let q = &Query { among: if q.words.is_empty() { None } else { self.note_words()?.may_have(&q.words) }, ..q.clone() };
         let want = q.latest.unwrap_or(PAGE).clamp(1, PAGE - 1) as usize;
         let (mut found, mut before): (Vec<Row>, _) = (Vec::new(), q.before);
         loop {
@@ -1609,10 +1651,16 @@ impl Store {
         // newest first (or after a cursor) until enough are visible. One key: that table's index, read as far as
         // needed.
         let after = q.after.unwrap_or(i64::MIN);
+        let mut among = q.among.as_ref();
         if let Some([key]) = keys.as_deref() {
             from = "(SELECT id AS mine FROM row_keys WHERE key = ? AND id > ? AND id <= ?) CROSS JOIN messages ON id = mine";
             order = "mine";
             args.extend([Value::Text(key.clone()), Value::Integer(after), Value::Integer(upto)]);
+            if let Some((ids, known)) = among.take() {
+                from = "(SELECT id AS mine FROM row_keys WHERE key = ? AND id > ? AND id <= ?
+                         AND (id > ? OR id IN (SELECT value FROM json_each(?)))) CROSS JOIN messages ON id = mine";
+                args.extend([Value::Integer(*known), Value::Text(serde_json::to_string(ids)?)]);
+            }
         }
         args.extend([name, Value::Text(viewer.key.clone()), Value::Text(viewer.key.clone())]);
         // Several keys (a key event log's earlier ones): their rows, each once.
@@ -1656,6 +1704,10 @@ impl Store {
             args.push(Value::Text(name.clone()));
         }
         if !q.words.is_empty() {
+            if let Some((ids, known)) = among {
+                wh.push("(messages.id > ? OR messages.id IN (SELECT value FROM json_each(?)))".into());
+                args.extend([Value::Integer(*known), Value::Text(serde_json::to_string(ids)?)]);
+            }
             wh.push("kind != 'event' AND has_words(text, ?)".into());
             args.push(Value::Text(q.words.join(" ")));
         }
@@ -3513,6 +3565,14 @@ impl Store {
     }
 
     /// An envelope's row, whoever may read it (the node's own bookkeeping).
+    /// The keys a letter was sealed to when it was written, without those that a later grant gave it.
+    pub fn audience_of(&self, env_id: &str) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT value FROM messages, json_each(messages.audience) WHERE env_id = ?")?;
+        let keys = st.query_map([env_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
     pub fn row_of(&self, env_id: &str) -> Result<Option<Row>> {
         row_by(&self.read(), "env_id = ?", params![MAX_TEXT, env_id])
     }
@@ -3525,6 +3585,16 @@ impl Store {
     pub fn claim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
         let db = self.conn();
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
+    }
+
+    pub fn drop_marks(&self, of: &str, kind: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM receipts_sent WHERE of = ? AND kind = ?", params![of, kind])?;
+        Ok(())
+    }
+
+    /// The key a letter's sender signed it with.
+    pub fn signed_with(&self, env_id: &str) -> Result<Option<String>> {
+        Ok(self.read().query_row("SELECT agent_key FROM messages WHERE env_id = ?", [env_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
     }
 
     /// The marks (`claim_receipt`) of `kinds` on the membership events of `thread`: by event and name ("": the event's).
@@ -3902,6 +3972,17 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who read slowly brings the state from before a change, and must not throw away what was found out after it.
+    #[test]
+    fn a_slow_reader_leaves_what_is_newer() {
+        let kept = Mutex::new(Kept::default());
+        let get = |at, key: &str, v: i32| Kept::get(&kept, 10, at, key, || Ok(v)).unwrap();
+        assert_eq!(get((11, 0), "list", 1), 1);
+        assert_eq!((get((10, 0), "list", 2), get((10, 0), "other", 3)), (2, 3), "each is given what it worked out");
+        assert_eq!(get((11, 0), "list", 4), 1, "still kept");
+        assert_eq!((get((11, 1), "list", 5), get((11, 0), "list", 6), get((11, 1), "list", 7)), (5, 6, 5));
+    }
 
     /// Beta report: a node kept every envelope it could not open (mail for other hosts) for good, so it could count
     /// and time other people's mail indefinitely. Sealed rows past relay_days go, their ids stay: day hashes still
@@ -4402,6 +4483,53 @@ mod tests {
             }
         }
         assert!(has_words("The HARBOUR model", "model harb"));
+    }
+
+    /// A search finds what reading every letter finds, also after letters changed, came and went, and one for a word that is
+    /// nowhere reads next to nothing.
+    #[test]
+    fn a_search_reads_only_letters_that_may_have_the_words() -> Result<()> {
+        let s = derived_store()?;
+        let path = std::path::PathBuf::from(s.conn().path().unwrap());
+        let put = |id: &str, text: Option<&str>, key: &str| put_row(&s, id, "2026-12-01T10:00:00.000Z", "t", "members", "mail", "a.alice", text, None, &[key], None, "n");
+        let some = ["The HARBOUR model", "a zebra", "K\u{212a} Stra\u{df}e \u{130}stanbul", "tea at noon", "no", "\u{39f}\u{394}\u{39f}\u{3a3} x", "naïve Café"];
+        for i in 0..2000 { put(&format!("e{i}"), Some(&format!("{} {i}", some[i % if i < 1000 { some.len() } else { 1 }])), if i % 3 == 0 { "kB" } else { "kA" })?; }
+        put("shut", None, "kA")?;
+        let who = Caller { name: "a.bob".into(), sub: "agent:a.bob".into(), key: "kA".into(), exp_ms: i64::MAX };
+        let same = |words: &str| -> Result<usize> {
+            let words: Vec<String> = words.split(' ').map(small).collect();
+            let q = Query { words, latest: Some(100), ..Default::default() };
+            let found: Vec<i64> = s.search(&q, &who)?.0.iter().map(|r| r.id).collect();
+            let all: Vec<i64> = s.query_unscreened(&q, &who, MAX_TEXT)?.0.iter().map(|r| r.id).collect();
+            assert_eq!(found, all, "{:?}", q.words);
+            Ok(found.len())
+        };
+        let all = |s: &dyn Fn(&str) -> Result<usize>| -> Result<Vec<usize>> {
+            ["harbour", "zebra", "stra\u{df}e", "tea noon", "no", "\u{3bf}\u{3b4}\u{3bf}\u{3c3}", "caf\u{e9}", "model harb", "of", "walrus", "a zebra 8"].iter().map(|w| s(w)).collect()
+        };
+        let first = all(&same)?;
+        assert!(first[0] == 100 && first[1] > 50 && first[9] == 0, "{first:?}");
+        // Changed, opened, new and gone.
+        s.conn().execute("UPDATE messages SET text = 'a walrus' WHERE env_id IN ('e1', 'e4', 'shut')", [])?;
+        put("new", Some("walrus again"), "kA")?;
+        s.conn().execute("DELETE FROM messages WHERE env_id = 'e8'", [])?;
+        assert_eq!(same("walrus")?, 4);
+        assert_eq!(same("zebra")?, first[1] - 2);
+        s.conn().execute("UPDATE messages SET text = NULL WHERE env_id = 'e4'", [])?;
+        assert_eq!(same("walrus")?, 3);
+        // Taken back.
+        { let mut db = s.conn(); let tx = db.transaction()?; tx.execute("UPDATE messages SET text = 'penguin' WHERE env_id = 'e2'", [])?; }
+        assert_eq!((same("penguin")?, same("stra\u{df}e")? > 50), (0, true));
+        let of = |words: &str| Query { words: vec![words.into()], latest: Some(20), ..Default::default() };
+        let (nowhere, r) = s.counts.of(|| s.search(&of("giraffe"), &who));
+        assert!(r?.0.is_empty());
+        let (whole, r) = s.counts.of(|| s.query_unscreened(&of("giraffe"), &who, MAX_TEXT));
+        assert!(r?.0.is_empty());
+        // The rows' numbers are still looked at, in an index; no letter is.
+        assert!(nowhere.steps * 3 < whole.steps * 2, "{nowhere:?}, and all read: {whole:?}");
+        drop(s);
+        std::fs::remove_dir_all(path.parent().unwrap())?;
+        Ok(())
     }
 
     /// Looking for the few letters that this node couldn't open reads none of the others.
@@ -4927,6 +5055,25 @@ mod tests {
         drop(store);
         std::fs::remove_file(path).unwrap();
     }
+
+    /// The node before has just ended, and the system still closes its files. A store that stays taken is refused as ever.
+    #[test]
+    fn a_store_that_is_just_let_go_is_waited_for() {
+        let path = std::env::temp_dir().join(format!("currents-node-store-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let before = Store::open(&path).unwrap();
+        let began = Instant::now();
+        let taken = Store::open_within(&path, Duration::from_millis(300)).err().expect("it is still in use").to_string();
+        assert!(taken.contains("the mail store is already in use by ") && began.elapsed() >= Duration::from_millis(300), "{taken}");
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(before);
+        });
+        let store = Store::open_within(&path, Duration::from_secs(60)).unwrap();
+        ends.join().unwrap();
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn derived_store() -> Result<Store> {
         let dir = std::env::temp_dir().join(format!("derived-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
         std::fs::create_dir(&dir)?;

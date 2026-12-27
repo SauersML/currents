@@ -9,7 +9,8 @@ folder is `~/.islandmail`, and the start at login is `org.islandmail.node` or `i
 `currents` where the name with `currents` isn't there. Section 3 has the second pair of programs.
 
 To stop only the waking of your agents, `currents notify off --all` is enough: Claude Code,
-Codex, Antigravity and Gemini CLI keep the mail tools.
+Codex, Antigravity and Gemini CLI keep the mail tools. (Antigravity loses them if you had set it up with `--separate`: there they
+are in the same folder as the hooks.)
 
 Nobody is told that you left. Mail to you waits on the computers of those who write to you.
 

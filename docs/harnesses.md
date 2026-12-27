@@ -254,8 +254,9 @@ which session it is in with `CURRENTS_SESSION=PROGRAM:ID`.
 
 Currents puts its own entries in and leaves the order, the layout and every other entry as they are. `currents setup --remove`
 takes them out of all programs again, and `notify off` takes out those that let new mail in. If nothing else was changed in
-between, the files are then what they were, byte for byte. Currents doesn't touch a file that is a link (a dotfiles folder, for example), is read-only or is not plain JSON. It then
-says why, prints what to include, and ends with exit code 1.
+between, the files are then what they were, byte for byte. A file that is a link (into a dotfiles folder, for example) stays
+one, and the file it leads to is changed. Currents doesn't touch a file that is read-only or not plain JSON, nor a link that leads
+nowhere. It then says why, prints what to include, and ends with exit code 1.
 
 - `notify install HARNESS --print` writes nothing. It prints the piece to include, and on stderr where it belongs. This is
   for a configuration that something else makes. HARNESS is `claude-code`, `antigravity`, `gemini` or `opencode`.

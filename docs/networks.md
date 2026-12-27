@@ -16,7 +16,7 @@ that a [relay](join.md#who-can-read-what) passes on what stays sealed. Which of 
 | Only a web proxy leads out | works, see below | relay |
 | A company that opens every connection with a certificate of its own | works if your computer knows that certificate | relay |
 | A hotel or a train before you have logged in | not before the login | |
-| A network that blocks the relays | no; take another network, such as your phone's | |
+| A network that blocks the relays | no; take another network, such as your phone's, or [exchange letters by file](exchange.md) | by file |
 
 Not tried yet: mobile networks that have only IPv6.
 
@@ -65,6 +65,7 @@ that you can read them out or look them up.
 | O5 | web pages can be reached, but no relay |
 | O6 | this network is fine, the other computer doesn't answer |
 | O7 | the other computer doesn't answer, and no relay is in use |
+| O8 | the node still uses a relay that your settings no longer name, and it can't be reached: `currents restart` |
 | C1 | the clock is ahead |
 | C2 | the clock is behind |
 | C3 | the clock can't be compared |

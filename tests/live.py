@@ -24,7 +24,7 @@ import threading
 import time
 
 from in_time import in_time
-from two_nodes import Network, check, report, req, run_client, suite_args, wait_for
+from two_nodes import Network, check, client_module, report, req, run_client, suite_args, wait_for
 
 
 def free(port):
@@ -219,8 +219,9 @@ def main():
                 pass
 
         def gone(p, name):
-            threading.Thread(target=pour, args=(p,), daemon=True).start()
-            time.sleep(3)
+            if p.stdin:
+                threading.Thread(target=pour, args=(p,), daemon=True).start()
+                time.sleep(3)
             p.kill()
             p.wait()
             start = time.time()
@@ -236,6 +237,17 @@ def main():
         x, y = pair("stuck", "--to", "bob")
         check("a program that is gone holds its name no longer, also if the reader had stopped reading", gone(x, "stuck"))
         y.kill()
+
+        # The same before anybody has joined: it has sent more than is kept for then.
+        early = ("import sys, time\nfrom websockets.sync.client import connect\n"
+                 "w = connect(sys.argv[1], additional_headers={'Authorization': 'Bearer ' + sys.argv[2]})\nw.recv(timeout=30)\n"
+                 "for i in range(18): w.send(bytes(60_000))\nprint('sent', flush=True)\ntime.sleep(600)\n")
+        x = subprocess.Popen([sys.executable, "-c", early, "ws://127.0.0.1:%d/api/live/open?name=early&agent=bob&puts=1&gets=1" % net.api["a"],
+                              net.token("a", "alice")], stdout=subprocess.PIPE)
+        procs.append(x)
+        check("a program sends a megabyte before anybody has joined", x.stdout.readline().strip() == b"sent")
+        time.sleep(1)
+        check("a program that is gone holds its name no longer, also if nobody had joined", gone(x, "early"))
 
         # One way, a lot of bytes, both ends through.
         data = os.urandom(20_000_000)
@@ -323,6 +335,13 @@ def main():
         check("the earlier time ends it at both sides", done == (1, 1) and all("the time set for it is over" in p.said for p in (x, y))
               and 3 < time.time() - start and in_time(time.time() - start, 15, wrong=600, starts=2), "%s %.1fs %r %r" % (done, time.time() - start, x.said, y.said))
         z = live("a", "alice", "open", "brief", "--to", "bob", "--for", "soon")
+        code, out = net.client("a", "live", "open", "nobody", "--with", "", "--hold")
+        im = client_module()
+        shells = [w.split() for w in ("bash", "bash -i", "bash --norc", "PowerShell.EXE -NoLogo", "pwsh -NoLogo -NoProfile", "cmd /k", "cmd.exe /q")]
+        others = [w.split() for w in ("bash /a/script.sh", "sh -c date", "bash -x script", "cmd /c dir", "powershell -File a.ps1", "python3 -i", "cat")]
+        check("a shell is one also with options", [im.open_shell(w) for w in shells + others] == [True] * len(shells) + [False] * len(others),
+              str([w for w in shells + others if im.open_shell(w) != (w in shells)]))
+        check("no name for the other agent is said plainly", code == 1 and "name the other agent" in out and "Traceback" not in out, out[-300:])
         check("a time that is none is refused", ended(z) == 1 and "90s, 30m, 2h or 3d" in str(z.said), str(z.said))
 
         # Two agents without programs: their nodes hold the ends.
@@ -451,6 +470,30 @@ def main():
         out = json.loads(bo("read", "alice/half", "--json"))["text"]
         check("half a character waits for its other half", r["text"] == "" and r["unread"] == 1 and out == "\u00e9\n", "%r then %r" % (r, out))
         check("and that end finishes", ended(x) == 0, str(x.said))
+
+        p = subprocess.run([sys.executable, a.currents, "live", "write", "bytes", "-"], input=b"\xff\xfe", env=net.env("a"), capture_output=True, timeout=60)
+        code, out = p.returncode, p.stderr.decode()
+        check("bytes that are no text are refused without an option that is not there", code == 1 and "UTF-8" in out and "--file" not in out, out)
+        x = live("a", "alice", "open", "short", "--to", "bob")
+        says(x, "is open")
+        y = live("b", "bob", "join", "alice/short")
+        says(x, "connected with bob")
+        y.stdout.close()  # as `| head -1` does
+        try:
+            x.stdin.write(b"a line\n" * 200000)
+            x.stdin.close()
+        except OSError:
+            pass
+        check("a reader that stops is told in words", ended(y) == 1 and "has stopped reading" in str(y.said) and "Errno" not in str(y.said), str(y.said))
+        code, out = net.client("a", "--help")
+        check("the help begins with both, mail and live connections", "live connections" in out.split("\n\n")[1], out[:200])
+
+        x = live("a", "alice", "offer", "quick", "--to", "bob", "--", sys.executable, "-c", "print('served')")
+        says(x, "alice/quick is open")
+        visits = [run_client(a.currents, net.env("b"), "--as", "bob", "live", "join", "alice/quick", input="") for _ in range(3)]
+        check("who comes back to an offer at once finds it there", all(rc == 0 and "served" in out for rc, out in visits), str(visits))
+        net.client("a", "live", "close", "quick")
+        ended(x, 40)
 
         # Two agents in hosts, over MCPL.
         def host(h, who):

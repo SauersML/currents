@@ -647,7 +647,7 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         .map_err(|e| ApiError::new(400, format!("no invite was made: it {e}")))?;
     for n in &names {
         if let Some(h) = holder(&node.members.read().unwrap(), n, None) {
-            return Err(ApiError::new(409, format!("{n} is already held here by {h}; invite with a name nobody holds")));
+            return Err(ApiError::new(409, format!("{n} is taken: {h} has it. Every computer needs a name of its own, so take another one")));
         }
         if let Some((_, why)) = looks_like(&held(&node.members.read().unwrap()), n, full) {
             return Err(ApiError::new(409, format!("{why}, which is here already: letters from the two would be hard to tell apart. Nobody was invited; take another name")));
@@ -720,10 +720,15 @@ pub fn fits(node: &Node, current: &str, names: &[String]) -> Result<(), ApiError
     fits(&state, names).map_err(|e| refused(e, " (counted with those who have open invites into it: currents invite list)"))
 }
 
-/// Whether somebody could still join with an invite of this node.
-pub fn any_open(node: &Node) -> anyhow::Result<bool> {
-    Ok(node.store.read().query_row("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NULL AND exp > ?)",
-                                   [now_millis()], |r| r.get(0))?)
+/// How long after an invite was revoked this node still answers whoever comes with it, so that they hear that, and not that this
+/// computer can't be reached.
+pub const REVOKED_ANSWERED_MS: i64 = 15 * 60_000;
+
+/// Whether somebody may still come with an invite of this node: to join, or to hear that it was revoked a short time ago.
+pub fn any_awaited(node: &Node) -> anyhow::Result<bool> {
+    let now = now_millis();
+    Ok(node.store.read().query_row("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NULL AND (exp > ?1 OR revoked_ms BETWEEN ?2 AND ?1))",
+                                   [now, now - REVOKED_ANSWERED_MS], |r| r.get(0))?)
 }
 
 /// A join on its way: the checked invite and the reply this node presents to the inviting node.
@@ -843,10 +848,10 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             crate::node::one_line(v["error"].as_str().unwrap_or("no reason given")).chars().take(300).collect::<String>()))),
         Outcome::Busy(s) => return Err(ApiError::new(503, format!(
             "the computer of whoever invited you is on, but busy: it did not get to you within {s} s, perhaps because many \
-             people are joining at once. Your invite is still good: run the same command again in a minute"))),
+             people are joining at once. This hasn't used up your invite: run the same command again in a minute"))),
         Outcome::Unreachable(why) => (false, Some(why)),
         Outcome::NoNetwork(why) => return Err(ApiError::new(503, format!(
-            "the network of this computer did not open: {why}. Nobody was asked yet, and your invite is still good: run the \
+            "the network of this computer did not open: {why}. Nobody was asked yet, and your invite isn't used up: run the \
              same command again when that is solved"))),
     };
     let (inv, meant) = (plan.inv, plan.meant);
@@ -1637,6 +1642,11 @@ pub(crate) mod tests {
         assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "robin.setup"))["scoped"], true);
         let scope = a.members.read().unwrap().scope(&b.seed.public()).unwrap();
         assert_eq!((scope.names, scope.share), (vec!["robin.setup".to_string(), "robin.setup.".into()], vec!["alice".to_string()]));
+        // Invited again by another agent here: it can write to that one as well.
+        edit_trust(&a, |list, me, _| { list.nodes.iter_mut().find(|n| n.key == me).unwrap().names.push("fern".into()); Ok(()) }).unwrap();
+        let inv = issue(&a, "robin.lab", "", "fern", 0, "").unwrap();
+        assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "robin.lab"))["scoped"], true);
+        assert_eq!(a.members.read().unwrap().scope(&b.seed.public()).unwrap().share, ["alice", "fern"]);
         // No inviting agent: this host's first exact name is shared.
         let inv = week(&a, "guest");
         assert_eq!(answer(&a, &c, &reply_of(&c, &inv, "guest"))["scoped"], true);
@@ -1676,6 +1686,20 @@ pub(crate) mod tests {
         let c = node_on([5u8; 32], &[]);
         a.members.read().unwrap().validate().unwrap();
         assert_eq!(answer(&a, &c, &reply_of(&c, &issue(&a, "lark", "", "alice", 0, "").unwrap(), "lark"))["scoped"], true, "others are guests as before");
+    }
+
+    /// The network stays open for 15 minutes, also across a restart: the time is in the store.
+    #[test]
+    fn who_comes_with_an_invite_just_revoked_is_still_answered() {
+        let a = node_on([5u8; 32], &["alice"]);
+        assert!(a.is_alone().unwrap());
+        make(&a, "bob", "alice/plan");
+        assert!(!a.is_alone().unwrap());
+        revoke(&a, &signed(&a, "revoke", "bob", json!({ "name": "bob" }))).unwrap();
+        assert!(!a.is_alone().unwrap(), "revoked just now");
+        let ago = |ms: i64| { a.store.conn().execute("UPDATE join_invites SET revoked_ms = ?1, exp = ?1", [now_millis() - ms]).unwrap(); a.is_alone().unwrap() };
+        assert!(!ago(REVOKED_ANSWERED_MS - 60_000));
+        assert!(ago(REVOKED_ANSWERED_MS + 1000));
     }
 
     #[test]
@@ -1848,6 +1872,44 @@ pub(crate) mod tests {
         n.members.write().unwrap().network_bound_only = true;
         assert_eq!(invite(&n, &req(None, "bob")).unwrap_err().status, 401);
         assert!(invite(&n, &req(Some(&net), "bob")).is_ok());
+    }
+
+    /// Who may come in here is for the owner of this computer to say: with this node's key, for this one step, and now.
+    #[test]
+    fn every_step_of_the_owners_needs_this_nodes_signature() {
+        let (n, other) = (node_on([7u8; 32], &["alice"]), node_on([7u8; 32], &["dan"]));
+        let (theirs, guest) = (week(&other, "alice"), node_on([7u8; 32], &[]));
+        let (reply, key) = (reply_of(&guest, &week(&n, "bob"), "bob"), fmt_key(&guest.seed.public()));
+        type Step = fn(&Node, &Value) -> Result<(), ApiError>;
+        let steps: [(&str, String, Value, Step); 6] = [
+            ("widen", "allow".into(), json!({ "do": "allow" }), |n, b| widen(n, b).map(|_| ())),
+            ("invites", String::new(), json!({}), |n, b| open_invites(n, b).map(|_| ())),
+            ("join", theirs.clone(), json!({ "invite": theirs }), |n, b| join_prepare(n, b).map(|_| ())),
+            ("join", theirs.clone(), json!({ "invite": theirs }), |n, b| joined_already(n, b).map(|_| ())),
+            ("accept", reply.clone(), json!({ "reply": reply }), |n, b| accept(n, b).map(|_| ())),
+            ("revoke", "bob".into(), json!({ "name": "bob" }), |n, b| revoke(n, b).map(|_| ())),
+        ];
+        let at = |ms: i64, action: &str, arg: &str, mut body: Value| {
+            let ts = currents_core::ts_from_millis(now_millis() + ms);
+            let st = currents_core::statement(OPERATOR, Some(&n.members.read().unwrap().network), &[action, &fmt_key(&n.seed.public()), &ts, arg]);
+            body["ts"] = ts.into();
+            body["sig"] = b64u(&n.seed.sign(&st)).into();
+            body
+        };
+        for (action, arg, body, step) in &steps {
+            for (why, b) in [("no signature", body.clone()), ("another node's", signed(&other, action, arg, body.clone())),
+                             ("for another step", signed(&n, "invite", arg, body.clone())), ("for something else", signed(&n, action, "x", body.clone())),
+                             ("from before", at(-SKEW_MS - 60_000, action, arg, body.clone())), ("from later on", at(SKEW_MS + 60_000, action, arg, body.clone()))] {
+                assert_eq!(step(&n, &b).expect_err(why).status, 401, "{action}: {why}");
+            }
+        }
+        assert!(n.members.read().unwrap().nodes.iter().all(|x| x.key != key), "nobody was let in");
+        // "accept" before "revoke": the invite is still open after all that was refused.
+        for (action, arg, body, step) in &steps {
+            if *action == "revoke" { continue; }
+            step(&n, &at(0, action, arg, body.clone())).unwrap_or_else(|e| panic!("{action}: {}", e.message));
+        }
+        assert!(n.members.read().unwrap().nodes.iter().any(|x| x.key == key));
     }
 
     /// The inviting side refuses such a pair, and so does the one who joins, unless its owner names the other.

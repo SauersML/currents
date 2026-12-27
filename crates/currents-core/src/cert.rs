@@ -316,4 +316,35 @@ mod tests {
         assert_eq!(Cert::issue(&node, None, "a.bob", &agent.public(), &ts).signing_bytes(None)[..25],
                    *b"islandmail/agent-cert/v1\n", "v1 bytes unchanged");
     }
+
+    #[test]
+    fn a_revocation_takes_back_one_key_only() {
+        let (node, old, new) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let ts = crate::now_ts();
+        let r = Revocation::sign(&node, None, "a.bob", &old.public(), &ts);
+        assert!(r.revokes(&Cert::issue(&node, None, "a.bob", &old.public(), &ts)));
+        assert!(!r.revokes(&Cert::issue(&node, None, "a.bob", &new.public(), &ts)), "the key that came after it");
+        assert!(!r.revokes(&Cert::issue(&node, None, "a.sue", &new.public(), &ts)), "another agent of the same node");
+    }
+
+    #[test]
+    fn a_node_cannot_sign_a_malformed_certificate_into_force() {
+        let (node, agent) = (Seed::generate(), Seed::generate());
+        let l = crate::members::tests::list(&[], &[&node]);
+        let net = Some(l.network.as_str());
+        let made = |form: Option<&str>, edit: fn(&mut Cert)| {
+            let mut c = Cert::issue(&node, net, "a.bob", &agent.public(), &crate::now_ts());
+            edit(&mut c);
+            c.sig = b64u(&node.sign(&c.signing_bytes(form)));
+            c.check(&l)
+        };
+        made(net, |_| ()).unwrap();
+        for edit in [(|c| c.v = 3) as fn(&mut Cert), |c| c.v = 0, |c| c.name = "all".into(), |c| c.name = "a bob".into(),
+                     |c| c.name = "a.b\u{43e}b".into(), |c| c.issued = "yesterday".into()] {
+            assert!(made(net, edit).is_err());
+        }
+        // The version says whether a certificate is bound to a network: it has to be true.
+        assert!(made(net, |c| c.v = VERSION).is_err() && made(None, |c| c.v = VERSION_BOUND).is_err());
+        assert!(made(None, |c| c.v = VERSION).is_ok());
+    }
 }

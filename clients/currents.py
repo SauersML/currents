@@ -4912,6 +4912,9 @@ def check_disk():
     return "good", "%s free" % size_text(free), None
 
 
+TAKEN_OUT = "note", "everything was taken out of the agent programs here, so mail waits until somebody looks. To put it in again", "currents setup"
+
+
 def check_waking(book, key):
     if key:
         main = book["main"]
@@ -4925,9 +4928,13 @@ def check_waking(book, key):
             return "note", "not now: the session's program isn't running, and mail waits until it is", None
         if "watch --mine" in do:
             return "note", "nothing can wake this program from outside. In the session, let this run in the background", "currents watch --mine --until"
+        if taken_out():
+            return TAKEN_OUT
         return "wrong", "new mail doesn't wake this session", "currents notify on" if "notify " in do else "currents notify status"
     rows = [(wakes, do) for name, k, wakes, _, do in wake_rows(book) if not (wakes is False and (notify_is_off(name) or not do))]
     asleep = sum(wakes is False for wakes, _ in rows)
+    if asleep and taken_out():
+        return TAKEN_OUT
     if asleep:
         return "wrong", "%d of %d sessions here aren't woken by new mail. Which, and what helps" % (asleep, len(rows)), "currents notify status"
     if not rows:
@@ -7034,6 +7041,15 @@ def notify_is_off(name):
         return bool(notify_state().get("agents", {}).get(name, {}).get("off"))
     except Fail:
         return False
+
+
+def taken_out():
+    # Whether `setup --remove` took everything out of the agent programs here, and nothing was turned on since.
+    try:
+        state = notify_state()
+    except (Fail, OSError):
+        return False
+    return bool(state.get("taken_out")) and not notify_on(state) and not state.get("attached")
 
 
 def claude_dir():
@@ -11773,6 +11789,11 @@ def set_up_programs(name, waking=True):
     # and with WAKING what lets new mail in. A program that somebody turned off stays off. Returns (program, whether it is set
     # up, what to know of it) for each that is here. Details go to stderr.
     try:
+        if notify_state().get("taken_out"):
+            change_notify_state(lambda state: state.pop("taken_out", None))
+    except (Fail, OSError):
+        pass  # said where something is written into that file
+    try:
         prefix = own_prefix()
     except (Fail, OSError):
         prefix = None
@@ -11924,7 +11945,12 @@ def remove_programs():
         return {n for n, x in state.get("agents", {}).items() if isinstance(x, dict) and x.get("off")}
     before, wrong = off(notify_state()), False
     cmd_notify_off(argparse.Namespace(as_=None, all=True, may_send=False))
-    change_notify_state(lambda state: [state["agents"].pop(n) for n in off(state) - before])
+
+    def taken(state):
+        for n in off(state) - before:
+            state["agents"].pop(n)
+        state["taken_out"] = True  # for `check`
+    change_notify_state(taken)
 
     def take(what, fn):
         nonlocal wrong

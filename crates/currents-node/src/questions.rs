@@ -6,7 +6,7 @@
 //! whatever one of those asked writes later in the same thread, current or DM that is no reply to another letter. A
 //! reaction or a receipt is no letter, so it is no answer. Nobody is reminded and nobody is woken by any of this.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use currents_core::addr::{items, norm};
@@ -70,19 +70,39 @@ fn asked(r: &Row, known: &HashSet<String>) -> Vec<String> {
 }
 
 impl Store {
-    /// Whether VIEWER can see an answer to Q.
-    fn answered(&self, q: &Question, viewer: &Caller) -> Result<bool> {
-        let text = |t: &str| Sql::Text(t.into());
-        let (asker, see) = (norm(&q.row.sender), visible_sql(viewer));
+    /// To which of ALL, by their place there, VIEWER can see an answer.
+    fn answered(&self, all: &[Question], viewer: &Caller) -> Result<HashSet<usize>> {
+        let see = visible_sql(viewer);
+        let list = |v: Vec<Value>| serde_json::to_string(&v).map(Sql::Text);
         let db = self.read();
-        let found = |which: &str, args: Vec<Sql>| -> Result<bool> {
-            let sql = format!("SELECT EXISTS (SELECT 1 FROM messages WHERE {which} AND kind IN ('mail', 'post') AND {see})");
-            Ok(db.prepare_cached(&sql)?.query_row(params_from_iter(args.into_iter().chain(viewer_params(viewer))), |r| r.get(0))?)
-        };
-        Ok(found("reply_to = ? AND lower(sender) != ?", vec![text(&q.row.env_id), text(&asker)])?
-            || found("thread = ? AND ts > ? AND reply_to IS NULL AND lower(sender) IN (SELECT value FROM json_each(?)) \
-                      AND (mode != 'private' OR instr(readers, ?) > 0)",
-                     vec![text(&q.row.thread), text(&q.row.ts), text(&serde_json::to_string(&q.asked)?), text(&format!(",{asker},"))])?)
+        let asked = all.iter().map(|q| json!({ "id": q.row.env_id, "by": norm(&q.row.sender) })).collect();
+        let mut st = db.prepare_cached(&format!("SELECT q.key FROM json_each(?) q WHERE EXISTS (SELECT 1 FROM messages \
+            WHERE reply_to = q.value->>'id' AND lower(sender) != q.value->>'by' AND kind IN ('mail', 'post') AND {see})"))?;
+        let args = std::iter::once(list(asked)?).chain(viewer_params(viewer));
+        let mut out: HashSet<usize> = st.query_map(params_from_iter(args), |r| r.get::<_, i64>(0).map(|i| i as usize))?.collect::<rusqlite::Result<_>>()?;
+        // The others by thread and who was asked, then by who asks: (time, place). One look at what those asked wrote since.
+        let mut open: HashMap<(String, String), HashMap<String, Vec<(&str, usize)>>> = HashMap::new();
+        for (i, q) in all.iter().enumerate().filter(|(i, _)| !out.contains(i)) {
+            for name in &q.asked {
+                open.entry((q.row.thread.clone(), name.clone())).or_default().entry(format!(",{},", norm(&q.row.sender))).or_default().push((q.row.ts.as_str(), i));
+            }
+        }
+        let Some(first) = open.values().flat_map(HashMap::values).flatten().map(|(ts, _)| *ts).min() else { return Ok(out) };
+        let (threads, names): (HashSet<&str>, HashSet<&str>) = open.keys().map(|(t, n)| (t.as_str(), n.as_str())).unzip();
+        let args = [list(threads.into_iter().map(Value::from).collect())?, Sql::Text(first.into()), list(names.into_iter().map(Value::from).collect())?];
+        let mut st = db.prepare_cached(&format!("SELECT thread, lower(sender), ts, mode = 'private', readers FROM messages \
+            WHERE thread IN (SELECT value FROM json_each(?)) AND ts > ? AND reply_to IS NULL AND lower(sender) IN (SELECT value FROM json_each(?)) \
+                AND +kind IN ('mail', 'post') AND {see}"))?; // `+`: by thread and time, not by kind through the whole thread
+        let mut rows = st.query(params_from_iter(args.into_iter().chain(viewer_params(viewer))))?;
+        while let Some(r) = rows.next()? {
+            let of: (String, String) = (r.get(0)?, r.get(1)?);
+            let Some(waits) = open.get_mut(&of) else { continue };
+            let (ts, private, readers): (String, bool, Option<String>) = (r.get(2)?, r.get(3)?, r.get(4)?);
+            for (_, questions) in waits.iter_mut().filter(|(by, _)| !private || readers.as_ref().is_some_and(|all| all.contains(by.as_str()))) {
+                questions.retain(|(at, i)| *at >= ts.as_str() || { out.insert(*i); false });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -110,8 +130,11 @@ impl Node {
         for row in rows {
             let q = Question { asked: asked(&row, &known), row };
             let mine = if side == Side::Mine { !q.asked.is_empty() } else { q.asked.contains(&me) };
-            if mine && !self.store.answered(&q, who)? { out.push(q); }
+            if mine { out.push(q); }
         }
+        let answered = if out.is_empty() { HashSet::new() } else { self.store.answered(&out, who)? };
+        let mut at = 0..;
+        out.retain(|_| at.next().is_some_and(|i| !answered.contains(&i)));
         out.sort_by(|a, b| (&a.row.ts, a.row.id).cmp(&(&b.row.ts, b.row.id)));
         Ok(out)
     }
@@ -163,6 +186,7 @@ impl Node {
                 match (at("delivered"), at("read")) {
                     (_, Some(read)) => format!("{to} read it {read}"),
                     (Some(d), None) => format!("{to} has it since {d}, not read"),
+                    _ if g["added_later"] == json!(true) => format!("{to} was added later"),
                     _ if g["no_receipts"] == json!(true) => format!("{to}: no receipts from its node"),
                     _ => format!("{to} doesn't have it yet"),
                 }
@@ -233,5 +257,65 @@ mod tests {
         assert_eq!(both(), (vec![], vec![]));
         assert_eq!(node.owed_line(&me).unwrap(), "");
         assert_eq!(node.questions_json(&me, Side::ToMe, None).unwrap(), json!({ "n": 0, "letters": [] }));
+    }
+
+    /// A page of letters, a current in its order, and the questions among them cost as many queries whether they are ten or fifty.
+    #[test]
+    fn more_letters_are_not_more_queries() {
+        let work = |n: i64| {
+            let (node, alice, ..) = crate::node::tests::setup();
+            let key = currents_core::keys::fmt_key(&alice.public());
+            let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
+            for i in 0..n { letter(&node, &format!("q{i:02}"), 60 - i, "mail", ("moss", "a.alice"), "When does it go?", None, &[&key]); }
+            let page = || node.store.thread_causal("t", &me, &Query { latest: Some(50), ..Default::default() }, MAX_TEXT).unwrap().0;
+            let rows = page();
+            assert_eq!(rows.iter().map(|r| r.env_id.clone()).collect::<Vec<_>>(), (0..n).map(|i| format!("q{i:02}")).collect::<Vec<_>>());
+            let shown = || messages_json(&node, &rows, &me);
+            assert_eq!(shown().len() as i64, n);
+            let asked = || node.questions(&me, Side::ToMe, None).unwrap().len();
+            assert_eq!(asked() as i64, n);
+            let count = &node.store.counts;
+            (count.of(page).0.statements, count.of(shown).0.statements, count.of(asked).0.statements)
+        };
+        assert_eq!(work(10), work(50));
+    }
+
+    /// Many questions in a long thread: the thread is looked through once, not once for each.
+    #[test]
+    fn many_questions_look_through_their_thread_once() {
+        let work = |later: i64| {
+            let (node, alice, ..) = crate::node::tests::setup();
+            let key = currents_core::keys::fmt_key(&alice.public());
+            let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
+            node.store.conn().execute_batch("BEGIN").unwrap();
+            for i in 0..100 { letter(&node, &format!("q{i}"), 5000 - i, "mail", ("moss", "a.alice"), "When does it go?", None, &[&key]); }
+            for i in 0..later { letter(&node, &format!("n{i}"), 4000 - i, "mail", ("fern", "a.alice"), "It is raining", None, &[&key]); }
+            node.store.conn().execute_batch("COMMIT").unwrap();
+            let (work, n) = node.store.counts.of(|| node.questions(&me, Side::ToMe, None).unwrap().len());
+            assert_eq!(n, 100);
+            work.steps
+        };
+        let (few, many) = (work(100), work(400));
+        assert!(many < few + 300 * 400, "{few} steps with 100 later letters, {many} with 400");
+    }
+
+    /// `read` and `whoami` ask this each time. Every store's first row is a notice of its own node, with no date.
+    #[test]
+    fn letters_from_before_the_time_asked_for_cost_nothing() {
+        let work = |old: i64| {
+            let (node, alice, ..) = crate::node::tests::setup();
+            let key = currents_core::keys::fmt_key(&alice.public());
+            let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
+            node.store.insert_notice("n", "a.alice", &key, "readers", "Who can read your mail").unwrap().unwrap();
+            node.store.conn().execute_batch("BEGIN").unwrap();
+            for i in 0..old { letter(&node, &format!("old{i}"), 200 * 1440 - i, "mail", ("moss", "a.alice"), "Still there?", None, &[&key]); }
+            letter(&node, "new", 60, "mail", ("moss", "a.alice"), "When does it go?", None, &[&key]);
+            node.store.conn().execute_batch("COMMIT").unwrap();
+            let (work, line) = node.store.counts.of(|| node.owed_line(&me).unwrap());
+            assert!(line.starts_with("1 letter waits for your answer: "), "{line}");
+            work.steps
+        };
+        let (few, many) = (work(20), work(1000));
+        assert!(many < few + 100, "{few} steps with 20 old letters, {many} with 1000");
     }
 }

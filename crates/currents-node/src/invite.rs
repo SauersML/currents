@@ -626,6 +626,10 @@ pub fn invite(node: &Node, body: &Value) -> Result<Value, ApiError> {
         return Err(ApiError::new(409, "no invite was made: only whoever made this current brings others into it"));
     }
     let names = split_names(name).map_err(|e| ApiError::new(400, format!("--name: {e}")))?;
+    // `@current` in a post calls everybody. Whoever has such a name from before goes on with it (docs/old-name.md).
+    if let Some(n) = names.iter().find(|n| ["current", "currents"].contains(&currents_core::addr::norm(n).as_str())) {
+        return Err(ApiError::new(400, format!("--name: {n} cannot be an agent's name: @current calls everybody in a current. Nobody was invited")));
+    }
     let name = &names.join(",");
     let bound = match for_key {
         "" => None,
@@ -716,10 +720,15 @@ pub fn fits(node: &Node, current: &str, names: &[String]) -> Result<(), ApiError
     fits(&state, names).map_err(|e| refused(e, " (counted with those who have open invites into it: currents invite list)"))
 }
 
-/// Whether somebody could still join with an invite of this node.
-pub fn any_open(node: &Node) -> anyhow::Result<bool> {
-    Ok(node.store.read().query_row("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NULL AND exp > ?)",
-                                   [now_millis()], |r| r.get(0))?)
+/// How long after an invite was revoked this node still answers whoever comes with it, so that they hear that, and not that this
+/// computer can't be reached.
+pub const REVOKED_ANSWERED_MS: i64 = 15 * 60_000;
+
+/// Whether somebody may still come with an invite of this node: to join, or to hear that it was revoked a short time ago.
+pub fn any_awaited(node: &Node) -> anyhow::Result<bool> {
+    let now = now_millis();
+    Ok(node.store.read().query_row("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NULL AND (exp > ?1 OR revoked_ms BETWEEN ?2 AND ?1))",
+                                   [now, now - REVOKED_ANSWERED_MS], |r| r.get(0))?)
 }
 
 /// A join on its way: the checked invite and the reply this node presents to the inviting node.
@@ -839,10 +848,10 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             crate::node::one_line(v["error"].as_str().unwrap_or("no reason given")).chars().take(300).collect::<String>()))),
         Outcome::Busy(s) => return Err(ApiError::new(503, format!(
             "the computer of whoever invited you is on, but busy: it did not get to you within {s} s, perhaps because many \
-             people are joining at once. Your invite is still good: run the same command again in a minute"))),
+             people are joining at once. This hasn't used up your invite: run the same command again in a minute"))),
         Outcome::Unreachable(why) => (false, Some(why)),
         Outcome::NoNetwork(why) => return Err(ApiError::new(503, format!(
-            "the network of this computer did not open: {why}. Nobody was asked yet, and your invite is still good: run the \
+            "the network of this computer did not open: {why}. Nobody was asked yet, and your invite isn't used up: run the \
              same command again when that is solved"))),
     };
     let (inv, meant) = (plan.inv, plan.meant);
@@ -1134,33 +1143,38 @@ impl Tries {
 
     /// Whether PEER may try to join. The limit for all of them together comes first: whom it refuses is not remembered, so
     /// many keys can't make the tries of another one forgotten. A reply carrying the nonce of an invite still OPEN here is
-    /// not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute.
-    fn join(&mut self, peer: &str, open: bool) -> bool {
-        (open || self.allow("join:all", 30)) && self.allow(peer, 5)
+    /// not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute. Each invite has
+    /// 10 such tries a minute, whatever the keys: one that is refused every time takes no time from the others.
+    fn join(&mut self, peer: &str, open: Option<&[u8; 16]>) -> bool {
+        (open.is_some_and(|nonce| self.allow(&format!("invite:{}", b64u(nonce)), 10)) || self.allow("join:all", 30)) && self.allow(peer, 5)
     }
 }
 
 pub const MAX_JOIN_REQUEST: usize = 1024;
 
-/// The nonce of the invite of this node that `req`, a reply signed by `peer`, can still join with: unspent and
-/// unexpired, or spent by `peer` itself, whose answer may not have arrived, and which is still on the trust file.
+/// The nonce of the invite of this node that `req`, a reply signed by `peer`, can still join with: of this network, for the
+/// name it was made for, unspent and unexpired, or spent by `peer` itself, whose answer may not have arrived, and which is still on the trust file.
 pub fn open_invite(node: &Node, peer: &[u8; 32], req: &[u8]) -> Option<[u8; 16]> {
     let r = read_reply(std::str::from_utf8(req).ok()?).ok()?;
     let peer = fmt_key(peer);
     if r.node.key != peer { return None; }
-    let here = node.members.read().unwrap().nodes.iter().any(|n| n.key == peer);
+    let here = {
+        let members = node.members.read().unwrap();
+        if members.network != r.network { return None; }
+        members.nodes.iter().any(|n| n.key == peer)
+    };
     node.store.read().query_row(
-        "SELECT 1 FROM join_invites WHERE nonce = ?1 AND (spent_by IS NULL AND exp > ?2 AND (for_key IS NULL OR for_key = ?3) OR spent_by = ?3 AND ?4)",
-        rusqlite::params![b64u(&r.nonce), now_millis(), peer, here], |_| Ok(())).ok()?;
+        "SELECT 1 FROM join_invites WHERE nonce = ?1 AND name = ?5 AND (spent_by IS NULL AND exp > ?2 AND (for_key IS NULL OR for_key = ?3) OR spent_by = ?3 AND ?4)",
+        rusqlite::params![b64u(&r.nonce), now_millis(), peer, here, r.name], |_| Ok(())).ok()?;
     Some(r.nonce)
 }
 
 /// One request on JOIN_ALPN from `peer` (any key): the answer, as JSON bytes. Rate-limited per key and overall.
 pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
-    let open = open_invite(node, peer, req).is_some();
+    let open = open_invite(node, peer, req);
     let peer = fmt_key(peer);
     // Keys cost nothing, so the overall limit is the one that binds.
-    let out = if !TRIES.lock().unwrap().join(&peer, open) {
+    let out = if !TRIES.lock().unwrap().join(&peer, open.as_ref()) {
         json!({ "error": "too many join attempts; try again in a minute" })
     } else {
         match std::str::from_utf8(req).map_err(|_| ApiError::new(400, "not text")).and_then(|r| admit(node, r, Some(&peer))) {
@@ -1185,7 +1199,7 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
 }
 
 /// The adds to currents this node can make itself: joins with an invite from an agent whose key it holds
-/// (identities_dir, or lent for a session, as for MCPL agents), once every joined name's agent is known here. The node
+/// (identities_dir), once every joined name's agent is known here. The node
 /// posts the add event and the history grants as that agent, as its client would, and marks the join seen. Others wait
 /// for the agent's own client.
 pub fn complete_held(node: &Node) {
@@ -1232,6 +1246,11 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
             // (the add event is the first post and is refused whole, so nothing is posted twice).
             Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) => {
                 tracing::debug!("adding {} to {current} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
+            }
+            // The inviter's letters for this hour are used up, as when hundreds join at once: on a later pass.
+            Err(e) if e.status == 429 => {
+                tracing::debug!("adding {} to {current} for {from}: later ({})", names.join(", "), e.message);
+                return;
             }
             // No room: whoever invited them has to know, or the current stays closed to them without a word.
             Err(e) if node.current_state(&current).ok().flatten()
@@ -1494,13 +1513,42 @@ pub(crate) mod tests {
         let mut tries = Tries(Default::default());
         let key = |i: usize| fmt_key(&std::array::from_fn(|b| (i >> (8 * (b % 4))) as u8));
         let first = key(1);
-        assert_eq!((0..8).filter(|_| tries.join(&first, true)).count(), 5);
-        let let_try = (2..2 * MAX_SEEN + 10).filter(|i| tries.join(&key(*i), false)).count();
+        assert_eq!((0..8).filter(|_| tries.join(&first, Some(&[1; 16]))).count(), 5);
+        let let_try = (2..2 * MAX_SEEN + 10).filter(|i| tries.join(&key(*i), None)).count();
         assert_eq!(let_try, 30);
-        assert!(!tries.join(&first, true), "its five tries are still known");
-        assert!(tries.join(&key(0), true), "an open invite gets its tries");
+        assert!(!tries.join(&first, Some(&[1; 16])), "its five tries are still known");
+        assert!(tries.join(&key(0), Some(&[2; 16])), "an open invite gets its tries");
         let kept: usize = tries.0.values().map(|s| s.now.len() + s.before.len()).sum();
         assert!(kept < 40, "{kept} keys kept");
+    }
+
+    /// Only a reply that could be let in by its invite goes past the strangers: for its name, in its network.
+    #[test]
+    fn an_invite_is_open_for_its_own_name_and_network() {
+        let a = node_on([5u8; 32], &["alice"]);
+        let (b, elsewhere) = (node_on([5u8; 32], &[]), node_on([6u8; 32], &["alice"]));
+        let inv = week(&a, "moss,fern");
+        let open = |reply: &str| open_invite(&a, &b.seed.public(), reply.as_bytes()).is_some();
+        assert!(open(&reply_of(&b, &inv, "moss,fern")));
+        for name in ["moss", "fern,moss", "dave"] { assert!(!open(&reply_of(&b, &inv, name)), "{name}"); }
+        let i = read_invite(&inv, now_millis()).unwrap();
+        let other = read_invite(&week(&elsewhere, "moss,fern"), now_millis()).unwrap().network;
+        assert!(!open(&encode_reply(&Reply { network: other, node: NodeEntry { name: "moss,fern".into(), key: fmt_key(&b.seed.public()), addrs: vec![], names: vec![] },
+                                             name: "moss,fern".into(), nonce: i.nonce }, &b)));
+        // Whoever joined with it hears the same again, for the same name.
+        assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "moss,fern"))["ok"], true);
+        assert!(open(&reply_of(&b, &inv, "moss,fern")) && !open(&reply_of(&b, &inv, "moss")));
+    }
+
+    /// An invite that can't be used, as its name is held here by now, has a few tries a minute for all keys together. The rest are
+    /// among the strangers', and another invite still has its own.
+    #[test]
+    fn one_invite_has_a_few_tries_a_minute() {
+        let mut tries = Tries(Default::default());
+        let key = |i: usize| fmt_key(&std::array::from_fn(|b| (i >> (8 * (b % 4))) as u8));
+        let went = (0..200).filter(|i| tries.join(&key(*i), Some(&[1; 16]))).count();
+        assert_eq!(went, 40);
+        assert!(!tries.join(&key(300), None) && tries.join(&key(301), Some(&[2; 16])));
     }
 
     /// However the keys look, few kinds of them are kept, and each key still counts.
@@ -1512,6 +1560,25 @@ pub(crate) mod tests {
             assert_eq!((one(&mut tries, &format!("kind{i}:key")), one(&mut tries, &format!("bare{i}"))), (5, 5), "{i}");
         }
         assert!(tries.0.len() <= MAX_KINDS + 1, "{} kinds", tries.0.len());
+    }
+
+    /// A used invite of a computer that was put out since lets nobody in, and doesn't say that it did.
+    #[test]
+    fn a_used_invite_of_a_computer_that_was_put_out_is_refused() {
+        let a = node_on([6u8; 32], &["alice"]);
+        let b = node_on([6u8; 32], &[]);
+        let reply = reply_of(&b, &week(&a, "moss"), "moss");
+        assert_eq!(admit(&a, &reply, None).unwrap()["ok"], true);
+        let key = fmt_key(&b.seed.public());
+        edit_trust(&a, |list, _, _| {
+            list.nodes.retain(|n| n.key != key);
+            list.scoped.retain(|s| s.key != key);
+            Ok(())
+        }).unwrap();
+        let e = admit(&a, &reply, None).unwrap_err();
+        assert!(e.status == 409 && e.message.contains("removed here since"), "{} {}", e.status, e.message);
+        assert!(answer(&a, &b, &reply)["error"].as_str().unwrap().contains("removed here since"));
+        assert!(a.members.read().unwrap().node_by_key(&b.seed.public()).is_none());
     }
 
     /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with
@@ -1648,6 +1715,20 @@ pub(crate) mod tests {
         let c = node_on([5u8; 32], &[]);
         a.members.read().unwrap().validate().unwrap();
         assert_eq!(answer(&a, &c, &reply_of(&c, &issue(&a, "lark", "", "alice", 0, "").unwrap(), "lark"))["scoped"], true, "others are guests as before");
+    }
+
+    /// The network stays open for 15 minutes, also across a restart: the time is in the store.
+    #[test]
+    fn who_comes_with_an_invite_just_revoked_is_still_answered() {
+        let a = node_on([5u8; 32], &["alice"]);
+        assert!(a.is_alone().unwrap());
+        make(&a, "bob", "alice/plan");
+        assert!(!a.is_alone().unwrap());
+        revoke(&a, &signed(&a, "revoke", "bob", json!({ "name": "bob" }))).unwrap();
+        assert!(!a.is_alone().unwrap(), "revoked just now");
+        let ago = |ms: i64| { a.store.conn().execute("UPDATE join_invites SET revoked_ms = ?1, exp = ?1", [now_millis() - ms]).unwrap(); a.is_alone().unwrap() };
+        assert!(!ago(REVOKED_ANSWERED_MS - 60_000));
+        assert!(ago(REVOKED_ANSWERED_MS + 1000));
     }
 
     #[test]
@@ -1911,6 +1992,11 @@ pub(crate) mod tests {
         ask("m0ss").unwrap();
         n.store.conn().execute("UPDATE join_invites SET exp = 1 WHERE name = 'm0ss'", []).unwrap();
         ask("moss").unwrap();
+        // `@current` calls everybody, so nobody new gets that name.
+        for name in ["current", "Currents", "fern,current"] {
+            let (status, said) = ask(name).unwrap_err();
+            assert!(status == 400 && said.contains("cannot be an agent's name"), "{name}: {said}");
+        }
         // Two asked for at once: one of them is made.
         let made = std::thread::scope(|s| {
             let both = ["heron", "her0n"].map(|name| { let n = &n; s.spawn(move || issue(n, name, "", "alice", 0, "").is_ok()) });

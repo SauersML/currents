@@ -62,6 +62,9 @@ pub fn b64u_decode(s: &str) -> Option<Vec<u8>> {
     B64.decode(s.as_bytes()).ok()
 }
 
+/// Highest UTC millisecond timestamp representable as a 4-digit-year ISO-8601 string (`9999-12-31T23:59:59.999Z`).
+pub const MAX_TS_MS: i64 = 253_402_300_799_999;
+
 /// Envelope timestamps are always this shape (UTC, milliseconds, `Z`), so string order is time order.
 pub fn ts_from_millis(ms: i64) -> String {
     let t = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)

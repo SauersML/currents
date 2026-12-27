@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use currents_core::keys::Seed;
 use currents_core::MemberList;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -56,6 +57,13 @@ pub struct Config {
     pub live_pace_s: u64,
     #[serde(default = "default_true")]
     pub receipts: bool,
+    /// Whether a relay may also have a certificate from an issuer that only this computer's system knows (relay_tls.rs).
+    #[serde(default = "default_true")]
+    pub system_certificates: bool,
+    /// A web proxy, `http://HOST:PORT`, taken when no relay is reached without it (ways.rs). The client writes in the one that is
+    /// set in the system.
+    #[serde(default)]
+    pub proxy: Option<String>,
     /// Days this node keeps envelopes it cannot open (mail for other hosts, kept to pass on to peers that missed it);
     /// 0 keeps them for good. Default 14, the life of a node's rotating encryption keys.
     #[serde(default = "default_relay_days")]
@@ -87,9 +95,9 @@ pub struct Config {
     pub cache_mb: u64,
 }
 
-const KEYS: [&str; 22] = ["data_dir", "api_listen", "api_also", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
+const KEYS: [&str; 24] = ["data_dir", "api_listen", "api_also", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
                           "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "live_pace_s", "receipts", "relay_days",
-                          "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb"];
+                          "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb", "system_certificates", "proxy"];
 
 /// Whether env var `CURRENTS_<name>` (or its old name) is set to a true value (1, true, yes, on).
 pub fn env_on(name: &str) -> bool {
@@ -297,14 +305,14 @@ pub fn read_private(path: &Path) -> Result<String> {
         anyhow::bail!("{} is not a regular file", path.display());
     }
     crate::private_fs::check_file(&file, path)?;
-    let mut text = String::new();
+    let mut text = String::with_capacity(md.len().min(16_384) as usize + 64); // never moved, so that `read_seed` wipes all of it
     file.take(16_385).read_to_string(&mut text)?;
     anyhow::ensure!(text.len() <= 16_384, "private key file too large");
     Ok(text)
 }
 
 pub fn read_seed(path: &Path) -> Result<Seed> {
-    Seed::from_hex(&read_private(path)?)
+    Seed::from_hex(&Zeroizing::new(read_private(path)?))
 }
 
 pub fn write_seed(path: &Path, seed: &Seed) -> Result<()> {
@@ -316,7 +324,7 @@ pub fn write_seed(path: &Path, seed: &Seed) -> Result<()> {
     // Publish the complete file without replacing a key another process just created.
     let result = (|| -> Result<()> {
         crate::private_fs::restrict_file(&f, &tmp)?;
-        f.write_all(seed.to_hex().as_bytes())?;
+        f.write_all(Zeroizing::new(seed.to_hex()).as_bytes())?;
         f.sync_all()?;
         Ok(std::fs::hard_link(&tmp, path)?)
     })();

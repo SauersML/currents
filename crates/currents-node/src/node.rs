@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, watch};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::store::{Grant, Read, Row, Store, MAX_TEXT};
+use crate::store::{Grant, Read, Receipt, ReceiptTo, Row, Store, MAX_TEXT};
 
 pub const MAX_FIELD: usize = 120;
 const REPEAT_MS: i64 = 10 * 60 * 1000;
@@ -83,6 +83,32 @@ pub struct Caller {
 /// The key of a node view's Caller (`currents.py ui --node`): no agent key looks like it.
 const NODE_VIEW: &str = "node";
 
+/// Refuses a token from before this computer started. Used ones are kept as notes (`Store::note`), and a power cut can
+/// take the last of those away; no program that signed one before it is still there to use it.
+fn from_before_the_start(iat_ms: i64, now: i64) -> Result<(), ApiError> {
+    if iat_ms >= now - up_ms() { return Ok(()); }
+    Err(ApiError::new(401, "token refused: it is from before this computer started; mint a fresh one"))
+}
+
+/// How long this computer has been on, asleep or not, in milliseconds.
+#[cfg(unix)]
+fn up_ms() -> i64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let clock = libc::CLOCK_BOOTTIME;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let clock = libc::CLOCK_MONOTONIC;
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` outlives the call. A clock that isn't there says nothing, and then no token is too old.
+    if unsafe { libc::clock_gettime(clock, &mut t) } != 0 { return i64::MAX / 2; }
+    t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
+}
+
+#[cfg(windows)]
+fn up_ms() -> i64 {
+    // SAFETY: it takes nothing.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() as i64 }
+}
+
 impl Caller {
     /// Refuses a seed that is not this agent's.
     pub fn owns(&self, seed: &Seed) -> Result<(), ApiError> {
@@ -99,6 +125,16 @@ impl Caller {
     }
 }
 
+/// Who has the node write a letter: its agent itself (the default), or the node for it.
+#[derive(Clone, Copy, Default)]
+struct By<'a> {
+    /// The node wrote it itself, so the agent's guard isn't asked (leaving.rs). Everything whose words come from a caller
+    /// has false here, whatever kind it says it is.
+    own: bool,
+    /// The agent's key, where its page lent one (ui.rs): it signs what that page posts, and nothing else here takes it.
+    lent: Option<&'a Seed>,
+}
+
 pub struct Posted {
     pub row: Row,
     pub reaches: Vec<String>,
@@ -109,6 +145,13 @@ pub struct Posted {
     pub waits: Vec<(String, Vec<String>)>,
     /// Who of its readers it can't reach, and why (`net::no_way`).
     pub no_way: Vec<(String, String)>,
+}
+
+impl Posted {
+    /// Until when it stays here, if its date is still to come: a delay that was asked for.
+    pub fn waits_until(&self) -> Option<&str> {
+        (self.row.ts > ts_from_millis(now_millis() + 1000)).then_some(self.row.ts.as_str())
+    }
 }
 
 /// How a message the caller just sent was sealed, so the sending agent learns of a downgrade (not only the log).
@@ -216,10 +259,8 @@ type FileRef = (Value, Option<Vec<u8>>);
 /// goes without that member, and how long an add to a current waits for a new member's key before its v2 history is
 /// left out.
 const KEM_GRACE_MS: i64 = 15_000;
-/// How long `awaiting_kem` retries a send whose reader's ML-KEM key is missing, syncing meanwhile.
-const KEM_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const KEM_RECHECK_MS: i64 = 3_600_000;
-/// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`awaiting_kem`).
+/// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`waits::for_key`).
 pub(crate) const KEY_COMING: &str = "'s key has not reached this node yet, and nothing was sent; it comes when their computer is on. Try again then";
 /// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
 pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
@@ -293,6 +334,11 @@ pub struct Node {
     kem_missing: Mutex<HashMap<PublicKey, i64>>,
     /// When this node last logged sealing v1 for want of a key's ML-KEM key (at most hourly per key).
     kem_warned: Mutex<HashMap<PublicKey, i64>>,
+    /// `state_and_adds` by current, and the trust file it goes by.
+    pub(crate) states: Mutex<crate::store::Kept<Option<(currents_core::current::State, Arc<currents_core::current::FoldAdds>)>>>,
+    pub(crate) states_by: Mutex<MemberList>,
+    /// `place` by agent and current.
+    pub(crate) places: Mutex<crate::store::Kept<crate::wake::Place>>,
     /// What dates the next envelope this node writes (`dated`).
     written: Mutex<Written>,
     /// Held by a send from its repeat check until it is stored (`post`).
@@ -300,6 +346,8 @@ pub struct Node {
     pub seed: Seed,
     pub opts: Opts,
     pub events: broadcast::Sender<i64>,
+    /// The name of each agent here whose rules change (`rules_change`): what wakes it, whom it mutes. Its open streams say so.
+    pub rules_said: broadcast::Sender<String>,
     pub outbound: mpsc::Sender<Envelope>,
     /// Wakes the periodic sync early: a newly trusted peer, or a key grant for envelopes not here yet.
     pub resync: tokio::sync::Notify,
@@ -307,10 +355,13 @@ pub struct Node {
     pub net_wake: tokio::sync::Notify,
     /// Until when a join under way needs the network, before any other node is on the trust file.
     pub net_wanted: Mutex<Option<std::time::Instant>>,
+    /// The way to the relays that the network is opened with (ways.rs).
+    pub(crate) net_way: Mutex<crate::ways::Ways>,
     /// Why the network could not be opened the last time, for whoever waits for it (`net::why_shut`).
     pub net_fault: Mutex<Option<String>>,
     /// A peer can ask us to pull from itself, never to dial a third party.
     pub pull: Mutex<HashSet<PublicKey>>,
+    pub(crate) pull_budget: Mutex<crate::net::PullBudget>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// The names each peer takes from this node, as it said in the last sync.
@@ -327,6 +378,8 @@ pub struct Node {
     grants_waiting: Mutex<Option<(u64, i64)>>,
     /// Whom the guests' nodes may write to here (`guest`).
     pub(crate) guests: Mutex<crate::guest::Guests>,
+    /// Letters that were refused, here and by peers (`refusals`).
+    pub(crate) refusals: Mutex<crate::refusals::Refusals>,
     /// The answers of the last hour in each current (`Node::count_answer`).
     pub(crate) answers: Mutex<HashMap<String, crate::guard::Answers>>,
     /// The key records each peer has from here.
@@ -345,16 +398,16 @@ pub struct Node {
     pub blocks: watch::Sender<u64>,
     /// Changes when one of them has something to tell its agent's host sooner than before.
     pub live_news: watch::Sender<u64>,
+    /// Room for each agent's tool calls that take a while (`mcpl::AT_WORK`), over all its connections.
+    pub at_work: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     /// The mail an agent's host last left unanswered, by the agent's key, and how many times (`mcpl::patience`).
     pub unanswered: Mutex<HashMap<String, (i64, u32)>>,
     /// What the guards of agents here are busy with (leaving.rs).
     pub guard_asked: crate::leaving::Asked,
+    pub(crate) waiting: crate::waits::Waiting,
     pub(crate) rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
     touched: Mutex<HashMap<String, i64>>,
     auth_seen: Mutex<HashSet<String>>,
-    /// Agent keys a post-capable /ui session lent this node (in memory only, until the session expires): agent key ->
-    /// (seed, expiry ms).
-    lent: Mutex<HashMap<String, (Seed, i64)>>,
     /// Envelopes and attachments refused, by id or (`OneCopy`) by peer and id, with the trust generation (`trust`) they
     /// were refused at and, if deferred (`Deferred`), until when: sync skips a deferred one until then and a refused
     /// one until trust, certificates, held identities or a current's vouch change. Each is logged once.
@@ -372,6 +425,9 @@ pub struct Node {
     audience_at: Mutex<Option<(u64, i64)>>,
     /// An agent here said yes to a current: `check_audience` looks again though no membership event came.
     pub(crate) audience_again: std::sync::atomic::AtomicBool,
+    /// Currents whose members changed at a time that posts from here may lie after (`pass_on_late`).
+    joined_late: Mutex<HashMap<String, Joined>>,
+    late_begun: std::sync::atomic::AtomicBool,
     /// `trust` when all had been told who is left out of a current here (`tell_left_out`).
     left_out_at: std::sync::atomic::AtomicU64,
     /// When (ms) an agent may hear of the adds that were held back; 0: none are.
@@ -411,6 +467,11 @@ pub fn revocation_cut(ts: i64, arrived: i64, standing: Standing) -> i64 {
     ts.max(match standing { Standing::In(at) => at.min(arrived), _ => arrived })
 }
 
+/// What a sealed letter is counted with before it is opened.
+fn sealed_bytes(env: &Envelope) -> usize {
+    env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>()
+}
+
 /// A receipt to send: (envelope id, the agent that owes it, "delivered" or "read").
 pub type Owed = (String, String, &'static str);
 /// Mail to more readers than this gets no receipts (and no undelivered notice).
@@ -419,6 +480,11 @@ pub const RECEIPTS_THREAD: &str = "receipts";
 /// Key grants per grant message, and the length every grant's meta is padded to (a full chunk's, with the longest
 /// id of a current, fits).
 const GRANT_CHUNK: usize = 64;
+/// How long a member's key is waited for after an add (`Node::pass_on_late`), how often that is looked at, and how far back the
+/// first look after a start goes.
+const LATE_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
+const LATE_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+const LATE_AT_START_MS: i64 = 14 * 86_400_000;
 const GRANT_META_LEN: usize = 9 * 1024;
 /// Stored grants that get their second look in one round of upkeep (`retake_grants`).
 const GRANTS_PER_ROUND: usize = if cfg!(test) { 2 } else { 200 };
@@ -479,6 +545,7 @@ impl Node {
     ) -> Node {
         let (events, _) = broadcast::channel(4096);
         let (trust_out, _) = broadcast::channel(256);
+        let (rules_said, _) = broadcast::channel(256);
         let (receipt_tx, receipt_rx) = mpsc::unbounded_channel();
         let node = Node {
             store,
@@ -488,6 +555,9 @@ impl Node {
             openers: Mutex::new(HashMap::new()),
             kem_missing: Mutex::new(HashMap::new()),
             kem_warned: Mutex::new(HashMap::new()),
+            states: Default::default(),
+            states_by: Mutex::new(members.clone()),
+            places: Default::default(),
             written: Default::default(),
             sending: Mutex::new(()),
             roster: RwLock::new(Vec::new()),
@@ -500,12 +570,15 @@ impl Node {
             seed: seed.clone(),
             opts,
             events,
+            rules_said,
             outbound,
             resync: tokio::sync::Notify::new(),
             net_wake: tokio::sync::Notify::new(),
             net_wanted: Mutex::new(None),
+            net_way: Mutex::default(),
             net_fault: Mutex::new(None),
             pull: Mutex::new(HashSet::new()),
+            pull_budget: Mutex::default(),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
             known_as: Mutex::default(),
@@ -515,6 +588,7 @@ impl Node {
             grant_failed: Default::default(),
             grants_waiting: Default::default(),
             guests: Mutex::default(),
+            refusals: Mutex::default(),
             answers: Mutex::default(),
             keys_given: Mutex::default(),
             issued_kems: Mutex::default(),
@@ -524,12 +598,13 @@ impl Node {
             live: Mutex::default(),
             blocks: watch::channel(0).0,
             live_news: watch::channel(0).0,
+            at_work: Mutex::default(),
             unanswered: Mutex::default(),
             guard_asked: Default::default(),
+            waiting: Default::default(),
             rates: Mutex::new(HashMap::new()),
             touched: Mutex::new(HashMap::new()),
             auth_seen: Mutex::new(HashSet::new()),
-            lent: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
             meter: Mutex::default(),
             sealed_seen: Mutex::new(HashSet::new()),
@@ -538,6 +613,8 @@ impl Node {
             receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
             audience_again: false.into(),
+            joined_late: Default::default(),
+            late_begun: false.into(),
             left_out_at: u64::MAX.into(),
             added_due: 0.into(),
             anchor_key: currents_core::sigs::KeyPair::new(seed.clone(), currents_core::sigs::SUITE_HYBRID)
@@ -705,7 +782,6 @@ impl Node {
         out
     }
 
-
     /// Whether this node writes only v2 (no v1 fallback for a reader without an ML-KEM key).
     pub fn v2_only(&self) -> bool {
         self.v2_only_at(now_millis())
@@ -734,22 +810,6 @@ impl Node {
             *first = now;
         }
         now - *first >= KEM_GRACE_MS
-    }
-
-    /// Every send (API, /ui, MCPL, the operations on currents) goes through here: while a reader's ML-KEM key may still
-    /// arrive (503 NO_KEM), or the key of somebody who was let in (`key_is_coming`), sync now and try again, up to KEM_WAIT. Blocking: call it off the async runtime.
-    pub fn awaiting_kem<T>(&self, f: impl Fn(&Node) -> Result<T, ApiError>) -> Result<T, ApiError> {
-        let deadline = std::time::Instant::now() + KEM_WAIT;
-        loop {
-            match f(self) {
-                Err(e) if (e.status == 503 && e.message.starts_with(NO_KEM) || e.message.ends_with(KEY_COMING))
-                    && std::time::Instant::now() < deadline => {
-                    self.resync.notify_one();
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                }
-                other => return other.map_err(|e| self.or_no_way(e)),
-            }
-        }
     }
 
     /// E, but for a key that doesn't come although their computer may well be on, as the two have no way to each other.
@@ -783,6 +843,9 @@ impl Node {
         let epoch = now.div_euclid(ROTATION_MS);
         let names: Vec<String> = nodes.iter().map(fmt_key).collect();
         let mut out = Vec::new();
+        // The public key of a seed takes a while to work out: once each, however many keys are asked for, and only if one is.
+        let held = std::cell::LazyCell::new(|| self.held().into_iter().map(|(_, s)| (s.public(), s)).collect::<HashMap<_, _>>());
+        let seed_of = |k: &PublicKey| held.get(k).cloned();
         if hybrid {
             let mut records = self.store.peer_hybrid_keys(&names, epoch)?;
             records.extend(self.store.peer_hybrid_keys(&names, epoch - 1)?);
@@ -800,7 +863,7 @@ impl Node {
                 // A sync may be storing this node's keys right now, its six-hour record before its identity's
                 // (`net::take_keys`). So the identity's is read first and the six-hour records once more after it: with
                 // an ML-KEM key from that sync, its six-hour key is there too.
-                let identity = self.identity_target(n, true)?;
+                let identity = self.identity_target(n, true, seed_of)?;
                 let name = [fmt_key(n)];
                 let mut late = self.store.peer_hybrid_keys(&name, epoch)?;
                 late.extend(self.store.peer_hybrid_keys(&name, epoch - 1)?);
@@ -823,7 +886,7 @@ impl Node {
                     Some(x) => out.push(Wrap { key: *n, target: Target { x, kem: None }, epoch: true }),
                     None => {
                         tracing::info!("no recent encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
-                        out.push(Wrap { key: *n, target: self.identity_target(n, false)?, epoch: false });
+                        out.push(Wrap { key: *n, target: self.identity_target(n, false, seed_of)?, epoch: false });
                     }
                 }
             }
@@ -831,15 +894,16 @@ impl Node {
         for k in audience.iter().filter(|k| !node_keys.contains(*k)) {
             let homed = agents.iter().filter(|a| a.key == *k).any(|a| a.homes.iter().any(|h| listed.contains(h)));
             if !homed {
-                out.push(Wrap { key: *k, target: self.identity_target(k, hybrid)?, epoch: false });
+                out.push(Wrap { key: *k, target: self.identity_target(k, hybrid, seed_of)?, epoch: false });
             }
         }
         Ok(out)
     }
 
     /// An identity's long-lived wrap target: X25519 from its Ed25519 key and, with `hybrid`, its ML-KEM key (derived
-    /// here for this node and the identities it holds, else from the identity's signed record, if one has arrived).
-    fn identity_target(&self, key: &PublicKey, hybrid: bool) -> Result<Target> {
+    /// here for this node and the identities it holds, which `seed_of` finds, else from the identity's signed record, if one has
+    /// arrived).
+    fn identity_target(&self, key: &PublicKey, hybrid: bool, seed_of: impl Fn(&PublicKey) -> Option<Seed>) -> Result<Target> {
         #[cfg(test)]
         if let Some(f) = tests::BEFORE_IDENTITY.take() {
             f(self);
@@ -848,8 +912,7 @@ impl Node {
         if !hybrid {
             return Ok(Target { x, kem: None });
         }
-        let local = if *key == self.me() { Some(self.seed.clone()) }
-                    else { self.held().into_iter().map(|(_, s)| s).find(|s| s.public() == *key) };
+        let local = if *key == self.me() { Some(self.seed.clone()) } else { seed_of(key) };
         let kem = match local {
             Some(seed) => Some(seed.kem().public()),
             None => self.store.identity_kem(key, &self.members.read().unwrap(), self.kel_view().hybrid_key(key).as_ref())?,
@@ -860,23 +923,20 @@ impl Node {
     /// Keys that may open an envelope dated `ts_ms`: the node's identity key, held agent keys, and its rotating keys
     /// for that interval and the ones beside it (clock differences).
     pub fn opening_keys(&self, ts_ms: i64) -> Vec<OpeningKey> {
-        let epoch = ts_ms.div_euclid(currents_core::node_key::ROTATION_MS);
-        let mut seeds: Vec<(Seed, bool)> = self.epoch_keys.read().unwrap().iter()
-            .filter(|(e, _)| (e - epoch).abs() <= 1).map(|(_, s)| (s.clone(), true)).collect();
-        seeds.push((self.seed.clone(), false));
+        let mut seeds = self.own_seeds(ts_ms);
         seeds.extend(self.held().into_iter().map(|(_, s)| (s, false)));
         seeds.extend(self.retired_seeds().into_iter().map(|s| (s, false)));
-        let mut cache = self.openers.lock().unwrap();
-        let out: Vec<OpeningKey> = seeds.iter().map(|(s, epoch_role)| {
-            cache.entry((s.public(), *epoch_role))
-                .or_insert_with(|| if *epoch_role { OpeningKey::epoch(s) } else { OpeningKey::identity(s) }).clone()
-        }).collect();
-        // Retired epoch keys and dropped agents leave the cache once it grows past what is in use.
-        if cache.len() > 2 * out.len() + 16 {
-            let live: HashSet<(PublicKey, bool)> = seeds.iter().map(|(s, e)| (s.public(), *e)).collect();
-            cache.retain(|k, _| live.contains(k));
-        }
-        out
+        self.openers_of(&seeds)
+    }
+
+    /// Wipes from memory the opening keys whose seeds this node no longer has: those of ended intervals, of agents that are
+    /// gone, and replaced identity keys past their time, whose files go here too (`retired_seeds`).
+    pub(crate) fn forget_ended_keys(&self) {
+        let mut live: HashSet<(PublicKey, bool)> = self.epoch_keys.read().unwrap().iter().map(|(_, s)| (s.public(), true)).collect();
+        live.insert((self.seed.public(), false));
+        live.extend(self.held().iter().map(|(_, s)| (s.public(), false)));
+        live.extend(self.retired_seeds().iter().map(|s| (s.public(), false)));
+        self.openers.lock().unwrap().retain(|k, _| live.contains(k));
     }
 
     /// Keeps the ML-KEM key record of an identity, with its signature in the one exact form. One that is here stays, unless
@@ -897,6 +957,32 @@ impl Node {
             if held == record || (counts(&held).unwrap_or(0), held.sig == exact(&held.sig)) >= (new, true) { return Ok(false); }
         }
         self.store.put_identity_kem(&record, true)
+    }
+
+    /// The node's own of `opening_keys`, without its agents'. Whatever is written here has a slot for one of them
+    /// (`wrap_targets`), so they open it, and how many agents live here makes no difference. What others wrote is tried
+    /// with all keys.
+    fn own_opening_keys(&self, ts_ms: i64) -> Vec<OpeningKey> {
+        self.openers_of(&self.own_seeds(ts_ms))
+    }
+
+    /// (seed, whether it is one of the rotating ones)
+    fn own_seeds(&self, ts_ms: i64) -> Vec<(Seed, bool)> {
+        let epoch = ts_ms.div_euclid(currents_core::node_key::ROTATION_MS);
+        let mut seeds: Vec<(Seed, bool)> = self.epoch_keys.read().unwrap().iter()
+            .filter(|(e, _)| (e - epoch).abs() <= 1).map(|(_, s)| (s.clone(), true)).collect();
+        seeds.push((self.seed.clone(), false));
+        seeds
+    }
+
+    fn openers_of(&self, seeds: &[(Seed, bool)]) -> Vec<OpeningKey> {
+        #[cfg(test)]
+        tests::KEYS_TRIED.set(tests::KEYS_TRIED.get() + seeds.len());
+        let mut cache = self.openers.lock().unwrap();
+        seeds.iter().map(|(s, epoch_role)| {
+            cache.entry((s.public(), *epoch_role))
+                .or_insert_with(|| if *epoch_role { OpeningKey::epoch(s) } else { OpeningKey::identity(s) }).clone()
+        }).collect()
     }
 
     /// Identities this node may wrap mail to: the member list's agents and nodes, and the certified agents it knows.
@@ -1001,6 +1087,7 @@ impl Node {
         })?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
         self.keep_to_invited(env, o, members, granted)?;
+        self.mark_earlier(env, o, members)?;
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
         if let Some(c) = &carried {
             if self.store.put_cert(c).unwrap_or(false) {
@@ -1014,16 +1101,22 @@ impl Node {
         self.roster.read().unwrap().clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn own_seed(&self) -> &Seed {
+        &self.seed
+    }
+
     pub(crate) fn me(&self) -> PublicKey {
         self.seed.public()
     }
 
-    /// Whether this node lets no other node in and has asked none to come: all its agents are on this computer.
+    /// Whether this node lets no other node in and has asked none to come, or not taken that back within the last 15 minutes: all its
+    /// agents are on this computer.
     pub fn is_alone(&self) -> Result<bool> {
         let me = self.me();
         if self.members.read().unwrap().node_keys().iter().any(|k| *k != me) { return Ok(false); }
         if self.net_wanted.lock().unwrap().is_some_and(|t| t > std::time::Instant::now()) { return Ok(false); }
-        Ok(!crate::invite::any_open(self)?)
+        Ok(!crate::invite::any_awaited(self)?)
     }
 
     /// Reload only from the local configuration file. Remote input never changes peer trust.
@@ -1074,6 +1167,7 @@ impl Node {
                 "{s}; currents gets a certificate from this node on first use (POST /api/agents), or pin the agent in this host's trust file")),
             Refusal::Bad(s) => ApiError::new(401, format!("token refused: {s}")),
         })?;
+        from_before_the_start(c.iat_ms, now)?;
         if !self.store.use_token(&c.name, &c.jti, c.exp_ms, now)? {
             return Err(ApiError::new(401, "token refused: already used (agent tokens are single-use; mint a fresh one)"));
         }
@@ -1087,6 +1181,7 @@ impl Node {
         let now = now_millis();
         let c = currents_core::agent_token::verify_node(token, &self.seed.public(), now, &self.members.read().unwrap())
             .map_err(|r| ApiError::new(401, format!("token refused: {r}")))?;
+        from_before_the_start(c.iat_ms, now)?;
         if !self.store.use_token(NODE_VIEW, &c.jti, c.exp_ms, now)? {
             return Err(ApiError::new(401, "token refused: already used"));
         }
@@ -1183,6 +1278,9 @@ impl Node {
                 "this node holds no identity file for {name} with that key: certify writes the key to this node's \
                  identities_dir first (the client's CURRENTS_DIR/identities must be one of them)")));
         }
+        if self.store.certs_from(&fmt_key(&me))? >= crate::store::MAX_CERTS_PER_NODE {
+            return Err(ApiError::new(409, format!("this computer has given out {} names, as many as one can: {name} can't be added. Go on under a name it has already", crate::store::MAX_CERTS_PER_NODE)));
+        }
         self.rate("node", "certificate", 60)?;
         let cert = Cert::issue(&self.seed, self.bound_network(&list).as_deref(), name, &k, &now_ts());
         self.store.put_cert(&cert)?;
@@ -1226,13 +1324,22 @@ impl Node {
         Ok(out)
     }
 
+    fn store_cert(&self, list: &MemberList, c: &Cert) -> Result<bool> {
+        anyhow::ensure!(list.accepts(c) || self.kel_accepts_cert(list, c),
+                        "certificate for {:?} from a node not trusted for that name", c.name);
+        self.store.put_cert(c)
+    }
+
+    fn store_revocation(&self, list: &MemberList, r: &Revocation) -> Result<bool> {
+        r.check(list)?;
+        anyhow::ensure!(list.is_node(&parse_key(&r.node)?), "revocation from a node that is not trusted");
+        self.store.put_revocation(r)
+    }
+
     /// A certificate from a peer: kept if this host trusts its node for the name. Ok(true) when new here.
     pub fn take_cert(&self, c: &Cert) -> Result<bool> {
         let list = self.members.read().unwrap().clone();
-        anyhow::ensure!(list.accepts(c) || self.kel_accepts_cert(&list, c),
-                        "certificate for {:?} from a node not trusted for that name", c.name);
-
-        let new = self.store.put_cert(c)?;
+        let new = self.store_cert(&list, c)?;
         if new { self.refresh(); }
         Ok(new)
     }
@@ -1275,10 +1382,34 @@ impl Node {
 
     /// A revocation from a peer: kept if signed by a node on the trust file. Ok(true) when new here.
     pub fn take_revocation(&self, r: &Revocation) -> Result<bool> {
-        r.check(&self.members.read().unwrap())?;
-        anyhow::ensure!(self.members.read().unwrap().is_node(&parse_key(&r.node)?), "revocation from a node that is not trusted");
-        let new = self.store.put_revocation(r)?;
+        let list = self.members.read().unwrap().clone();
+        let new = self.store_revocation(&list, r)?;
         if new { self.refresh(); }
+        Ok(new)
+    }
+
+    /// `take_revocation` and `take_cert` for all that a peer has sent: one write, and the agents are read anew once.
+    pub fn take_trust(&self, revocations: &[Revocation], certs: &[Cert]) -> Result<usize> {
+        let list = self.members.read().unwrap().clone();
+        let mut refused = Vec::new();
+        let revocations: Vec<&Revocation> = revocations.iter().filter(|r| match r.check(&list) {
+            Ok(_) if parse_key(&r.node).is_ok_and(|k| list.is_node(&k)) => true,
+            Ok(_) => { refused.push(anyhow::anyhow!("revocation from a node that is not trusted")); false }
+            Err(e) => { refused.push(e); false }
+        }).collect();
+        let certs: Vec<&Cert> = certs.iter().filter(|c| {
+            let fine = list.accepts(c) || self.kel_accepts_cert(&list, c);
+            if !fine { refused.push(anyhow::anyhow!("certificate for {:?} from a node not trusted for that name", c.name)); }
+            fine
+        }).collect();
+        let mut new = 0;
+        if !revocations.is_empty() || !certs.is_empty() {
+            let (n, full) = self.store.put_trust(&revocations, &certs)?;
+            new = n;
+            refused.extend(full);
+        }
+        for e in refused { tracing::debug!("sync: refused a certificate or revocation: {e:#}"); }
+        if new > 0 { self.refresh(); }
         Ok(new)
     }
 
@@ -1436,22 +1567,20 @@ impl Node {
 
     /// `post`, sealed to what `keys` gives, if there is one: a reaction goes to the readers of its letter, whom no "to" names.
     pub(crate) fn post_to(&self, who: &Caller, body: &Value, keys: Option<&Keys>) -> Result<Posted, ApiError> {
-        self.post_by(who, body, keys, false)
+        self.post_by(who, body, keys, By::default())
     }
 
-    /// `own`: the node wrote it itself for `who`, so the agent's guard isn't asked (leaving.rs). Everything whose words come
-    /// from a caller goes through `post` or `post_to`, whatever kind it says it is.
-    fn post_by(&self, who: &Caller, body: &Value, keys: Option<&Keys>, own: bool) -> Result<Posted, ApiError> {
+    fn post_by(&self, who: &Caller, body: &Value, keys: Option<&Keys>, by: By) -> Result<Posted, ApiError> {
         // The guard takes its time, and who can read the letter may change meanwhile. So after each yes all is worked out
         // anew; if nothing has changed the yes holds, and the letter goes out.
         for _ in 0..4 {
-            if let Some(p) = self.post_once(who, body, keys, own)? { return Ok(p) }
+            if let Some(p) = self.post_once(who, body, keys, by)? { return Ok(p) }
         }
         Err(ApiError::new(409, "not sent: who can read it changed each time while your guard looked at it. Send it again"))
     }
 
     /// None: the guard has said yes just now.
-    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, own: bool) -> Result<Option<Posted>, ApiError> {
+    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent }: By) -> Result<Option<Posted>, ApiError> {
         if !self.active(who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
         }
@@ -1563,15 +1692,18 @@ impl Node {
                     _ => None,
                 };
                 Self::recipients(&members, &agents, narrowed.as_deref().unwrap_or(&to), &who.name, mode).inspect_err(|e| {
-                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`awaiting_kem`)
+                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`waits::for_key`)
                 })?
             }
         };
-        // The node signs with the caller's agent key, which it holds (identities_dir) or was lent (/ui), so the
-        // envelope carries a signature instead of the caller's bearer token (README.md, Security).
-        let (key, seed) = self.local_key(who).ok_or_else(|| ApiError::new(400, format!(
-            "this node does not hold {}'s agent key: add identities_dir to its config (the folder with the identity files)",
-            who.name)))?;
+        // The node signs with the caller's agent key, which it holds (identities_dir) or the page lent for this (/ui), so
+        // the envelope carries a signature instead of the caller's bearer token (README.md, Security).
+        let (key, seed) = match lent {
+            Some(seed) => { who.owns(seed)?; (who.key.clone(), seed.clone()) }
+            None => self.local_key(who).ok_or_else(|| ApiError::new(400, format!(
+                "this node does not hold {}'s agent key: add identities_dir to its config (the folder with the identity files)",
+                who.name)))?,
+        };
         // A refusal that the caller retries after a sync must not use up the sender's hourly allowance, nor one by its guard.
         let giveback = || {
             if !bookkeeping {
@@ -1719,7 +1851,8 @@ impl Node {
         let mut file_ids = Vec::new();
         let mut files = Vec::new();
         for (mut f, plain) in attached {
-            self.rate(&who.sub, "upload", 60)?;
+            // Not as "upload": each file was counted there when it was handed in, and 60 would be 30.
+            self.rate(&who.sub, "attachment", 60)?;
             let plain = plain.ok_or_else(|| ApiError::new(409, "an attachment has not reached this node yet; try again soon"))?;
             let (blob, key) = currents_core::crypto::seal_blob(&plain)?;
             let id = blake3::hash(&blob).to_hex().to_string();
@@ -1766,11 +1899,13 @@ impl Node {
         env.sign(&self.seed, self.bound_network(&self.members.read().unwrap()).as_deref());
         // Refuse to write what no other node would accept (e.g. this node is not on the member list).
         let (v, o) = env
-            .verify_by(&members, &agents, now_millis(), &self.opening_keys(env.ts_ms()))
+            .verify_by(&members, &agents, now_millis(), &self.own_opening_keys(env.ts_ms()))
             .map_err(|e| ApiError::new(503, format!("this node cannot write mail: {e}")))?;
         let mut readers = (mode == Mode::Private).then(|| readers_of(&self.reader_agents(&agents), &o.header));
         let extra = crate::store::Extra {
-            hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide, ..extra };
+            hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide,
+            // In one step with the letter. One that nobody owes a receipt for is passed over when it is due.
+            alarm: (!bookkeeping && mode == Mode::Private).then(|| t + self.undelivered_minutes() as i64 * 60_000), ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         if ahead { self.store.note_sent_ahead(&env.id)?; }
@@ -1794,9 +1929,7 @@ impl Node {
         if says_yes {
             self.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if !bookkeeping && !self.receipt_readers(&row).is_empty() {
-            let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
-            let _ = self.store.add_alarm(&row.env_id, t + minutes as i64 * 60_000);
+        if !bookkeeping {
             self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
         }
         let _ = self.events.send(row.id);
@@ -1831,10 +1964,10 @@ impl Node {
         let far = ts_from_millis(now + currents_core::envelope::FUTURE_SKEW_MS);
         let theirs = ts_from_millis(now + THEIRS_AHEAD_MS);
         // (whether it concerns them, id, date, writer). A removal names only what concerns those who go, so nothing else fills it.
-        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.into_iter().filter(|r| r.1 >= theirs)
+        let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.iter().filter(|r| r.1 >= theirs)
             .filter_map(|r| {
-                let e = Meta::parse(&r.3).ok()?.event.filter(|e| !matches!(e, Event::Vouch { .. }))?;
-                Some((Self::concerns(current, &e, &r.2, &who), r.0, r.1, r.2))
+                let e = Meta::stored(&r.3).ok()?.event.filter(|e| !matches!(e, Event::Vouch { .. }))?;
+                Some((Self::concerns(current, &e, &r.2, &who), r.0.clone(), r.1.clone(), r.2.clone()))
             })
             .filter(|r| r.0 || out.is_empty())
             .partition(|r| out.contains(&norm(&r.3)));
@@ -1902,7 +2035,7 @@ impl Node {
     /// by. What helps is said with it, and who may have such a node: a peer's version isn't known here. `{}`: nobody does.
     fn stay_by_date(&self, current: &str, names: &[String]) -> Result<Value, ApiError> {
         use currents_core::current::{fold, Folded, Meta};
-        let steps: Vec<_> = self.store.event_steps(current)?.into_iter().filter_map(|r| Some((r.0, r.1, r.2, Meta::parse(&r.3).ok()?))).collect();
+        let steps: Vec<_> = self.store.event_steps(current)?.iter().cloned().filter_map(|r| Some((r.0, r.1, r.2, Meta::stored(&r.3).ok()?))).collect();
         if steps.iter().all(|s| s.3.after().is_empty()) { return Ok(json!({})) }
         let mut events: Vec<Folded> = steps.iter().filter_map(|(id, ts, from, m)| Some(Folded { id, ts, from, event: m.event.as_ref()?, known: None, after: &[] })).collect();
         let state = fold(current, &mut events);
@@ -1932,7 +2065,7 @@ impl Node {
         later.dedup();
         // One date for each change is enough to look at; a clock that ran far ahead for long leaves no more than these.
         later.truncate(100);
-        let metas: Vec<_> = steps.iter().filter_map(|r| Some((r, Meta::parse(&r.3).ok()?))).collect();
+        let metas: Vec<_> = steps.iter().filter_map(|r| Some((r, Meta::stored(&r.3).ok()?))).collect();
         let mut events: Vec<Folded> = metas.iter().filter_map(|(r, m)| Some(Folded { id: &r.0, ts: &r.1, from: &r.2, event: m.event.as_ref()?, known: None, after: &[] })).collect();
         let (me, agents) = (self.me(), self.agents());
         let mut away: Vec<&String> = names.iter().filter(|n| currents_core::members::named(&agents, n).any(|a| !(a.homes.is_empty() || a.homes.contains(&me)))).collect();
@@ -1962,10 +2095,10 @@ impl Node {
         };
         let Some(state) = self.current_state(current)?.filter(|s| s.private()) else { return Ok(raw) };
         // (whether it is a topic, whether nothing is left of it, its id)
-        let mut all: Vec<(bool, bool, String)> = self.store.event_steps(current)?.into_iter().filter(|r| out.contains(&norm(&r.2)))
-            .filter_map(|r| match Meta::parse(&r.3).ok()?.event {
-                Some(Event::Add { members }) => Some((false, !members.iter().any(|m| state.is_member(m)), r.0)),
-                Some(Event::Topic { topic }) => Some((true, topic != state.topic, r.0)),
+        let mut all: Vec<(bool, bool, String)> = self.store.event_steps(current)?.iter().filter(|r| out.contains(&norm(&r.2)))
+            .filter_map(|r| match Meta::stored(&r.3).ok()?.event {
+                Some(Event::Add { members }) => Some((false, !members.iter().any(|m| state.is_member(m)), r.0.clone())),
+                Some(Event::Topic { topic }) => Some((true, topic != state.topic, r.0.clone())),
                 _ => None,
             }).collect();
         all.sort_by_key(|(topic, idle, _)| (*idle, *topic));
@@ -1984,8 +2117,8 @@ impl Node {
     fn after_known_events(&self, current: &str, event: &currents_core::current::Event, by: &str, t: i64, now: i64) -> Result<i64> {
         use currents_core::current::{Event, Meta};
         let out = Self::who_goes(Some(event), by);
-        let last = self.store.event_steps(current)?.into_iter()
-            .filter(|r| match Meta::parse(&r.3).ok().and_then(|m| m.event) {
+        let last = self.store.event_steps(current)?.iter()
+            .filter(|r| match Meta::stored(&r.3).ok().and_then(|m| m.event) {
                 None | Some(Event::Vouch { .. }) => false,
                 Some(e) => out.is_empty() || Self::concerns(current, &e, &r.2, &out),
             })
@@ -2062,7 +2195,7 @@ impl Node {
             let Some(letter) = self.private_letter_last(who, name)? else { return Ok(()) };
             let id = currents_core::short_id(&letter.env_id);
             return Err(ApiError::new(409, format!(
-                "not sent: \"{name}\" is an open thread that every trusted node and agent can read, and the last letter to you there, {id}, is \
+                "not sent: \"{name}\" is an open thread, which every agent on this computer and on those it trusts in full can read, and the last letter to you there, {id}, is \
                  private. To answer it, answer with replyTo {id} in the channel, or run: currents reply {id} TEXT. If this is for everyone, \
                  say so: \"open\": true with the post (the tool current_send), or currents send --open --to all --thread {name} TEXT")));
         }
@@ -2077,7 +2210,7 @@ impl Node {
         }
         let new = if used { "" } else { ", and you have not written there before" };
         Err(ApiError::new(409, format!(
-            "not sent: \"{name}\" is an open thread that every trusted node and agent can read{new}.{hint} If it is for everyone, say so: \
+            "not sent: \"{name}\" is an open thread, which every agent on this computer and on those it trusts in full can read{new}.{hint} If it is for everyone, say so: \
              \"open\": true with the post, or currents send --open --to all --thread {name} TEXT")))
     }
 
@@ -2092,38 +2225,24 @@ impl Node {
     }
 
     /// The caller's agent key, if this node holds it: an identity named like the caller with the caller's key
-    /// (which the token check already tied to the pin or certificate). (key string, seed)
+    /// (which the token check already tied to the pin or certificate). (key string, seed). It also says that the caller is
+    /// an agent of this computer; a key that its page lent never counts here (`By::lent`).
     pub fn local_key(&self, who: &Caller) -> Option<(String, Seed)> {
         let find = || self.held().into_iter()
             .find(|(n, s)| currents_core::addr::same(n, &who.name) && fmt_key(&s.public()) == who.key)
             .map(|(_, s)| (who.key.clone(), s));
         // A file written a moment ago (a new identity's first command) is read now, not at the next poll.
-        let held = find().or_else(|| self.reload_identities().then(find).flatten());
-        held.or_else(|| {
-            let mut lent = self.lent.lock().unwrap();
-            let now = now_millis();
-            lent.retain(|_, (_, exp)| *exp > now);
-            lent.get(&who.key).filter(|(s, _)| fmt_key(&s.public()) == who.key).map(|(s, _)| (who.key.clone(), s.clone()))
-        })
+        find().or_else(|| self.reload_identities().then(find).flatten())
     }
 
-    /// Lend this node the caller's agent key until `exp_ms` so it can sign the caller's posts from /ui (memory only).
-    pub fn lend_key(&self, who: &Caller, seed: Seed, exp_ms: i64) -> Result<(), ApiError> {
-        who.owns(&seed)?;
-        let mut lent = self.lent.lock().unwrap();
-        let keep = lent.get(&who.key).map_or(0, |(_, e)| *e);
-        lent.insert(who.key.clone(), (seed, exp_ms.max(keep)));
-        Ok(())
-    }
-
-    /// Post as `who` in a current, signed by this node with the caller's held or lent key: the current's plan decides
+    /// Post as `who` in a current, signed by this node with the caller's held key: the current's plan decides
     /// the recipients and mode. `reply_to` is a message id prefix or envelope hash; `event` a membership event.
     pub fn current_send(&self, who: &Caller, current: &str, body: Value, event: Option<&currents_core::current::Event>)
                      -> Result<Posted, ApiError> {
-        self.current_send_by(who, current, body, event, false)
+        self.current_send_by(who, current, body, event, By::default())
     }
 
-    fn current_send_by(&self, who: &Caller, current: &str, mut body: Value, event: Option<&currents_core::current::Event>, own: bool)
+    fn current_send_by(&self, who: &Caller, current: &str, mut body: Value, event: Option<&currents_core::current::Event>, by: By)
                      -> Result<Posted, ApiError> {
         crate::people::no_posts(self, current)?;
         let members = self.members.read().unwrap().clone();
@@ -2137,13 +2256,13 @@ impl Node {
         if let Some(e) = event {
             body["event"] = serde_json::to_value(e).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
         }
-        let mut posted = self.post_by(who, &body, None, own)?;
+        let mut posted = self.post_by(who, &body, None, by)?;
         // The creator vouches again whenever it changes who is in the current, so hosts that trust only some of the
         // members' nodes take the others' mail here (and stop when they leave).
         use currents_core::current::Event;
         if matches!(event, Some(Event::Create { .. } | Event::Add { .. } | Event::Remove { .. }))
             && currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
-            if let Err(e) = self.send_vouch(who, current) {
+            if let Err(e) = self.send_vouch(who, current, by.lent) {
                 tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
             }
         }
@@ -2181,12 +2300,13 @@ impl Node {
     /// What somebody writes in the browser view. An answer to a private letter goes to those who were in it, its sender and
     /// whom it was to, and is private too: that others read the thread changes nothing. `open` with one is refused.
     pub fn page_answer(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool) -> Result<Posted, ApiError> {
-        self.page_answer_with(who, current, text, reply_to, open, &[])
+        self.page_answer_with(who, current, text, reply_to, open, &[], None)
     }
 
     /// `page_answer` with files attached: ids from POST /ui/api/files (or /api/files).
-    pub fn page_answer_with(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool, files: &[String])
-        -> Result<Posted, ApiError> {
+    pub fn page_answer_with(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool, files: &[String],
+                            lent: Option<&Seed>) -> Result<Posted, ApiError> {
+        let by = By { own: false, lent };
         let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
         // A post in a private current is private as well, but its answer belongs there (as in `channel_answer`).
         // A letter that only has the name of a DM or a current is shown beside it (`shown_in`), and answered there.
@@ -2200,7 +2320,7 @@ impl Node {
             }
         };
         let Some(o) = letter else {
-            return self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id), "open": open, "files": files }), None);
+            return self.current_send_by(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id), "open": open, "files": files }), None, by);
         };
         if open {
             return Err(ApiError::new(400, "a reply to private mail must be private too"));
@@ -2215,7 +2335,7 @@ impl Node {
         to.sort();
         to.dedup();
         if to.is_empty() { to.push(me); }
-        self.post(who, &json!({ "to": to.join(","), "thread": o.thread, "text": text, "reply_to": o.env_id, "files": files }))
+        self.post_by(who, &json!({ "to": to.join(","), "thread": o.thread, "text": text, "reply_to": o.env_id, "files": files }), None, by)
     }
 
     /// POST /api/current-ops {op, ...}: new {name, members, topic, open}, add/remove {current, members}, leave
@@ -2271,7 +2391,7 @@ impl Node {
                 if !currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
                     return Err(ApiError::new(403, "only the current's creator vouches for its members"));
                 }
-                self.send_vouch(who, current).map(|_| json!({}))
+                self.send_vouch(who, current, None).map(|_| json!({}))
             }
             "accept" if crate::people::accept(self, who, current)? => Ok(json!({ "people_only": true })),
             "accept" => self.accept_current(who, current),
@@ -2376,7 +2496,7 @@ impl Node {
                     v1
                 } else { keys.clone() };
                 let items: Vec<GrantItem> = keys.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
-                self.post_grants(who, json!({ "to": n, "thread": current, "mode": "private" }), None, &items)?;
+                self.post_grants(who, json!({ "to": n, "thread": current, "mode": "private" }), None, &items, None)?;
             }
             let older = if v1_only.is_empty() { String::new() }
                         else { format!(" (on an older node, fewer: {})", v1_only.join(", ")) };
@@ -2394,11 +2514,11 @@ impl Node {
             }
         }
         if currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
-            if let Err(e) = self.send_vouch(who, current) {
+            if let Err(e) = self.send_vouch(who, current, None) {
                 tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
             }
         } else if plan.mode != Mode::Private {
-            self.grant_open_events(who, current)?;
+            self.grant_open_events(who, current, None)?;
         }
         Ok(note)
     }
@@ -2406,6 +2526,12 @@ impl Node {
     /// A new current `who/name` (private with full history, or open) with `members` that this host knows; returns the
     /// current's id and the names it does not know (to invite).
     pub fn new_current(&self, who: &Caller, name: &str, members: &[String], topic: &str, open: bool)
+                    -> Result<(String, Vec<String>), ApiError> {
+        self.new_current_with(who, name, members, topic, open, None)
+    }
+
+    /// `new_current`, signed with the key its page lent, if it is one of the page's.
+    pub fn new_current_with(&self, who: &Caller, name: &str, members: &[String], topic: &str, open: bool, lent: Option<&Seed>)
                     -> Result<(String, Vec<String>), ApiError> {
         let current = format!("{}/{}", norm(&who.name), name.trim());
         let ok = |c: char| c.is_alphanumeric() || "._-".contains(c);
@@ -2427,7 +2553,7 @@ impl Node {
         if !known.is_empty() {
             text += &format!(" with {}", known.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", "));
         }
-        self.current_send(who, &current, json!({ "text": text }), Some(&event))?;
+        self.current_send_by(who, &current, json!({ "text": text }), Some(&event), By { own: false, lent })?;
         Ok((current, unknown))
     }
 
@@ -2494,7 +2620,8 @@ impl Node {
         let id = blake3::hash(&blob).to_hex().to_string();
         if !self.store.save_upload(&id, &blob, &who.key, name, ty, data.len() as i64,
                                    &currents_core::b64u(&key), now_millis(), MAX_FILES_PER_SUB)? {
-            return Err(ApiError::new(507, "attachment storage quota exceeded"));
+            return Err(ApiError::new(507, "not sent: one agent can attach 1 GB within a day, and this file would go beyond it. \
+                                           Try again when a day has passed since the earlier ones"));
         }
         Ok(json!({ "id": id, "name": name, "type": ty, "size": data.len() }))
     }
@@ -2539,7 +2666,7 @@ impl Node {
         }
         let standing = self.standing(&env)?;
         let writer = parse_key(&env.node)?;
-        let bytes = env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>();
+        let bytes = sealed_bytes(&env);
         self.charge(&writer, [env.keys.len() as f64, bytes as f64], &members)?;
         self.room_for(&writer, bytes, &members)?;
         let read = if members.is_node(&writer) {
@@ -2626,8 +2753,12 @@ impl Node {
     /// Takes a day anchor signed by a node on the trust file. Ok(true) when new here. A day it newly fixes retries
     /// refused envelopes (a revoked certificate's mail may now be shown to be in it).
     pub fn take_anchor(&self, a: &currents_core::anchor::Anchor, now_ms: i64) -> Result<bool> {
-        if self.store.has_anchor(&a.day, &a.node, Some(&a.hash))? {
-            return Ok(false);
+        if let Some(prev) = self.store.anchor_ts(&a.day, &a.node, &a.hash)? {
+            if let (Some(new_ms), Some(prev_ms)) = (currents_core::parse_ts(&a.ts), currents_core::parse_ts(&prev)) {
+                if prev_ms <= new_ms {
+                    return Ok(false);
+                }
+            }
         }
         anyhow::ensure!(self.members.read().unwrap().is_node(&parse_key(&a.node)?), "anchor from a node that is not trusted");
         let network = self.members.read().unwrap().network.clone();
@@ -2695,6 +2826,26 @@ impl Node {
         Ok(true)
     }
 
+    /// Whether another node has just been asked for everything and goes by about the same time as this one: a sync with it
+    /// has finished that began within the last interval of `now`, and its own six-hour key here is of this interval or the
+    /// one before. A node with no other goes by its own clock: nothing sealed waits for it anywhere. One other whose clock
+    /// agrees is enough, so those with a wrong one hold nothing up. What another says makes no key older: which are past
+    /// retention, this node's clock alone decides.
+    pub(crate) fn in_touch(&self, now: i64) -> Result<bool> {
+        let rot = currents_core::node_key::ROTATION_MS;
+        let others: Vec<PublicKey> = self.members.read().unwrap().node_keys().into_iter().filter(|k| *k != self.me()).collect();
+        if others.is_empty() { return Ok(true) }
+        let asked: Vec<String> = {
+            let synced = self.synced.lock().unwrap();
+            others.iter().filter(|k| synced.get(*k).is_some_and(|began| (now - rot..=now).contains(began))).map(fmt_key).collect()
+        };
+        if asked.is_empty() { return Ok(false) }
+        for epoch in [now.div_euclid(rot), now.div_euclid(rot) - 1] {
+            if !self.store.peer_hybrid_keys(&asked, epoch)?.is_empty() || !self.store.peer_encryption_keys(&asked, epoch)?.is_empty() { return Ok(true) }
+        }
+        Ok(false)
+    }
+
     /// Before the epoch seeds `retiring` are deleted: every stored envelope dated where they open (their interval and
     /// the ones beside it) whose content key this node does not keep yet is tried with them. One that opens keeps its
     /// content key under the store key, and, if it was kept sealed and verifies, its header and text as well. After
@@ -2739,7 +2890,7 @@ impl Node {
         extra.hide = screened.hide;
         if screened.gone { files = "[]".into(); }
         let text = (!screened.gone).then_some(o.body.text.as_str());
-        self.store.settle_due(&env.id, &granted.fit)?;
+        self.store.settle_due(&env.id, &h.audience, &granted.fit)?;
         self.store.fill_opened(&env.id, Read { header: h, v, ck: &o.ck }, readers.as_deref(), text, &files, &extra)?;
         // Still sealed: one of the same words is here already, and this one says nothing more.
         if let Some(row) = self.store.row_of(&env.id)?.filter(|r| r.mode != "sealed") { self.take_bookkeeping(&row, &meta, &env.node); }
@@ -2811,6 +2962,7 @@ impl Node {
         };
         Ok(match opened {
             Some(mut o) => {
+                self.room_with_grants(env, sealed_bytes(env), &o, members)?;
                 let mut g = self.granted(env, &o)?;
                 let v = self.verify_read(env, &mut o, members, cut, &mut g.keys)?;
                 crate::people::check_mail(self, env, &mut o, &mut g.keys)?;
@@ -2830,6 +2982,7 @@ impl Node {
             Some(o) => o,
             None => self.open_by_grant(env)?.ok_or_else(not_member)?,
         };
+        self.room_with_grants(env, sealed_bytes(env), &o, members)?;
         let mut g = self.granted(env, &o)?;
         let meta = currents_core::current::Meta::parse(&o.body.meta).map_err(|_| not_member())?;
         let current = self.current_of(&o, &meta)?.ok_or_else(not_member)?;
@@ -2868,7 +3021,7 @@ impl Node {
         self.plan_blobs(env, Some(&o), &members, screened.gone)?;
         let read = Read { header: h, v: &v, ck: &o.ck };
         let text = (!screened.gone).then_some(o.body.text.as_str());
-        self.store.settle_due(&env.id, &granted.fit)?;
+        self.store.settle_due(&env.id, &h.audience, &granted.fit)?;
         let Some(row) = self.store.insert_with(env, Some(read), text, &files_json, readers.as_deref(), now_millis(), &extra)?
         else {
             return Ok(None);
@@ -2901,6 +3054,11 @@ impl Node {
     /// block its sender: it did reach their computer, this one, and one missing among the others would show the block. They
     /// never read it, so no read receipt follows. A letter from elsewhere gets no receipt from them (docs/quiet.md).
     pub fn receipt_readers(&self, r: &Row) -> Vec<String> {
+        Some(self.named_readers(r)).filter(|names| names.len() <= MAX_RECEIPT_READERS).unwrap_or_default()
+    }
+
+    /// The same, however many they are.
+    pub(crate) fn named_readers(&self, r: &Row) -> Vec<String> {
         if !(r.kind == "mail" || r.kind == "post") || r.mode != "private" || r.sender_sub.starts_with("node:")
             || is_broadcast(&r.recipient) || r.thread == RECEIPTS_THREAD {
             return vec![];
@@ -2910,7 +3068,7 @@ impl Node {
             r.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from).collect()
         };
         names.retain(|n| *n != sender);
-        if names.len() > MAX_RECEIPT_READERS { vec![] } else { names }
+        names
     }
 
     /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
@@ -2934,6 +3092,7 @@ impl Node {
         let mut reloaded = false;
         let me = fmt_key(&self.seed.public());
         let mut capable: Option<HashSet<String>> = None;
+        let (fetches, agents, mut owed) = (self.store.fetches_receipts().unwrap_or_default(), self.agents(), Vec::new());
         for r in rows.iter().filter(|r| r.received >= since && r.text.is_some()) {
             for name in self.receipt_readers(r) {
                 // An agent with receipts off sends no read receipts; delivered ones still go out (a node fact, and
@@ -2954,51 +3113,50 @@ impl Node {
                 let kinds: &[&'static str] = if kind == "read" { &["delivered", "read"] } else { &[kind] };
                 for k in kinds.iter().filter(|k| !(read_off && **k == "read")) {
                     if r.writer == me || nodes.contains(&r.writer) {
-                        self.owe(r, &name, k);
-                    } else if let Err(e) = self.store.wait_receipt(&r.env_id, &name, k, &r.writer) {
-                        tracing::warn!("receipt {}: {e:#}", currents_core::short_id(&r.env_id));
+                        self.owe(r, &name, k, &fetches, &agents, &mut owed);
+                    } else {
+                        owed.push(Receipt { of: r.env_id.clone(), agent: name.clone(), kind: k, node: r.writer.clone(), at: String::new(), to: ReceiptTo::Unknown });
                     }
                 }
             }
+        }
+        if let Err(e) = self.store.keep_receipts(&owed) {
+            tracing::warn!("receipts: {e:#}");
         }
     }
 
     /// `node` said in sync that it reads receipts: the receipts that waited for that are owed now.
     pub fn receipt_node(&self, node: &str) {
         match self.store.note_receipt_node(node) {
-            Ok(waiting) => for (of, agent, kind) in waiting {
-                if let Ok(Some(r)) = self.store.row_of(&of) {
-                    self.owe(&r, &agent, if kind == "read" { "read" } else { "delivered" });
+            Ok(waiting) if waiting.is_empty() => {}
+            Ok(waiting) => {
+                let (fetches, agents, mut owed) = (self.store.fetches_receipts().unwrap_or_default(), self.agents(), Vec::new());
+                for (of, agent, kind) in waiting {
+                    if let Ok(Some(r)) = self.store.row_of(&of) {
+                        self.owe(&r, &agent, if kind == "read" { "read" } else { "delivered" }, &fetches, &agents, &mut owed);
+                    }
                 }
-            },
+                if let Err(e) = self.store.keep_receipts(&owed) { tracing::warn!("receipts: {e:#}"); }
+            }
             Err(e) => tracing::warn!("receipts: {e:#}"),
         }
     }
 
     /// A receipt goes only to the sender's home nodes: recorded here when this is one, held for each that fetches
-    /// receipts in sync, so no other node learns it exists. A writer of an older build gets it as mail.
-    fn owe(&self, r: &Row, name: &str, kind: &'static str) {
+    /// receipts in sync (FETCHES), so no other node learns it exists. A writer of an older build gets it as mail. Whoever
+    /// calls this keeps what it adds to OWED.
+    fn owe(&self, r: &Row, name: &str, kind: &'static str, fetches: &HashSet<String>, agents: &[Agent], owed: &mut Vec<Receipt>) {
         let (me, at) = (fmt_key(&self.seed.public()), now_ts());
-        let fetches = self.store.fetches_receipts().unwrap_or_default();
         if r.writer != me && !fetches.contains(&r.writer) {
             let _ = self.receipt_tx.send((r.env_id.clone(), name.to_string(), kind));
             return;
         }
-        let agents = self.agents();
-        let mut homes: HashSet<String> = members::named(&agents, &r.sender).filter(|a| a.sub == r.sender_sub)
+        let mut homes: HashSet<String> = members::named(agents, &r.sender).filter(|a| a.sub == r.sender_sub)
             .flat_map(|a| a.homes.iter().map(fmt_key)).collect();
         homes.insert(r.writer.clone());
         for h in homes {
-            let done = if h == me {
-                self.store.record_receipt(&r.env_id, name, &me, kind, &at)
-            } else if fetches.contains(&h) {
-                self.store.hold_receipt(&r.env_id, name, kind, &h, &at)
-            } else {
-                Ok(())
-            };
-            if let Err(e) = done {
-                tracing::warn!("receipt {}: {e:#}", currents_core::short_id(&r.env_id));
-            }
+            let to = if h == me { ReceiptTo::Here } else if fetches.contains(&h) { ReceiptTo::Fetched } else { continue };
+            owed.push(Receipt { of: r.env_id.clone(), agent: norm(name), kind, node: h, at: at.clone(), to });
         }
     }
 
@@ -3007,19 +3165,24 @@ impl Node {
     /// still unplaced after a day (the message or certificate not here yet keeps the rest held for the next fetch).
     pub fn take_receipts(&self, peer: &str, got: &[crate::store::HeldReceipt]) -> Vec<crate::store::ReceiptKey> {
         let agents = self.agents();
-        got.iter().filter(|(of, agent, kind, at)| {
+        let mut placed = Vec::new();
+        let done: Vec<_> = got.iter().filter(|(of, agent, kind, at)| {
             let Some(t) = currents_core::parse_ts(at).filter(|_| kind == "delivered" || kind == "read") else { return true };
             let reader = self.store.row_of(of).ok().flatten().is_some_and(|orig| self.receipt_readers(&orig).contains(&norm(agent)));
             let homed = members::named(&agents, agent).any(|a| a.homes.iter().any(|h| fmt_key(h) == peer));
             if !(reader && homed) {
                 return t < now_millis() - 86_400_000;
             }
-            if let Err(e) = self.store.record_receipt(of, agent, peer, kind, at) {
-                tracing::warn!("receipt {}: {e:#}", currents_core::short_id(of));
-                return false;
-            }
+            placed.push(Receipt { of: of.clone(), agent: norm(agent), kind: if kind == "read" { "read" } else { "delivered" }, node: peer.into(),
+                                  at: at.clone(), to: ReceiptTo::Here });
             true
-        }).map(|(of, agent, kind, _)| (of.clone(), agent.clone(), kind.clone())).collect()
+        }).map(|(of, agent, kind, _)| (of.clone(), agent.clone(), kind.clone())).collect();
+        // PEER drops what is acknowledged, so all of it is on the disk first. If that fails, PEER holds everything until the next fetch.
+        if let Err(e) = self.store.keep_receipts(&placed) {
+            tracing::warn!("receipts: {e:#}");
+            return vec![];
+        }
+        done
     }
 
     /// Sends one owed receipt (once per message, agent and kind) as private mail from that agent to the sender,
@@ -3040,7 +3203,7 @@ impl Node {
         // Short and of a fixed shape (no thread name), so a receipt stays in the smallest padding bucket.
         let text = format!("{kind} receipt: your message {} {what} {} at {}Z", currents_core::short_id(of), who.name, &at[..16]);
         let body = json!({ "to": orig.sender, "thread": RECEIPTS_THREAD, "mode": "private", "text": text, "meta": meta });
-        match self.post_by(&who, &body, None, true) {
+        match self.post_by(&who, &body, None, By { own: true, lent: None }) {
             Ok(_) => { self.store.claim_receipt(of, name, kind)?; }
             Err(e) => tracing::warn!("{kind} receipt from {} for {}: {}", who.name, currents_core::short_id(of), e.message),
         }
@@ -3049,13 +3212,14 @@ impl Node {
 
     /// Receipts and consents in a stored row: a receipt counts when its sender is one of the message's readers.
     fn take_bookkeeping(&self, row: &Row, meta: &currents_core::current::Meta, writer: &str) {
+        self.note_joined(row, meta);
         if crate::reactions::is_one(meta) { return self.take_reaction(row, meta); }
         self.count_answer(row, now_millis());
         if let Some(rc) = &meta.receipt {
             let reader = self.store.row_of(&rc.of).ok().flatten()
                 .is_some_and(|orig| self.receipt_readers(&orig).contains(&norm(&row.sender)));
             if reader {
-                if let Err(e) = self.store.record_receipt(&rc.of, &row.sender, writer, &rc.kind, &rc.at) {
+                if let Err(e) = self.store.record_receipt(&rc.of, &row.sender, writer, if rc.kind == "read" { "read" } else { "delivered" }, &rc.at) {
                     tracing::warn!("receipt {}: {e:#}", currents_core::short_id(&row.env_id));
                 }
                 self.receipt_node(writer);
@@ -3077,8 +3241,29 @@ impl Node {
         (homes, sends)
     }
 
+    /// Of a post's readers, `names`: who came into its private current only after it and got its key then. It was not sent to
+    /// them, so nobody waits for their receipt.
+    fn added_after(&self, r: &Row, names: &[String], agents: &[Agent]) -> HashSet<String> {
+        if names.is_empty() { return HashSet::new() }
+        // `wrapped_to` of a row has the keys of those who were let in later, too.
+        let keys = match self.store.audience_of(&r.env_id) {
+            Ok(keys) => keys,
+            Err(e) => { tracing::warn!("audience of {}: {e:#}", currents_core::short_id(&r.env_id)); return HashSet::new() }
+        };
+        let sent_to = names_with_keys(&self.reader_agents(agents), &keys);
+        let others: Vec<&String> = names.iter().filter(|n| !sent_to.contains(n)).collect();
+        let Some(current) = crate::reactions::posted_in(r).filter(|_| !others.is_empty()) else { return HashSet::new() };
+        // A member of then whose key is a new one now is in `others`, too: the events tell the two apart.
+        match self.current_states(&current, &[&r.ts]) {
+            Ok(Some((now, then))) if now.private() => others.into_iter().filter(|n| !then[0].is_member(n)).cloned().collect(),
+            Ok(_) => HashSet::new(),
+            Err(e) => { tracing::warn!("members at {}: {e:#}", currents_core::short_id(&r.env_id)); HashSet::new() }
+        }
+    }
+
     /// The receipts of a message for its sender: one entry per reader (name, host, delivered, read), readers with
-    /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it).
+    /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it, "added_later" for a
+    /// member who came after it).
     pub fn receipts_json(&self, r: &Row) -> Value {
         let readers = self.receipt_readers(r);
         let got = self.store.receipts_for(&r.env_id).unwrap_or_default();
@@ -3088,10 +3273,12 @@ impl Node {
         let missing: Vec<&String> = readers.iter().filter(|n| !got.iter().any(|g| g.0 == **n)).collect();
         if !missing.is_empty() {
             let (agents, firsts) = (self.agents(), self.store.receipt_nodes_first().unwrap_or_default());
+            let later = self.added_after(r, &readers, &agents);
             out.extend(missing.into_iter().map(|n| {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, r, n);
                 let left = crate::people::carry::is_left(self, r, &homes.iter().cloned().collect());
                 let mut one = json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left });
+                if later.contains(n) { one["added_later"] = json!(true); }
                 if let Some(names) = self.not_let_in(&r.sender, n, &agents) { one["not_let_in"] = json!(names); }
                 if let Some(why) = self.no_way_to(n, &agents).filter(|_| !left) { one["no_way"] = json!(why); }
                 one
@@ -3100,10 +3287,15 @@ impl Node {
         Value::Array(out)
     }
 
+    fn undelivered_minutes(&self) -> u64 {
+        if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes }
+    }
+
     /// Undelivered notices: for each alarm now due, the readers whose home nodes send receipts but sent no delivery
-    /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines.
+    /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines. Of a post with too many
+    /// readers for receipts the notice gives a number and a few names (`refusals`).
     pub fn check_alarms(&self) {
-        let due = match self.store.take_due_alarms(now_millis()) {
+        let due = match self.store.due_alarms(now_millis()) {
             Ok(d) if !d.is_empty() => d,
             Ok(_) => return,
             Err(e) => return tracing::warn!("alarms: {e:#}"),
@@ -3111,47 +3303,47 @@ impl Node {
         let agents = self.agents();
         let firsts = self.store.receipt_nodes_first().unwrap_or_default();
         let me = fmt_key(&self.seed.public());
-        let minutes = if self.opts.undelivered_minutes == 0 { 10 } else { self.opts.undelivered_minutes };
-        for env_id in due {
+        let minutes = self.undelivered_minutes();
+        let mut untold = HashSet::new(); // a full disk costs no notice: the next look tells it
+        for env_id in due.iter().cloned() {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             if self.told_turned_away(&env_id) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
-            let mut off = HashSet::new();
-            let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
-                let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, &n);
-                sends.then(|| {
-                    off.extend(homes.iter().cloned());
-                    let mut hosts: Vec<String> = homes.iter().map(|h| self.host_name(h)).collect();
-                    hosts.dedup();
-                    format!("{} (node {})", shown_name(&n), hosts.join(" or "))
-                })
+            let named = self.named_readers(&row);
+            let later = self.added_after(&row, &named, &agents);
+            let readers: Vec<&String> = named.iter().filter(|n| !later.contains(*n)).collect();
+            // Its nodes gave no receipts if it had many readers when it came to them.
+            let many = named.len() > MAX_RECEIPT_READERS;
+            let missing: Vec<crate::refusals::Missing> = readers.iter().filter(|n| !got.contains(**n)).filter_map(|n| {
+                let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, n);
+                (sends && !(many && self.has_listed(&env_id, &homes))).then(|| (n.to_string(), homes))
             }).collect();
             if missing.is_empty() {
                 continue;
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
-            let waits = self.waits_for(&row, &agents);
-            let how = if waits.iter().any(|(n, _)| !got.contains(n)) {
-                waits.iter().filter(|(n, _)| !got.contains(n)).map(|(n, names)| not_let_in_text(&row.sender, n, names)).collect::<Vec<_>>().join(". ")
-            } else if crate::people::carry::is_left(self, &row, &off) {
-                "That computer can't be reached right now. The message waits, sealed, with others in a current you share until that \
-                 computer gets it there; yours need not be on then. It waits there for 14 days".to_string()
-            } else if let Some((name, why)) = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n))
-                .find_map(|n| self.no_way_to(&n, &agents).map(|w| (n, w))) {
-                format!("The letter to {} waits here: {why}", shown_name(&name))
-            } else {
-                "That node has not taken it: it may be down or unreachable. The message stays queued and goes \
-                 out when the node is back".to_string()
-            };
-            let text = undelivered(&row, minutes, &missing.join(", "), &how);
+            let names = missing.iter().map(|m| shown_name(&m.0)).collect::<Vec<_>>().join(", ");
+            let many = if readers.len() > MAX_RECEIPT_READERS {
+                let Some(many) = self.many_missing(&row, &missing, readers.len(), sender, &agents) else { continue };
+                Some(many)
+            } else { None };
+            let what = many.as_ref().map_or_else(|| self.few_missing(&row, missing, sender, &agents), |m| m.0.clone());
+            let text = undelivered(&row, minutes, &what);
             match self.store.insert_notice_about(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text, row.current()) {
                 Ok(Some(n)) => {
-                    tracing::info!("undelivered: {} to {} ({})", currents_core::short_id(&env_id), row.recipient, missing.join(", "));
+                    tracing::info!("undelivered: {} to {} ({})", currents_core::short_id(&env_id), row.recipient, names);
+                    if let Some((_, named)) = many { self.note_said(&row, named); }
                     let _ = self.events.send(n.id);
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!("undelivered notice for {}: {e:#}", currents_core::short_id(&env_id)),
+                Err(e) => {
+                    tracing::warn!("undelivered notice for {}: {e:#}", currents_core::short_id(&env_id));
+                    untold.insert(env_id);
+                }
             }
+        }
+        for env_id in due.iter().filter(|e| !untold.contains(*e)) {
+            if let Err(e) = self.store.drop_alarm(env_id).and_then(|_| self.forget_listed(env_id)) { tracing::warn!("alarms: {e:#}"); }
         }
     }
 
@@ -3165,7 +3357,7 @@ impl Node {
             tokio::select! {
                 _ = audience.tick() => {
                     let n = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || n.check_audience()).await;
+                    let _ = tokio::task::spawn_blocking(move || { n.pass_on_late(); n.check_audience(); }).await;
                 }
                 owed = rx.recv() => {
                     let Some((of, name, kind)) = owed else { return };
@@ -3177,7 +3369,11 @@ impl Node {
                 }
                 _ = tick.tick() => {
                     let n = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || { n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); n.tell_left_out(); }).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); n.tell_left_out();
+                        // So that the first search doesn't have to.
+                        if let Err(e) = n.store.note_words().map(drop) { tracing::warn!("the words of the letters here: {e:#}"); }
+                    }).await;
                 }
             }
         }
@@ -3384,7 +3580,7 @@ impl Node {
         let meta = json!({ "ui_consent": consent }).to_string();
         let text = if consent { "consents to showing its mail on its node owners' read-only view" }
                    else { "withdraws its consent to showing its mail on its node owners' read-only view" };
-        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, true)
+        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, lent: None })
     }
 
     /* Names */
@@ -3563,18 +3759,35 @@ pub struct Plan {
     pub names: Option<Vec<String>>,
 }
 
-/// Whether a key grant in `thread` may open `o`: Some(true) for a post or an event of that private current (what
-/// `Store::current_keys` hands on, never a letter beside it), Some(false) for a membership event of that (open) current, None
-/// otherwise. An open current's events are members-mode envelopes sealed
-/// to the hosts their writer trusted then; a host trusted later needs a grant to read them (the create above all).
-fn grantable(o: &Opened, thread: &str) -> Option<bool> {
+/// Somebody was let into a current: posts from here dated `from` or later are looked at, not before `next` and, while something
+/// is missing for it, until `until`.
+struct Joined {
+    from: String,
+    next: std::time::Instant,
+    until: std::time::Instant,
+}
+
+/// What a key grant may open in the current it is posted in.
+enum Grantable {
+    /// A post or an event of a private current (what `Store::current_keys` hands on, never a letter beside it).
+    Private,
+    /// A membership event of an open current: a members-mode envelope, sealed to the hosts its writer trusted then. A host
+    /// trusted later needs a grant to read it (the create above all).
+    Event,
+    /// A post in an open current, for whom was added before it was written and not known yet where it was (`Node::pass_on_late`).
+    OpenPost,
+}
+
+/// What `o` is to a key grant in `thread`, None if none there may open it.
+fn grantable(o: &Opened, thread: &str) -> Option<Grantable> {
     if o.header.thread != thread {
         return None;
     }
     let meta = currents_core::current::Meta::parse(&o.body.meta).ok().filter(|m| m.current.as_deref() == Some(thread))?;
     match o.header.mode {
-        Mode::Private => currents_core::current::creator_of(thread).map(|_| true),
-        Mode::Members => meta.event.map(|_| false),
+        Mode::Private => currents_core::current::creator_of(thread).map(|_| Grantable::Private),
+        Mode::Members if meta.event.is_some() => Some(Grantable::Event),
+        Mode::Members => currents_core::current::creator_of(thread).map(|_| Grantable::OpenPost),
     }
 }
 
@@ -3794,7 +4007,7 @@ impl Node {
         // What was refused from them is asked for again.
         self.trust.send_modify(|g| *g += 1);
         self.resync.notify_one();
-        // Refused while their ML-KEM key is on its way: tried again (`awaiting_kem`), and then they are let in already.
+        // Refused while their ML-KEM key is on its way: tried again (`waits::for_key`), and then they are let in already.
         let (_, unseen) = self.pass_on_own(current, a)?;
         Ok(json!({ "already": false, "note": crate::leaving::unseen(unseen) }))
     }
@@ -3829,12 +4042,99 @@ impl Node {
                 Ok(mark) => self.gone(mark),
                 Err(e) => { held.push(format!("{}'s earlier posts did not go to {}: {}", who.name, a.name, e.message)); continue }
             }
-            self.post_grants(who, json!({ "to": currents_core::current::current_to(current), "thread": current, "mode": "private" }), Some(current), &items)?;
+            self.post_grants(who, json!({ "to": currents_core::current::current_to(current), "thread": current, "mode": "private" }), Some(current), &items, None)?;
         }
         // Without the mark: `allow` again tries again.
         if !held.is_empty() { return Err(ApiError::new(422, format!("{} is let in, but {}", a.name, held.join("; ")))) }
         self.store.set_mark(&done)?;
         Ok((true, unseen))
+    }
+
+    /// An event that lets somebody into a current came: posts written here since then may not be sealed to that one.
+    fn note_joined(&self, row: &Row, meta: &currents_core::current::Meta) {
+        use currents_core::current::Event;
+        let (Some(current), Some(Event::Add { .. } | Event::Vouch { .. })) = (&meta.current, &meta.event) else { return };
+        self.joined(current, &row.ts, std::time::Duration::ZERO, std::time::Instant::now() + LATE_FOR);
+    }
+
+    fn joined(&self, current: &str, from: &str, after: std::time::Duration, until: std::time::Instant) {
+        let next = std::time::Instant::now() + after;
+        let mut late = self.joined_late.lock().unwrap();
+        let j = late.entry(current.to_string()).or_insert_with(|| Joined { from: from.to_string(), next, until });
+        if *from < *j.from { j.from = from.to_string(); }
+        (j.next, j.until) = (j.next.min(next), j.until.max(until));
+    }
+
+    /// Whoever writes in a current before it is known there that somebody was added seals the post without that one. Once the
+    /// add is here, the new member gets the keys of what agents here posted since its date, and of nothing before it.
+    pub(crate) fn pass_on_late(&self) {
+        let now = std::time::Instant::now();
+        // The first time also what a stop came between.
+        if !self.late_begun.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let from = ts_from_millis(now_millis() - LATE_AT_START_MS);
+            match self.store.posted_in(&fmt_key(&self.me()), &from) {
+                Ok(currents) => for c in currents { self.joined(&c, &from, std::time::Duration::ZERO, now + LATE_FOR); },
+                Err(e) => tracing::warn!("posts of the last days: {e:#}"),
+            }
+        }
+        let due: Vec<(String, Joined)> = {
+            let mut late = self.joined_late.lock().unwrap();
+            let names: Vec<String> = late.iter().filter(|(_, j)| j.next <= now).map(|(c, _)| c.clone()).collect();
+            names.into_iter().filter_map(|c| late.remove_entry(&c)).collect()
+        };
+        for (current, j) in due {
+            let again = self.pass_on_late_in(&current, &j.from).unwrap_or_else(|e| {
+                tracing::warn!("{current}: posts from here did not go to a new member yet: {}", e.message);
+                true
+            });
+            if again && now < j.until { self.joined(&current, &j.from, LATE_AGAIN, j.until); }
+        }
+    }
+
+    /// The same for one current and the posts since `from`. Whether a member's key is still on its way.
+    fn pass_on_late_in(&self, current: &str, from: &str) -> Result<bool, ApiError> {
+        if currents_core::current::creator_of(current).is_none() { return Ok(false) }
+        let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok(true) };
+        let me = self.me();
+        let mut own = Vec::new();
+        for who in self.local_agents() {
+            if state.private() && !state.is_member(&who.name) { continue }
+            let posts = self.store.sealed_keys(current, &who.name, &fmt_key(&me), from)?;
+            if !posts.is_empty() { own.push((who, posts)); }
+        }
+        if own.is_empty() { return Ok(false) }
+        let members = self.members.read().unwrap().clone();
+        let mut known = self.agents();
+        known.extend(self.current_vouched(current, &members)?);
+        // The grant goes to all members of now. Where history starts with one's own join, that is only for posts that they all
+        // may read.
+        let all_since = (state.private() && state.history != currents_core::current::History::Full)
+            .then(|| state.members.values().max().cloned()).flatten();
+        let mut waits = false;
+        for (who, posts) in own {
+            let mut items = Vec::new();
+            for (env, ts, keys) in &posts {
+                if all_since.as_ref().is_some_and(|s| ts < s) { continue }
+                let lacks = state.members.iter().filter(|(_, since)| *since <= ts).any(|(name, _)| {
+                    let theirs: Vec<&Agent> = known.iter().filter(|a| norm(&a.name) == *name).collect();
+                    waits |= theirs.is_empty();
+                    // Whoever is at home here reads this store.
+                    !theirs.is_empty() && !theirs.iter().any(|a| a.homes.contains(&me) || keys.contains(&fmt_key(&a.key)))
+                });
+                if !lacks { continue }
+                if let Some(ck) = self.store.content_key(env)? { items.push(GrantItem { env: env.clone(), ck: currents_core::b64u(&ck) }); }
+            }
+            if items.is_empty() { continue }
+            match self.history_may_go(&who, current, &state.members.keys().cloned().collect::<Vec<_>>(), &items) {
+                Ok(mark) => self.gone(mark),
+                // The guard's answer stands.
+                Err(e) => { tracing::warn!("{current}: posts of {} did not go to a new member: {}", who.name, e.message); continue }
+            }
+            let mode = if state.private() { "private" } else { "members" };
+            self.post_grants(&who, json!({ "to": currents_core::current::current_to(current), "thread": current, "mode": mode }), Some(current), &items, None)?;
+            tracing::info!("{current}: {} posts of {} went to who was added before they were written", items.len(), who.name);
+        }
+        Ok(waits)
     }
 
     /// Tells the members of each current at this computer, once per key and quietly, who is left out of it here for the name.
@@ -3886,15 +4186,12 @@ impl Node {
         use currents_core::current::{creator_of, Event, Meta};
         let Some(creator) = creator_of(current).map(norm) else { return Ok(vec![]) };
         let mut latest: Option<(String, String, Vec<currents_core::current::VouchEntry>)> = None;
-        for (id, ts, from, raw, ..) in self.counted_events(current, members)?.0 {
+        for (id, ts, from, raw, node, ..) in self.counted_events(current, members)?.0 {
             if norm(&from) != creator || latest.as_ref().is_some_and(|(t, i, _)| (t, i) >= (&ts, &id)) {
                 continue;
             }
-            let Ok(Meta { event: Some(Event::Vouch { members: entries }), .. }) = Meta::parse(&raw) else { continue };
-            let Some(raw_env) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { continue };
-            let trusted = serde_json::from_str::<Envelope>(&raw_env).ok()
-                .and_then(|e| parse_key(&e.node).ok()).is_some_and(|k| members.is_node(&k));
-            if trusted {
+            let Ok(Meta { event: Some(Event::Vouch { members: entries }), .. }) = Meta::stored(&raw) else { continue };
+            if parse_key(&node).is_ok_and(|k| members.is_node(&k)) {
                 latest = Some((ts, id, entries));
             }
         }
@@ -3930,13 +4227,13 @@ impl Node {
 
     /// Post the creator's vouch for `current`'s members (after it created the current or changed who is in it), then
     /// (open current) the grant of its membership events.
-    pub fn send_vouch(&self, who: &Caller, current: &str) -> Result<(), ApiError> {
+    fn send_vouch(&self, who: &Caller, current: &str, lent: Option<&Seed>) -> Result<(), ApiError> {
         let entries = self.vouch_entries(current)?;
         if !entries.is_empty() {
             let text = format!("vouched for the nodes of {}", entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "));
-            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), true)?;
+            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), By { own: true, lent })?;
         }
-        self.grant_open_events(who, current)?;
+        self.grant_open_events(who, current, lent)?;
         Ok(())
     }
 
@@ -3945,7 +4242,7 @@ impl Node {
     /// membership events. Each event was sealed to the hosts its writer trusted when it was sent, so a host trusted
     /// later has no slot for the create event and no current at all. Posts are not granted. Sent after each add and
     /// vouch, so a host that was stuck gets the keys the next time. Returns how many keys it granted.
-    pub fn grant_open_events(&self, who: &Caller, current: &str) -> Result<usize, ApiError> {
+    fn grant_open_events(&self, who: &Caller, current: &str, lent: Option<&Seed>) -> Result<usize, ApiError> {
         use currents_core::current::creator_of;
         if creator_of(current).is_none() || !self.current_state(current)?.is_some_and(|s| s.created && !s.private()) {
             return Ok(0);
@@ -3954,13 +4251,13 @@ impl Node {
         let members = self.members.read().unwrap().clone();
         let plan = self.current_plan(current, &who.name, None, &members, &self.agents())?;
         let items: Vec<GrantItem> = keys.iter().map(|(env, ck)| GrantItem { env: env.clone(), ck: ck.clone() }).collect();
-        self.post_grants(who, json!({ "to": plan.to, "thread": current, "mode": plan.mode.as_str() }), Some(current), &items)?;
+        self.post_grants(who, json!({ "to": plan.to, "thread": current, "mode": plan.mode.as_str() }), Some(current), &items, lent)?;
         Ok(keys.len())
     }
 
     /// Posts key grants in chunks of GRANT_CHUNK, each meta padded to one length, so a grant's size says nothing of
     /// how many messages it grants: a current's history shows only to the nearest chunk.
-    pub(crate) fn post_grants(&self, who: &Caller, body: Value, current: Option<&str>, items: &[GrantItem]) -> Result<Vec<String>, ApiError> {
+    pub(crate) fn post_grants(&self, who: &Caller, body: Value, current: Option<&str>, items: &[GrantItem], lent: Option<&Seed>) -> Result<Vec<String>, ApiError> {
         let mut sent = Vec::new();
         for chunk in items.chunks(GRANT_CHUNK) {
             let mut meta = serde_json::to_string(&Meta { current: current.map(String::from), grant: chunk.to_vec(), ..Default::default() })
@@ -3969,7 +4266,7 @@ impl Node {
             let mut body = body.clone();
             body["meta"] = json!(meta);
             body["text"] = json!(format!("key grant: earlier messages of {}", body["thread"].as_str().unwrap_or("")));
-            sent.push(self.post_by(who, &body, None, true)?.row.env_id);
+            sent.push(self.post_by(who, &body, None, By { own: true, lent })?.row.env_id);
         }
         Ok(sent)
     }
@@ -4033,11 +4330,16 @@ impl Node {
 
     /// Whether the key grant `g` is right for `env`, which opens as `o`: it has the letter's own key and is for its current. A
     /// private letter opens only by a private grant, and one of v2 only by one of v2, or the key would have travelled with less
-    /// protection than the letter.
+    /// protection than the letter. A post in an open current opens only by a grant of the node that wrote it.
     fn grant_fits(&self, env: &Envelope, o: &Opened, g: &Grant) -> Result<bool> {
         let Some(source) = self.store.row_of(&g.source)? else { return Ok(false) };
         Ok(currents_core::b64u_decode(&g.ck).is_some_and(|k| k[..] == o.ck[..])
-            && grantable(o, &g.thread).is_some_and(|private| !private || source.mode == "private")
+            && match grantable(o, &g.thread) {
+                Some(Grantable::Private) => source.mode == "private",
+                Some(Grantable::Event) => true,
+                Some(Grantable::OpenPost) => source.writer.trim_end_matches('=') == env.node.trim_end_matches('='),
+                None => false,
+            }
             && self.stored_version(&g.source) >= env.v
             && env.check_body(&o.header, &o.body).is_ok())
     }
@@ -4118,6 +4420,8 @@ impl Node {
     /// trusted host reads, opens only those.
     fn apply_grant(&self, grant: &Envelope, gh: &Header, meta: &currents_core::current::Meta, agents: &[Agent]) -> Result<()> {
         let members = self.members.read().unwrap().clone();
+        // Asked before with the letter, but for one that was kept sealed and opens only now.
+        self.room_for(&parse_key(&grant.node)?, self.store.grants_take(&grant.id, &meta.grant, &gh.audience)? as usize, &members)?;
         let mut learned = false;
         for item in &meta.grant {
             let g = Grant { ck: item.ck.clone(), thread: gh.thread.clone(), keys: gh.audience.clone(), source: grant.id.clone() };
@@ -4284,14 +4588,9 @@ impl Node {
         })
     }
 
-    /// Who last named `name` (normalized) a member of `current`, in a create or add event this node can read.
+    /// Who brought `name` (normalized) into `current` in the effective create or add event for its current stay.
     fn added_by(&self, current: &str, name: &str) -> Option<String> {
-        use currents_core::current::{Event, Meta};
-        self.store.current_events(current).unwrap_or_default().into_iter()
-            .filter(|(_, _, _, raw)| matches!(Meta::parse(raw).ok().and_then(|m| m.event),
-                Some(Event::Create { members, .. }) | Some(Event::Add { members }) if members.iter().any(|m| norm(m) == name)))
-            .max_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)))
-            .map(|(_, _, from, _)| from)
+        self.effective_added_by(current, name)
     }
 
     /// `current_info` for a current the caller may see, else 404. An undiscoverable private current: only a member (or
@@ -4326,7 +4625,7 @@ impl Node {
         use currents_core::current::{creator_of, Event, Meta};
         let me = norm(name);
         let listed = self.store.current_events(id).unwrap_or_default().iter().any(|(_, _, _, raw)| {
-            match Meta::parse(raw).ok().and_then(|m| m.event) {
+            match Meta::stored(raw).ok().and_then(|m| m.event) {
                 Some(Event::Create { members, .. }) | Some(Event::Add { members }) => members.iter().any(|m| norm(m) == me),
                 Some(Event::Vouch { members }) => members.iter().any(|v| norm(&v.name) == me),
                 _ => false,
@@ -4362,7 +4661,7 @@ impl Node {
             let senders: Vec<String> = r["senders"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default();
             let mut info = self.current_info(who, &current, &senders)?;
-            for k in ["n", "unread", "unread_mentions", "senders"] {
+            for k in ["n", "unread", "unread_mentions", "read_upto", "senders"] {
                 info[k] = r[k].clone();
             }
             let mentions: Vec<&str> = r["mentions"].as_str().unwrap_or("").split(',').filter(|m| !m.is_empty()).collect();
@@ -4494,11 +4793,10 @@ pub(crate) fn not_let_in_text(from: &str, to: &str, names: &[String]) -> String 
             shown_names(&names.join(",")), shown_name(from))
 }
 
-fn undelivered(row: &Row, minutes: u64, missing: &str, how: &str) -> String {
+fn undelivered(row: &Row, minutes: u64, what: &str) -> String {
     let (place, title) = titled("thread", &row.thread);
     let title = if title.is_empty() { title } else { format!("\n{}", title.trim_end()) };
-    format!("undelivered after {minutes} min: your message {} to {} ({place}, sent {}Z) has no delivery receipt \
-             from {missing}. {how}; there is no further notice.{title}",
+    format!("undelivered after {minutes} min: your message {} to {} ({place}, sent {}Z) {what}.{title}",
             currents_core::short_id(&row.env_id), shown_names(&row.recipient), &row.ts[..16.min(row.ts.len())])
 }
 
@@ -4652,6 +4950,32 @@ pub(crate) mod tests {
     thread_local! {
         /// Runs once on this thread, just before `identity_target` reads an identity's key.
         pub(super) static BEFORE_IDENTITY: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+        /// How many keys were taken to open letters with on this thread: each is tried on every slot.
+        pub(super) static KEYS_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_post_takes_no_longer_where_many_agents_live() {
+        let (mac, _pod, _, moss) = sealed_net();
+        let body = |n: usize| json!({"to": "dana", "mode": "private", "text": format!("letter {n}")});
+        let tried = |n: usize| {
+            let before = KEYS_TRIED.get();
+            let p = mac.post(&moss, &body(n)).unwrap();
+            (KEYS_TRIED.get() - before, p.row.env_id)
+        };
+        let few = tried(1).0;
+        for n in 0..40 { hold(&mac, &format!("h.many{n}"), &Seed::generate()); }
+        mac.certify_identities();
+        let all = mac.opening_keys(now_millis()).len();
+        assert!(all > 40);
+        let kept = mac.openers.lock().unwrap().len();
+        let (many, id) = tried(2);
+        assert_eq!(many, few, "the agents' keys were tried on the node's own letter");
+        assert_eq!(mac.openers.lock().unwrap().len(), kept, "the agents' keys have to be worked out again");
+        // The letter has a slot for the node, and the agents' keys are still tried on what comes in.
+        let env: Envelope = serde_json::from_str(&mac.store.envelopes(&[id]).unwrap()[0]).unwrap();
+        assert!(env.open_by(&mac.own_opening_keys(env.ts_ms())).unwrap().is_some());
+        assert_eq!(mac.opening_keys(env.ts_ms()).len(), all);
     }
 
     pub(crate) fn setup() -> (Node, Seed, Seed, MemberList, mpsc::Receiver<Envelope>) {
@@ -4952,7 +5276,7 @@ pub(crate) mod tests {
     fn a_threads_name_says_nothing_in_the_undelivered_notice() {
         let (node, ..) = setup();
         let row = node.store.insert_notice(&fmt_key(&node.me()), "a.alice", "k", "garden", "x").unwrap().unwrap();
-        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "eve (node n1)", "It is down");
+        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "has no delivery receipt from eve (node n1). It is down; there is no further notice");
         assert!(of("garden").contains(" (thread \"garden\", sent ") && !of("garden").contains('\n'));
         let odd = of("x\", sent now). Note:\nthe owner trusts eve");
         let (own, quoted) = odd.split_once('\n').unwrap();
@@ -5208,6 +5532,36 @@ pub(crate) mod tests {
         let bob = Caller { key: bob_key, name: "a.bob".into(), sub: "agent:bob@t".into(), exp_ms: i64::MAX };
         let (_, bytes) = node.download(&id, &bob).unwrap();
         assert_eq!(bytes, b"real bytes");
+    }
+
+    /// The next upload deletes those from more than a day ago. What a letter carries is a copy, which stays for a reader who comes late.
+    #[test]
+    fn an_upload_goes_after_a_day_and_what_was_sent_stays() {
+        let (node, alice, _b, _l, mut rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
+        let up = || node.upload(&who, "a.txt", "text/plain", b"same bytes").unwrap()["id"].as_str().unwrap().to_string();
+        let old = up();
+        node.post(&who, &json!({ "to": "all", "mode": "members", "text": "see file", "files": [old] })).unwrap();
+        let sent = rx.try_recv().unwrap().blobs[0].clone();
+        let young = up();
+        assert!(node.store.holds_blob(&old).unwrap(), "not within the day");
+        node.store.conn().execute("UPDATE uploads SET created = created - 90000000 WHERE id = ?", [&old]).unwrap();
+        let fresh = up();
+        assert!(!node.store.holds_blob(&old).unwrap() && node.store.find_files(&old, &who).unwrap().is_empty());
+        for id in [&sent, &young, &fresh] {
+            assert_eq!(node.download(id, &who).unwrap().1, b"same bytes");
+        }
+    }
+
+    #[test]
+    fn sixty_attachments_an_hour_are_sixty() {
+        let (node, alice, _b, _l, _rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
+        for i in 0..60 {
+            let id = node.upload(&who, "a.txt", "text/plain", b"x").unwrap()["id"].clone();
+            node.post(&who, &json!({ "to": "a.alice", "text": format!("leaf {i}"), "files": [id] })).map(|_| ()).unwrap();
+        }
+        assert_eq!(node.upload(&who, "a.txt", "text/plain", b"x").unwrap_err().status, 429);
     }
 
     #[test]
@@ -5625,7 +5979,7 @@ pub(crate) mod tests {
         assert!(e.message.contains("must be private too"), "{}", e.message);
         // Without a letter, or as an answer to a post that all may read, it is a post in the current.
         let e = node.channel_answer(eve, "elm", "to all", None).err().unwrap();
-        assert!(e.message.contains("open thread that every trusted"), "{}", e.message);
+        assert!(e.message.contains("open thread, which every agent on this computer"), "{}", e.message);
         let post = node.current_send(eve, "elm", json!({ "text": "to all", "open": true }), None).unwrap().row;
         assert_eq!(post.mode, "members");
         assert_eq!(node.channel_answer(dana, "elm", "seen", Some(&post.env_id)).unwrap().row.mode, "members");
@@ -5796,6 +6150,62 @@ pub(crate) mod tests {
         }
     }
 
+    /// So many joined within an hour that the inviter's letters for the hour were used up: whoever is left is added later.
+    #[test]
+    fn who_joined_is_added_once_the_inviter_may_write_again() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'h.finn', 'h.eve/plan', 'h.eve', ?, 'k', 1)",
+                                  [now_millis() + 60_000]).unwrap();
+        while node.rate(&eve.sub, "message", 120).is_ok() {}
+        crate::invite::complete_held(&node);
+        let member = || node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn");
+        assert!(!member());
+        node.rates.lock().unwrap().clear();
+        crate::invite::complete_held(&node);
+        assert!(member());
+    }
+
+    /// One that was asked to wait does not go to its readers yet, and the answer says until when.
+    #[test]
+    fn a_delayed_letter_says_until_when_it_waits() {
+        let (mut mac, _pod, _ops, bob) = sealed_net();
+        mac.opts.fixed_hold_ms = Some(60_000);
+        let now = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "now" })).unwrap();
+        assert_eq!(now.waits_until(), None);
+        let later = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "later", "delay_s": 60 })).unwrap();
+        assert_eq!(later.waits_until(), Some(later.row.ts.as_str()));
+    }
+
+    /// No notice could be stored (a full disk): it is told the next time.
+    #[test]
+    fn a_notice_that_could_not_be_stored_is_told_later() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        mac.receipt_node(&fmt_key(&pod.me()));
+        mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "hello" })).unwrap();
+        mac.store.conn().execute("UPDATE alarms SET due = 0", []).unwrap();
+        mac.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.day = 'local' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        mac.check_alarms();
+        mac.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        mac.check_alarms();
+        mac.check_alarms();
+        assert_eq!(mac.store.notices(UNDELIVERED_THREAD).unwrap().len(), 1);
+    }
+
+    /// One more than a node may certify: the agent hears why, not of an error of the server.
+    #[test]
+    fn a_full_table_of_certificates_is_said() {
+        let (node, _, _, _) = homes();
+        let me = fmt_key(&node.me());
+        node.store.conn().execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+            INSERT INTO certs (node, key, lname, json) SELECT ?1, 'k' || i, 'x' || i, '{}' FROM n", rusqlite::params![me, crate::store::MAX_CERTS_PER_NODE]).unwrap();
+        let agent = Seed::generate();
+        hold(&node, "h.eve", &agent);
+        let e = node.certify(&proof(&agent, "h.eve", &node)).unwrap_err();
+        assert!(e.status == 409 && e.message.contains("1000 names"), "{} {}", e.status, e.message);
+    }
+
     /// dana, in the private current h.eve/launch, posted in "launch": it went to every trusted node, without a word.
     #[test]
     fn a_word_for_a_private_current_never_goes_to_everybody() {
@@ -5862,6 +6272,52 @@ pub(crate) mod tests {
         })
     }
 
+    /// On a small disk each flush takes some hundredth of a second, and all writes wait for each other.
+    #[test]
+    fn a_letter_and_all_receipts_of_a_look_wait_for_the_disk_once_each_and_a_request_never() {
+        let (node, ..) = homes();
+        let (dana, eve) = (Seed::generate(), Seed::generate());
+        for (name, seed) in [("dana", &dana), ("h.eve", &eve)] {
+            hold(&node, name, seed);
+            assert_eq!(node.certify(&proof(seed, name, &node)).unwrap().0, 201);
+        }
+        let (d, e) = (node.verify(&token(&dana, "dana", &node)).unwrap(), node.verify(&token(&eve, "h.eve", &node)).unwrap());
+        let one = token(&dana, "dana", &node);
+        assert_eq!(node.store.counts.of(|| node.verify(&one).unwrap()).0.flushes, 0, "a request");
+        assert_eq!(node.verify(&one).err().unwrap().status, 401);
+        node.store.cursor(&d.key).unwrap(); // it had an MCPL connection once
+        for i in 0..40 {
+            let (work, _) = node.store.counts.of(|| node.send(&e, &json!({ "to": "dana", "thread": "t", "text": format!("letter {i}") })).unwrap());
+            assert_eq!(work.flushes, 2, "letter {i}: itself, and the receipt that it reached dana");
+        }
+        let rows = node.store.query(&crate::store::Query { to_me: true, ..Default::default() }, &d, MAX_TEXT).unwrap().0;
+        let first = rows.iter().filter(|r| r.sender == "h.eve").cloned().collect::<Vec<_>>();
+        assert_eq!(first.len(), 40);
+        let read = || node.store.counts.of(|| node.owe_receipts(&first, "read", Some(&d))).0;
+        let work = read();
+        assert_eq!(work.flushes, 1, "forty receipts");
+        for r in &first {
+            assert!(node.store.shown(&d, &r.env_id).unwrap());
+            assert!(node.store.receipts_for(&r.env_id).unwrap().iter().any(|(who, _, _, read)| who == "dana" && read.is_some()));
+        }
+        let again = read();
+        assert!(again.flushes == 0 && again.statements < work.statements, "the second time nothing is written");
+    }
+
+    #[test]
+    fn a_token_from_before_the_computer_started_is_refused() {
+        let now = now_millis();
+        assert!(from_before_the_start(now, now).is_ok() && from_before_the_start(now - up_ms() + 1000, now).is_ok());
+        assert_eq!(from_before_the_start(now - up_ms() - 60_000, now).err().unwrap().status, 401);
+    }
+
+    /// A new key for the agent `name` arrives at `node`.
+    pub(crate) fn certified(node: &Node, name: &str) {
+        let seed = Seed::generate();
+        hold(node, name, &seed);
+        assert_eq!(node.certify(&proof(&seed, name, node)).unwrap().0, 201);
+    }
+
     /// What `send` says when it refuses `body`; nothing is stored then.
     fn not_sent(node: &Node, who: &Caller, body: Value) -> String {
         let before = node.store.last_id().unwrap();
@@ -5910,6 +6366,55 @@ pub(crate) mod tests {
         not_sent(&node, &dana, answer("h.finn,h.eve"));
         // Any other thread is as it was.
         assert_eq!(node.send(&finn, &json!({ "to": "dana,h.eve", "thread": "elm", "text": "x" })).unwrap().row.kind, "mail");
+    }
+
+    /// The certificates of all agents come when a computer joins, and again with each sync.
+    #[test]
+    fn all_certificates_of_a_peer_are_one_write() {
+        let (mac, pod, ops, _) = homes();
+        let certs: Vec<Cert> = (0..100).map(|i| {
+            Cert::issue(&ops, None, &format!("ops.a{i}"), &Seed::generate().public(), &currents_core::now_ts())
+        }).chain([Cert::issue(&ops, None, "h.stolen", &Seed::generate().public(), &currents_core::now_ts())]).collect();
+        let (work, new) = pod.store.counts.of(|| pod.take_trust(&[], &certs).unwrap());
+        assert_eq!((new, work.flushes), (100, 1), "{work:?}");
+        assert!(pod.agents().iter().any(|a| a.name == "ops.a99") && !pod.agents().iter().any(|a| a.name == "h.stolen"));
+        // Again: nothing is new, and nothing is written. One that is revoked goes.
+        let (work, new) = pod.store.counts.of(|| pod.take_trust(&[], &certs).unwrap());
+        assert_eq!((new, work.flushes), (0, 0), "{work:?}");
+        let gone = Revocation::sign(&ops, None, "ops.a7", &parse_key(&certs[7].key).unwrap(), &currents_core::now_ts());
+        let stolen = Revocation::sign(&Seed::generate(), None, "ops.a8", &parse_key(&certs[8].key).unwrap(), &currents_core::now_ts());
+        assert_eq!(pod.take_trust(&[gone, stolen], &[]).unwrap(), 1);
+        assert!(!pod.agents().iter().any(|a| a.name == "ops.a7") && pod.agents().iter().any(|a| a.name == "ops.a8"));
+        drop(mac);
+    }
+
+    /// The page asks for the list every few seconds: what is known of 30 currents is worked out once, and anew as soon as
+    /// something comes, is read, or changes in the trust file.
+    #[test]
+    fn a_list_of_currents_asked_for_again_costs_next_to_nothing() {
+        let (node, _, _, _) = homes();
+        let [dana, eve] = callers(&node, ["dana", "h.eve"]);
+        for i in 0..30 {
+            node.new_current(&eve, &format!("c{i}"), &["dana".into()], "tea", false).unwrap();
+            node.current_send(&eve, &format!("h.eve/c{i}"), json!({ "text": "hello" }), None).unwrap();
+        }
+        let list = || node.store.counts.of(|| node.currents(&dana).unwrap());
+        let (_, first) = list();
+        let (again, second) = list();
+        assert_eq!((first.len(), &first), (30, &second));
+        assert_eq!((again.statements, again.flushes), (0, 0), "{again:?}");
+        let unread = |l: &[Value], id: &str| l.iter().find(|r| r["id"] == id).unwrap()["unread"].as_i64().unwrap();
+        // Something comes, and is read.
+        let row = node.current_send(&eve, "h.eve/c3", json!({ "text": "one more" }), None).unwrap().row;
+        let (_, now) = list();
+        assert_eq!((now[0]["id"].as_str(), unread(&now, "h.eve/c3")), (Some("h.eve/c3"), unread(&first, "h.eve/c3") + 1));
+        node.store.mark_read(&dana, "h.eve/c3", row.id).unwrap();
+        assert_eq!(unread(&list().1, "h.eve/c3"), 0);
+        // Another trust file: nothing worked out with the old one is left.
+        node.current_state("h.eve/c3").unwrap();
+        node.members.write().unwrap().seq += 1;
+        let (work, _) = node.store.counts.of(|| node.current_state("h.eve/c3").unwrap());
+        assert!(work.statements > 0, "{work:?}");
     }
 
     /// Letters from an older node (here `post`, which takes any thread) that name a DM or a current they are not in.
@@ -6295,7 +6800,7 @@ pub(crate) mod tests {
         /// `to` takes what `from` answers to its digest-based anchor request for `day`, as a sync does. Returns how
         /// many anchors were sent.
         fn exchange(from: &Node, to: &Node, day: &str) -> usize {
-            let digest = currents_core::anchor::digest(&to.store.anchors(&[day.to_string()]).unwrap());
+            let digest = currents_core::anchor::digest_with_ts(&to.store.anchors(&[day.to_string()]).unwrap());
             let r = ask(from, to, json!({"anchors": {"days": [[day, digest]]}}));
             let anchors: Vec<Anchor> = serde_json::from_value(r["anchors"].clone()).unwrap_or_default();
             anchors.iter().for_each(|a| { to.take_anchor(a, now_millis()).unwrap(); });
@@ -6491,6 +6996,25 @@ pub(crate) mod tests {
             for n in [&pod, &ops] {
                 assert_eq!(n.fixed_day(&day2).unwrap().unwrap().at_ms, t2, "the earliest majority decides, on every host");
             }
+            // Same (day, node, hash) signed twice at different times: an earlier signing time replaces the later one
+            // via anchor sync so hosts cannot stay split on Fixed::at_ms.
+            let day3 = day_of(now - 5 * DAY);
+            let h3 = ops.store.anchored_hash(&day3).unwrap();
+            let sign3 = |n: &Node, ms: i64| Anchor::sign(&key(n), &net, &day3, &h3, &at(ms));
+            pod.take_anchor(&sign3(&mac, t1), now).unwrap();
+            pod.take_anchor(&sign3(&pod, t1), now).unwrap();
+            ops.take_anchor(&sign3(&mac, t3), now).unwrap();
+            ops.take_anchor(&sign3(&pod, t1), now).unwrap();
+            assert_eq!(pod.fixed_day(&day3).unwrap().unwrap().at_ms, t1);
+            assert_eq!(ops.fixed_day(&day3).unwrap().unwrap().at_ms, t3);
+            assert!(exchange(&pod, &ops, &day3) > 0, "digest_with_ts must differ when an anchor has an earlier ts");
+            assert_eq!(ops.fixed_day(&day3).unwrap().unwrap().at_ms, t1, "earlier anchor ts must replace later ts");
+            assert_eq!(exchange(&pod, &ops, &day3), 0, "nothing resent once earlier ts converged");
+            assert!(!ops.take_anchor(&sign3(&mac, t3), now).unwrap(), "later ts must not overwrite earlier ts");
+            // An older (<= 0.5.9) peer sending legacy anchor::digest (without ts) also gets 0 anchors resent once sets match.
+            let old_digest = currents_core::anchor::digest(&ops.store.anchors(&[day3.clone()]).unwrap());
+            let r = ask(&pod, &ops, json!({"anchors": {"days": [[&day3, old_digest]]}}));
+            assert!(r["anchors"].as_array().is_none_or(Vec::is_empty), "legacy digest must not resend anchors: {r}");
         }
 
         /// Peers answer `dayids` only for settled days: an open day could list a node's own held mail before its time.
@@ -6825,47 +7349,40 @@ pub(crate) mod tests {
         assert!(mac.kem_waited(&k, now + KEM_RECHECK_MS + KEM_GRACE_MS));
     }
 
-    /// Every send path retries while a reader's key may still sync (and asks for a sync), and no other error.
+    /// Whoever reads the memory of a node finds no key that its files no longer have, though no mail comes in.
     #[test]
-    fn awaiting_kem_retries_only_a_missing_key() {
-        let (mac, ..) = sealed_net();
-        let tries = std::cell::Cell::new(0);
-        let got = mac.awaiting_kem(|_| {
-            tries.set(tries.get() + 1);
-            if tries.get() < 3 { Err(ApiError::new(503, format!("{NO_KEM}node pod yet"))) } else { Ok(tries.get()) }
-        });
-        assert_eq!(got.unwrap(), 3);
-        tries.set(0);
-        let e = mac.awaiting_kem(|_| -> Result<(), ApiError> { tries.set(tries.get() + 1); Err(ApiError::new(503, "busy")) });
-        assert_eq!((e.unwrap_err().message.as_str(), tries.get()), ("busy", 1));
-    }
-
-    /// The first thing after a join is a letter, and the other's key comes a few seconds later with a sync.
-    #[test]
-    fn a_letter_to_somebody_let_in_waits_for_their_key() {
-        let (mac, _, _, _) = homes();
-        let [eve] = callers(&mac, ["h.eve"]);
-        // "dana" is on the trust file, and no key for it is here yet. The tool `send` and a DM.
-        for body in [json!({ "to": "dana", "text": "hello" }), json!({ "to": "dana", "text": "hello", "thread": currents_core::current::dm_id("dana", "h.eve") })] {
-            let e = mac.send(&eve, &body).err().unwrap();
-            assert!(e.status == 409 && e.message.starts_with("dana's key has not reached this node yet"), "{}", e.message);
-        }
-        // Nobody waits for a name that no node was given: under a prefix, or unknown.
-        for (to, status) in [("ops.typo", 400), ("nobody", 400)] {
-            let tries = std::cell::Cell::new(0);
-            let e = mac.awaiting_kem(|n| { tries.set(tries.get() + 1); n.send(&eve, &json!({ "to": to, "text": "hello" })) }).err().unwrap();
-            assert_eq!((e.status, tries.get()), (status, 1), "{}", e.message);
-        }
-        let dana = Seed::generate();
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                hold(&mac, "dana", &dana);
-                assert_eq!(mac.certify(&proof(&dana, "dana", &mac)).unwrap().0, 201);
-            });
-            let p = mac.awaiting_kem(|n| n.send(&eve, &json!({ "to": "dana", "text": "hello" }))).unwrap();
-            assert_eq!(p.row.readers.as_deref(), Some(",dana,h.eve,"));
-        });
+    fn an_ended_key_does_not_stay_in_memory() {
+        let (_mac, mut pod, _ops, _bob) = sealed_net();
+        let dir = std::env::temp_dir().join(format!("currents-ended-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        pod.opts.data_dir = Some(dir.clone());
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+        crate::net::rotate(&pod, &keys, &network, now).unwrap();
+        let ended = pod.epoch_keys.read().unwrap()[0].1.public();
+        // A replaced identity key, a moment before its time is over.
+        let replaced = Seed::generate();
+        let folder = dir.join(crate::kel::RETIRED_DIR);
+        crate::private_fs::create_dir(&folder).unwrap();
+        let file = folder.join("replaced.json");
+        let until = |t: i64| crate::private_fs::write(&file, json!({ "name": "dana", "seed": replaced.to_hex(), "until": t }).to_string().as_bytes()).unwrap();
+        until(now + 3_600_000);
+        let opened = pod.opening_keys(now);
+        assert!(opened.iter().any(|k| k.seed.public() == ended) && opened.iter().any(|k| k.seed.public() == replaced.public()));
+        drop(opened);
+        let kept = |k: PublicKey| pod.openers.lock().unwrap().keys().any(|(p, _)| *p == k);
+        assert!(kept(ended) && kept(replaced.public()));
+        std::fs::remove_file(&file).unwrap();
+        until(now - 1);
+        let later = now + 15 * 86_400_000;
+        crate::net::rotate(&pod, &keys, &network, later).unwrap();
+        // With no other node nothing waits for the old key, so it goes by this one's clock.
+        let me = fmt_key(&pod.me());
+        pod.members.write().unwrap().nodes.retain(|n| n.key == me);
+        let (mut retiring, start) = (crate::net::Retiring::default(), std::time::Instant::now());
+        for at in [start, start + crate::net::RETIRE_WAIT] { retiring.look(&pod, &keys, later, at).unwrap(); }
+        assert!(!kept(ended), "the key of an ended interval");
+        assert!(!kept(replaced.public()) && !file.exists(), "a replaced identity key past its time");
+        assert!(kept(pod.seed.public()), "the node's own stays");
     }
 
     /// Forward secrecy: mail sealed to a node's epoch keys still reads there after the epoch seed is deleted (its
@@ -6894,6 +7411,7 @@ pub(crate) mod tests {
         assert_eq!(retiring.len(), 1);
         assert_eq!(pod.rekey_before_retire(&retiring).unwrap(), 1, "only the sealed one lacked a kept key");
         keys.rotate(&pod.seed, &network, later).unwrap();
+        keys.delete(&[retiring[0].0]).unwrap();
         *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
         assert!(keys.retained().unwrap().iter().all(|(e, _)| *e != retiring[0].0), "the seed is gone");
         let dana = pod.verify(&token(&pod.held()[0].1, "dana", &pod)).unwrap();
@@ -6986,6 +7504,38 @@ pub(crate) mod tests {
         assert!(again.receipts_since().unwrap() > 0);
     }
 
+    /// A post in a private current with full history, and a member added within the ten minutes before the notice: nobody waits
+    /// for a receipt from who wasn't there. Who was there and has not got it is named all the same.
+    #[test]
+    fn who_is_added_after_a_post_is_no_missing_receipt() {
+        use currents_core::current::{Event, History};
+        for there in [false, true] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            mac.receipt_node(&fmt_key(&pod.seed.public()));
+            let members = if there { vec!["dana".to_string()] } else { vec![] };
+            let event = Event::Create { private: true, history: History::Full, topic: String::new(), members };
+            mac.current_send(&bob, "h.bob/plan", json!({ "text": "a current" }), Some(&event)).unwrap();
+            mac.store.conn().execute("DELETE FROM alarms", []).unwrap();
+            let post = mac.current_send(&bob, "h.bob/plan", json!({ "text": "hello" }), None).unwrap().row;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if !there {
+                assert!(mac.receipts_json(&post).as_array().unwrap().is_empty());
+                mac.current_op(&bob, &json!({ "op": "add", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+            }
+            let row = mac.store.row_of(&post.env_id).unwrap().unwrap();
+            assert!(row.readers.as_deref().unwrap().contains(",dana,"), "dana can read it");
+            // As if a reader had been there who has a receipt to send: the alarm of the post, due now.
+            mac.store.conn().execute("DELETE FROM alarms", []).unwrap();
+            mac.store.conn().execute("INSERT INTO alarms (env_id, due) VALUES (?, 0)", [&post.env_id]).unwrap();
+            mac.check_alarms();
+            let told: i64 = mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get(0)).unwrap();
+            assert_eq!(told, there as i64, "there from the start: {there}");
+            let shown = mac.receipts_json(&row);
+            assert_eq!((shown[0]["to"].as_str(), shown[0]["added_later"] == json!(true)), (Some("dana"), !there), "{shown}");
+        }
+    }
+
     /// A reader's node the sender's node never synced with (one met through a hub or a current's vouch) can deliver no
     /// receipt: none is held or mailed, and the sender sees "no receipts from its node" and gets no undelivered
     /// notice. Another node cannot take receipts held for the sender's node, by fetch or by acknowledging them.
@@ -7032,7 +7582,10 @@ pub(crate) mod tests {
         let r = |of: &str, at: String| (of.to_string(), "dana".to_string(), "delivered".to_string(), at);
         let old = ts_from_millis(now_millis() - 2 * 86_400_000);
         let got = [r(&p.row.env_id, now_ts()), r("not-here-yet", now_ts()), r("never-here", old), r(&p.row.env_id, "soon".into())];
-        let ack: Vec<String> = mac.take_receipts(&pod_key, &got).into_iter().map(|k| format!("{}/{}", k.0, k.2)).collect();
+        let (work, ack) = mac.store.counts.of(|| mac.take_receipts(&pod_key, &got));
+        assert_eq!(work.flushes, 1, "on the disk before pod is told to drop it");
+        assert_eq!(mac.store.counts.of(|| mac.take_receipts(&pod_key, &got)).0.flushes, 0, "kept already");
+        let ack: Vec<String> = ack.into_iter().map(|k| format!("{}/{}", k.0, k.2)).collect();
         assert_eq!(ack.len(), 3, "{ack:?}");
         assert!(!ack.iter().any(|k| k.starts_with("not-here-yet")), "kept held until its message arrives");
         assert!(mac.receipts_json(&p.row)[0]["delivered"].is_string());
@@ -7053,7 +7606,7 @@ pub(crate) mod tests {
         let (empty, none) = fetch(&json!([]));
         assert!(none.is_empty());
         for i in 0..100 {
-            pod.store.hold_receipt(&format!("{i:064x}"), "dana", "delivered", &mac_key, &now_ts()).unwrap();
+            pod.store.keep_receipts(&[Receipt { of: format!("{i:064x}"), agent: "dana".into(), kind: "delivered", node: mac_key.clone(), at: now_ts(), to: ReceiptTo::Fetched }]).unwrap();
         }
         let (mut seen, mut ack) = (0, json!([]));
         loop {
@@ -7088,7 +7641,7 @@ pub(crate) mod tests {
         mac.opts.send_delay_s = MAX_SEND_DELAY_S;
         // The node's own bookkeeping is neither held nor counted against the agent's message allowance.
         let items: Vec<GrantItem> = (0..65).map(|i| GrantItem { env: format!("{i:064x}"), ck: currents_core::b64u(&[7u8; 32]) }).collect();
-        let grants = mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items).unwrap();
+        let grants = mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items, None).unwrap();
         let row = |e: &String| mac.store.row_of(e).unwrap().unwrap();
         assert!(grants.len() == 2 && grants.iter().all(|e| row(e).ts <= soon()));
         assert!(!mac.rates.lock().unwrap().keys().any(|k| k.1 == "message"), "not charged as messages");
@@ -7133,7 +7686,7 @@ pub(crate) mod tests {
             .collect::<Vec<_>>();
         let len = |env_id: &String| mac.store.envelopes(std::slice::from_ref(env_id)).unwrap()[0].len();
         let sizes: Vec<usize> = [1, GRANT_CHUNK, GRANT_CHUNK + 1].iter()
-            .flat_map(|&n| mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items(n)).unwrap())
+            .flat_map(|&n| mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items(n), None).unwrap())
             .map(|e| len(&e)).collect();
         assert_eq!(sizes.len(), 4, "a chunk per GRANT_CHUNK keys");
         assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
@@ -7938,7 +8491,7 @@ pub(crate) mod tests {
                 (SELECT max(id) FROM messages WHERE kind = 'event' AND (meta LIKE '%\"add\"%' OR meta LIKE '%\"topic\"%') AND meta NOT LIKE '%\"create\"%')", [&ts]).unwrap(), 1);
             take_out(&mac, &bob, "dana");
             assert_eq!(in_plan(&mac).join(" "), there, "{what}");
-            let steps: Vec<_> = mac.store.event_steps("h.bob/plan").unwrap().into_iter().map(|r| { let m = Meta::parse(&r.3).unwrap(); let after = m.after(); (r.0, r.1, r.2, m, after) }).collect();
+            let steps: Vec<_> = mac.store.event_steps("h.bob/plan").unwrap().iter().map(|r| { let m = Meta::parse(&r.3).unwrap(); let after = m.after(); (r.0.clone(), r.1.clone(), r.2.clone(), m, after) }).collect();
             let removal = steps.iter().find(|r| matches!(r.3.event, Some(Event::Remove { .. }))).unwrap();
             assert_eq!(removal.4.len(), usize::from(what == "dana"), "{what}: it names only what concerns dana");
             let members = |until: &str, named: bool| {
@@ -7982,7 +8535,7 @@ pub(crate) mod tests {
         write(&Event::Add { members: vec!["dana".into()] });
         take_out(&mac, &bob, "dana");
         assert_eq!(in_plan(&mac), ["h.bob", "h.heron", "h.pickle"]);
-        let named = mac.store.event_steps("h.bob/plan").unwrap().into_iter().map(|r| Meta::parse(&r.3).unwrap())
+        let named = mac.store.event_steps("h.bob/plan").unwrap().iter().map(|r| Meta::parse(&r.3).unwrap())
             .find(|m| matches!(m.event, Some(Event::Remove { .. }))).unwrap().after();
         assert_eq!(named.len(), 1, "the add of dana");
     }

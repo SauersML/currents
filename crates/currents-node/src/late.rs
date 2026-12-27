@@ -222,7 +222,7 @@ impl Node {
             self.store.set_late_no(current, &who.name, key, upto)?;
             return Ok(());
         }
-        self.post_grants(who, json!({ "to": name, "thread": current, "mode": "private" }), None, &items)?;
+        self.post_grants(who, json!({ "to": name, "thread": current, "mode": "private" }), None, &items, None)?;
         self.gone(leaves);
         tracing::info!("{current}: {name} got the keys of {} letters of {}, as its own key came later", items.len(), who.name);
         Ok(())
@@ -247,7 +247,7 @@ impl Node {
         let heard = late.iter().fold(true, |all, k| self.heard(looked, k) && all);
         if !heard || looked.vouched.get(current).is_some_and(|t| t.elapsed() < VOUCH_EVERY) { return Ok(false) }
         looked.vouched.insert(current.to_string(), Instant::now());
-        self.send_vouch(who, current).map(|()| true)
+        self.send_vouch(who, current, None).map(|()| true)
     }
 
     /// After a sync with `peer` that began at `began` and went through.

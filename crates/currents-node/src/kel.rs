@@ -36,6 +36,12 @@ const K_RECEIPT: i64 = 4;
 const K_VOUCH: i64 = 5;
 const K_KILL: i64 = 6;
 
+/// Clamps a KEL millisecond timestamp to the valid `ts_from_millis` range so `u64 -> i64` never wraps negative
+/// or overflows past year 9999 into a 1970 fallback.
+fn clamp_ts(ms: u64) -> i64 {
+    ms.min(currents_core::MAX_TS_MS as u64) as i64
+}
+
 /// (kind, sn, the event digest it is or names).
 fn shape(o: &Object) -> (i64, u32, kel::Digest) {
     match o {
@@ -47,6 +53,12 @@ fn shape(o: &Object) -> (i64, u32, kel::Digest) {
 }
 
 impl Store {
+    /// Whether `raw` (canonical encoding) is already stored in `kel_objects`.
+    pub fn kel_has(&self, raw: &[u8]) -> Result<bool> {
+        let hash = blake3::hash(raw);
+        Ok(self.read_trust().query_row("SELECT 1 FROM kel_objects WHERE hash = ?", [hash.as_bytes()], |_| Ok(())).optional()?.is_some())
+    }
+
     /// Ok(true) when new. Refused past MAX_OBJECTS_PER_AID for one log, but for a kill: it takes the place of the one before
     /// it for the same event, so there is one for each, and it keeps that one's time of arrival.
     pub fn kel_put(&self, o: &Object, raw: &[u8], now_ms: i64) -> Result<bool> {
@@ -303,7 +315,6 @@ impl Node {
     /// in a day fixed before that (day anchors), as a revocation does.
     pub(crate) fn kel_agents_at(&self, list: &MemberList, agents: Vec<Agent>, certs: &[Cert], ts_ms: i64, cut: i64) -> Vec<Agent> {
         let view = self.kel.read().unwrap().clone();
-        let now = currents_core::now_millis().max(0) as u64;
         let relay = self.relay_ms();
         let at = ts_ms.max(0) as u64;
         apply(&view, list, agents, certs, ts_ms, &|s| {
@@ -311,7 +322,7 @@ impl Node {
                 let stolen = [e.killed, e.until.filter(|(_, how)| *how != Ended::CosignedRotation).map(|(t, _)| t)];
                 stolen.into_iter().flatten().min().is_none_or(|t| (cut as i128) < t as i128) && match s.key_use(&e.key.id(), at) {
                     KeyUse::Current => true,
-                    KeyUse::Earlier(Ended::CosignedRotation) => e.until.is_some_and(|(t, _)| now < t.saturating_add(relay)),
+                    KeyUse::Earlier(Ended::CosignedRotation) => e.until.is_some_and(|(t, _)| (cut as i128) < t.saturating_add(relay) as i128),
                     KeyUse::Earlier(_) => true,
                     KeyUse::No => false,
                 }
@@ -341,6 +352,7 @@ impl Node {
     /// `take_kel` without settling (refresh and duties): sync takes a page, then settles once.
     pub fn store_kel(&self, raw: &[u8], announce: bool) -> Result<bool> {
         ensure!(raw.len() <= kel::MAX_EVENT, "KEL object over {} bytes", kel::MAX_EVENT);
+        if self.store.kel_has(raw)? { return Ok(false); }
         let o = Object::decode(raw)?;
         let now = currents_core::now_millis();
         let aid = match &o { Object::Event(e) => e.aid, Object::Receipt(r) => r.aid, Object::Kill(k) => k.aid };
@@ -546,7 +558,7 @@ impl Node {
         self.take_kel(raw, true)?;
         tracing::info!("{name}: vouched for its recovery to {} (sn {})", e.key().to_text(), e.sn);
         Ok(json!({ "name": name, "vouched": b64u(&e.digest()), "eff": match e.payload {
-            Payload::Recovery { eff, .. } => currents_core::ts_from_millis(eff as i64), _ => unreachable!() } }))
+            Payload::Recovery { eff, .. } => currents_core::ts_from_millis(clamp_ts(eff)), _ => unreachable!() } }))
     }
 
     /// After a change: receipts this node owes as a witness, revocations it owes as a home node, retired held keys.
@@ -605,8 +617,9 @@ impl Node {
             let Some(c) = self.store.cert(&me, &key)? else { continue };
             // This log speaks only for its bound name. Never revoke a certificate for another identity.
             if !same(&s.name, &c.name) { continue; }
-            let ts = currents_core::ts_from_millis(end as i64);
-            if self.store.revoked_at(&me, &key)?.is_some_and(|t| t <= end as i64) { continue; }
+            let end_ms = clamp_ts(end);
+            let ts = currents_core::ts_from_millis(end_ms);
+            if self.store.revoked_at(&me, &key)?.is_some_and(|t| t <= end_ms) { continue; }
             let net = self.bound_network(&self.members.read().unwrap());
             let r = Revocation::sign(&self.seed, net.as_deref(), &c.name, &id, &ts);
             if self.store.put_revocation(&r)? {
@@ -626,8 +639,9 @@ impl Node {
             let Some(s) = view.of(&name) else { continue };
             let Some(era) = s.era(&seed.public()) else { continue };
             let Some((t, _)) = era.until else { continue };
-            let until = t.saturating_add(self.relay_ms());
-            if let Err(e) = retire(&dir, &name, &seed, until as i64) {
+            let until = clamp_ts(t.saturating_add(self.relay_ms()));
+            if until <= currents_core::now_millis() { continue } // `retired_seeds` has deleted it
+            if let Err(e) = retire(&dir, &name, &seed, until) {
                 tracing::warn!("{name}: keeping its replaced key for opening: {e:#}");
             }
         }
@@ -674,12 +688,12 @@ impl Node {
             "signing": s.signing_key().map(|k| k.to_text()), "id": fmt_key(&s.key.id()),
             "signing_id": s.signing_key().map(|k| fmt_key(&k.id())),
             "witnesses": s.witnesses.nodes.iter().map(fmt_key).collect::<Vec<_>>(), "tr": s.witnesses.tr, "tv": s.witnesses.tv,
-            "pending_recovery": s.pending_recovery.map(|t| currents_core::ts_from_millis(t as i64)),
+            "pending_recovery": s.pending_recovery.map(|t| currents_core::ts_from_millis(clamp_ts(t))),
             "eras": s.eras.iter().map(|e| json!({
-                "sn": e.sn, "key": e.key.to_text(), "from": currents_core::ts_from_millis(e.from_ms as i64),
-                "until": e.until.map(|(t, _)| currents_core::ts_from_millis(t as i64)),
+                "sn": e.sn, "key": e.key.to_text(), "from": currents_core::ts_from_millis(clamp_ts(e.from_ms)),
+                "until": e.until.map(|(t, _)| currents_core::ts_from_millis(clamp_ts(t))),
                 "ended": e.until.map(|(_, how)| format!("{how:?}")),
-                "killed": e.killed.map(|t| currents_core::ts_from_millis(t as i64)),
+                "killed": e.killed.map(|t| currents_core::ts_from_millis(clamp_ts(t))),
             })).collect::<Vec<_>>(),
             "head": head(s)?, "past": past, "events": log.events.keys().map(|d| b64u(d)).collect::<Vec<_>>(), "objects": objects,
         })))
@@ -759,22 +773,22 @@ pub fn describe(o: &Object) -> Value {
         Object::Event(e) => {
             let mut v = json!({ "type": match e.kind() { kel::KIND_INCEPTION => "inception", kel::KIND_ROTATION => "rotation", _ => "recovery" },
                                 "aid": kel::fmt_aid(&e.aid), "sn": e.sn, "prev": b64u(&e.prev), "digest": b64u(&e.digest()),
-                                "ts": currents_core::ts_from_millis(e.ts as i64), "key": e.key().to_text(), "next": b64u(e.next()),
+                                "ts": currents_core::ts_from_millis(clamp_ts(e.ts)), "key": e.key().to_text(), "next": b64u(e.next()),
                                 "witnesses": e.witnesses().nodes.iter().map(fmt_key).collect::<Vec<_>>(),
                                 "tr": e.witnesses().tr, "tv": e.witnesses().tv,
                                 "signatures": e.sigs.iter().map(|(r, _)| match *r { kel::ROLE_KEY => "K", kel::ROLE_REVEAL => "R", _ => "P" }).collect::<Vec<_>>() });
             match &e.payload {
                 Payload::Inception { name, sub, .. } => { v["name"] = json!(name); v["sub"] = json!(sub); }
                 Payload::Rotation { reveal, cosigned, .. } => { v["reveal"] = json!(reveal.to_text()); v["cosigned"] = json!(cosigned); }
-                Payload::Recovery { eff, .. } => { v["eff"] = json!(currents_core::ts_from_millis(*eff as i64)); }
+                Payload::Recovery { eff, .. } => { v["eff"] = json!(currents_core::ts_from_millis(clamp_ts(*eff))); }
             }
             v
         }
         Object::Receipt(r) => json!({ "type": if r.kind == kel::VOUCH { "vouch" } else { "receipt" }, "aid": kel::fmt_aid(&r.aid),
                                       "sn": r.sn, "digest": b64u(&r.digest), "witness": fmt_key(&r.witness),
-                                      "ts": currents_core::ts_from_millis(r.ts as i64) }),
+                                      "ts": currents_core::ts_from_millis(clamp_ts(r.ts)) }),
         Object::Kill(k) => json!({ "type": "kill", "aid": kel::fmt_aid(&k.aid), "sn": k.sn, "digest": b64u(&k.digest),
-                                   "ts": currents_core::ts_from_millis(k.ts as i64), "cutoff": currents_core::ts_from_millis(k.cutoff as i64) }),
+                                   "ts": currents_core::ts_from_millis(clamp_ts(k.ts)), "cutoff": currents_core::ts_from_millis(clamp_ts(k.cutoff)) }),
     }
 }
 
@@ -899,6 +913,25 @@ mod tests {
             e.sign(ROLE_PRIOR, &kp(c));
         }
         e
+    }
+
+    /// A key that was replaced longer ago than it is kept for is not written down again.
+    #[test]
+    fn a_key_replaced_long_ago_is_not_kept_again() {
+        let (mut node, alice, _node_b, _list, _rx) = setup();
+        let dir = std::env::temp_dir().join(format!("currents-retired-{}", b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir).unwrap();
+        node.opts.data_dir = Some(dir.clone());
+        let (r1, k1, r2, day) = (Seed::generate(), Seed::generate(), Seed::generate(), 86_400_000);
+        let mut icp = Event::inception(node.network_id().unwrap(), "a.alice", "agent:alice@t", &KeyPair::ed25519(alice.clone()).spec(),
+                                       commitment(&KeyPair::ed25519(r1.clone()).spec()), Witnesses::default(), now() - 40 * day).unwrap();
+        icp.sign(ROLE_KEY, &KeyPair::ed25519(alice.clone()));
+        node.take_kel(&icp.encode(), true).unwrap();
+        hold(&node, "a.alice", &k1);
+        node.take_kel(&rotate(&icp, Some(&alice), &r1, &k1, &r2, Witnesses::default(), now() - 30 * day).encode(), true).unwrap();
+        node.kel_duties();
+        assert_eq!(std::fs::read_dir(dir.join(RETIRED_DIR)).map_or(0, |d| d.count()), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1744,5 +1777,87 @@ mod tests {
         let t = now() + 60_000;
         assert!(take(t), "says now, by a clock that is a minute ahead");
         assert!((1..=40).filter(|i| take(t - i * 60_001)).count() <= 20);
+    }
+
+    /// An object already stored in `kel_objects` returns `Ok(false)` on its hash before decoding or re-verifying the log.
+    #[test]
+    fn store_kel_short_circuits_known_object_before_log_verification() {
+        let (node, alice, _node_b, mut list, _rx) = setup();
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
+        let raw = icp.encode();
+        assert!(node.store_kel(&raw, false).unwrap());
+        assert!(node.store.kel_has(&raw).unwrap());
+        // Remove the agent from members: without the hash short-circuit, store_kel would decode and fail accept_inception
+        // (and on an accepted log, load kel_log and re-verify every Ed25519/ML-DSA-65 signature).
+        list.members.clear();
+        *node.members.write().unwrap() = list;
+        assert!(!node.store_kel(&raw, false).unwrap());
+    }
+
+    /// Out-of-range u64 KEL event timestamps are rejected at decode, and timestamps near MAX_TS_MS clamp cleanly
+    /// in revoke_replaced / retire_held instead of wrapping negative into a 1970 revocation.
+    #[test]
+    fn kel_u64_timestamps_never_wrap_into_1970_revocation() {
+        let (mut mac, _pod, _ops, _list) = homes();
+        let dir = std::env::temp_dir().join(format!("currents-kel-retire-{}", b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        mac.opts.data_dir = Some(dir.clone());
+        let (dana, r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &r1, Witnesses::default());
+        mac.take_kel(&icp.encode(), true).unwrap();
+
+        // Out-of-range Event.ts (including u64::MAX and i64::MAX + 1) is rejected on decode.
+        for bad_ts in [currents_core::MAX_TS_MS as u64 + 1, i64::MAX as u64 + 1, u64::MAX] {
+            let bad = rotate(&icp, Some(&dana), &r1, &k1, &r2, Witnesses::default(), bad_ts);
+            assert!(Event::decode(&bad.encode()).is_err(), "ts={bad_ts} must be rejected");
+            assert!(mac.take_kel(&bad.encode(), true).is_err());
+        }
+        // Receipt with out-of-range ts is also rejected on decode.
+        let good_rot = rotate(&icp, Some(&dana), &r1, &k1, &r2, Witnesses::default(), currents_core::MAX_TS_MS as u64);
+        let bad_rcpt = Receipt::sign(&mac.seed, kel::RECEIPT, &good_rot, u64::MAX);
+        assert!(Receipt::decode(&bad_rcpt.encode()).is_err());
+
+        // Even at MAX_TS_MS where ts + relay_ms() > MAX_TS_MS, revoke_replaced clamps to MAX_TS_MS instead of 1970.
+        assert!(mac.take_kel(&good_rot.encode(), true).unwrap());
+        let revoked_at = mac.store.revoked_at(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap();
+        assert_eq!(revoked_at, currents_core::MAX_TS_MS, "revocation must clamp to MAX_TS_MS, never wrap to 1970");
+        assert!(mac.retired_seeds().iter().any(|s| s.public() == dana.public()), "retired seed must not be deleted by wraparound");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Anchored mail from before a co-signed rotation keeps verifying past `relay_days` when `cut < t + relay`,
+    /// while unanchored mail arriving at `cut >= t + relay` is refused.
+    #[test]
+    fn cosigned_rotation_anchored_mail_verifies_after_relay_days() {
+        let (node, alice, _node_b, list, _rx) = setup();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let day = 86_400_000u64;
+        let now_ms = now();
+        let t_rot = now_ms.saturating_sub(node.relay_ms() + day); // co-signed rotation happened > relay_days ago
+        let t_icp = t_rot.saturating_sub(5 * day);
+        let t_msg = (t_rot - 2 * day) as i64;
+        let kp = |s: &Seed| KeyPair::ed25519(s.clone());
+        let mut icp = Event {
+            net: currents_core::b64u_decode(&list.network).unwrap().try_into().unwrap(),
+            aid: [0; 32], sn: 0, prev: [0; 32], ts: t_icp,
+            payload: Payload::Inception { name: "a.alice".into(), sub: "agent:alice@t".into(), key: kp(&alice).spec(),
+                                          next: commitment(&kp(&r1).spec()), witnesses: Witnesses::default() },
+            sigs: vec![],
+        };
+        icp.aid = icp.digest();
+        icp.sign(kel::ROLE_KEY, &kp(&alice));
+        let rot = rotate(&icp, Some(&alice), &r1, &k1, &r2, Witnesses::default(), t_rot);
+        node.take_kel(&icp.encode(), true).unwrap();
+        node.take_kel(&rot.encode(), true).unwrap();
+
+        let base = list.agents(&[], &|_| None, 0);
+        let has_old = |cut: i64| node.kel_agents_at(&list, base.clone(), &[], t_msg, cut).iter().any(|a| a.key == alice.public());
+        // Day was anchored before t_rot + relay: must verify even though `now > t_rot + relay`.
+        assert!(has_old((t_rot - day) as i64), "anchored pre-rotation mail must verify past relay_days");
+        assert!(has_old((t_rot + node.relay_ms() - 1) as i64), "mail anchored within relay window must verify");
+        // Unanchored / late arrival after t_rot + relay: refused.
+        assert!(!has_old(now_ms as i64), "unanchored mail past relay_days must be refused");
     }
 }

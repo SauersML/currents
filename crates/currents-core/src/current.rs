@@ -176,6 +176,16 @@ impl Meta {
 
     /// Parse and bound a meta string (the exact bytes the sender signed). Empty: no meta.
     pub fn parse(raw: &str) -> Result<Meta> {
+        Self::read(raw, true)
+    }
+
+    /// `parse` for what is in the store, where it came through `parse`: the keys in a vouch, thousands of them, are not checked
+    /// again each time that somebody looks at the current.
+    pub fn stored(raw: &str) -> Result<Meta> {
+        Self::read(raw, false)
+    }
+
+    fn read(raw: &str, keys: bool) -> Result<Meta> {
         if raw.is_empty() {
             return Ok(Meta::default());
         }
@@ -223,7 +233,7 @@ impl Meta {
                 Event::Leave {} => &[],
                 Event::Vouch { members } => {
                     ensure!(members.len() <= MAX_CURRENT_MEMBERS, "invalid member names");
-                    for v in members {
+                    for v in members.iter().filter(|_| keys) {
                         ensure!(crate::cert::valid_name(&v.name), "invalid member names");
                         ensure!(crate::cert::valid_sub(&v.sub), "invalid vouched sub");
                         ensure!(crate::keys::parse_key(&v.key).is_ok(), "invalid vouched key");
@@ -440,22 +450,39 @@ pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
     fold_until(id, events, None)
 }
 
-/// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
-pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> State {
-    fold_with(id, events, until, &|_| false)
+/// The adds that count, as `fold_adds` finds them: for each normalized member, `effective` holds the envelope ids
+/// that transitioned it from non-member to member (in fold order), and `stay` holds every authorized,
+/// non-voided Create/Add naming it during its current stay (starting with its last effective add).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FoldAdds {
+    pub effective: BTreeMap<String, Vec<String>>,
+    pub stay: BTreeMap<String, Vec<String>>,
 }
 
-/// The same, where the removals with an id for which `found` is true do not say themselves what was known: this node found it out.
-/// Such a list lets nothing count that the next removal with a list of its own leaves out, as v0.5.9 asks that one alone.
-pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool) -> State {
+/// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
+pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> State {
+    fold_with(id, events, until, &|_| false, &|_| false)
+}
+
+/// The same with two questions about an event, by its id.
+/// - `found`: a removal that does not say itself what was known, this node found it out. Such a list lets nothing count that the
+///   next removal with a list of its own leaves out, as v0.5.9 asks that one alone.
+/// - `inside`: an add that counts only if its writer is a member then, in an open current too.
+pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> State {
+    fold_adds(id, events, until, found, inside).0
+}
+
+/// `fold_with`, together with the effective and current-stay Create/Add envelope ids for each member.
+pub fn fold_adds(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> (State, FoldAdds) {
     if let Some((a, b)) = dm_pair(id) {
         let members = [(a, String::new()), (b, String::new())].into_iter().collect();
-        return State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),
-                       members, former: BTreeSet::new(), created: true };
+        return (State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),
+                        members, former: BTreeSet::new(), created: true }, FoldAdds::default());
     }
     let creator = creator_of(id).map(norm);
     let mut s = State { id: id.into(), kind: Kind::Open, creator: creator.clone(), history: History::Full,
                         topic: String::new(), members: BTreeMap::new(), former: BTreeSet::new(), created: creator.is_none() };
+    let mut adds = FoldAdds::default();
     in_order(events);
     // By name, the creator's removals of it: where each stands, and what was known. All, and those that say it themselves.
     let mut removed: [BTreeMap<String, Vec<(usize, &BTreeSet<String>)>>; 2] = Default::default();
@@ -493,12 +520,17 @@ pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found
                 s.history = *history;
                 s.topic.clone_from(topic);
                 for m in std::iter::once(&from).chain(members.iter()) {
-                    s.members.insert(norm(m), e.ts.to_string());
+                    let m = norm(m);
+                    if !s.members.contains_key(&m) {
+                        adds.effective.entry(m.clone()).or_default().push(e.id.to_string());
+                        adds.stay.insert(m.clone(), vec![e.id.to_string()]);
+                        s.members.insert(m, e.ts.to_string());
+                    }
                 }
             }
             _ if !s.created => {}
             Event::Add { .. } => {
-                if !may_write {
+                if !may_write || (!member && inside(e.id)) {
                     continue;
                 }
                 let mut todo = vec![(at, e)];
@@ -512,7 +544,12 @@ pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found
                         s.former.remove(&m);
                         if !s.members.contains_key(&m) {
                             todo.extend(waiting.remove(&m).unwrap_or_default());
+                            adds.effective.entry(m.clone()).or_default().push(add.id.to_string());
+                            adds.stay.insert(m.clone(), vec![add.id.to_string()]);
                             s.members.insert(m, e.ts.to_string());
+                        } else {
+                            let list = adds.stay.entry(m).or_default();
+                            if list.last().is_none_or(|id| id != add.id) { list.push(add.id.to_string()); } // an add that names somebody twice
                         }
                     }
                 }
@@ -522,6 +559,7 @@ pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found
                 went.0 = at;
                 went.1.insert((e.ts, e.id));
                 if s.members.remove(&from).is_some() {
+                    adds.stay.remove(&from);
                     s.former.insert(from);
                 }
             }
@@ -533,6 +571,7 @@ pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found
                     went.0 = at;
                     went.1.insert((e.ts, e.id));
                     if s.members.remove(&m).is_some() {
+                        adds.stay.remove(&m);
                         s.former.insert(m);
                     }
                 }
@@ -546,7 +585,7 @@ pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found
             Event::Vouch { .. } => {}
         }
     }
-    s
+    (s, adds)
 }
 
 /// Whether NAMES still fit into the current. The limit is that of a vouch, one letter with
@@ -952,6 +991,29 @@ mod tests {
         assert_eq!(there(&[first, gone(&none)]), "alice", "the creator had not heard of them");
     }
 
+    /// An add that counts only from a member waits like any other while its writer is out. It counts again once somebody else has
+    /// brought its writer back, and not by the writer's own word.
+    #[test]
+    fn an_add_that_only_a_member_may_make_waits_for_its_writer() {
+        let names = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        let (carol, bob, remove) = (Event::Add { members: names(&["carol"]) }, Event::Add { members: names(&["bob"]) }, Event::Remove { members: names(&["bob"]) });
+        let none = BTreeSet::new();
+        for private in [false, true] {
+            let create = Event::Create { private, history: History::Full, topic: String::new(), members: names(&["bob"]) };
+            let e = |id: &'static str, ts, from, event, known| Folded { id, ts, from, event, known, after: &[] };
+            let steps = [e("c", "2026-12-26T10:00:00.000Z", "alice", &create, None), e("a", "2026-12-26T10:01:00.000Z", "bob", &carol, None),
+                         e("r", "2026-12-26T10:02:00.000Z", "alice", &remove, Some(&none))];
+            let there = |by: Option<&'static str>| {
+                let back = by.map(|by| e("b", "2026-12-26T10:03:00.000Z", by, &bob, None));
+                let mut all: Vec<Folded> = steps.iter().copied().chain(back).collect();
+                fold_with("alice/tea", &mut all, None, &|_| false, &|id| id == "a" || (id == "b" && by == Some("bob"))).members.into_keys().collect::<Vec<_>>().join(" ")
+            };
+            assert_eq!(there(None), "alice", "private {private}");
+            assert_eq!(there(Some("bob")), "alice", "private {private}: it adds itself");
+            assert_eq!(there(Some("alice")), "alice bob carol", "private {private}");
+        }
+    }
+
     /// An add that names a later change, which comes late, stands after that one and after a removal dated between the two. It brings
     /// back nobody whom that removal took out, unless it names the removal or is dated after it. Whom else it adds is in.
     #[test]
@@ -1160,10 +1222,15 @@ mod tests {
                 Folded { id, ts, from, event, known: said.as_ref().or(found.as_ref().filter(|_| found_too)), after }).collect::<Vec<_>>();
             let until = (dice(3) == 0).then(|| format!("2026-12-26T10:00:{:02}.000Z", dice(8)));
             let until = until.as_deref();
-            let (before, now) = (as_in_059::fold_until("dana/plan", &mut events(false), until), fold_with("dana/plan", &mut events(true), until, &|id| all.iter().any(|e| e.0 == id && e.4.is_none())));
+            let (before, now) = (as_in_059::fold_until("dana/plan", &mut events(false), until), fold_with("dana/plan", &mut events(true), until, &|id| all.iter().any(|e| e.0 == id && e.4.is_none()), &|_| false));
             let case = || format!("round {round}, until {until:?}, {all:#?}\nin v0.5.9 {before:#?}\nnow {now:#?}");
             assert!(now.members.keys().all(|m| before.members.contains_key(m)), "somebody is in who is out in v0.5.9: {}", case());
             assert_eq!((now.created, now.kind), (before.created, before.kind), "{}", case());
+            // Also if some adds count only from a member (`inside`).
+            let today = as_in_059::fold_until("dana/plan", &mut events(false), None);
+            let inside = |id: &str| all.iter().any(|e| e.0 == id && e.2 != "dana" && id.as_bytes()[4] % 2 == 0);
+            let guests = fold_with("dana/plan", &mut events(true), None, &|id| all.iter().any(|e| e.0 == id && e.4.is_none()), &inside);
+            assert!(guests.members.keys().all(|m| today.members.contains_key(m)), "somebody is in now who is out in v0.5.9: {}", case());
             waited += usize::from({ let (mut a, mut b) = (events(false), events(false)); in_order(&mut a); b.sort_by(|x, y| (x.ts, x.event.rank(), x.id).cmp(&(y.ts, y.event.rank(), y.id)));
                                     !a.iter().map(|e| e.id).eq(b.iter().map(|e| e.id)) });
             same += usize::from(now == before);

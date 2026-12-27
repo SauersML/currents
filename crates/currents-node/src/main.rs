@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use currents_core::keys::fmt_key;
-use currents_node::{api, config, invite, net, node, port, private_fs, restart, store};
+use currents_node::{api, config, invite, live, net, node, port, private_fs, restart, store};
 
 const IDENTITIES_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -166,9 +166,10 @@ async fn run(path: &Path) -> Result<()> {
     for a in &cfg.api_also { addresses.push(loopback(a, "api_also")?); }
     let ui_listen = cfg.ui_listen.as_deref().map(|a| loopback(a, "ui_listen")).transpose()?;
     let mut tries = if restart::count() > 0 { 100 } else { 0 };
+    let wait = std::time::Duration::from_secs(if tries > 0 { 0 } else { 10 });
     // Ours from here on, but open only once the node can answer: until then no client gets a connection.
     let reserved = loop {
-        match port::reserve(listen) {
+        match port::reserve_within(listen, wait).await {
             // The program before this one is just ending.
             Err(_) if tries > 0 => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!("binding {listen}: {}", port::taken(listen)),
@@ -285,12 +286,26 @@ async fn run(path: &Path) -> Result<()> {
     let hosts: Vec<String> = addresses.into_iter().flat_map(api::allowed_hosts).collect();
     tracing::info!("API: at most {cap} connections at once ({open_files} open files allowed); Host {}", hosts.join(", "));
     let listener = port::open(reserved, listen)?;
+    note_pid(path);
     tracing::info!("HTTP API on http://{} ({stored} envelopes stored)", cfg.api_listen);
-    api::serve(listener, api::guarded(api::router(state), hosts), cap, asked_to_stop()).await;
+    // The hosts' connections end with the API, so what the node still has to tell them comes first.
+    let stop = async { asked_to_stop().await; live::stopping(&node).await };
+    api::serve(listener, api::guarded(api::router(state), hosts), cap, stop).await;
     // The other nodes hear it at once, so that live connections wait for this one instead of for its silence. Whatever
     // is still at work cannot hold this up: the store is whole at any moment.
     let _ = tokio::time::timeout(STOP_WAIT, net.shutdown()).await;
     std::process::exit(0)
+}
+
+/// The client that set this node up keeps the number of its process in node.pid beside the config. Started by hand or by a
+/// service, the node has another one. Where there is no such file, nobody reads one.
+fn note_pid(config: &Path) {
+    let file = config.with_file_name("node.pid");
+    let pid = std::process::id().to_string();
+    if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) || std::fs::read_to_string(&file).is_ok_and(|was| was.trim() == pid) { return }
+    if let Err(e) = std::fs::write(&file, pid + "\n") {
+        tracing::warn!("{} still has another process: {e}", file.display());
+    }
 }
 
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);

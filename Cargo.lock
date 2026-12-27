@@ -694,6 +694,7 @@ dependencies = [
 name = "currents-node"
 version = "0.5.9"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "aws-lc-rs",
  "axum",
@@ -1808,6 +1809,7 @@ dependencies = [
  "rustls-cert-file-reader",
  "rustls-cert-reloadable-resolver",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_bytes",
  "serde_json",

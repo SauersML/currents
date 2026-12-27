@@ -737,7 +737,9 @@ mod tests {
         // Every place in the node's code that may write to another computer, or to a file or program here. live.rs: the ask and the
         // answers when somebody joins, and what a held end puts in (`checked_write`) or a program does (`no_raw_live`). net.rs: ids,
         // days and keys to ask by, sealed letters, the calls of people.rs (its `What`: a card and an ask have words), the reply to
-        // an invite, and gossip of sealed letters and certificates. The others write here.
+        // an invite, and gossip of sealed letters and certificates. relay_tls.rs: a look at a relay's certificate, with a key made for that
+        // alone. port.rs: this node's own address on this computer, to see whether anybody listens there (one of the two writes nothing).
+        // The others write here.
         let known = [
             ("config.rs", ".write(", 1),
             ("config.rs", "write_all(", 1),
@@ -759,10 +761,11 @@ mod tests {
             ("net.rs", "open_bi()", 3),
             ("net.rs", "write_all(", 5),
             ("port.rs", "Command::new(", 3),
-            ("port.rs", "TcpStream::connect", 1),
+            ("port.rs", "TcpStream::connect", 2),
             ("port.rs", "write_all(", 1),
             ("private_fs.rs", ".write(", 1),
             ("private_fs.rs", "write_all(", 1),
+            ("relay_tls.rs", ".connect(", 1),
             ("restart.rs", "Command::new(", 1),
             ("store.rs", ".write(", 3),
             ("store.rs", "Command::new(", 1),
@@ -1108,7 +1111,7 @@ mod tests {
         }
     }
 
-    /// Sending that has to be tried again (`awaiting_kem`) doesn't ask again; the next letter does, though it is the same.
+    /// Sending that has to be tried again (`waits::for_key`) doesn't ask again; the next letter does, though it is the same.
     #[test]
     fn a_yes_holds_until_the_letter_is_out() {
         let (mac, [_, eve, _], dir) = with_folder();

@@ -18,7 +18,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::mcpl;
 use crate::node::{ApiError, Caller, Node};
 use crate::questions::Side;
-use crate::store::{Query, MAX_TEXT};
+use crate::store::{in_lane, Lane, Query, MAX_TEXT};
+use crate::waits;
 
 const HEARTBEAT_MS: u64 = 25_000;
 /// The longest a list request waits for new mail (`wait=`), under clients' usual 30 s HTTP timeouts.
@@ -154,7 +155,9 @@ fn from_another_page(req: &axum::extract::Request) -> bool {
     let socket = req.headers().contains_key(header::UPGRADE);
     if !socket && (req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD) { return false }
     let own = word(header::HOST).map(|h| format!("http://{h}"));
-    word(header::ORIGIN).is_some_and(|o| Some(&o) != own.as_ref() && (!socket || o.starts_with("http")))
+    // A program may name an origin of its own making for a WebSocket; a page's is one of these.
+    let page = |o: &str| o == "null" || ["http:", "https:", "file:"].iter().any(|s| o.starts_with(s));
+    word(header::ORIGIN).is_some_and(|o| Some(&o) != own.as_ref() && (!socket || page(&o)))
 }
 
 pub fn guarded(app: Router, allowed: Vec<String>) -> Router {
@@ -389,10 +392,11 @@ fn for_another_address(nonce: &str, own: &[std::net::SocketAddr]) -> Option<ApiE
 /// The domain of what a node signs to show a client it holds its key (GET /api/node?nonce=).
 pub const NODE_PROOF: &str = currents_core::wire::NODE_PROOF;
 
+/// Runs F, which somebody waits for, off the async workers: its reads come before those of the background (`Lane`).
 pub async fn blocking<T: Send + 'static>(node: &Arc<Node>, f: impl FnOnce(&Node) -> Result<T, ApiError> + Send + 'static)
                                         -> Result<T, ApiError> {
     let node = node.clone();
-    tokio::task::spawn_blocking(move || f(&node)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
+    tokio::task::spawn_blocking(move || in_lane(Lane::Request, || f(&node))).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
 }
 
 pub fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
@@ -574,17 +578,16 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
             }).await?
         } else {
             let (qq, w) = (q.clone(), who.clone());
-            blocking(&s.node, move |n| Ok(n.store.query_upto(&qq, &w, MAX_TEXT)?)).await?
+            // Looking for a text reads letter after letter: as `Store::search`, it leaves connections to the others.
+            let lane = if qq.q.is_some() { Lane::Background } else { Lane::Request };
+            blocking(&s.node, move |n| in_lane(lane, || Ok(n.store.query_upto(&qq, &w, MAX_TEXT)?))).await?
         };
         if !rows.is_empty() || causal || q.latest.is_some() || q.before.is_some() || wait.is_zero() {
             break (rows, more, upto);
         }
         // Nothing yet: the next read starts where this one ended.
         q.after = Some(upto);
-        match tokio::time::timeout_at(deadline, events.recv()).await {
-            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-            _ => break (rows, more, upto),
-        }
+        if !matches!(tokio::time::timeout_at(deadline, new_rows(&mut events)).await, Ok(true)) { break (rows, more, upto) }
     };
     let (msgs, last) = blocking(&s.node, move |n| {
         if seen {
@@ -597,17 +600,29 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
     Ok(json_resp(json!({ "messages": msgs, "more": more, "upto": upto, "last_seq": last }), 200))
 }
 
+/// Waits for new rows in the store; false when there will be none. One read of the store finds all that came until then,
+/// so they are one wakeup together.
+async fn new_rows(events: &mut tokio::sync::broadcast::Receiver<i64>) -> bool {
+    let closed = matches!(events.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed));
+    *events = events.resubscribe();
+    !closed
+}
+
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 1024 * 1024)?;
-    let p = blocking(&s.node, move |n| n.awaiting_kem(|n| match named_current(&v).filter(|_| v.get("to").is_none()) {
+    let me = who.clone();
+    let p = waits::for_key(&s.node, &me, move |n| match named_current(&v).filter(|_| v.get("to").is_none()) {
         // {current, text, files?, reply_to?, open?}: a post in a current, where the current's plan decides recipients
         // and mode. `open`: it is for everyone (`Node::meant_for_all`).
         Some(current) => n.current_send(&who, current, v.clone(), None),
         None => n.send(&who, &v),
-    })).await?;
+    }).await?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);
+    }
+    if let Some(ts) = p.waits_until() {
+        out["waits_until"] = json!(ts);
     }
     if !p.waits.is_empty() {
         out["not_let_in"] = p.waits.iter().map(|(to, names)| json!({ "to": to, "as": names })).collect();
@@ -626,6 +641,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
     let (mut places, mut missing) = (HashMap::new(), HashMap::<String, Vec<(String, i64)>>::new());
+    let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
     rows.iter().map(|r| {
         let mut m = r.to_message();
         // Absent: it may. The client wakes nobody for a message that has it.
@@ -653,8 +669,10 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
             let its: Vec<&String> = without.iter().filter(|(_, add)| r.id > *add).map(|(n, _)| n).collect();
             if !its.is_empty() { m["not_reached"] = json!(its); }
         }
-        let reactions = node.reactions_json(r, who);
-        if !reactions.is_empty() { m["reactions"] = json!(reactions); }
+        if reacted.contains(&r.env_id) {
+            let reactions = node.reactions_json(r, who);
+            if !reactions.is_empty() { m["reactions"] = json!(reactions); }
+        }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
             let text: String = q.text.unwrap_or_default().chars().take(280).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
@@ -683,7 +701,8 @@ async fn questions(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
         _ => return Err(ApiError::new(400, "from=me or to=me")),
     };
     let since = p.get("since").cloned();
-    Ok(json_resp(blocking(&s.node, move |n| n.questions_json(&who, side, since.as_deref())).await?, 200))
+    // It looks at many letters: as a search, it leaves connections to the others.
+    Ok(json_resp(blocking(&s.node, move |n| in_lane(Lane::Background, || n.questions_json(&who, side, since.as_deref()))).await?, 200))
 }
 
 /// POST /api/reactions {id, text}: the caller's reaction to a letter it can read (`Node::react`). Without `text`, or with
@@ -697,7 +716,8 @@ async fn react(State(s): State<AppState>, who: Caller, headers: HeaderMap, body:
         Value::String(t) => Some(t.clone()),
         _ => return Err(ApiError::new(400, "text must be a few words or one emoji")),
     };
-    Ok(json_resp(blocking(&s.node, move |n| n.awaiting_kem(|n| n.react(&who, &id, text.as_deref()))).await?, 200))
+    let me = who.clone();
+    Ok(json_resp(waits::for_key(&s.node, &me, move |n| n.react(&who, &id, text.as_deref())).await?, 200))
 }
 
 /// GET /api/messages/ID: ID is any unique prefix of a message's shared id (or its envelope hash).
@@ -741,7 +761,8 @@ async fn current(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery
 async fn current_ops(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     // An add waits, as a post does, for a new member's ML-KEM key to arrive by sync.
-    Ok(json_resp(blocking(&s.node, move |n| n.awaiting_kem(|n| n.current_op(&who, &v))).await?, 200))
+    let me = who.clone();
+    Ok(json_resp(waits::for_key(&s.node, &me, move |n| n.current_op(&who, &v)).await?, 200))
 }
 
 /// POST /api/current-read {current, seq}: the caller has read the current up to local seq `seq`.
@@ -847,7 +868,8 @@ async fn ui_consents(State(s): State<AppState>, _who: Caller) -> Result<Response
 
 /// POST /api/ui-sessions: a key for the /ui page, bound to the caller, for at most 12 hours. Read-only by default;
 /// `{"post": true, "seed": HEX}` lends the node the caller's agent key so the page can post as the caller: it lives
-/// only in `Node::lent` (memory, never written to disk or logged; `Seed` does not print) until the view key expires.
+/// only in the page's session (memory, never written to disk or logged; `Seed` does not print), signs what that page posts
+/// and nothing else, and ends with it.
 /// `{"node": true}` with a node view token (signed by this node's own key, loopback Host only) opens a read-only view
 /// of all the mail this node holds.
 async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
@@ -871,10 +893,7 @@ async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
     } else {
         None
     };
-    let (key, exp) = s.ui.open(who.clone(), post);
-    if let Some(seed) = seed {
-        s.node.lend_key(&who, seed, exp)?;
-    }
+    let (key, exp) = s.ui.open(who, seed);
     Ok(json_resp(json!({ "key": key, "expires": currents_core::ts_from_millis(exp), "path": format!("/ui#k={key}") }), 201))
 }
 
@@ -908,6 +927,7 @@ async fn download(
     if !currents_core::envelope::is_id(&id) {
         return Err(ApiError::new(404, "no such file"));
     }
+    waits::for_file(&s.node, &id, &who).await?;
     let file = id.clone();
     let (f, bytes) = blocking(&s.node, move |n| n.open_file(&file, &who)).await?;
     let ty = f["type"].as_str().unwrap_or("application/octet-stream").to_string();
@@ -988,6 +1008,7 @@ async fn stream(
     };
     let mut rx = s.node.events.subscribe();
     let mut trust = s.node.trust.subscribe();
+    let mut rules = s.node.rules_said.subscribe();
     let node = s.node.clone();
     let (tx, out) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     tokio::spawn(async move {
@@ -995,7 +1016,7 @@ async fn stream(
         let mut after = after;
         let mut beat = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
         beat.tick().await;
-        let mut chunk = String::from("retry: 2000\n: connected\n\n");
+        let mut chunk = String::from("retry: 2000\n: connected, tells of rules\n\n");
         loop {
             // The caller's standing and the next rows, off the async workers (see Caller).
             let (n, w) = (node.clone(), who.clone());
@@ -1019,8 +1040,14 @@ async fn stream(
             if more { break; }
             tokio::select! {
                 // A notification is only a wakeup. SQLite supplies committed messages in cursor order.
-                event = rx.recv() => if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; },
+                more = new_rows(&mut rx) => if !more { break; },
                 _ = beat.tick() => chunk.push_str(": ping\n\n"),
+                // A waiter looks at its rules when this says so, not every few seconds (`stream_over` in the client).
+                said = rules.recv() => match said {
+                    Ok(name) if !currents_core::addr::same(&name, &who.name) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => chunk.push_str(": rules\n\n"),
+                },
                 // A trust change (revocation, trust file edit): the loop re-checks the caller first.
                 _ = trust.changed() => {}
                 _ = tx.closed() => break,
@@ -1087,6 +1114,21 @@ mod tests {
         assert!(loopback_host(&HeaderMap::new()).is_err(), "no Host at all");
     }
 
+    /// Many rows at once are one read of the store for everyone who waits for new ones, and a later row is another.
+    #[tokio::test]
+    async fn many_new_rows_at_once_are_one_wakeup() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4096);
+        for many in [1, 2_000, 10_000] { // the last are more than are kept
+            for id in 0..many { tx.send(id).unwrap(); }
+            assert!(new_rows(&mut rx).await);
+            assert!(tokio::time::timeout(Duration::from_millis(50), new_rows(&mut rx)).await.is_err(), "{many} rows are one wakeup");
+        }
+        tx.send(1).unwrap();
+        assert!(new_rows(&mut rx).await, "one that comes later");
+        drop(tx);
+        assert!(!new_rows(&mut rx).await);
+    }
+
     #[test]
     fn a_page_of_another_origin_sends_nothing() {
         let foreign = |method: &str, origin: Option<&str>, upgrade: bool| {
@@ -1101,6 +1143,8 @@ mod tests {
             assert!(foreign("POST", Some(o), false), "{o}");
         }
         assert!(foreign("GET", Some("https://gloom.example"), true) && !foreign("GET", Some("https://gloom.example"), false));
+        for o in ["null", "file://", "http://127.0.0.1:9999"] { assert!(foreign("GET", Some(o), true), "{o} on a WebSocket"); }
+        assert!(!foreign("GET", Some("http://127.0.0.1:8787"), true) && !foreign("GET", Some("myhost://agent"), true));
     }
 
     /// One request over TCP: the status code.
@@ -1138,6 +1182,23 @@ mod tests {
         }
     }
 
+    /// Five reads in the background hold all the connections it may have, for as long as this takes.
+    #[tokio::test]
+    async fn a_request_does_not_wait_for_reads_in_the_background() {
+        let (node, ..) = crate::node::tests::setup();
+        let node = Arc::new(node);
+        let (held, all_held) = std::sync::mpsc::channel();
+        let ends: Vec<_> = (0..crate::store::BACKGROUND_READERS).map(|_| {
+            let (n, held, (end, ended)) = (node.clone(), held.clone(), std::sync::mpsc::channel::<()>());
+            std::thread::spawn(move || { let _db = n.store.read(); held.send(()).unwrap(); let _ = ended.recv(); });
+            end
+        }).collect();
+        for _ in &ends { all_held.recv().unwrap(); }
+        let got = tokio::time::timeout(Duration::from_secs(60), blocking(&node, |n| Ok(n.store.last_id()?))).await;
+        drop(ends);
+        assert!(got.is_ok_and(|r| r.is_ok()), "a request waits while connections are free");
+    }
+
     #[tokio::test]
     async fn node_view_needs_the_nodes_own_key_and_ui_listen_serves_reads_only() {
         use currents_core::agent_token::{Claims, NODE_VIEW_IMPLICIT};
@@ -1161,7 +1222,7 @@ mod tests {
 
         let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
-        let (key, _) = state.ui.open(who, false);
+        let (key, _) = state.ui.open(who, None);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(serve(l, ui_router(state), 8, std::future::pending()));
@@ -1233,8 +1294,8 @@ mod tests {
                            exp_ms: i64::MAX };
         let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
-        let (key, _) = state.ui.open(who.clone(), true);
-        let (view, _) = state.ui.open(who, false);
+        let (key, _) = state.ui.open(who.clone(), Some(alice.clone()));
+        let (view, _) = state.ui.open(who, None);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(serve(l, router(state), 8, std::future::pending()));
@@ -1284,13 +1345,15 @@ mod tests {
         let node = Arc::new(node);
         let state = AppState { node: node.clone(), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
-        let (key, _) = state.ui.open(who, false);
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
+        let (key, _) = state.ui.open(who, None);
+        let (l, only_reads) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let (addr, tunnel) = (l.local_addr().unwrap(), only_reads.local_addr().unwrap());
+        tokio::spawn(serve(only_reads, ui_router(state.clone()), 8, std::future::pending()));
         tokio::spawn(serve(l, router(state), 8, std::future::pending()));
         let (look, click) = (format!("/ui/api/files/{id}"), format!("/ui/api/files/{id}?open=1"));
         assert_eq!(sealed(addr, &key, &look, None).await.0, 404);
-        assert!(node.store.on_demand(&id).unwrap(), "a look fetches nothing");
+        assert_eq!(sealed(tunnel, &key, &click, None).await.0, 404);
+        assert!(node.store.on_demand(&id).unwrap(), "a look fetches nothing, and nothing does through ui_listen");
         let (n, i) = (node.clone(), id.clone());
         let comes = tokio::task::spawn_blocking(move || {
             let began = std::time::Instant::now();
@@ -1304,6 +1367,7 @@ mod tests {
         node.store.conn().execute("INSERT OR REPLACE INTO guard_blobs (id, node, size, opened) VALUES (?, ?, 5, 0)", [&id, &guest]).unwrap();
         let opened = || node.store.conn().query_row("SELECT opened FROM guard_blobs WHERE id = ?", [&id], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!((sealed(addr, &key, &look, None).await.0, opened()), (200, 0));
+        assert_eq!((sealed(tunnel, &key, &click, None).await.0, opened()), (200, 0));
         assert_eq!((sealed(addr, &key, &click, None).await.0, opened()), (200, 1));
     }
 
@@ -1314,7 +1378,7 @@ mod tests {
         let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
         let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
-        let (key, _) = state.ui.open(who, false);
+        let (key, _) = state.ui.open(who, None);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(serve(l, router(state), 8, std::future::pending()));
@@ -1342,6 +1406,106 @@ mod tests {
         assert_eq!(state.ui.count(), 0);
         assert_eq!(ask(&alice).await.unwrap().status(), 201);
         assert_eq!(state.ui.count(), 1);
+    }
+
+    /// The key a posting page lends signs that page's own posts and nothing else, and ends with its session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lent_key_is_for_the_page_alone() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        node.opts.identities.write().unwrap().clear(); // alice's node is this one, but it does not hold her key
+        let me = node.seed.public();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &me)).unwrap();
+        let node = Arc::new(node);
+        let state = AppState { node: node.clone(), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let mut h = host("127.0.0.1:8787");
+        h.insert(header::AUTHORIZATION, format!("Bearer {}", crate::node::tests::agent_token(&alice, &me)).parse().unwrap());
+        let hex: String = alice.bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let r = ui_session(State(state.clone()), h, Bytes::from(json!({ "post": true, "seed": hex }).to_string())).await.unwrap();
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+        let key = v["key"].as_str().unwrap().to_string();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state.clone()), 8, std::future::pending()));
+        // The page posts and starts a current.
+        let (s, a) = sealed(addr, &key, "/ui/api/messages", Some(json!({ "current": "notes", "text": "low tide", "open": true }))).await;
+        assert_eq!(s, 201, "{}", String::from_utf8_lossy(&a));
+        let (s, a) = sealed(addr, &key, "/ui/api/currents/new", Some(json!({ "name": "plan", "members": [] }))).await;
+        assert_eq!(s, 201, "{}", String::from_utf8_lossy(&a));
+        // Nothing else is done with the key meanwhile.
+        let mut wrong = vec![];
+        let (n, w) = (node.clone(), who.clone());
+        if blocking(&node, move |_| n.room_change(&w, &json!({ "computer": "all", "bytes": 1i64 << 40 }))).await.map_err(|e| e.status).err() != Some(403) {
+            wrong.push("sets the room on the disk");
+        }
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mail = json!({ "to": "a.alice", "thread": "t", "mode": "private", "text": "x" }).to_string();
+        if post(State(state.clone()), who.clone(), h, Bytes::from(mail)).await.map_err(|e| e.status).err() != Some(400) { wrong.push("signs a letter from elsewhere"); }
+        let (n, w) = (node.clone(), who.clone());
+        if blocking(&node, move |_| Ok(n.local_key(&w).is_some())).await.unwrap() { wrong.push("counts as held"); }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        // Another page of the same agent, that only reads, does not post with it.
+        let (view, _) = state.ui.open(who.clone(), None);
+        assert_eq!(sealed(addr, &view, "/ui/api/messages", Some(json!({ "current": "notes", "text": "x", "open": true }))).await.0, 403);
+        // More pages than there may be end the one that would end first, and the key is gone with it.
+        for _ in 0..256 { state.ui.open(Caller { exp_ms: i64::MAX, ..who.clone() }, None); }
+        let ask = json!({ "current": "notes", "text": "after", "open": true });
+        let rid = currents_core::b64u(&currents_core::random_bytes::<16>());
+        let sent = crate::ui::client::seal_request(&key, currents_core::now_millis(), &rid, "/ui/api/messages", Some(ask));
+        assert_eq!(raw(addr, &sent).await.0, 401);
+    }
+
+    /// Those who wait for a key or a file to arrive hold no thread meanwhile: whoever else asks is answered.
+    #[test]
+    fn who_waits_for_a_key_holds_no_thread() {
+        few_threads(async {
+            let (node, _, _, _) = crate::node::tests::homes();
+            let [eve] = crate::node::tests::callers(&node, ["h.eve"]);
+            // "dana" is on the trust file, and no key for it is here yet.
+            let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                                   sockets: Arc::new(Default::default()), addresses: Default::default() };
+            for i in 0..12 {
+                let mut h = HeaderMap::new();
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                tokio::spawn(post(State(state.clone()), eve.clone(), h, Bytes::from(json!({ "to": "dana", "text": format!("wave {i}") }).to_string())));
+            }
+            state.node
+        });
+    }
+
+    #[test]
+    fn who_waits_for_a_file_holds_no_thread() {
+        few_threads(async {
+            let (node, alice, b, _, _rx) = crate::node::tests::setup();
+            let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+            let up = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
+            let id = node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [up] })).unwrap().row
+                .to_message()["files"][0]["id"].as_str().unwrap().to_string();
+            {   // as if a guest had sent it and nobody had opened it yet
+                let db = node.store.conn();
+                db.execute("DELETE FROM uploads", []).unwrap();
+                db.execute("DELETE FROM blobs", []).unwrap();
+                db.execute("INSERT OR IGNORE INTO pending_blobs (id) VALUES (?)", [&id]).unwrap();
+                db.execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?, ?, NULL, 0)", [&id, &currents_core::keys::fmt_key(&b.public())]).unwrap();
+            }
+            let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                                   sockets: Arc::new(Default::default()), addresses: Default::default() };
+            for _ in 0..12 { tokio::spawn(download(State(state.clone()), who.clone(), axum::extract::Path(id.clone()), RawQuery(None))); }
+            state.node
+        });
+    }
+
+    /// Runs ASKED, which has twelve wait at a node, with four threads for what blocks, and then asks that node something.
+    fn few_threads(asked: impl std::future::Future<Output = Arc<Node>>) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(4).enable_all().build().unwrap();
+        let answered = rt.block_on(async {
+            let node = asked.await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::timeout(Duration::from_secs(4), blocking(&node, |n| Ok(n.agents().len()))).await.is_ok()
+        });
+        rt.shutdown_background();
+        assert!(answered, "twelve who wait keep everybody else waiting");
     }
 
     /// POST /ui/api/x with `body`: the status and the answer's bytes.

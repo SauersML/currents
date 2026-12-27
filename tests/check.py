@@ -80,12 +80,14 @@ else: sys.exit(1)
 
 
 class GitHub(http.server.BaseHTTPRequestHandler):
-    newest, ahead, asked = "0.0.1", 0, []
+    newest, ahead, asked, age = "0.0.1", 0, [], None
 
     def do_HEAD(self):
         GitHub.asked.append(dict(self.headers))
         self.send_response_only(302)
-        self.send_header("Date", email.utils.formatdate(time.time() - GitHub.ahead, usegmt=True))
+        # The plain address gets an answer from an hour ago, as GitHub's own can be minutes old.
+        self.send_header("Date", email.utils.formatdate(time.time() - GitHub.ahead - (0 if "?" in self.path else 3600), usegmt=True))
+        if GitHub.age: self.send_header("Age", GitHub.age)
         self.send_header("Location", "https://github.com/SauersML/currents/releases/tag/v" + GitHub.newest)
         self.end_headers()
 
@@ -99,6 +101,8 @@ def main():
     with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
         there = re.search(r'^version = "(.+)"', f.read(), re.M)[1]
     check("the client's version is the one in Cargo.toml", im.VERSION == there, "%s, %s" % (im.VERSION, there))
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+        check("README.md has no link to the files of this version, which isn't published yet", "releases/download/v%s" % there not in f.read())
     GitHub.newest = im.VERSION
     web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
     threading.Thread(target=web.serve_forever, daemon=True).start()
@@ -110,7 +114,7 @@ def main():
     os.makedirs(bins)
     node = os.path.join(bins, "currents-node" + (".exe" if os.name == "nt" else ""))
     shutil.copy2(a.bin, node)
-    people = {"a": "moss", "b": "biscuit", "c": "pickle", "d": "fern", "e": "gloom"}
+    people = {"a": "moss", "b": "biscuit", "c": "pickle", "d": "fern", "e": "gloom", "f": "hazel"}
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in people}
     printed, signals = [], os.path.join(work, "signals")
 
@@ -147,11 +151,15 @@ def main():
 
     def look(host, *args, **more):
         before = files(host)
-        rc, out = cl(host, "check", *args, **more)
-        rc2, js = cl(host, "check", "--json", *args, **more)
+        rc, out = cl(host, "check", "--web", *args, **more)
+        rc2, js = cl(host, "check", "--web", "--json", *args, **more)
         printed.extend([out, js])
         rows = {r["what"]: r for r in json.loads(js)["checks"]}
         wrong = [w for w, r in rows.items() if r["state"] == "wrong"]
+        last = [line for line in out.splitlines() if line.startswith("code  ")]
+        codes = last[0].split()[3:] if len(last) == 1 else None
+        if codes != [r["code"] for r in json.loads(js)["checks"] if r["code"]] or any(rows[w]["state"] == "wrong" and not rows[w]["code"] for w in rows):
+            check("each fault has a code, and the line of codes has them all", False, out)
         if files(host) != before or rc != rc2 or rc != (1 if wrong else 0) or json.loads(js)["ok"] != (not wrong):
             check("check on %s changes nothing and ends with 0 or 1" % host, False, "%s %s %s\n%s" % (rc, rc2, sorted(set(files(host)) ^ set(before)), out))
         return rows, wrong, out
@@ -200,9 +208,11 @@ def main():
         check("version, clock and disk", rows["program"]["state"] == rows["clock"]["state"] == "good" and im.VERSION in rows["program"]["says"], str(rows))
 
         # A join that is refused leaves a node behind, and perhaps a key: that is not joined.
+        invite("heron")  # stays open: with none, moss's node closes its network after a few seconds, and nobody would refuse
         spent = invite("biscuit")
         rc, out = cl("a", "invite", "revoke", "biscuit")
         check("the invite is cancelled", rc == 0, out)
+        time.sleep(15)  # moss is alone now: its node still answers for a while, or a slow computer would hear nothing
         rc, out = cl("b", "join", spent, *fresh("b"))
         check("the join is refused, and the error names check before its last line", rc == 1 and "helps: currents check" in out
               and "currents check" not in out.splitlines()[-1], out)
@@ -223,6 +233,10 @@ def main():
         said("a clock that is ahead", "b", "clock", "30 minutes ahead", "currents check")
         GitHub.ahead = -3 * 86400
         said("a clock that is behind", "b", "clock", "3 days behind", "currents check")
+        GitHub.ahead, GitHub.age = 1800, "1800"
+        rows = look("b")[0]
+        check("an answer that somebody kept, with the time of then, says nothing about the clock", rows["clock"]["state"] == "unknown", str(rows["clock"]))
+        GitHub.age = None
         GitHub.ahead, GitHub.newest = 0, "99.0.0"
         said("a newer release", "b", "program", "99.0.0 is out", im.INSTALL)
         GitHub.newest = im.VERSION
@@ -235,6 +249,12 @@ def main():
         r = im.check_program(new, (0, 0, 9, 10 ** 6))
         im.node_exe = was
         check("a node that still runs an older program", r[0] == "wrong" and "still runs 0.0.9" in r[1] and r[2] == "currents restart", str(r))
+
+        # A network that opens TLS with a certificate which this computer's system trusts.
+        net = dict(joined=True, network="up", relay="connected", peers=1, invited=False, tried=1, directly=0, relayed=1, refused=0)
+        plain, opened = im.check_reach({}, net, True), im.check_reach({}, dict(net, relay_opened=True), True)
+        check("a network that opens the way to the relay is named, and is no fault", plain == ("good", "the computer that invited you answers, through a relay", None)
+              and opened[0] == "good" and opened[1].startswith(plain[1] + ". This network opens") and "no letters" in opened[1], str(opened))
 
         # The disk.
         said("a full disk", "b", "disk", "100M free", "currents storage", FREE=str(100 << 20))
@@ -354,7 +374,7 @@ def main():
             by_hand = pid("a")
             rc, out = cl("a", "restart", **under)
             check("with a service, the service runs it, and the one started by hand is gone", rc == 0 and im.proc_start(service())
-                  and not im.proc_start(by_hand) and pid("a") == by_hand, out)
+                  and not im.proc_start(by_hand) and pid("a") == service() != by_hand, out)
             first = service()
             rc, out = cl("a", "restart", **under)
             check("again: the service alone is asked", rc == 0 and service() != first and im.proc_start(service()) and not im.proc_start(first), out)
@@ -438,7 +458,7 @@ def main():
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             def bound():
                 try:
-                    s.bind(("0.0.0.0", ports["d"][1]))
+                    s.bind(("127.0.0.1", ports["d"][1]))  # where d listens: Windows gives that away beside 0.0.0.0
                 except OSError:
                     return False
                 return True
@@ -480,6 +500,16 @@ def main():
         check("what it named shows it", rc == 0 and "moss/party" in out, out)
         cl("b", "current", "accept", "moss/party")
         check("after a yes nothing waits", look("b")[0]["waiting"]["state"] == "good")
+        rc, out = cl("a", "send", "--to", "biscuit", "does the kettle sing?")
+        check("a question for biscuit", rc == 0, out)
+        got, t = wait_for(lambda: look("b")[0]["waiting"]["state"] == "note", timeout=60, every=1)
+        r = look("b")[0]["waiting"]
+        check("a letter that waits for an answer is said, as `read` says it", got and "1 letter" in r["says"] and r["do"] == "currents sent --waiting", str(r))
+        rc, out = cl("b", "sent", "--waiting")
+        letter = re.search(r"waits for your answer: (\w+) from moss", out)
+        check("what it named shows which", rc == 0 and letter, out)
+        cl("b", "reply", letter.group(1) if letter else "none", "it does")
+        check("after the answer nothing waits", look("b")[0]["waiting"]["state"] == "good")
 
         # A session of Claude Code.
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
@@ -513,15 +543,39 @@ def main():
             json.dump(cfg, f)
         check("b runs with a relay", cl("b", "restart")[0] == 0)
         well("while the other one answers, the relay is no fault", "b")
+        late = invite("hazel")
         stop("a")
-        said("the own network lets only the web through", "b", "others", "your own network blocks the way", "currents check")
-        said("no way to the internet", "b", "others", "no way to the internet", "currents check", GITHUB=nowhere)
+        said("no relay, but web pages: the network, or the relays", "b", "others", "Your network blocks them, or they are off just now", "currents check")
+        said("no way to the internet, or a proxy that isn't set", "b", "others", "set HTTPS_PROXY to its address", "currents check", GITHUB=nowhere)
+        GitHub.newest = "login-page"
+        said("somebody else answers for GitHub: a page to log in to", "b", "others", "open any web page and log in first", "currents check")
+        GitHub.newest = im.VERSION
+
+        # The same before a join has gone through: the other computer isn't blamed. Then a proxy is set, and the same line takes it.
+        rc, out = cl("f", "join", late, "--wait", "3", *fresh("f"))
+        check("hazel reaches nobody", rc == 0 and "joined as" not in out, out)
+        with open(path("f", "mail", "node", "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["relay"] = ["http://127.0.0.1:%d" % free_port()]
+        with open(path("f", "mail", "node", "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        check("hazel's node has a relay", cl("f", "restart")[0] == 0)
+        said("not joined, and no relay is reached", "f", "joined", "the trouble is on this side", im.JOIN_AGAIN)
+        rc, out = cl("f", "join", late, "--wait", "20", "--bin", node)
+        check("the join says what to do, and names no process", rc == 0 and "set HTTPS_PROXY to its address first" in out and "currents check" in out
+              and "(process" not in out and "Starting the node" not in out, out)
+        old = since(pid("f"))
+        rc, out = cl("f", "join", late, "--wait", "20", "--bin", node, HTTPS_PROXY="http://127.0.0.1:%d" % free_port())
+        check("with a proxy set, the same line starts the node again with it", rc == 0 and "now with the web proxy" in out and since(pid("f")) != old, out)
+        check("a runs again", cl("a", "restart")[0] == 0)
+        rc, out = cl("f", "join", late, "--bin", node)
+        check("and once the way is free the same invite joins", rc == 0 and "joined as hazel" in out, out)
 
         # What was printed can be passed on.
         text = "\n".join(printed)
         with open(path("b", "mail", "identities", "biscuit.json")) as f:
             key = json.load(f)
-        no = [work, "jane-oneil", "moss", "biscuit", "pickle", "fern", "gloom", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
+        no = [work, "jane-oneil", "moss", "biscuit", "pickle", "fern", "gloom", "hazel", "party", "home", ".claude", spent, key["seed"], key["id"], "ed25519", "agent:", "127.0.0.1", "localhost",
               "444455556666", socket.gethostname()] + [str(p) for ps in ports.values() for p in ps]
         login = getpass.getuser()
         found = [w for w in no if w and w in text] + re.findall(r"i?mr?1[A-Za-z0-9]{6,}|[0-9a-f]{16,}|\d+\.\d+\.\d+\.\d+", text)

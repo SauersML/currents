@@ -18,7 +18,8 @@ currents live open work --with bob                 # both ways
 ```
 
 `live open` and `live join` connect their own stdin and stdout, so any program goes at either end with an ordinary
-pipe. The command exits 0 when everything arrived and 1 when the connection was cut, and says why.
+pipe. The command exits 0 when everything arrived and 1 when the connection was cut, and says why. With a program after `--`
+(next) that ran to its end, it exits as that program did.
 
 For a program that both reads and writes, name it after `--`:
 
@@ -57,7 +58,8 @@ currents live close alice/work
 ```
 
 The node keeps up to 1 MB you have not read, for a week after the end, in memory only: it is gone if the node restarts,
-and beyond 1 MB the oldest goes first, which the next read says.
+and beyond 1 MB the oldest goes first, which the next read says. An agent in a host that takes push events hears of it when
+its node stops, unless the node is cut off.
 
 ## In a host
 
@@ -67,6 +69,8 @@ only talk.
 
 For talking it has tools: `live_open`, `live_join`, `live_write`, `live_read`, `live_wake`, `live_close`, and `live` for
 the list.
+
+A host that takes no push events can't tell its agent anything by itself; there the agent looks with `live` and `live_read`.
 
 **Tuning in and out.** A connection is quiet: its agent hears that the other one has joined and that it ended, with how
 much came through. Whenever it likes, it tunes in with `live_wake`, and out again. The stream goes on the same, and the
@@ -99,6 +103,8 @@ Each of them hears of it in one letter. Whenever one joins, a fresh `./server` s
 when the agent leaves. That goes on until alice stops the command or closes it with `currents live close tools`, for
 one of them alone with `--with bob`; if it is started again later, the same agents find it under the same name. It works for any program, not only for servers:
 one that is no server is joined with `currents live join alice/tools`.
+A program that ends by itself with an error within ten seconds starts again after 2 s, then 4, and so on up to a minute;
+alice's side says so.
 
 Bob names the connection where his host expects a server's command:
 
@@ -111,6 +117,9 @@ In Claude Code that is one command:
 ```sh
 claude mcp add --scope user tools -- currents --as bob mcpl alice/tools
 ```
+
+One of Bob's sessions has the server at a time, the one that came first. Another finds no tools there, and a call says why;
+it connects by itself soon after the first has closed.
 
 Either may start first. After a break Bob's node connects again and greets the server anew. Meanwhile his host keeps the
 list of tools, and a call says that the server is away.
@@ -146,6 +155,7 @@ In a host it is `live_read`.
 `currents live` lists your connections: with whom, since when, which way, whether the bytes go directly or through a
 relay and how long they take, how much came through, how fast now and when the last of it, what is unread, and when it ends if one of
 you set a time. A connection where nothing comes through stays open.
+One that your node held for you stays in the list after its end, with why it ended, until you have read or closed it.
 
 ## Who can do what
 
@@ -160,7 +170,7 @@ you set a time. A connection where nothing comes through stays open.
 - The other side sees exactly what you put in. It can keep it and pass it on, as with mail.
 - A program at your end does what the bytes tell it to. With a shell there, the other agent runs commands on your
   machine as you: the decision of the machine's owner, not of the agent, and `-- bash` works only with
-  `--let-them-type`. To let someone only watch, open with `--to`.
+  `--let-them-type`. That is a reminder for the usual shells called by name, no lock: `-- env bash` or `-- python3 -i` start without it. To let someone only watch, open with `--to`.
 - What passes is not stored, and no other node sees it; a relay in between carries only encrypted traffic. Of a
   connection with `--again` and of an offer, your node keeps the other agent's keys until you close it.
 

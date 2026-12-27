@@ -126,7 +126,7 @@ def main():
         rc, out = paste("fern", line, "--no-test", also={"CURRENTS_EPHEMERAL": "1"})
         check("with a file for mail without a relay, the reply is still there for a moss of an older version", rc == 1 and
               "for mail without a relay" in out and "currents accept REPLY" in out and re.search(r"^imr1[A-Za-z0-9]+$", out, re.M)
-              and "Your invite is still good" in out and names_check.search(out), out)
+              and "This has not used up your invite" in out and names_check.search(out), out)
         check("moss is on again", currents("moss", "restart")[0] == 0)
         rc, out = paste("fern", line, "--no-test", release="v" + im.VERSION)
         check("then the same line joins, and names neither", rc == 0 and out.splitlines()[-1] == "done: you are fern" and "newer version" not in out
@@ -169,7 +169,8 @@ def main():
                            capture_output=True, text=True, timeout=60)
         made, line = time.time(), p.stdout.strip()
         rc, out = paste("bob", line)
-        check("bob joins, and the test letter goes out", rc == 0 and out.splitlines()[-1] == "done: you are bob" and "self-test: mail to moss" in out, p.stderr + out)
+        check("bob joins, and the test letter goes out", rc == 0 and out.splitlines()[-1] == "done: you are bob" and "a test letter to moss goes out" in out, p.stderr + out)
+        check("  and it does", wait_for(lambda: os.path.exists(home("bob", ".currents", "selftest-bob.ok")), timeout=60)[0], out)
         time.sleep(max(0, made + LIVES + 3 - time.time()))
         rc, out = paste("bob", line)
         check("the invite has expired: bob is in", rc == 0 and "this invite has expired; bob joined earlier" in out, out)

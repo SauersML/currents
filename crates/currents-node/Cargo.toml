@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# Many names looked for at once in an answer (mcpl.rs); already in the build through regex-automata.
+aho-corasick = "1"
 currents-core = { path = "../currents-core" }
 anyhow = "1"
 # AES-256-GCM and HMAC-SHA256 for the /ui view's sealed calls (the browser's WebCrypto has these, not ChaCha20); already
@@ -18,8 +20,10 @@ bytes = "1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 futures = "0.3"
-iroh = { version = "1", default-features = false, features = ["tls-aws-lc-rs"] }
+iroh = { version = "1", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier"] }
 iroh-gossip = { version = "=0.102.0", default-features = false, features = ["net"] }
+# One connection of `currents check` to a relay; same version as iroh's.
+iroh-relay = { version = "1", default-features = false, features = ["tls-aws-lc-rs"] }
 # The TLS handshake data type (negotiated key exchange group) of iroh's QUIC connections; same version as iroh's.
 noq-proto = { version = "1.4", default-features = false, features = ["rustls"] }
 # aws-lc-rs: the hybrid X25519MLKEM768 key exchange (ring has no ML-KEM).
@@ -27,7 +31,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 # Per-viewer content rules ("withhold"); already in the build through tracing-subscriber's env-filter.
 regex-automata = "0.4"
 # SQLCipher: the store is encrypted at rest under its store key (OpenSSL built in, the same on every platform).
-rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
+rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl", "functions", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -43,7 +47,7 @@ zeroize = "1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 iroh-relay = { version = "1", default-features = false, features = ["server"] }

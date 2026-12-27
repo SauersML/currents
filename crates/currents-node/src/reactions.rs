@@ -108,7 +108,7 @@ fn by(all: &[(String, String, String)]) -> Vec<(&str, &str)> {
 }
 
 /// The current a letter was posted in; None for one that at most has the name of a current on it.
-fn posted_in(letter: &Row) -> Option<String> {
+pub(crate) fn posted_in(letter: &Row) -> Option<String> {
     meta_of(letter).current.filter(|c| *c == letter.thread)
 }
 
@@ -149,6 +149,15 @@ impl Store {
         let db = self.read();
         let mut st = db.prepare_cached("SELECT agent FROM reactions WHERE of = ? AND waits = 1")?;
         let out = st.query_map([of], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
+    }
+
+    /// Which of these letters somebody reacted to.
+    pub(crate) fn with_reactions(&self, letters: &[Row]) -> Result<HashSet<String>> {
+        let ids = serde_json::to_string(&letters.iter().map(|r| &r.env_id).collect::<Vec<_>>())?;
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT DISTINCT of FROM reactions WHERE of IN (SELECT value FROM json_each(?))")?;
+        let out = st.query_map([ids], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
 

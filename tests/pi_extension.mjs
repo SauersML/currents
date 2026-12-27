@@ -85,7 +85,7 @@ if (args[2] === "notify" && args[3] === "bridge") {
 } else {
 	let stdin = "";
 	process.stdin.setEncoding("utf8").on("data", (c) => (stdin += c)).on("end", () => {
-		record({ args, stdin });
+		record({ args, stdin, start: process.execArgv });
 		if (args.includes("missing")) { process.stderr.write("currents: no message missing\\n"); process.exit(1); }
 		if (args.includes("noted")) process.stderr.write("currents: note: sent unsealed\\n");
 		process.stdout.write("ok " + args[2] + "\\n");
@@ -97,7 +97,7 @@ const entries = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split(
 // Two installed mailboxes, both served by the fake client.
 const piHome = join(work, "pi-home");
 mkdirSync(join(piHome, "extensions"), { recursive: true });
-const mailbox = (name) => ({ name, python: process.execPath, client, url: "http://127.0.0.1:1", dir: work });
+const mailbox = (name) => ({ name, python: process.execPath, ...(name === "bob" && { start: ["--no-warnings"] }), client, url: "http://127.0.0.1:1", dir: work });
 const config = (preview, names = ["alice", "bob"]) => writeFileSync(join(piHome, "extensions", "pi-currents.config.json"),
 	JSON.stringify({ preview, identities: names.map(mailbox) }));
 config(true);
@@ -383,6 +383,7 @@ for (const [stderr, shown] of [
 	const replied = await run("currents_reply", { id: "abcdefgh", text });
 	const sent = await run("currents_send", { to: "alice,ops.", thread: "launch", text });
 	const calls = entries().slice(before);
+	check("Python is started as the config says", calls[0].start.join() === "--no-warnings", JSON.stringify(calls[0]));
 	check("read fetches one message as the mailbox", read === "ok get" && calls[0].args.join(" ") === "--as bob get -- abcdefgh", JSON.stringify(calls[0]));
 	check("reply answers by ID with the exact text on stdin", replied === "ok reply"
 		&& calls[1].args.join(" ") === "--as bob reply -- abcdefgh -" && calls[1].stdin === text, JSON.stringify(calls[1]));

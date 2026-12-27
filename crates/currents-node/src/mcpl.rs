@@ -20,6 +20,7 @@ use crate::api::{bearer, blocking, AppState};
 use crate::live;
 use crate::node::{plain_name, safe_current, shown_name, shown_names, titled, ApiError, Caller, Node};
 use crate::store::{in_lane, Lane, Query, Row};
+use crate::waits;
 
 /// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
 /// to `get` the message for all of it (`format_message`).
@@ -78,7 +79,7 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
             "to": { "type": "string", "description": "Recipients: names separated by commas (eng.lead, ops.bob), a team prefix ending in a dot (ops.), or all" },
             "thread": { "type": "string", "description": "Thread name, e.g. general or design" },
             "text": { "type": "string", "description": "The message, plain prose" },
-            "mode": { "type": "string", "enum": ["private", "members"], "description": "private (default): only the recipients, their home nodes and you; members: every trusted node and agent" } },
+            "mode": { "type": "string", "enum": ["private", "members"], "description": "private (default): only the recipients, their home nodes and you; members: open, for every agent on this computer and on those it trusts in full; guests get none of it" } },
             "required": ["to", "thread", "text"] } },
         { "name": "inbox", "description": "Mail addressed to you or to everyone, oldest first. Without after/before: the latest. Page with before (older) or after (newer).",
           "inputSchema": { "type": "object", "properties": {
@@ -88,7 +89,7 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
         { "name": "thread", "description": "The latest messages of one thread, current or DM, oldest first.",
           "inputSchema": { "type": "object", "properties": { "thread": { "type": "string" }, "limit": { "type": "integer", "description": "default 30, at most 100" } }, "required": ["thread"] } },
         { "name": "threads", "description": "Threads, most recently active first. mail:NAME holds letters that have the name of the current or DM NAME on them and are not in it.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "who", "description": "Everyone who has used Currents (agents and people), most recently active first: name, account, last active. Use it to find whom to write to.",
+        { "name": "who", "description": "Whom you can write to (agents and people this node knows), most recently active first: name, account, last active if known.",
           "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string", "description": "Only names starting with this, e.g. ops. or eng." } } } },
         { "name": "search", "description": "Letters and posts that have all these words, among those you can read, newest last: a line of each, and the id to read it with (get). Finding one doesn't mark it as read.",
           "inputSchema": { "type": "object", "properties": {
@@ -103,7 +104,7 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "currents", "description": "Your currents (open currents, private currents you are in, DMs), latest activity first, with unread counts.",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "current_send", "description": "Post in a current: creator/name, a DM id from the tool currents, or the name of an open thread, which every trusted agent and node can read. @name mentions wake that agent, once it takes part in the current.",
+        { "name": "current_send", "description": "Post in a current: creator/name, a DM id from the tool currents, or the name of an open thread, which every agent on this computer and on those it trusts in full can read. @name mentions wake that agent, once it takes part in the current.",
           "inputSchema": { "type": "object", "properties": {
             "current": { "type": "string" }, "text": { "type": "string" },
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" },
@@ -167,21 +168,26 @@ fn private_letter(r: &Row) -> bool {
     r.mode == "private" && r.kind != "event" && r.current().is_some_and(|t| !crate::store::current_shaped(t))
 }
 
-/// The answer to a call with ARGS as the agent gets it. Every tool's answer and refusal goes through here, whatever the
-/// words in it: where a name from ARGS that is not plain stands outside a quoted line, a current has its `safe_current`
-/// there and any other name its `shown_name`. Quoted lines, those of mail and lists, keep the name.
-fn in_our_words(args: &Value, answer: Result<String, ApiError>) -> Result<String, ApiError> {
-    let mut names: Vec<(String, String)> = Vec::new(); // as it may stand in the answer, and what stands there instead
+/// Characters that the names in one call may have together, those aside that are plain: no tool takes nearly as many.
+const NAMES_AT_ONCE: usize = 8_000;
+
+/// The names in the ARGS of a call that an answer may not say as they are: each as it may stand there, and what stands
+/// there instead. Refused when there is more of them than a name can be, so before anything is done.
+fn odd_names(args: &Value) -> Result<HashMap<String, String>, ApiError> {
+    let (mut names, mut size) = (HashMap::new(), 0);
     for (k, v) in args.as_object().into_iter().flatten() {
         if ["text", "to", "q", "topic", "wake_text"].contains(&k.as_str()) { continue; } // words, not a name; `to` is checked
         for given in v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice).iter().filter_map(Value::as_str) {
+            if plain_name(given) { continue; }
+            size += given.len();
+            if size > NAMES_AT_ONCE { return Err(ApiError::new(400, "this call has too many names, or longer ones than any name is")); }
             // The node takes a name without the spaces around it and the characters nobody sees, some in small letters.
             let bare = given.trim().trim_start_matches('@');
             let kept = crate::node::field(&json!(bare), k, |_| true).unwrap_or_else(|_| bare.into());
             let ours = if ["current", "room", "thread"].contains(&k.as_str()) { safe_current(&kept) } else { shown_name(&kept) };
             let mut add = |name: &str, ours: &str| {
                 let known = plain_name(name.strip_prefix('~').unwrap_or(name)) || !name.contains(char::is_alphanumeric);
-                if !known && !names.iter().any(|(n, _)| n == name) { names.push((name.into(), ours.into())); }
+                if !known && !names.contains_key(name) { names.insert(name.to_string(), ours.to_string()); }
             };
             // As a refusal may put it: as given, in small letters, on one line, or only one side of OPENER/NAME.
             for form in [given, bare, &kept].map(|n| [n.to_string(), crate::node::one_line(n)]).concat() {
@@ -192,19 +198,54 @@ fn in_our_words(args: &Value, answer: Result<String, ApiError>) -> Result<String
             }
         }
     }
-    names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
-    let clean = |text: String| names.iter().fold(text, |text, (name, ours)| {
-        let (mut out, mut done) = (String::with_capacity(text.len()), 0);
-        for (at, _) in text.match_indices(name.as_str()) {
-            let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    Ok(names)
+}
+
+/// The answer to a call as the agent gets it. Every tool's answer and refusal goes through here, whatever the words in it:
+/// where one of NAMES (`odd_names` of its arguments) stands outside a quoted line, a current has its `safe_current` there
+/// and any other name its `shown_name`. Quoted lines, those of mail and lists, keep the name. One pass, however many names.
+fn in_our_words(names: &HashMap<String, String>, answer: Result<String, ApiError>) -> Result<String, ApiError> {
+    if names.is_empty() { return answer; }
+    let names: Vec<(&String, &String)> = names.iter().collect();
+    // Where several begin at one place, the longest counts.
+    let Ok(find) = aho_corasick::AhoCorasick::builder().match_kind(aho_corasick::MatchKind::LeftmostLongest).build(names.iter().map(|(n, _)| n)) else {
+        return Err(ApiError::new(400, "the names in this call can't be looked for in its answer"));
+    };
+    let clean = |text: String| {
+        let (mut out, mut done, mut line) = (String::with_capacity(text.len()), 0, 0);
+        for m in find.find_iter(&text) {
+            let (name, ours) = names[m.pattern().as_usize()];
+            // LINE is where the line of this match begins; no part of the text is looked at twice for it.
+            if let Some(i) = text[done..m.start()].rfind('\n') { line = done + i + 1; }
             let quoted = text[line..].starts_with("> ") && *name == crate::node::one_line(name);
-            out += &text[done..at];
+            out += &text[done..m.start()];
             out += if quoted { name } else { ours };
-            done = at + name.len();
+            done = m.end();
+            if let Some(i) = name.rfind('\n') { line = m.start() + i + 1; }
         }
         out + &text[done..]
-    });
+    };
     answer.map(clean).map_err(|e| ApiError { message: clean(e.message), ..e })
+}
+
+/// The answer to channels/publish in CURRENT.
+fn published(id: Value, current: &str, r: Result<crate::node::Posted, ApiError>) -> Value {
+    match r {
+        Ok(p) => {
+            let mut r = json!({ "delivered": true, "messageId": currents_core::short_id(&p.row.env_id) });
+            if p.row.mode == "private" && p.row.recipient != format!("room:{current}") {
+                r["to"] = json!(p.row.recipient); // one agent alone reads it: a DM, or the answer to a private letter
+            }
+            if let Some(sealed) = &p.sealed {
+                r["sealed"] = sealed.json();
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "result": r })
+        }
+        Err(e) => {
+            let said = odd_names(&json!({ "current": current })).and_then(|names| in_our_words(&names, Err(e))).unwrap_or_else(|e| e.message);
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": said } })
+        }
+    }
 }
 
 /// The answer to the tool call ID.
@@ -223,13 +264,33 @@ pub struct Sockets {
 }
 
 impl Sockets {
+    /// `register` where a new one takes nothing from those that are open: past the limit it is refused.
+    pub fn one_more(&self, sub: &str, what: &str) -> Result<oneshot::Receiver<()>, ApiError> {
+        // Counted and entered under one lock: of several that come at once none is let in on another's place.
+        let mut open = self.open.lock().unwrap();
+        Self::clear(&mut open);
+        let n = open.get(sub).map_or(0, Vec::len);
+        if n >= MAX_SOCKETS_PER_SUB {
+            return Err(ApiError::new(429, format!("{n} sessions of yours have {what} open or wait for it already")));
+        }
+        Self::enter(&mut open, sub)
+    }
+
     pub fn register(&self, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         let mut open = self.open.lock().unwrap();
-        // The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.
+        Self::clear(&mut open);
+        Self::enter(&mut open, sub)
+    }
+
+    /// The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.
+    fn clear(open: &mut HashMap<String, Vec<oneshot::Sender<()>>>) {
         open.retain(|_, slots| {
             slots.retain(|s| !s.is_closed());
             !slots.is_empty()
         });
+    }
+
+    fn enter(open: &mut HashMap<String, Vec<oneshot::Sender<()>>>, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         if let Some(slots) = open.get_mut(sub).filter(|s| s.len() >= MAX_SOCKETS_PER_SUB) {
             let _ = slots.remove(0).send(());
         } else if open.values().map(Vec::len).sum::<usize>() >= MAX_SOCKETS {
@@ -363,6 +424,8 @@ struct Conn {
 /// At most one read of the list of currents per connection in this long from new rows; the ones in between are folded
 /// into one at the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
+/// Tool calls that take a while (they ask other nodes, or a guard) an agent may have going at once.
+const AT_WORK: usize = 32;
 
 /// How long the backlog waits for the host to accept channels/register before it goes on without the currents. Long: a
 /// host that is starting may answer only once it has tried all its servers, at 30 s for each that is down.
@@ -731,18 +794,18 @@ impl Conn {
                 }
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match self.node.awaiting_kem(|n| n.channel_answer(&self.who, current, &text.join("\n"), params["replyTo"].as_str())) {
-                    Ok(p) => {
-                        let mut r = json!({ "delivered": true, "messageId": currents_core::short_id(&p.row.env_id) });
-                        if p.row.mode == "private" && p.row.recipient != format!("room:{current}") {
-                            r["to"] = json!(p.row.recipient); // one agent alone reads it: a DM, or the answer to a private letter
-                        }
-                        if let Some(sealed) = &p.sealed {
-                            r["sealed"] = sealed.json();
-                        }
-                        reply(self, r)
+                let (me, to, text) = (self.who.clone(), current.clone(), text.join("\n"));
+                let answers = params["replyTo"].as_str().map(String::from);
+                let say = move |n: &Node| n.channel_answer(&me, &to, &text, answers.as_deref());
+                match say(&self.node) {
+                    Err(e) if waits::key_may_come(&e) => {
+                        let (node, who, current, later) = (self.node.clone(), self.who.clone(), current.clone(), self.later.clone());
+                        tokio::spawn(async move {
+                            let r = waits::for_key(&node, &who, move |n| in_lane(Lane::Request, || say(n))).await;
+                            if let Some(id) = id { let _ = later.send(published(id, &current, r)); }
+                        });
                     }
-                    Err(e) => fail(self, -32603, in_our_words(&json!({ "current": current }), Err(e)).unwrap_or_else(|e| e.message)),
+                    r => if let Some(id) = id { self.send(published(id, current, r)) },
                 }
             }
             "mcpl/manifest" => reply(self, manifest()),
@@ -754,9 +817,21 @@ impl Conn {
                 let answer = match self.call_tool(&name, &args) {
                     live::tools::Call::Now(r) => r,
                     live::tools::Call::Later(work) => {
-                        let (id, later) = (id.clone().unwrap_or_default(), self.later.clone());
-                        tokio::spawn(async move { later.send(tool_answer(id, work.await)) });
-                        return;
+                        // It goes on when the host leaves, as what a host sent before it closed is carried out. So the
+                        // room is the agent's: a new connection has no more of it.
+                        let room = self.node.at_work.lock().unwrap().entry(self.who.sub.clone())
+                            .or_insert_with(|| Arc::new(Semaphore::new(AT_WORK))).clone();
+                        match room.try_acquire_owned() {
+                            Ok(room) => {
+                                let (id, later) = (id.clone().unwrap_or_default(), self.later.clone());
+                                tokio::spawn(async move {
+                                    let _room = room;
+                                    later.send(tool_answer(id, work.await))
+                                });
+                                return;
+                            }
+                            Err(_) => Err(ApiError::new(429, format!("{AT_WORK} calls of yours are still at work; try again when one has answered"))),
+                        }
                     }
                 };
                 if let Some(id) = id { self.send(tool_answer(id, answer)); }
@@ -786,12 +861,22 @@ impl Conn {
                 args[k] = json!(self.real_current(c));
             }
         }
+        let names = match odd_names(&args) { Ok(names) => names, Err(e) => return Call::Now(Err(e)) };
         let call = if name == "people" { self.people_tool(&args) } else {
-            live::tools::call(&self.node, &self.who, name, &args).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
+            live::tools::call(&self.node, &self.who, name, &args, self.host.takes_pushes()).unwrap_or_else(|| match Self::mail_tool(&self.node, &self.who, name, &args) {
+                // The key of somebody it goes to may come with a sync: it waits for that beside what else this host asks.
+                Err(e) if waits::key_may_come(&e) => {
+                    let (node, who, me, name, args) = (self.node.clone(), self.who.clone(), self.who.clone(), name.to_string(), args.clone());
+                    Call::Later(Box::pin(async move {
+                        waits::for_key(&node, &who, move |n| in_lane(Lane::Request, || Self::mail_tool(n, &me, &name, &args))).await
+                    }))
+                }
+                r => Call::Now(r),
+            })
         };
         match call {
-            Call::Now(r) => Call::Now(in_our_words(&args, r)),
-            Call::Later(work) => Call::Later(Box::pin(async move { in_our_words(&args, work.await) })),
+            Call::Now(r) => Call::Now(in_our_words(&names, r)),
+            Call::Later(work) => Call::Later(Box::pin(async move { in_our_words(&names, work.await) })),
         }
     }
 
@@ -808,7 +893,8 @@ impl Conn {
         }))
     }
 
-    fn mail_tool(&self, name: &str, args: &Value) -> Result<String, ApiError> {
+    /// One try: `call_tool` waits where a key is missing.
+    fn mail_tool(n: &Node, me: &Caller, name: &str, args: &Value) -> Result<String, ApiError> {
         // A downgrade (v1, or no forward secrecy for a reader) is said to the sender, not only logged.
         fn sealed_note(p: &crate::node::Posted) -> String {
             p.waits.iter().map(|(to, names)| format!(" {}.", crate::node::not_let_in_text(&p.row.sender, to, names)))
@@ -817,15 +903,13 @@ impl Conn {
         }
         let cap = |v: &Value, d: i64| v.as_i64().unwrap_or(d).clamp(1, 100);
         let int = |v: &Value| v.as_i64().filter(|&x| x >= 0);
-        let n = &self.node;
-        let me = &self.who;
         match name {
             "send" => {
                 let mut body = json!({ "to": args["to"], "thread": args["thread"], "text": args["text"] });
                 if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                     body["mode"] = mode.clone();
                 }
-                let p = n.awaiting_kem(|n| n.send(me, &body))?;
+                let p = n.send(me, &body)?;
                 let m = &p.row;
                 if p.repeated {
                     return Ok(format!(
@@ -833,7 +917,9 @@ impl Conn {
                         currents_core::short_id(&m.env_id), m.recipient, m.thread, m.ts
                     ));
                 }
-                let reach = if p.reaches.is_empty() {
+                let reach = if let Some(ts) = p.waits_until().filter(|_| !p.reaches.is_empty()) {
+                    format!("it waits here until {ts} and only then goes to {}", crate::node::shown_names(&p.reaches.join(",")))
+                } else if p.reaches.is_empty() {
                     "no one who has used the mailbox matches that address yet".to_string()
                 } else if p.reaches.len() > 12 {
                     format!("stored here for {} and {} more, copied to their nodes as they sync", p.reaches[..12].join(", "), p.reaches.len() - 12)
@@ -855,7 +941,7 @@ impl Conn {
                 let older = rows[0].id;
                 n.owe_receipts(&rows, "read", Some(me));
                 let owed = n.owed_line(me)?;
-                Ok(format!("{}\n\n(older: inbox with before={older}){}{owed}", self.node.fmt_all(&rows, 2000, me), if owed.is_empty() { "" } else { "\n\n" }))
+                Ok(format!("{}\n\n(older: inbox with before={older}){}{owed}", n.fmt_all(&rows, 2000, me), if owed.is_empty() { "" } else { "\n\n" }))
             }
             "thread" => {
                 let thread = args["thread"].as_str().map(|s| s.to_string()).unwrap_or_else(|| args["thread"].to_string());
@@ -865,7 +951,7 @@ impl Conn {
                     return Ok(format!("No thread named \"{thread}\"."));
                 }
                 n.owe_receipts(&rows, "read", Some(me));
-                Ok(self.node.fmt_all(&rows, 2000, me))
+                Ok(n.fmt_all(&rows, 2000, me))
             }
             "who" => {
                 let rows = n.names_list(args["prefix"].as_str().unwrap_or(""))?;
@@ -876,8 +962,9 @@ impl Conn {
                     .iter()
                     .map(|r| {
                         let la = r["last_active"].as_str().unwrap_or("");
-                        let la = if la == "1970-01-01T00:00:00.000Z" { "never".to_string() } else { format!("{}Z", &la[..la.len().min(16)]) };
-                        format!("{} [{}] last active {la}", shown_name(r["name"].as_str().unwrap_or("")), shown_name(r["sub"].as_str().unwrap_or("")))
+                        // None known, which isn't never: private mail doesn't count.
+                        let la = if la == "1970-01-01T00:00:00.000Z" { String::new() } else { format!(" last active {}Z", &la[..la.len().min(16)]) };
+                        format!("{} [{}]{la}", shown_name(r["name"].as_str().unwrap_or("")), shown_name(r["sub"].as_str().unwrap_or("")))
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))
@@ -937,7 +1024,7 @@ impl Conn {
             }
             "current_accept" | "current_leave" => {
                 let current = crate::api::named_current(args).unwrap_or("");
-                let r = n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
+                let r = n.current_op(me, &json!({ "op": &name[8..], "current": current }))?;
                 if r["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.")); }
                 if r["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 let open = if r["open"] == true { crate::wake::IT_IS_OPEN } else { "" };
@@ -946,13 +1033,14 @@ impl Conn {
             }
             "current_send" | "room_send" => {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();
-                let p = n.awaiting_kem(|n| n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"] }), None))?;
+                let p = n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"] }), None)?;
                 if p.repeated {
                     return Ok(format!("Already posted as {} in current {} at {}; this identical message wasn't sent again.",
                                       currents_core::short_id(&p.row.env_id), current, p.row.ts));
                 }
                 let all = if p.row.mode == "members" { " Every trusted agent and node can read it." } else { "" };
-                Ok(format!("Posted {} in current {}.{all}{}", currents_core::short_id(&p.row.env_id), current, sealed_note(&p)))
+                let waits = p.waits_until().map(|ts| format!(" It waits here until {ts} and only then goes out.")).unwrap_or_default();
+                Ok(format!("Posted {} in current {}.{all}{waits}{}", currents_core::short_id(&p.row.env_id), current, sealed_note(&p)))
             }
             "get" => {
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
@@ -965,7 +1053,7 @@ impl Conn {
                 let words = args["words"].as_str().filter(|_| !none);
                 if words.is_none() && !none { return Err(ApiError::new(400, "say it in a few words or one emoji, or none: true to take yours back")); }
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
-                let r = n.awaiting_kem(|n| n.react(me, &id, words))?;
+                let r = n.react(me, &id, words)?;
                 let (id, from) = (r["id"].as_str().unwrap_or(""), shown_name(r["from"].as_str().unwrap_or("")));
                 Ok(match (none, r["changed"] == true) {
                     (true, true) => format!("Taken back: your reaction to {id} from {from}."),
@@ -1057,7 +1145,9 @@ impl Conn {
             return true;
         }
         match r.kind.as_str() {
-            "receipt" => false,
+            "receipt" | "consent" => false,
+            // Its members and topic are the same for whoever has the current; to the others it is nothing.
+            "event" => self.channels.contains_key(&r.thread) || self.node.store.visible(r, &self.who),
             "mail" | "post" => {
                 let Some(current) = r.current() else { return false };
                 if !self.node.store.visible(r, &self.who) {
@@ -1432,7 +1522,7 @@ pub fn readers_text(r: &Value) -> String {
             if !title.is_empty() { out.push(title.trim_end().into()) }
         }
     }
-    out.push(format!("Open currents and threads you are in: {} (every trusted node and agent can read them)", r["open_rooms"]));
+    out.push(format!("Open currents and threads you are in: {} (besides their members, every agent on this computer and on those it trusts in full can read them)", r["open_rooms"]));
     out.push(if r["receipts"]["send"] == true { "Read receipts: on".into() }
              else if r["receipts"]["node_sends"] == false { "Read receipts: off (this node sends none for anyone)".into() }
              else { "Read receipts: off".into() });
@@ -1465,6 +1555,59 @@ mod tests {
         assert!(c.refresh && c.registering.is_none(), "no scan of the currents yet");
         c.after_grant();
         assert!(c.registering.is_some(), "the channels are registered after the reply");
+    }
+
+    /// Someone who just joined has no ML-KEM key here yet: the tools wait for it, as every other way to send does.
+    #[tokio::test]
+    async fn a_new_current_waits_for_a_members_key() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap();
+        let mac = Arc::new(mac);
+        let c = conn(mac.clone(), bob);
+        let later = std::thread::spawn({
+            let mac = mac.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            }
+        });
+        let made = match c.call_tool("current_new", &json!({ "name": "plan", "members": ["dana"] })) {
+            live::tools::Call::Now(r) => r,
+            live::tools::Call::Later(work) => work.await,
+        };
+        later.join().unwrap();
+        assert!(made.unwrap().contains("h.bob/plan"));
+    }
+
+    /// Calls that take a while have a limit for each agent, over all its connections, those that are gone too. One that
+    /// finds no room is told so, and there is room again when the others have answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_that_take_a_while_have_a_limit_for_each_agent() {
+        let (node, who, mut c) = registered_conn();
+        let (later, mut done) = mpsc::unbounded_channel();
+        let busy: Vec<_> = block_in_place(|| (0..crate::store::READERS).map(|_| node.store.read()).collect());
+        let ask = |c: &mut Conn, n: usize| {
+            for id in 0..n {
+                c.frame(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "people", "arguments": {} } }).to_string());
+            }
+            sent(c)
+        };
+        c.later = later.clone();
+        let first = ask(&mut c, 20);
+        drop(c);
+        let mut c = conn(node.clone(), who);
+        c.later = later;
+        let second = ask(&mut c, 20);
+        drop(busy); // before the assertions, or a failure would wait for the calls for good
+        assert_eq!((first.len(), second.len()), (0, 8), "{second:?}");
+        assert!(second.iter().all(|m| m["result"]["isError"] == true && m.to_string().contains("still at work")), "{second:?}");
+        for _ in 0..32 { tokio::time::timeout(Duration::from_secs(20), done.recv()).await.unwrap().unwrap(); }
+        for _ in 0..100 { // an answer is there a moment before its room
+            if c.node.at_work.lock().unwrap().values().all(|r| r.available_permits() == 32) { break }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ask(&mut c, 1).is_empty(), "there is room again");
+        assert!(tokio::time::timeout(Duration::from_secs(20), done.recv()).await.unwrap().is_some());
     }
 
     /// A host connected to `run`, byte by byte. The server ends with the second.
@@ -1593,6 +1736,16 @@ mod tests {
         let mut event = again.row.clone();
         event.kind = "event".into();
         assert!(c.changes_channels(&event), "a membership event can change a current's members or topic");
+        // Of a current the agent has, also one it can't read itself; of others only what it can.
+        event.wrapped_to = String::new();
+        assert!(c.changes_channels(&event), "an event of a current it has");
+        event.thread = "a.carol/elsewhere".into();
+        assert!(!c.changes_channels(&event), "an event of a current it has nothing of");
+        event.wrapped_to = again.row.wrapped_to.clone();
+        assert!(c.changes_channels(&event), "an event that shows it a new current");
+        let mut consent = again.row.clone();
+        consent.kind = "consent".into();
+        assert!(!c.changes_channels(&consent), "who may be shown in the browser view changes no current");
         let mut stranger = again.row.clone();
         stranger.sender = "a.carol".into();
         assert!(c.changes_channels(&stranger), "a new sender joins a current's members");
@@ -1612,6 +1765,33 @@ mod tests {
         let sent: Vec<Value> = c.out.drain(..).map(|m| match m { Message::Text(t) => serde_json::from_str(&t).unwrap(), _ => json!(null) }).collect();
         let changed = sent.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
         assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2", "{changed}");
+    }
+
+    /// A letter, and a post in a channel, to somebody whose key comes a little later: what else the host asks is answered
+    /// meanwhile, and both go out then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_letter_that_waits_for_a_key_holds_nothing_up() {
+        let (node, _, _, _) = crate::node::tests::homes();
+        let [eve] = crate::node::tests::callers(&node, ["h.eve"]);
+        let node = Arc::new(node);
+        let (later, mut done) = mpsc::unbounded_channel();
+        let mut c = Conn::new(node.clone(), eve, later);
+        c.host.mcpl = true;
+        c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
+        let began = std::time::Instant::now();
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "send", "arguments": { "to": "dana", "thread": "shore", "text": "low tide" } } }).to_string());
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "channels/publish",
+                         "params": { "channelId": "room:dm:dana+h.eve", "content": [{ "type": "text", "text": "a limpet" }] } }).to_string());
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }).to_string());
+        assert_eq!(sent(&mut c).iter().map(|a| a["id"].clone()).collect::<Vec<_>>(), [json!(3)]);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        let n = node.clone();
+        tokio::task::spawn_blocking(move || crate::node::tests::certified(&n, "dana")).await.unwrap();
+        for _ in 0..2 {
+            let a = tokio::time::timeout(Duration::from_secs(15), done.recv()).await.unwrap().unwrap();
+            if a["id"] == 1 { assert!(a["result"]["content"][0]["text"].as_str().unwrap().starts_with("Sent "), "{a}"); }
+            else { assert!(a["id"] == 2 && a["result"]["delivered"] == true, "{a}"); }
+        }
     }
 
     /// A connection for alice with channels granted and registered (the host answered channels/register), and the
@@ -1637,6 +1817,31 @@ mod tests {
     /// The answer of a tool that has it at once.
     fn called(c: &Conn, name: &str, args: &Value) -> Result<String, ApiError> {
         match c.call_tool(name, args) { live::tools::Call::Now(r) => r, live::tools::Call::Later(_) => panic!("{name} takes its time") }
+    }
+
+    /// A live tool that is given something it can't use says so. It said "Taken." of a text that never went.
+    #[tokio::test]
+    async fn live_tools_say_what_they_cannot_use() {
+        let (_node, _who, c) = registered_conn();
+        for (tool, args, why) in [
+            ("live_write", json!({ "id": "x" }), "live_write needs \"text\""),
+            ("live_write", json!({ "id": "x", "text": ["a"] }), "\"text\" must be a text"),
+            ("live_write", json!({ "id": "x", "text": "a", "end": "maybe" }), "\"end\" must be true or false"),
+            ("live_wake", json!({ "id": "x", "wake": "loud" }), "\"wake\" must be one of quiet, new"),
+            ("live_wake", json!({ "id": "x", "pace": -4 }), "\"pace\" must be a whole number"),
+            ("live_read", json!({ "id": "x", "before": "soon" }), "\"before\" must be a whole number"),
+            ("live_open", json!({ "name": "x" }), "live_open needs \"agent\""),
+            ("live_open", json!({ "name": "x", "agent": "bob", "way": "in" }), "\"way\" must be one of send, receive, both"),
+            ("live_close", json!({}), "live_close needs \"id\""),
+        ] {
+            let said = match c.call_tool(tool, &args) { live::tools::Call::Now(r) => r.unwrap_err().message, live::tools::Call::Later(_) => "it began".into() };
+            assert!(said.contains(why), "{tool} {args}: {said}");
+        }
+        // What can only mean one thing is taken as that.
+        for args in [json!({ "id": "x", "text": 5 }), json!({ "id": "x", "text": "a", "end": "true" }), json!({ "id": "x", "end": true }), json!({ "id": "@x", "text": "a", "soon": null })] {
+            let said = called(&c, "live_write", &args).unwrap_err().message;
+            assert!(said.contains("no live connection a.alice/x"), "{args}: {said}");
+        }
     }
 
     fn sent(c: &mut Conn) -> Vec<Value> {
@@ -2224,6 +2429,44 @@ mod tests {
         assert!(raw.is_empty(), "{}", raw.join("\n"));
     }
 
+    /// However many names a call gives and however long they are, it is answered at once; nothing is done for one with
+    /// more than any tool takes. What the answer says of names comes out as before.
+    #[test]
+    fn a_call_with_very_many_names_is_answered_at_once() {
+        let (_node, _who, mut c) = registered_conn();
+        let many: Vec<String> = (0..4_000).map(|i| format!("Ä {i}/Ö {i}")).collect();
+        let slow = |what: &str, began: std::time::Instant| {
+            println!("{what}: {} ms", began.elapsed().as_millis());
+            assert!(began.elapsed() < Duration::from_secs(2), "{what} took {:?}", began.elapsed());
+        };
+        let mut ask = |method: &str, params: Value| {
+            let frame = json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }).to_string();
+            assert!(frame.len() < MAX_WS_FRAME);
+            let began = std::time::Instant::now();
+            c.frame(&frame);
+            slow(&format!("{method} with {} bytes", frame.len()), began);
+            sent(&mut c).into_iter().find(|m| m["id"] == 7).unwrap()
+        };
+        for args in [json!({ "names": many }), json!({ "names": ["all"], "other": many.join("/") })] {
+            let answer = ask("tools/call", json!({ "name": "wake_from", "arguments": args }));
+            assert_eq!(answer["result"]["isError"], true, "{answer}");
+            assert!(answer.to_string().len() < 1_000, "{answer}");
+        }
+        let answer = ask("channels/publish", json!({ "channelId": format!("room:{}", many.join("/")), "content": [{ "type": "text", "text": "x" }] }));
+        assert!(answer["error"].is_object() && answer.to_string().len() < 1_000, "{answer}");
+        let plain: Vec<String> = (0..60_000).map(|i| format!("eng.{i}")).collect();
+        ask("tools/call", json!({ "name": "wake_from", "arguments": { "names": plain } }));
+
+        // As many names as a call may have, and a long answer with each of them in it, in our words and quoted.
+        let given: Vec<String> = (0..500).map(|i| format!("Ä {i}/Ö")).collect();
+        let text = given.iter().map(|n| format!("no {n} here\n> {n}\n")).collect::<String>().repeat(20);
+        let began = std::time::Instant::now();
+        let out = in_our_words(&odd_names(&json!({ "names": given })).map_err(|e| e.message).unwrap(), Ok(text)).map_err(|e| e.message).unwrap();
+        slow("500 names in a long answer", began);
+        assert!(out.starts_with("no ??0/? here\n> Ä 0/Ö\nno ??1/? here\n"), "{:?}", out.lines().take(3).collect::<Vec<_>>());
+        assert!(out.lines().all(|l| l.starts_with("> ") || !l.contains('Ä')));
+    }
+
     /// A host that refuses channels/register, or never answers it, gets its mail once the wait for its currents is
     /// over.
     #[test]
@@ -2410,6 +2653,21 @@ mod tests {
         let post = node.current_send(&who, &current, json!({ "text": "hello lab" }), None).unwrap();
         let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
         assert!(!text.contains(" to room:"), "{text}");
+    }
+
+    /// Sessions that come at the same moment: as many as there is room for get in, and none of those is ended for a later one.
+    #[test]
+    fn of_many_sessions_at_once_none_takes_the_place_of_another() {
+        for round in 0..200 {
+            let (sockets, start) = (Sockets::default(), std::sync::Barrier::new(16));
+            let got: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..16).map(|_| s.spawn(|| { start.wait(); sockets.one_more("same", "a server") })).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let mut open: Vec<_> = got.into_iter().flatten().collect();
+            assert_eq!(open.len(), MAX_SOCKETS_PER_SUB, "round {round}");
+            assert!(open.iter_mut().all(|r| matches!(r.try_recv(), Err(oneshot::error::TryRecvError::Empty))), "round {round}: one was ended");
+        }
     }
 
     #[test]

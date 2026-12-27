@@ -6,15 +6,18 @@
 It takes Currents out of the home it runs in, so it runs only on GitHub's computers. With DIST, a release's files laid out as the
 build does it, it sets that computer up first: things of the person's own, Currents, every agent program found, and a Codex thread
 that mail wakes. After the page's sections 1 to 3 nothing of Currents may be left but ~/.currents, with every key and all mail, and
-nothing of the person's may be gone or changed. Then it is installed again, and is who it was. Without DIST: after join.sh, sections 2 and 3.
+nothing of the person's may be gone or changed. Then it is installed again, and is who it was. Last, all four sections: no key and no
+letter may be left anywhere in the home or among the temporary files. Without DIST: after join.sh, sections 2 and 3.
 --print only shows the commands it would type.
 """
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 HOME, WINDOWS, MAC = os.path.expanduser("~"), os.name == "nt", sys.platform == "darwin"
@@ -24,6 +27,7 @@ OURS = re.compile(rb"currents(?!ettings)|islandmail", re.I)  # Visual Studio has
 # Where the installers and the agent programs keep things. The rest of the home is searched for names alone.
 PLACES = (".local/bin", ".local/share", ".claude", ".claude.json", ".codex", ".gemini", ".config", ".pi", ".agents", ".bashrc",
           ".profile", ".bash_profile", ".zshrc", "Library/LaunchAgents")
+WORDS = "a letter " + os.urandom(9).hex()  # never printed: GitHub's runner keeps what is printed in this home, too
 LETTER = "currents --as moss.tests read --to-me --peek"
 failed = []
 
@@ -82,9 +86,11 @@ def person():
         at(".pi", "agent", "extensions", "mine.ts"): "export default function () {}\n",
         at(".local", "bin", "mytool"): "#!/bin/sh\necho mine\n",
         at(".local", "share", "mytool", "notes"): "mine\n"}
+    if MAC:
+        mine[at("Library", "LaunchAgents", "mine.plist")] = "<plist version=\"1.0\"><dict><key>Label</key><string>mine</string></dict></plist>\n"
     for path, text in mine.items():
         put(path, text)
-    if not WINDOWS:
+    if not WINDOWS and not MAC:
         out("(crontab -l 2>/dev/null; echo '5 4 * * 0 echo mine') | crontab -")
     return list(mine)
 
@@ -108,12 +114,17 @@ def everything():
     return got
 
 
+def real(base, folders):
+    """FOLDERS without the links: on Windows some lead back into the home, again and again."""
+    top = os.path.realpath(base)
+    return [d for d in folders if os.path.normcase(os.path.realpath(os.path.join(base, d))) == os.path.normcase(os.path.join(top, d))]
+
+
 def named():
     """Everything in the home whose name is of Currents, outside its own folder and this checkout."""
     got = []
     for base, folders, files in os.walk(HOME):
-        # Not into links: on Windows some lead back into the home, again and again.
-        folders[:] = [d for d in folders if os.path.normcase(os.path.realpath(os.path.join(base, d))) == os.path.normcase(os.path.join(os.path.realpath(base), d)) and os.path.join(base, d) not in (at(".currents"), REPO, os.path.dirname(REPO), os.path.dirname(os.path.dirname(REPO)))
+        folders[:] = [d for d in real(base, folders) if os.path.join(base, d) not in (at(".currents"), REPO, os.path.dirname(REPO), os.path.dirname(os.path.dirname(REPO)))
                       and d not in (".cargo", ".rustup", ".npm", "node_modules", "Temp", "actions-runner", "runners", "work")]
         got += [os.path.join(base, n) for n in folders + files if OURS.search(n.encode("utf-8", "replace"))]
     return got
@@ -143,6 +154,23 @@ def keys_and_mail():
     return {n: read(os.path.join(keys, n)) for n in sorted(os.listdir(keys))} if os.path.isdir(keys) else {}
 
 
+def holding(secrets, since):
+    """The files written since then, in the home and among the temporary ones, outside ~/.currents, that hold one of SECRETS."""
+    got = []
+    home, temp = (os.path.normcase(os.path.realpath(p)) for p in (HOME, tempfile.gettempdir()))
+    for top in [HOME] + [temp] * (not temp.startswith(home + os.sep)):
+        for base, folders, files in os.walk(top):
+            folders[:] = [d for d in real(base, folders) if os.path.join(base, d) not in (at(".currents"), REPO)]
+            for f in (os.path.join(base, n) for n in files):
+                try:
+                    s = os.stat(f, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(s.st_mode) and max(s.st_mtime, s.st_ctime) >= since and any(x in read(f) for x in secrets):
+                    got.append(f)
+    return got
+
+
 def install(dist, *more):
     if WINDOWS:
         rc, said = out("& '%s' -From '%s'" % (os.path.join(REPO, "install.ps1"), dist))
@@ -152,12 +180,24 @@ def install(dist, *more):
     return out("bash '%s/join.sh' --from '%s' %s" % (dist, dist, " ".join("-" * 2 * (i == 0) + w for i, w in enumerate(more))))
 
 
+def off(cron, second, third):
+    if cron:
+        typed("pkill -x currents-node")
+        out("crontab -l | grep -v currents-node | crontab -")
+    else:
+        typed(second)
+    typed(third)
+    time.sleep(15)  # longer than launchd and systemd wait before they start one again
+
+
 def main():
+    since = time.time() - 5
     system = "Windows (PowerShell)" if WINDOWS else "macOS" if MAC else "Linux with systemd"
     second, third = printed(2, system), printed(3, "Windows (PowerShell)" if WINDOWS else "macOS and Linux")
+    fourth = printed(4, "Windows (PowerShell)" if WINDOWS else "macOS and Linux")
     dist = next((os.path.abspath(a) for a in sys.argv[1:] if not a.startswith("-")), None)
     if "--print" in sys.argv:
-        print("\n".join([printed(1), second, third]))
+        print("\n".join([printed(1), second, third, fourth]))
         return
     if os.environ.get("GITHUB_ACTIONS") != "true":
         sys.exit("only on GitHub's computers: it takes Currents out of the home it runs in")
@@ -174,10 +214,10 @@ def main():
         check("Currents is set up", rc == 0 and "done: you are moss" in said, said)
         rc, said = out("currents notify attach codex 01a2aa85-3e64-7c00-8a92-6f0adb890793")
         check("a Codex thread that mail wakes, with the job that keeps its waiter", rc == 0, said)
-        for line in ("currents name desk", "currents name tests", "currents --as moss.desk send --to moss.tests 'a letter that stays'"):
+        for line in ("currents name desk", "currents name tests", "currents --as moss.desk send --to moss.tests '%s'" % WORDS):
             rc, said = out(line)
-            check(line, rc == 0, said)
-        check("the letter is there before", "a letter that stays" in out(LETTER)[1], out(LETTER)[1])
+            check(line.replace(WORDS, "a letter"), rc == 0, said)
+        check("the letter is there before", WORDS in out(LETTER)[1], out(LETTER)[1])
         print("--- what of Currents is here now:\n" + "\n".join(named()) + "\n--- started by the system:\n" + starts() + "\n--- running:\n" + running())
     check("a node runs, and the system starts it", "currents-node" in running() and OURS.search(starts().encode()), running() + starts())
     had = keys_and_mail()
@@ -186,13 +226,7 @@ def main():
         backup = at(".codex", "config.toml.bak-currents")
         if os.path.exists(backup):
             os.remove(backup)  # the page says so in words
-    if cron:
-        typed("pkill -x currents-node")
-        out("crontab -l | grep -v currents-node | crontab -")
-    else:
-        typed(second)
-    typed(third)
-    time.sleep(15)  # longer than launchd and systemd wait before they start one again
+    off(cron, second, third)
     check("nothing of Currents runs", not running(), running())
     left = starts()
     check("the system starts nothing of it", not OURS.search(left.encode()), "\n".join(x for x in left.splitlines() if OURS.search(x.encode())))
@@ -214,7 +248,7 @@ def main():
                       and ".claude.json.backup" not in f)  # Claude Code's own copies of its settings
         check("no other file speaks of Currents", not ours, "\n".join(ours))
         print("--- new or changed, and not ours:\n" + "\n".join(sorted(changed - set(ours))))
-        if not WINDOWS:
+        if not WINDOWS and not MAC:
             check("the person's own job is still there", "echo mine" in out("crontab -l")[1], out("crontab -l")[1])
         rc, said = install(dist)
         if WINDOWS:
@@ -229,7 +263,37 @@ def main():
         else:
             check("installed again, it is who it was", rc == 0 and "done: you are moss" in said, said)
         check("with its keys", all(keys_and_mail().get(n) == k for n, k in had.items()))
-        check("and its mail", "a letter that stays" in out(LETTER)[1], out(LETTER)[1])
+        check("and its mail", WORDS in out(LETTER)[1], out(LETTER)[1])
+
+        # Everything: the four sections, one after the other.
+        seeds = [json.loads(k)["seed"].encode() for n, k in keys_and_mail().items() if n.endswith(".json") and b'"seed"' in k]
+        check("the keys to look for are known", len(seeds) >= 3, sorted(keys_and_mail()))
+        secrets = seeds + [WORDS.encode()]
+        probe = at("probe-of-this-test")
+        put(probe, seeds[0].decode())
+        check("the search finds a key that lies in the home", holding(secrets, since) == [probe], holding(secrets, since))
+        os.remove(probe)
+        time.sleep(65)  # Claude Code makes at most one copy of its settings a minute: the next one has our entry in it
+        typed(printed(1))
+        off(cron, second, third)
+        typed(fourth)
+        time.sleep(15)
+        check("~/.currents is gone and stays gone", not os.path.lexists(at(".currents")), "\n".join(named()))
+        check("nothing of Currents runs, nor is started by the system", not running() and not OURS.search(starts().encode()), running() + starts())
+        check("no key and no letter is left", not holding(secrets, since), "\n".join(holding(secrets, since)))
+        check("nor a file with its name, but the copy of Codex's settings", set(named()) <= {backup}, "\n".join(named()))
+        if not WINDOWS and not MAC and not cron:
+            log = out("journalctl --user -u currents-node -o cat --no-pager")[1]
+            check("the system's log has the node's lines, and no key and no letter", len(log) > 100 and not any(x in log.encode() for x in secrets),
+                  "%d characters" % len(log))
+        copies = at(".claude", "backups")
+        copies = [os.path.join(copies, n) for n in os.listdir(copies)] if os.path.isdir(copies) else []
+        for f in copies:
+            try:
+                entry = json.loads(read(f)).get("mcpServers", {}).get("currents")
+            except ValueError:
+                entry = "no JSON"
+            print("--- Claude Code's own copy %s: %d bytes, the entry currents: %s" % (f, len(read(f)), json.dumps(entry)))
     print("%d checks failed" % len(failed) if failed else "all passed")
     sys.exit(1 if failed else 0)
 

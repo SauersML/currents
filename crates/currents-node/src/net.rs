@@ -4491,23 +4491,26 @@ mod tests {
         for n in &mut nodes { n.2.sync_secs = 600; } // the next round of its own would come too late to help
         let mut nodes = running(nodes).await?;
         let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
-        // A connection is kept once both have everything.
-        let kept = async |other_than: usize| {
+        // A connection is kept at both ends after two ordinary rounds: the second one asks on it whether there is anything new. A round
+        // that somebody asked for leaves that question out. ENDED: those that are none any more, held so that no other one gets their numbers.
+        let kept = async |ended: &[Connection]| {
+            let new = |l: &Connection| !ended.iter().any(|e| e.stable_id() == l.stable_id());
             loop {
-                let _ = sync_now(&nc, Duration::from_secs(60)).await;
+                nc.resync.notify_one();
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 let (there, here) = (net_a.sync.lines.get(&net_c.endpoint.id()), net_c.sync.lines.get(&net_a.endpoint.id()));
-                if let Some(line) = here.filter(|l| there.is_some() && l.stable_id() != other_than) { break line; }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let (Some(there), Some(here)) = (there.filter(new), here.filter(new)) { break [there, here]; }
             }
         };
+        let within = Duration::from_secs(60);
         let done = sync_now(&nc, Duration::from_secs(60)).await;
         assert_eq!((&done["peers"], &done["fetched"], &done["gave"]), (&1.into(), &1.into(), &1.into()), "{done}");
-        let mut ended = Vec::new(); // held to the end: a connection's number is its place in memory, and another one may get it after it
+        let mut ended = Vec::new();
         for n in 0..3 {
-            let old = tokio::time::timeout(Duration::from_secs(120), kept(usize::MAX)).await.expect("one connection is kept");
+            let [there, old] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
             net_c.sync.lines.0.lock().unwrap().remove(&net_a.endpoint.id());
             net_c.sync.silent.store(old.stable_id() as u64, Relaxed);
-            ended.push(old);
+            ended.extend([there, old]);
             let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("x{n}") })).unwrap().row.env_id.clone();
             let began = std::time::Instant::now();
             let done = sync_now(&nc, Duration::from_secs(60)).await;
@@ -4516,12 +4519,13 @@ mod tests {
         }
         // The computer stood still: the node says so to the next command, and connects anew.
         assert!(!nc.stood_still());
-        let before = tokio::time::timeout(Duration::from_secs(120), kept(usize::MAX)).await.expect("one connection is kept");
+        let [there, before] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
         nc.ticked.store(currents_core::now_millis() - 3_600_000, Relaxed);
         until("it has noticed", || nc.thawed.lock().unwrap().is_some()).await;
         assert!(nc.stood_still());
         until("the old connection is closed", || before.close_reason().is_some()).await;
-        tokio::time::timeout(Duration::from_secs(120), kept(before.stable_id())).await.expect("there is another one");
+        ended.extend([there, before]);
+        tokio::time::timeout(within, kept(&ended)).await.expect("there is another one");
         net_c.shutdown().await?;
         net_a.shutdown().await
     }

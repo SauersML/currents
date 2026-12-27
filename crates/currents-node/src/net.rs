@@ -1992,7 +1992,8 @@ struct Kept {
     prompted: bool,
     /// The way through the peer's key event logs, where they have more than one page.
     kel: Option<KelLook>,
-    /// When the last one of these that is through began: this node was told all key events that the peer had then.
+    /// When the last one of these that is through began: this node was told all key events that the peer had then. One of a
+    /// name that it did not trust yet is refused, and comes with the next way.
     kel_as_of: Option<i64>,
     look: Option<Look>,
     /// It was said that days of this peer are left out.
@@ -2022,6 +2023,13 @@ struct KelLook {
     at: std::time::Instant,
     began: i64,
     through: bool,
+}
+
+/// This node has all that `peer` had at `began`. A later time stands, unless this node's clock was set back since.
+fn note_synced(node: &Node, peer: &EndpointId, began: i64) {
+    let mut synced = node.synced.lock().unwrap();
+    let at = synced.entry(*peer.as_bytes()).or_insert(began);
+    if *at < began || *at > currents_core::now_millis() { *at = began; }
 }
 
 /// After a whole sync on a connection that stays open (`Lines`): what the next one asks first.
@@ -2282,7 +2290,7 @@ impl Ctx {
             match tokio::time::timeout(LINE_WAIT, self.take_receipts(&conn, &network, &peer, Some(since))).await {
                 Ok(Ok(true)) if quiet.is_some() && !block_in_place(|| self.still_wants(&peer, kept))? => {
                     kept.quiet = quiet;
-                    node.synced.lock().unwrap().insert(*peer.as_bytes(), began);
+                    note_synced(node, &peer, began);
                     return Ok(0);
                 }
                 Ok(Ok(same)) => if quiet.is_some() {
@@ -2374,7 +2382,11 @@ impl Ctx {
         let mut kel_complete = true;
         let (mut kel, mut more, mut prev_after) = (kel_first, kel_more, 0i64);
         let resume = kept.kel.filter(|l| !l.through || l.trust == trust_before && l.at.elapsed() < WHOLE_EVERY);
-        let way = resume.unwrap_or(KelLook { after: 0, trust: trust_before, at: std::time::Instant::now(), began, through: false });
+        let way = match resume {
+            Some(l) if l.through => KelLook { began, ..l }, // all up to its last page is here
+            Some(l) => l,
+            None => KelLook { after: 0, trust: trust_before, at: std::time::Instant::now(), began, through: false },
+        };
         let mut pages = 0;
         let mut resumed = false;
         loop {
@@ -2459,7 +2471,8 @@ impl Ctx {
         }
         kept.compared.retain(|d, c| theirs.get(d) == Some(&c.theirs) && mine.get(d) == c.mine.as_ref()
                                     && c.undropped == undropped && c.at.elapsed() < COMPARED_FOR);
-        let (mut added, mut remembered) = (0, kel_complete);
+        // A way that began under another trust: what was refused on it is asked for again next time.
+        let (mut added, mut remembered) = (0, kel_complete && way.trust == trust_before);
         let source = source(&peer);
         // Agents read mail in the order it was stored, and ids, the order it is fetched in, are random.
         let (mut held, mut bytes, mut since) = (Vec::new(), 0, std::time::Instant::now());
@@ -2617,7 +2630,7 @@ impl Ctx {
         }
         // Days left out (`newest_days`) don't count against it: only the last `anchor::DAYS` are signed, always among the
         // newest, and otherwise old dates that somebody spread would keep every node from signing and from ending its old keys.
-        if let Some(began) = whole { node.synced.lock().unwrap().insert(*peer.as_bytes(), began); }
+        if let Some(began) = whole { note_synced(node, &peer, began); }
         Ok(added)
     }
 
@@ -6353,18 +6366,25 @@ mod tests {
     /// A peer with more than `MAX_KEL_PAGES` pages of KEL objects still delivers later objects by resuming across syncs, also
     /// while this node comes to trust others all the time. Only then does this node count as having all of it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn kel_sync_resumes_past_max_kel_pages_across_syncs() -> Result<()> { long_key_logs(false).await }
+    async fn kel_sync_resumes_past_max_kel_pages_across_syncs() -> Result<()> { long_key_logs(Logs::TrustChanges).await }
 
     /// A key event that is refused on an early page, as this node doesn't trust its name yet, is asked for again after the
-    /// way through the logs during which that changed.
+    /// way through the logs during which that changed, also on a connection that stays open.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_key_event_refused_on_a_way_through_long_logs_comes_with_the_next() -> Result<()> { long_key_logs(true).await }
+    async fn a_key_event_refused_on_a_way_through_long_logs_comes_with_the_next() -> Result<()> { long_key_logs(Logs::RefusedFirst).await }
 
-    async fn long_key_logs(refused_first: bool) -> Result<()> {
+    /// The time from which a node has all of a peer's never goes back, whatever a later session through long logs says.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_way_through_long_logs_takes_back_no_later_sync() -> Result<()> { long_key_logs(Logs::AfterQuiet).await }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Logs { TrustChanges, RefusedFirst, AfterQuiet }
+
+    async fn long_key_logs(what: Logs) -> Result<()> {
         use currents_core::kel::{commitment, Event, Payload, Witnesses, ROLE_KEY};
         use currents_core::sigs::KeyPair;
         #[derive(Debug)]
-        struct ManyKelPages { first: String, early: String, tail: String, total: i64, asked: Arc<AtomicU64> }
+        struct ManyKelPages { first: String, early: String, tail: String, total: i64, asked: Arc<AtomicU64>, what: Logs }
         impl ProtocolHandler for ManyKelPages {
             async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -6375,7 +6395,13 @@ mod tests {
                         Req::Certs | Req::CertsSince { .. } => {
                             resp.kel = vec![self.first.clone()];
                             resp.kel_more = Some(1);
+                            // As a node that keeps the connection to its guest, and says whether there is anything new.
+                            if self.what != Logs::TrustChanges {
+                                resp.caps = ["scoped", "fetches_receipts", "guest_receipts", "guest_vouches"].map(String::from).into();
+                                resp.seen = Some("mark".into());
+                            }
                         }
+                        Req::Receipts { since, .. } => resp.same = since.map(|s| s == "mark"),
                         Req::Kel { after } => {
                             let next = after + 1;
                             self.asked.store(after as u64, Relaxed);
@@ -6427,6 +6453,7 @@ mod tests {
         let asked = Arc::new(AtomicU64::new(0));
         let handler = ManyKelPages {
             asked: asked.clone(),
+            what,
             first: currents_core::b64u(&icp1.encode()),
             early: currents_core::b64u(&icp3.encode()),
             tail: currents_core::b64u(&icp2.encode()),
@@ -6439,7 +6466,8 @@ mod tests {
         let tail_raw = icp2.encode();
         let (node, them) = (nodes[0].0.clone(), c.public());
         let synced = || node.synced.lock().unwrap().contains_key(&them);
-        if refused_first {
+        let at = || node.synced.lock().unwrap().get(&them).copied().unwrap_or(0);
+        if what == Logs::RefusedFirst {
             let on_the_way = MAX_KEL_PAGES as u64 + 1..3 * MAX_KEL_PAGES as u64;
             until("the way goes on in a second session", || on_the_way.contains(&asked.load(Relaxed))).await;
             assert!(!node.store.kel_has(&icp3.encode())?, "its name is not certified yet");
@@ -6448,18 +6476,35 @@ mod tests {
             assert!(!node.store.kel_has(&tail_raw)?, "the way isn't through");
             // The way comes to its end without that event. It counts from when it began, as a sync does that ended before.
             until("the way is through", synced).await;
-            assert!(node.store.kel_has(&tail_raw)? && node.synced.lock().unwrap()[&them] < certified);
+            assert!(node.store.kel_has(&tail_raw)? && at() < certified);
             until("the event that was refused is here", || node.store.kel_has(&icp3.encode()).unwrap()).await;
-            until("a way that began since is through", || node.synced.lock().unwrap()[&them] >= certified).await;
+            until("a way that began since is through", || at() >= certified).await;
         }
         until("the KEL object past MAX_KEL_PAGES arrives on a subsequent sync", || {
-            if !refused_first { node.trust.send_modify(|g| *g += 1); }
+            if what == Logs::TrustChanges { node.trust.send_modify(|g| *g += 1); }
             let early = synced();
             let here = node.store.kel_has(&tail_raw).unwrap();
             assert!(here || !early, "it counts as synced without the last of the key events");
             here
         }).await;
         until("then it counts as synced", synced).await;
+        // Once nothing changes any more: from each session on, not only from the one that began the way.
+        for _ in 0..2 {
+            let now = currents_core::now_millis();
+            until("the time goes on", || at() >= now).await;
+        }
+        if what == Logs::AfterQuiet {
+            asked.store(0, Relaxed);
+            until("only the short question is asked", || { let n = at(); std::thread::sleep(Duration::from_millis(1500)); at() > n && asked.load(Relaxed) == 0 }).await;
+            node.trust.send_modify(|g| *g += 1);
+            let (mut last, now) = (std::cell::Cell::new(at()), currents_core::now_millis());
+            until("everything was asked again", || {
+                let n = at();
+                assert!(n >= last.replace(n), "it went back");
+                n >= now
+            }).await;
+            assert!(*last.get_mut() >= now);
+        }
         for (_, net) in nodes { net.shutdown().await?; }
         router.shutdown().await?;
         Ok(())

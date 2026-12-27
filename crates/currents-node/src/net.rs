@@ -2107,6 +2107,11 @@ impl Lost {
     }
 }
 
+#[cfg(test)]
+impl Lost {
+    pub(crate) fn just_now() -> Lost { Lost { since: std::time::Instant::now(), warned: None, told_scoped: false, dialable: true } }
+}
+
 /// Logs how a sync with `peer` that began at `began` ended, and keeps `Node::lost`.
 fn note_sync(node: &Node, peer: EndpointId, dialable: bool, began: std::time::Instant, now: std::time::Instant, ended: &Result<usize, String>) {
     let key: &PublicKey = peer.as_bytes();

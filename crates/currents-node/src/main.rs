@@ -19,6 +19,8 @@ fn main() -> Result<()> {
     // SAFETY: sets a number, before there is another thread.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe { libc::mallopt(libc::M_ARENA_MAX, 8); }
+    #[cfg(windows)]
+    if let Some(code) = currents_node::client::run() { std::process::exit(code); }
     start()
 }
 

@@ -2,6 +2,8 @@
 
 pub mod api;
 mod called;
+#[cfg(windows)]
+pub mod client;
 pub mod config;
 #[cfg(test)]
 pub(crate) mod counted;

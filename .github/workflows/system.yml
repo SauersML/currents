@@ -276,7 +276,7 @@ jobs:
           .\install.ps1 -From dist
           & "$HOME\.local\bin\currents-node.exe" --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & "$HOME\.local\bin\currents.cmd" --help | Out-Null
+          & "$HOME\.local\bin\currents.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python tests\printed_commands.py dist
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -291,8 +291,8 @@ jobs:
           $new = & "$HOME\.local\bin\currents-node.exe" --version
           $old = & "$HOME\.local\bin\islandmail-node.exe" --version
           if ("$new" -ne "$old" -or "$new" -notlike "currents-node *") { throw "islandmail-node is not currents-node: $old, $new" }
-          foreach ($c in "currents", "islandmail") {
-            & "$HOME\.local\bin\$c.cmd" --help | Out-Null
+          foreach ($c in "currents.exe", "currents.cmd", "islandmail.cmd") {
+            & "$HOME\.local\bin\$c" --help | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$c does not run" }
           }
           if (Test-Path "$HOME\.local\share\currents") { throw "a second folder was made" }
@@ -319,6 +319,9 @@ jobs:
           echo "a new computer:"; play
           echo "one of v0.5.9:"; play --old-bin "$RUNNER_TEMP/old/currents-node-x86_64-windows.exe" --old-client "$RUNNER_TEMP/old/currents.py"
           exit $bad
+      - name: The command through updates and back (install.ps1)
+        if: runner.os == 'Windows'
+        run: python tests/command_exe.py dist
       # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
       - &signed
         name: Install only what is rightly signed

@@ -158,7 +158,7 @@ def join_in_cmd():
 
 def join_in_cmd():
     """Windows: the invite in single quotes, as `currents check` prints it, typed into cmd, which leaves them on."""
-    line = "cmd /d /s /c \"\"%s\" join 'im1abc'\"" % os.path.join(HOME, ".local", "bin", "currents.cmd")
+    line = "cmd /d /s /c \"\"%s\" join 'im1abc'\"" % os.path.join(HOME, ".local", "bin", "currents.exe")
     said = subprocess.run(line, env=ENV, cwd=HOME, capture_output=True).stderr.decode("utf-8", "replace")
     check("cmd: an invite in single quotes is taken for one", "this invite is not whole" in said, said[-600:])
 
@@ -170,7 +170,7 @@ def held(install):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.restype = ctypes.c_void_p
     kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-    for name in ("bin/currents-node.exe", "bin/islandmail-node.exe", "bin/currents.cmd", "share/currents/currents.py"):
+    for name in ("bin/currents-node.exe", "bin/islandmail-node.exe", "bin/currents.exe", "share/currents/currents.py"):
         handle = kernel.CreateFileW(os.path.join(HOME, ".local", *name.split("/")), 0x80000000, 1, None, 3, 0, None)  # others may read it, no more
         freed = threading.Timer(12, lambda: kernel.CloseHandle(handle))
         freed.start()

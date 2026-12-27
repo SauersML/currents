@@ -2460,12 +2460,16 @@ def a_witness_too_old_to_tell_is_named_at_once():
     im.kel_state = lambda name: log
     im.time = types.SimpleNamespace(time=time.time, sleep=lambda s: (_ for _ in ()).throw(AssertionError("it waits")))
     p = {"recovery": True, "sn": 1, "id": "first", "digest": "d", "made": time.time() - 700}
-    try:
-        with contextlib.redirect_stderr(io.StringIO()):
-            im.before_another_recovery(types.SimpleNamespace(replace=False), {"name": "moss"}, p, log)
-        raise AssertionError("not refused")
-    except im.Fail as e:
-        assert "a is too old to tell this computer" in str(e) and asked == [{"ask": True}], e
+    for more in ([], ["c"]):  # with c there are enough without a
+        log["witnesses"] += more
+        log["heard"].update(dict.fromkeys(more, 1e18))
+        asked.clear()
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                im.before_another_recovery(types.SimpleNamespace(replace=False), {"name": "moss"}, p, log)
+            raise AssertionError("not refused")
+        except im.Fail as e:
+            assert "a is too old to tell this computer" in str(e) and asked == [{"ask": True}] and ("--replace" in str(e)) == bool(more), e
     print("ok: a witness too old to tell a guest of its vouch is named at once")
 
 

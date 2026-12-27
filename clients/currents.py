@@ -12119,7 +12119,7 @@ def before_another_recovery(a, ident, p, state):
     old = [w for w in silent if (state.get("heard") or {}).get(w) is False]
     if old and not (enough and a.replace):
         raise Fail("nothing was changed: %s is too old to tell this computer, a guest there, whether it vouched for the recovery to %s. Try "
-                   "again when Currents is updated there" % (name_list(old), p["id"]))
+                   "again when Currents is updated there%s" % (name_list(old), p["id"], ", or make another without its word: --replace" if enough else ""))
     if silent and not (enough and a.replace):
         raise Fail("nothing was changed: it isn't known whether %s vouched for the recovery to %s, as this node can't hear from there now. "
                    "Try again when it can. %s" % (name_list(silent), p["id"], "If that computer is gone for good: --replace" if enough else

@@ -242,6 +242,31 @@ def main():
         check("start for its own name goes on where it stopped", rc == 0 and "done: you are carol" in out.splitlines()
               and load("c", "node", "members.json")["network"] == network, out)
 
+        # `start` while a join on the same computer waits for the inviting one, which is off just then.
+        for host in ("host", "guest"):
+            ports[host] = free_port(), free_port(socket.SOCK_DGRAM)
+        cl("host", "start", "hazel", "--no-relay", *fresh("host"))
+        invite = next((line for line in cl("host", "invite", "--name", "olive")[1].splitlines() if line.startswith("im1")), "")
+        stop("host")
+        wait_for(lambda: not answers(ports["host"][0]))
+        joined, started = [], []
+        one = threading.Thread(target=lambda: joined.extend(cl("guest", "join", invite, "--wait", "90", *fresh("guest"))))
+        one.start()
+        wait_for(lambda: answers(ports["guest"][0]))
+        time.sleep(2)  # its first run is over, and it asks
+        two = threading.Thread(target=lambda: started.extend(cl("guest", "start", "poppy", "--no-relay", *fresh("guest"))))
+        two.start()
+        two.join(8)
+        waits = two.is_alive()
+        rc, out = cl("host", "restart", "--bin", a.bin)
+        one.join()
+        two.join()
+        check("start during a join waits for it", waits and "just joining or starting a network" in started[1], (waits, started))
+        check("and that join goes through", rc == 0 and joined[0] == 0 and "joined as olive" in joined[1], (out, joined))
+        check("then start says that this computer has a node, and changes nothing", started[0] == 1 and "already has a node" in started[1]
+              and not [n for n in os.listdir(path("guest", "node")) if n.startswith("unused-")]
+              and load("guest", "node", "members.json")["network"] == load("host", "node", "members.json")["network"], started)
+
         # Which relay it would set up, asked without starting a node.
 
         def instead(config, inv, args):
@@ -259,6 +284,8 @@ def main():
         stop("a")
         stop("b")
         stop("c")
+        stop("host")
+        stop("guest")
     report(work)
 
 

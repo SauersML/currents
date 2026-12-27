@@ -2324,6 +2324,36 @@ def settings_held():
             now = f.read()
         if now != theirs or "changed it at this moment" not in said:
             wrong.append("written meanwhile: %s, %s" % (now, said))
+        if os.name == "nt":  # and for real
+            im = load()
+            im.DIR, path = os.path.join(d, "real"), os.path.join(d, "settings.json")
+            for name in ("moss", "fern"):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(was)
+                said = ""
+                with held(path, 0.4 if name == "moss" else None):
+                    try:
+                        im.change_settings(path, name, im.claude_entries, im.claude_piece(name))
+                    except im.Fail as e:
+                        said = str(e)
+                with open(path, encoding="utf-8") as f:
+                    now = f.read()
+                if (said or "notify hook" not in now) if name == "moss" else (now != was or "another program has it open" not in said):
+                    wrong.append("Windows, %s: %s" % (name, said or now))
+            im.write_private(im.pace_path("moss"), json.dumps({"choice": {"all": "gather"}}))
+            with held(im.pace_path("moss"), 0.4):
+                im.pace_woke({"name": "moss"}, [{"seq": 4, "from": "fern"}])
+            if im.pace_state("moss").get("choice") != {"all": "gather"} or im.pace_state("moss").get("seq") != 4:
+                wrong.append("Windows: the pace is now %s" % im.pace_state("moss"))
+            over, release = im.waiter_slot("moss", "push")
+            slot = os.path.join(im.DIR, "notify", next(f for f in os.listdir(os.path.join(im.DIR, "notify")) if re.fullmatch(r"moss\.[0-9a-f]{16}", f)))
+            with held(slot, 0.4):
+                if im.waiter_pid("moss", "push") != os.getpid():
+                    wrong.append("Windows: no waiter was seen")
+            with held(slot, 0.4):
+                if over():
+                    wrong.append("Windows: the waiter ends")
+            release()
     assert not wrong, "\n".join(wrong)
     print("ok: a settings file that its program has open is waited for")
 
@@ -2367,7 +2397,7 @@ def waiter_held():
         im = load()
         im.DIR = os.path.realpath(d)
         over, release = im.waiter_slot("moss", "push")
-        path = os.path.join(im.DIR, "notify", next(f for f in os.listdir(os.path.join(im.DIR, "notify")) if not f.endswith(".lock")))
+        path = os.path.join(im.DIR, "notify", next(f for f in os.listdir(os.path.join(im.DIR, "notify")) if re.fullmatch(r"moss\.[0-9a-f]{16}", f)))
         start = im.proc_start(os.getpid())
         im.proc_start = lambda pid: start
         assert im.waiter_pid("moss", "push") == os.getpid() and not over()
@@ -2556,30 +2586,32 @@ def trust_file_changed_meanwhile():
     print("ok: a join that comes while the client changes the trust file is not lost")
 
 
-def held_by_windows(im, path):
-    # The file held for real, by a handle that shares it with nobody.
+@contextlib.contextmanager
+def held(path, seconds=None):
+    # On Windows: PATH open for real, by a handle that shares it with nobody, for SECONDS or as long as the block takes.
     import ctypes
     from ctypes import wintypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateFileW.restype, k.CloseHandle.argtypes = wintypes.HANDLE, [wintypes.HANDLE]
     k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    h = k.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)
+    assert h != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+    t = threading.Timer(seconds, k.CloseHandle, [h]) if seconds else None
+    if t:
+        t.start()
+    try:
+        yield
+    finally:
+        t.join() if t else k.CloseHandle(h)
 
-    @contextlib.contextmanager
-    def hold(seconds=None):
-        h = k.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)
-        assert h != wintypes.HANDLE(-1).value, ctypes.get_last_error()
-        t = threading.Timer(seconds, k.CloseHandle, [h]) if seconds else None
-        if t:
-            t.start()
-        try:
-            yield
-        finally:
-            t.join() if t else k.CloseHandle(h)
+
+def held_by_windows(im, path):
+    # The file held for real.
     wrong = []
-    with hold(0.4):
+    with held(path, 0.4):
         if not im._trust_file():
             wrong.append("Windows: held for 0.4 s, and not waited for")
-    with hold():
+    with held(path):
         began = time.monotonic()
         for _ in range(3):
             try:

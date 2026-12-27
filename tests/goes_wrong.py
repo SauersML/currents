@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -114,6 +115,48 @@ def another_program_there(net, bin_):
             check("and nothing is set up", not os.path.exists(os.path.join(folder, "node", "config.json")))
             rc, out = run_client(net.currents, env, "read")
             check("read there: words, no Python error", rc == 1 and "Traceback" not in out and "char 0" not in out and "node" in out, out[-600:])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def own_node_that_is_silent(net, bin_):
+    """This computer's node, set up with --config elsewhere, is so slow that it doesn't answer: it is no other program."""
+    if os.name == "nt":
+        return
+    port, folder = free_port(), os.path.join(net.work, "silent")
+    env, config = client_env(os.path.join(folder, "client"), port), os.path.join(folder, "elsewhere", "config.json")
+    os.makedirs(os.path.dirname(config))
+    words = ("--no-notify", "--no-relay", "--bin", bin_, "--api", "127.0.0.1:%d" % port, "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM))
+    rc, out = run_client(net.currents, env, "start", "sorrel", *words, "--config", config)
+    check("a node with its config elsewhere", rc == 0, out[-600:])
+    if rc:
+        return
+    with open(os.path.join(folder, "elsewhere", "node.pid")) as f:
+        pid = int(f.read())
+    try:
+        run_client(net.currents, env, "whoami")
+        os.kill(pid, signal.SIGSTOP)
+        rc, out = run_client(net.currents, env, "start", "wren", *words)
+        check("start beside our own node that is silent: it may come back, and nothing is set up", rc == 1 and "has had a node" in out
+              and "another program" not in out and not os.path.exists(os.path.join(folder, "client", "node", "config.json")), out[-600:])
+    finally:
+        os.kill(pid, signal.SIGCONT)
+        os.kill(pid, signal.SIGTERM)
+    check("the node has ended", wait_for(lambda: run_client(net.currents, env, "whoami")[0] != 0, timeout=20)[0])
+    class Other(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"<html>Hello World!</html>")
+
+        def log_message(self, *_):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Other)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        rc, out = run_client(net.currents, env, "start", "wren", *words)
+        check("another program that answers in its place is still called that", rc == 1 and "another program" in out, out[-600:])
     finally:
         server.shutdown()
         server.server_close()
@@ -248,6 +291,7 @@ def main():
         reader_that_goes_away(net)
         in_a_sandbox(net)
         another_program_there(net, a.bin)
+        own_node_that_is_silent(net, a.bin)
         program_that_does_not_run(net)
         ctrl_c(net)
         bytes_that_are_no_text(net)

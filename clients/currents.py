@@ -3228,14 +3228,17 @@ def node_up(wait=10):
 
 
 def taken_by_another():
-    # Whether something that is no node answers at MAIL, or holds the port in silence.
+    # Whether something that is no node answers at MAIL, or holds the port in silence. A node that this computer has had there may be
+    # slow or halted: its silence says nothing.
     try:
         return "node" not in http("GET", MAIL + "/api/node", timeout=5)
     except Barred:
         raise
     except Refused:
         return False
-    except (Fail, OSError):
+    except (Unreached, OSError):
+        return MAIL not in known_nodes()
+    except Fail:
         return True
 
 

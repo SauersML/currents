@@ -73,3 +73,4 @@ that you can read them out or look them up.
 | D2 | little room on the disk |
 | S1 | new mail doesn't wake this session |
 | S2 | some sessions here aren't woken |
+| S3 | the file that says which session has which name is damaged, and no command for mail works |

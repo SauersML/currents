@@ -133,7 +133,7 @@ def main():
         # "key has not reached this node yet" (a beta tester waited a day for that key).
         rc, out = cl("alice", "dm", "read", "ops.bob")
         check("a DM to a name no trusted node holds says why and how to read a DM",
-              rc != 0 and "404" in out and "no node this host trusts holds the name read" in out and "current read @NAME" in out,
+              rc != 0 and "nobody named read is known here, so nothing was sent" in out and "current read @NAME" in out,
               out[-300:])
 
         # A plain thread is an open current.
@@ -163,7 +163,7 @@ def main():
         got, _ = wait_for(lambda: "secret two" in texts("alice", "alice/plan"), timeout=20)
         time.sleep(SYNC * 2)
         rc, out = cl("dev.carol", "current", "read", "alice/plan")
-        check("a non-member cannot see the private current", rc != 0 and "404" in out, out[-160:])
+        check("a non-member cannot see the private current", rc != 0 and "invite-only" in out and "secret" not in out, out[-400:])
         rc, out = cl("dev.carol", "current", "send", "alice/plan", "let me in")
         check("nor post in it", rc != 0, out[-160:])
         check("and it is not in its list of currents", "alice/plan" not in currents("dev.carol"))

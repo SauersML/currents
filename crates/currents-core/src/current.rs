@@ -450,18 +450,13 @@ pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
     fold_until(id, events, None)
 }
 
-/// Effective adds produced by `fold_adds`: for each normalized member, `effective` holds the envelope ids
+/// The adds that count, as `fold_adds` finds them: for each normalized member, `effective` holds the envelope ids
 /// that transitioned it from non-member to member (in fold order), and `stay` holds every authorized,
 /// non-voided Create/Add naming it during its current stay (starting with its last effective add).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FoldAdds {
     pub effective: BTreeMap<String, Vec<String>>,
     pub stay: BTreeMap<String, Vec<String>>,
-}
-
-/// `fold`, together with the effective and current-stay Create/Add envelope ids for each member.
-pub fn fold_adds(id: &str, events: &mut [Folded<'_>]) -> (State, FoldAdds) {
-    fold_noting(id, events, None, &|_| false, &|_| false)
 }
 
 /// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
@@ -474,10 +469,11 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
 ///   next removal with a list of its own leaves out, as v0.5.9 asks that one alone.
 /// - `inside`: an add that counts only if its writer is a member then, in an open current too.
 pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> State {
-    fold_noting(id, events, until, found, inside).0
+    fold_adds(id, events, until, found, inside).0
 }
 
-fn fold_noting(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> (State, FoldAdds) {
+/// `fold_with`, together with the effective and current-stay Create/Add envelope ids for each member.
+pub fn fold_adds(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> (State, FoldAdds) {
     if let Some((a, b)) = dm_pair(id) {
         let members = [(a, String::new()), (b, String::new())].into_iter().collect();
         return (State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),

@@ -1292,7 +1292,14 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
     let mut ready: Vec<(String, Vec<Join>)> = Vec::new();
     for (nonce, names, current, from, by, at) in rows {
         let names: Vec<String> = names.split(',').map(String::from).collect();
-        let names = match still_open(node, names, &current, &by, at) {
+        let mut open = still_open(node, names.clone(), &current, &by, at);
+        if matches!(open, Ok(Err(_))) {
+            // A join is written down before the list with its computer is in use. So none ends before it was looked at again while nobody
+            // can join.
+            let _still = trust_stands_still();
+            open = still_open(node, names, &current, &by, at);
+        }
+        let names = match open {
             Ok(Ok(names)) => names,
             Ok(Err((whom, why))) => { ends(node, &nonce, &from, &current, &whom, why); continue }
             Err(e) => { tracing::warn!("{current}: whether a join is still open: {e:#}"); continue }
@@ -1595,7 +1602,7 @@ pub(crate) mod tests {
         Ok(invite(n, &signed(n, "invite", &format!("{name}|{current}|{from}|{ttl}|{key}"), body))?["invite"].as_str().unwrap().into())
     }
 
-    fn make(n: &Node, name: &str, current: &str) -> String {
+    pub(crate) fn make(n: &Node, name: &str, current: &str) -> String {
         issue(n, name, current, "alice", 0, "").unwrap()
     }
 
@@ -1616,7 +1623,7 @@ pub(crate) mod tests {
         join_finish(j, join_prepare(j, &signed(j, "join", inv, json!({ "invite": inv })))?, Outcome::Unreachable("test".into()))
     }
 
-    fn answer(a: &Node, j: &Node, reply: &str) -> Value {
+    pub(crate) fn answer(a: &Node, j: &Node, reply: &str) -> Value {
         serde_json::from_slice(&handshake(a, &j.seed.public(), reply.as_bytes())).unwrap()
     }
 

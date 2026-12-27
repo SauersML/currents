@@ -27,6 +27,18 @@ currents.MAIL = os.environ["NOBODY"]
 currents.main()"""
 
 
+def away(folder):
+    """Windows lets go of a file a little after the program that had it open has ended."""
+    until = time.monotonic() + 30
+    while os.path.exists(folder):
+        try:
+            shutil.rmtree(folder)
+        except PermissionError:
+            if time.monotonic() > until:
+                raise
+            time.sleep(0.3)
+
+
 def main():
     a, work = suite_args("currents")
     im, ports = client_module(), {}
@@ -100,7 +112,7 @@ def main():
         rc, out, _ = go("fern", "read", CURRENTS_EPHEMERAL="1")
         end("fern")
         last = out.strip().splitlines()[-2:]
-        check("read ends with how to answer, and that the person has to say when to look", rc == 0 and "the last one for now." in out
+        check("read ends with how to answer, and that nothing wakes one here", rc == 0 and "the last one for now." in out
               and "currents reply ID" in last[0] and "begin each turn with" in last[1], out)
 
         # Set back to an earlier copy: what was read, written and learned since is gone there.
@@ -108,7 +120,7 @@ def main():
         go("moss", "send", "--to", "fern", "after the copy, to fern.")
         rc, out = turn("read")
         rc, out = turn("send", "--to", "moss", "after the copy, to moss.")
-        shutil.rmtree(at("fern"))
+        away(at("fern"))
         shutil.copytree(at("copy"), at("fern"))
         rc, out = turn("read")
         check("set back to an earlier copy: the letters that came since come again", rc == 0 and "after the copy, to fern." in out, out)
@@ -134,7 +146,7 @@ def main():
 
         # An empty one: all is gone, the key, too.
         end("fern")
-        shutil.rmtree(at("fern"))
+        away(at("fern"))
         rc, out = turn("read")
         check("an empty sandbox: the way back in is a new invite", rc != 0 and "invite" in out, out)
         rc, out, _ = go("moss", "invite", "--name", "fern")

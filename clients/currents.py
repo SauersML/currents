@@ -666,12 +666,20 @@ def claude_pid():
 _old_tools_seen = {}
 
 
+def old_tools_here():
+    # Whether this computer ever had them: the installer keeps their file, for the settings that name it.
+    home = os.path.join(os.path.expanduser("~"), ".local", "share")
+    return any(os.path.exists(os.path.join(folder, name))
+               for folder in {os.path.dirname(os.path.abspath(__file__)), os.path.join(home, "currents"), os.path.join(home, "islandmail")}
+               for name in ("currents_mcp.py", "islandmail_mcp.py"))
+
+
 def old_tools(name=None):
     # The mail tools were a program of their own up to 0.5.2 (currents_mcp.py, which join.sh wrote). One that a session
     # has open since before an update runs this client for each call, with the --as NAME it was started with: (its
     # process, the program it belongs to) when this command is such a call, else None. A command that an agent types has
     # a shell above it, and the tools of now, which run under the old file's name too, say that it is them.
-    if os.name == "nt" or env_var("TOOLS"):
+    if os.name == "nt" or env_var("TOOLS") or not old_tools_here():
         return None
     if "seen" not in _old_tools_seen:
         pid, up, args = os.getppid(), 0, ""
@@ -1769,10 +1777,60 @@ class _Proven(_ToNode):
         prove(self.sock)
 
 
+KEEP = 5  # seconds that a connection to the node may lie idle and be used again; the node closes one after 10
+_kept = threading.local()  # .line: this thread's connection to the node, proven, and the time of its last answer
+
+
+def keep_line(c, r):
+    # C answered with R: the next request may go out on it, too. Only after a whole answer that is none of a refusal: after one the
+    # node may still be reading, or closing. It stays the very connection that was proven, so no other program can be at its end.
+    if c and c.sock and 200 <= r.status < 300 and r.length == 0 and not r.will_close:
+        _kept.line = (c, time.monotonic(), MAIL)
+    elif c:
+        c.close()
+
+
+def kept_line(host):
+    # The connection kept for HOST, taken out, if it is still good: nothing came on it since, no end either. What goes out on one
+    # that has ended would be lost, and nobody could say whether the node still got it.
+    c, at, mail = _kept.__dict__.pop("line", (None, 0, None))
+    if c is None:
+        return None
+    try:
+        if mail == MAIL and "%s:%s" % (c.host, c.port) == host and time.monotonic() - at < KEEP:
+            c.sock.setblocking(False)
+            c.sock.recv(1, socket.MSG_PEEK)
+    except (BlockingIOError, InterruptedError):
+        return c
+    except OSError:
+        pass
+    c.close()
+    return None
+
+
 class _NodeHandler(urllib.request.HTTPHandler):
     def http_open(self, req):
         public = urllib.parse.urlsplit(req.full_url).path == "/api/node"  # the proof itself, or whether anybody answers
-        return self.do_open(_ToNode if public else _Proven, req)
+        if not getattr(req, "keep", False) or public and not req.proof:   # a stream has one of its own; without a proof none stays
+            return self.do_open(_ToNode if public else _Proven, req)
+        # As do_open, but the connection stays. The proof itself always gets a new one.
+        c = None if public else kept_line(req.host)
+        if c:
+            c.timeout = req.timeout
+            c.sock.settimeout(req.timeout)
+        else:
+            c = (_ToNode if public else _Proven)(req.host, timeout=req.timeout)
+        try:
+            try:
+                c.request(req.get_method(), req.selector, req.data, {**req.headers, **req.unredirected_hdrs})
+            except OSError as e:
+                raise urllib.error.URLError(e) from e
+            r = c.getresponse()
+        except BaseException:
+            c.close()
+            raise
+        r.url, r.msg, r.line = req.full_url, r.reason, c
+        return r
 
 
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _NodeHandler)
@@ -1851,7 +1909,8 @@ def http_error(e):
                 + "".join("\n> " + _one_line(l.removeprefix("> ")) for l in more if l.strip()))
 
 
-def http(method, url, body=None, headers=None, raw=False, timeout=60):
+def http(method, url, body=None, headers=None, raw=False, timeout=60, proof=False):
+    # PROOF: the answer, and how it came: its connection is kept only once the proof in it is found right (node_info).
     h = {"User-Agent": UA}
     h.update(headers or {})
     data = None
@@ -1871,6 +1930,7 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
                     raise Fail("this holds bytes that are not text in UTF-8, so nothing was sent. Is the terminal, or the program that wrote "
                                "it, set to another encoding?") from None
     req = urllib.request.Request(url, data=data, headers=h, method=method)
+    req.proof, req.keep = proof, url.startswith(MAIL + "/")
     timeout = in_time(timeout)
     try:
         with _opener.open(req, timeout=timeout) as r:
@@ -1883,15 +1943,17 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
                 raise Fail("response exceeds %d bytes" % limit)
             if expected is not None and len(out) != expected:
                 raise Unreached("incomplete response")
-            if raw:
-                return out
-            try:
-                said = json.loads(out or b"{}")
-            except ValueError:
-                said = None
-            if not isinstance(said, dict):
-                raise Fail("what answers at %s is not a node: another program has its port" % urllib.parse.urlsplit(url).netloc)
-            return said
+            if not raw:
+                try:
+                    said = json.loads(out or b"{}")
+                except ValueError:
+                    said = None
+                if not isinstance(said, dict):
+                    raise Fail("what answers at %s is not a node: another program has its port" % urllib.parse.urlsplit(url).netloc)
+                out = said
+            if not proof:   # else node_info keeps it, once it found the proof right
+                keep_line(getattr(r, "line", None), r)
+            return (out, r) if proof else out
     except urllib.error.HTTPError as e:
         raise http_error(e)
     except HTTPException as e:
@@ -2137,7 +2199,7 @@ def node_info():
         plain = url.scheme == "http"  # an HTTPS server is known by its certificate, and may be at another address than its node
         nonce = proof_nonce(("127.0.0.1" if url.hostname == "localhost" else url.hostname, url.port or 80) if plain else None)
         try:
-            info = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce))
+            info, came = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce, proof=True))
         except Fail as e:
             if plain and str(e).startswith("403 "):
                 raise not_its_address() from None
@@ -2147,6 +2209,7 @@ def node_info():
                        "tokens)" % url.netloc)
         known = known_nodes()
         check_proof(info, nonce, known.get(MAIL))
+        keep_line(getattr(came, "line", None), came)  # this connection is proven with it
         if MAIL not in known and not LOOK_ONLY:
             known[MAIL] = info["node"]
             write_private(known_nodes_path(), json.dumps(known, indent=1))

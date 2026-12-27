@@ -93,6 +93,7 @@ def main():
         rc, out, err = cl("a", "identity", "incept", "--next=" + c1)
         s = state("a")
         check("alice incepts against the standby's commitment", rc == 0 and s and s["sn"] == 0, out + err)
+        check("she is told what two witnesses mean", "only two witnesses" in out and "--witness KEY" in out, out)
         check("the default witnesses are the other nodes trusted in full",
               s and sorted(s["witnesses"]) == sorted([net.pub["b"], net.pub["c"]]) and s["tr"] == 2 and s["tv"] == 2, s and s["witnesses"])
         entry = ident().get("kel", {}).get(net.id, {})
@@ -127,6 +128,7 @@ def main():
         unsigned = os.path.join(work, "rot1.event")
         rc, out, err = cl("a", "identity", "rotate", "--reveal=" + reveal, "--next=" + c2, "--out", unsigned)
         check("alice builds the rotation for the standby", rc == 0 and os.path.exists(unsigned), out + err)
+        check("and is told again of the two witnesses", "only two witnesses" in out, out)
         check("and is told that the old key still counts for a while, and how to end it", "still counts" in out
               and "currents-node revoke CONFIG alice" in out, out)
         rc, signed, err = cl("standby", "identity", "sign-rotation", unsigned)
@@ -314,6 +316,11 @@ def main():
         rc, out, err = recover("c", "carol", 2)
         check("a second is refused, with how far the first is, and its key is kept", ok and rc != 0
               and "1 of the 2 witnesses it needs have vouched" in err and file("c", "carol") == made, out + err)
+        os.rename(net.ident("c", "carol"), os.path.join(work, "carol.aside"))
+        rc, out, err = recover("c", "carol", 2)
+        check("nor where the file is lost once more: too few witnesses are left", rc != 0 and "1 of its 2 witnesses vouched for one already" in err
+              and not os.path.exists(net.ident("c", "carol")), out + err)
+        os.rename(os.path.join(work, "carol.aside"), net.ident("c", "carol"))
         rc, out, err = vouch("b")
         ok, _ = wait_for(lambda: carol().get("pending_recovery"), timeout=30)
         check("with b's word it is on its way", rc == 0 and ok, out + err)
@@ -338,6 +345,12 @@ def main():
         rc, out, err = recover("b", "bob", 2)
         check("a second is refused at once, with the time left", rc != 0 and re.search(r"others still can for 9 min \d+ s", err)
               and file("b", "bob") == made, out + err)
+        ahead = file("b", "bob")
+        ahead["pending"]["made"] = int(time.time()) + 60
+        write_private_json(net.ident("b", "bob"), ahead)
+        rc, out, err = recover("b", "bob", 2)
+        check("also where the clock was set back since", rc != 0 and "others still can for 10 min 0 s" in err and file("b", "bob") == ahead, out + err)
+        write_private_json(net.ident("b", "bob"), made)
         net.nodes["b"].stop()
         net.nodes["c"].stop()
         rc, out, err = vouch("a", "bob")
@@ -350,7 +363,7 @@ def main():
               and file("b", "bob") == made, out + err)
         net.start("a")
         rc, out, err = recover("b", "bob", 2)
-        check("a is back: its word is heard, and too few are left for a second", rc != 0 and "1 of the 2 witnesses it needs vouched" in err
+        check("a is back: its word is heard, and too few are left for a second", rc != 0 and "1 of its 2 witnesses vouched for one already" in err
               and file("b", "bob") == made, out + err)
 
         # Nobody has vouched for erin's.

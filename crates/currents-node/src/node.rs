@@ -6619,6 +6619,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// Two joins of one look have the same name: one add names it once, and what fails for it keeps both joins open.
+    #[test]
+    fn a_name_in_two_joins_is_added_once_and_both_wait_for_what_failed() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn, _gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        node.current_send(&eve, "h.eve/plan", json!({ "text": "early" }), None).unwrap();
+        joined_with(&node, "f", "h.finn,h.gus", "h.eve/plan");
+        joined_with(&node, "g", "h.gus", "h.eve/plan");
+        node.store.conn().execute("UPDATE join_invites SET spent_ms = ?", [now_millis() - 9]).unwrap();
+        let adds = || -> Vec<Vec<String>> {
+            node.store.event_steps("h.eve/plan").unwrap().iter().filter_map(|s| match currents_core::current::Meta::stored(&s.3).ok()?.event? {
+                currents_core::current::Event::Add { members } => Some(members),
+                _ => None,
+            }).collect()
+        };
+        let open = || node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0", [], |r| r.get::<_, i64>(0)).unwrap();
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        crate::invite::complete_held(&node);
+        assert_eq!((adds(), open()), (vec![vec!["h.finn".to_string(), "h.gus".into()]], 2));
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        crate::invite::try_again_now(&node);
+        crate::invite::complete_held(&node);
+        assert_eq!((adds().len(), open()), (1, 0));
+    }
+
     /// What ends a join that waits for its add: another computer has the name too; a later invite; the name is let in no more; 14 days.
     /// And out and in again with the same key, between two looks. The add would have shown all of the current.
     #[test]

@@ -1391,14 +1391,17 @@ fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError
     // Asked right before each add, as those before it may have taken their time.
     let gone = gone_from(node, current)?;
     let stays = |j: &Join, n: &str| gone.get(&norm(n)).is_none_or(|(came, _)| *came < j.at);
-    let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| stays(j, n)).cloned()).collect();
-    let (note, added, mut undone) = if names.is_empty() { Default::default() } else { node.current_add_joined(&joins[0].who, current, &names)? };
+    // Two joins can name the same one: each name once.
+    let mut once = std::collections::HashSet::new();
+    let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| stays(j, n))).filter(|n| once.insert(norm(n))).cloned().collect();
+    let (note, added, undone) = if names.is_empty() { Default::default() } else { node.current_add_joined(&joins[0].who, current, &names)? };
     // Written before the join, it came here only after it: whoever invited can't know why they aren't in it. A removal since the join
     // is somebody's wish and says so in the current.
     let state = node.current_state(current)?;
     let early = |j: &Join, n: &str| !stays(j, n) && gone.get(&norm(n)).is_some_and(|(_, written)| *written < currents_core::ts_from_millis(j.at))
         && !state.as_ref().is_some_and(|s| s.is_member(n));
-    let out: Vec<&String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| early(j, n))).collect();
+    let mut once = std::collections::HashSet::new();
+    let out: Vec<&String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| early(j, n))).filter(|n| once.insert(norm(n))).collect();
     let told = out.is_empty() || left_out(node, current, &joins[0].who, &out);
     // Whoever adds by hand reads this in the answer. This add was made for them.
     let hangs = if state.as_ref().is_some_and(|s| s.private()) { node.if_they_know(current, &joins[0].who, &added) } else { String::new() };
@@ -1412,7 +1415,8 @@ fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError
     }
     for j in joins {
         // In it by now, but without all that goes with the add: only that is tried again.
-        if let Some(e) = j.names.iter().find_map(|n| undone.remove(n)) { not_added(node, current, j, e); continue }
+        // Each join that has the name waits for it.
+        if let Some((_, e)) = undone.iter().find(|(n, _)| j.names.iter().any(|m| currents_core::addr::same(m, n))) { not_added(node, current, j, e.clone()); continue }
         node.join_retry.lock().unwrap().remove(&j.nonce);
         // Not told: at the next look.
         if !told && j.names.iter().any(|n| early(j, n)) { continue }

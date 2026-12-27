@@ -30,6 +30,11 @@ currents.MAIL = os.environ["NOBODY"]
 currents.main()"""
 
 
+def typed(line):
+    # The words of a printed command. In PowerShell a \\ is one, and quotes are double.
+    return shlex.split(line) if os.name != "nt" else [a or b for a, b in re.findall(r"""["']([^"']*)["']|(\S+)""", line)]
+
+
 def moved_whole(im, work):
     """A network goes aside, or comes back, whole or not at all, whichever step fails. Without a node: only the files."""
     home, runs, real, wrote = os.path.join(work, "steps"), [], os.replace, im.write_private
@@ -246,7 +251,7 @@ def main():
         with open(two, "w") as f:
             json.dump(dict(json.loads(key), name="biscuit", networks=[json.loads(key)["networks"][0], "another"]), f)
         os.chmod(two, 0o600)
-        as_before("a name whose key is on two networks: refused, and the first network goes on", *go("new", *shlex.split(command[1])), "--reuse-identity")
+        as_before("a name whose key is on two networks: refused, and the first network goes on", *go("new", *typed(command[1])), "--reuse-identity")
         os.unlink(two)
         rc, out = go("moss", "invite", "--name", "biscuit", "--key", "ed25519:" + "A" * 43)
         bound = re.search("im1[A-Za-z0-9]{20,}", out)
@@ -268,7 +273,7 @@ def main():
                   and im.proc_start(pid("new")) and "a note to myself" in go("new", "search", "myself")[1]
                   and not [d for d in os.listdir(at("new", ".currents")) if d.startswith("network-")], out)
 
-        rc, out = go("new", *shlex.split(command[1]))
+        rc, out = go("new", *typed(command[1]))
         check("that command joins", rc == 0 and "joined as biscuit" in out and "Nothing was deleted" in out, out)
         out_joined = out
         aside = [d for d in os.listdir(at("new", ".currents")) if d.startswith("network-")]
@@ -288,12 +293,12 @@ def main():
 
         # And back, and forth again.
         back = re.search(r"currents (join --put-back .*)$", out_joined, re.M)
-        rc, out = go("new", *shlex.split(back[1]))
+        rc, out = go("new", *typed(back[1]))
         with open(at("new", ".currents", "identities", "fern.json"), "rb") as f:
             check("the command for the way back brings the first network back, with its key and its mail", rc == 0 and f.read() == key
                   and "in its earlier network again, as fern" in out and "a note to myself" in go("new", "search", "myself")[1], out)
         again = re.search(r"currents (join --put-back .*)$", out, re.M)
-        rc, out = go("new", *shlex.split(again[1]))
+        rc, out = go("new", *typed(again[1]))
         check("  and the other one is a command away, too", rc == 0 and "as biscuit" in out and "it worked" in go("new", "search", "worked")[1], out)
 
         old = pid("new")

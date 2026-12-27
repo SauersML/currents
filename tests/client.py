@@ -2827,7 +2827,7 @@ def still_starting():
 
         def join():
             try:
-                im.cmd_join(im.argparse.Namespace(config=config, invite="im1x", reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
+                im.cmd_join(im.argparse.Namespace(config=config, invite="im1x", put_aside=False, put_back=None, reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
             except im.Fail as e:
                 return str(e)
         p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2], "run", config])

@@ -1,20 +1,44 @@
 #!/usr/bin/env python3
 """An installation that ends in the middle, as by a closed window or a power cut, while the client's Python packages are exchanged:
-the next run of the same line must repair it by itself. The installer is ended before each step of the exchange, one after the other.
+the next run must repair it by itself. The installer is ended before each step of the exchange, one after the other. The run after
+it takes a release with a real signature (from GitHub), because only then the client's environment is used for checking one.
 
   python3 tests/broken_off.py DIST      DIST: a build's files, as for --from. For a computer that is thrown away afterwards (CI)
 """
 import glob
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.name == "nt"
 ENDED = 77
+SIGNED = "https://github.com/SauersML/currents/releases/download/v0.5.9/"
+
+
+def signed_release(to):
+    if WINDOWS:
+        node = "currents-node-x86_64-windows.exe"
+    else:
+        node = "currents-node-%s-%s" % ("aarch64" if platform.machine() in ("arm64", "aarch64") else "x86_64", "macos" if sys.platform == "darwin" else "linux")
+    os.mkdir(to)
+    for name in ("SHA256SUMS", "release.sigstore.json", node, "currents.py", "pi-currents.ts", "opencode-currents.js", "requirements.txt"):
+        for left in (3, 2, 1, 0):
+            try:
+                with urllib.request.urlopen(SIGNED + name, timeout=60) as answer, open(os.path.join(to, name), "wb") as f:
+                    shutil.copyfileobj(answer, f)
+                break
+            except OSError:
+                if not left:
+                    raise
+                time.sleep(5)
+    return to
 
 
 def once(text, old, new):
@@ -62,15 +86,19 @@ def main():
         p = subprocess.run(argv, env=dict(env, **more), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600, cwd=work)
         return p.returncode, p.stdout.decode("utf-8", "replace")
 
-    def install(path, **more):
-        return run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path, "-From", dist] if WINDOWS else ["bash", path, "--from", dist], **more)
+    def install(path, files, **more):
+        return run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path, "-From", files] if WINDOWS else ["bash", path, "--from", files], **more)
 
-    def whole():
+    signed = signed_release(os.path.join(work, "signed"))
+    with open(os.path.join(signed, "requirements.txt"), "rb") as f, open(os.path.join(REPO, "clients", "requirements.txt"), "rb") as g:
+        same = f.read().split() == g.read().split()   # else that release has other packages, and only the client is asked
+
+    def whole(packages=True):
         with open(os.path.join(REPO, "clients", "get_packages.py"), encoding="utf-8") as f:
             there = os.path.join(work, "there.py")
             with open(there, "w", encoding="utf-8") as g:
                 g.write(f.read())
-        return run([python, "-I", "-B", there, "there"])[0] == 0 and run([client, "--help"])[0] == 0
+        return (not packages or run([python, "-I", "-B", there, "there"])[0] == 0) and run([client, "--help"])[0] == 0
 
     def make_older():
         """One package seems to be of an older version, so that they are all exchanged."""
@@ -85,23 +113,23 @@ def main():
         os.rename(info[0], os.path.join(os.path.dirname(info[0]), "cffi-1.0.0.dist-info"))
 
     failed = 0
-    code, said = install(script)
+    code, said = install(script, dist)
     assert code == 0 and whole(), said
     for step in range(1, 100):
         make_older()
-        code, said = install(ending, BREAK_AT=str(step))
+        code, said = install(ending, dist, BREAK_AT=str(step))
         if code == 0:   # there are no more steps
             break
         ended = code == (ENDED if WINDOWS else -9)
         hurt = not whole()
-        code, again = install(script)
-        ok = ended and code == 0 and whole()
+        code, again = install(script, signed)
+        ok = ended and code == 0 and "not checked who built" not in again and whole(same)
         failed += not ok
         print("%s ended before step %d%s: the next run repairs it%s" % ("PASS" if ok else "FAIL", step, ", when the client didn't run or was older" if hurt else "",
                                                                          "" if ok else "\n" + said[-1500:] + "\n----\n" + again[-1500:]), flush=True)
         if not ok:
             shutil.rmtree(venv, ignore_errors=True)
-            code, said = install(script)
+            code, said = install(script, dist)
             assert code == 0 and whole(), said
     enough = step > 10
     print("%s %d steps, and the whole exchange goes through" % ("PASS" if enough and whole() else "FAIL", step - 1))

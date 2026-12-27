@@ -4099,7 +4099,7 @@ impl Node {
                 Err(e) => { tracing::warn!("{current}: posts of {} did not go to a new member: {}", who.name, e.message); continue }
             }
             let mode = if state.private() { "private" } else { "members" };
-            self.post_grants(&who, json!({ "to": currents_core::current::current_to(current), "thread": current, "mode": mode }), Some(current), &items)?;
+            self.post_grants(&who, json!({ "to": currents_core::current::current_to(current), "thread": current, "mode": mode }), Some(current), &items, None)?;
             tracing::info!("{current}: {} posts of {} went to who was added before they were written", items.len(), who.name);
         }
         Ok(waits)

@@ -6044,7 +6044,7 @@ pub(crate) mod tests {
         let (node, _, _, _) = homes();
         let names: Vec<String> = (0..150).map(|i| format!("h.many{i:03}")).collect();
         let [eve] = callers(&node, ["h.eve"]);
-        for n in &names { callers(&node, [n.as_str()]); }
+        for n in &names { node.rates.lock().unwrap().clear(); callers(&node, [n.as_str()]); }
         for (current, open) in [("h.eve/town", true), ("h.eve/den", false)] {
             node.new_current(&eve, &current[6..], &[], "", open).unwrap();
             for n in &names { joined_with(&node, &format!("{current} {n}"), n, current); }

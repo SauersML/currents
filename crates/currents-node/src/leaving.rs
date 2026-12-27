@@ -737,7 +737,8 @@ mod tests {
         // Every place in the node's code that may write to another computer, or to a file or program here. live.rs: the ask and the
         // answers when somebody joins, and what a held end puts in (`checked_write`) or a program does (`no_raw_live`). net.rs: ids,
         // days and keys to ask by, sealed letters, the calls of people.rs (its `What`: a card and an ask have words), the reply to
-        // an invite, and gossip of sealed letters and certificates. The others write here.
+        // an invite, and gossip of sealed letters and certificates. relay_tls.rs: a look at a relay's certificate, with a key made for that
+        // alone. The others write here.
         let known = [
             ("config.rs", ".write(", 1),
             ("config.rs", "write_all(", 1),
@@ -763,6 +764,7 @@ mod tests {
             ("port.rs", "write_all(", 1),
             ("private_fs.rs", ".write(", 1),
             ("private_fs.rs", "write_all(", 1),
+            ("relay_tls.rs", ".connect(", 1),
             ("restart.rs", "Command::new(", 1),
             ("store.rs", ".write(", 3),
             ("store.rs", "Command::new(", 1),

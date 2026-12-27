@@ -92,7 +92,7 @@ impl Store {
         let args = [list(threads.into_iter().map(Value::from).collect())?, Sql::Text(first.into()), list(names.into_iter().map(Value::from).collect())?];
         let mut st = db.prepare_cached(&format!("SELECT thread, lower(sender), ts, mode = 'private', readers FROM messages \
             WHERE thread IN (SELECT value FROM json_each(?)) AND ts > ? AND reply_to IS NULL AND lower(sender) IN (SELECT value FROM json_each(?)) \
-                AND kind IN ('mail', 'post') AND {see}"))?;
+                AND +kind IN ('mail', 'post') AND {see}"))?; // `+`: by thread and time, not by kind through the whole thread
         let mut rows = st.query(params_from_iter(args.into_iter().chain(viewer_params(viewer))))?;
         while let Some(r) = rows.next()? {
             let of: (String, String) = (r.get(0)?, r.get(1)?);

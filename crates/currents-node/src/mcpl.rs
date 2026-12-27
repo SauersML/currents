@@ -1776,7 +1776,7 @@ mod tests {
         c.host.mcpl = true;
         c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
         let began = std::time::Instant::now();
-        c.frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "send", "arguments": { "to": "dana", "text": "low tide" } } }).to_string());
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "send", "arguments": { "to": "dana", "thread": "shore", "text": "low tide" } } }).to_string());
         c.frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "channels/publish",
                          "params": { "channelId": "room:dm:dana+h.eve", "content": [{ "type": "text", "text": "a limpet" }] } }).to_string());
         c.frame(&json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }).to_string());

@@ -178,7 +178,7 @@ def main():
         got = turn(fern, me + "--version")
         check("currents --version", got[0] == 0, got[1])
         got = turn(fern, get + "join.sh | bash -s -- '%s'" % line)
-        check("joining says that the proxy refuses the relays: which hosts, and who can allow them in claude.ai", got[0] != 0 and in_time(got)
+        check("joining says that the proxy refuses the relays: which hosts, and where claude.ai sets that", got[0] != 0 and in_time(got)
               and all(re.search(r"^ *%s$" % re.escape(r), got[1], re.M) for r in RELAYS) and "Allowed websites" in got[1], got[1])
         check("  and gives no reply line, which would not help", "imr1" not in got[1])
         got = turn(fern, me + "send --to moss 'hello from fern'")
@@ -186,13 +186,30 @@ def main():
         got = turn(fern, me + "check")
         check("check, too", in_time(got) and RELAYS[0] in got[1], got[1])
 
-        print("\n==== somebody who can't allow them, and carries files", flush=True)
+        print("\n==== a newcomer's ten turns where the relays are refused", flush=True)
+        for name, first in (("wren", "'%s'" % invite("wren")), ("otter", "--start otter")):
+            of, told = home(name), []
+            turn(of, get + "install.sh | bash -s -- --tag " + tag)
+            newer(of)
+            for n, line in enumerate((get + "join.sh | bash -s -- " + first, me + "check", me + "whoami", me + "read", me + "send --to moss 'hello'", me + "who",
+                                      me + "send --to %s 'a note to myself'" % name, me + "read", me + "exchange moss", me + "check"), 1):
+                got = turn(of, line)
+                told.append(got[1])
+                check("turn %d of %s ends in time" % (n, name), in_time(got) and "Traceback" not in got[1], got[1])
+            asks = re.findall(r"(?i)[^\n]*(?:(?:ask|tell|give) (?:your|yours|the) ?(?:person|user|human)?\b|say to your|connector|only a person)[^\n]*", "\n".join(told))
+            check("no turn of %s asks for anybody to do something, or names a connector" % name, not asks, asks)
+            check("  and none says that a letter reached moss", not any("delivered to moss" in t for t in told), told[4])
+            check("  the letter to moss is said not to have gone", "nothing was sent" in told[4], told[4])
+            check("  check says that the network refuses the relays", all(RELAYS[0] in told[n] for n in (1, 9)), told[1])
+            check("  what is said to oneself is kept from turn to turn", "a note to myself" in told[7] or "a note to myself" in turn(of, me + "search note")[1], told[7])
+
+        print("\n==== letters as files", flush=True)
         by_file = home("by_file")
         herons = invite("heron")
         turn(by_file, get + "install.sh | bash -s -- --tag " + tag)
         newer(by_file)
         got = turn(by_file, get + "join.sh | bash -s -- '%s'" % herons)
-        first = re.search(r"nobody else: (\S+) ", got[1])
+        first = re.search(r"whoever invited you: (\S+) ", got[1])
         check("joining names the file to give to moss", first, got[1])
         if first:
             rc, said, _ = out.run(moss, me + "accept --file " + first[1])
@@ -211,7 +228,7 @@ def main():
                     rc, said, _ = out.run(moss, me + "exchange heron " + there_[0])
                     check("  and moss has it", has("by hand, moss", 5), said)
 
-        print("\n==== the person allows the four hosts", flush=True)
+        print("\n==== the four hosts are allowed", flush=True)
         box.proxy.relays = there
         got = turn(fern, get + "join.sh | bash -s -- '%s'" % line)
         check("the same line joins", got[0] == 0 and in_time(got) and "done: you are fern" in got[1], got[1])

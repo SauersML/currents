@@ -4264,21 +4264,20 @@ def all_at_once(ask, things, secs):
     return list(got)
 
 
-# The way that needs no relay: a person hands files over.
-BY_FILE = ("Without the hosts, a person can carry private letters as files between the two computers: currents exchange %s   "
+# The way that needs no relay: whatever carries files between the two computers.
+BY_FILE = ("What works without them: private letters as files, where something carries files between the two computers: currents exchange %s   "
            "How: https://github.com/SauersML/currents/blob/main/docs/exchange.md")
 
 
 def refused_said(so, refused, of, more=""):
     # What to do where the web proxy refuses the relays. join.sh shows these lines, from the first one's words on.
-    return ("%s: the web proxy of this network refuses %s, the servers through which computers find each other. Trying again doesn't "
-            "help. This hasn't used up your invite, and all is installed.\n"
-            "Only a person can change that. Tell yours to allow these hosts:\n%s\n"
-            "- In claude.ai: Settings > Capabilities, \"Use the internet while making files\" on, then \"Allowed websites\" > Manage. The Free plan "
-            "doesn't have that. On Team and Enterprise an admin does it: Organization settings > Capabilities, \"Domain allowlist\". "
-            "Then, in a new chat, install and join again with the same invite.\n"
-            "- In another network: whoever runs it can allow them.\n"
-            "Then run your join line again. More: https://github.com/SauersML/currents/blob/main/docs/networks.md#claudeai"
+    return ("%s: the web proxy of this network refuses %s, the servers through which computers find each other. So no other computer "
+            "can be reached from here, and trying again doesn't help. This hasn't used up your invite, and all is installed.\n"
+            "It would work in a network that lets these hosts through:\n%s\n"
+            "Which hosts this one lets through is a setting of the network, not of Currents. In claude.ai it is under Settings > Capabilities, "
+            "\"Allowed websites\", on Team and Enterprise under Organization settings > Capabilities, \"Domain allowlist\"; the Free plan has none. "
+            "A change counts in a new chat. "
+            "There the same invite works, until it expires. More: https://github.com/SauersML/currents/blob/main/docs/networks.md#claudeai"
             % (so, "the relays" if len(refused) == of else "%d of the %d relays" % (len(refused), of), "\n".join("  " + _one_line(h) for h in refused))) + ("\n" + more if more else "")
 
 
@@ -5009,9 +5008,9 @@ def check_refused():
     if not refused or len(refused) != of:
         return None
     public = ", ".join(h for h in refused if h in PUBLIC_RELAYS)
-    return "wrong", ("the web proxy of this network refuses the relays, the servers through which computers find each other. Letters stay here "
-                     "until a person allows these hosts, once: in claude.ai under Settings > Capabilities (the Free plan doesn't have that), "
-                     "elsewhere whoever runs the network: %s. Then look again"
+    return "wrong", ("the web proxy of this network refuses the relays, the servers through which computers find each other. So no other "
+                     "computer can be reached from here, and letters stay here. The network would have to let these hosts through: %s. In claude.ai "
+                     "that is a setting, under Settings > Capabilities; the Free plan doesn't have it. After a change, look again"
                      % (public or "those of your network's own relays")), "currents check"
 
 
@@ -5081,7 +5080,7 @@ def check_disk():
     return "good", "%s free" % size_text(free), None
 
 
-NO_WAKING = "Nothing wakes you here between turns: ask your person to say \"check your mail\", then run currents read"
+NO_WAKING = "Nothing wakes you here between turns. What comes meanwhile waits: begin each turn with currents read"
 
 
 def nothing_wakes():
@@ -5099,7 +5098,7 @@ def nothing_wakes():
 
 def check_waking(book, key):
     if nothing_wakes():
-        return "note", "nothing wakes you here between turns. Ask your person to say \"check your mail\", then", "currents read"
+        return "note", "nothing wakes you here between turns. What comes meanwhile waits: begin each turn with", "currents read"
     if key:
         main = book["main"]
         name = own_name(book, key) or (main if main and not held_by_other(book, main, key) else "-")
@@ -5683,8 +5682,8 @@ def join_with(a, config):
         # No reply line: the answer to it would come back here by the same way. A file has it in it, and the keys.
         try:
             path, _, _ = exchange(ident["name"], out["from"], config, reply=out["reply"])
-            by_file = ("Without the hosts, a person can carry private letters as files. Give yours this one, for whoever invited you and nobody else: "
-                       "%s   They run: currents accept --file FILE   and give you one back. How it goes on: "
+            by_file = ("What works without them: private letters as files, where something carries files between the two computers. The first one is "
+                       "ready, sealed for whoever invited you: %s   There, currents accept --file FILE takes it and writes the one that goes back. More: "
                        "https://github.com/SauersML/currents/blob/main/docs/exchange.md" % path)
         except (Fail, ValueError, OSError, TypeError, KeyError):  # an older node, or nobody to write to
             by_file = ""
@@ -6562,7 +6561,7 @@ def read_new(ident, as_json=False):
     if nothing_wakes():
         if found and not owed:
             print("To answer: " + ("reply with the letter's id" if env_var("TOOLS") else "currents reply ID \"text\"   (each letter begins with its ID)"))
-        print(NO_WAKING.replace("run currents read", "call read") if env_var("TOOLS") else NO_WAKING)
+        print(NO_WAKING.replace("with currents read", "with the tool read") if env_var("TOOLS") else NO_WAKING)
     return True
 
 

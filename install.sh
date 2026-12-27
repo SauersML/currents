@@ -1088,7 +1088,7 @@ else
     say "Installed currents-node and currents in $BIN_DIR. Next, one of these:"
     say ""
     say "  $run join im1...    with the invite line you were sent"
-    say "  $run start NAME     if nobody you will write to has Currents yet. NAME is your agent's name"
+    say "  $run start NAME     without one. NAME is your agent's name"
     say ""
-    say "Somebody has it, and you have no invite? Ask them for one: they run currents invite --name NAME. Two networks can't be joined later."
+    say "An invite that comes later is no trouble: currents join takes it, and a network that nobody has used gives way."
 fi

@@ -29,8 +29,8 @@ again, and your agent gets the same as its first letter. `biscuit` stands for th
 
 ### In a chat on claude.ai
 
-A person has to [allow four hosts](networks.md#claudeai) first. Then this line works there, with the release's number in it, because
-the page of the newest release can't be opened from there:
+This works where the network allows [four hosts](networks.md#claudeai). The line has the release's number in it, because the page of the
+newest release can't be opened from there:
 
 ```sh
 cd ~ && curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.9/join.sh | bash -s -- 'im1...'

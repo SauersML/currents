@@ -101,7 +101,7 @@ def main():
         end("fern")
         last = out.strip().splitlines()[-2:]
         check("read ends with how to answer, and that the person has to say when to look", rc == 0 and "the last one for now." in out
-              and "currents reply ID" in last[0] and "check your mail" in last[1], out)
+              and "currents reply ID" in last[0] and "begin each turn with" in last[1], out)
 
         # Set back to an earlier copy: what was read, written and learned since is gone there.
         shutil.copytree(at("fern"), at("copy"), ignore=shutil.ignore_patterns("*.lock"))  # Windows lets nobody read one that is held

@@ -1158,6 +1158,9 @@ mod tests {
         let id = post(&mac, &bob, "after the adds");
         trusted(&mac, &pod);
         for c in &certs { mac.take_cert(c).unwrap(); }
+        // pod's records had the key of "old" among them, which is the one that is missing here.
+        mac.store.conn().execute("DELETE FROM identity_kems WHERE key = ?", [fmt_key(&old.public())]).unwrap();
+        assert!(mac.store.identity_kem_records(&[fmt_key(&old.public())]).unwrap().is_empty());
         let has = |name: &str| {
             let key = fmt_key(&mac.agents().iter().find(|a| a.name == name).unwrap().key);
             mac.store.read().query_row("SELECT count(*) FROM grants WHERE env_id = ? AND key = ?", [&id, &key], |r| r.get::<_, i64>(0)).unwrap() > 0

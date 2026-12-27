@@ -22,7 +22,10 @@ the node may be restarting.
 
 Then the node starts, and `currents restart` looks whether the same node answers. If anything fails before that, everything
 is put back and the node runs as before. If the computer goes off halfway, the next `currents restart` finishes it or
-puts it back.
+puts it back. On Windows the start at login does that by itself.
+
+If a program made a new `~/.islandmail` in the meantime, what is in it goes into `~/.currents`. A file whose name is there
+already goes into `~/.currents/made-meanwhile`.
 
 **Set up by hand?** An update leaves it alone when you changed the service file, when `~/.islandmail` is a link of yours, or
 when `ISLANDMAIL_DIR` or `CURRENTS_DIR` names the folder. It goes on as it is, and `currents check` says so. This brings it over:

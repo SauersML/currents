@@ -78,9 +78,10 @@ fn gossip_peers(node: &Node, peers: &[EndpointId]) -> Vec<EndpointId> {
 const COMPARED_FOR: Duration = Duration::from_secs(6 * 3600);
 /// Most ids kept in `Compared` for one peer, which names the days and the ids; a day counts as at least one.
 const COMPARED_IDS: usize = 100_000;
-/// Most day keys accepted in one `Days` answer (> 10 years of mail).
+/// Most days a sync goes by, the newest (`newest_days`). No letter is taken in that is dated ahead, so those of the last ten
+/// years are always among them, whatever dates others give their letters.
 const MAX_SYNC_DAYS: usize = 4000;
-/// Most `Ids` pages fetched from a peer in one sync session (512 * 200 = 102,400 ids; larger backlogs continue next sync).
+/// Most `Ids` pages fetched from a peer in one sync session (512 * 200 = 102,400 ids; the next one goes on there, `Look`).
 const MAX_ID_PAGES: usize = 512;
 /// Most `Req::Pull` hints accepted from one peer per `PULL_WINDOW`: bursts wake at once, floods fall back to periodic sync.
 const MAX_PULL_HINTS: usize = 12;
@@ -1107,7 +1108,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
                 node.pull_due.notify_one();
             }
         }
-        Req::Days => r.days = node.store.served_day_hashes(&served)?,
+        Req::Days => r.days = newest_days(node.store.served_day_hashes(&served)?, currents_core::now_millis()).0,
         Req::Ids { day, after } => r.ids = node.store.ids_for_day(&day, &after, IDS_PER_GET, &served)?,
         Req::Get { ids } => {
             let ids: Vec<String> = ids.into_iter().take(IDS_PER_GET).collect();
@@ -1303,29 +1304,36 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Backstop for a whole sync session with one peer. Sessions run independently per peer, so a long one delays no other.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// Most bytes accepted for each sync answer: only `Blob` needs `MAX_RESP` (~134 MiB); small control
+/// Most bytes accepted for each sync answer: only `Blob` and `Days` need `MAX_RESP` (~134 MiB); small control
 /// answers are bounded tightly so a misbehaving peer cannot allocate hundreds of megabytes per RPC.
 fn max_resp(req: &Req) -> usize {
     match req {
         Req::Pull => 16 << 10,
         Req::Ids { .. } | Req::DayIds { .. } => 256 << 10,
         Req::Receipts { .. } => 512 << 10,
-        Req::Days => 2 << 20,
         Req::CertsFor { .. } => 4 << 20,
         Req::Kel { .. } => (4 * crate::kel::SYNC_PAGE_BYTES.div_ceil(3) + (1 << 20)).max(8 << 20),
         Req::Anchors { .. } => 16 << 20,
         Req::Certs | Req::CertsSince { .. } => 64 << 20,
         Req::Get { .. } => (GET_BUDGET * 2).max(64 << 20),
-        Req::Blob { .. } => MAX_RESP,
+        // An older peer lists all its days, whatever dates others gave their letters: up to 70 MB for every day there is.
+        Req::Days | Req::Blob { .. } => MAX_RESP,
     }
 }
 
-fn check_days(days: &BTreeMap<String, String>) -> Result<()> {
-    anyhow::ensure!(days.len() <= MAX_SYNC_DAYS, "oversize day list ({} > {MAX_SYNC_DAYS})", days.len());
-    for day in days.keys() {
-        currents_core::anchor::day_end_ms(day).with_context(|| format!("invalid day key {day:?}"))?;
+/// The newest MAX_SYNC_DAYS of `days` at `now`, and how many were left out: what is no day, and of too many first those to
+/// come, then the oldest.
+fn newest_days(mut days: BTreeMap<String, String>, now: i64) -> (BTreeMap<String, String>, usize) {
+    use currents_core::anchor::{day_end_ms, day_of};
+    let all = days.len();
+    days.retain(|d, _| day_end_ms(d).is_ok_and(|end| day_of(end - 1) == *d));
+    if days.len() > MAX_SYNC_DAYS {
+        let last = day_of(now + currents_core::envelope::FUTURE_SKEW_MS);
+        days.retain(|d, _| *d <= last);
+        while days.len() > MAX_SYNC_DAYS { days.pop_first(); }
     }
-    Ok(())
+    let left_out = all - days.len();
+    (days, left_out)
 }
 
 async fn call(conn: &Connection, network: &str, req: &Req) -> Result<Resp> {
@@ -1880,6 +1888,18 @@ struct Kept {
     prompted: bool,
     /// Resume position for multi-page KEL sync (`Req::Kel { after }`), with the trust generation and time it began.
     kel: Option<(i64, u64, std::time::Instant)>,
+    look: Option<Look>,
+    /// It was said that days of this peer are left out.
+    days_told: bool,
+}
+
+/// A look through a peer's days, from the newest back, that needs more than MAX_ID_PAGES: the next session goes on in `day`
+/// after the id `after`. Only at its end this node has all that the peer had when it `began` (`Node::synced`).
+#[derive(Clone)]
+struct Look {
+    began: i64,
+    day: String,
+    after: String,
 }
 
 /// After a whole sync on a connection that stays open (`Lines`): what the next one asks first.
@@ -2288,7 +2308,10 @@ impl Ctx {
         // Before the days are compared: each of these is among this node's then.
         let unlisted = block_in_place(|| node.unlisted(peer.as_bytes()))?;
         let theirs = call(&conn, &network, &Req::Days).await?.days;
-        check_days(&theirs)?;
+        let (theirs, left_out) = newest_days(theirs, now);
+        if left_out > 0 && !std::mem::replace(&mut kept.days_told, true) {
+            tracing::warn!("{} lists {left_out} days that are none or are over the newest {MAX_SYNC_DAYS}: they are left out", node.host_name(&key));
+        }
         // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff:
         // old mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good
         // (`Compared`).
@@ -2327,18 +2350,29 @@ impl Ctx {
         // Newest day first: of a backlog too long to hold (a new peer, one back after days away) today's mail comes in
         // the first part, not after every older day. Within a part it comes last, so when a writer is over its share
         // (`Node::charge`), its newest mail is what waits.
+        let look = kept.look.clone();
+        let mut whole = Some(look.as_ref().map_or(began, |l| l.began));
         let fetched: Result<()> = async {
             let mut id_pages = 0usize;
             'days: for day in differ.into_iter().rev() {
-                let (mut after, mut left) = (String::new(), Vec::new());
                 let known = kept.compared.get(&day).map(|c| &c.left);
+                // What is new since a look began that isn't through yet gets half the pages, so that the look goes on.
+                let newer = look.as_ref().is_some_and(|l| day > l.day);
+                let goes_on = look.as_ref().filter(|l| known.is_none() && l.day == day && !l.after.is_empty());
+                let (mut after, mut left) = (goes_on.map(|l| l.after.clone()).unwrap_or_default(), Vec::new());
                 loop {
                     let page: Vec<String> = match known {
                         Some(ids) => ids[ids.partition_point(|id| *id <= after)..].iter().take(IDS_PER_GET).cloned().collect(),
                         None => {
+                            if newer && id_pages >= MAX_ID_PAGES / 2 {
+                                remembered = false; // the next look has it
+                                continue 'days;
+                            }
                             if id_pages >= MAX_ID_PAGES {
                                 remembered = false;
-                                break 'days;
+                                kept.look = Some(Look { began: look.as_ref().map_or(began, |l| l.began), day, after });
+                                whole = None;
+                                return Ok(());
                             }
                             id_pages += 1;
                             call(&conn, &network, &Req::Ids { day: day.clone(), after: after.clone() }).await?.ids
@@ -2384,13 +2418,14 @@ impl Ctx {
                     }
                 }
                 let kept_ids: usize = kept.compared.values().map(|c| c.left.len().max(1)).sum();
-                if known.is_none() && kept_ids + left.len().max(1) <= COMPARED_IDS {
+                if known.is_none() && goes_on.is_none() && kept_ids + left.len().max(1) <= COMPARED_IDS {
                     let (theirs, mine) = (theirs[&day].clone(), mine.get(&day).cloned());
                     kept.compared.insert(day, Compared { theirs, mine, undropped, left, at: std::time::Instant::now() });
                 } else if known.is_none() {
                     remembered = false; // what is still wanted of that day is not known the next time
                 }
             }
+            kept.look = None;
             Ok(())
         }.await;
         added += store(held).await?; // also when the peer stopped answering halfway
@@ -2459,7 +2494,7 @@ impl Ctx {
                 kept.quiet = Some(Quiet { conn: conn.stable_id(), seen, trust: trust_before, undropped, whole: std::time::Instant::now() });
             }
         }
-        node.synced.lock().unwrap().insert(*peer.as_bytes(), began);
+        if let Some(began) = whole { node.synced.lock().unwrap().insert(*peer.as_bytes(), began); }
         Ok(added)
     }
 
@@ -5870,26 +5905,20 @@ mod tests {
     #[test]
     fn sync_client_caps_and_pull_budget() {
         assert!(max_resp(&Req::Pull) <= (16 << 10));
-        assert!(max_resp(&Req::Days) <= (2 << 20));
+        assert!(max_resp(&Req::Days) > 740_000 * 95, "every day of the years 0 to 2026, from a peer that lists them all");
         assert!(max_resp(&Req::Ids { day: "2026-12-26".into(), after: String::new() }) <= (256 << 10));
         assert!(max_resp(&Req::Receipts { ack: vec![], since: None }) <= (512 << 10));
         assert!(max_resp(&Req::Certs) < MAX_RESP);
         assert_eq!(max_resp(&Req::Blob { id: "x".into() }), MAX_RESP);
 
-        let mut ok_days = BTreeMap::new();
-        ok_days.insert("2026-12-26".into(), "1:abc".into());
-        assert!(check_days(&ok_days).is_ok());
-
-        let mut bad_day = BTreeMap::new();
-        bad_day.insert("not-a-day".into(), "1:abc".into());
-        assert!(check_days(&bad_day).is_err());
-
-        let mut too_many = BTreeMap::new();
-        for i in 0..=MAX_SYNC_DAYS {
-            let day = currents_core::anchor::day_of(1_700_000_000_000 - (i as i64) * 86_400_000);
-            too_many.insert(day, "1:abc".into());
-        }
-        assert!(check_days(&too_many).is_err());
+        // Of the days, the newest that are some: neither what is none nor days to come push out one gone by.
+        let (now, all) = (1_700_000_000_000, |days: std::ops::Range<i64>| -> BTreeMap<String, String> {
+            days.map(|i| (currents_core::anchor::day_of(1_700_000_000_000 - i * 86_400_000), "1:abc".into())).collect()
+        });
+        assert_eq!(newest_days(all(-1..100), now), (all(-1..100), 0));
+        let mut days = all(-3000..5000);
+        for d in ["not-a-day", "2026-02-30", "~", ""] { days.insert(d.into(), "1:abc".into()); }
+        assert_eq!(newest_days(days, now), (all(0..MAX_SYNC_DAYS as i64), 4004));
 
         // Pull hints: bursts up to MAX_PULL_HINTS wake at once; floods within PULL_WINDOW are ignored per peer.
         let (node, _, peer, list, _rx) = crate::node::tests::setup();
@@ -5912,11 +5941,130 @@ mod tests {
         assert!(budget.allow(p1, start + PULL_WINDOW + Duration::from_secs(1)));
     }
 
-    /// A malicious peer returning endless valid sorted `Ids` pages stops at `MAX_ID_PAGES` instead of looping for an hour.
+    /// What a peer answers in the tests below: for each day its hash and its ids, and the letters it has. It tells with
+    /// which day and id each session began to ask.
+    #[derive(Debug, Clone)]
+    struct Told { days: BTreeMap<String, String>, ids: BTreeMap<String, Vec<String>>, letters: HashMap<String, String>, asked: Arc<std::sync::Mutex<Vec<Vec<(String, String)>>>> }
+    impl ProtocolHandler for Told {
+        async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                let mut resp = Resp::default();
+                match req {
+                    Req::Days => { self.asked.lock().unwrap().push(vec![]); resp.days = self.days.clone(); }
+                    Req::Ids { day, after } => {
+                        if let Some(ids) = self.ids.get(&day) { resp.ids = ids[ids.partition_point(|i| *i <= after)..].iter().take(IDS_PER_GET).cloned().collect(); }
+                        self.asked.lock().unwrap().last_mut().unwrap().push((day, after));
+                    }
+                    Req::Get { ids } => { resp.taken = Some(ids.len()); resp.envelopes = ids.iter().filter_map(|i| self.letters.get(i).cloned()).collect(); }
+                    _ => {}
+                }
+                send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                send.finish().map_err(AcceptError::from_err)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// A node, its network, and beside it the peer whose key is `c` with what `told` makes of a letter it has.
+    async fn beside(c: &Seed, told: Told) -> Result<(Arc<Node>, Net, Router)> {
+        let a = Seed::generate();
+        let list = on_loopback(&[&a, c], "olga");
+        let mut nodes = stopped(&[list.clone(), list], &[a, c.clone()], &[])?;
+        let (_, addr, ..) = nodes.pop().unwrap();
+        let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, told).spawn();
+        let (node, net) = running(nodes).await?.pop().unwrap();
+        Ok((node, net, router))
+    }
+
+    fn day_back(i: i64) -> String { currents_core::anchor::day_of(currents_core::now_millis() - i * 86_400_000) }
+
+    /// A letter of `writer` dated `i` days back, sealed for somebody else.
+    fn letter_back(writer: &Seed, i: i64) -> Envelope {
+        crate::node::tests::junk_at(writer, &crate::node::tests::throwaway(1), vec![], currents_core::ts_from_millis(currents_core::now_millis() - i * 86_400_000))
+    }
+
+    /// A peer that lists too many days, and one that is none, is synced with all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_with_too_many_days_ends_no_sync() -> Result<()> {
+        let c = Seed::generate();
+        let env = letter_back(&c, 0);
+        let mut days: BTreeMap<String, String> = (0..=MAX_SYNC_DAYS as i64).map(|i| (day_back(i), "1:abc".into())).collect();
+        days.insert("not-a-day".into(), "1:abc".into());
+        let told = Told { days, ids: [(env.day().to_string(), vec![env.id.clone()])].into(), letters: [(env.id.clone(), serde_json::to_string(&env)?)].into(), asked: Default::default() };
+        let (node, net, router) = beside(&c, told.clone()).await?;
+        until("the letter of today is here", || node.store.has(&env.id).unwrap()).await;
+        until("all days were looked through", || node.synced.lock().unwrap().contains_key(&c.public())).await;
+        let asked: std::collections::BTreeSet<String> = told.asked.lock().unwrap().iter().flatten().map(|a| a.0.clone()).collect();
+        assert!(asked.len() == MAX_SYNC_DAYS && !asked.contains("not-a-day") && !asked.contains(&day_back(MAX_SYNC_DAYS as i64)), "{}", asked.len());
+        net.shutdown().await?;
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// Letters with old dates that somebody else spread don't come between two nodes: the letter of today arrives. Both have
+    /// more days than a sync goes by then, and neither takes the ones left out for missing: no old letter goes out again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn old_dates_of_a_third_node_come_between_no_two_others() -> Result<()> {
+        let s: Vec<Seed> = (0..3).map(|_| Seed::generate()).collect();
+        let list = on_loopback(&[&s[0], &s[1], &s[2]], "olga");
+        let nodes = stopped(&[list.clone(), list], &s[..2], &[])?;
+        let (a, b) = (nodes[0].0.clone(), nodes[1].0.clone());
+        for i in [MAX_SYNC_DAYS as i64 + 10, MAX_SYNC_DAYS as i64 + 20] { a.ingest(letter_back(&s[2], i))?.context("an old date is taken in")?; }
+        for i in 1..=MAX_SYNC_DAYS as i64 + 1 { b.ingest(letter_back(&s[2], i))?.context("an old date is taken in")?; }
+        let env = letter_back(&s[1], 0);
+        b.ingest(env.clone())?.context("a letter of its own")?;
+        assert!(b.store.day_hashes()?.len() > MAX_SYNC_DAYS);
+        let nets = running(nodes).await?;
+        until("the letter of today is here", || a.store.has(&env.id).unwrap()).await;
+        until("each has looked through all of the other's", || [(&a, 1), (&b, 0)].iter().all(|(n, k)| n.synced.lock().unwrap().contains_key(&s[*k].public()))).await;
+        until("the newest days are alike", || newest_days(a.store.day_hashes().unwrap(), currents_core::now_millis()).0 == newest_days(b.store.day_hashes().unwrap(), currents_core::now_millis()).0).await;
+        assert!(a.store.day_hashes()?.len() > MAX_SYNC_DAYS);
+        let days = |net: &Net| net.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Days").count();
+        let before: Vec<usize> = nets.iter().map(|(_, net)| days(net)).collect();
+        until("the sessions of then are over", || nets.iter().zip(&before).all(|((_, net), n)| days(net) >= n + 2)).await;
+        for (_, net) in &nets { net.sync.asked.lock().unwrap().clear(); }
+        until("each has compared the days again", || nets.iter().all(|(_, net)| days(net) >= 3)).await;
+        for (_, net) in &nets {
+            assert!(net.sync.asked.lock().unwrap().iter().all(|(_, what)| what != "Ids" && what != "Get"), "nothing is fetched again");
+        }
+        for (_, net) in nets { net.shutdown().await?; }
+        Ok(())
+    }
+
+    /// A day with more ids than one session goes through is gone on with in the next, and then come the days before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_day_with_very_many_letters_hides_none_before_it() -> Result<()> {
+        let c = Seed::generate();
+        let env = letter_back(&c, 1);
+        let many: Vec<String> = (1..=MAX_ID_PAGES * IDS_PER_GET + 300).map(|i| format!("{i:064x}")).collect();
+        let last = many[MAX_ID_PAGES * IDS_PER_GET - 1].clone();
+        let told = Told { days: [(day_back(0), "102700:abc".into()), (env.day().to_string(), "1:abc".into())].into(),
+            ids: [(day_back(0), many), (env.day().to_string(), vec![env.id.clone()])].into(), letters: [(env.id.clone(), serde_json::to_string(&env)?)].into(), asked: Default::default() };
+        let before = currents_core::now_millis();
+        let (node, net, router) = beside(&c, told.clone()).await?;
+        until("the first session is through", || told.asked.lock().unwrap().len() > 1).await;
+        let second = currents_core::now_millis();
+        until("the letter before that day is here", || node.store.has(&env.id).unwrap()).await;
+        until("all was looked through", || node.synced.lock().unwrap().contains_key(&c.public())).await;
+        let began = node.synced.lock().unwrap()[&c.public()];
+        assert!((before..second).contains(&began), "it holds from when the look began, not from its last session");
+        let asked = told.asked.lock().unwrap().clone();
+        assert_eq!((asked[0].len(), &asked[1][0]), (MAX_ID_PAGES, &(day_back(0), last)));
+        net.shutdown().await?;
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// A malicious peer returning endless valid sorted `Ids` pages stops at `MAX_ID_PAGES` instead of looping for an hour. That
+    /// ends no session, but this node never counts as having all of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn sync_stops_at_max_id_pages_against_endless_peer() -> Result<()> {
         #[derive(Debug)]
-        struct EndlessIds { cur: Arc<AtomicU64>, peak: Arc<AtomicU64> }
+        struct EndlessIds { cur: Arc<AtomicU64>, peak: Arc<AtomicU64>, on: Arc<AtomicU64> }
         impl ProtocolHandler for EndlessIds {
             async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -5928,10 +6076,11 @@ mod tests {
                             self.cur.store(0, Relaxed);
                             resp.days = [("2026-12-26".to_string(), "999999:fake".into())].into();
                         }
-                        Req::Ids { .. } => {
+                        Req::Ids { after, .. } => {
                             let p = self.cur.fetch_add(1, Relaxed);
                             self.peak.fetch_max(p + 1, Relaxed);
-                            let base = p * IDS_PER_GET as u64;
+                            let base = u64::from_str_radix(&after, 16).unwrap_or(0);
+                            if p == 0 && base > 0 { self.on.fetch_add(1, Relaxed); }
                             resp.ids = (0..IDS_PER_GET as u64).map(|i| format!("{:064x}", base + i + 1)).collect();
                         }
                         Req::Get { ids } => resp.taken = Some(ids.len()),
@@ -5947,12 +6096,13 @@ mod tests {
         let list = on_loopback(&[&a, &c], "olga");
         let mut nodes = stopped(&[list.clone(), list], &[a, c.clone()], &[])?;
         let (_, addr, ..) = nodes.pop().unwrap();
-        let (cur, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (cur, peak, on) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
-        let router = Router::builder(peer).accept(SYNC_ALPN, EndlessIds { cur, peak: peak.clone() }).spawn();
+        let router = Router::builder(peer).accept(SYNC_ALPN, EndlessIds { cur, peak: peak.clone(), on: on.clone() }).spawn();
         let nodes = running(nodes).await?;
-        until("sync hits the page cap and completes a session", || nodes[0].0.synced.lock().unwrap().contains_key(&c.public())).await;
+        until("two sessions went on where the one before stopped", || on.load(Relaxed) >= 2).await;
+        assert!(!nodes[0].0.synced.lock().unwrap().contains_key(&c.public()) && nodes[0].0.lost.lock().unwrap().is_empty());
         assert_eq!(peak.load(Relaxed), MAX_ID_PAGES as u64, "each session should stop cleanly at MAX_ID_PAGES");
         for (_, net) in nodes { net.shutdown().await?; }
         router.shutdown().await?;

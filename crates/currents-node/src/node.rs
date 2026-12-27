@@ -5468,8 +5468,12 @@ pub(crate) mod tests {
 
     /// A v2 envelope from `writer` wrapped to `targets` (none of them a key this node opens with).
     pub(crate) fn junk(writer: &Seed, targets: &[Target], blobs: Vec<String>) -> Envelope {
+        junk_at(writer, targets, blobs, now_ts())
+    }
+
+    pub(crate) fn junk_at(writer: &Seed, targets: &[Target], blobs: Vec<String>, ts: String) -> Envelope {
         let attest = Attest { key: String::new(), digest: String::new(), sig: String::new(), cert: None };
-        Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts: now_ts(), from: "a", to: "a", mode: Mode::Private,
+        Envelope::seal_hybrid(Draft { thread: "t", parents: vec![], ts, from: "a", to: "a", mode: Mode::Private,
             body: &Body::default(), blobs, attest, recipients: &[] }, writer, targets).unwrap()
     }
 

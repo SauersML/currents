@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """A post written after somebody was added to a current, at a computer that has not heard of the add yet, reaches that one
-all the same; in an open current a post from before the add doesn't. In a private one it doesn't yet: only the post from
-before the add comes, with the history that who added gives.
+all the same; in an open current a post from before the add doesn't.
 
   python3 tests/late_writer.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
@@ -75,13 +74,12 @@ def main():
         check("the hub starts", net.nodes["hub"].start())
         for current in ("alice/town", "alice/den"):
             check("alice reads bob's post in %s" % current, wait_for(lambda: "after carol" in texts("alice", current), timeout=60)[0])
-        got, t = wait_for(lambda: "after carol" in texts("s.carol", "alice/town"), timeout=90)
-        check("carol reads it in alice/town, though bob's computer didn't know of her", got, "%.1fs" % t if got else texts("s.carol", "alice/town"))
-        check("bob knows of carol in alice/den by now", wait_for(lambda: "s.carol" in (info("n.bob", "alice/den").get("members") or []), timeout=60)[0])
+            got, t = wait_for(lambda: "after carol" in texts("s.carol", current), timeout=90)
+            check("carol reads it in %s, though bob's computer didn't know of her" % current, got, "%.1fs" % t if got else texts("s.carol", current))
         time.sleep(SYNC * 4)
         for current in ("alice/town", "alice/den"):
             got = texts("s.carol", current)
-            check("%s, in %s" % (("once", current) if current == "alice/town" else ("not at all", current)), got.count("after carol") == (current == "alice/town"), got)
+            check("once, in %s" % current, got.count("after carol") == 1, got)
             before = got.count("before carol")
             check("and from before she was added %s, in %s" % (("nothing", current) if current == "alice/town" else ("the history", current)),
                   before == (0 if current == "alice/town" else 1), got)

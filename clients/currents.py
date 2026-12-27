@@ -5364,6 +5364,8 @@ def show_current_header(ident, info):
             line += "\nthe topic asks for notify %s; only you set yours: notify current" % hint
     if info["kind"] == "private":
         line += "\nnew members see " + ("the full history" if info.get("history") == "full" else "only later messages")
+    for w in info.get("not_reached") or []:
+        line += "\nnot reached from here yet: %s. %s" % (_name(w["name"]), _one_line(w["why"]))
     if info.get("accepted") is False:
         line += "\n" + not_accepted(info)
     print(line + "\n")
@@ -6013,7 +6015,7 @@ def cmd_sent(a):
         raise Fail("--since goes with --waiting")
     q = {"from": ident["name"], "latest": a.latest}
     got = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
-    msgs = [m for m in got if _addr(m["from"]) == _addr(ident["name"]) and (m.get("receipts") or m.get("reactions"))]
+    msgs = [m for m in got if _addr(m["from"]) == _addr(ident["name"]) and (m.get("receipts") or m.get("reactions") or m.get("not_reached"))]
     if a.unread_after is not None:
         try:
             cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=a.unread_after)
@@ -6039,7 +6041,8 @@ def cmd_sent(a):
                                           " (unread by %s)" % _names(unread_by(m)) if a.unread_after is not None else ""))
         if title:
             print(title, end="")
-        for line in filter(None, (receipt_line(m).strip(), reaction_line(m).strip())):
+        late = "not gone to %s; why, and what helps: currents current info %s" % (_names(m["not_reached"]), _name(m.get("current") or "")) if m.get("not_reached") else ""
+        for line in filter(None, (receipt_line(m).strip(), late, reaction_line(m).strip())):
             print("  " + line)
 
 

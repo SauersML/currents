@@ -2370,6 +2370,23 @@ if hasattr(os, "killpg"):
 os.kill(os.getppid(), 0)
 print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True, start_new_session=os.name != "nt")
     assert (said.returncode, said.stdout.split()) == (0, ["still", "here"]), said
+    if os.name == "nt":  # nor what another suite started: a number may have gone to it since
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            said = subprocess.run([sys.executable, "-c", """import sys; sys.path.insert(0, sys.argv[1])
+import alone, os, signal, subprocess
+mine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+os.kill(mine.pid, signal.SIGTERM)
+mine.wait(30)
+try:
+    os.kill(int(sys.argv[2]), signal.SIGTERM)
+    print("sent")
+except ProcessLookupError:
+    print("kept")""", os.path.dirname(os.path.abspath(__file__)), str(other.pid)], capture_output=True, text=True, timeout=60)
+            assert (said.returncode, said.stdout.split()) == (0, ["kept"]) and other.poll() is None, said
+        finally:
+            other.kill()
+            other.wait()
     print("ok: a suite's signal reaches one process")
 
 

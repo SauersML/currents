@@ -4108,7 +4108,7 @@ impl Node {
     fn pass_on_late_in(&self, current: &str, from: &str) -> Result<bool, ApiError> {
         if currents_core::current::creator_of(current).is_none() { return Ok(false) }
         let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok(true) };
-        // In a private one it goes by whom the add meant, not by the name (`late_keys`).
+        // Not in a private current: a name alone doesn't say whom the add meant, and a grant can't be taken back. `late_keys` does it there.
         if state.private() { return Ok(false) }
         let me = self.me();
         let mut own = Vec::new();

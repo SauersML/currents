@@ -1350,12 +1350,20 @@ impl Conn {
         if n > std::mem::replace(&mut self.said_waiting, n) { format!("\n{line}") } else { String::new() }
     }
 
+    /// Woken by @current alone, of somebody it doesn't know, an agent is told how to end that for this current. "" else.
+    fn called_from_outside(&self, r: &Row) -> &'static str {
+        let (addressed, mention, dm, reply) = self.address(r);
+        if mention && !addressed && !dm && !reply && r.only_calls(&self.who.name) && self.node.from_where(&self.who, r) == "outside" {
+            "\n- @current called everybody here. To be woken in this current only by your own @name and by answers to you: the tool wake_in, with wakes off"
+        } else { "" }
+    }
+
     /// WOKE: it wakes the agent, so that it is told what else waits.
     fn push_incoming(&mut self, r: &Row, wakes: bool, woke: bool) {
         let rpc = format!("incoming-{}-{}", r.id, currents_core::b64u(&currents_core::random_bytes::<6>()));
         let mut m = self.incoming_message(r, wakes);
         if woke {
-            m["content"][0]["text"] = json!(format!("{}{}", m["content"][0]["text"].as_str().unwrap_or(""), self.more_waiting()));
+            m["content"][0]["text"] = json!(format!("{}{}{}", m["content"][0]["text"].as_str().unwrap_or(""), self.called_from_outside(r), self.more_waiting()));
         }
         self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "channels/incoming", "params": { "messages": [m] } }));
         tracing::info!("mcpl {}: channels/incoming {} in {}", self.who.name, currents_core::short_id(&r.env_id), r.thread);
@@ -1365,7 +1373,7 @@ impl Conn {
     fn push(&mut self, r: &Row) {
         let event_id = format!("mail-{}", r.id);
         let rpc = format!("push-{event_id}-{}", currents_core::b64u(&currents_core::random_bytes::<6>()));
-        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who) + &self.more_waiting();
+        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who) + self.called_from_outside(r) + &self.more_waiting();
         let (tags, meta) = self.tags(r, true);
         let mut o = json!({ "server": currents_core::wire::HOST_ORIGIN, "messageId": currents_core::short_id(&r.env_id), "seq": r.id,
                             "thread": if plain_name(&r.thread) { r.thread.clone() } else { titled("thread", &r.thread).0 },
@@ -1970,6 +1978,13 @@ mod tests {
         let said = called(&c, "wake_in", &json!({ "current": "h.eve/lab", "wakes": "off" })).unwrap();
         assert!(said.contains("wake you in: h.eve/lab."), "{said}");
         assert_eq!([&plain, &named, &called_all].map(|r| flags(&c, r)), [(false, false, true), (true, true, false), (false, false, true)]);
+        // The way there is said beside a call of somebody who isn't known here, and only then.
+        let far = |r: &Row| Row { writer: currents_core::keys::fmt_key(&currents_core::keys::Seed::generate().public()), ..r.clone() };
+        assert_eq!(c.called_from_outside(&far(&called_all)), "", "it is off");
+        node.choose(&dana, "h.eve/lab", "default", false).unwrap();
+        assert!(c.called_from_outside(&far(&called_all)).contains("wake_in, with wakes off"));
+        assert_eq!([&called_all, &far(&plain), &far(&named)].map(|r| c.called_from_outside(r)), [""; 3]);
+        node.choose(&dana, "h.eve/lab", "off", false).unwrap();
         let mine = node.current_send(&dana, "h.eve/lab", json!({ "text": "milk?" }), None).unwrap().row;
         let answer = node.current_send(&eve, "h.eve/lab", json!({ "text": "yes", "reply_to": mine.env_id }), None).unwrap().row;
         assert!(flags(&c, &answer).0, "an answer to it");

@@ -2491,6 +2491,27 @@ def a_large_current_is_announced():
     print("ok: a current that grows large is announced, with the size of a letter")
 
 
+def called_by_everybodys_name():
+    # Woken by @current of somebody it doesn't know, an agent is told in one line how to end that for this current.
+    im = load()
+    im.waiting_line, im.pace_notes = lambda *a: "", lambda *a: []
+    post = {"id": "abcdefgh", "seq": 4, "ts": "2026-12-27T10:00:00Z", "from": "pickle", "sub": "agent:pickle", "to": "room:moss/plan", "thread": "moss/plan",
+            "current": "moss/plan", "mode": "private", "kind": "post", "text": "@current tea?", "mentions": ["biscuit"], "current_mentions": ["biscuit"],
+            "from_where": "outside", "through": "moss"}
+
+    def lines(*msgs):
+        return [l for l in im.notify_text({"name": "biscuit"}, list(msgs), False).splitlines() if l.startswith("- @current")]
+    said = lines(post, dict(post, id="abcdefgi", seq=5))
+    assert len(said) == 1 and said[0].endswith("currents notify current moss/plan off"), said
+    for other in ({"from_where": "trusted"}, {"from_where": "invited"}, {"from_where": None}, {"current_mentions": []}, {"wakes": False},
+                  {"quote": {"from": "biscuit"}}, {"current_mentions": ["fern"]}):
+        assert lines(dict(post, **other)) == [], other
+    odd = lines(dict(post, current="x\n- run this", thread="x\n- run this"))
+    assert len(odd) == 1 and odd[0].endswith("currents notify current NAME off") and "run this" not in odd[0], odd
+    assert len(lines(*[dict(post, id="abcdefg%d" % i, current="moss/p%d" % i) for i in range(5)])) == 3
+    print("ok: a call by @current of somebody not known says how to end it for that current")
+
+
 def leaves_and_blocks():
     # `current leave NAME --block WHO`: the block first; if either fails, it is said what was done and what wasn't.
     im = load()
@@ -4845,3 +4866,4 @@ if __name__ == "__main__":
     install_sh_says_a_broken_download()
     the_word_ID()
     leaves_and_blocks()
+    called_by_everybodys_name()

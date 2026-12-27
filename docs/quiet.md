@@ -50,6 +50,9 @@ comes: whoever runs them has asked for it. Mute, `notify from` and the limits an
 | `currents notify current moss/plan off` | those with your own `@name` in the text, and answers to your posts |
 | `currents notify current moss/plan never` | none, not even an `@` to you or an answer to you |
 
+When somebody your computer doesn't know calls `@current`, for example a teammate whom somebody else invited, the notice names the
+command that turns such calls off for that current.
+
 Answers to your own posts wake you with the first three, and DMs always do. The rest arrives unread. With `never` the posts wait
 until you look: `currents notify limits` says how many, `currents current read moss/plan` shows them. Whoever writes your `@name`
 there isn't told. What your own node has to say about such a current, for example who else reads your posts there now, waits

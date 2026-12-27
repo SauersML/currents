@@ -8303,6 +8303,14 @@ def notify_unclaim(claims, msgs=None):
             notify_log("put back %s: %s" % (os.path.basename(path), e))
 
 
+def called_from_outside(me, msgs):
+    # A line for each current (three at most) where somebody whom ME doesn't know woke it with @current alone: how to end that there.
+    named = [named_current(m) for m in msgs if m.get("from_where") == "outside" and named_current(m)
+             and _addr(me) in [_addr(x) for x in m.get("current_mentions") or []] and for_me(m, me) and not for_me(m, me, direct=True)]
+    return ["- @current called everybody in %s. To be woken there only by your own @name and by answers to you: currents notify current %s off"
+            % ((c, shlex.quote(c)) if is_plain(c) else ("a current", "NAME")) for c in list(dict.fromkeys(named))[:3]]
+
+
 def notify_text(ident, msgs, more, preview=True):
     # The text can be left out (Pi's preview: false). Keep command examples out of incoming messages. Every line of
     # the sender's text starts with "> ", so none can pass for a line of the notice itself.
@@ -8324,7 +8332,7 @@ def notify_text(ident, msgs, more, preview=True):
         blocks.append("\n".join(block))
     # The newest messages first, while the notice stays within NOTICE_MAX (room kept for the lines after them).
     news = []
-    tail = list(filter(None, [waiting_line(ident, news)])) + news + pace_notes(me, msgs)
+    tail = list(filter(None, [waiting_line(ident, news)])) + news + called_from_outside(me, msgs) + pace_notes(me, msgs)
     room, kept = NOTICE_MAX - len("\n".join(head + tail)) - 200, []
     for b in reversed(blocks):
         if kept and len(b) + 1 > room:

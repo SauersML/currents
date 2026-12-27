@@ -354,7 +354,7 @@ impl Node {
         let (now, no) = (now_ts(), self.store.late_no(current, &who.name, &key)?);
         let (mut items, mut held) = (Vec::new(), Vec::new());
         for (row, ts, env, ck) in rows {
-            if ts > now { held.push(row) } else if row > no.0 || no.1.contains(&row) { items.push((row, env, ck)) }
+            if ts > now || self.store.waits_here(&env)? { held.push(row) } else if row > no.0 || no.1.contains(&row) { items.push((row, env, ck)) }
         }
         Ok(Owed { items, held })
     }
@@ -475,7 +475,7 @@ impl Node {
                 for (env, ts, _) in posts.iter().filter(|(_, ts, keys)| *ts >= add.ts && !keys.iter().any(|k| self.store.reads_as(k, &key))) {
                     if meant.is_err() || *ts < add.from {
                         if let Some(row) = self.store.row_of(env)? { not.insert(row.id); }
-                    } else if *ts > now { waits = true } // it waits for its own time
+                    } else if *ts > now || self.store.waits_here(env)? { waits = true } // it waits for its own time
                     else if let Some(ck) = self.store.content_key(env)? { items.push(GrantItem { env: env.clone(), ck: currents_core::b64u(&ck) }); }
                 }
                 if !not.is_empty() {
@@ -1378,6 +1378,31 @@ mod tests {
         let last = mac.store.last_id().unwrap();
         look_open(&mac);
         assert_eq!(mac.store.last_id().unwrap(), last, "and once");
+    }
+
+    /// A post that waits for its time is handed to no late member, also where its date has passed and it hasn't gone out yet. Once it
+    /// is out it goes there, too. One that stays here for good goes to nobody, and nobody is said to lack it.
+    #[test]
+    fn a_post_that_waits_is_handed_to_nobody_in_an_open_current() {
+        for stays in [false, true] {
+            let (mut mac, pod, bob, dana, _) = town();
+            mac.opts.fixed_hold_ms = Some(120_000);
+            let held = mac.current_send(&bob, TOWN, json!({ "text": "at noon", "open": true, "delay_s": 300 }), None).unwrap().row;
+            added_with_date(&mac, &pod, &dana, 0);
+            look_open(&mac);
+            assert_eq!(grants(&mac, &held.env_id), 0);
+            mac.store.conn().execute("UPDATE messages SET ts = ? WHERE id = ?", rusqlite::params![now_ts(), held.id]).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            look_open(&mac);
+            assert_eq!(grants(&mac, &held.env_id), 0, "its date alone says nothing");
+            if stays { mac.store.conn().execute("UPDATE held SET why = 'a reason' WHERE env_id = ?", [&held.env_id]).unwrap(); }
+            mac.release_due(currents_core::now_millis() + 301_000);
+            look_open(&mac);
+            assert_eq!(grants(&mac, &held.env_id) == 0, stays);
+            assert!(mac.said_of_late(TOWN, &bob.name).unwrap().is_empty());
+            let own = mac.store.get(held.id, &bob).unwrap().unwrap();
+            assert!(crate::api::messages_json(&mac, &[own], &bob)[0]["not_reached"].is_null());
+        }
     }
 
     /// An add that a guest wrote for somebody at its own computer hands out nothing at all.

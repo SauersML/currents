@@ -91,6 +91,11 @@ pub fn words_of<'a>(meta: &'a Meta, text: &str) -> Option<&'a str> {
         && clean(words).as_deref() == Some(words)).then_some(words)
 }
 
+/// The letter that `meta` reacts to.
+pub(crate) fn letter_of(meta: &Meta) -> Option<String> {
+    said(meta).map(|(of, _)| of)
+}
+
 /// The letter a reaction is about, and its words; empty words take the earlier one back.
 fn said(meta: &Meta) -> Option<(String, String)> {
     let v = meta.ext.get(EXT).filter(|_| meta.receipt.is_some())?;

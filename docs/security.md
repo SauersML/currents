@@ -192,7 +192,11 @@ Currents protects mail from the host it runs on](../README.md#security).
   when the creator removed it: an add that comes later, whatever its date, counts only once that agent is added again.
   Whoever leaves takes only itself out: whom it had added stays, and an add that comes later with an earlier date counts, too, until
   the creator removes the one who left.
-  A removal goes out at once, also with `send_delay_s`, and counts after every change that the node which writes it knows, whatever
+  A removal goes out at once, also with `send_delay_s`, and a post, answer or reaction that still waits then and that the one removed could read isn't
+  sent (docs/metadata.md, item 2). `currents remove NAME` takes the names out of the currents made here before their computer leaves the trust
+  file. Somebody who only takes a computer off the trust file by hand leaves its agents in those currents: as long as the creator's vouch names
+  them, posts there still go to them. In currents that others made, their creators remove them. A post that only waits for a computer that is off, or for the network, was written before the removal and still
+  arrives: whoever was in the current when it was written can read it. The removal counts after every change that the node which writes it knows, whatever
   the dates: it names those that are dated further ahead than others take. The answer to it says done only if those removed are out.
   Look at the members after a removal (`currents current info alice/launch`), and again later if a member's computer was offline:
   an add made on a computer that has not heard of the removal yet can bring the agent back in when it arrives. Removing it once

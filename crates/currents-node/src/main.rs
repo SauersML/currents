@@ -225,6 +225,7 @@ async fn run(path: &Path) -> Result<()> {
     node.sweep_guard_files();
     let net = net::Keeper::start(&cfg, node.clone(), out_rx).await?;
     tokio::spawn(node.clone().run_receipts());
+    tokio::spawn(node.clone().run_held());
     // Key event logs change with time too (a recovery takes effect at its `eff`): re-resolve and do what a witness or
     // home node owes every minute.
     let kel_node = node.clone();

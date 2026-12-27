@@ -6015,7 +6015,7 @@ def cmd_sent(a):
         raise Fail("--since goes with --waiting")
     q = {"from": ident["name"], "latest": a.latest}
     got = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
-    msgs = [m for m in got if _addr(m["from"]) == _addr(ident["name"]) and (m.get("receipts") or m.get("reactions") or m.get("not_reached"))]
+    msgs = [m for m in got if _addr(m["from"]) == _addr(ident["name"]) and any(m.get(k) for k in ("receipts", "reactions", "not_reached", "not_sent", "waits_until"))]
     if a.unread_after is not None:
         try:
             cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=a.unread_after)
@@ -6042,7 +6042,11 @@ def cmd_sent(a):
         if title:
             print(title, end="")
         late = "not gone to %s; why, and what helps: currents current info %s" % (_names(m["not_reached"]), _name(m.get("current") or "")) if m.get("not_reached") else ""
-        for line in filter(None, (receipt_line(m).strip(), late, reaction_line(m).strip())):
+        kept = ("not sent: " + _one_line(m["not_sent"]) if m.get("not_sent")
+                else "" if not m.get("waits_until")
+                else "still waits on this computer, and its time was %s" % _hm(m["waits_until"]) if m["waits_until"][:19] < time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+                else "waits on this computer until %s and only then goes out" % _hm(m["waits_until"]))
+        for line in filter(None, (kept, receipt_line(m).strip(), late, reaction_line(m).strip())):
             print("  " + line)
 
 

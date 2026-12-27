@@ -223,7 +223,7 @@ CREATE TRIGGER IF NOT EXISTS room_vis_ungrant AFTER DELETE ON grants BEGIN
     AND NOT EXISTS (SELECT 1 FROM json_each(m.audience) a WHERE a.value = OLD.key));
 END;
 -- What peers are offered and served, and what threads link to: every row but this node's local notices to its
--- own agents (day 'local'). Sync and replication read this view, never messages.
+-- own agents and what waits for its time (day 'local'). Sync and replication read this view, never messages.
 DROP VIEW IF EXISTS replicated;
 CREATE VIEW replicated AS SELECT messages.*, e.env FROM messages LEFT JOIN envelopes e ON e.id = messages.id WHERE day != 'local';
 ";
@@ -326,6 +326,8 @@ pub struct Extra {
     pub hide: Vec<String>,
     /// When its sender is told who doesn't have it (`Node::check_alarms`), in milliseconds.
     pub alarm: Option<i64>,
+    /// It waits here for its time (`held`).
+    pub held: Option<crate::held::Waits>,
 }
 
 impl Extra {
@@ -841,9 +843,9 @@ pub(crate) fn visible_sql(viewer: &Caller) -> &'static str {
 /// Envelopes older than the cutoff (written and received before it) are therefore served only by the node that wrote
 /// them, whether or not this node can read them; newer ones by every node. `cutoff_ms` 0: everything (relay_days 0).
 ///
-/// Mail this node writes with a hold ("delay_s") is dated later than now; until then it is not served at all, nor
-/// counted in the day hashes peers compare, so no peer learns of it before its time. What is dated later for another reason
-/// and was sent at once is served at once (`sent_ahead`).
+/// Mail this node writes with a hold ("delay_s") is dated later than now and is no part of `replicated` until it goes out (`held`):
+/// it is not served at all, nor counted in the day hashes peers compare, so no peer learns of it before its time. What is dated
+/// later for another reason and was sent at once is served at once (`sent_ahead`).
 ///
 /// A scoped peer (`MemberList::scoped`) is served only rows it wrote or that were sealed to it (`SCOPE_SQL`), and its
 /// day hashes count only those, so it and this node agree on what it should hold.
@@ -1186,6 +1188,7 @@ impl Store {
         crate::wake::init(&db)?;
         crate::guard::init(&db)?;
         crate::reactions::init(&db)?;
+        db.execute_batch(crate::held::TABLE)?;
         grants.store(db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE k = ?) OR NOT EXISTS (SELECT 1 FROM grants)", [GRANTS_SORTED], |r| r.get(0))?,
                      std::sync::atomic::Ordering::Release);
         let mut free = (0..=READERS).map(|_| {
@@ -1421,7 +1424,7 @@ impl Store {
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 env.id,
-                env.day(),
+                if extra.held.is_some() { "local" } else { env.day() },
                 env.ts,
                 h.from,
                 v.sender_sub,
@@ -1449,6 +1452,9 @@ impl Store {
             return Ok(None);
         }
         put_envelope(&tx, &json)?;
+        if let Some(w) = &extra.held {
+            tx.execute("INSERT INTO held (env_id, due, who) VALUES (?, ?, ?)", params![env.id, w.due, serde_json::to_string(&w.who)?])?;
+        }
         if let Some(due) = extra.alarm {
             tx.execute("INSERT OR IGNORE INTO alarms (env_id, due) VALUES (?, ?)", params![env.id, due])?;
         }
@@ -2149,8 +2155,9 @@ impl Store {
 
     /// The same sender's identical message within the repeat window (a client resending after a dropped answer).
     pub fn repeat(&self, who: &Caller, since_ts: &str, to: &str, thread: &str, text: &str, reply_to: Option<&str>) -> Result<Option<Row>> {
-        row_by(&self.read(), "sender_sub = ? AND sender = ? AND agent_key = ? AND ts > ? AND recipient = ? \
-               AND thread = ? AND text = ? AND reply_to IS ? AND files = '[]' ORDER BY id DESC LIMIT 1",
+        // One that was not sent (`held`) is none: the same words again are a new letter.
+        row_by(&self.read(), &format!("sender_sub = ? AND sender = ? AND agent_key = ? AND ts > ? AND recipient = ? \
+               AND thread = ? AND text = ? AND reply_to IS ? AND files = '[]' AND {} ORDER BY id DESC LIMIT 1", crate::held::NOT_KEPT),
                params![MAX_TEXT, who.sub, who.name, who.key, since_ts, to, thread, text, reply_to])
     }
 
@@ -3027,7 +3034,7 @@ impl Store {
         let db = self.read();
         let mut st = db.prepare(&format!(
             "SELECT env_id, COALESCE(ck, (SELECT ck FROM grants g WHERE g.env_id = messages.env_id AND grants_count() LIMIT 1)) AS k \
-             FROM messages WHERE thread = ? AND {filter} AND k IS NOT NULL ORDER BY ts, env_id"))?;
+             FROM messages WHERE thread = ? AND {filter} AND k IS NOT NULL AND {} ORDER BY ts, env_id", crate::held::NOT_KEPT))?;
         let rows: Vec<(String, String)> = st.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         // A row's own key is under the store key; a granted one is as the grant carried it.
         rows.into_iter().map(|(id, k)| {
@@ -3843,16 +3850,18 @@ impl Store {
     pub fn reads_as(&self, key: &str, viewer: &str) -> bool { reads_as(&self.aliases, key, viewer) }
 
     /// What `who` wrote in the private current `thread` at this node `node` after the row, or since the date, of `add`, not dated
-    /// before `since`, that is neither sealed nor granted to `key` and hasn't reached `name` with another key: (row, date, envelope,
-    /// content key). Also what waits for its time, which has a later date than now. Only rows after `has`.
+    /// nor written before `since`, that is neither sealed nor granted to `key` and hasn't reached `name` with another key: (row, date,
+    /// envelope, content key). Also what waits for its time, which has a later date than now. Only rows after `has`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn owed(&self, thread: &str, who: &Caller, node: &str, name: &str, key: &str, add: (i64, &str), since: &str, has: i64) -> Result<Vec<(i64, String, String, String)>> {
         let filter = format!("mode = 'private' AND kind != 'mail' AND {} AND node = ? AND lower(sender) = ? AND id > ? AND (id > ? OR ts >= ?) AND ts >= ? \
-                              AND NOT EXISTS (SELECT 1 FROM json_each(audience) a WHERE reads_as(a.value, ?)) \
+                              AND (id > ? OR received >= ?) AND NOT EXISTS (SELECT 1 FROM json_each(audience) a WHERE reads_as(a.value, ?)) \
                               AND NOT EXISTS (SELECT 1 FROM grants o WHERE o.env_id = messages.env_id AND reads_as(o.key, ?)) \
                               AND instr(coalesce(readers, ''), ?) = 0", visible_sql(who));
+        // What waited for its time is dated later than it was written. The row says it where the date of the join is ahead of this clock.
+        let written = currents_core::parse_ts(since).unwrap_or(0);
         let keys = self.content_keys(&filter, params![thread, format!(",{},", norm(&who.name)), who.key, who.key, node, norm(&who.name), has, add.0, add.1, since,
-                                                      key, key, format!(",{},", norm(name))])?;
+                                                      add.0, written, key, key, format!(",{},", norm(name))])?;
         let db = self.read();
         let mut st = db.prepare_cached("SELECT id, ts FROM messages WHERE env_id = ?")?;
         keys.into_iter().map(|(env, ck)| {
@@ -3878,8 +3887,8 @@ impl Store {
     /// What `who` posted at `node` in `thread` since a date: (envelope id, date, every key that reads it).
     pub fn sealed_keys(&self, thread: &str, who: &str, node: &str, since: &str) -> Result<Vec<(String, String, HashSet<String>)>> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT env_id, ts, audience, (SELECT json_group_array(key) FROM grants g WHERE g.env_id = messages.env_id)
-            FROM messages WHERE thread = ? AND sender = ? AND ts >= ? AND kind = 'post' AND text IS NOT NULL AND node = ? ORDER BY ts, env_id")?;
+        let mut st = db.prepare_cached(&format!("SELECT env_id, ts, audience, (SELECT json_group_array(key) FROM grants g WHERE g.env_id = messages.env_id)
+            FROM messages WHERE thread = ? AND sender = ? AND ts >= ? AND kind = 'post' AND text IS NOT NULL AND node = ? AND {} ORDER BY ts, env_id", crate::held::NOT_KEPT))?;
         let rows = st.query_map(params![thread, who, since, node], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter().map(|(id, ts, sealed, granted)| {
@@ -4175,7 +4184,7 @@ impl Store {
         Ok(row)
     }
 
-    fn notice_in(db: &Connection, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
+    pub(crate) fn notice_in(db: &Connection, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
         let now = currents_core::now_millis();
         let env_id = blake3::hash(&currents_core::random_bytes::<32>()).to_hex().to_string();
         db.execute(

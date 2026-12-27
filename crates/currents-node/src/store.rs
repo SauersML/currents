@@ -582,6 +582,7 @@ thread_local! {
 pub(crate) struct Writer<'a> {
     db: std::sync::MutexGuard<'a, Connection>,
     changed: &'a std::sync::atomic::AtomicU64,
+    newest: &'a std::sync::atomic::AtomicI64,
     before: u64,
     /// It writes a note, which changes nothing that is kept.
     note: bool,
@@ -604,9 +605,16 @@ impl Drop for Writer<'_> {
     fn drop(&mut self) {
         if !self.note && self.db.total_changes() != self.before {
             self.changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // After it: whoever sees the new row's id here is given nothing that was kept before it.
+            if let Ok(id) = newest(&self.db) { self.newest.store(id, std::sync::atomic::Ordering::SeqCst); }
         }
         WRITING.with(|w| w.set(false));
     }
+}
+
+/// The last row's id.
+fn newest(db: &Connection) -> Result<i64> {
+    Ok(db.prepare_cached("SELECT COALESCE(MAX(id), 0) FROM messages")?.query_row([], |r| r.get(0))?)
 }
 
 /// What was worked out from the store, for as long as nothing in it changes (`Store::now`): asked again meanwhile, it is
@@ -663,6 +671,8 @@ pub struct Store {
     /// How often `conn` was given back after a change: what was worked out from the store before is no longer known to hold.
     /// Notes (`note`) don't count, but for those of what was read (`reads`).
     changed: std::sync::atomic::AtomicU64,
+    /// The last row's id at the end of the last write (`last_done`).
+    newest: std::sync::atomic::AtomicI64,
     reads: std::sync::atomic::AtomicU64,
     /// `event_steps` by current, `current_rows` by viewer, and `receipt_nodes_first`.
     kept_steps: Mutex<Kept<std::sync::Arc<Vec<Step>>>>,
@@ -1202,7 +1212,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), changed: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), changed: Default::default(), newest: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
                                 kept_firsts: Default::default(), marks: Default::default(), marks_changed: Default::default(), undropped: Default::default(), key_records: Default::default(), kems_dropped: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock,
                                 #[cfg(test)] counts: Box::leak(Box::default()) };
         #[cfg(test)]
@@ -1211,6 +1221,7 @@ impl Store {
             for db in readers.free.iter().chain([&*store.db.get_mut().unwrap(), &*store.trust.get_mut().unwrap()]) { store.counts.watch(db); }
         }
         crate::words::watch(store.db.get_mut().unwrap(), &store.marks_changed)?;
+        *store.newest.get_mut() = newest(store.db.get_mut().unwrap())?;
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         Ok(store)
@@ -1259,7 +1270,7 @@ impl Store {
         let db = self.db.lock().unwrap();
         let before = db.total_changes();
         WRITING.with(|w| w.set(true));
-        let db = Writer { db, changed: &self.changed, before, note: false };
+        let db = Writer { db, changed: &self.changed, newest: &self.newest, before, note: false };
         let size = || std::fs::metadata(&self.wal).map_or(0, |m| m.len());
         let full = size();
         if full >= WAL_MAX {
@@ -1460,8 +1471,15 @@ impl Store {
     }
 
     pub fn last_id(&self) -> Result<i64> {
-        let db = self.read();
-        Ok(db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?)
+        newest(&self.read())
+    }
+
+    /// The last row's id as a mark for what is kept: a row counts from the end of its write on, when nothing kept from before it is
+    /// given out any more. `last_id` shows it as soon as it is committed, a moment earlier. A thread in the middle of its own
+    /// write is given what the store says now.
+    pub(crate) fn last_done(&self) -> Result<i64> {
+        if WRITING.with(|w| w.get()) { return self.last_id(); }
+        Ok(self.newest.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     #[cfg(test)]

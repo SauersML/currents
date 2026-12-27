@@ -780,7 +780,7 @@ impl Node {
     /// its own agents', those of the agents it may know or write to, and of everybody in a current with one of its agents: another
     /// guest's once it has taken part there, or somebody of ours has brought it in.
     pub(crate) fn keys_for(&self, peer: &PublicKey, guest: &Scope) -> Result<HashSet<PublicKey>> {
-        let at = (*self.trust.borrow(), self.store.last_id()?);
+        let at = (*self.trust.borrow(), self.store.last_done()?);
         if let Some((_, keys)) = self.guests.lock().unwrap().keys.get(peer).filter(|(then, _)| *then == at) {
             return Ok(keys.clone());
         }
@@ -1020,6 +1020,52 @@ mod tests {
             let taken = give(&self.pod, &self.mac, &p);
             (p, taken)
         }
+    }
+
+    /// COUNT more guests of h.bob, each with a computer of its own: their computers and names.
+    fn more_guests(n: &Net, count: usize) -> Vec<(PublicKey, String)> {
+        let network = n.mac.members.read().unwrap().network.clone();
+        let bound = Some(network).filter(|n| !n.is_empty());
+        (0..count).map(|i| {
+            let (node, agent, name) = (Seed::generate(), Seed::generate(), format!("g{i}"));
+            {
+                let mut list = n.mac.members.write().unwrap();
+                list.nodes.push(currents_core::NodeEntry { name: name.clone(), key: fmt_key(&node.public()), addrs: vec![], names: vec![name.clone()] });
+                list.scoped.push(currents_core::ScopedNode { key: fmt_key(&node.public()), share: vec!["h.bob".into()] });
+            }
+            n.mac.take_cert(&currents_core::cert::Cert::issue(&node, None, &name, &agent.public(), &currents_core::now_ts())).unwrap();
+            for s in [&node, &agent] { n.mac.store.put_identity_kem(&currents_core::kem::IdentityKem::issue(s, false, bound.as_deref()), false).unwrap(); }
+            (node.public(), name)
+        }).collect()
+    }
+
+    fn keys_of(n: &Net, peer: &PublicKey) -> HashSet<PublicKey> {
+        let scope = n.mac.members.read().unwrap().scope(peer).unwrap();
+        n.mac.keys_for(peer, &scope).unwrap()
+    }
+
+    /// A question that falls between the commit of a row and the end of its write is answered from before it, and only that one.
+    #[test]
+    fn keys_asked_for_in_the_middle_of_a_write_are_not_kept() {
+        let n = net();
+        let guests = more_guests(&n, 2);
+        n.mac.new_current(&n.moss, "den", &["g0".into(), "g1".into(), "h.heron".into()], "", false).unwrap();
+        let heron = parse_key(&n.heron.key).unwrap();
+        let has = |i: usize| keys_of(&n, &guests[i].0).contains(&heron);
+        assert!(has(0) && has(1));
+        let last = n.mac.store.last_id().unwrap();
+        n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/den", "members": ["h.heron"] })).unwrap();
+        // The same rows again, with a question before the write is over.
+        n.mac.store.conn().execute_batch(&format!("CREATE TABLE again AS SELECT * FROM messages WHERE id > {last}; DELETE FROM messages WHERE id > {last};")).unwrap();
+        assert!(has(0) && has(1), "as before the removal");
+        assert!(n.mac.current_state("h.bob/den").unwrap().unwrap().is_member("h.heron"), "and its state is kept");
+        let db = n.mac.store.conn();
+        db.execute_batch("INSERT INTO messages SELECT * FROM again").unwrap();
+        let during = std::thread::scope(|s| s.spawn(|| has(0)).join().unwrap());
+        drop(db);
+        assert!(!n.mac.current_state("h.bob/den").unwrap().unwrap().is_member("h.heron"));
+        let after = (has(0), has(1));
+        assert_eq!(after, (false, false), "during the write {during}; who asked then, and who didn't");
     }
 
     #[test]

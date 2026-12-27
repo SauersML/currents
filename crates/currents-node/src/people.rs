@@ -671,29 +671,43 @@ fn by_current(node: &Node, id: &str) -> Result<Option<Vec<Place>>> {
 
 /// Brings the lists this node keeps in line with who is in the current and what the trust file says.
 fn follow(node: &Node) -> Result<()> {
-    let list = node.members.read().unwrap().clone();
     let ours: Vec<Group> = groups(&node.store.read())?.into_iter().filter(|c| c.ours(node)).collect();
-    for c in ours {
+    // Who is no longer in the list C, and who is new.
+    let compare = |c: &Group| -> Result<Option<(Vec<Place>, Vec<Place>)>> {
+        let list = node.members.read().unwrap().clone();
+        #[cfg(test)]
+        tests::meanwhile(node, "follow");
         let have: Vec<Place> = {
             let db = node.store.read();
             let mut st = db.prepare("SELECT name, node FROM people_members WHERE grp = ?")?;
             let rows = st.query_map([&c.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             rows
         };
-        let want = if c.only {
+        let want: Vec<Place> = if c.only {
             have.iter().filter(|(n, k)| node_of(node, &list, n).as_ref() == Some(k)).cloned().collect()
         } else {
-            match by_current(node, &c.id)? { Some(w) => w, None => continue }
+            match by_current(node, &c.id)? { Some(w) => w, None => return Ok(None) }
         };
-        let lost: Vec<Place> = have.iter().filter(|h| !want.contains(h)).cloned().collect();
-        let new: Vec<&Place> = want.iter().filter(|w| !have.contains(w)).collect();
+        let lost = have.iter().filter(|h| !want.contains(h)).cloned().collect();
+        Ok(Some((lost, want.into_iter().filter(|w| !have.contains(w)).collect())))
+    };
+    for c in ours {
+        let Some((mut lost, mut new)) = compare(&c)? else { continue };
+        // Whoever joins just now is in the list before it is trusted here. So nobody is taken out before it was looked at
+        // again while nobody can join.
+        let still = (!lost.is_empty()).then(crate::invite::trust_stands_still);
+        if still.is_some() {
+            let Some(again) = compare(&c)? else { continue };
+            (lost, new) = again;
+        }
         if !(lost.is_empty() && new.is_empty()) {
             let mut db = node.store.conn();
             let tx = db.transaction()?;
             if !lost.is_empty() { exclude(node, &tx, &c.id, &lost)?; }
-            for (name, key) in new { admit(node, &tx, &c.id, name, key)?; }
+            for (name, key) in &new { admit(node, &tx, &c.id, name, key)?; }
             tx.commit()?;
         }
+        drop(still);
         consequences(node, &c.id);
     }
     Ok(())
@@ -1928,7 +1942,7 @@ fn due(node: &Node, every: Duration) -> Result<Vec<Work>> {
         (groups(&db)?, waiting)
     };
     #[cfg(test)]
-    tests::meanwhile(node);
+    tests::meanwhile(node, "due");
     // After the lists: whoever joins just now trusts the computer first, and then gets its list.
     let list = node.members.read().unwrap().clone();
     let mut work = Vec::new();
@@ -2679,11 +2693,11 @@ mod tests {
     }
 
     type Once = Box<dyn FnOnce(&Node) + Send>;
-    /// What happens on a node, by key, while `due` reads what is there.
+    /// What happens on a node, by place and key, while `due` or `follow` reads what is there.
     static MEANWHILE: std::sync::Mutex<BTreeMap<String, Once>> = std::sync::Mutex::new(BTreeMap::new());
 
-    pub(super) fn meanwhile(node: &Node) {
-        let f = MEANWHILE.lock().unwrap().remove(&me(node));
+    pub(super) fn meanwhile(node: &Node, place: &str) {
+        let f = MEANWHILE.lock().unwrap().remove(&format!("{place} {}", me(node)));
         if let Some(f) = f { f(node); }
     }
 
@@ -3751,7 +3765,7 @@ mod tests {
             Ok(joined(&k, db, "moss/tidepool", &["snail".into()], &key)?)
         }).unwrap();
         let (people, home) = (for_newcomer(&k, "moss/tidepool", &key).unwrap(), own_entry(&k).unwrap());
-        MEANWHILE.lock().unwrap().insert(key, Box::new(move |s| {
+        MEANWHILE.lock().unwrap().insert(format!("due {key}"), Box::new(move |s| {
             edit_trust(s, |list, _, _| { list.nodes.push(home.clone()); Ok(()) }).unwrap();
             from_inviter(s, &home.key, "moss/tidepool", &people);
         }));
@@ -3761,6 +3775,30 @@ mod tests {
         heard(&s, &k.me(), &versions_for(&k, &s.me()).unwrap());
         assert!(there, "the list that came with the invite is gone, and fetched again: {}", asks_the_keeper(&s, &id));
         assert_eq!(names_seen(&s, "snail"), ["biscuit", "pickle"]);
+    }
+
+    /// Somebody joins just while the inviting node compares its lists with its trust file.
+    #[test]
+    fn whoever_joins_stays_in_the_list_whatever_the_moment() {
+        let (k, _, _, g) = tidepool();
+        let (id, key) = (tide(&k), fmt_key(&Seed::generate().public()));
+        let members = |k: &Node| k.store.read().query_row("SELECT COUNT(*) FROM people_members WHERE grp = ? AND node = ?", [&id, &key], |r| r.get::<_, i64>(0)).unwrap();
+        let join = |k: &Node, key: &str| edit_trust(k, |list, _, db| {
+            list.nodes.push(NodeEntry { name: "snail".into(), key: key.into(), addrs: vec![], names: vec!["snail".into()] });
+            list.scoped.push(ScopedNode { key: key.into(), share: vec!["moss".into()] });
+            Ok(joined(k, db, "moss/tidepool", &["snail".into()], key)?)
+        }).unwrap();
+        let who = key.clone();
+        MEANWHILE.lock().unwrap().insert(format!("follow {}", me(&k)), Box::new(move |k| { join(k, &who); }));
+        follow(&k).unwrap();
+        assert!(k.members.read().unwrap().nodes.iter().any(|n| n.key == key), "it joined");
+        assert_eq!(members(&k), 1, "and was taken out of the list by the same look");
+        assert!(for_newcomer(&k, "moss/tidepool", &key).is_some_and(|v| v["put_out"] != true));
+        // Whoever is taken off the trust file is taken out of the list, as before.
+        edit_trust(&k, |list, _, _| { list.nodes.retain(|n| n.key != key); list.scoped.retain(|n| n.key != key); Ok(()) }).unwrap();
+        follow(&k).unwrap();
+        assert_eq!(members(&k), 0);
+        fetch(&k, &g);
     }
 
     /// Off the trust file and on it again, by the owner's hand: nobody was put out, so the same list is fetched again.

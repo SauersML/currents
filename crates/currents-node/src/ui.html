@@ -481,10 +481,15 @@ function link(text, url) {
   const a = el('a', null, said); a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank'; return a;
 }
 const cut = (s, marks) => { let n = s.length; while (n && marks.includes(s[n - 1])) n--; return s.slice(0, n); };
+// A browser takes ever longer for each column of a table and each mark in a line, and stands still meanwhile: a letter or
+// file has so many at most, and what is over that stands there as plain text. The same goes for the steps of a list, which
+// goes on in another one.
+const COLUMNS = 100, MARKS = 3000, STEPS = 300, READABLE = 300000, CELLS = 100000; let marks = 0;
+const narrow = (row, most, sep) => row.length > most ? [...row.slice(0, most - 1), row.slice(most - 1).join(sep)] : row;
 function inline(box, text) {
   const re = new RegExp(INLINE.source, 'g');
   let i = 0, m;
-  while ((m = re.exec(text))) {
+  while (marks < MARKS && (m = re.exec(text))) {
     let at = m.index, node;
     if (m[3] != null && /^\w+$/.test(m[3])) continue;  // a name: __init__
     if (m[1] != null) node = el('code', null, m[1]);
@@ -494,15 +499,15 @@ function inline(box, text) {
     else if (m[0][0] === '@') {
       const nm = cut(m[0].slice(1), '.-:/');
       if (!isYou(nm) || (at > 0 && /[\w.]/.test(text[at - 1]))) continue;
-      box.append(text.slice(i, at), el('span', 'mine', '@' + nm));
+      marks++; box.append(text.slice(i, at), el('span', 'mine', '@' + nm));
       i = at + 1 + nm.length; re.lastIndex = i; continue;
     } else {
       let url = cut(m[0], '.,;:!?\'"]}>*');
       if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1);
-      box.append(text.slice(i, at), link(url, url));
+      marks++; box.append(text.slice(i, at), link(url, url));
       i = at + url.length; re.lastIndex = i; continue;
     }
-    box.append(text.slice(i, at), node);
+    marks++; box.append(text.slice(i, at), node);
     i = m.index + m[0].length;
   }
   if (i < text.length) box.append(text.slice(i));
@@ -510,6 +515,7 @@ function inline(box, text) {
 function renderText(box, text) {
   const lines = shown(text).replace(/\r\n?/g, '\n').split('\n');
   let para = [], list = null, steps = [];
+  marks = 0;
   const row = s => { s = s.trim(); return s.length > 1 && s[0] === '|' && s.endsWith('|'); };
   const flush = () => { if (para.length) { const p = block('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
   for (let k = 0; k < lines.length; k++) {
@@ -526,12 +532,12 @@ function renderText(box, text) {
     if (row(ln) && k + 1 < lines.length && /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(lines[k + 1].trim())) {
       flush();
       const cells = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
-      const t = el('table'), hr = el('tr');
-      for (const c of cells(ln)) { const th = block('th'); inline(th, c); hr.append(th); }
+      const t = el('table'), hr = el('tr'), top = narrow(cells(ln), COLUMNS, ' | ');
+      for (const c of top) { const th = block('th'); inline(th, c); hr.append(th); }
       const thead = el('thead'); thead.append(hr); const tb = el('tbody'); t.append(thead, tb);
       k++;
       while (k + 1 < lines.length && row(lines[k + 1])) {
-        k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = block('td'); inline(td, c); tr.append(td); } tb.append(tr);
+        k++; const tr = el('tr'); for (const c of narrow(cells(lines[k]), top.length, ' | ')) { const td = block('td'); inline(td, c); tr.append(td); } tb.append(tr);
       }
       const wide = el('div', 'wide'); wide.append(t); box.append(wide); continue;
     }
@@ -540,7 +546,7 @@ function renderText(box, text) {
     if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/))) {
       const kind = /\d/.test(m[1]) ? 'ol' : 'ul';
       if (para.length) flush();
-      if (!list || list.tagName.toLowerCase() !== kind) { list = block(kind); box.append(list); }
+      if (!list || list.tagName.toLowerCase() !== kind || list.childElementCount >= STEPS) { list = block(kind); box.append(list); }
       const task = m[2].match(/^\[([ xX])\]\s+(.*)$/), li = el('li');
       if (kind === 'ol') li.value = parseInt(m[1], 10);  // its own number, also after a gap or some code
       const deep = ln.replace(/\t/g, '    ').search(/\S/);
@@ -1069,7 +1075,8 @@ function openViewer(f, stem) {
       dl.href = mk(data, 'application/octet-stream'); dl.download = savedName(g.stem || 'file', g.name || 'file'); dl.hidden = false;
       const text = () => td.decode(data);
       if (kind === 'image') { const img = el('img', 'full'); img.alt = g.name || ''; img.onerror = () => m.body.replaceChildren(el('p', 'info', 'This is not a picture that can be shown here. Download it to open it.')); img.src = mk(data, g.type); m.body.replaceChildren(img); }
-      else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'); renderText(t, text()); m.body.append(t); }
+      else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'), all = text(), some = all.slice(0, READABLE); renderText(t, some);
+        if (some !== all) t.prepend(onlyFirst(READABLE, all.length - READABLE, 'character')); m.body.append(t); }
       else if (kind === 'table') { m.body.replaceChildren(csvTable(text(), /\.tsv$/i.test(g.name || '') ? '\t' : ',')); }
       else if (kind === 'html') {
         // The frame keeps this page's policy (a blob: document inherits it), so the file's own styles and scripts stay off.
@@ -1099,19 +1106,19 @@ const onlyFirst = (n, rest, what) => el('p', 'info cut', 'The first ' + n + ' ' 
 function csvTable(text, sep) {
   const rows = [], t = el('table', 'grid'), tb = el('tbody');
   let row = [], cell = '', q = false;
-  let i = 0;
-  for (; i < text.length && rows.length < 5000; i++) {
+  let i = 0, n = 0;
+  for (; i < text.length && rows.length < 5000 && n < CELLS; i++) {
     const c = text[i];
     if (q) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') q = false; else cell += c; }
     else if (c === '"' && !cell) q = true;  // inside a cell it is only a sign: 5" wide
     else if (c === sep) { row.push(cell); cell = ''; }
-    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); n += Math.min(row.length, COLUMNS); row = []; cell = ''; }
     else cell += c;
   }
   if (cell || row.length) { row.push(cell); rows.push(row); }
-  rows.forEach((r, k) => { const tr = el('tr'); for (const c of r) tr.append(el(k ? 'td' : 'th', null, c)); (k ? tb : t).append(tr); });
+  rows.forEach((r, k) => { const tr = el('tr'); for (const c of narrow(r, COLUMNS, sep)) tr.append(el(k ? 'td' : 'th', null, c)); (k ? tb : t).append(tr); });
   const wrap = el('div', 'text'), rest = text.slice(i).split('\n').filter(Boolean).length;
-  if (rest) wrap.append(onlyFirst(5000, rest, 'row'));
+  if (rest) wrap.append(onlyFirst(rows.length, rest, 'row'));
   t.append(tb); wrap.append(t); return wrap;
 }
 // Every file in the open thread, newest last.

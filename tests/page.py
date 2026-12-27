@@ -712,8 +712,43 @@ def a_no_is_heard(d):
     check("one the node was too busy for is tried again", d.until("marks >= 3", 15), d.js("marks"))
 
 
+def not_held_up(d):
+    """No letter and no file makes the browser stand still while it lays it out: each of 100,000 characters, beside an ordinary one."""
+    d.letter("heron", d.new("long"), "a place to try")
+    d.open()
+    d.thread(d.new("long"), "a place")
+    d.js("window.took = (s, how) => { const t = performance.now(), box = how(s); box.classList.add('text'); V.msgs.append(box); box.getBoundingClientRect(); V.scroll.scrollHeight; "
+         "const ms = performance.now() - t; box.remove(); return ms; }; window.asLetter = s => { const x = el('div'); renderText(x, s); return x; }; window.asTable = s => csvTable(s, ','); 1")
+    best = lambda text, how="asLetter": min(d.js("took(%s, %s)" % (text, how)) for _ in range(2))  # noqa: E731
+    ordinary = best("'The beans are up, all of them. '.repeat(3200)")
+    # A quarter of the length first: what is slow as it was once would hold up the test, too.
+    for what, text, how in (("a row of bars", "'| a |\\n|---|\\n' + '|'.repeat(N)", "asLetter"), ("a table's head of bars", "'|'.repeat(N / 2) + '\\n|--|\\n'", "asLetter"),
+                            ("code marks", "'`a` '.repeat(N / 4)", "asLetter"), ("numbered steps", "'1. a\\n'.repeat(N / 5)", "asLetter"), ("a table file's row", "','.repeat(N)", "asTable")):
+        some = best(text.replace("N", "25000"), how)
+        all_ = best(text.replace("N", "100000"), how) if some < 20 * ordinary + 500 else None
+        check("%s of 100,000 characters does not hold the page up" % what, all_ is not None and all_ < 20 * ordinary + 500,
+              "%s ms, a quarter of it %d ms, an ordinary letter %d ms" % (all_ and round(all_), some, ordinary))
+    got = d.js("(() => { const x = asLetter('| a | b |\\n|---|---|\\n| 1 | 2 | 3 | 4 |\\n\\n' + Array.from({ length: 700 }, (_, i) => (i + 1) + '. step').join('\\n')); "
+               "return [[...x.querySelectorAll('td')].map(c => c.textContent), [...x.querySelectorAll('li')].every((l, i) => l.value === i + 1), x.querySelectorAll('li').length]; })()")
+    check("what is over a table's width stays readable, and the steps count on", got == [["1", "2 | 3 | 4"], True, 700], got)
+    got = d.js("asLetter('`a` '.repeat(4000)).textContent.match(/a/g).length")
+    check("and no mark is lost", got == 4000, got)
+    got = d.js("(() => { const x = asTable((','.repeat(99) + '\\n').repeat(1500)); return [x.querySelectorAll('tr').length, x.querySelector('.cut').textContent]; })()")
+    check("of a very large table file it shows the first rows, and says so", got[0] == 1000 and got[1].startswith("The first 1000 rows. 500 more rows are"), got)
+    big = os.path.join(d.work, "big.md")
+    with open(big, "w", encoding="utf-8") as f:
+        f.write("# Beds\n\n" + "beans\n\n" * 100000)
+    d.cl("heron", "send", "--to", "moss", "--thread", d.new("long"), "a long file", "--file", big)
+    card = "[...document.querySelectorAll('#main .fcard')].find(c => c.innerText.includes('big.md'))"
+    d.until("!!" + card)
+    d.click(card)
+    d.until("!!document.querySelector('.reader h3')")
+    got = d.js("[(document.querySelector('.reader .cut') || {}).textContent || '', document.querySelectorAll('.reader p').length]")
+    check("of a very long markdown file, too", got[0].startswith("The first 300000 characters.") and got[1] < 50000, got)
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, a_no_is_heard]
+              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, a_no_is_heard, not_held_up]
 
 
 def no_mail_yet(chrome, cl, at):

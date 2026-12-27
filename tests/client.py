@@ -2295,6 +2295,7 @@ def trust_file_held():
     cases = [("prefix_free", 2, lambda im: im.prefix_free("moss.")), ("cover_name", 2, lambda im: im.cover_name("moss.tests", {"main": "moss"})),
              ("never_joined", 1, lambda im: im.never_joined(im.default_config())), ("default_name", 1, lambda im: im.default_name()),
              ("left_alone", 1, lambda im: im.left_alone(im.default_config())), ("network_at", 1, lambda im: im.network_at(im.default_config())),
+             ("placeholder", 1, lambda im: im.placeholder(["WHO"], None)),
              ("allow", 2, lambda im: im.cmd_allow(a(prefix="fern."))), ("allow --to", 2, lambda im: im.cmd_allow(a(prefix="fern", to=["moss"]))),
              ("remove", 2, lambda im: im.cmd_remove(a(name="fern"))), ("forget", 2, lambda im: im.cmd_forget(a(node="moss"))),
              ("change_trust", 2, lambda im: im.change_trust(os.path.join(im.DIR, "node", "members.json"), lambda trust, me: me["names"].append("moss.")))]

@@ -3792,8 +3792,10 @@ def placeholder(names, config):
     if not copied:
         return None
     try:
-        with open(node_config(config)[3], encoding="utf-8") as f:
-            there = {_addr(n).split(".")[0] for node in json.load(f)["nodes"] for n in node.get("names") or []}
+        nodes = json.loads(read_held(node_config(config)[3]))["nodes"]
+        there = {_addr(n).split(".")[0] for node in nodes for n in node.get("names") or []}
+    except Busy:
+        raise
     except (Fail, OSError, ValueError, LookupError, TypeError, AttributeError):
         there = ()
     return next((n for n in copied if _addr(n).split(".")[0] not in there), None)

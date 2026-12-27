@@ -456,7 +456,7 @@ def main():
         check("a runs again", cl("a", "restart")[0] == 0)
         rc, out = cl("a", "accept", reply[0])
         check("moss takes the reply line", rc == 0, out)
-        got, t = wait_for(lambda: "moss" in cl("d", "who")[1], timeout=90, every=2)
+        got, t = wait_for(lambda: re.search(r"(?m)^moss ", cl("d", "who")[1]), timeout=90, every=2)
         check("d has the key of moss", got, "%.1fs" % t)
         stop("a")
         check("d has joined, also while a is off", look("d")[0]["joined"]["state"] == "good")

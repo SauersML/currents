@@ -327,8 +327,8 @@ pub struct Node {
     kem_missing: Mutex<HashMap<PublicKey, i64>>,
     /// When this node last logged sealing v1 for want of a key's ML-KEM key (at most hourly per key).
     kem_warned: Mutex<HashMap<PublicKey, i64>>,
-    /// `current_state` by current, and the trust file it goes by.
-    pub(crate) states: Mutex<crate::store::Kept<Option<currents_core::current::State>>>,
+    /// `state_and_adds` by current, and the trust file it goes by.
+    pub(crate) states: Mutex<crate::store::Kept<Option<(currents_core::current::State, Arc<currents_core::current::FoldAdds>)>>>,
     pub(crate) states_by: Mutex<MemberList>,
     /// `place` by agent and current.
     pub(crate) places: Mutex<crate::store::Kept<crate::wake::Place>>,

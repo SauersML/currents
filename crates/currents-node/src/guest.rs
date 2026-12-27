@@ -476,26 +476,31 @@ impl Node {
 
     /// What this node knows of a current: guests brought in none of our agents that they may not bring in.
     pub fn current_state(&self, id: &str) -> Result<Option<current::State>> {
+        Ok(self.state_and_adds(id)?.map(|(state, _)| state))
+    }
+
+    /// The same with the adds that made it so, of the same fold: whoever goes by who added somebody goes by the members, too.
+    pub(crate) fn state_and_adds(&self, id: &str) -> Result<Option<(current::State, Arc<current::FoldAdds>)>> {
         let at = self.states_at();
-        crate::store::Kept::get(&self.states, crate::store::KEPT, at, id, || Ok(self.fold_current(id, false, &[])?.map(|(state, ..)| state)))
+        crate::store::Kept::get(&self.states, crate::store::KEPT, at, id, || Ok(self.fold_current(id, false, &[])?.map(|(state, adds, ..)| (state, Arc::new(adds)))))
     }
 
     /// The same, and as it was at each of the times `then`.
     pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<Arc<current::State>>)>> {
-        Ok(self.fold_current(id, false, then)?.map(|(state, _, then)| (state, then)))
+        Ok(self.fold_current(id, false, then)?.map(|(state, _, _, then)| (state, then)))
     }
 
     /// `current_state` as it counts for a guest's post, and whether a guest made the current. In such a one it is without
     /// the agents here that only another guest added.
     fn state_for_guests(&self, id: &str) -> Result<Option<(current::State, bool)>> {
-        Ok(self.fold_current(id, true, &[])?.map(|(state, by_guest, _)| (state, by_guest)))
+        Ok(self.fold_current(id, true, &[])?.map(|(state, _, by_guest, _)| (state, by_guest)))
     }
 
     #[allow(clippy::type_complexity)]
-    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, bool, Vec<Arc<current::State>>)>> {
+    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, current::FoldAdds, bool, Vec<Arc<current::State>>)>> {
         if current::dm_pair(id).is_some() {
             let state = current::fold(id, &mut []);
-            return Ok(Some((state.clone(), false, vec![Arc::new(state); then.len()])));
+            return Ok(Some((state.clone(), Default::default(), false, vec![Arc::new(state); then.len()])));
         }
         let list = self.members.read().unwrap().clone();
         let (rows, later) = self.counted_events(id, &list)?;
@@ -593,8 +598,12 @@ impl Node {
         // Its adds from before there was this rule count as they did.
         let asked = self.store.event_marks(id, &[FROM_MEMBER])?;
         let inside = |e: &str| guests.contains_key(e) && asked.contains_key(&(e.to_string(), String::new()));
-        let mut state = current::fold_with(id, &mut events, None, &found, &inside);
-        for name in &later { state.members.remove(name); }
+        let (mut state, mut adds) = current::fold_adds(id, &mut events, None, &found, &inside);
+        for name in &later {
+            state.members.remove(name);
+            adds.effective.remove(name);
+            adds.stay.remove(name);
+        }
         // Between two events it is the same.
         let mut folded: HashMap<usize, Arc<current::State>> = HashMap::new();
         let then = then.iter().map(|t| folded.entry(events.iter().filter(|e| e.ts <= *t).count()).or_insert_with(|| {
@@ -602,7 +611,7 @@ impl Node {
             for name in &later { s.members.remove(name); }
             Arc::new(s)
         }).clone()).collect();
-        Ok(Some((state, by_guest, then)))
+        Ok(Some((state, adds, by_guest, then)))
     }
 
     /// By each removal of a current's creator: the adds and topics by those who went that the creator's node
@@ -2246,6 +2255,41 @@ mod vouched_tests {
         n.mac.store.conn().execute("DELETE FROM receipts_sent WHERE kind = 'from_member'", []).unwrap(); // as an older version kept it
         add(&ops.seed, &eve, "ops.eve");
         assert_eq!(n.mac.current_state("h.heron/team").unwrap().unwrap().members.into_keys().collect::<Vec<_>>(), ["dana", "h.heron"]);
+    }
+
+    /// An add that counts for nothing is not the one that brought somebody in: whoever is added here after it is woken as ever, and
+    /// the view names nobody else for it.
+    #[test]
+    fn an_add_that_does_not_count_takes_no_waking() {
+        use crate::wake::Place;
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+        // (current, open, whom dana adds first)
+        for (name, open, whom) in [("team", true, "h.bob"), ("plan", false, "h.heron")] {
+            let (n, _) = net_and_ops();
+            let (maker, added) = if open { (&n.heron, &n.bob) } else { (&n.bob, &n.heron) };
+            let current = n.mac.new_current(maker, name, &if open { vec![] } else { vec!["dana".into()] }, "", open).map(|_| format!("{}/{name}", maker.name)).unwrap();
+            pause();
+            let meta = json!({ "room": current, "event": { "op": "add", "members": [whom] } }).to_string();
+            n.mac.ingest(craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", &current, &meta, "added", &[&n.bob.key])).unwrap().unwrap();
+            assert!(!n.mac.current_state(&current).unwrap().unwrap().is_member(whom), "{current}");
+            assert_eq!((n.mac.place(added, &current).unwrap(), n.mac.effective_added_by(&current, whom)), (Place::Out, None), "{current}");
+            pause();
+            n.mac.current_add(maker, &current, &[whom.into()]).unwrap();
+            assert_eq!((n.mac.place(added, &current).unwrap(), n.mac.effective_added_by(&current, whom)), (Place::In, Some(maker.name.clone())), "{current}");
+        }
+    }
+
+    /// The same for an add that comes late, after a removal by an older node that didn't know it.
+    #[test]
+    fn an_add_that_an_older_removal_did_not_know_brings_nobody_in() {
+        let (n, then) = plan();
+        as_before(&n.mac, &n.bob, json!({ "op": "remove", "members": ["h.heron"] }));
+        n.mac.current_op(&n.bob, &json!({ "op": "vouch", "current": "h.bob/plan" })).unwrap();
+        for e in written(&n.mac) { let _ = n.pod.ingest(e); }
+        n.pod.ingest(by_heron(&n, json!({ "op": "add", "members": ["juniper"] }), json!({}), then, &[])).unwrap().unwrap();
+        assert_eq!(in_plan(&n.pod), "dana h.bob h.fig");
+        assert_eq!(n.pod.effective_added_by("h.bob/plan", "juniper"), None);
+        assert_eq!(n.pod.effective_added_by("h.bob/plan", "h.fig").as_deref(), Some("h.heron"));
     }
 
     /// The same in an open current that another guest made, and in a plain thread that somebody of ours was added to.

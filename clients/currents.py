@@ -2744,7 +2744,9 @@ def until_there(ident, m):
         while time.monotonic() - began < (25 if _woke else 10):
             got = sync_now(ident, 1)
             rs = message(ident, m["id"]).get("receipts") or []
-            if rs and all(x.get("delivered") for x in rs):
+            if not rs:  # to oneself, or open to everybody: nobody's word is awaited
+                return
+            if all(x.get("delivered") for x in rs):
                 away = [x["to"] for x in rs]
                 _delivered = m["id"]
                 sys.stderr.write("currents: delivered to %s\n" % ("%s's computer" % _name(away[0]) if len(away) == 1 else "the computers of " + name_list(away)))

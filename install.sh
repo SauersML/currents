@@ -32,7 +32,8 @@ while [ $# -gt 0 ]; do
 done
 
 command -v curl >/dev/null || die "curl is required"
-CURL=(curl -fsSL --retry 3 --retry-delay 1 --connect-timeout 10)
+# After 30 seconds without a byte it begins anew: on a slow line that is full a connection can end without a word.
+CURL=(curl -fsSL --retry 3 --retry-delay 1 --connect-timeout 10 --speed-limit 1 --speed-time 30)
 
 # Platform -> release asset.
 os=$(uname -s)
@@ -197,7 +198,7 @@ unpack_packages() {
     addresses=$("$py" -I -B "$tmp/get_packages.py" list 2>/dev/null) || return 1
     mkdir -p "$tmp/wheels"
     for address in $addresses; do
-        curl -fsSL --retry 1 --connect-timeout 5 --max-time 300 -o "$tmp/wheels/${address##*/}" "$address" & pids="$pids $!"
+        curl -fsSL --retry 1 --connect-timeout 5 --speed-limit 1 --speed-time 30 --max-time 300 -o "$tmp/wheels/${address##*/}" "$address" & pids="$pids $!"
     done
     for pid in $pids; do wait "$pid" || { kill $pids 2>/dev/null || true; return 1; }; done
     "$py" -I -B "$tmp/get_packages.py" unpack "$tmp/wheels" "$tmp/packages"

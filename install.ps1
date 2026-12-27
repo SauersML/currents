@@ -50,12 +50,20 @@ function Start-Download([string]$url, [string]$to) {
 }
 $Began = [Diagnostics.Stopwatch]::StartNew()
 $SaidAt = 0
+$Quiet = 30  # seconds without a byte, after which a download begins anew: on a slow line that is full a connection can end without a word
+# How much of a file that is being written is there. What the folder says of it can be old.
+function Get-Size([string]$file) {
+    try { $f = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite'); try { $f.Length } finally { $f.Dispose() } } catch { -1 }
+}
 # True when the file has arrived, false when there is none at that address. After ten seconds it says what it waits for.
 function Wait-Download($d, [string]$what) {
     for ($try = 1; ; $try++) {
         $why = $null
+        $size, $grew = -1, [Diagnostics.Stopwatch]::StartNew()
         try {
             while (-not $d.Task.Wait(200)) {
+                $now = Get-Size $d.To
+                if ($now -ne $size) { $size = $now; $grew.Restart() } elseif ($grew.Elapsed.TotalSeconds -ge $Quiet) { $d.Client.CancelAsync() }
                 $s = [int]$Began.Elapsed.TotalSeconds
                 if ($d.Began.Elapsed.TotalSeconds -ge 300 -and $try -lt 3) { $try = 3; $d.Client.CancelAsync() }
                 if ($s -ge 10 -and $s -ge $script:SaidAt + 10) {

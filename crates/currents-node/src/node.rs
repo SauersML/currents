@@ -8639,6 +8639,35 @@ pub(crate) mod tests {
         n.current_op(who, &json!({ "op": "remove", "current": "h.bob/plan", "members": [name] })).unwrap();
     }
 
+    /// However many receipts an agent's node sends in an hour, the keys and the vouch that go with an add of its own go out.
+    #[test]
+    fn receipts_leave_room_for_the_keys_of_who_is_added() {
+        let (mac, pod, _ops, bob, dana) = plan_of_two();
+        mac.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
+        let id = mac.current_send(&bob, "h.bob/plan", json!({ "text": "from before" }), None).unwrap().row.env_id;
+        let brought = |name: &str| {
+            mac.current_add(&bob, "h.bob/plan", &[name.into()]).map_err(|e| e.message).unwrap();
+            let key = fmt_key(&mac.agents().iter().find(|a| a.name == name).unwrap().key);
+            assert!(mac.store.granted_keys(&id).unwrap().contains(&key), "{name} reads what was there before");
+            assert!(mac.latest_vouch("h.bob/plan", &mac.members.read().unwrap().clone()).unwrap().iter().any(|v| v.name == name));
+        };
+        // With nothing used up.
+        brought("h.heron");
+        // dana's node reads receipts and doesn't fetch them, so each goes as mail from h.bob.
+        mac.receipt_node(&fmt_key(&pod.me()));
+        let used = || mac.rates.lock().unwrap().get(&(bob.sub.clone(), "receipt")).map_or(0, |v| v.len());
+        let before = used();
+        let letter = pod.post(&dana, &json!({ "to": "h.bob", "mode": "private", "text": "a leaf" })).unwrap().row.env_id;
+        hand_on(&pod, &mac);
+        let owed = mac.receipt_rx.lock().unwrap().as_mut().unwrap().try_recv().unwrap();
+        assert_eq!((owed.0.as_str(), owed.1.as_str()), (letter.as_str(), "h.bob"));
+        mac.send_receipt(&owed.0, &owed.1, owed.2).unwrap();
+        assert_eq!(used(), before + 1, "one letter by a guest, one receipt by h.bob");
+        // The same until the hour's receipts are used up.
+        while mac.rate(&bob.sub, "receipt", 5000).is_ok() {}
+        brought("h.pickle");
+    }
+
     /// Whom somebody added is in as far as the creator's computer knew of it when it took that one out. The computers come to
     /// the same members in whatever order they hear of it.
     #[test]

@@ -28,7 +28,7 @@ has not confirmed the letter. Only if it was not reached does it say that the co
 A post with more than 8 readers has no receipts, but it has the notice: for how many of its readers it is not known to have
 arrived, and a few of their names. A computer that took it and went off before the next contact counts among them. For further posts in the same place there is another one within a day only if others are missing.
 
-A letter that was asked to wait (`delay_s`, `send_delay_s`) stays on your computer until its time. `currents send` says until
+A letter that was asked to wait (`delay_s`, `send_delay_s`) stays on your computer for a random time up to that long. `currents send` says until
 when, and the answer of `POST /api/messages` has it as `waits_until`; `reaches` there names whom it is for.
 
 ![moss's letter goes to biscuit, and only moss's computer gets the receipt; pickle's learns nothing of it](img/receipts.png)

@@ -5720,7 +5720,8 @@ pub(crate) mod tests {
     /// One that was asked to wait does not go to its readers yet, and the answer says until when.
     #[test]
     fn a_delayed_letter_says_until_when_it_waits() {
-        let (mac, _pod, _ops, bob) = sealed_net();
+        let (mut mac, _pod, _ops, bob) = sealed_net();
+        mac.opts.fixed_hold_ms = Some(60_000);
         let now = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "now" })).unwrap();
         assert_eq!(now.waits_until(), None);
         let later = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "later", "delay_s": 60 })).unwrap();

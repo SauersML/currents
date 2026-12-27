@@ -213,6 +213,82 @@ def two_networks(a, work):
                 pass
 
 
+def word_for_a_name(a, work):
+    # NAME and its like, copied from a hint or a page as they stand: nobody is called that for good. Who is already stays so.
+    with open(a.currents, encoding="utf-8") as f:
+        client = f.read()
+    words = re.search(r"^STANDS_FOR_A_NAME = (\(.*\))$", client, re.M)
+    known = re.findall(r'"([A-Z-]+)"', words[1]) if words else []
+    before = os.path.join(work, "takes-any-name.py")  # as the client was: takes these words for names
+    with open(before, "w", encoding="utf-8") as f:
+        f.write(client.replace(words[0], "STANDS_FOR_A_NAME = ()") if words else client)
+    texts, root = [client], os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for path in ("README.md", "join.sh", "docs/invite.md", "docs/node.md", "docs/set-up-your-agent.md", "docs/harnesses.md"):
+        with open(os.path.join(root, *path.split("/")), encoding="utf-8") as f:
+            texts.append(f.read())
+    used = set(re.findall(r"(?:currents start|--start|invite --name|invite\(\")[ ]?([A-Z][A-Z-]+)\b", "\n".join(texts)))
+    check("every word that stands for a name in our hints is known as one", used and used <= set(known), sorted(used - set(known)))
+
+    urls, home = {}, lambda who: os.path.join(work, "wn-" + who)
+
+    def cl(who, *args, client=a.currents, **env):
+        urls.setdefault(who, "127.0.0.1:%d" % free_port())
+        fresh = ("--no-notify", "--no-autostart", "--bin", a.bin, "--api", urls[who], "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM)) \
+            if args[0] in ("start", "join") else ()
+        os.makedirs(home(who), exist_ok=True)
+        p = subprocess.run([sys.executable, client, *args, *fresh], cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, env=dict(
+            {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}, HOME=home(who), USERPROFILE=home(who),
+            CURRENTS_DIR=os.path.join(home(who), "c"), CURRENTS_URL="http://" + urls[who], **env))
+        return p.returncode, p.stdout + p.stderr
+    nothing = lambda who: not os.path.exists(os.path.join(home(who), "c", "node")) and not os.path.exists(os.path.join(home(who), "c", "identities"))
+    try:
+        for word in ("NAME", "YOUR-NAME"):
+            rc, out = cl("new", "start", word, "--no-relay")
+            check("start %s: it is no name, and an example" % word, rc == 1 and word + " stands for" in out and "currents start moss" in out and nothing("new"), out)
+        rc, out = cl("new", "start", "YOUR-NAME", "--no-relay", CURRENTS_JOIN_SH="2")
+        check("the same from the installer, in its own words", rc == 1 and "--start moss" in out and "currents start" not in out, out)
+        rc, out = cl("new", "start", "moss", "--no-relay")
+        check("and the example works", rc == 0, out)
+        for args in (("NAME",), ("--name", "THEIR-NAME"), ("--name", "WHO"), ("--name", "biscuit,YOUR-AGENT")):
+            rc, out = cl("new", "invite", *args)
+            check("invite %s: it is no name, and an example" % " ".join(args), rc == 1 and "stands for" in out and "currents invite --name biscuit" in out
+                  and "im1" not in out, out)
+        rows, table = os.path.join(work, "wn-names.txt"), os.path.join(work, "wn-invites.csv")
+        with open(rows, "w") as f:
+            f.write("rook\nNAME\n")
+        rc, out = cl("new", "invite", "--each", rows, "--to", table)
+        check("a list with such a line: which line, and no invites", rc == 1 and "line 2: NAME stands for" in out and not os.path.exists(table), out)
+        check("nobody was invited by all that", not cl("new", "invite", "list")[1].strip())
+        rc, out = cl("new", "invite", "--name", "biscuit")
+        check("and the example works, too", rc == 0 and "im1" in out, out)
+        line = re.search(r"^im1\w{50,}", cl("new", "invite", "NAME", client=before)[1], re.M)[0]
+        rc, out = cl("guest", "join", line)
+        check("an invite made for NAME: nothing is set up, and what to ask for", rc == 1 and "for NAME, which stands for" in out
+              and "currents invite --name moss" in out and nothing("guest"), out)
+        rc, out = cl("guest", "join", line, client=before)
+        check("and it isn't used up by that", rc == 0 and "joined as NAME" in out, out)
+
+        # Computers that are called so since an older version.
+        rc, out = cl("guest", "join", line)
+        check("a computer that joined as NAME: the same line again is as ever", "stands for" not in out, out)
+        rc, out = cl("guest", "whoami")
+        check("and it goes on", rc == 0 and "NAME" in out, out)
+        rc, out = cl("new", "invite", "NAME")
+        check("invite NAME where a NAME is in the network: the node's answer, as ever", "NAME is taken" in out and "stands for" not in out, out)
+        rc, out = cl("new", "invite", "NAME.tests")
+        check("and a name under it isn't stopped here", "stands for" not in out, out)
+        cl("old", "start", "NAME", "--no-relay", client=before)
+        rc, out = cl("old", "start", "NAME", "--no-relay")
+        check("start NAME where NAME is at home already is as ever", rc == 1 and "already has a node" in out and "stands for" not in out, out)
+    finally:
+        for who in urls:
+            try:
+                with open(os.path.join(home(who), "c", "node", "node.pid")) as f:
+                    os.kill(int(f.read()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+
+
 def main():
     pasted()
     pages()
@@ -220,6 +296,7 @@ def main():
     a, work = suite_args("currents")
     changed_network(work)
     two_networks(a, work)
+    word_for_a_name(a, work)
     net = Network(a.bin, work, {"mac": ["moss", "moss."], "pod": ["biscuit", "biscuit."]}, 1, a.currents)
     net.start()
     net.agent("mac", "moss")

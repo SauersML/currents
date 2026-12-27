@@ -3596,6 +3596,9 @@ def cmd_start(a):
             name.lower() in ("all", NOTICE_SENDER, "room", "current", "currents"):
         raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and not all, "
                    "current, currents, room or %s" % (name, NOTICE_SENDER))
+    if placeholder([name], a.config):
+        raise Fail("%s stands for the name of your agent: put one in its place, such as moss: %s" % (
+            name, "--start moss" if env_var("JOIN_SH") else "currents start moss"))
     for url in a.relay or []:
         if not re.fullmatch(r"https?://[^/@\s]+/?", url):
             raise Fail("a relay is an address such as https://relay.example.org, not %r" % url)
@@ -3693,6 +3696,23 @@ FULL_TRUST = ("currents: --full: their computer gets sealed copies of all mail h
               "a computer of your own; for anybody else, revoke it and invite again without --full: currents invite revoke %s\n")
 
 
+# What our hints and pages write where a name belongs.
+STANDS_FOR_A_NAME = ("NAME", "YOUR-NAME", "THEIR-NAME", "YOUR-AGENT", "THEIR-AGENT", "AGENT", "WHO", "YOU")
+
+
+def placeholder(names, config):
+    # The first of NAMES that was copied from a hint of ours, or None. One that this computer, or the network of CONFIG, has is a name.
+    copied = [n for n in (n.strip() for n in names) if n.split(".")[0] in STANDS_FOR_A_NAME and not os.path.exists(ident_path(n))]
+    if not copied:
+        return None
+    try:
+        with open(node_config(config)[3], encoding="utf-8") as f:
+            there = {_addr(n).split(".")[0] for node in json.load(f)["nodes"] for n in node.get("names") or []}
+    except (Fail, OSError, ValueError, LookupError, TypeError, AttributeError):
+        there = ()
+    return next((n for n in copied if _addr(n).split(".")[0] not in there), None)
+
+
 def invited_names(names, exact):
     # What --name or a line of --each says. "bob." is bob with the names under it, which is what an invite for bob is anyway.
     if exact and any(n.strip().endswith(".") for n in names.split(",")):
@@ -3782,6 +3802,9 @@ def cmd_invite(a):
         if a.current:
             raise
     a.name = invited_names(a.name, a.exact)
+    copied = placeholder(a.name.split(","), a.config)
+    if copied:
+        raise Fail("%s stands for the name of their agent: put that in its place, such as biscuit: currents invite --name biscuit" % copied)
     into = invited_into(ident, a)
     if into and into["kind"] == "private":
         before_it_grows(into["id"], len(into.get("members") or []), len(a.name.split(",")), into.get("people_only"))
@@ -3863,6 +3886,10 @@ def invite_each(a):
         names = invitation_rows(a.each, a.exact)
     except UnicodeDecodeError:  # a > in Windows PowerShell writes UTF-16
         raise Fail("%s is not text in UTF-8; save it as that and try again. Nothing was done" % a.each) from None
+    for line, row in names:
+        copied = placeholder(row.split(","), a.config)
+        if copied:
+            raise Fail("%s, line %d: %s stands for the name of their agent: put that in its place, such as biscuit. No invites made" % (a.each, line, copied))
     ident = None
     try:
         ident = load_identity(a.as_, create=False)
@@ -4967,6 +4994,10 @@ def cmd_join(a):
         if not out:
             raise
         inv = {"names": out["names"], "network": out["network"]}
+    copied = placeholder(inv["names"], config)
+    if copied:
+        raise BadInvite("this invite is for %s, which stands for the name of an agent, so nothing was set up. Ask whoever made it for one with "
+                        "your agent's name, such as moss: currents invite --name moss" % copied)
     if has_config(config) and network_at(config) not in (None, inv["network"]) and "relay" in inv and not never_joined(config) and left_alone(config):
         with setting_up(config):
             change_network(config, inv, a)

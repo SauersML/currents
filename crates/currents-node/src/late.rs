@@ -296,7 +296,9 @@ impl Node {
                 *left -= 1;
                 match self.give_late(current, who, (agent, by_vouch), add, since) {
                     Ok(()) => {}
-                    Err(e) if e.status == 503 && e.message.starts_with(NO_KEM) || e.status == 429 => rest = false,
+                    // Its turn is another's: many such must not hold up whoever comes after them.
+                    Err(e) if e.status == 503 && e.message.starts_with(NO_KEM) => (*left, rest) = (*left + 1, false),
+                    Err(e) if e.status == 429 => rest = false,
                     Err(e) => tracing::warn!("{current}: {name} doesn't get what it lacks: {}", e.message),
                 }
             }
@@ -342,15 +344,21 @@ impl Node {
     fn give_late(&self, current: &str, who: &Caller, (agent, by_vouch): (&Agent, bool), add: &Added, since: &str) -> Result<(), ApiError> {
         let name = agent.name.as_str();
         // Letters go out as strong as they were sealed, so this waits for the ML-KEM key.
-        let (members, mut agents) = (self.members.read().unwrap().clone(), self.agents());
-        if by_vouch { agents.push(agent.clone()); }
+        let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
+        let with: Vec<Agent> = agents.iter().chain(by_vouch.then_some(agent)).cloned().collect();
         let its: Vec<PublicKey> = std::iter::once(agent.key).chain(agent.homes.iter().copied()).collect();
-        if !self.kemless_keys(&members, &agents, &its)?.is_empty() { return Err(ApiError::new(503, format!("{NO_KEM}{name} yet"))) }
+        if !self.kemless_keys(&members, &with, &its)?.is_empty() { return Err(ApiError::new(503, format!("{NO_KEM}{name} yet"))) }
         let owed = self.owed(current, who, agent, (add.row, &add.from), since, 0)?;
         let mut items = Vec::new();
         for (_, env, ck) in &owed.items {
             if self.guarded(&who.name) && !self.showable(who, env)? { continue }
             items.push(GrantItem { env: env.clone(), ck: ck.clone() });
+        }
+        let keys = || self.keys_of_late(current, who, (agent, by_vouch), add, &items);
+        // Before the guard is asked, and as `post_by` sees it: a grant of v2 letters that can't be sealed to every reader, another
+        // computer of the writer say, isn't sent. One of v1 letters goes out all the same.
+        if (self.v2_only() || self.grants_v2(&items)) && !items.is_empty() && !self.kemless_keys(&members, &agents, &keys()?)?.is_empty() {
+            return Err(ApiError::new(503, format!("{NO_KEM}a reader of the grant to {name} yet")));
         }
         // Asked again only by an add. What waits for its time was not asked about.
         let key = fmt_key(&agent.key);
@@ -372,7 +380,6 @@ impl Node {
             }
         };
         if items.is_empty() { return Ok(no()?) } // none of them can be shown to the guard
-        let keys = || self.keys_of_late(current, who, (agent, by_vouch), add, &items);
         let (to, meta) = if by_vouch { (current_to(current), Some(current)) } else { (name.to_string(), None) };
         self.post_grants_to(who, json!({ "to": to, "thread": current, "mode": "private" }), meta, &items, None, Some(&keys))?;
         self.gone(leaves);
@@ -1056,6 +1063,87 @@ mod tests {
         assert_eq!(of(&mac, PLAN, "dana.lab"), [its(&seed_at(&pod, "dana.lab"))]);
         assert_eq!(of(&mac, PLAN, "dana"), [its(&seed_at(&pod, "dana"))]);
         assert_eq!(of(&mac, "h.bob/town", "dana"), [its(&seed_at(&pod, "dana"))]);
+    }
+
+    /// More of them than one look serves have no ML-KEM key here: whoever comes after them by name gets its letters all the same,
+    /// nothing is posted for the others, and they get theirs once their key comes.
+    #[test]
+    fn many_without_a_key_hold_up_nobody() {
+        let (mac, pod, bob, dana) = two();
+        let old = Seed::generate();
+        for n in [&mac, &pod] {
+            n.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "old".into(), key: fmt_key(&old.public()), names: vec!["a.".into()], addrs: vec![] });
+        }
+        crate::node::tests::knows(&pod, &[&old]);
+        let names: Vec<String> = (0..AT_ONCE + 2).map(|i| format!("a.n{i:02}")).collect();
+        let certs: Vec<_> = names.iter().map(|n| currents_core::cert::Cert::issue(&old, None, n, &Seed::generate().public(), &now_ts())).collect();
+        for c in &certs { pod.take_cert(c).unwrap(); }
+        pod.current_add(&dana, PLAN, &names).unwrap();
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        let id = post(&mac, &bob, "after the adds");
+        trusted(&mac, &pod);
+        for c in &certs { mac.take_cert(c).unwrap(); }
+        let has = |name: &str| {
+            let key = fmt_key(&mac.agents().iter().find(|a| a.name == name).unwrap().key);
+            mac.store.read().query_row("SELECT count(*) FROM grants WHERE env_id = ? AND key = ?", [&id, &key], |r| r.get::<_, i64>(0)).unwrap() > 0
+        };
+        look(&mac);
+        assert!(has("dana.lab"), "the {} before it used up every turn", names.len());
+        assert!(!names.iter().any(|n| has(n)));
+        let sent = count(&mac, "kind = 'grant'");
+        for _ in 0..3 { mac.late_keys().unwrap(); }
+        assert_eq!(count(&mac, "kind = 'grant'"), sent, "nothing goes out for who can't read it");
+        crate::node::tests::knows(&mac, &[&old]);
+        for _ in 0..3 { look(&mac); }
+        assert!(names.iter().all(|n| has(n)), "they waited for their key");
+    }
+
+    /// Known by the creator's vouch alone, with its computer's ML-KEM key here and not its own: the grant can't be sealed yet, and the
+    /// guard isn't asked about it time and again.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_is_asked_only_once_every_key_is_here() {
+        let (mac, mut pod, bob, dana) = two();
+        let (home, own) = (Seed::generate(), Seed::generate());
+        mac.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "home".into(), key: fmt_key(&home.public()), names: vec!["zed.".into()], addrs: vec![] });
+        mac.take_cert(&currents_core::cert::Cert::issue(&home, None, "zed.owl", &own.public(), &now_ts())).unwrap();
+        crate::node::tests::knows(&mac, &[&home, &own]);
+        crate::node::tests::knows(&pod, &[&home]);
+        mac.current_add(&bob, PLAN, &["zed.owl".into()]).unwrap();
+        let id = post(&pod, &dana, "before the add came here");
+        hand_on(&mac, &pod);
+        assert!(pod.current_state(PLAN).unwrap().unwrap().is_member("zed.owl") && pod.agents().iter().all(|a| a.name != "zed.owl"));
+        assert!(pod.known_in(PLAN).unwrap().1.iter().any(|a| a.name == "zed.owl"), "known by the vouch");
+        let dir = std::env::temp_dir().join(format!("currents-late-guard-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        crate::private_fs::create_dir(&dir.join("guard")).unwrap();
+        pod.opts.identities_dir = vec![dir.join("identities")];
+        pod.opts.data_dir = Some(dir.join("data"));
+        crate::private_fs::write(&dir.join("guard/dana.json"), json!({ "command": ["/bin/sh", "-c", "cat > /dev/null; echo once >> asked"], "cwd": dir }).to_string().as_bytes()).unwrap();
+        assert!(pod.guarded("dana"));
+        let asked = || std::fs::read_to_string(dir.join("asked")).map_or(0, |t| t.lines().count());
+        for _ in 0..3 { look(&pod); }
+        assert_eq!((asked(), grants(&pod, &id)), (0, 0));
+        crate::node::tests::knows(&pod, &[&own]);
+        look(&pod);
+        assert!(grants(&pod, &id) > 0, "it goes once the key is here");
+        assert_eq!(asked(), 1);
+    }
+
+    /// Letters were sealed v1, as another computer of their writer publishes no ML-KEM key. A new member with one gets them.
+    #[test]
+    fn a_letter_of_v1_goes_to_a_new_member_whatever_other_reader_has_no_key() {
+        let (mac, pod, bob, dana) = two();
+        let old = Seed::generate();
+        mac.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "old".into(), key: fmt_key(&old.public()), names: vec!["h.".into()], addrs: vec![] });
+        mac.take_cert(&currents_core::cert::Cert::issue(&old, None, "h.bob", &seed_at(&mac, "h.bob").public(), &now_ts())).unwrap();
+        mac.kem_missing.lock().unwrap().insert(old.public(), currents_core::now_millis() - 60_000);
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        let id = post(&mac, &bob, "sealed the old way");
+        let v: i64 = mac.store.read().query_row("SELECT json_extract(e.env, '$.v') FROM envelopes e JOIN messages m ON m.id = e.id WHERE m.env_id = ?", [&id], |r| r.get(0)).unwrap();
+        assert_eq!(v, 1);
+        trusted(&mac, &pod);
+        look(&mac);
+        assert!(grants(&mac, &id) > 0);
     }
 
     /// Everybody who was in there then reads the add. One of them, taken out since, whose computer certifies its key for the new

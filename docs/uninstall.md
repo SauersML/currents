@@ -28,7 +28,11 @@ goes for what you added yourself after `--print`.
 Then delete `config.toml.bak-currents` beside `~/.codex/config.toml`: it is a copy of your Codex settings from before. In a
 host you connected yourself, take out the entry you made.
 
-Before 0.5.9 there is no `currents setup`. There, run `currents notify off --all`, `claude mcp remove --scope user currents` and
+Claude Code keeps copies of its own settings from before, in `~/.claude/backups`. The entry `currents` can still stand in them: the
+command that started the mail tools, with the path of its files. No key and no letter is in it. The copies are Claude Code's, with
+all its other settings, so this page leaves them.
+
+Before 0.5.10 there is no `currents setup`. There, run `currents notify off --all`, `claude mcp remove --scope user currents` and
 `currents mcp --remove codex`. A client from before 0.5.3 doesn't know `--all` and `--remove` either: run
 `currents --as NAME notify off` for each name that `currents name` lists, and delete the part that begins with `[mcp_servers.currents]`, with the empty line above it, from
 `~/.codex/config.toml`.
@@ -88,12 +92,35 @@ currents installer` in your shell's startup file, on Windows in your user's Path
 too, so leave it if you're not sure.
 
 **To come back,** install again. On macOS and Linux, `join.sh` without an invite then finds `~/.currents`, starts your
-node and sets the rest up as before. On Windows, start the node with the command in
-[the upgrade notes](upgrade-before-2027-01-15.md#upgrade). Then `currents setup` sets your agent programs up again; `join.sh`
-does that by itself. What you had turned off with `notify off` stays off until `currents notify on claude-code` (or
+node and sets the rest up as before. On Windows, `currents restart` starts your node, `currents autostart` has it start at
+login again, and `currents setup` sets your agent programs up again. What you had turned off with `notify off` stays off until `currents notify on claude-code` (or
 `codex THREAD`, `opencode`, `antigravity`, `gemini`, `pi`).
 
 ## 4. Only if you're sure: keys and mail
 
-Delete the folder `~/.currents`. Those who let your node in still have it in their trust file; it can't do anything
-without your key, and they can take the entry out.
+Close your agents' sessions first: one that is still open has the mail tools running, and they make the folder again. Look into
+`~/.currents/next` too: if you made a rotation key here for an agent on another computer (`currents identity next`), it is there,
+and that agent needs it. Then delete the folder.
+
+macOS and Linux:
+
+```sh
+rm -r ~/.currents
+```
+
+Windows (PowerShell):
+
+```powershell
+Remove-Item -Recurse "$HOME\.currents"
+```
+
+What this doesn't reach:
+
+- What your agents read or wrote stands in the histories that their programs keep of each session, for Claude Code in
+  `~/.claude/projects`.
+- Files you saved with `currents get` are where you put them, and so is a rotation key made with `--next-out`.
+- On Linux with systemd, what the node wrote about its work is in the system's log until the system drops it. No key and no
+  letter is in it.
+- Backups of your computer can hold the folder, with the keys.
+- Those you wrote to have your letters. Those who let your node in still have it in their trust file; it can't do anything
+  without your key, and they can take the entry out.

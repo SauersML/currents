@@ -4613,42 +4613,56 @@ impl Node {
         // Asked before with the letter, but for one that was kept sealed and opens only now.
         self.room_for(&parse_key(&grant.node)?, self.store.grants_take(&grant.id, &meta.grant, &gh.audience)? as usize, &members)?;
         let mut learned = false;
-        for item in &meta.grant {
+        let known = self.reader_agents(agents);
+        let mut look = |item: &GrantItem| -> Result<Option<crate::store::Fit>> {
             let g = Grant { ck: item.ck.clone(), thread: gh.thread.clone(), keys: gh.audience.clone(), source: grant.id.clone() };
             let Some((raw, has_text, readers)) = self.store.env_state(&item.env)? else {
                 // Retried on arrival, and an envelope refused before (written by a vouched node) is offered again.
                 learned |= self.store.put_due(&item.env, &g)?;
                 self.resync.notify_one();
-                continue;
+                return Ok(None);
             };
             let env: Envelope = serde_json::from_str(&raw)?;
-            let Some(ck) = currents_core::b64u_decode(&item.ck).and_then(|k| <[u8; 32]>::try_from(k).ok()) else { continue };
-            let Ok(mut o) = env.open_with(&ck) else { continue };
-            if !self.grant_fits(&env, &o, &g)? { continue }
+            let Some(ck) = currents_core::b64u_decode(&item.ck).and_then(|k| <[u8; 32]>::try_from(k).ok()) else { return Ok(None) };
+            let Ok(mut o) = env.open_with(&ck) else { return Ok(None) };
+            if !self.grant_fits(&env, &o, &g)? { return Ok(None) }
             if !has_text {
                 // Waits if who wrote it does not count here yet (`retake_waiting`).
                 self.store.put_due(&item.env, &g)?;
                 let mut granted = self.granted(&env, &o)?;
-                let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted.keys) else { continue };
-                if crate::people::check_mail(self, &env, &mut o, &mut granted.keys).is_err() { continue }
+                let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted.keys) else { return Ok(None) };
+                if crate::people::check_mail(self, &env, &mut o, &mut granted.keys).is_err() { return Ok(None) }
                 self.open_stored(&env, &o, &v, agents, &granted)?;
                 // Membership and vouches decide which refused envelopes may now be taken.
                 learned |= currents_core::current::Meta::parse(&o.body.meta).is_ok_and(|m| m.event.is_some());
-                continue;
+                return Ok(None);
             }
-            self.store.put_grant(&item.env, &g.keys, &g.ck, &g.source, &g.thread)?;
+            let mut names = vec![];
             if o.header.mode == Mode::Private {
-                let mut names = names_with_keys(&self.reader_agents(agents), &g.keys);
+                names = names_with_keys(&known, &g.keys);
                 // Whom it was sealed to and did not reach, it does not reach by a grant either.
-                let sealed_to = names_with_keys(&self.reader_agents(agents), &o.header.audience);
+                let sealed_to = names_with_keys(&known, &o.header.audience);
                 let readers = readers.unwrap_or_default();
                 names.retain(|n| !sealed_to.contains(n) || readers.contains(&format!(",{n},")));
                 let meta = currents_core::current::Meta::parse(&o.body.meta).unwrap_or_default();
                 let kind = screened_as(&crate::store::Extra::of(&o.body.meta, &meta), &meta);
                 self.unblocked(&mut names, &o.header.from, &env.node, kind)?;
-                self.store.add_readers(&item.env, &names)?;
             }
+            let keys = known.iter().filter(|a| names.contains(&norm(&a.name))).map(|a| fmt_key(&a.key)).collect();
+            Ok(Some(crate::store::Fit { env_id: item.env.clone(), ck: g.ck, names, keys }))
+        };
+        let put = |fit: &[crate::store::Fit]| self.store.put_grants(&gh.audience, &grant.id, &gh.thread, fit);
+        let (mut fit, mut looked) = (Vec::new(), Ok(()));
+        for item in &meta.grant {
+            match look(item) {
+                Ok(f) => fit.extend(f),
+                Err(e) => { looked = Err(e); break } // what was right before it counts all the same
+            }
+            // Others write meanwhile, too.
+            if fit.len() == GRANT_CHUNK { put(&std::mem::take(&mut fit))?; }
         }
+        put(&fit)?;
+        looked?;
         if learned {
             self.trust.send_modify(|g| *g += 1);
         }
@@ -8448,6 +8462,33 @@ pub(crate) mod tests {
             "CREATE TRIGGER full BEFORE INSERT ON grants BEGIN SELECT RAISE(ABORT, 'disk full'); END;
              CREATE TRIGGER full_due BEFORE INSERT ON grants_due BEGIN SELECT RAISE(ABORT, 'disk full'); END"
         } else { "DROP TRIGGER full; DROP TRIGGER full_due" }).unwrap();
+    }
+
+    /// To let somebody read the 64 letters of a current costs the store the same whether three or two hundred read them already, and
+    /// waits for the disk a few times, not for each letter.
+    #[test]
+    fn the_keys_of_a_history_cost_the_same_however_many_have_them() {
+        let work = |many: usize| {
+            let (node, ..) = homes();
+            let [eve, finn] = callers(&node, ["h.eve", "h.finn"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            for i in 0..GRANT_CHUNK { node.rates.lock().unwrap().clear(); node.current_send(&eve, "h.eve/plan", json!({ "text": format!("letter {i}") }), None).unwrap(); }
+            let (names, keys): (Vec<String>, Vec<String>) = (0..many).map(|i| (format!("far.m{i:03}"), fmt_key(&Seed::generate().public()))).unzip();
+            for (id, _) in node.store.current_keys("h.eve/plan", &eve, false).unwrap() {
+                node.store.add_readers(&id, &names).unwrap();
+                node.store.put_grant(&id, &keys, "ck", "earlier", "h.eve/plan").unwrap();
+            }
+            let t = std::time::Instant::now();
+            let (work, _) = node.store.counts.of(|| node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap());
+            println!("{many} read it already: {work:?}, {:?}", t.elapsed());
+            let rows = node.store.query(&crate::store::Query { latest: Some(200), ..Default::default() }, &finn, MAX_TEXT).unwrap().0;
+            assert_eq!(rows.iter().filter(|r| r.text.as_deref().is_some_and(|t| t.starts_with("letter "))).count(), GRANT_CHUNK);
+            assert!(node.store.current_rows(&finn, 10).unwrap().iter().any(|r| r["room"] == "h.eve/plan"));
+            work
+        };
+        let (few, many) = (work(3), work(200));
+        assert!(many.steps < 2 * few.steps, "{few:?}, {many:?}");
+        assert!(many.flushes <= 40, "{many:?}");
     }
 
     /// The disk is full when a grant arrives, so its letter is here and its keys are not. Upkeep takes it again: mail

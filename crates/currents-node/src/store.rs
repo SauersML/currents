@@ -155,7 +155,8 @@ CREATE TRIGGER IF NOT EXISTS finish_blob AFTER INSERT ON blobs BEGIN
 END;
 -- Who may see which row in a list of rooms or threads, kept beside the rows so those lists never scan them: one
 -- entry per key a shown row is sealed to (its audience and its key grants), with the few fields the list counts.
--- `readers` is NULL for members mail, the reader list (possibly empty) for private mail. Triggers keep it exact.
+-- `readers` is NULL for members mail, the reader list (possibly empty) for private mail. Triggers keep it exact,
+-- but `Store::put_grants` writes a new reader only into the entries of that reader's keys.
 CREATE TABLE IF NOT EXISTS room_vis (key TEXT NOT NULL, thread TEXT NOT NULL, id INTEGER NOT NULL, readers TEXT,
   sender TEXT NOT NULL, sender_sub TEXT NOT NULL, kind TEXT NOT NULL, mentions TEXT,
   PRIMARY KEY (key, thread, id)) WITHOUT ROWID;
@@ -741,6 +742,31 @@ pub struct Grant {
     pub thread: String,
     pub keys: Vec<String>,
     pub source: String,
+}
+
+/// A letter for which a key grant is right (`Node::grant_fits`): its content key, who becomes a reader of it by the grant, and all
+/// keys of theirs.
+pub struct Fit {
+    pub env_id: String,
+    pub ck: String,
+    pub names: Vec<String>,
+    pub keys: Vec<String>,
+}
+
+/// `keys` may now read `env_id` with the content key `ck`. Ok(true) when new.
+fn grant(tx: &rusqlite::Transaction, env_id: &str, keys: &[String], ck: &str, source: &str, thread: &str) -> Result<bool> {
+    // Whom the letter itself is sealed to reads it without a grant.
+    Ok(tx.prepare_cached("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) SELECT ?1, k.value, ?3, ?4, ?5 FROM json_each(?2) k
+                          WHERE k.value NOT IN (SELECT a.value FROM messages m, json_each(m.audience) a WHERE m.env_id = ?1 AND m.ck IS NOT NULL)")?
+        .execute(params![env_id, serde_json::to_string(keys)?, ck, source, thread])? > 0)
+}
+
+/// The list of readers BEFORE, as a row has it, with NAMES in it too.
+fn and_readers(before: &str, names: &[String]) -> String {
+    let mut all: Vec<String> = before.split(',').filter(|s| !s.is_empty()).map(String::from).chain(names.iter().map(|n| norm(n))).collect();
+    all.sort();
+    all.dedup();
+    format!(",{},", all.join(","))
 }
 
 fn due(tx: &rusqlite::Transaction, env_id: &str, g: &Grant) -> Result<bool> {
@@ -3086,15 +3112,50 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Record a key grant that is right for its letter (`Node::grant_fits`): `keys` may now read `env_id` with content key `ck`.
-    /// Ok(true) when new.
+    /// Records the grants of one letter `source` that are right for theirs: `keys` may now read each of `fit`. All of it in one write,
+    /// so either everything counts and is on the disk, or nothing.
+    pub fn put_grants(&self, keys: &[String], source: &str, thread: &str, fit: &[Fit]) -> Result<()> {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER;
+        if fit.is_empty() { return Ok(()) }
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        // The trigger writes the whole list of readers anew into every entry a letter has in `room_vis`, one for each key of each
+        // reader. An entry is only ever asked for a name that has its key, so only those of whoever is new are written here. Where the
+        // list also says in which thread a letter is shown, which it does for mail, all are.
+        let readers = |mail: bool| -> Result<()> {
+            for f in fit.iter().filter(|f| !f.names.is_empty()) {
+                let row = tx.prepare_cached("SELECT id, thread, coalesce(readers, '') FROM messages WHERE env_id = ? AND (kind = 'mail') = ?")?
+                    .query_row(params![f.env_id, mail], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).optional()?;
+                let Some((id, shown, before)) = row else { continue };
+                let after = and_readers(&before, &f.names);
+                if after == before { continue }
+                tx.prepare_cached("UPDATE messages SET readers = ? WHERE id = ?")?.execute(params![after, id])?;
+                if mail { continue }
+                let its = serde_json::to_string(&keys.iter().chain(&f.keys).collect::<Vec<_>>())?;
+                tx.prepare_cached("UPDATE room_vis SET readers = ?1 WHERE thread = ?2 AND id = ?3 AND key IN (SELECT value FROM json_each(?4))")?
+                    .execute(params![after, shown, id, its])?;
+            }
+            Ok(())
+        };
+        tx.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+        let done = readers(false);
+        tx.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, true)?;
+        done?;
+        readers(true)?;
+        let mut undropped = 0;
+        for f in fit {
+            undropped += tx.prepare_cached("DELETE FROM pruned WHERE env_id = ?")?.execute([&f.env_id])?;
+            grant(&tx, &f.env_id, keys, &f.ck, source, thread)?;
+        }
+        tx.commit()?;
+        self.undropped.fetch_add(undropped as u64, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Records one. Ok(true) when new.
+    #[cfg(test)]
     pub fn put_grant(&self, env_id: &str, keys: &[String], ck: &str, grant_env: &str, thread: &str) -> Result<bool> {
-        self.wanted(env_id, |tx| {
-            // Whom the letter itself is sealed to reads it without a grant.
-            Ok(tx.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) SELECT ?1, k.value, ?3, ?4, ?5 FROM json_each(?2) k
-                           WHERE k.value NOT IN (SELECT a.value FROM messages m, json_each(m.audience) a WHERE m.env_id = ?1 AND m.ck IS NOT NULL)",
-                          params![env_id, serde_json::to_string(keys)?, ck, grant_env, thread])? > 0)
-        })
+        self.wanted(env_id, |tx| grant(tx, env_id, keys, ck, grant_env, thread))
     }
 
     /// What the grants ITEMS in letter GRANT_ENV, for KEYS, will take up here as guard.rs counts it: for a letter that is not open
@@ -3106,7 +3167,7 @@ impl Store {
         let mut held = db.prepare_cached("SELECT 1 FROM grants_due WHERE env_id = ? AND grant_env = ?")?;
         let mut new = db.prepare_cached("SELECT count(*) FROM json_each(?2) k
             WHERE k.value NOT IN (SELECT a.value FROM messages m, json_each(m.audience) a WHERE m.env_id = ?1 AND m.ck IS NOT NULL)
-              AND k.value NOT IN (SELECT key FROM grants WHERE env_id = ?1)")?;
+              AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.env_id = ?1 AND g.key = k.value)")?;
         let mut sum = 0;
         for id in ids {
             sum += if open.query_row([id], |r| r.get(0)).optional()?.unwrap_or(false) { 200 * new.query_row([id, &all], |r| r.get::<_, i64>(0))? }
@@ -3284,15 +3345,12 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn add_readers(&self, env_id: &str, names: &[String]) -> Result<()> {
         let db = self.conn();
         let cur: Option<String> = db.query_row("SELECT readers FROM messages WHERE env_id = ?", [env_id], |r| r.get(0))
             .optional()?.flatten();
-        let mut all: Vec<String> = cur.unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
-        all.extend(names.iter().map(|n| norm(n)));
-        all.sort();
-        all.dedup();
-        db.execute("UPDATE messages SET readers = ? WHERE env_id = ?", params![format!(",{},", all.join(",")), env_id])?;
+        db.execute("UPDATE messages SET readers = ? WHERE env_id = ?", params![and_readers(&cur.unwrap_or_default(), names), env_id])?;
         Ok(())
     }
 
@@ -5489,6 +5547,22 @@ mod tests {
         let kept = snapshot(&s)?;
         s.conn().execute_batch(CURRENT_VIS_FILL)?;
         assert_eq!(snapshot(&s)?, kept);
+        // The grants of one letter, for a post and for mail: both or none.
+        let fit = |id: &str| Fit { env_id: id.into(), ck: "ck".into(), names: vec!["a.dora".into()], keys: vec!["kD".into()] };
+        let dora = who("a.dora", "kD");
+        let all: Vec<Caller> = all.iter().cloned().chain([dora.clone()]).collect();
+        let readers = || -> Result<Vec<Option<String>>> { ["e4", "e3"].iter().map(|id| Ok(s.row_of(id)?.context(*id)?.readers)).collect() };
+        let before = readers()?;
+        s.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants WHEN NEW.env_id = 'e3' BEGIN SELECT RAISE(ABORT, 'full'); END")?;
+        assert!(s.put_grants(&["kD".to_string()], "g3", "a.alice/r", &[fit("e4"), fit("e3")]).is_err());
+        s.conn().execute_batch("DROP TRIGGER full")?;
+        assert_eq!(readers()?, before);
+        assert!(s.current_rows(&dora, 500)?.is_empty());
+        assert_current_lists_match(&s, &all)?;
+        s.put_grants(&["kD".to_string()], "g3", "a.alice/r", &[fit("e4"), fit("e3")])?;
+        assert!(readers()?.iter().all(|r| r.as_ref().is_some_and(|r| r.contains(",a.dora,"))));
+        assert!(["a.alice/r", "t2"].iter().all(|t| s.current_rows(&dora, 500).unwrap().iter().any(|r| r["room"] == *t)));
+        assert_current_lists_match(&s, &all)?;
         Ok(())
     }
 

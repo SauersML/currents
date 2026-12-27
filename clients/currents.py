@@ -9669,7 +9669,7 @@ def set_up_tools():
         for folder in claude_dirs():
             add("Claude Code" + ("" if folder == claude_dir() else " in " + folder), claude_tools_in, claude, folder)
     config = codex_config()
-    if shutil.which("codex") or os.path.isdir(os.path.dirname(config)):
+    if program_on_path("codex") or os.path.isdir(os.path.dirname(config)):
         here = True
         add("Codex", codex_tools_in, config)
     if done:
@@ -11330,7 +11330,7 @@ def hook_name(key, given, look=False):
 
 
 def claude_code_here():
-    return bool(os.environ.get("CLAUDECODE")) or os.path.isdir(claude_dir()) or bool(shutil.which("claude"))
+    return bool(os.environ.get("CLAUDECODE")) or os.path.isdir(claude_dir()) or bool(program_on_path("claude"))
 
 
 def set_up_programs(name, waking=True):

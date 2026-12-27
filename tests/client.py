@@ -4535,6 +4535,98 @@ def install_sh_says_a_broken_download():
     print("ok: install.sh says that a download broke off")
 
 
+def join_sh_cron_temp_cleaned():
+    """join.sh removes the temporary crontab file (which may hold a proxy password) when crontab fails."""
+    if os.name == "nt":
+        return
+    import shlex
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "join.sh"), encoding="utf-8").read()
+    m = re.search(r'(?s)elif command -v crontab >/dev/null; then\n(.*?)\n            else\n', src)
+    assert m, "cron block not found in join.sh"
+    work = next(line for line in src.splitlines() if line.startswith("WORK=$(mktemp -d)"))
+    trap_line = next(line for line in src.splitlines() if line.startswith("trap "))
+    with tempfile.TemporaryDirectory() as td:
+        tmpd = os.path.join(td, "tmp")
+        os.mkdir(tmpd)
+        script = (
+            "set -euo pipefail\n"
+            "LOCK=/nonexistent\n"
+            + work + "\n" + trap_line + "\n"
+            "IM=" + shlex.quote(td) + "\n"
+            "CONFIG=" + shlex.quote(os.path.join(td, "config.json")) + "\n"
+            "LOG=" + shlex.quote(os.path.join(td, "join.log")) + "\n"
+            "start='/x/currents-node run /x/config.json'\n"
+            "PROXY='changed HTTPS_PROXY'\n"
+            "die() { exit 1; }\n"
+            "say() { :; }\n"
+            "proxy_said() { :; }\n"
+            "no_password() { return 1; }\n"
+            "proxy() { echo 'HTTPS_PROXY=http://u:SECRET@p:8080' >> \"$2\"; }\n"
+            "crontab() { if [ \"${1:-}\" = '-l' ]; then return 1; fi; return 1; }\n"
+            + m.group(1) + "\n"
+        )
+        p = subprocess.run(["bash", "-c", script], env=dict(os.environ, TMPDIR=tmpd), capture_output=True, text=True)
+        assert p.returncode == 1, (p.returncode, p.stderr)
+        leftover = os.listdir(tmpd)
+        assert not leftover, f"leaked temp crontab file(s) with proxy password: {leftover}"
+    print("ok: join.sh cleans up temporary crontab file when crontab fails")
+
+
+def join_sh_plist_escapes_home():
+    """join.sh writes valid launchd plist XML via plistlib even when HOME/paths contain XML-special characters (&, <)."""
+    if os.name == "nt":
+        return
+    import plistlib, shlex
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "join.sh"), encoding="utf-8").read()
+    m = re.search(r'(?s)            elif other_service; then\n.*?\n            else\n(.*?)\n                proxy plist ', src)
+    assert m, "plist generation block not found in join.sh"
+    with tempfile.TemporaryDirectory() as td:
+        tricky = os.path.join(td, "a&b<c")
+        os.makedirs(os.path.join(tricky, "node"), exist_ok=True)
+        plist = os.path.join(td, "org.currents.node.plist")
+        script = (
+            "set -euo pipefail\n"
+            "PY=" + shlex.quote(sys.executable) + "\n"
+            'pyq() { "$PY" -I -c "$@"; }\n'
+            "LABEL=org.currents.node\n"
+            "NODE_BIN=" + shlex.quote(os.path.join(tricky, "currents-node")) + "\n"
+            "CONFIG=" + shlex.quote(os.path.join(tricky, "node", "config.json")) + "\n"
+            "IM=" + shlex.quote(tricky) + "\n"
+            "plist=" + shlex.quote(plist) + "\n"
+            + m.group(1) + "\n"
+        )
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        assert p.returncode == 0, (p.returncode, p.stderr)
+        with open(plist + ".new", "rb") as f:
+            parsed = plistlib.load(f)
+        assert parsed["Label"] == "org.currents.node"
+        assert parsed["ProgramArguments"] == [os.path.join(tricky, "currents-node"), "run", os.path.join(tricky, "node", "config.json")], parsed
+        assert parsed["StandardOutPath"] == os.path.join(tricky, "node", "node.log"), parsed
+    print("ok: join.sh escapes XML-special characters in launchd plist paths")
+
+
+def programs_are_looked_for_on_path_only():
+    """A codex.exe or claude.exe in the current folder (somebody's repository), which shutil.which finds on Windows, is no program that is here."""
+    im = load()
+    with tempfile.TemporaryDirectory() as td:
+        im.shutil.which = lambda name, *a, **kw: os.path.join(td, name + ".exe")
+        im.claude_dir = lambda: os.path.join(td, ".claude")
+        im.codex_config = lambda: os.path.join(td, ".codex", "config.toml")
+        kept = {k: os.environ.pop(k, None) for k in ("CLAUDECODE", "PATH")}
+        os.environ["PATH"] = td + "/empty"
+        try:
+            assert not im.claude_code_here()
+            assert im.set_up_tools() is False
+        finally:
+            for k, v in kept.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+    print("ok: agent programs are looked for on PATH only")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -4595,3 +4687,6 @@ if __name__ == "__main__":
     socket_timeout_handled()
     join_sh_sets_up_again()
     install_sh_says_a_broken_download()
+    join_sh_cron_temp_cleaned()
+    join_sh_plist_escapes_home()
+    programs_are_looked_for_on_path_only()

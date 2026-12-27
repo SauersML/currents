@@ -230,7 +230,7 @@ def main():
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "join.sh"), encoding="utf-8") as f:
             by_hand = f.read().partition("\nby_hand() {")[2].partition("\n}\n")[0]
         codex = os.path.join(work, "codex", "config.toml")
-        write(codex, "[mcp_servers\n")
+        write(codex, "mcp_servers = {}\n")  # refused also by a Python that can't read TOML (before 3.11)
         told = "currents: could not set up Codex: " + quiet(im.codex_tools_in, codex).partition(": ")[2].rstrip("\n") + "\n"
         shown = subprocess.run(["bash", "-c", "by_hand() {" + by_hand + "\n}\nby_hand"], capture_output=True, text=True, timeout=60,
                                input="currents: before\n" + told + "currents: after\nmore\n").stdout

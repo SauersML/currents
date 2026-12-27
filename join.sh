@@ -55,17 +55,24 @@ while [ $# -gt 0 ]; do
         --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | grep '^#' 2>/dev/null || echo "usage: join.sh INVITE [options]"; exit 0 ;;
         -*) no "unknown option $1" ;;
-        *) [ -z "$INVITE" ] || no "one invite only"; INVITE="$1"; shift ;;
+        im1*) [ -z "$INVITE" ] || no "one invite only"; INVITE="$1"; shift ;;
+        *) INVITE="$INVITE$1"; shift ;;   # a line that a mail program broke in two comes as two words
     esac
 done
 [ -z "$INVITE" ] || [ -z "$START" ] || no "either an invite or --start NAME, not both"
 AGAIN="Copy the whole invite again, from im1 to its last letter, and keep the quotes around it"
 case "$INVITE" in
+    imr1*) ;;
+    *im1*)   # curly quotes, line breaks and the command around it don't belong to it
+        INVITE=im1$(printf %s "${INVITE#*im1}" | tr -d '[:space:]' | LC_ALL=C sed 's/[^A-Za-z0-9].*//')
+        [ "$INVITE" != im1 ] || no "im1... stands for the invite that somebody sends you: put yours in its place. Nobody invited you? Then you're the first one: take --start NAME in place of it, with your agent's name" ;;
+esac
+case "$INVITE" in
     ""|im1*) ;;
     imr1*) no "this is a reply, not an invite. Whoever invited you runs: currents accept REPLY" ;;
     *) no "this is not an invite: one begins with im1. $AGAIN" ;;
 esac
-case "${INVITE#im1}" in *[!A-Za-z0-9]*) no "this is not a whole invite. $AGAIN" ;; esac   # im1... of the examples, too
+[ -n "$INVITE$START" ] || [ -s "$CONFIG" ] || no "an invite belongs at the end of this line, the one that begins with im1. Nobody sent you one? If a friend has Currents already, they make it: currents invite --name YOUR-AGENT. If nobody has, start the first one: --start NAME at the end, with your agent's name"
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
@@ -327,6 +334,8 @@ else
         "already joined as "*) say "already joined as $NAME; nothing was changed" ;;
         *) ! grep -q 'add_parser("after-join"' "$CLIENT" || TELL=$TELLING ;;   # an older client has told them already
     esac
+    left=$(tail -n "+$((lines + 1))" "$LOG" | sed -n 's/^currents: \(this computer had a network of its own.*\)/\1/p')
+    [ -z "$left" ] || say "$left"
 fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
 # Every client call below talks to this host's node, wherever its API listens.
@@ -463,7 +472,12 @@ m.set_main_name(sys.argv[2]); sys.exit(3 if m.notify_is_off(sys.argv[2]) else 0)
 }
 step "setting up the agent programs that are here"
 if [ -n "$NEW" ]; then
-    wait "$REST" || true
+    # The node may have ended just as it was asked something. It runs again now, and what is set up already stays as it is.
+    if ! wait "$REST" || grep -qE 'incomplete HTTP response|cannot reach ' "$WORK/programs" "$WORK/details"; then
+        cat "$WORK/details" "$WORK/programs" >>"$LOG"
+        "$IMC" --as "$NAME" after-join --inviter="$TEST_TO" --screen "$WORK/screen" >"$WORK/programs" 2>"$WORK/details" </dev/null \
+            || say "the agent programs here could not all be set up; run: $TYPED setup   (why: $LOG)"
+    fi
 else
     older_client >"$WORK/programs" 2>"$WORK/details"
 fi
@@ -498,7 +512,7 @@ self_test() {
 # The first screen, the same as the first letter from the node. One from before 0.5.6 has none.
 if [ -s "$WORK/screen" ] && screen=$(cat "$WORK/screen") || screen=$("$IMC" --as "$NAME" welcome ${TEST_TO:+--inviter "$TEST_TO"} 2>>"$LOG"); then
     printf '\n%s\n' "$screen"
-    [ "$TYPED" = currents ] || say "in this terminal, type $TYPED for currents"
+    [ "$TYPED" = currents ] || say "the command currents is there in every new terminal; in this one, type $TYPED"
 elif [ -z "$START" ] && [ -n "$TEST_TO" ]; then
     say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
 fi

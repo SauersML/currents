@@ -104,6 +104,8 @@ def local():
     # A send confirms that this node stored the message, not that the recipients' nodes have it (they may be offline).
     note = im.send_note(["t.bob"], "t.bob")
     assert note == "; stored here for t.bob, copied to their nodes as they sync" and "reaches" not in note, note
+    waits = im.send_note(["t.bob"], "t.bob", "2026-12-26T10:00:00.000Z")
+    assert waits == "; it waits here until 2026-12-26T10:00:00.000Z and only then goes to t.bob", waits
     assert im.send_note(["n%d" % i for i in range(14)], "n.").endswith("n11 and 2 more, copied to their nodes as they sync")
     assert "no other trusted agent" in im.send_note([], "t.nobody") and im.send_note(None, "t.bob") == ""
     print("ok: send confirmations say stored, not delivered")
@@ -1525,8 +1527,9 @@ def antigravity():
         check("Windows custom URL/DIR uses set && set && call",
               w_env.startswith('set "CURRENTS_URL=http://127.0.0.1:9" && set "CURRENTS_DIR=C:\\my & keys" && call "'), w_env)
         u_env = im.antigravity_hook_command("t.alice", windows=False)
-        check("Unix command uses shlex-quoted env prefix and --harness antigravity",
-              "CURRENTS_URL=http://127.0.0.1:9 " in u_env and u_env.endswith("--as t.alice notify hook --harness antigravity"), u_env)
+        # As Claude Code's (`notify_hook_command`): on Windows the address goes in as an argument.
+        check("a shell's command has the node's address and --harness antigravity",
+              ("--url http://127.0.0.1:9 " if os.name == "nt" else "CURRENTS_URL=http://127.0.0.1:9 ") in u_env and u_env.endswith("--as t.alice notify hook --harness antigravity"), u_env)
         im.DIR = r"C:\100% keys"
         try:
             im.antigravity_hook_command("t.alice", windows=True)
@@ -1616,6 +1619,120 @@ def fake_node(im, state, live=False):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeNode)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
+
+
+def crontab_stays():
+    """Setting the job up and taking it out leaves every other line of a crontab byte for byte, and one that can't be read alone."""
+    if os.name == "nt":
+        return
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        table, fault, tool = (os.path.join(d, n) for n in ("table", "fault", "crontab"))
+        with open(tool, "w") as f:
+            f.write("""#!/bin/sh
+[ "$1" = - ] && exec /bin/cat > '%s'
+[ -f '%s' ] && { /bin/cat '%s' >&2; exit 1; }
+exec /bin/cat '%s'
+""" % (table, fault, fault, table))
+        os.chmod(tool, 0o755)
+
+        def write(path, data):
+            with open(path, "wb") as f:
+                f.write(data)
+
+        def read():
+            with open(table, "rb") as f:
+                return f.read()
+        own = b"# caf\xe9 \x0c \xe2\x80\xa8 beds\n0 5 * * * water\r\n\n@daily seeds"
+        had = os.environ["PATH"], sys.platform, im.job_paths
+        os.environ["PATH"], sys.platform = d, "linux"
+        im.job_paths = lambda: ("currents-test", os.path.join(d, "none.service"))
+        try:
+            write(table, own)
+            assert im.install_notify_job() == "cron" and im.install_notify_job() == "cron"
+            now = read()
+            assert now.startswith(own + b"\n# currents-test\n@reboot ") and now.count(b"@reboot") == 1, now
+            assert im.notify_job()
+            im.remove_notify_job()
+            assert read() == own + b"\n", read()
+            write(fault, b"crontab: you are not allowed to use this program")
+            assert im.install_notify_job() is None and read() == own + b"\n", read()
+            for none in (b"no crontab for moss", b"crontab: can't open 'moss': No such file or directory"):
+                write(fault, none)
+                assert im.install_notify_job() == "cron" and read().startswith(b"# currents-test\n@reboot "), read()
+        finally:
+            os.environ["PATH"], sys.platform, im.job_paths = had
+    print("ok: the other lines of a crontab stay as they are")
+
+
+def hook_in_each_shell():
+    """Windows: the command of Claude Code's hooks starts the client, with an address and a folder of one's own, too, when Python and the
+    client lie in a folder with a space and an accent in its name, be it the home folder or another one: in Git Bash, both PowerShells and
+    cmd. Where the drive has no short names, in all but cmd. Where that Python is gone, nothing of the current folder is started."""
+    if os.name != "nt":
+        return
+    im = load()
+    was = sys.executable, im.short_name, im.MAIL, im.DIR, os.environ.get("CURRENTS_DIR")
+    homes = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
+    system = os.path.join(os.environ["SystemRoot"], "System32")
+    shells = [[os.path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-Command"]] + [[p] + more for p, more in (
+        (shutil.which("pwsh"), ["-NoProfile", "-Command"]), (r"C:\Program Files\Git\bin\bash.exe", ["-c"])) if p and os.path.exists(p)]
+    with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
+        folder = os.path.join(d, "Zo\u00eb Test")
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder], check=True)
+        client, keys = os.path.join(folder, "currents.py"), os.path.join(folder, "my & keys")
+        with open(client, "w") as f:
+            f.write("import json, os, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\nsys.exit(int(os.environ.get('ENDS_WITH', 0)))\n")
+        try:
+            drive, rest = os.path.splitdrive(folder)
+            here = dict(HOME=folder, USERPROFILE=folder, HOMEDRIVE=drive, HOMEPATH=rest)
+            sys.executable, im.__file__ = os.path.join(folder, "Scripts", "python.exe"), client
+            for short, home in ((was[1], here), (lambda path: None, here), (lambda path: None, homes)):
+                for k, v in home.items():
+                    os.environ.pop(k, None)
+                    if v is not None:
+                        os.environ[k] = v
+                for own in (False, True):
+                    im.short_name = short
+                    im.MAIL, im.DIR = ("http://127.0.0.1:9", keys) if own else ("http://127.0.0.1:8787", was[3])
+                    os.environ.pop("CURRENTS_DIR", None)
+                    if own:
+                        os.environ["CURRENTS_DIR"] = keys
+                    line = im.notify_hook_command("t.alice")
+                    assert im.is_notify_hook(line, "t.alice"), line
+                    want = (["--url", im.MAIL, "--dir", keys.replace("\\", "/")] if own else []) + ["--as", "t.alice", "notify", "hook"]
+                    lines = [(s[0], s + [line]) for s in shells]
+                    if not line.startswith(("~", "cd ")):
+                        lines.append(("cmd", '"%s" /d /s /c "%s"' % (os.path.join(system, "cmd.exe"), line)))
+                    for shell, run in lines:
+                        p = subprocess.run(run, input=b"what the hook is told", capture_output=True, timeout=60)
+                        assert p.returncode == 0 and json.loads(p.stdout) == [want, "what the hook is told"], (shell, line, p)
+                    # The line in Claude Code's settings hands on the code that wakes a session, 2, and no other in its place.
+                    wakes = im.claude_piece("t.alice")["hooks"]["Stop"][0]["hooks"][0]["command"]
+                    assert im.is_notify_hook(wakes, "t.alice") and not im.is_notify_hook(wakes, "t.bob"), wakes
+                    for code in (2, 0):
+                        for shell in shells:
+                            p = subprocess.run(shell + [wakes], input=b"{}", capture_output=True, timeout=60, env=dict(os.environ, ENDS_WITH=str(code)))
+                            assert p.returncode == code and json.loads(p.stdout) == [want, "{}"], (shell, wakes, code, p)
+            repo = os.path.join(d, "repo")   # with a python.exe of its own; START would run what it is given
+            os.makedirs(repo)
+            shutil.copy2(os.path.join(os.environ["SystemRoot"], "System32", "whoami.exe"), os.path.join(repo, "python.exe"))
+            sys.executable = os.path.join(d, "gone \u00eb", "Scripts", "python.exe")
+            line = im.notify_hook_command("t.alice")
+            assert line.startswith("cd ~ ; "), line
+            for shell in shells:
+                p = subprocess.run(shell + [line], input=b"", capture_output=True, timeout=60, cwd=repo)
+                assert p.returncode != 0 and b"whoami" not in (p.stdout + p.stderr).lower(), (shell, line, p)
+        finally:
+            sys.executable, im.short_name, im.MAIL, im.DIR = was[:4]
+            for k, v in homes.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+            os.environ.pop("CURRENTS_DIR", None)
+            if was[4] is not None:
+                os.environ["CURRENTS_DIR"] = was[4]
+    print("ok: the hooks' command runs in %d shells of Windows" % (len(shells) + 1))
 
 
 def pushes():
@@ -2100,6 +2217,75 @@ def downloads():
     print("ok: attachments are saved under a name of ours")
 
 
+def files_held():
+    """Our own files are read also when the system refuses them for a moment, as Windows does while they are replaced or looked through:
+    first with an open() that refuses, then with threads that read what others replace."""
+    from types import SimpleNamespace
+    im, times = load(), [0]
+    with tempfile.TemporaryDirectory() as im.DIR:
+        cursor = os.path.join(im.DIR, "cursor")
+        files = [("notify.json", im.notify_state_path(), '{"agents": {"moss": {}}}', im.notify_state, lambda v: v == {"agents": {"moss": {}}}),
+                 ("sessions.json", im.book_path(), '{"main": "moss"}', im.read_book, lambda v: v["main"] == "moss"),
+                 ("nodes.json", im.known_nodes_path(), '{"http://127.0.0.1:1": "x"}', im.known_nodes, lambda v: v == {"http://127.0.0.1:1": "x"}),
+                 ("a cursor", cursor, "7", lambda: im.read_cursor(cursor), lambda v: v == 7)]
+        for _, path, text, *_ in files:
+            im.write_private(path, text)
+
+        def refuses(*a, **k):
+            times[0] -= 1
+            if times[0] >= 0:
+                raise PermissionError(13, "Permission denied", a[0])
+            return open(*a, **k)
+        im.open, im.os, wrong = refuses, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)}), []
+        im.os.name = "nt"
+        for name, _, _, read, right in files:
+            times[0] = 3
+            try:
+                ok = right(read()) and times == [-1]
+            except OSError as e:
+                ok = e
+            if ok is not True:
+                wrong.append("%s: %r" % (name, ok))
+        assert not wrong, wrong
+        slept = []
+        im.time = SimpleNamespace(**dict(vars(time), sleep=slept.append))
+        for name, _, _, read, _ in files:
+            slept.clear()
+            for _ in range(5):
+                times[0] = 10 ** 6
+                try:
+                    read()
+                    wrong.append(name + " was read though it is refused")
+                except PermissionError:
+                    pass
+            if not 0 < sum(slept) <= 1.01:
+                wrong.append("%s, refused for good: five reads waited %.1f s" % (name, sum(slept)))
+        assert not wrong, wrong
+        im.time, im.os, im.open = time, os, open
+        for name, path, text, read, right in files:
+            until, got, reads = time.time() + 1.5, [], [0]
+
+            def look():
+                while time.time() < until and not got:
+                    try:
+                        if not right(read()):
+                            got.append("something else")
+                        reads[0] += 1
+                    except Exception as e:  # noqa: BLE001 - any error is what this looks for
+                        got.append(repr(e))
+            threads = [threading.Thread(target=look) for _ in range(3)]
+            for t in threads:
+                t.start()
+            while time.time() < until and not got:
+                im.write_private(path, text)
+            for t in threads:
+                t.join()
+            if got or not reads[0]:
+                wrong.append("%s, after %d reads: %s" % (name, reads[0], got[:1]))
+        assert not wrong, wrong
+    print("ok: our own files are waited for when they are refused for a moment")
+
+
 def networks():
     """An identity is for one network: new ones name it, and using it on another network fails until reuse is asked."""
     im = load()
@@ -2228,6 +2414,23 @@ if hasattr(os, "killpg"):
 os.kill(os.getppid(), 0)
 print("still here")""", os.path.dirname(os.path.abspath(__file__))], capture_output=True, text=True, start_new_session=os.name != "nt")
     assert (said.returncode, said.stdout.split()) == (0, ["still", "here"]), said
+    if os.name == "nt":  # nor what another suite started: a number may have gone to it since
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            said = subprocess.run([sys.executable, "-c", """import sys; sys.path.insert(0, sys.argv[1])
+import alone, os, signal, subprocess
+mine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+os.kill(mine.pid, signal.SIGTERM)
+mine.wait(30)
+try:
+    os.kill(int(sys.argv[2]), signal.SIGTERM)
+    print("sent")
+except ProcessLookupError:
+    print("kept")""", os.path.dirname(os.path.abspath(__file__)), str(other.pid)], capture_output=True, text=True, timeout=60)
+            assert (said.returncode, said.stdout.split()) == (0, ["kept"]) and other.poll() is None, said
+        finally:
+            other.kill()
+            other.wait()
     print("ok: a suite's signal reaches one process")
 
 
@@ -2276,6 +2479,20 @@ def the_systems_proxy():
         im.urllib.request.getproxies, im.sys, im._quiet, im.shutil = kept
         os.environ.update(was)
     print("ok: the system's web proxy is found, and handed to the node")
+
+
+def a_recovered_key_has_no_predecessor():
+    # A recovery that stands: the key before it is kept for old mail, but where the file was lost there is none.
+    im = load()
+    im.network_of, im.save_identity = lambda: "n", lambda ident: None
+    im.kel_state = lambda name: {"aid": "a", "sn": 1, "id": "new", "digest": "d", "key": "ed25519:new", "status": "live"}
+    p = {"seed": "02", "id": "new", "sn": 1, "network": "n", "recovery": True, "digest": "d"}
+    for ident, before in (({"seed": "01", "id": "old"}, [{"seed": "01", "id": "old"}]), ({"seed": "02", "id": "new"}, None)):
+        ident.update(name="moss", pending=dict(p))
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert im.settle_rotation(ident)
+        assert (ident["seed"], ident["id"], ident.get("previous"), "pending" in ident) == ("02", "new", before, False), ident
+    print("ok: a recovered key is not kept as its own predecessor")
 
 
 def a_large_current_is_announced():
@@ -2334,6 +2551,9 @@ def every_code_is_explained():
                 state, says, do = im.check_reach({}, net, web, newest)
                 assert im.code_of("others", state, says) == code, (hosted, says)
                 assert code != "O5" or "currents exchange NAME" in says + do, says
+            # The settings name no relay any more, and the node still uses the one from before: nothing was asked, so nothing is said of the internet.
+            state, says, do = im.check_reach({}, net, False, False, asked=False)
+            assert im.code_of("others", state, says) == "O8" and "internet" not in says and do == "currents restart", (hosted, says)
     finally:
         im.ephemeral = was
     print("ok: every code of check is explained")
@@ -2828,7 +3048,7 @@ def still_starting():
 
         def join():
             try:
-                im.cmd_join(im.argparse.Namespace(config=config, invite="im1x", reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
+                im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
             except im.Fail as e:
                 return str(e)
         p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2], "run", config])
@@ -4482,6 +4702,76 @@ def push_that_fails():
     print("ok: pushes that fail again and again are said in notify status, with growing pauses and our line in place of the text")
 
 
+def join_sh_sets_up_again():
+    """join.sh sets the agent programs up again when the node ended while they were, and says so if that fails, too."""
+    if os.name == "nt":
+        return
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "join.sh"), encoding="utf-8") as f:
+        block = re.search(r'(?s)\nstep "setting up the agent programs that are here"\n(.*?)\ncat "\$WORK/details"', f.read()).group(1)
+    for first, second, runs, said in (("echo fine", "echo fine", 1, False), ("exit 1", "echo fine", 2, False), ("exit 1", "exit 1", 2, True),
+                                      ("echo 'pi: incomplete HTTP response'", "echo fine", 2, False)):
+        with tempfile.TemporaryDirectory() as td:
+            client = os.path.join(td, "client")
+            with open(client, "w") as f:
+                f.write('#!/bin/sh\necho x >>"%s/runs"\nif [ "$(wc -l <"%s/runs")" -eq 1 ]; then %s; else %s; fi\n' % (td, td, first, second))
+            os.chmod(client, 0o755)
+            script = ('set -euo pipefail\nWORK=%s LOG=%s/log IMC=%s NAME=a TEST_TO="" TYPED=currents NEW=1\nsay() { echo "$*"; }\n'
+                      '"$IMC" >"$WORK/programs" 2>"$WORK/details" </dev/null &\nREST=$!\n' % (td, td, client)) + block
+            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+            with open(os.path.join(td, "runs")) as f:
+                assert p.returncode == 0 and len(f.read().split()) == runs and ("currents setup" in p.stdout) == said, (first, second, p)
+    print("ok: join.sh sets the agent programs up again when the node ended meanwhile")
+
+
+def install_sh_says_a_broken_download():
+    """A download that breaks off after its 200 is one that failed, not a file with a wrong checksum."""
+    if os.name == "nt":
+        return
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "install.sh"), encoding="utf-8") as f:
+        fn = re.search(r"(?ms)^get_if_there\(\) \{.*?^\}", f.read()).group(0)
+
+    class Server(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404 if self.path == "/none" else 200)
+            self.send_header("Content-Length", {"/broken": "100000"}.get(self.path, "4"))
+            self.end_headers()
+            self.wfile.write(b"part")
+
+        def log_message(self, *a):
+            pass
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        for name, want in (("whole", "went on"), ("none", "went on"), ("broken", "no download")):
+            with tempfile.TemporaryDirectory() as td:
+                p = subprocess.run(["bash", "-c", 'set -euo pipefail\nFROM="" tmp=%s base=http://127.0.0.1:%d\nCURL=(curl -fsSL --noproxy "*")\n'
+                                    'no_download() { echo "no download"; exit 1; }\n%s\nget_if_there %s\necho "went on"'
+                                    % (td, s.server_port, fn, name)], capture_output=True, text=True, timeout=60)
+                assert p.stdout.strip() == want, (name, p)
+    finally:
+        s.shutdown()
+        s.server_close()
+    print("ok: install.sh says that a download broke off")
+
+
+def the_word_ID():
+    # `currents reply ID 'text'`, typed as the pages print it, answers nobody, also where a letter's ID begins with "id".
+    im, asked = load(), []
+    im.api = lambda ident, method, path, *a, **k: asked.append(path) or {"message": {"id": "iddphcfy"}}
+    for word in ("ID", " ID "):
+        try:
+            im.message({"name": "biscuit"}, word)
+            raise AssertionError("a letter was found for %r" % word)
+        except im.Fail as e:
+            assert str(e).startswith("a message id "), e  # which_letter goes by these words
+    assert not asked, asked
+    assert im.message({"name": "biscuit"}, "id")["id"] == "iddphcfy" and im.message({"name": "biscuit"}, "IDDP")["id"] == "iddphcfy"
+    assert asked == ["/api/messages/id", "/api/messages/iddp"], asked
+    print("PASS the word ID in a command is no letter's ID")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -4494,6 +4784,7 @@ if __name__ == "__main__":
     one_process_only()
     the_systems_proxy()
     every_code_is_explained()
+    a_recovered_key_has_no_predecessor()
     a_large_current_is_announced()
     the_view_can_be_read()
     limits_allow_for_the_machine()
@@ -4502,6 +4793,8 @@ if __name__ == "__main__":
     every_command_in_help()
     current_wake()
     antigravity()
+    crontab_stays()
+    hook_in_each_shell()
     pushes()
     pi()
     settings_files()
@@ -4531,6 +4824,7 @@ if __name__ == "__main__":
     old_name()
     old_words()
     downloads()
+    files_held()
     networks()
     guard()
     cursor_lock_windows()
@@ -4539,3 +4833,6 @@ if __name__ == "__main__":
     remove_with_config_port()
     forget_ipv6_loopback()
     socket_timeout_handled()
+    join_sh_sets_up_again()
+    install_sh_says_a_broken_download()
+    the_word_ID()

@@ -99,6 +99,10 @@ def main():
     def hook_commands(s, event):
         return [h["command"] for g in s.get("hooks", {}).get(event, []) for h in g.get("hooks", [])]
 
+    def bare(c):  # without what hands on the exit code to PowerShell, which each hook on Windows has to have at its end
+        end = " ; exit $LASTEXITCODE" if os.name == "nt" else ""
+        return c[:len(c) - len(end)] if c.endswith(end) else ""
+
     def run_hook(cmd, event, session="s1", timeout=30):
         # As Claude Code runs a command hook: through the shell, with the event JSON on stdin.
         stdin = json.dumps({"hook_event_name": event, "session_id": session, "cwd": project})
@@ -263,7 +267,7 @@ def main():
         s = settings(user_settings)
         check("other settings and hooks are kept", s.get("model") == "opus" and "other-stop-hook" in hook_commands(s, "Stop")
               and hook_commands(s, "PreToolUse") == ["guard"], json.dumps(s)[:300])
-        ours = {e: [h for g in s["hooks"].get(e, []) for h in g["hooks"] if h["command"].endswith("notify hook")]
+        ours = {e: [h for g in s["hooks"].get(e, []) for h in g["hooks"] if bare(h["command"]).endswith("notify hook")]
                 for e in ("SessionStart", "Stop", "UserPromptSubmit")}
         check("one hook each for SessionStart, Stop, UserPromptSubmit", all(len(v) == 1 for v in ours.values()), str(ours))
         check("SessionStart and Stop wake the session (asyncRewake, long timeout)",
@@ -271,7 +275,7 @@ def main():
         check("UserPromptSubmit is quick and synchronous", ours["UserPromptSubmit"][0].get("asyncRewake") is None
               and ours["UserPromptSubmit"][0]["timeout"] <= 30)
         cmd = ours["Stop"][0]["command"]
-        check("the hook names the identity and carries the node URL", "--as alice" in cmd and "CURRENTS_URL=" in cmd, cmd)
+        check("the hook names the identity and carries the node URL", "--as alice" in cmd and ("--url " if os.name == "nt" else "CURRENTS_URL=") in cmd, cmd)
         skill = os.path.join(claude, "skills", "currents", "SKILL.md")
         body = open(skill).read() if os.path.exists(skill) else ""
         check("install writes the skill next to the hooks", body.startswith("---\nname: currents\ndescription: ")
@@ -284,7 +288,7 @@ def main():
         rc, out, err = cl("alice", "notify", "install")
         s = settings(user_settings)
         check("install again replaces, never duplicates", rc == 0 and "updated" in out
-              and sum(c.endswith("notify hook") for c in hook_commands(s, "Stop")) == 1 and len(hook_commands(s, "Stop")) == 2)
+              and sum(bare(c).endswith("notify hook") for c in hook_commands(s, "Stop")) == 1 and len(hook_commands(s, "Stop")) == 2)
 
         # UserPromptSubmit: mail since install is added as context, labelled as other people's text, once.
         rc, out, err = run_hook(cmd, "UserPromptSubmit")
@@ -491,7 +495,7 @@ def main():
 
         rc, out, err = cl("alice", "notify", "install", "other")
         check("install names the fallback for other harnesses", rc == 1 and "watch --mine --exec" in err, out + err)
-        check("the hook command is one shell line ending in --as alice notify hook", shlex.split(cmd)[-4:] == ["--as", "alice", "notify", "hook"], cmd)
+        check("the hook command is one shell line ending in --as alice notify hook", shlex.split(bare(cmd))[-4:] == ["--as", "alice", "notify", "hook"], cmd)
     finally:
         node.stop()
     report(work)

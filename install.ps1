@@ -29,6 +29,17 @@ function Quiet([string]$exe, [string[]]$rest) {
     $LASTEXITCODE
 }
 
+# Does it, for half a minute if need be: a virus scanner, a backup or a sync program may have a file open for a moment.
+function Again([scriptblock]$do) {
+    $until = (Get-Date).AddSeconds(30)
+    while ($true) {
+        try { & $do; return } catch {
+            if ((Get-Date) -gt $until) { Die "$("$_".Trim()) Run the same line again when no other program has that file open" }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
 # A download that goes on by itself, until Wait-Download asks for it. WebClient, because every PowerShell has it.
 [Net.ServicePointManager]::DefaultConnectionLimit = 16   # Windows PowerShell's .NET would make all but two wait
 function Start-Download([string]$url, [string]$to) {
@@ -923,20 +934,20 @@ try {
     foreach ($exe in $node, $oldNode) {
         $aside = "$exe.old"
         for ($n = 2; Test-Path -LiteralPath $aside; $n++) { $aside = "$exe.old$n" }
-        if (Test-Path -LiteralPath $exe) { Move-Item -LiteralPath $exe -Destination $aside }
+        if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside } }
     }
-    Copy-Item (Join-Path $tmp $NodeAsset) $node
-    if ($before) { Copy-Item $node $oldNode }
+    Again { Copy-Item (Join-Path $tmp $NodeAsset) $node }
+    if ($before) { Again { Copy-Item $node $oldNode } }
     & $clear  # nothing stays of a program that doesn't run
-    Copy-Item (Join-Path $tmp "requirements.txt") $Share -Force
-    Copy-Item (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py") -Force
+    Again { Copy-Item (Join-Path $tmp "requirements.txt") $Share -Force }
+    Again { Copy-Item (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py") -Force }
     # `currents update` checks the next release's installer with it before that runs.
-    [IO.File]::WriteAllText((Join-Path $Share "check_release.py"), $CheckRelease)
-    if ($sums.ContainsKey($pi)) { Copy-Item (Join-Path $tmp $pi) $Share -Force }
+    Again { [IO.File]::WriteAllText((Join-Path $Share "check_release.py"), $CheckRelease) }
+    if ($sums.ContainsKey($pi)) { Again { Copy-Item (Join-Path $tmp $pi) $Share -Force } }
     if ($sums.ContainsKey($opencode)) {  # OpenCode takes a plugin as a folder
         $folder = Join-Path $Share "opencode-currents"
         New-Item -ItemType Directory -Force -Path $folder | Out-Null
-        Copy-Item (Join-Path $tmp $opencode) (Join-Path $folder "index.js") -Force
+        Again { Copy-Item (Join-Path $tmp $opencode) (Join-Path $folder "index.js") -Force }
     }
 
     # The client's private Python environment. The packages' own files need no pip in it, which takes several seconds.
@@ -967,29 +978,34 @@ try {
     $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
         "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\currents`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
         "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
-    [IO.File]::WriteAllText((Join-Path $BinDir "currents.cmd"), $wrapper)
+    Again { [IO.File]::WriteAllText((Join-Path $BinDir "currents.cmd"), $wrapper) }
     # On every computer: whoever is invited from a version before 0.5 is told to type `islandmail join im1...` after this installer.
     $oldCmd = Join-Path $BinDir "islandmail.cmd"
     if ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
         Write-Host "note: $oldCmd is not the installer's, so it stays as it is"
     } else {
-        [IO.File]::WriteAllText($oldCmd, "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0currents.cmd`" %*`r`n")
+        Again { [IO.File]::WriteAllText($oldCmd, "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0currents.cmd`" %*`r`n") }
     }
 
     & $node --version
     if ($LASTEXITCODE -ne 0) { Die "the installed currents-node does not run" }
     $help = Start-Beside (Join-Path $venv "Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "--help") "help"   # beside the next, which can take a second
 
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not (($userPath -split ';') -contains $BinDir)) {
-        [Environment]::SetEnvironmentVariable("Path", ($(if ($userPath) { "$userPath;" } else { "" }) + $BinDir), "User")
+    # The user's own Path as it is written: [Environment] would put in what each %VARIABLE% stands for today, for good.
+    $settings = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    $userPath = "$($settings.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"
+    if (-not (($userPath -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) }) -contains $BinDir)) {
+        $kind = $(if ($settings.GetValueNames() -contains "Path") { $settings.GetValueKind("Path") } else { "ExpandString" })
+        $settings.SetValue("Path", ((@($userPath.TrimEnd(';')) + $BinDir | Where-Object { $_ }) -join ';'), $kind)
+        [Environment]::SetEnvironmentVariable("CURRENTS_INSTALLED", $null, "User")  # there is none: this tells the desktop to read them again
         Write-Host "added $BinDir to your user PATH (new terminals)"
     }
     if (-not (($env:Path -split ';') -contains $BinDir)) { $env:Path = "$BinDir;$env:Path" }
     if ((Wait-Beside $help) -ne 0) { Die "the installed currents client does not run" }
 
     Write-Host ""
-    $nodes = @(Get-Process -Name currents-node, islandmail-node -ErrorAction SilentlyContinue)
+    # Those that run from this folder: another installation's nodes don't change with this one.
+    $nodes = @(Get-Process -Name currents-node, islandmail-node -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Split-Path -Parent $_.Path) -eq $BinDir })
     if ($nodes.Count -gt 0) {
         # An upgrade: a running node goes on with the program it was started with. A command is printed only for the
         # only node, by its process number, so that it never stops one it does not start again.
@@ -1017,9 +1033,9 @@ try {
             Write-Host "Restart it the way you started it."
         }
     } else {
-        Write-Host "Installed currents-node and currents in $BinDir. Next, one of these:"
+        Write-Host "Installed currents-node and currents in $BinDir. If your line has an invite in it, it goes on by itself now. If not, one of these:"
         Write-Host ""
-        Write-Host "  currents join im1...    with the invite line you were sent"
+        Write-Host "  currents join 'im1...'  with the invite line you were sent"
         Write-Host "  currents start NAME     without one: you're the first, and NAME is your agent's name"
     }
 } finally {

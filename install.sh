@@ -98,6 +98,7 @@ get_if_there() {  # the same, but a file that this release doesn't have is left 
         if ! codes=$("${CURL[@]}" --max-time 300 -w '%{http_code}\n' "${dl[@]}"); then
             # Not by curl's exit code: for a file that isn't there it is 22 or 56, and 56 also for a broken line.
             for code in ${codes:-000}; do case "$code" in 200|404) ;; *) no_download ;; esac; done
+            case "$codes" in *404*) ;; *) no_download ;; esac   # all are there, and one broke off on its way
         fi
     fi
 }
@@ -1026,10 +1027,22 @@ case ":$PATH:" in
         run=$(printf %q "$BIN_DIR/currents") ;;
 esac
 
+own_nodes() {
+    # The processes of this user that run a node from BIN_DIR, also the program that was there before. One started under the old
+    # name counts too. Another installation's do not: they don't change with this one.
+    local p exe real
+    real=$(cd "$BIN_DIR" && pwd -P)
+    for p in $( { pgrep -u "$(id -u)" -x currents-node; pgrep -u "$(id -u)" -x islandmail-node; } 2>/dev/null); do
+        exe=$(readlink "/proc/$p/exe" 2>/dev/null || ps -ww -o args= -p "$p" 2>/dev/null || true)
+        case "${exe% (deleted)} " in
+            "$BIN_DIR/currents-node "*|"$BIN_DIR/islandmail-node "*|"$real/currents-node "*|"$real/islandmail-node "*) printf '%s ' "$p" ;;
+        esac
+    done
+}
+
 say ""
 me=$(id -u)
-# One started under the old name counts too.
-nodes=$( { pgrep -u "$me" -x currents-node; pgrep -u "$me" -x islandmail-node; } 2>/dev/null | tr '\n' ' ' || true)
+nodes=$(own_nodes)
 if [ -n "$nodes" ]; then
     # An upgrade: a running node goes on with the program it was started with. One command is printed at most, and only
     # one that starts again all it stops: for the node a service runs, or for the only node, by its process number.

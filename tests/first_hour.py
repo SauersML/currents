@@ -147,7 +147,7 @@ def main():
         # Somebody else on the same computer: a folder of their own, the same usual port.
         line, theirs = invite("moss", "kestrel"), "127.0.0.1:%d" % ports["finch"][1]
         got = go("kestrel", "join", line, api=theirs)
-        free = re.search(r"--api (127\.0\.0\.1:\d+)$", got[1].strip())
+        free = re.search(r"--api (127\.0\.0\.1:\d+)$", got[1], re.M)
         check("a second person on this computer reads which --api to add, and nothing is set up", got[0] == 1 and free
               and not os.path.exists(at("kestrel", "node")), got[1])
         if free:

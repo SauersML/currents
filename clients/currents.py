@@ -71,6 +71,12 @@ def home_folder():
     return old if os.path.isdir(old) and not os.path.isdir(new) else new
 
 
+if __name__ == "__main__":
+    # `--url URL --dir FOLDER` before everything else are CURRENTS_URL and CURRENTS_DIR, for a line that has to run in PowerShell, too.
+    while len(sys.argv) > 2 and sys.argv[1] in ("--url", "--dir"):
+        os.environ["CURRENTS_" + sys.argv[1][2:].upper()] = sys.argv[2]
+        del sys.argv[1:3]
+
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
@@ -1880,8 +1886,17 @@ def no_relay_said():
             "network here, perhaps a company's, blocks them")
 
 
+def start_line(config, exe="currents-node"):
+    # The command that starts the node of CONFIG. On Windows a node typed into a terminal ends with its window; `restart` starts one apart.
+    if os.name != "nt":
+        return as_typed(exe, "run", config)
+    usual = os.path.normcase(os.path.abspath(config)) == os.path.normcase(os.path.abspath(default_config()))
+    return as_typed("currents", "restart", *([] if usual else ["--config", config]),
+                    *([] if exe == "currents-node" or os.path.normcase(exe) == os.path.normcase(installed_node()) else ["--bin", exe]))
+
+
 def start_again(config):
-    return "It may be restarting; if it stays away, start it with: " + as_typed("currents-node", "run", config)
+    return "It may be restarting; if it stays away, start it with: " + start_line(config)
 
 
 _node_info = {}
@@ -2438,14 +2453,14 @@ def cmd_whoami(a):
         print(names_rule() + " To pick this session's name: currents name WORD")
 
 
-def typed(text):
+def typed(text, other=" A file goes with --file"):
     # The words of a letter: TEXT, or with "-" what comes on stdin.
     if text != "-":
         return text or ""
     try:
         return sys.stdin.read().removeprefix("\ufeff")  # some Windows programs begin with this mark
     except UnicodeDecodeError:
-        raise Fail("what came on stdin is not text in UTF-8, so nothing was sent. A file goes with --file") from None
+        raise Fail("what came on stdin is not text in UTF-8, so nothing was sent." + other) from None
     except AttributeError:
         raise Fail("there is no stdin to read the text from, so nothing was sent") from None
 
@@ -3280,6 +3295,17 @@ def listen_port(a):
     return port, addrs
 
 
+def own_address(listen):
+    # The IPv4 address in LISTEN, IP:PORT, if this computer has it itself: behind a router it is the router's.
+    ip = listen.rpartition(":")[0]
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((ip, 0))
+        return ip
+    except OSError:
+        return None
+
+
 def first_run(config, inv, a):
     # A fresh host: node key, trust file (this node only, for the invited names) and config, then start the node.
     folder = os.path.dirname(config)
@@ -3296,6 +3322,10 @@ def first_run(config, inv, a):
            "identities_dir": os.path.join(DIR, "identities")}  # the node signs posts with these keys
     if system_proxy():
         cfg["proxy"] = system_proxy()
+    # Without a relay the others come to the address in --listen or not at all: so the node listens there and nowhere else.
+    only = own_address(a.listen) if a.listen and not inv["relay"] else None
+    if only:
+        cfg["iroh_ip"] = only
     # Whatever is here without a config is of a try that was cut off. The config comes last and whole, so with it all is there;
     # the 0 says that no program was started yet. Owner-only whatever the umask: the node refuses files others can write.
     set_aside(config)
@@ -3312,7 +3342,7 @@ def first_run(config, inv, a):
                       os.path.join(folder, "node.log")))
     sys.stderr.write("currents: new node %s in %s (network %s, relay %s); started it (pid %d, log node.log). "
                      "If it doesn't run, for example after a reboot, start it with: %s\n"
-                     % (key, folder, inv["network"], json.dumps(inv["relay"]), pid, as_typed(exe, "run", config)))
+                     % (key, folder, inv["network"], json.dumps(inv["relay"]), pid, start_line(config, exe)))
 
 
 def has_config(config):
@@ -3445,6 +3475,23 @@ def invited_names(names, exact):
     return ",".join(n.strip()[:-1] if n.strip().endswith(".") else n.strip() for n in names.split(","))
 
 
+def relays_of(cfg, trust):
+    # The relays a node uses: those in its config CFG and those in its trust file TRUST.
+    with open(trust, encoding="utf-8") as f:
+        return list(cfg.get("relay") or []) + list(json.load(f).get("relays") or [])
+
+
+def said_of_reach(config):
+    # For who invites from a node that listens on this computer alone.
+    try:
+        _, cfg, _, trust = node_config(config)
+        alone = ipaddress.ip_address(cfg.get("iroh_ip") or "0.0.0.0").is_loopback and not relays_of(cfg, trust)
+    except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    return ("currents: Nobody on another computer can use this invite: your node listens at %s alone, which is this computer, and uses no "
+            "relay. How to change that: https://github.com/SauersML/currents/blob/main/docs/node.md#one-computer-alone\n" % cfg["iroh_ip"]) if alone else ""
+
+
 def said_of_sessions(out):
     # Whom an invite lets in beside the names it is for.
     alone = out.get("alone") or []
@@ -3533,6 +3580,7 @@ def cmd_invite(a):
     if out.get("full") is False:  # an invited node fetches its mail at each sync
         sys.stderr.write("currents: their computer gets only the mail between %s and the agents here (--full: everything). "
                          "It can take half a minute to arrive\n" % a.name)
+    sys.stderr.write(said_of_reach(a.config))
 
 
 def invited_into(ident, a):
@@ -3633,7 +3681,8 @@ def invite_each(a):
     if a.full and len(left) < len(names):
         sys.stderr.write(FULL_TRUST % "NAME")
     sys.stderr.write("currents: whoever uses a line first has that name, so send each person only their own row. Leave this computer "
-                     "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n")
+                     "on until they have joined. A text to send along: https://github.com/SauersML/currents/blob/main/docs/invite.md\n"
+                     + said_of_reach(a.config))
     if left:
         raise Fail("%d of %d names left out, for the reasons above" % (len(left), len(names)))
 
@@ -4306,7 +4355,19 @@ def ask_github():
         return None, None, True
 
 
-def check_program(newest, running):
+def may_ask():
+    # Whether `check` asks GitHub: not where this computer's network uses no relay, so that nothing leaves it unless somebody says so.
+    try:
+        _, cfg, _, trust = node_config(None)
+        return bool(relays_of(cfg, trust))
+    except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+
+
+NOT_ASKED = "%s: this network uses no relay, so nothing outside is asked. To ask GitHub all the same"
+
+
+def check_program(newest, running, asked=True):
     ours = version_of(VERSION)
     try:
         there = version_of(_quiet(node_exe(None), "--version").stdout)
@@ -4320,6 +4381,8 @@ def check_program(newest, running):
         return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if by_installer() else INSTALL
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)), "currents restart"
+    if not asked:
+        return "unknown", NOT_ASKED % (version_text(ours) + "; whether that is the newest can't be seen"), "currents check --web"
     if not newest:
         return "unknown", "%s; whether that is the newest can't be seen from here" % version_text(ours), None
     return "good", "%s, the newest" % version_text(ours), None
@@ -4434,7 +4497,9 @@ def check_reach(info, net, web, newest=True):
     return "note" if net["invited"] else "wrong", says, "currents check"
 
 
-def check_clock(ahead):
+def check_clock(ahead, asked=True):
+    if not asked:
+        return "unknown", NOT_ASKED % "there is nothing to compare it with", "currents check --web"
     if ahead is None:
         return "unknown", "there is nothing to compare it with from here", None
     if abs(ahead) < 120:
@@ -4548,7 +4613,8 @@ def cmd_check(a):
             rows[what] = ask()
         except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
             rows[what] = ("unknown", "this could not be looked at", None)
-    asking = threading.Thread(target=lambda: web.__setitem__(0, ask_github()), daemon=True)
+    ask = a.web or may_ask()
+    asking = threading.Thread(target=lambda: web.__setitem__(0, ask_github()) if ask else None, daemon=True)
     asking.start()
     rows["node"], info = check_node()
     try:
@@ -4575,11 +4641,11 @@ def cmd_check(a):
                 pass
     asking.join(25)
     newest, ahead, reached = web[0]
-    row("program", lambda: check_program(newest, version_of((info or {}).get("build"))))
+    row("program", lambda: check_program(newest, version_of((info or {}).get("build")), ask))
     off = "unknown", "can't be seen until the node works", None
     row("joined", lambda: off if closed else check_joined(info, net, ident, book))
     row("others", lambda: off if closed else check_reach(info, net, reached, bool(newest)))
-    row("clock", lambda: check_clock(ahead))
+    row("clock", lambda: check_clock(ahead, ask))
     row("disk", check_disk)
     row("waking", lambda: check_waking(book, key))
     row("waiting", lambda: off if closed or not ident else check_waiting(ident))
@@ -4634,6 +4700,7 @@ def ident_names(names, under):
 
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
+    a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
     try:
         inv = read_invite(node_exe(a), a.invite)
     except Fail as e:
@@ -6563,17 +6630,44 @@ def claude_hook_names(folder):
     return names
 
 
+def short_name(path):
+    # The name without spaces and accents that Windows gives PATH; None on a drive that has none.
+    short = ctypes.create_unicode_buffer(32768)
+    return short.value if ctypes.WinDLL("kernel32").GetShortPathNameW(ctypes.c_wchar_p(path), short, len(short)) else None
+
+
+def shell_word(path):
+    # The program PATH as the first word of a line. On Windows Claude Code has PowerShell run its hooks where there is no Git Bash, and
+    # there a path in quotes at the start of a line is a text and no program. So it goes without them: under its own name, the short one,
+    # or from the home folder, which Git Bash and PowerShell know as ~ (cmd doesn't).
+    if os.name != "nt":
+        return shlex.quote(path)
+    home = os.path.expanduser("~")
+    for p in (path, short_name(path), "~" + path[len(home):] if path.lower().startswith(home.lower() + "\\") else None):
+        if p and re.fullmatch(r"[\w:/.~+-]+", p.replace("\\", "/"), re.ASCII):
+            return p.replace("\\", "/")
+    return shlex.quote(path.replace("\\", "/"))
+
+
+def shell_argument(val):
+    # The same for a word further on, where quotes do no harm. Those that cmd knows, too, unless a shell would read something in them.
+    if os.name != "nt":
+        return shlex.quote(val)
+    return val if re.fullmatch(r"[\w:/.~+-]+", val, re.ASCII) else '"%s"' % val if not re.search(r'["$`%!\\]', val) else shlex.quote(val)
+
+
 def notify_hook_command(name, start=True):
-    # Runs under Claude Code's shell (bash, also Git Bash on Windows). Node URL and key folder go in as they are now. Not START:
-    # for somebody who reads or types it.
-    parts = []
-    if MAIL != "http://127.0.0.1:8787":
-        parts.append("CURRENTS_URL=" + shlex.quote(MAIL))
-    if env_var("DIR"):
-        parts.append("CURRENTS_DIR=" + shlex.quote(DIR))
-    exe = sys.executable.replace("\\", "/") if os.name == "nt" else sys.executable
+    # Runs under Claude Code's shell. Not START: for somebody who reads or types it. Node URL and key folder go in as they are now:
+    # on Windows as arguments, as PowerShell has no VARIABLE=value before a command.
+    url, folder = MAIL if MAIL != "http://127.0.0.1:8787" else None, DIR if env_var("DIR") else None
     me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
-    return " ".join(parts + [shlex.quote(exe)] + (["-c", '"%s"' % START] if start else []) + [shlex.quote(me), "--as", shlex.quote(name), "notify", "hook"])
+    parts = [shell_word(sys.executable)] + (['-c "%s"' % START] if start else []) + [shell_argument(me)]
+    if os.name == "nt":
+        parts += ["--url", shell_argument(url)] if url else []
+        parts += ["--dir", shell_argument(os.path.abspath(folder).replace("\\", "/"))] if folder else []
+    else:
+        parts = [k + "=" + shlex.quote(v) for k, v in (("CURRENTS_URL", url), ("CURRENTS_DIR", folder)) if v] + parts
+    return " ".join(parts + ["--as", shlex.quote(name), "notify", "hook"])
 
 
 def antigravity_hooks_path():
@@ -9732,7 +9826,9 @@ def cmd_mcp(a):
 
 
 def cmd_live_open(a):
-    agent, puts, gets = (a.with_, 1, 1) if a.with_ else (a.to, 1, 0) if a.to else (a.from_, 0, 1)
+    agent, puts, gets = next(way for way in ((a.with_, 1, 1), (a.to, 1, 0), (a.from_, 0, 1)) if way[0] is not None)
+    if not agent.strip("@ "):
+        raise Fail("name the other agent, as in --with bob")
     live_start(a, "/api/live/open?" + urllib.parse.urlencode(
         {"name": a.name, "agent": agent.lstrip("@"), "puts": puts, "gets": gets, "for": a.for_}))
 
@@ -9771,6 +9867,13 @@ def cmd_live_offer(a):
     os._exit(0 if len(closed) == len(guests) else 1)
 
 
+def open_shell(program):
+    # Whether PROGRAM is a shell that takes its commands from the other agent: no script or command is among its arguments.
+    name = os.path.splitext(os.path.basename(program[0]))[0].lower()
+    marks = ("-", "/") if name in ("cmd", "powershell", "pwsh") else ("-",)
+    return name in SHELLS and all(w.startswith(marks) for w in program[1:])
+
+
 def live_program(a):
     # The program after `--` can start here, and a shell only if that is meant.
     if a.program:
@@ -9778,8 +9881,7 @@ def live_program(a):
             raise Fail("either --hold or a program after --, not both")
         if not typed_program(a.program[0]):
             raise Fail("there is no program %s here" % a.program[0])
-        shell = os.path.splitext(os.path.basename(a.program[0]))[0].lower() in SHELLS and a.program[1:2] in ([], ["-i"], ["-l"], ["-s"])
-        if shell and not a.let_them_type and not getattr(a, "to", None):
+        if open_shell(a.program) and not a.let_them_type and not getattr(a, "to", None):
             raise Fail("a shell at your end lets the other agent run any command here as you; if this machine's owner "
                        "wants that, add --let-them-type")
     if a.again and not a.program:
@@ -9825,6 +9927,8 @@ def live_rounds(a, path):
         if not (why if a.offer else broken and a.again) or a.until and time.time() * 1000 >= a.until:
             return code
         times = 2
+        if a.offer and why == "finished":
+            continue  # who comes back at once finds it: only a guest's visit brings the next round
         # The longer it has been away, the less often it is asked.
         away = time.time() - since
         time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))
@@ -9839,7 +9943,7 @@ def _live_ends(r):
 
 
 def cmd_live_write(a):
-    text = typed(a.text)
+    text = typed(a.text, " A file or a program goes through a connection opened without --hold")
     r = api(load_identity(a.as_), "POST", "/api/live/write?" + urllib.parse.urlencode(
         {"of": a.id.lstrip("@"), "end": int(a.end)}), text.encode())
     print("taken" if r["joined"] else "taken; it waits for the other agent to join")
@@ -9919,9 +10023,11 @@ def live_pipe(a, path):
                 try:
                     out.write(data)
                     out.flush()
-                except OSError:
+                except OSError as e:
                     if not program:
-                        raise
+                        # EINVAL: what Windows says of a pipe nobody reads any more.
+                        raise Fail("what took the bytes here has stopped reading, so this end is closed" if e.errno in (errno.EPIPE, errno.EINVAL)
+                                   else "can't write what arrives (%s), so this end is closed" % e.strerror) from None
                     out = open(os.devnull, "wb")  # it has read enough
                 continue
             m = json.loads(data)
@@ -11971,6 +12077,7 @@ def main():
     p = sub.add_parser("check", help="something doesn't work? a line for each thing: good, or what is wrong and the command that helps. "
                                      "Changes nothing, and is safe to pass on")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--web", action="store_true", help="ask GitHub for the newest version and the time also where no relay is used")
     p.set_defaults(fn=cmd_check)
     p = sub.add_parser("exchange", description="Exchange signed key records and recent one-to-one sealed text letters with a trusted peer. "
                                                "Both computers need the updated node and client. Files show names and public keys.")

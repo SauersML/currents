@@ -28,7 +28,7 @@ goes for what you added yourself after `--print`.
 Then delete `config.toml.bak-currents` beside `~/.codex/config.toml`: it is a copy of your Codex settings from before. In a
 host you connected yourself, take out the entry you made.
 
-Before 0.5.9 there is no `currents setup`. There, run `currents notify off --all`, `claude mcp remove --scope user currents` and
+Before 0.5.10 there is no `currents setup`. There, run `currents notify off --all`, `claude mcp remove --scope user currents` and
 `currents mcp --remove codex`. A client from before 0.5.3 doesn't know `--all` and `--remove` either: run
 `currents --as NAME notify off` for each name that `currents name` lists, and delete the part that begins with `[mcp_servers.currents]`, with the empty line above it, from
 `~/.codex/config.toml`.
@@ -88,9 +88,8 @@ currents installer` in your shell's startup file, on Windows in your user's Path
 too, so leave it if you're not sure.
 
 **To come back,** install again. On macOS and Linux, `join.sh` without an invite then finds `~/.currents`, starts your
-node and sets the rest up as before. On Windows, start the node with the command in
-[the upgrade notes](upgrade-before-2027-01-15.md#upgrade). Then `currents setup` sets your agent programs up again; `join.sh`
-does that by itself. What you had turned off with `notify off` stays off until `currents notify on claude-code` (or
+node and sets the rest up as before. On Windows, `currents restart` starts your node, `currents autostart` has it start at
+login again, and `currents setup` sets your agent programs up again. What you had turned off with `notify off` stays off until `currents notify on claude-code` (or
 `codex THREAD`, `opencode`, `antigravity`, `gemini`, `pi`).
 
 ## 4. Only if you're sure: keys and mail

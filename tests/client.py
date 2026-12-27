@@ -2942,6 +2942,51 @@ def options_among_the_words():
     print("ok: an option of people may stand between its words")
 
 
+def wrongly_typed():
+    """A command that was typed in a wrong way: what is said has the right one, and that one is understood."""
+    import shlex
+    im, home = load(), tempfile.TemporaryDirectory()
+    # Nothing answers there, and nothing is found that could be started or set up.
+    env = {k: v for k, v in os.environ.items() if k in ("SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "PYTHONUTF8")}
+    env.update(CURRENTS_URL="http://127.0.0.1:1", CURRENTS_DIR=os.path.join(home.name, "c"), HOME=home.name, USERPROFILE=home.name, PATH="")
+
+    def run(*argv):
+        p = subprocess.run([sys.executable, im.__file__, *argv], capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL, env=env)
+        return p.returncode, p.stderr
+    wrong = []
+    for typed, right in ((("send", "--to", "bob", "hi", "there", "you"), ["send", "--to", "bob", "hi there you"]),
+                         (("--as", "moss", "send", "hi", "there", "--to", "bob"), ["--as", "moss", "send", "--to", "bob", "hi there"]),
+                         (("dm", "bob", "hi", "there"), ["dm", "bob", "hi there"]),
+                         (("reply", "abcd", "hi", "hi", "it's"), ["reply", "abcd", "hi hi it's"]),
+                         (("reply", "abcd", "--dm", "hi", "you"), ["reply", "abcd", "--dm", "hi you"]),
+                         (("current", "send", "garden", "hi", "there"), ["current", "send", "garden", "hi there"]),
+                         (("read", "--as", "bob"), ["--as", "bob", "read"]), (("read", "--to-me", "--as=bob"), ["--as=bob", "read", "--to-me"])):
+        rc, said = run(*typed)
+        line = im.as_typed("currents", *right)
+        if rc != 2 or not said.endswith(": " + line + "\n") or "usage" in said:
+            wrong.append("%s: %s" % (typed, said))
+        rc, said = run(*right)
+        if rc == 2 or "takes no" in said:
+            wrong.append("printed, and yet not understood: %s: %s" % (line, said))
+    for typed, what in ((("read", "zzz"), "currents get zzz"), (("sent", "nobody"), "currents sent --help"), (("identity", "show", "x"), "currents identity show --help"),
+                        (("current", "join", "garden"), "currents current accept NAME"), (("live", "list"), "currents live"),
+                        (("notify", "stop"), "currents notify off"), (("current", "xyzzy"), "invalid choice")):
+        rc, said = run(*typed)
+        if rc != 2 or what not in said or "unrecognized" in said:
+            wrong.append("%s: %s" % (typed, said))
+    # What each command needs is shown with an example that it understands.
+    for name, example in im.EXAMPLES.items():
+        rc, said = run(*name.split())
+        if rc != 2 or "For example: currents %s\n" % example not in said:
+            wrong.append("%s: %s" % (name, said))
+        rc, said = run(*shlex.split(example))
+        if rc == 2:
+            wrong.append("the example %s: %s" % (example, said))
+    assert not wrong, "\n".join(wrong)
+    home.cleanup()
+    print("ok: a command typed in a wrong way is shown the right one")
+
+
 def one_function_for_each_name():
     # Two branches that each bring a function of one name merge without a conflict, and the second one takes the first one's place.
     import ast
@@ -5129,6 +5174,7 @@ if __name__ == "__main__":
     the_view_can_be_read()
     limits_allow_for_the_machine()
     options_among_the_words()
+    wrongly_typed()
     one_function_for_each_name()
     every_command_in_help()
     current_wake()

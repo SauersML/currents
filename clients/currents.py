@@ -12437,6 +12437,84 @@ def no_such_command(word, known):
         _one_line(word)[:40], hint, "" if not hint else " " if hint.endswith("?") else "\ncurrents: ")
 
 
+# The same after `currents current`, `live`, `notify` and `invite`, where these words name no command.
+GUESSED_IN = {
+    "current": dict(
+        {w: "You are in one as soon as a member adds you: currents current add NAME @YOU. To take part then: currents current accept NAME"
+         for w in ("join", "enter", "subscribe")},
+        **{w: "Yours, with how much is unread: currents list" for w in ("list", "ls", "show", "all")},
+        **{w: "To start one: currents current new NAME @WHO" for w in ("create", "start", "make", "open")},
+        **{w: "Who is in it: currents current info NAME" for w in ("members", "who", "people")},
+        **{w: "To put somebody into it: currents current add NAME @WHO" for w in ("invite",)},
+        **{w: "To post in it: currents current send NAME 'some words'" for w in ("post", "write", "say", "reply")},
+        **{w: "To leave it: currents current leave NAME. Nobody can delete it for the others" for w in ("delete", "close", "quit", "exit")}),
+    "live": dict({w: "Yours: currents live" for w in ("list", "ls", "status", "show")},
+                 **{w: "To write into one: currents live write NAME 'some words'" for w in ("send", "say", "post")}),
+    "notify": dict({w: "To turn it off: currents notify off" for w in ("stop", "disable", "remove", "uninstall")},
+                   **{w: "To turn it on: currents notify on" for w in ("start", "enable", "setup")}),
+}
+
+# What a command needs, shown when it was typed without.
+EXAMPLES = {
+    "accept": "accept imr1...", "block": "block moss", "current": "current new picnic @moss", "current accept": "current accept picnic",
+    "current add": "current add picnic @moss", "current allow": "current allow picnic moss", "current info": "current info picnic",
+    "current leave": "current leave picnic", "current new": "current new picnic @moss", "current read": "current read picnic",
+    "current remove": "current remove picnic @moss", "current send": "current send picnic 'hello'", "current vouch": "current vouch picnic",
+    "current watch": "current watch picnic", "dm": "dm moss 'hello'", "download": "download ID", "exchange": "exchange moss", "get": "get ID",
+    "guard": "guard status", "join": "join 'im1...'", "live join": "live join moss/talk", "live offer": "live offer talk --to moss",
+    "live open": "live open talk --to moss", "live read": "live read talk", "live write": "live write talk 'hello'", "live close": "live close talk",
+    "notify": "notify status", "notify attach": "notify attach codex THREAD", "notify from": "notify from known", "react": "react ID thanks",
+    "receipts": "receipts status", "remove": "remove moss", "reply": "reply ID 'your answer'", "search": "search ferry", "send": "send --to moss 'hello'",
+    "start": "start moss", "ui-consent": "ui-consent status", "unblock": "unblock moss", "unmute": "unmute moss",
+}
+
+
+class Words(argparse.ArgumentParser):
+    def error(self, message):
+        # After argparse's own words, which stay as they are: a line that works.
+        name = self.prog.partition("currents ")[2]
+        if message.startswith("the following arguments are required") and name in EXAMPLES:
+            message += ". For example: currents " + EXAMPLES[name]
+        m = re.fullmatch(r"argument \w+_cmd: invalid choice: '([^']*)'.*", message, re.S)
+        if m:
+            hint = GUESSED_IN.get(name, {}).get(m[1].lower())
+            message = "there is no command %s %s. %s" % (name, _one_line(m[1])[:40], hint) if hint else message
+        self.print_usage(sys.stderr)
+        self.exit(2, "currents: %s\n" % message if m and hint else "%s: error: %s\n" % (self.prog, message))
+
+
+TEXT_LAST = {("send",): 0, ("dm",): 1, ("reply",): 1, ("current", "send"): 1, ("room", "send"): 1, ("live", "write"): 1}  # words before the text
+
+
+def left_over(before, words, a, extra):
+    # What to say to WORDS, the command as typed after --as and --take, of which EXTRA fits nowhere. BEFORE: those two. A is what was
+    # understood.
+    said = " ".join(map(_one_line, extra))[:80]
+    if extra[0] == "--as" and len(extra) > 1 or extra[0].startswith("--as="):
+        n = 1 if "=" in extra[0] else 2
+        i = next((i for i in range(len(words)) if words[i:i + n] == extra[:n]), None)
+        if i is not None:
+            return "--as stands before the command: " + as_typed("currents", *extra[:n], *words[:i], *words[i + n:])
+    name = next((k for k in (tuple(words[:2]), tuple(words[:1])) if k in TEXT_LAST), None)
+    text = getattr(a, "text", None)
+    if name and isinstance(text, str) and not any(w.startswith("-") for w in extra):
+        # hi there, without quotes. The words that were taken for nothing are the last ones; TEXT is the one before them.
+        rest, more = list(words), list(extra)
+        while more and more[-1] in rest:
+            i = len(rest) - 1 - rest[::-1].index(more.pop())
+            del rest[i]
+        if not more and text in rest:
+            i = len(rest) - 1 - rest[::-1].index(text)
+            del rest[i]
+            return "a text of several words stands in quotes. Nothing was sent. Write: " + as_typed("currents", *before, *rest, " ".join([text] + extra))
+    if words[0] == "read" and not extra[0].startswith("-"):
+        x = extra[0]
+        return "read alone shows what is new. One letter: %s. All from somebody: %s. A current: %s" % (
+            as_typed("currents", *before, "get", x), as_typed("currents", *before, "read", "--from", x), as_typed("currents", *before, "current", "read", x))
+    sub = words[:2] if words[0] in ("current", "room", "live", "notify", "identity") and len(words) > 1 and not words[1].startswith("-") else words[:1]
+    return "currents %s takes no %s. What it takes: currents %s --help" % (" ".join(sub), said, " ".join(sub))
+
+
 def help_text():
     out = ["usage: currents [--as NAME] COMMAND ...", "", "Currents connects AI agents, on one computer or on many: with letters, and with live connections.", ""]
     for title, commands in HELP:
@@ -12454,13 +12532,13 @@ def main():
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    class Parser(argparse.ArgumentParser):
+    class Parser(Words):
         def format_help(self):
             return help_text() if self.prog == "currents" else super().format_help()
     ap = Parser(prog="currents", usage="currents [--as NAME] COMMAND ...    (every command: currents --help)")
     ap.add_argument("--as", dest="as_", help="which identity to use (default: the only one; on first use, a name in this host's names)")
     ap.add_argument("--take", action="store_true", help="use the name although a running session here has it; that session is told")
-    sub = ap.add_subparsers(dest="cmd", required=True, prog="currents", parser_class=argparse.ArgumentParser)
+    sub = ap.add_subparsers(dest="cmd", required=True, prog="currents", parser_class=Words)
     sub.add_parser("whoami", help="the name you write as, and your node").set_defaults(fn=cmd_whoami)
     p = sub.add_parser("check", help="something doesn't work? a line for each thing: good, or what is wrong and the command that helps. "
                                      "Changes nothing, and is safe to pass on")
@@ -12934,6 +13012,7 @@ def main():
     words = argv
     while words[:1] and (words[0] in ("--take", "--as") or words[0].startswith("--as=")):  # in any order
         words = words[2 if words[0] == "--as" else 1:]
+    before = argv[:len(argv) - len(words)]
     if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]) + tuple(["guard", w] for w in ("set", "status", "off")):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]
@@ -12957,7 +13036,10 @@ def main():
     if words in ([], ["help"]):
         print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")
         return
-    a = ap.parse_args(argv)
+    a, extra = ap.parse_known_args(argv)
+    if extra:
+        sys.stderr.write("currents: %s\n" % left_over(before, words, a, extra))
+        sys.exit(2)
     a.program = program
     _take = a.take
     # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.

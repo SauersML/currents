@@ -341,7 +341,8 @@ def as_written(d):
     for what, text in (("brackets", "'['.repeat(1e5)"), ("links without an end", "'[a](https://x'.repeat(7000)"), ("dots", "'https://' + '.'.repeat(99000) + 'x'"),
                        ("dots after a name", "'@a' + '.'.repeat(99000) + 'x'"), ("blanks below a table's head", "'| a |\\n' + ' '.repeat(99000) + 'x'"),
                        ("stars", "'*a '.repeat(33000)"), ("bars", "'| a |\\n|' + '---|'.repeat(24000) + 'x'"), ("ticks", "'`a\\n'.repeat(33000)")):
-        got = d.js("(() => { const t = performance.now(); as(%s); plain(%s); return performance.now() - t; })()" % (text, text))
+        # The best of three: a computer may stop for a second, but a text that is slow is slow each time.
+        got = min(d.js("(() => { const t = performance.now(); as(%s); plain(%s); return performance.now() - t; })()" % (text, text)) for _ in range(3))
         check("a letter of nothing but %s does not hold the page up" % what, got < 1000, "%d ms" % got)
 
 

@@ -4616,13 +4616,18 @@ impl Node {
     /// after a start, GRANTS_PER_ROUND a round.
     pub fn retake_waiting(&self) -> Result<usize> {
         let now = *self.trust.borrow();
-        let after = self.grants_waiting.lock().unwrap().filter(|(then, _)| *then == now).map_or(0, |(_, row)| row);
+        // A look that has begun goes on to the last grant, whatever changes meanwhile. Then the next begins, if something has.
+        let (mut then, mut after) = self.grants_waiting.lock().unwrap().filter(|(then, row)| *then == now || *row != i64::MAX).unwrap_or((now, 0));
         if after == i64::MAX { return Ok(0); }
-        let next = self.store.grants_waiting(after, GRANTS_PER_ROUND)?;
+        let mut next = self.store.grants_waiting(after, GRANTS_PER_ROUND)?;
+        if next.is_empty() && then != now {
+            (then, after) = (now, 0);
+            next = self.store.grants_waiting(after, GRANTS_PER_ROUND)?;
+        }
         for row in &next {
             if let Err(e) = self.retake_grant(*row) { tracing::warn!("the key grant in row {row}, for mail still sealed here: {e:#}"); }
         }
-        *self.grants_waiting.lock().unwrap() = Some((now, if next.len() < GRANTS_PER_ROUND { i64::MAX } else { next[next.len() - 1] }));
+        *self.grants_waiting.lock().unwrap() = Some((then, if next.len() < GRANTS_PER_ROUND { i64::MAX } else { next[next.len() - 1] }));
         Ok(next.len())
     }
 

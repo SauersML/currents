@@ -58,6 +58,7 @@ function Get-Size([string]$file) {
 }
 # True when the file has arrived, false when there is none at that address. After ten seconds it says what it waits for.
 function Wait-Download($d, [string]$what) {
+    if ($d.Here) { return $true }
     for ($try = 1; ; $try++) {
         $why = $null
         $size, $grew = -1, [Diagnostics.Stopwatch]::StartNew()
@@ -74,6 +75,7 @@ function Wait-Download($d, [string]$what) {
                 }
             }
             Move-Item -Force -LiteralPath $d.Part -Destination $d.To
+            $d.Here = $true
             return $true
         } catch { $why = $_.Exception }
         if (-not $d.Task.IsCompleted) { $d.Client.CancelAsync(); try { [void]$d.Task.Wait(2000) } catch { } }
@@ -83,7 +85,8 @@ function Wait-Download($d, [string]$what) {
         if ($try -eq 3) { Die "could not download $($d.Url): $($why.Message). Does github.com open in a browser here? Nothing was changed" }
         Write-Host "  trying again to download $($d.Url): $($why.Message)"
         Start-Sleep -Seconds 1
-        $d = Start-Download $d.Url $d.To
+        $new = Start-Download $d.Url $d.To
+        foreach ($k in $new.Keys) { $d[$k] = $new[$k] }   # whoever asks for this file again gets the new try
     }
 }
 # A release file on its way into $tmp. With -From it is copied at once.

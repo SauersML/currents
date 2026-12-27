@@ -213,7 +213,7 @@ get_python() {
     if "$own" -I -B "$tmp/get_packages.py" there 2>/dev/null; then echo there >"$tmp/how"; return; fi
     if "$own" -I -B -c 'from cryptography import x509; import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null; then usable=1; fi
     if ! command -v uv >/dev/null; then
-        if [ -n "$usable" ]; then py=$(find_python >/dev/null 2>&1; echo "$py"); else find_python; fi
+        if [ -n "$usable" ]; then py=$(find_python >/dev/null 2>&1; echo "$py") || true; else find_python; fi
         if [ -n "$py" ] && unpack_packages; then echo "packages $py" >"$tmp/how"; return; fi
     fi
     if [ -n "$usable" ]; then echo old >"$tmp/how"; return; fi

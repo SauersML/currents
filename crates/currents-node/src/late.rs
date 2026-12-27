@@ -57,6 +57,8 @@ pub enum Why {
     Other,
     /// Written long before the add came here, whatever its date says.
     Early,
+    /// A guest brought in itself, or somebody at its own computer (open currents).
+    Itself,
 }
 
 /// The add that brought a member in: its envelope, its row here, its date, since when a letter written here can have crossed with
@@ -127,9 +129,10 @@ impl Node {
             let why = match why {
                 Why::Unsaid => format!("what you wrote before {n}'s key came here doesn't go there by itself, as the add doesn't say which key it means"),
                 Why::Other => format!("the key or computer that {n} has now isn't the one it was added with, so what you wrote before that came doesn't go there"),
+                Why::Itself => format!("{n} was brought in by its own computer, so what you wrote before that doesn't go there by itself"),
                 Why::Early => format!("what you wrote before this computer heard that {n} was added doesn't go there by itself"),
             };
-            let helps = if open { format!("If {n} is to read it, send it again") } else { format!("If it is the {n} you mean and they lack it: currents current add {current} @{n}") };
+            let helps = if open { format!("Unless you have sent it again since, {n} lacks it") } else { format!("If it is the {n} you mean and they lack it: currents current add {current} @{n}") };
             json!({ "why": format!("{why}. {helps}"), "name": n })
         }));
         Ok(out)
@@ -379,6 +382,8 @@ impl Node {
         let adds = self.added(current, &names)?;
         let steps = self.store.event_steps(current)?;
         let (now, mut waits, mut unmeant) = (now_ts(), false, Unmeant::new());
+        // What a member has by now, of what the writer was told that it doesn't go there.
+        let mut has: Vec<(String, String, i64)> = Vec::new();
         for name in &names {
             let Some((agent, by_vouch)) = Self::the_one(name, &known, &vouched) else {
                 waits |= !known.iter().chain(&vouched).any(|a| same(&a.name, name));
@@ -389,10 +394,15 @@ impl Node {
             let Some(add) = adds.get(name) else { continue };
             let its_own = steps.iter().find(|r| r.0 == add.env).is_none_or(|(_, _, by, _, node, ..)|
                 !self.trusts_in_full(node) && (same(by, name) || agent.homes.iter().any(|h| fmt_key(h) == *node)));
-            let meant = if its_own { Err(Why::Other) } else { self.meant(add, agent, &known) };
+            let meant = if its_own { Err(Why::Itself) } else { self.meant(add, agent, &known) };
             let key = fmt_key(&agent.key);
             for (who, posts) in &own {
                 let (mut items, mut not) = (Vec::new(), HashSet::new());
+                if self.unmeant_in(current, &who.name).contains_key(name) {
+                    for (env, ..) in posts.iter().filter(|(_, _, keys)| keys.iter().any(|k| self.store.reads_as(k, &key))) {
+                        if let Some(row) = self.store.row_of(env)? { has.push((norm(&who.name), name.clone(), row.id)); }
+                    }
+                }
                 for (env, ts, _) in posts.iter().filter(|(_, ts, keys)| *ts >= add.ts && !keys.iter().any(|k| self.store.reads_as(k, &key))) {
                     if meant.is_err() || *ts < add.from {
                         if let Some(row) = self.store.row_of(env)? { not.insert(row.id); }
@@ -404,7 +414,10 @@ impl Node {
                 }
                 if items.is_empty() { continue }
                 match self.give_in_open(current, who, (agent, by_vouch), add, &items) {
-                    Ok(()) => tracing::info!("{current}: {} posts of {} went to {name}, whose add came here after they were written", items.len(), who.name),
+                    Ok(()) => {
+                        for i in &items { if let Some(row) = self.store.row_of(&i.env)? { has.push((norm(&who.name), name.clone(), row.id)); } }
+                        tracing::info!("{current}: {} posts of {} went to {name}, whose add came here after they were written", items.len(), who.name)
+                    }
                     Err(e) if e.status == 503 && e.message.starts_with(NO_KEM) || e.status == 429 => waits = true,
                     // The guard's answer stands.
                     Err(e) => tracing::warn!("{current}: posts of {} did not go to {name}: {}", who.name, e.message),
@@ -421,6 +434,10 @@ impl Node {
                 of.0 = why;
                 of.1.extend(rows);
             }
+        }
+        for (who, name, row) in has {
+            let Some(of) = all.get_mut(&(current.to_string(), who)) else { continue };
+            if of.get_mut(&name).is_some_and(|(_, rows)| { rows.remove(&row); rows.is_empty() }) { of.remove(&name); }
         }
         Ok(waits)
     }
@@ -1152,6 +1169,27 @@ mod tests {
         assert_eq!(reads(&ops), None, "opened by a grant of somebody who only reads it");
         grant(&mac, &bob);
         assert_eq!(reads(&ops).as_deref(), Some("hello"));
+    }
+
+    /// dana.lab has a second computer that the add doesn't name: nothing goes, and bob is told, on the post, too. When that one is
+    /// gone the post goes, and nothing is said any more.
+    #[test]
+    fn what_goes_after_all_is_not_said_to_be_missing_in_an_open_current() {
+        let (mac, pod, bob, dana, _) = town();
+        let crossed = open_post(&mac, &bob, "crossed with the add");
+        added_with_date(&mac, &pod, &dana, 1);
+        let (key, other) = (seed_at(&pod, "dana.lab"), Seed::generate());
+        mac.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "lab2".into(), key: fmt_key(&other.public()), names: vec!["dana.".into()], addrs: vec![] });
+        mac.take_cert(&currents_core::cert::Cert::issue(&other, None, "dana.lab", &key.public(), &now_ts())).unwrap();
+        look_open(&mac);
+        let said = || mac.said_of_late(TOWN, &bob.name).unwrap().iter().any(|m| m["name"] == "dana.lab");
+        let row = mac.store.row_of(&crossed).unwrap().unwrap().id;
+        assert!(grants(&mac, &crossed) == 0 && said());
+        assert!(mac.unmeant_in(TOWN, &bob.name)["dana.lab"].contains(&row));
+        std::thread::sleep(Duration::from_millis(5));
+        mac.take_revocation(&currents_core::cert::Revocation::sign(&other, None, "dana.lab", &key.public(), &now_ts())).unwrap();
+        look_open(&mac);
+        assert!(grants(&mac, &crossed) > 0 && !said());
     }
 
     /// The mac never knew the dana.lab that was added, and by now another key has the name: it gets nothing, and bob is told.

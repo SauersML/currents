@@ -286,23 +286,25 @@ impl Node {
         let mut guest = scope.unwrap_or(Scope { names: vec![], share: vec![] });
         crate::people::narrow(self, &key, &o.header.from, &mut guest)?;
         let meta = Meta::parse(&o.body.meta).unwrap_or_default();
-        self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))?;
-        if scoped { self.keep_to(&guest, false, env, o, &meta, granted) } else { Ok(()) }
+        if !self.change_fits(&writer, &o.body.meta, &meta, members)? { return Err(self.full()); }
+        if scoped { self.keep_to(&guest, false, env, o, &meta, granted)?; }
+        self.mark_event(&env.id, meta.event.as_ref(), &guest, UNINVITED, |_| Ok(false))
     }
 
     /// The same for a post by an agent that only the vouch of the current's creator lets in: it reaches the current's
     /// members. It is a guest of the creator, so it may bring in the creator's sessions and who wrote to it.
     pub(crate) fn keep_to_current(&self, env: &Envelope, o: &mut Opened, meta: &Meta, granted: &mut Vec<String>) -> Result<()> {
+        if !self.change_fits(&parse_key(&env.node)?, &o.body.meta, meta, &self.members.read().unwrap().clone())? { return Err(self.full()); }
         // A reaction comes with the vouch of the current that its letter was posted in.
         let current = self.current_of(o, meta)?.unwrap_or_else(|| o.header.thread.clone());
         let of_creator = Scope { names: vec![], share: creator_of(&current).map(norm).into_iter().collect() };
-        self.mark_event(&env.id, meta.event.as_ref(), &of_creator, UNINVITED, |_| Ok(false))?;
         let stranger = Scope { names: vec![o.header.from.clone()], share: vec![] };
         let list = self.members.read().unwrap().clone();
         let homes: Vec<PublicKey> = self.current_vouched(&current, &list)?.into_iter()
             .filter(|a| same(&a.name, &o.header.from)).flat_map(|a| a.homes).collect();
         self.guest_since(&stranger.names, &parse_key(&env.node)?, &list, &homes)?;
-        self.keep_to(&stranger, true, env, o, meta, granted)
+        self.keep_to(&stranger, true, env, o, meta, granted)?;
+        self.mark_event(&env.id, meta.event.as_ref(), &of_creator, UNINVITED, |_| Ok(false))
     }
 
     fn keep_to(&self, guest: &Scope, vouched: bool, env: &Envelope, o: &mut Opened, meta: &Meta, granted: &mut Vec<String>) -> Result<()> {
@@ -474,7 +476,7 @@ impl Node {
         let mut metas: Vec<(String, String, String, Meta)> = Vec::new();
         let mut received = HashMap::new();
         for (e, ts, from, raw, node, at, row) in rows {
-            let Ok(m) = Meta::parse(&raw) else { continue };
+            let Ok(m) = Meta::stored(&raw) else { continue };
             nodes.insert(e.clone(), node);
             received.insert(e.clone(), at);
             came.insert(e.clone(), row);
@@ -634,7 +636,7 @@ impl Node {
         let mut kept = Vec::new();
         for r in rows {
             let from = norm(&r.2);
-            let event = Meta::parse(&r.3).ok().and_then(|m| m.event);
+            let event = Meta::stored(&r.3).ok().and_then(|m| m.event);
             let by_creator = creator.as_ref() == Some(&from);
             if maker.is_none() && by_creator && matches!(event, Some(Event::Create { .. })) { maker = Some(r.4.clone()); }
             let since = guests.iter().find(|(_, node, _)| *node == r.4).map_or(0, |(_, _, since)| *since);
@@ -646,7 +648,7 @@ impl Node {
             if its_own { added.insert(from, r.6); }
             kept.push(r);
         }
-        let names: HashSet<String> = kept.iter().filter_map(|r| Meta::parse(&r.3).ok()?.event)
+        let names: HashSet<String> = kept.iter().filter_map(|r| Meta::stored(&r.3).ok()?.event)
             .flat_map(|e| e.added().iter().map(|n| norm(n)).collect::<Vec<_>>()).chain(creator).collect();
         let later = names.into_iter().filter(|n| {
             let mut holders = guests.iter().filter(|(g, ..)| g.names.iter().any(|e| entry_covers(e, n))).peekable();
@@ -843,6 +845,35 @@ mod tests {
         for e in raw { let _ = to.ingest(serde_json::from_str(&e).unwrap()); }
     }
 
+    /// A post by dana as any program could write it, sealed for READERS and both computers.
+    fn craft(n: &Net, readers: &[&str], thread: &str, meta: &str) -> Envelope {
+        craft_for(n, readers, &[], thread, meta)
+    }
+
+    /// The same, sealed also for the keys MORE.
+    fn craft_for(n: &Net, readers: &[&str], more: &[PublicKey], thread: &str, meta: &str) -> Envelope {
+        use currents_core::envelope::{post_digest_meta, Attest, Body, Draft, Mode, PostStatement};
+        let seed = |node: &Node, name: &str| node.held().into_iter().find(|(n, _)| n == name).unwrap().1;
+        let dana = seed(&n.pod, "dana");
+        let recipients: Vec<PublicKey> = readers.iter().map(|r| seed(&n.mac, r).public()).chain([dana.public(), n.mac.me(), n.pod.me()]).chain(more.iter().copied()).collect();
+        let (to, salt, ts) = (current::current_to(thread), currents_core::random_bytes::<16>(), currents_core::now_ts());
+        let digest = post_digest_meta(&salt, "x", &[], meta).unwrap();
+        let st = PostStatement { from: "dana", sub: "agent:dana", to: &to, thread, mode: Mode::Private, ts: &ts, digest: &digest,
+                                 blobs: &[], recipients: &recipients }.signing_bytes(&n.pod.members.read().unwrap());
+        let attest = Attest { key: fmt_key(&dana.public()), digest, sig: currents_core::b64u(&dana.sign(&st)), cert: None };
+        let body = Body { text: "x".into(), files: vec![], salt: currents_core::b64u(&salt), meta: meta.into() };
+        Envelope::seal(Draft { thread, parents: vec![], ts, from: "dana", to: &to, mode: Mode::Private, body: &body, blobs: vec![],
+                               attest, recipients: &recipients }, n.pod.own_seed()).unwrap()
+    }
+
+    fn fields(current: &str, event: Event) -> String {
+        serde_json::to_string(&Meta { current: Some(current.into()), event: Some(event), ..Default::default() }).unwrap()
+    }
+
+    fn created(members: Vec<String>) -> Event {
+        Event::Create { private: true, history: Default::default(), topic: String::new(), members }
+    }
+
     impl Net {
         fn sees(&self, who: &Caller, p: &Posted) -> bool {
             self.mac.store.row_of(&p.row.env_id).unwrap().is_some_and(|r| self.mac.store.visible(&r, who))
@@ -893,6 +924,190 @@ mod tests {
         let (p, taken) = n.letter("h.pickle");
         taken.unwrap();
         assert_eq!(n.readers(&p), ["pickle"]);
+    }
+
+    /// A vouch names up to 200 agents with 8 computers each. Its keys are checked as it comes, not at each look at the current.
+    #[test]
+    fn the_keys_in_a_vouch_are_checked_once() {
+        let n = net();
+        n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", &fields("dana/tea", created(vec!["h.bob".into()])))).unwrap();
+        let mut all = Vec::new();
+        for i in 0..12 {
+            let keys: Vec<String> = (0..9).map(|_| fmt_key(&Seed::generate().public())).collect();
+            let members = (0..200).map(|m| current::VouchEntry { name: format!("v{i}.{m}"), sub: format!("agent:v{i}.{m}"),
+                key: keys[8].clone(), nodes: keys[..8].to_vec() }).collect();
+            all.push(fields("dana/tea", Event::Vouch { members }));
+            n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", all.last().unwrap())).unwrap().unwrap();
+        }
+        let list = n.mac.members.read().unwrap().clone();
+        assert_eq!(n.mac.current_vouched("dana/tea", &list).unwrap().len(), 200, "the latest one counts");
+        assert!(n.mac.current_state("dana/tea").unwrap().unwrap().is_member("h.bob"));
+        let best = |f: &dyn Fn()| (0..5).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed() }).min().unwrap();
+        let checked = best(&|| for m in &all { Meta::parse(m).unwrap(); });
+        let looked = best(&|| { n.mac.current_state("dana/tea").unwrap(); });
+        assert!(looked < checked / 2, "a look takes {looked:?}, and checking all the keys {checked:?}");
+    }
+
+    /// What a guest changes in currents is gone through again and again, so it has a small part of the guest's room. When that is
+    /// full, more of it waits at the guest. Its letters come all the same, and so does who goes.
+    #[test]
+    fn a_guests_changes_of_currents_have_a_part_of_its_room() {
+        let n = net();
+        let key = fmt_key(&n.pod.me());
+        n.mac.room_change(&n.moss, &json!({ "computer": key, "bytes": 16 << 20 })).unwrap();
+        let put = |m: &str, thread: &str| n.mac.ingest(craft(&n, &["h.bob"], thread, m)).map(|r| assert!(r.is_some()));
+        put(&fields("dana/tea", created(vec!["h.bob".into(), "h.bob.tests".into()])), "dana/tea").unwrap();
+        // Any field may be long: one that this version doesn't know is kept, too.
+        let long = |event: Event| serde_json::to_string(&Meta { current: Some("dana/tea".into()), event: Some(event),
+            ext: [("later".to_string(), json!("x".repeat(200_000)))].into(), ..Default::default() }).unwrap();
+        let topic = || long(Event::Topic { topic: "tea".into() });
+        let taken = (0..12).take_while(|_| put(&topic(), "dana/tea").is_ok()).count();
+        assert_eq!(taken, 4, "a sixteenth of 16 MB");
+        let waits = |r: Result<()>| r.unwrap_err().downcast_ref::<crate::node::Deferred>().is_some();
+        assert!(waits(put(&topic(), "dana/tea")), "not refused");
+        let told = || n.mac.store.read().query_row("SELECT count(*) FROM messages WHERE thread = 'storage'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(told(), 1, "its owner hears of it once");
+        n.letter("h.bob").1.unwrap();
+        put(&fields("dana/tea", Event::Remove { members: vec!["h.bob.tests".into()] }), "dana/tea").unwrap();
+        assert!(!n.mac.current_state("dana/tea").unwrap().unwrap().is_member("h.bob.tests"));
+        // Its holder gives more room.
+        n.mac.room_change(&n.moss, &json!({ "computer": key, "bytes": 64 << 20 })).unwrap();
+        put(&topic(), "dana/tea").unwrap();
+        // Many small ones as well: each current counts, whatever it is called.
+        n.mac.room_change(&n.moss, &json!({ "computer": key, "bytes": 32 << 20 })).unwrap();
+        let made = (0..100).take_while(|i| { let c = format!("dana/c{i}"); put(&fields(&c, created(vec!["h.bob".into()])), &c).is_ok() }).count();
+        assert!((10..40).contains(&made), "{made}");
+    }
+
+    /// Whom a guest was not invited to is written down for an event that is taken. One that is refused leaves nothing.
+    #[test]
+    fn a_refused_event_leaves_nothing_in_the_store() {
+        let n = net();
+        let names = std::iter::once("h.heron".to_string()).chain((0..199).map(|i| format!("nobody.{i}"))).collect();
+        let e = craft(&n, &["h.heron"], "dana/tea", &fields("dana/tea", created(names)));
+        let marks = || n.mac.store.read().query_row("SELECT count(*) FROM receipts_sent", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = marks();
+        assert_eq!(n.mac.ingest(e).unwrap_err().to_string(), NOT_INVITED);
+        assert_eq!(marks(), before);
+    }
+
+    /// Whoever a guest vouches for in its currents never takes the place of the key records of those that this node trusts itself.
+    #[test]
+    fn key_records_of_those_only_vouched_for_leave_room_for_the_others() {
+        let n = net();
+        let count = || n.mac.store.read().query_row("SELECT count(*) FROM identity_kems", [], |r| r.get::<_, i64>(0)).unwrap();
+        let of = |s: &Seed| [s.kem_record(None)];
+        let keep = |key: &PublicKey| n.mac.store.conn().execute("INSERT OR IGNORE INTO identity_kems (key, record) VALUES (?1, json_set(?2, '$.key', ?1))",
+            rusqlite::params![fmt_key(key), serde_json::to_string(&n.mac.own_seed().kem_record(None)).unwrap()]).unwrap();
+        for c in ["dana/a", "dana/b"] {
+            n.mac.ingest(craft(&n, &["h.bob"], c, &fields(c, created(vec!["h.bob".into()])))).unwrap();
+            let members = (0..200).map(|m| {
+                let nodes: Vec<PublicKey> = (0..8).map(|_| Seed::generate().public()).collect();
+                let key = Seed::generate().public();
+                for k in nodes.iter().chain([&key]) { keep(k); }
+                current::VouchEntry { name: format!("{}.{m}", &c[5..]), sub: format!("agent:{c}.{m}"), key: fmt_key(&key), nodes: nodes.iter().map(fmt_key).collect() }
+            }).collect();
+            n.mac.ingest(craft(&n, &["h.bob"], c, &fields(c, Event::Vouch { members }))).unwrap().unwrap();
+        }
+        // What is passed on to other computers has a limit: those trusted here are among it.
+        let pinned: Vec<Seed> = (0..20).map(|_| Seed::generate()).collect();
+        for (i, s) in pinned.iter().enumerate() {
+            keep(&s.public());
+            n.mac.members.write().unwrap().members.push(currents_core::Member { name: format!("p{i}"), sub: format!("agent:p{i}"), key: fmt_key(&s.public()), aid: None, kel_sn: None });
+        }
+        let given: HashSet<String> = n.mac.kem_records(None).into_iter().map(|r| r.key).collect();
+        assert_eq!(pinned.iter().filter(|s| given.contains(&fmt_key(&s.public()))).count(), 20);
+        // The table has room for whoever joins, however many are vouched for.
+        let before = count();
+        let new = Seed::generate();
+        n.mac.members.write().unwrap().members.push(currents_core::Member { name: "new".into(), sub: "agent:new".into(), key: fmt_key(&new.public()), aid: None, kel_sn: None });
+        crate::net::take_kems(&n.mac, &of(&new), "test");
+        assert_eq!(count(), before + 1, "somebody who joins now is known");
+    }
+
+    /// One letter can grant keys for many others to many readers. What this node keeps of that counts toward the room of its writer.
+    #[test]
+    fn what_key_grants_take_up_counts_for_who_wrote_them() {
+        let n = net();
+        let key = fmt_key(&n.pod.me());
+        n.mac.room_change(&n.moss, &json!({ "computer": key, "bytes": 4 << 20 })).unwrap();
+        n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", &fields("dana/tea", created(vec!["h.bob".into()])))).unwrap();
+        let more: Vec<PublicKey> = (0..200).map(|_| Seed::generate().public()).collect();
+        let held = || n.mac.store.read().query_row("SELECT coalesce(sum(length(keys)), 0) FROM grants_due", [], |r| r.get::<_, i64>(0)).unwrap();
+        let taken = (0..8).take_while(|i| {
+            // For letters that are not here.
+            let grant = (0..20).map(|g| current::GrantItem { env: format!("{:064x}", i * 1000 + g), ck: currents_core::b64u(&[7; 32]) }).collect();
+            let meta = serde_json::to_string(&Meta { current: Some("dana/tea".into()), grant, ..Default::default() }).unwrap();
+            n.mac.ingest(craft_for(&n, &["h.bob"], &more, "dana/tea", &meta)).is_ok()
+        }).count();
+        assert!((3..6).contains(&taken) && held() < 6 << 20, "{taken} letters, {} bytes", held());
+        // Forgotten again, they take up nothing. Those that were here before this was counted give no room back.
+        let room = || n.mac.store.read().query_row("SELECT bytes FROM guard_room WHERE node = ?", [&key], |r| r.get::<_, i64>(0)).unwrap();
+        let (full, from) = (room(), |id: &str| n.mac.store.conn().execute(&format!("UPDATE settings SET v = {id} WHERE k = 'grants_from'"), []).unwrap());
+        from("(SELECT max(id) FROM messages)");
+        n.mac.store.conn().execute("DELETE FROM grants_due WHERE env_id = ?", [format!("{:064x}", 0)]).unwrap();
+        assert_eq!(room(), full);
+        from("0");
+        n.mac.store.conn().execute("DELETE FROM grants_due", []).unwrap();
+        assert!(room() < 1 << 20, "{} bytes", room());
+        n.letter("h.bob").1.unwrap();
+    }
+
+    /// What a letter's grants will take up is asked for before any of it is stored.
+    #[test]
+    fn a_letter_whose_grants_do_not_fit_is_not_taken() {
+        let n = net();
+        n.mac.room_change(&n.moss, &json!({ "computer": fmt_key(&n.pod.me()), "bytes": 1 << 20 })).unwrap();
+        n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", &fields("dana/tea", created(vec!["h.bob".into()])))).unwrap();
+        let more: Vec<PublicKey> = (0..200).map(|_| Seed::generate().public()).collect();
+        let grant = (0..200).map(|g| current::GrantItem { env: format!("{g:064x}"), ck: currents_core::b64u(&[7; 32]) }).collect();
+        let e = craft_for(&n, &["h.bob"], &more, "dana/tea", &serde_json::to_string(&Meta { current: Some("dana/tea".into()), grant, ..Default::default() }).unwrap());
+        let id = e.id.clone();
+        let taken = n.mac.ingest(e).is_ok();
+        let due: i64 = n.mac.store.read().query_row("SELECT count(*) FROM grants_due", [], |r| r.get(0)).unwrap();
+        assert_eq!((taken, n.mac.store.has(&id).unwrap(), due), (false, false, 0));
+        n.letter("h.bob").1.unwrap();
+        // What is asked for is what is counted then, for letters that are here and for others.
+        n.mac.room_change(&n.moss, &json!({ "computer": fmt_key(&n.pod.me()), "bytes": 16 << 20 })).unwrap();
+        let here = craft(&n, &["h.bob"], "dana/tea", &serde_json::to_string(&Meta { current: Some("dana/tea".into()), ..Default::default() }).unwrap());
+        n.mac.ingest(here.clone()).unwrap().unwrap();
+        let mut grant = vec![current::GrantItem { env: here.id.clone(), ck: n.mac.store.content_key(&here.id).unwrap().map(|k| currents_core::b64u(&k)).unwrap() }];
+        grant.extend((0..5).map(|g| current::GrantItem { env: format!("{g:064x}"), ck: currents_core::b64u(&[7; 32]) }));
+        grant.push(grant[1].clone());
+        let e = craft_for(&n, &["h.bob"], &more, "dana/tea", &serde_json::to_string(&Meta { current: Some("dana/tea".into()), grant: grant.clone(), ..Default::default() }).unwrap());
+        let audience: Vec<String> = e.open_by(&n.mac.opening_keys(e.ts_ms())).unwrap().unwrap().header.audience;
+        let asked = n.mac.store.grants_take(&e.id, &grant, &audience).unwrap();
+        let room = || n.mac.store.read().query_row("SELECT bytes FROM guard_room WHERE node = ?", [fmt_key(&n.pod.me())], |r| r.get::<_, i64>(0)).unwrap();
+        let (before, len) = (room(), serde_json::to_string(&e).unwrap().len() as i64);
+        n.mac.ingest(e.clone()).unwrap().unwrap();
+        assert_eq!(asked, 200 * 200 + 5 * (200 + 200 * audience.len() as i64));
+        assert_eq!(room() - before - len, asked);
+        assert_eq!(n.mac.store.grants_take(&e.id, &grant, &audience).unwrap(), 0, "what is kept is not asked for again");
+    }
+
+    /// A grant of earlier letters goes to all members. Only those that could not read them yet take up room.
+    #[test]
+    fn earlier_letters_for_one_more_of_three_hundred_members_take_little_room() {
+        let n = net();
+        n.mac.ingest(craft(&n, &["h.bob"], "dana/tea", &fields("dana/tea", created(vec!["h.bob".into()])))).unwrap();
+        let mut keys: Vec<PublicKey> = (0..600).map(|_| Seed::generate().public()).collect();
+        let post = serde_json::to_string(&Meta { current: Some("dana/tea".into()), ..Default::default() }).unwrap();
+        let ids: Vec<String> = (0..3).map(|_| {
+            let e = craft_for(&n, &["h.bob"], &keys, "dana/tea", &post);
+            let id = e.id.clone();
+            n.mac.ingest(e).unwrap().unwrap();
+            id
+        }).collect();
+        let new = [Seed::generate().public(), Seed::generate().public()];
+        keys.extend(new);
+        let grant = ids.iter().map(|id| current::GrantItem { env: id.clone(), ck: n.mac.store.content_key(id).unwrap().map(|k| currents_core::b64u(&k)).unwrap() }).collect();
+        n.mac.ingest(craft_for(&n, &["h.bob"], &keys, "dana/tea", &serde_json::to_string(&Meta { current: Some("dana/tea".into()), grant, ..Default::default() }).unwrap())).unwrap().unwrap();
+        let mut want: Vec<String> = new.iter().map(fmt_key).collect();
+        want.sort();
+        for id in &ids { assert_eq!(n.mac.store.granted_keys(id).unwrap(), want); }
+        let beside: i64 = n.mac.store.read().query_row("SELECT bytes - (SELECT sum(length(e.env)) FROM envelopes e JOIN messages m ON m.id = e.id WHERE m.node = guard_room.node)
+            FROM guard_room WHERE node = ?", [fmt_key(&n.pod.me())], |r| r.get(0)).unwrap();
+        assert_eq!(beside, 3 * 2 * 200);
     }
 
     #[test]

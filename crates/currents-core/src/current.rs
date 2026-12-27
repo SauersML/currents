@@ -176,6 +176,16 @@ impl Meta {
 
     /// Parse and bound a meta string (the exact bytes the sender signed). Empty: no meta.
     pub fn parse(raw: &str) -> Result<Meta> {
+        Self::read(raw, true)
+    }
+
+    /// `parse` for what is in the store, where it came through `parse`: the keys in a vouch, thousands of them, are not checked
+    /// again each time that somebody looks at the current.
+    pub fn stored(raw: &str) -> Result<Meta> {
+        Self::read(raw, false)
+    }
+
+    fn read(raw: &str, keys: bool) -> Result<Meta> {
         if raw.is_empty() {
             return Ok(Meta::default());
         }
@@ -223,7 +233,7 @@ impl Meta {
                 Event::Leave {} => &[],
                 Event::Vouch { members } => {
                     ensure!(members.len() <= MAX_CURRENT_MEMBERS, "invalid member names");
-                    for v in members {
+                    for v in members.iter().filter(|_| keys) {
                         ensure!(crate::cert::valid_name(&v.name), "invalid member names");
                         ensure!(crate::cert::valid_sub(&v.sub), "invalid vouched sub");
                         ensure!(crate::keys::parse_key(&v.key).is_ok(), "invalid vouched key");

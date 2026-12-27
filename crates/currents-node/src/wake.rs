@@ -197,7 +197,7 @@ impl Node {
 
     fn folded_steps(&self, current: &str) -> Result<(Vec<(String, String, String, Event, Option<std::collections::BTreeSet<String>>, Vec<String>, String, i64, i64)>, FoldAdds)> {
         let parsed: Vec<_> = self.store.event_steps(current)?.iter().cloned().filter_map(|(env, ts, from, raw, node, received, id)| {
-            let meta = Meta::parse(&raw).ok()?;
+            let meta = Meta::stored(&raw).ok()?;
             let event = meta.event.clone()?;
             let known = meta.known_adds();
             let after = meta.after();

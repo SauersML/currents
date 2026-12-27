@@ -443,6 +443,11 @@ pub fn revocation_cut(ts: i64, arrived: i64, standing: Standing) -> i64 {
     ts.max(match standing { Standing::In(at) => at.min(arrived), _ => arrived })
 }
 
+/// What a sealed letter is counted with before it is opened.
+fn sealed_bytes(env: &Envelope) -> usize {
+    env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>()
+}
+
 /// A receipt to send: (envelope id, the agent that owes it, "delivered" or "read").
 pub type Owed = (String, String, &'static str);
 /// Mail to more readers than this gets no receipts (and no undelivered notice).
@@ -741,7 +746,6 @@ impl Node {
         }
         out
     }
-
 
     /// Whether this node writes only v2 (no v1 fallback for a reader without an ML-KEM key).
     pub fn v2_only(&self) -> bool {
@@ -1049,6 +1053,11 @@ impl Node {
 
     pub fn agents(&self) -> Vec<Agent> {
         self.roster.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn own_seed(&self) -> &Seed {
+        &self.seed
     }
 
     pub(crate) fn me(&self) -> PublicKey {
@@ -1910,7 +1919,7 @@ impl Node {
         // (whether it concerns them, id, date, writer). A removal names only what concerns those who go, so nothing else fills it.
         let (own, mut after): (Vec<_>, Vec<_>) = self.store.event_steps(current)?.iter().filter(|r| r.1 >= theirs)
             .filter_map(|r| {
-                let e = Meta::parse(&r.3).ok()?.event.filter(|e| !matches!(e, Event::Vouch { .. }))?;
+                let e = Meta::stored(&r.3).ok()?.event.filter(|e| !matches!(e, Event::Vouch { .. }))?;
                 Some((Self::concerns(current, &e, &r.2, &who), r.0.clone(), r.1.clone(), r.2.clone()))
             })
             .filter(|r| r.0 || out.is_empty())
@@ -1979,7 +1988,7 @@ impl Node {
     /// by. What helps is said with it, and who may have such a node: a peer's version isn't known here. `{}`: nobody does.
     fn stay_by_date(&self, current: &str, names: &[String]) -> Result<Value, ApiError> {
         use currents_core::current::{fold, Folded, Meta};
-        let steps: Vec<_> = self.store.event_steps(current)?.iter().cloned().filter_map(|r| Some((r.0, r.1, r.2, Meta::parse(&r.3).ok()?))).collect();
+        let steps: Vec<_> = self.store.event_steps(current)?.iter().cloned().filter_map(|r| Some((r.0, r.1, r.2, Meta::stored(&r.3).ok()?))).collect();
         if steps.iter().all(|s| s.3.after().is_empty()) { return Ok(json!({})) }
         let mut events: Vec<Folded> = steps.iter().filter_map(|(id, ts, from, m)| Some(Folded { id, ts, from, event: m.event.as_ref()?, known: None, after: &[] })).collect();
         let state = fold(current, &mut events);
@@ -2009,7 +2018,7 @@ impl Node {
         later.dedup();
         // One date for each change is enough to look at; a clock that ran far ahead for long leaves no more than these.
         later.truncate(100);
-        let metas: Vec<_> = steps.iter().filter_map(|r| Some((r, Meta::parse(&r.3).ok()?))).collect();
+        let metas: Vec<_> = steps.iter().filter_map(|r| Some((r, Meta::stored(&r.3).ok()?))).collect();
         let mut events: Vec<Folded> = metas.iter().filter_map(|(r, m)| Some(Folded { id: &r.0, ts: &r.1, from: &r.2, event: m.event.as_ref()?, known: None, after: &[] })).collect();
         let (me, agents) = (self.me(), self.agents());
         let mut away: Vec<&String> = names.iter().filter(|n| currents_core::members::named(&agents, n).any(|a| !(a.homes.is_empty() || a.homes.contains(&me)))).collect();
@@ -2040,7 +2049,7 @@ impl Node {
         let Some(state) = self.current_state(current)?.filter(|s| s.private()) else { return Ok(raw) };
         // (whether it is a topic, whether nothing is left of it, its id)
         let mut all: Vec<(bool, bool, String)> = self.store.event_steps(current)?.iter().filter(|r| out.contains(&norm(&r.2)))
-            .filter_map(|r| match Meta::parse(&r.3).ok()?.event {
+            .filter_map(|r| match Meta::stored(&r.3).ok()?.event {
                 Some(Event::Add { members }) => Some((false, !members.iter().any(|m| state.is_member(m)), r.0.clone())),
                 Some(Event::Topic { topic }) => Some((true, topic != state.topic, r.0.clone())),
                 _ => None,
@@ -2062,7 +2071,7 @@ impl Node {
         use currents_core::current::{Event, Meta};
         let out = Self::who_goes(Some(event), by);
         let last = self.store.event_steps(current)?.iter()
-            .filter(|r| match Meta::parse(&r.3).ok().and_then(|m| m.event) {
+            .filter(|r| match Meta::stored(&r.3).ok().and_then(|m| m.event) {
                 None | Some(Event::Vouch { .. }) => false,
                 Some(e) => out.is_empty() || Self::concerns(current, &e, &r.2, &out),
             })
@@ -2599,7 +2608,7 @@ impl Node {
         }
         let standing = self.standing(&env)?;
         let writer = parse_key(&env.node)?;
-        let bytes = env.ciphertext.len() + env.keys.iter().map(|w| w.t.len() + w.k.len() + w.c.len()).sum::<usize>();
+        let bytes = sealed_bytes(&env);
         self.charge(&writer, [env.keys.len() as f64, bytes as f64], &members)?;
         self.room_for(&writer, bytes, &members)?;
         let read = if members.is_node(&writer) {
@@ -2823,7 +2832,7 @@ impl Node {
         extra.hide = screened.hide;
         if screened.gone { files = "[]".into(); }
         let text = (!screened.gone).then_some(o.body.text.as_str());
-        self.store.settle_due(&env.id, &granted.fit)?;
+        self.store.settle_due(&env.id, &h.audience, &granted.fit)?;
         self.store.fill_opened(&env.id, Read { header: h, v, ck: &o.ck }, readers.as_deref(), text, &files, &extra)?;
         // Still sealed: one of the same words is here already, and this one says nothing more.
         if let Some(row) = self.store.row_of(&env.id)?.filter(|r| r.mode != "sealed") { self.take_bookkeeping(&row, &meta, &env.node); }
@@ -2895,6 +2904,7 @@ impl Node {
         };
         Ok(match opened {
             Some(mut o) => {
+                self.room_with_grants(env, sealed_bytes(env), &o, members)?;
                 let mut g = self.granted(env, &o)?;
                 let v = self.verify_read(env, &mut o, members, cut, &mut g.keys)?;
                 crate::people::check_mail(self, env, &mut o, &mut g.keys)?;
@@ -2914,6 +2924,7 @@ impl Node {
             Some(o) => o,
             None => self.open_by_grant(env)?.ok_or_else(not_member)?,
         };
+        self.room_with_grants(env, sealed_bytes(env), &o, members)?;
         let mut g = self.granted(env, &o)?;
         let meta = currents_core::current::Meta::parse(&o.body.meta).map_err(|_| not_member())?;
         let current = self.current_of(&o, &meta)?.ok_or_else(not_member)?;
@@ -2952,7 +2963,7 @@ impl Node {
         self.plan_blobs(env, Some(&o), &members, screened.gone)?;
         let read = Read { header: h, v: &v, ck: &o.ck };
         let text = (!screened.gone).then_some(o.body.text.as_str());
-        self.store.settle_due(&env.id, &granted.fit)?;
+        self.store.settle_due(&env.id, &h.audience, &granted.fit)?;
         let Some(row) = self.store.insert_with(env, Some(read), text, &files_json, readers.as_deref(), now_millis(), &extra)?
         else {
             return Ok(None);
@@ -4014,15 +4025,12 @@ impl Node {
         use currents_core::current::{creator_of, Event, Meta};
         let Some(creator) = creator_of(current).map(norm) else { return Ok(vec![]) };
         let mut latest: Option<(String, String, Vec<currents_core::current::VouchEntry>)> = None;
-        for (id, ts, from, raw, ..) in self.counted_events(current, members)?.0 {
+        for (id, ts, from, raw, node, ..) in self.counted_events(current, members)?.0 {
             if norm(&from) != creator || latest.as_ref().is_some_and(|(t, i, _)| (t, i) >= (&ts, &id)) {
                 continue;
             }
-            let Ok(Meta { event: Some(Event::Vouch { members: entries }), .. }) = Meta::parse(&raw) else { continue };
-            let Some(raw_env) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { continue };
-            let trusted = serde_json::from_str::<Envelope>(&raw_env).ok()
-                .and_then(|e| parse_key(&e.node).ok()).is_some_and(|k| members.is_node(&k));
-            if trusted {
+            let Ok(Meta { event: Some(Event::Vouch { members: entries }), .. }) = Meta::stored(&raw) else { continue };
+            if parse_key(&node).is_ok_and(|k| members.is_node(&k)) {
                 latest = Some((ts, id, entries));
             }
         }
@@ -4246,6 +4254,8 @@ impl Node {
     /// trusted host reads, opens only those.
     fn apply_grant(&self, grant: &Envelope, gh: &Header, meta: &currents_core::current::Meta, agents: &[Agent]) -> Result<()> {
         let members = self.members.read().unwrap().clone();
+        // Asked before with the letter, but for one that was kept sealed and opens only now.
+        self.room_for(&parse_key(&grant.node)?, self.store.grants_take(&grant.id, &meta.grant, &gh.audience)? as usize, &members)?;
         let mut learned = false;
         for item in &meta.grant {
             let g = Grant { ck: item.ck.clone(), thread: gh.thread.clone(), keys: gh.audience.clone(), source: grant.id.clone() };
@@ -4445,7 +4455,7 @@ impl Node {
         use currents_core::current::{creator_of, Event, Meta};
         let me = norm(name);
         let listed = self.store.current_events(id).unwrap_or_default().iter().any(|(_, _, _, raw)| {
-            match Meta::parse(raw).ok().and_then(|m| m.event) {
+            match Meta::stored(raw).ok().and_then(|m| m.event) {
                 Some(Event::Create { members, .. }) | Some(Event::Add { members }) => members.iter().any(|m| norm(m) == me),
                 Some(Event::Vouch { members }) => members.iter().any(|v| norm(&v.name) == me),
                 _ => false,

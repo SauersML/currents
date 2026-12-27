@@ -1395,6 +1395,7 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
         if let Some(old) = old.filter(|o| !card.open && (o.state == "waiting" || o.state == "no")) { return Ok(Reply::state(&old.state)); }
         let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| db.query_row(sql, p, |r| r.get::<_, i64>(0));
         if count("SELECT COUNT(*) FROM people_asked WHERE node = ?", &[&key])? >= ASKS_A_DAY
+            || count("SELECT COUNT(*) FROM people_asks WHERE mine = 0 AND me = ? AND node = ? AND state = 'waiting'", &[&to, &key])? >= ASKS_A_DAY
             || count("SELECT COUNT(*) FROM people_asks WHERE mine = 0 AND me = ? AND state = 'waiting'", &[&to])? >= MAX_WAITING {
             return Ok(Reply::state("full"));
         }
@@ -3455,6 +3456,20 @@ mod tests {
         }
         drop(db);
         assert_eq!(state(&ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit")), "full");
+    }
+
+    /// An agent that answers no asks for days still has places for others when one computer has asked again and again.
+    #[test]
+    fn one_computer_does_not_take_all_places_of_those_who_wait() {
+        let (_, p, b, g) = tidepool();
+        let db = b.store.conn();
+        for i in 0..ASKS_A_DAY {
+            db.execute("INSERT INTO people_asks (mine, grp, me, them, node, addrs, words, state, made, seen) VALUES (0, 'x', 'biscuit', ?, ?, '[]', '', 'waiting', ?, 0)",
+                       params![format!("g{i}"), me(&g), now_millis() - 3 * DAY_MS]).unwrap();
+        }
+        drop(db);
+        assert_eq!(state(&ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit")), "full");
+        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
     }
 
     /// Mail pickle's node writes as `from` to `to`, sealed to them and B, whatever its own client would allow.

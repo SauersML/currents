@@ -3038,13 +3038,29 @@ impl Store {
     /// Ok(true) when new.
     pub fn put_grant(&self, env_id: &str, keys: &[String], ck: &str, grant_env: &str, thread: &str) -> Result<bool> {
         self.wanted(env_id, |tx| {
-            let mut n = 0;
-            for k in keys {
-                n += tx.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, ?, ?)",
-                                params![env_id, k, ck, grant_env, thread])?;
-            }
-            Ok(n > 0)
+            // Whom the letter itself is sealed to reads it without a grant.
+            Ok(tx.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) SELECT ?1, k.value, ?3, ?4, ?5 FROM json_each(?2) k
+                           WHERE k.value NOT IN (SELECT a.value FROM messages m, json_each(m.audience) a WHERE m.env_id = ?1 AND m.ck IS NOT NULL)",
+                          params![env_id, serde_json::to_string(keys)?, ck, grant_env, thread])? > 0)
         })
+    }
+
+    /// What the grants ITEMS in letter GRANT_ENV, for KEYS, will take up here as guard.rs counts it: for a letter that is not open
+    /// here 200 bytes, and 200 for each key; for one that is, 200 for each key that could not read it yet.
+    pub(crate) fn grants_take(&self, grant_env: &str, items: &[currents_core::current::GrantItem], keys: &[String]) -> Result<i64> {
+        let ids: std::collections::BTreeSet<&str> = items.iter().map(|i| i.env.as_str()).collect();
+        let (db, all) = (self.read(), serde_json::to_string(keys)?);
+        let mut open = db.prepare_cached("SELECT text IS NOT NULL FROM messages WHERE env_id = ? AND mode != 'dup'")?;
+        let mut held = db.prepare_cached("SELECT 1 FROM grants_due WHERE env_id = ? AND grant_env = ?")?;
+        let mut new = db.prepare_cached("SELECT count(*) FROM json_each(?2) k
+            WHERE k.value NOT IN (SELECT a.value FROM messages m, json_each(m.audience) a WHERE m.env_id = ?1 AND m.ck IS NOT NULL)
+              AND k.value NOT IN (SELECT key FROM grants WHERE env_id = ?1)")?;
+        let mut sum = 0;
+        for id in ids {
+            sum += if open.query_row([id], |r| r.get(0)).optional()?.unwrap_or(false) { 200 * new.query_row([id, &all], |r| r.get::<_, i64>(0))? }
+                else if held.exists([id, grant_env])? { 0 } else { 200 + 200 * keys.len() as i64 };
+        }
+        Ok(sum)
     }
 
     /// Keep a key grant until its letter is open here (`grants_due`). Ok(true) when new.
@@ -3077,13 +3093,13 @@ impl Store {
         Ok(())
     }
 
-    /// Waiting grants that are right for their letter count from now on.
-    pub fn settle_due(&self, env_id: &str, right: &[Grant]) -> Result<()> {
+    /// Waiting grants that are right for their letter, sealed to `audience`, count from now on.
+    pub fn settle_due(&self, env_id: &str, audience: &[String], right: &[Grant]) -> Result<()> {
         if right.is_empty() { return Ok(()) }
         let mut db = self.conn();
         let tx = db.transaction()?;
         for g in right {
-            for k in &g.keys {
+            for k in g.keys.iter().filter(|k| !audience.contains(k)) {
                 tx.execute("INSERT OR IGNORE INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, ?, ?)",
                            params![env_id, k, g.ck, g.source, g.thread])?;
             }

@@ -4055,6 +4055,8 @@ def proxy_says(proxy, host, port):
     # The status with which the web PROXY answers when it is asked for a way to HOST, 200 or 403, say; None: it can't be reached.
     try:
         at = urllib.parse.urlsplit(proxy)
+        if at.scheme not in ("http", "https") or not at.hostname:
+            return None  # HOST:PORT alone names no way to speak to it
         ask = "CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n".format("[%s]" % host if ":" in host else host, port)
         if at.username:
             who = urllib.parse.unquote_to_bytes(at.username) + b":" + urllib.parse.unquote_to_bytes(at.password or "")

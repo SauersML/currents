@@ -3443,6 +3443,8 @@ def change_network(config, inv, a):
     except BaseException:  # Ctrl-C, too: the old network is whole again
         write_private(config, was)
         raise
+    finally:
+        _node_info.clear()  # it said the old network, and what is signed next is for the new one
     for name in identities_here():  # nobody has seen these keys, so they can go along
         ident = _read_identity(name)
         ident["networks"] = [inv["network"]]

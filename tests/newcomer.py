@@ -152,6 +152,25 @@ def pasted():
         check("%s is no invite, and what to do is said" % text, says in said, said)
 
 
+def changed_network(work):
+    # The join after it is signed for the new network, also when the node is back so fast that no connection was refused.
+    im, folder = client_module(), os.path.join(work, "changed", "node")
+    os.makedirs(folder)
+    config, kept = os.path.join(folder, "config.json"), (im.MAIL, im.cmd_restart, im.identities_here)
+    for name, what in (("config.json", {"data_dir": "data", "members_file": "members.json", "node_key_file": "node.key", "api_listen": "127.0.0.1:9"}),
+                       ("members.json", {"v": 1, "network": "old", "seq": 1, "members": [], "nodes": [{"name": "wren", "key": "ed25519:x", "addrs": [], "names": ["wren"]}]})):
+        with open(os.path.join(folder, name), "w") as f:
+            json.dump(what, f)
+    try:
+        im.MAIL, im.cmd_restart, im.identities_here = "http://127.0.0.1:9", lambda a: None, lambda: []
+        im._node_info[im.MAIL] = {"network": "old"}
+        im.change_network(config, {"network": "new", "names": ["wren"], "relay": []}, argparse.Namespace(bin=None))
+        check("what the node said of its old network is forgotten with it", im.MAIL not in im._node_info and im.network_at(config) == "new", im._node_info)
+    finally:
+        im._node_info.clear()
+        im.MAIL, im.cmd_restart, im.identities_here = kept
+
+
 def two_networks(a, work):
     # wren started a network of their own, nobody came, and then an invite comes from moss, who has one, too. And an invite that is used up.
     urls, home = {}, lambda who: os.path.join(work, "2n-" + who)
@@ -199,6 +218,7 @@ def main():
     pages()
     short_answers()
     a, work = suite_args("currents")
+    changed_network(work)
     two_networks(a, work)
     net = Network(a.bin, work, {"mac": ["moss", "moss."], "pod": ["biscuit", "biscuit."]}, 1, a.currents)
     net.start()

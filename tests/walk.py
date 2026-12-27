@@ -151,13 +151,13 @@ def told(since, who, pattern=""):
     return got[-1] if got else ""
 
 
-def says(w, line, title):
-    """A person types LINE. Returns what the tool answered."""
+def says(w, line, title, pattern=""):
+    """A person types LINE. Returns what the tool answered (its newest answer with PATTERN: Antigravity runs a command after it)."""
     print("    a person types: " + line)
     since, start = len(Model.asked), time.time()
     w.type(line)
     asked = settled(w)
-    got = told(since, "tool")
+    got = told(since, "tool", pattern) or told(since, "tool")
     print("    %s: %d question%s, %.1f s; the agent read:" % (title, len(asked), "" if len(asked) == 1 else "s", time.time() - start))
     shown(got or "(no answer of a tool)")
     return got
@@ -201,7 +201,8 @@ def several_lines(moss):
         moss.has("first " + word)
         got = moss.cl("read", "--to-me", "--peek", "--latest", "5")[1]
         shown(got[max(0, got.find("first " + word) - 200):][:600])
-        at = [got.find("> " + line) for line in lines if line]
+        start = got.find("> first " + word)
+        at = [got.find("> " + line, max(start, 0)) for line in lines if line]
         check("%s: every line arrives as it was written" % sh, rc == 0 and -1 not in at and at == sorted(at), got)
 
 
@@ -241,7 +242,7 @@ def program(key, p, moss, called):
     print("    it stands ready after %.1f s, the time to look at it included, and shows:" % (time.time() - start))
     shown(w.screen())
     print("    its tools of ours: " + ", ".join(sorted({t for a in Model.asked for t in a["tools"] if "currents" in t})))
-    got = says(w, "CALL whoami {}", "whoami") if key != "pi" else ""
+    got = says(w, "CALL whoami {}", "whoami", "You are ") if key != "pi" else ""
     m = re.search(r"You are (\S+) in Currents", got)
     name = m[1] if m else called if key == "pi" else ""
     print("    our tools in the session: " + ", ".join(sorted({t for a in Model.asked for t in a["tools"] if "currents" in t})))
@@ -316,7 +317,7 @@ def program(key, p, moss, called):
         w.end()
         time.sleep(3)
         w = p.window()
-        got = says(w, "CALL whoami {}", "whoami") if key != "pi" else ""
+        got = says(w, "CALL whoami {}", "whoami", "You are ") if key != "pi" else ""
         m = re.search(r"You are (\S+) in Currents", got)
         name = m[1] if m else name
         quiet(w)

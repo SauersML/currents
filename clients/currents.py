@@ -11662,7 +11662,8 @@ def settle_rotation(ident):
     state = state.get("past") or state
     if state["sn"] < p["sn"] or state.get("id") != p["id"]:
         return False
-    ident["previous"] = [{"seed": ident["seed"], "id": ident["id"]}]
+    if ident["id"] != p["id"]:  # a recovery where the file was lost has no other key
+        ident["previous"] = [{"seed": ident["seed"], "id": ident["id"]}]
     ident.update(seed=p["seed"], id=p["id"], suite=p.get("suite", "ed25519"))
     del ident["pending"]
     remember_log(ident, state)
@@ -11909,8 +11910,14 @@ def cmd_identity_recover(a):
     p = ident.get("pending") or {}
     if p.get("recovery") and p.get("digest") in state.get("events", []) and state["sn"] < p["sn"]:
         # The key of that one is in this file only, and who vouched for it vouches for no other.
-        raise Fail("a recovery of %s to %s has a witness's word already; a second one would lose its key and gets no vouch "
-                   "from that witness" % (ident["name"], p["id"]))
+        said = [kel_tool(a, {"op": "show", "object": o}) for o in state.get("objects", [])]
+        by = {o["witness"] for o in said if o["type"] == "vouch" and o["digest"] == p["digest"]}
+        raise Fail("a recovery of %s to %s is under way: %d of the %d witnesses it needs have vouched for it%s. A second one would lose "
+                   "its key and gets no vouch from them" % (ident["name"], p["id"], len(by), state["tv"], ", and it takes effect at %s"
+                                                            % state["pending_recovery"] if state.get("pending_recovery") else ""))
+    if state.get("pending_recovery"):
+        raise Fail("a recovery of %s that was not made with this file takes effect at %s. A second one could end the identity for good. "
+                   "If that one is not yours, stop it with your rotation key: identity rotate" % (ident["name"], state["pending_recovery"]))
     if state["status"] == "dead":
         raise Fail("%s's log is dead (two recoveries were vouched); enroll a new identity" % ident["name"])
     if not state["tv"]:
@@ -11926,11 +11933,10 @@ def cmd_identity_recover(a):
     ev = kel_tool(a, {"op": "recover", "head": state["head"], "seed": new_seed, "suite": suite, "next": commitment,
                       "witnesses": state["witnesses"]})
     ev, digest = ev["event"], ev["digest"]
-    if "seed" in ident:
-        ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True,
-                            "suite": suite, "digest": digest}
-    else:
+    if "seed" not in ident or ident["id"] == p.get("id"):  # no key but that of a recovery
         ident.update(seed=new_seed, id=new_id, suite=suite)
+    ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True,
+                        "suite": suite, "digest": digest}
     save_identity(ident)
     if a.out:
         write_private(os.path.abspath(a.out), ev + "\n")

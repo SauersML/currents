@@ -1921,15 +1921,22 @@ fn due(node: &Node, every: Duration) -> Result<Vec<Work>> {
     mind_age(node)?;
     tell_begun(node)?;
     let (now, mine) = (now_millis(), me(node));
-    let list = node.members.read().unwrap().clone();
     let (all, waiting) = {
         let db = node.store.read();
         let mut st = db.prepare("SELECT DISTINCT grp FROM people_cards WHERE acked = 0")?;
         let waiting = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<HashSet<String>>>()?;
         (groups(&db)?, waiting)
     };
+    #[cfg(test)]
+    tests::meanwhile(node);
+    // After the lists: whoever joins just now trusts the computer first, and then gets its list.
+    let list = node.members.read().unwrap().clone();
     let mut work = Vec::new();
-    for c in all.iter().filter(|c| home_of(&c.id) != mine && !list.nodes.iter().any(|n| n.key == home_of(&c.id))) { leave(node, &c.id)?; }
+    for c in all.iter().filter(|c| home_of(&c.id) != mine && !list.nodes.iter().any(|n| n.key == home_of(&c.id))) {
+        leave(node, &c.id)?;
+        // Nobody put this one out: once that computer is trusted again, the same list is good.
+        node.people.lock().unwrap().left.remove(&c.id);
+    }
     {
         let mut h = node.people.lock().unwrap();
         let ids: HashSet<String> = all.iter().map(|c| c.id.clone()).chain(h.versions.keys().cloned()).filter(|i| home_of(i) != mine).collect();
@@ -2669,6 +2676,15 @@ mod tests {
 
     fn stand_in(key: String, f: impl Fn(&Call) -> Reply + Send + Sync + 'static) {
         STAND_INS.lock().unwrap().insert(key, Arc::new(f));
+    }
+
+    type Once = Box<dyn FnOnce(&Node) + Send>;
+    /// What happens on a node, by key, while `due` reads what is there.
+    static MEANWHILE: std::sync::Mutex<BTreeMap<String, Once>> = std::sync::Mutex::new(BTreeMap::new());
+
+    pub(super) fn meanwhile(node: &Node) {
+        let f = MEANWHILE.lock().unwrap().remove(&me(node));
+        if let Some(f) = f { f(node); }
     }
 
     /// A node with the agents NAMES that trusts itself and OTHERS (seed, names; scoped if its third is true).
@@ -3716,6 +3732,54 @@ mod tests {
             println!("claim {claim}: fetched after being let in again: {found}");
             assert!(found, "claim {claim}: the list is not fetched after being let in again");
         }
+    }
+
+    fn asks_the_keeper(n: &Node, id: &str) -> bool {
+        due(n, Duration::from_secs(30)).unwrap().iter().any(|w| matches!(w, Work::News(i, _) if i == id))
+    }
+
+    /// The list comes with the answer to the join, just while the newcomer's node goes through its lists.
+    #[test]
+    fn a_list_that_comes_with_an_invite_stays_whatever_the_moment() {
+        let (k, _, _, _) = tidepool();
+        let (id, seed) = (tide(&k), Seed::generate());
+        let s = node(&network(&k), &seed, &["snail"], &[]);
+        let key = me(&s);
+        edit_trust(&k, |list, _, db| {
+            list.nodes.push(NodeEntry { name: "snail".into(), key: key.clone(), addrs: vec![], names: vec!["snail".into()] });
+            list.scoped.push(ScopedNode { key: key.clone(), share: vec!["moss".into()] });
+            Ok(joined(&k, db, "moss/tidepool", &["snail".into()], &key)?)
+        }).unwrap();
+        let (people, home) = (for_newcomer(&k, "moss/tidepool", &key).unwrap(), own_entry(&k).unwrap());
+        MEANWHILE.lock().unwrap().insert(key, Box::new(move |s| {
+            edit_trust(s, |list, _, _| { list.nodes.push(home.clone()); Ok(()) }).unwrap();
+            from_inviter(s, &home.key, "moss/tidepool", &people);
+        }));
+        due(&s, Duration::from_secs(30)).unwrap();
+        assert!(trusts(&s, &k), "it joined");
+        let there = group(&s.store.read(), &id).unwrap().is_some();
+        heard(&s, &k.me(), &versions_for(&k, &s.me()).unwrap());
+        assert!(there, "the list that came with the invite is gone, and fetched again: {}", asks_the_keeper(&s, &id));
+        assert_eq!(names_seen(&s, "snail"), ["biscuit", "pickle"]);
+    }
+
+    /// Off the trust file and on it again, by the owner's hand: nobody was put out, so the same list is fetched again.
+    #[test]
+    fn a_list_comes_again_with_the_computer_it_is_from() {
+        let (k, p, _, _) = tidepool();
+        let (id, home) = (tide(&k), own_entry(&k).unwrap());
+        edit_trust(&p, |list, _, _| { list.nodes.retain(|n| n.key != home.key); Ok(()) }).unwrap();
+        due(&p, Duration::from_secs(30)).unwrap();
+        assert!(group(&p.store.read(), &id).unwrap().is_none(), "no list of a computer that is not trusted");
+        edit_trust(&p, |list, _, _| { list.nodes.push(home.clone()); Ok(()) }).unwrap();
+        heard(&p, &k.me(), &versions_for(&k, &p.me()).unwrap());
+        assert!(asks_the_keeper(&p, &id), "the list is never fetched again");
+        fetch(&k, &p);
+        assert_eq!(names_seen(&p, "pickle"), ["biscuit"]);
+        // Whoever was put out asks once for a list of that version, not again and again.
+        super::leave(&p, &id).unwrap();
+        heard(&p, &k.me(), &versions_for(&k, &p.me()).unwrap());
+        assert!(!asks_the_keeper(&p, &id));
     }
 
     /// Yeses that nobody waits for, under made-up names.

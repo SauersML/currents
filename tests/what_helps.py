@@ -132,6 +132,11 @@ def main():
             return
         wait_for(lambda: "bob" in cl("a", "who")[1], timeout=60)
         cl("a", "current", "add", "garden", "bob")
+        wait_for(lambda: "fern/garden" in cl("b", "list")[1], timeout=60)
+        says("people of a current that somebody else made, by its short name", cl("b", "people", "garden"), "fern/garden", rc=0)
+        says("a member puts nobody out", cl("b", "current", "remove", "garden", "fern"), "only who made the current", "currents current leave")
+        helps("b", says("storage, nobody", cl("b", "storage", "zoe", "1G"), "no computer called zoe"), "currents storage")
+        says("a long text", cl("b", "send", "--to", "fern", "x" * 100001), "over 100000 characters", "--file PATH")
         out = says("one of two is in it", cl("a", "current", "remove", "garden", "bob", "carla"), "removed bob from fern/garden", "carla was not in", rc=0)
 
         # Damaged files.

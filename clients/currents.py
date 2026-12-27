@@ -6315,6 +6315,8 @@ def cmd_people(a):
             raise Fail("no such thing to do: %s. See: currents people --help" % _one_line(do))
         do, current = "list", do.strip()
     ident = load_identity(a.as_)
+    if current:
+        current = current_id(ident, current)  # also one that somebody else made, by its short name
     if do in ("list", "find"):
         if a.all:
             PEOPLE_SHOWN = 10 ** 9
@@ -10230,7 +10232,7 @@ def live_program(a):
             raise Fail("a shell at your end lets the other agent run any command here as you; if this machine's owner "
                        "wants that, add --let-them-type")
     if a.again and not a.program:
-        raise Fail("this starts a program again and again: name it after --")
+        raise Fail("this starts a program again and again: name it after --, as in currents live offer talk --to moss -- cat")
 
 
 def live_start(a, path):
@@ -13149,6 +13151,9 @@ NODE_SAYS = (
     ("this invite is from this node", "this invite was made on this computer, for somebody on another one: send it to them"),
     ("you have no live connection ", "%s. Yours: currents live"),
     ("this node knows no agent ", "%s. Everybody you can write to: currents who"),
+    ("only the creator removes others", "only who made the current removes others. You yourself leave it with currents current leave NAME"),
+    ("no computer called ", "%s. Those that are: currents storage"),
+    ("text is over ", "%s: currents send --to moss 'some words' --file PATH"),
     ("name it as OPENER/NAME", "a live connection is joined by the name of who opened it, a slash and its own name, such as moss/talk. Yours: currents live"),
 )
 

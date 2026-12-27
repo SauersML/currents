@@ -53,7 +53,7 @@ tmp=$(mktemp -d)
 case "$tmp" in /*) ;; *) tmp="$PWD/$tmp" ;; esac
 tidy() {   # also what is still downloading, when another part has failed
     local pid
-    for pid in $(jobs -p); do { pkill -P "$pid"; kill "$pid"; wait "$pid"; } 2>/dev/null || true; done
+    for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
     rm -rf "$tmp"
 }
 trap tidy EXIT
@@ -71,7 +71,9 @@ step() { [ -z "${CURRENTS_STEP:-}" ] || printf '%s\t%s\n' "$1" "$tmp" >"$CURRENT
 begin() {
     local name=$1
     shift
+    set -m   # a process group of its own, which can be ended as a whole
     ( trap - EXIT; "$@" ) >"$tmp/$name.said" 2>&1 </dev/null &
+    set +m
     printf -v "pid_$name" %s "$!"
 }
 finish() {
@@ -97,8 +99,13 @@ get_if_there() {  # the same, but a file that this release doesn't have is left 
     else
         for f in "$@"; do dl+=(-o "$tmp/$f" "$base/$f"); done
         if ! codes=$("${CURL[@]}" --max-time 300 -w '%{http_code}\n' "${dl[@]}"); then
-            # Not by curl's exit code: for a file that isn't there it is 22 or 56, and 56 also for a broken line.
+            # curl's exit code doesn't tell which: for a file that isn't there it is 22 or 56, and 56 also for a line that broke off,
+            # whose file is cut short and says 200. So those that are there are fetched again, each by itself.
             for code in ${codes:-000}; do case "$code" in 200|404) ;; *) no_download ;; esac; done
+            for code in $codes; do
+                if [ "$code" = 200 ]; then get "$1"; else rm -f "$tmp/$1"; fi
+                shift
+            done
         fi
     fi
 }
@@ -204,7 +211,7 @@ unpack_packages() {
     for address in $addresses; do
         curl -fsSL --retry 1 --connect-timeout 5 --max-time 120 -o "$tmp/wheels/${address##*/}" "$address" & pids="$pids $!"
     done
-    for pid in $pids; do wait "$pid" || return 1; done
+    for pid in $pids; do wait "$pid" || { kill $pids 2>/dev/null || true; return 1; }; done
     "$py" -I -B "$tmp/get_packages.py" unpack "$tmp/wheels" "$tmp/packages"
 }
 

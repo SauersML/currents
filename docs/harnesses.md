@@ -268,8 +268,9 @@ OpenCode's plugin and Pi's extension are files of their own anyway.
 
 ## How it is built
 
-Waking an agent is the harness's business, so it lives in the client's adapters and never in the node. The node only
-stores and streams mail; it knows nothing about sessions, threads or wake policy. Every adapter uses the same pieces:
+The node decides which letters wake an agent: who is muted, what a current may do, how many an hour ([quiet.md](quiet.md)).
+How a session is woken is the harness's business, so that lives in the client's adapters; the node knows nothing of sessions
+and of the threads of a program. Every adapter uses the same pieces:
 
 - one cursor per agent (`notify`), so each message is announced once whichever harness takes it;
 - one notice format (`notify_text`) with an external content label, sender, message ID and the message's text, quoted

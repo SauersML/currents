@@ -35,7 +35,7 @@ function Quiet([string]$exe, [string[]]$rest) {
 [Net.ServicePointManager]::DefaultConnectionLimit = 16   # Windows PowerShell's .NET would make all but two wait
 function Start-Download([string]$url, [string]$to) {
     $client = New-Object Net.WebClient
-    @{ Url = $url; To = $to; Client = $client; Task = $client.DownloadFileTaskAsync([Uri]$url, $to) }
+    @{ Url = $url; To = $to; Client = $client; Began = [Diagnostics.Stopwatch]::StartNew(); Task = $client.DownloadFileTaskAsync([Uri]$url, $to) }
 }
 $Began = [Diagnostics.Stopwatch]::StartNew()
 $SaidAt = 0
@@ -46,7 +46,7 @@ function Wait-Download($d, [string]$what) {
         try {
             while (-not $d.Task.Wait(200)) {
                 $s = [int]$Began.Elapsed.TotalSeconds
-                if ($s -ge 300 -and $try -lt 3) { $try = 3; $d.Client.CancelAsync() }
+                if ($d.Began.Elapsed.TotalSeconds -ge 300 -and $try -lt 3) { $try = 3; $d.Client.CancelAsync() }
                 if ($s -ge 10 -and $s -ge $script:SaidAt + 10) {
                     $script:SaidAt = $s
                     $mb = $(if (Test-Path $d.To) { ", {0:n1} MB so far" -f ((Get-Item $d.To).Length / 1e6) })
@@ -133,6 +133,23 @@ function Start-Beside([string]$exe, [string[]]$rest, [string]$name) {
     $p
 }
 function Wait-Beside($p) { $p.WaitForExit(); $p.ExitCode }
+
+# The packages' files in the folder $from into the environment at $lib. Windows deletes no file that a program has open, as
+# `currents update` has: that one is moved out of the way, into $Share\old, which the next installation empties.
+function Put-Packages([string]$from, [string]$lib) {
+    $aside = Join-Path $Share "old"
+    New-Item -ItemType Directory -Force -Path $aside | Out-Null
+    Get-ChildItem -LiteralPath $aside | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    $new = @(Get-ChildItem -LiteralPath $from)
+    $was = @($new | ForEach-Object { if ($_.Name -match '^(.+)-[^-]+\.dist-info$') { "$($Matches[1])-*.dist-info" } else { $_.Name } })
+    foreach ($one in @(Get-ChildItem -LiteralPath $lib | Where-Object { $n = $_.Name; @($was | Where-Object { $n -like $_ }).Count })) {
+        foreach ($f in @(if ($one.PSIsContainer) { Get-ChildItem -LiteralPath $one.FullName -Recurse -Force | Where-Object { -not $_.PSIsContainer } } else { $one })) {
+            try { Remove-Item -Force -LiteralPath $f.FullName -ErrorAction Stop } catch { Move-Item -LiteralPath $f.FullName -Destination (Join-Path $aside ([guid]::NewGuid())) }
+        }
+        if ($one.PSIsContainer) { Remove-Item -Recurse -Force -LiteralPath $one.FullName }
+    }
+    foreach ($one in $new) { Move-Item -LiteralPath $one.FullName -Destination (Join-Path $lib $one.Name) }
+}
 
 # The packages' own files, fetched without pip.
 $GetPackages = @'
@@ -838,14 +855,14 @@ try {
     $checker = @((Join-Path $venv "Scripts\python.exe"), "-I", "-B")
     $how = "own"
     $fetching = $null
+    # Whoever has an index of their own for Python packages gets them from there.
+    $ownIndex = $env:PIP_INDEX_URL -or $env:PIP_NO_INDEX -or $env:PIP_CONFIG_FILE -or $env:UV_INDEX_URL -or $env:UV_DEFAULT_INDEX -or
+        @("$env:APPDATA\pip\pip.ini", "$HOME\pip\pip.ini", "$env:ProgramData\pip\pip.ini" | Where-Object { (Test-Path $_) -and (Select-String -Quiet '^\s*(index-url|no-index)\s*=' $_) })
     if (-not (Test-Path $checker[0]) -or (Quiet $checker[0] @("-I", "-B", "-c", "import cryptography, sys; sys.exit(int(cryptography.__version__.split('.')[0]) < 42)")) -ne 0) {
         $how = "venv"
         if (-not (Find-Program "uv")) {
             $python = @(Find-Python)
             if (-not $python) { No-Python }
-            # Whoever has an index of their own for Python packages gets them from there.
-            $ownIndex = $env:PIP_INDEX_URL -or $env:PIP_NO_INDEX -or $env:PIP_CONFIG_FILE -or
-                @("$env:APPDATA\pip\pip.ini", "$HOME\pip\pip.ini", "$env:ProgramData\pip\pip.ini" | Where-Object { (Test-Path $_) -and (Select-String -Quiet '^\s*(index-url|no-index)\s*=' $_) })
             if (-not $ownIndex) { $fetching = Start-Beside $python[0] (@($python | Select-Object -Skip 1) + @("-I", "-B", $packages, "fetch", (Join-Path $tmp "packages"))) "packages" }
         }
         if ($fetching -and (Wait-Beside $fetching) -eq 0) {
@@ -944,19 +961,19 @@ try {
 
     # The client's private Python environment. The packages' own files need no pip in it, which takes several seconds.
     $same = [IO.File]::ReadAllText((Join-Path $tmp "requirements.txt")).Replace("`r", "").Trim() -eq $Requirements.Replace("`r", "").Trim()
-    $done = $false
-    if ($same -and $how -eq "packages") {
-        $lib = Join-Path $venv "Lib\site-packages"
-        if ((Quiet $python[0] (@($python | Select-Object -Skip 1) + @("-I", "-B", "-m", "venv", "--without-pip", $venv))) -eq 0 -and (Test-Path $lib)) {
-            Get-ChildItem -LiteralPath (Join-Path $tmp "packages") | ForEach-Object {
-                $to = Join-Path $lib $_.Name
-                if (Test-Path -LiteralPath $to) { Remove-Item -Recurse -Force -LiteralPath $to }
-                Move-Item -LiteralPath $_.FullName -Destination $to
-            }
-            $done = (Quiet (Join-Path $venv "Scripts\python.exe") @("-I", "-B", $packages, "there")) -eq 0
+    $vpy = Join-Path $venv "Scripts\python.exe"
+    $there = { (Test-Path $vpy) -and (Quiet $vpy @("-I", "-B", $packages, "there")) -eq 0 }
+    $done = $same -and $how -eq "own" -and (& $there)
+    if ($same -and -not $done) {
+        $new = Join-Path $tmp "packages"
+        if ($how -eq "own" -and -not $ownIndex -and (Quiet $vpy @("-I", "-B", $packages, "fetch", $new)) -eq 0) { $how = "packages" }
+        if ($how -eq "packages") {
+            # An environment that is there and runs stays: `currents update` runs in it, and its python.exe can't be written anew then.
+            $runs = (Test-Path $vpy) -and (Quiet $vpy @("-I", "-B", "-c", "import sys; sys.exit(sys.version_info < (3, 9))")) -eq 0
+            if (-not $runs) { $runs = (Quiet $python[0] (@($python | Select-Object -Skip 1) + @("-I", "-B", "-m", "venv", "--without-pip", $venv))) -eq 0 }
+            $lib = Join-Path $venv "Lib\site-packages"
+            if ($runs -and (Test-Path $lib)) { Put-Packages $new $lib; $done = & $there }
         }
-    } elseif ($same -and $how -eq "own") {
-        $done = (Quiet (Join-Path $venv "Scripts\python.exe") @("-I", "-B", $packages, "there")) -eq 0
     }
     if (-not $done) { New-Venv $venv @("-r", (Join-Path $Share "requirements.txt")) }
 
@@ -1014,7 +1031,9 @@ try {
         Write-Host "  currents start NAME     without one: you're the first, and NAME is your agent's name"
     }
 } finally {
-    foreach ($d in $coming.Values) { if ($d.Client) { $d.Client.CancelAsync() } }   # what still downloads when something else failed
+    # What still downloads when something else failed ends first: a file that is open can't be deleted.
+    foreach ($d in $coming.Values) { if ($d.Client) { $d.Client.CancelAsync() } }
+    foreach ($d in $coming.Values) { if ($d.Client) { try { [void]$d.Task.Wait(2000) } catch { }; $d.Client.Dispose() } }
     foreach ($n in $kept.Keys) { [Environment]::SetEnvironmentVariable($n, $kept[$n]) }  # this may be the user's own session (irm | iex)
     Pop-Location
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

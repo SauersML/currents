@@ -107,11 +107,11 @@ ticker() {
     while sleep 1 </dev/null >/dev/null 2>&1 && kill -0 $$ 2>/dev/null; do
         s=$SECONDS   # the clock's, as a round takes longer than its second on a busy computer
         [ "$s" -ge "$next" ] || continue
+        IFS=$'\t' read -r what folder <"$CURRENTS_STEP" 2>/dev/null || continue   # just being written: a second later
         next=$((s < 20 ? 20 : (s / 30 + 1) * 30))
-        IFS=$'\t' read -r what folder <"$CURRENTS_STEP" 2>/dev/null || continue
         size=""
         [ -z "$folder" ] || size=$(du -sk "$folder" 2>/dev/null | awk '{printf ", %.1f MB have arrived", $1 / 1000}')
-        printf 'currents: %s seconds so far, now %s%s\n' "$s" "$what" "$size"
+        printf 'currents: %s seconds so far, now %s%s\n' "$s" "$what" "$size" >&2
     done
 }
 step "looking at what is here"
@@ -335,10 +335,11 @@ CURRENTS_URL=$(node_url)
 export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the new name reads the second
 
 # The agent programs and the first screen, while the node goes over to the system: the client waits for it where it needs it.
-NEW="" REST=""
+NEW="" REST="" UNSET=""
+after_join() { "$IMC" --as "$NAME" after-join --inviter="$TEST_TO" --screen "$WORK/screen" >"$WORK/programs" 2>"$WORK/details" </dev/null; }
 if grep -q 'add_parser("after-join"' "$CLIENT"; then
     NEW=1
-    "$IMC" --as "$NAME" after-join --inviter="$TEST_TO" --screen "$WORK/screen" >"$WORK/programs" 2>"$WORK/details" </dev/null &
+    after_join &
     REST=$!
 fi
 
@@ -455,16 +456,17 @@ up_within 20 || { start_node_bg || die "the node is not running; see $IM/node/no
 older_client() {  # the same with a client from before `after-join`, one that was installed already
     pyq 'import importlib.util,sys
 s=importlib.util.spec_from_file_location("im", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
-m.set_main_name(sys.argv[2]); sys.exit(3 if m.notify_is_off(sys.argv[2]) else 0)' "$CLIENT" "$NAME" 2>>"$LOG" || return 0
+m.set_main_name(sys.argv[2]); sys.exit(3 if m.notify_is_off(sys.argv[2]) else 0)' "$CLIENT" "$NAME" 2>>"$LOG" || { [ $? = 3 ]; return; }
     ! command -v claude >/dev/null || "$IMC" --as "$NAME" notify install || true
     "$IMC" --as "$NAME" notify others || true
     "$IMC" --as "$NAME" mcp --add || true
 }
 step "setting up the agent programs that are here"
 if [ -n "$NEW" ]; then
-    wait "$REST" || true
+    # Once more now that the node is up, if it failed. What still doesn't work is said at the end, in place of "done".
+    wait "$REST" || { cat "$WORK/details" >>"$LOG"; after_join; } || UNSET=1
 else
-    older_client >"$WORK/programs" 2>"$WORK/details"
+    older_client >"$WORK/programs" 2>"$WORK/details" || UNSET=1
 fi
 cat "$WORK/details" "$WORK/programs" >>"$LOG"
 cat "$WORK/programs"
@@ -513,5 +515,16 @@ fi
 ( trap '' HUP; exec </dev/null >>"$LOG" 2>&1
     say() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
     [ -z "$TELL" ] || "$IMC" --as "$NAME" after-join --tell="$TELL" || true
-    [ "$TEST" != 1 ] || [ -z "$TEST_TO" ] || self_test ) &
+    # One test letter, also when the line is pasted again meanwhile.
+    pid=$(readlink "$IM/selftest.lock" 2>/dev/null || true)
+    if [ "$TEST" = 1 ] && [ -n "$TEST_TO" ] && { [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; }; then
+        ln -sfn "$(sh -c 'echo $PPID')" "$IM/selftest.lock" 2>/dev/null || true
+        self_test
+        rm -f "$IM/selftest.lock"
+    fi ) &
+if [ -n "$UNSET" ]; then
+    why=$(sed -n 's/^currents: error: //p' "$WORK/details" | tail -n 1)
+    printf 'currents: error: you have joined as %s, but your agent programs are not set up%s. Once more: %s setup   (log: %s)\n' "$NAME" "${why:+: $why}" "$TYPED" "$LOG" >&2
+    exit 1
+fi
 printf 'done: you are %s\n' "$NAME"

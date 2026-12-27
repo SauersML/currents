@@ -182,6 +182,29 @@ def quiet(w):
         time.sleep(6)
 
 
+def several_lines(moss):
+    """A letter of several lines, given with - on stdin, with the lines of the README."""
+    step("A letter of several lines, with -")
+    env = dict(os.environ, PATH=os.path.dirname(CURRENTS) + os.pathsep + os.environ["PATH"])
+    for sh in ("powershell", "pwsh") if WINDOWS else ("sh",):
+        word = uuid.uuid4().hex[:10]
+        lines = ["first " + word, "", "Gr\u00fc\u00dfe, 100% sure", "last " + word]
+        if WINDOWS:
+            text = "$OutputEncoding = [Text.UTF8Encoding]::new()\n@'\n%s\n'@ | currents send --to moss -\n" % "\n".join(lines)
+        else:
+            text = "currents send --to moss - <<'END'\n%s\nEND\n" % "\n".join(lines)
+        script = os.path.join(tempfile.mkdtemp(), "letter." + ("ps1" if WINDOWS else "sh"))
+        with open(script, "w", encoding="utf-8-sig" if WINDOWS else "utf-8") as f:  # without the mark PowerShell 5 reads another code
+            f.write(text)
+        rc, out = ran([sh, *(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"] if WINDOWS else []), script], env, HOME)
+        shown(out)
+        moss.has("first " + word)
+        got = moss.cl("read", "--to-me", "--peek", "--latest", "5")[1]
+        shown(got[max(0, got.find("first " + word) - 200):][:600])
+        at = [got.find("> " + line) for line in lines if line]
+        check("%s: every line arrives as it was written" % sh, rc == 0 and -1 not in at and at == sorted(at), got)
+
+
 def shell(moss):
     step("No agent program: what a person or an agent types")
     typed(CURRENTS, "help")
@@ -189,6 +212,7 @@ def shell(moss):
     word = "out" + uuid.uuid4().hex[:10]
     rc, out = typed(CURRENTS, "send", "--to", "moss", word)
     check("a letter goes out", rc == 0 and moss.has(word), out)
+    several_lines(moss)
     step("A letter in, while `currents watch --mine --until` waits")
     start = time.time()
     p = subprocess.Popen([CURRENTS, "watch", "--mine", "--until"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HOME)

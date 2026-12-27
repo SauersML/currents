@@ -99,6 +99,7 @@ get_if_there() {  # the same, but a file that this release doesn't have is left 
         if ! codes=$("${CURL[@]}" --max-time 300 -w '%{http_code}\n' "${dl[@]}"); then
             # Not by curl's exit code: for a file that isn't there it is 22 or 56, and 56 also for a broken line.
             for code in ${codes:-000}; do case "$code" in 200|404) ;; *) no_download ;; esac; done
+            case "$codes" in *404*) ;; *) no_download ;; esac   # all are there, and one broke off on its way
         fi
     fi
 }

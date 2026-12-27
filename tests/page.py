@@ -95,7 +95,14 @@ class Chrome:
         return r["result"].get("value")
 
     def until(self, code, timeout=20):
-        return wait_for(lambda: self.js(code), timeout=timeout, every=0.2)[0]
+        def now():
+            try:
+                return self.js(code)
+            except RuntimeError as e:
+                if "Inspected target navigated" not in str(e):
+                    raise
+                return False  # asked while the page was being loaded anew: not yet
+        return wait_for(now, timeout=timeout, every=0.2)[0]
 
     def click(self, node):
         at = self.js("(() => { const n = %s; if (!n) return null; n.scrollIntoView({ block: 'center' }); "

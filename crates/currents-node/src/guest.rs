@@ -552,7 +552,8 @@ impl Node {
     }
 
     /// Of a private current, by each removal of its creator: the adds and topics by those who went that the creator's node
-    /// knew of. It says so itself (`KNOWN_ADDS`), unless an older node wrote it. Then
+    /// knew of. It says so itself (`KNOWN_ADDS`, `KNOWN_TOPICS`), and v0.5.9 of the adds alone: then all topics count, as there.
+    /// If a still older node wrote it,
     /// - what is among its ancestors was known, and
     /// - what somebody whom the creator took in, and who is still there, had answered or followed before that counts too.
     /// - Some ancestors can be read by others only, as the keys that a new member gets. Then those whom the creator vouched
@@ -570,7 +571,12 @@ impl Node {
             let Some(out) = went(creator, by, m).filter(|_| same(by, creator)) else { continue };
             let said = m.known_adds();
             let (known, guests) = (all.entry(d.clone()).or_insert_with(BTreeSet::new), self.guests.lock().unwrap());
-            if let Some(said) = said { *known = said; continue }
+            if let Some(said) = said {
+                *known = said;
+                let topics = || out.iter().filter_map(|n| by_writer.get(n)).flatten().filter(|e| matches!(metas[**e].3.event, Some(Event::Topic { .. })));
+                known.extend(m.known_topics().unwrap_or_else(|| topics().map(|e| metas[*e].0.clone()).collect()));
+                continue;
+            }
             let mut ask = Vec::new();
             for e in out.iter().collect::<BTreeSet<_>>().into_iter().filter_map(|n| by_writer.get(n)).flatten().filter(|e| metas[**e].1 <= *then) {
                 let key = (d.clone(), metas[*e].0.clone());
@@ -1391,6 +1397,34 @@ mod vouched_tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// v0.5.9 names in a removal the adds that it knew of, and no topics. What the one removed had set as the topic stays then, as on
+    /// a node of that release, in whatever order it all comes. A removal written here names both.
+    #[test]
+    fn the_topic_stays_when_the_last_release_removes_who_set_it() {
+        for from_here in [false, true] {
+            for backwards in [false, true] {
+                let (n, _) = plan();
+                n.mac.current_send(&n.heron, "h.bob/plan", json!({ "text": "tea" }), Some(&Event::Topic { topic: "tea".into() })).unwrap();
+                if from_here {
+                    n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["h.heron"] })).unwrap();
+                } else {
+                    let adds: Vec<String> = n.mac.store.event_steps("h.bob/plan").unwrap().into_iter()
+                        .filter(|r| r.2 == "h.heron" && matches!(Meta::parse(&r.3).unwrap().event, Some(Event::Add { .. }))).map(|r| r.0).collect();
+                    assert_eq!(adds.len(), 1, "h.heron added h.fig");
+                    n.mac.post(&n.bob, &json!({ "to": currents_core::current::current_to("h.bob/plan"), "thread": "h.bob/plan", "mode": "private", "text": "removed",
+                        "meta": json!({ "room": "h.bob/plan", "event": { "op": "remove", "members": ["h.heron"] }, "ext": { "known_adds": adds } }).to_string() })).unwrap();
+                }
+                let mut all = written(&n.mac);
+                if backwards { all.reverse(); }
+                for e in all { let _ = n.pod.ingest(e); }
+                for node in [&n.mac, &n.pod] {
+                    let s = node.current_state("h.bob/plan").unwrap().unwrap();
+                    assert_eq!((&*s.topic, &*in_plan(node)), ("tea", "dana h.bob h.fig"), "from here {from_here}, backwards {backwards}");
+                }
+            }
+        }
     }
 
     /// Whether those whom the add `m`, dated `ts`, brought in were in the current for its creator when it had written the removal

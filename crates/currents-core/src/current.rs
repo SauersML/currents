@@ -17,9 +17,11 @@ pub const MAX_MENTIONS: usize = 32;
 pub const MAX_META: usize = 256 * 1024;
 pub const MAX_TOPIC: usize = 300;
 pub const MAX_CURRENT_MEMBERS: usize = 200;
-/// In `ext` of the creator's Remove: the ids of the adds and topics, by those who go, that its node had then. Of nobody else:
-/// whoever leaves could throw out with it those whom it had added.
+/// In `ext` of the creator's Remove: the ids of the adds, by those who go, that its node had then. Of nobody else: whoever
+/// leaves could throw out with it those whom it had added.
 pub const KNOWN_ADDS: &str = "known_adds";
+/// Beside it: the ids of the topics. v0.5.9 writes the adds alone, and says nothing of topics with that.
+pub const KNOWN_TOPICS: &str = "known_topics";
 /// Most of them: far more than there are, and well below MAX_META.
 pub const MAX_KNOWN_ADDS: usize = 2000;
 /// In `ext` of a change of members: the ids of the events that its node had then and that are dated too far ahead for it to
@@ -157,6 +159,12 @@ impl Meta {
     /// `KNOWN_ADDS`, if this is a Remove that says so (one by an older node does not).
     pub fn known_adds(&self) -> Option<BTreeSet<String>> {
         let ids = self.ext.get(KNOWN_ADDS).filter(|_| matches!(self.event, Some(Event::Remove { .. })))?.as_array()?;
+        Some(ids.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+    }
+
+    /// `KNOWN_TOPICS`, if this is a Remove that says so.
+    pub fn known_topics(&self) -> Option<BTreeSet<String>> {
+        let ids = self.ext.get(KNOWN_TOPICS).filter(|_| matches!(self.event, Some(Event::Remove { .. })))?.as_array()?;
         Some(ids.iter().filter_map(|i| i.as_str().map(String::from)).collect())
     }
 

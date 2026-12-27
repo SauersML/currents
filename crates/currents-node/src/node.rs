@@ -1946,7 +1946,7 @@ impl Node {
 
     /// The fields of a creator's removal in a private current, with the adds and topics that this node has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
     fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
-        use currents_core::current::{creator_of, Event, Meta, KNOWN_ADDS, MAX_KNOWN_ADDS};
+        use currents_core::current::{creator_of, Event, Meta, KNOWN_ADDS, KNOWN_TOPICS, MAX_KNOWN_ADDS};
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
         let Some(current) = &meta.current else { return Ok(raw) };
         let Some(creator) = creator_of(current).map(|c| currents_core::addr::same(c, by)) else { return Ok(raw) };
@@ -1955,15 +1955,19 @@ impl Node {
             _ => return Ok(raw),
         };
         let Some(state) = self.current_state(current)?.filter(|s| s.private()) else { return Ok(raw) };
-        let mut adds: Vec<(bool, String)> = self.store.event_steps(current)?.into_iter().filter(|r| out.contains(&norm(&r.2)))
+        // (whether it is a topic, whether nothing is left of it, its id)
+        let mut all: Vec<(bool, bool, String)> = self.store.event_steps(current)?.into_iter().filter(|r| out.contains(&norm(&r.2)))
             .filter_map(|r| match Meta::parse(&r.3).ok()?.event {
-                Some(Event::Add { members }) => Some((!members.iter().any(|m| state.is_member(m)), r.0)),
-                Some(Event::Topic { topic }) => Some((topic != state.topic, r.0)),
+                Some(Event::Add { members }) => Some((false, !members.iter().any(|m| state.is_member(m)), r.0)),
+                Some(Event::Topic { topic }) => Some((true, topic != state.topic, r.0)),
                 _ => None,
             }).collect();
-        adds.sort_by_key(|(idle, _)| *idle);
-        adds.truncate(MAX_KNOWN_ADDS);
-        meta.ext.insert(KNOWN_ADDS.into(), json!(adds.into_iter().map(|(_, id)| id).collect::<Vec<_>>()));
+        all.sort_by_key(|(topic, idle, _)| (*idle, *topic));
+        all.truncate(MAX_KNOWN_ADDS);
+        let (topics, adds): (Vec<_>, Vec<_>) = all.into_iter().partition(|(topic, ..)| *topic);
+        for (key, ids) in [(KNOWN_ADDS, adds), (KNOWN_TOPICS, topics)] {
+            meta.ext.insert(key.into(), json!(ids.into_iter().map(|(.., id)| id).collect::<Vec<_>>()));
+        }
         serde_json::to_string(&meta).map_err(|e| ApiError::from(anyhow::Error::from(e)))
     }
 

@@ -11758,9 +11758,9 @@ def kel_state(name):
         raise
 
 
-def kel_submit(*objects):
+def kel_submit(*objects, **more):
     node_info()
-    results = http("POST", MAIL + "/api/kel", {"objects": list(objects)})["results"]
+    results = http("POST", MAIL + "/api/kel", {"objects": list(objects), **more})["results"]
     bad = [r for r in results if r not in ("new", "known")]
     if bad:
         raise Fail("the node refused it: %s" % bad[0])
@@ -11938,6 +11938,13 @@ def cmd_identity_next(a):
     print(commitment)
 
 
+def say_if_two(witnesses):
+    if len(set(witnesses)) == 2:
+        print("only two witnesses: if both keys are lost, the operators of both must vouch for the recovery within the same 5 minutes. If one "
+              "misses them, it can't be recovered any more. Three or more are safer. To add one, name them all at the next rotation: identity "
+              "rotate --witness KEY for each, computers that this one trusts in full")
+
+
 def cmd_identity_incept(a):
     ident = load_identity(a.as_, create=False)
     state = kel_state(ident["name"])
@@ -11967,7 +11974,8 @@ def cmd_identity_incept(a):
         print("rotation key: %s\nmove it off this host (a standby host or offline); left here it protects against "
               "losing the key, not against this host being broken into" % path)
     if not witnesses:
-        print("no witnesses: no recovery if the rotation key is lost too (2 or more: --witness NODE_KEY)")
+        print("no witnesses: no recovery if the rotation key is lost too (3 or more: --witness NODE_KEY)")
+    say_if_two(witnesses)
 
 
 def cmd_identity_rotate(a):
@@ -12021,6 +12029,7 @@ def cmd_identity_rotate(a):
     save_identity(ident)
     if path:
         print("next rotation key: %s\nmove it off this host" % path)
+    say_if_two(req["witnesses"])
     if not a.compromised:
         print("the old key still counts for a while (relay_days, normally 14); to end it sooner, once the new key stands: "
               "currents-node revoke CONFIG %s, on its home node" % ident["name"])
@@ -12101,6 +12110,81 @@ def cmd_identity_submit(a):
     submit_rotation(ident, _event_arg(a.event), a.wait)
 
 
+# So long after a recovery was made a witness can vouch for it: 5 minutes by its own clock, which may be 5 minutes behind.
+VOUCH_S = 600
+
+
+def ask_witnesses(name, wait=45):
+    # Has the node ask the witnesses of NAME's log what they have said. Gives the log then, and the witnesses not heard.
+    asked = time.time()
+    kel_submit(ask=True)
+    while True:
+        state = kel_state(name)
+        heard = state.get("heard") or {}
+        silent = [w for w in state["witnesses"] if (heard.get(w) or 0) < asked * 1000]
+        # false: too old to tell a guest, however long this waits
+        if all(heard.get(w) is False for w in silent) or not 0 <= time.time() - asked < wait:
+            return state, silent
+        time.sleep(1)
+
+
+def before_another_recovery(a, ident, p, state):
+    # Refuses a second recovery while the first can still stand, or where the second never could. Each witness vouches for one
+    # only, so the witnesses that have not vouched must be enough for the second. Gives the log as it is then.
+    def vouched(state):
+        said = [kel_tool(a, {"op": "show", "object": o}) for o in state.get("objects", [])]
+        said = [o for o in said if o["type"] == "vouch" and o["sn"] == state["sn"] + 1]
+        by = {o["witness"] for o in said if o["digest"] == p.get("digest")}
+        if state.get("pending_recovery") and len(by) >= state["tv"]:
+            raise Fail("a recovery of %s to %s is under way: %d of the %d witnesses it needs have vouched for it, and it takes effect at %s"
+                       % (ident["name"], p["id"], len(by), state["tv"], state["pending_recovery"]))
+        if state.get("pending_recovery"):
+            raise Fail("a recovery of %s that was not made with this file takes effect at %s. A second one could end the identity for good. "
+                       "If that one is not yours, stop it with your rotation key: identity rotate" % (ident["name"], state["pending_recovery"]))
+        return by, {o["witness"] for o in said}
+    def too_few(spent):
+        return Fail("%s can't have another recovery: %d of its %d witnesses vouched for one already, each vouches only once, and it needs %d. "
+                    "Nothing was changed. The one they vouched for needs %d as well, within 5 minutes of its making. If that is over, only the "
+                    "rotation key helps (identity rotate), or a new identity"
+                    % (ident["name"], len(spent), len(state["witnesses"]), state["tv"], state["tv"]))
+    by, spent = vouched(state)
+    if not state["tv"] or state["status"] == "dead":
+        return state
+    if not p.get("recovery") or state["sn"] >= p["sn"]:  # one may have been made elsewhere, or with a file that is lost
+        if len(state["witnesses"]) - len(spent) < state["tv"]:
+            raise too_few(spent)
+        return state
+    left = p.get("made", 0) + VOUCH_S - time.time()
+    if 0 < left < VOUCH_S + 3600:  # more than VOUCH_S: the clock was set back
+        left = min(left, VOUCH_S)
+        raise Fail("a recovery of %s to %s is under way: %d of the %d witnesses it needs have vouched for it, and others still can for "
+                   "%d min %d s. You can make another only after that"
+                   % (ident["name"], p["id"], len(by), state["tv"], left // 60, left % 60))
+    sys.stderr.write("currents: asking the witnesses whether they vouched for the recovery to %s\n" % p["id"])
+    state, silent = ask_witnesses(ident["name"])
+    by, spent = vouched(state)
+    silent = [w for w in silent if w not in spent]
+    free = [w for w in state["witnesses"] if w not in spent and w not in silent]
+    enough = len(free) >= state["tv"] > len(by) + len(silent)  # for another, and never for the first
+    old = [w for w in silent if (state.get("heard") or {}).get(w) is False]
+    if old and not (enough and a.replace):
+        raise Fail("nothing was changed: %s is too old to tell this computer, a guest there, whether it vouched for the recovery to %s. Try "
+                   "again when Currents is updated there%s" % (name_list(old), p["id"], ", or make another without its word: --replace" if enough else ""))
+    if silent and not (enough and a.replace):
+        raise Fail("nothing was changed: it isn't known whether %s vouched for the recovery to %s, as this node can't hear from there now. "
+                   "Try again when it can. %s" % (name_list(silent), p["id"], "If that computer is gone for good: --replace" if enough else
+                                                 "Without it there are too few witnesses for another recovery: %d are needed" % state["tv"]))
+    if not enough:
+        raise too_few(spent)
+    if silent:
+        sys.stderr.write("currents: %s can't be asked. If it vouched for the recovery to %s, that one still never takes effect: it needs %d "
+                         "witnesses, has at most %d, and the time for more is over. The new one takes effect on every computer if %d of %s "
+                         "vouch for it, also when %s comes back. The key of the first is given up now\n"
+                         % (name_list(silent), p["id"], state["tv"], len(by) + len(silent), state["tv"], name_list(free), name_list(silent)))
+        sys.stderr.flush()
+    return state
+
+
 def cmd_identity_recover(a):
     # Both keys lost (or the rotation key stolen and used: a frozen log). A new key, vouched by the witnesses'
     # operators, takes effect 72 hours after it was made, unless the agent's own receipted rotation comes first.
@@ -12116,16 +12200,7 @@ def cmd_identity_recover(a):
     other_networks(ident, moves_key=True)
     check_log(ident, state)
     p = ident.get("pending") or {}
-    if p.get("recovery") and p.get("digest") in state.get("events", []) and state["sn"] < p["sn"]:
-        # The key of that one is in this file only, and who vouched for it vouches for no other.
-        said = [kel_tool(a, {"op": "show", "object": o}) for o in state.get("objects", [])]
-        by = {o["witness"] for o in said if o["type"] == "vouch" and o["digest"] == p["digest"]}
-        raise Fail("a recovery of %s to %s is under way: %d of the %d witnesses it needs have vouched for it%s. A second one would lose "
-                   "its key and gets no vouch from them" % (ident["name"], p["id"], len(by), state["tv"], ", and it takes effect at %s"
-                                                            % state["pending_recovery"] if state.get("pending_recovery") else ""))
-    if state.get("pending_recovery"):
-        raise Fail("a recovery of %s that was not made with this file takes effect at %s. A second one could end the identity for good. "
-                   "If that one is not yours, stop it with your rotation key: identity rotate" % (ident["name"], state["pending_recovery"]))
+    state = before_another_recovery(a, ident, p, state)
     if state["status"] == "dead":
         raise Fail("%s's log is dead (two recoveries were vouched); enroll a new identity" % ident["name"])
     if not state["tv"]:
@@ -12144,7 +12219,7 @@ def cmd_identity_recover(a):
     if "seed" not in ident or ident["id"] == p.get("id"):  # no key but that of a recovery
         ident.update(seed=new_seed, id=new_id, suite=suite)
     ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True,
-                        "suite": suite, "digest": digest}
+                        "suite": suite, "digest": digest, "made": int(time.time())}
     save_identity(ident)
     if a.out:
         write_private(os.path.abspath(a.out), ev + "\n")
@@ -12153,6 +12228,10 @@ def cmd_identity_recover(a):
     print("recovery to %s built. Within 5 minutes, %d of the operators of %s run: currents identity vouch %s "
           "--config THEIR_NODE_CONFIG\nIt takes effect 72 hours after now; this identity moves to the new key then."
           % (new_id, state["tv"], ", ".join(state["witnesses"]), a.out or ev))
+    old = [w for w in state["witnesses"] if (state.get("heard") or {}).get(w) is False]
+    if old:
+        print("%s: too old to tell this computer, a guest there, that it vouched. Until Currents is updated there, the recovery can't take "
+              "effect here" % name_list(old))
 
 
 def cmd_identity_vouch(a):
@@ -12713,6 +12792,7 @@ def main():
     p.add_argument("--next", metavar="COMMITMENT", help="the new rotation key, made on the standby (identity next)")
     p.add_argument("--next-out", help="no standby: write the new rotation key to this file")
     p.add_argument("--out", help="write the event for the operators to this file")
+    p.add_argument("--replace", action="store_true", help="another recovery, though a witness of the first can't be asked: for one that is gone for good")
     binarg(p)
     p.set_defaults(fn=cmd_identity_recover)
     p = isub.add_parser("vouch", help="the operator of a witness node: vouch for an agent's recovery")

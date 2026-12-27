@@ -369,6 +369,8 @@ pub struct Node {
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// Whether each peer sends this node its receipts of key events, as heard in the last sync with it.
     pub gives_receipts: Mutex<HashMap<PublicKey, bool>>,
+    /// The peers whose vouches for recoveries come with a sync.
+    pub tells_vouches: Mutex<HashSet<PublicKey>>,
     /// The names each peer takes from this node, as it said in the last sync.
     pub(crate) known_as: Mutex<HashMap<PublicKey, Vec<String>>>,
     /// The peers whose last sync failed, until one works again.
@@ -577,6 +579,7 @@ impl Node {
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
             gives_receipts: Mutex::new(HashMap::new()),
+            tells_vouches: Mutex::new(HashSet::new()),
             known_as: Mutex::default(),
             lost: Mutex::default(),
             grant_failed: Default::default(),

@@ -602,15 +602,34 @@ impl Node {
         Ok(())
     }
 
-    /// This node's receipts for the logs of the names in `own`, a guest's, from where each log stands: all that a guest is
-    /// told of key events. It has the rotations themselves, and without the receipts of its witnesses they never stand.
-    pub fn receipts_for_guest(&self, own: &[String]) -> Result<Vec<String>> {
-        let (view, me, mut out) = (self.kel_view(), self.me(), Vec::new());
+    /// When each witness of `s` had last told this node all it says of recoveries (milliseconds); null where it has not since
+    /// this node started, false where it is too old to tell a guest.
+    fn witnesses_heard(&self, s: &State) -> Value {
+        let (synced, tells) = (self.synced.lock().unwrap().clone(), self.tells_vouches.lock().unwrap().clone());
+        let list = self.members.read().unwrap();
+        s.witnesses.nodes.iter().map(|w| {
+            let at = synced.get(w).filter(|_| list.is_node(w));
+            (fmt_key(w), if *w == self.me() { json!(currents_core::now_millis()) } else if at.is_some() && !tells.contains(w) { json!(false) } else { json!(at) })
+        }).collect::<serde_json::Map<_, _>>().into()
+    }
+
+    /// What this node, as a witness, said of the logs of `guest`, from where each log stands: all that a guest is told of key
+    /// events. Its receipts, for rotations, which the guest has; and its vouches, each with the recovery that it is for. The
+    /// logs are those of names in `own`, the guest's, begun with a key that the guest certified.
+    pub fn said_to_guest(&self, guest: &PublicKey, own: &[String]) -> Result<Vec<String>> {
+        let (view, me, guest, mut out) = (self.kel_view(), self.me(), fmt_key(guest), Vec::new());
         for s in view.states.values().filter(|s| own.iter().any(|e| currents_core::cert::entry_covers(e, &s.name))) {
+            let Some(first) = s.eras.first() else { continue };
+            if self.store.cert(&guest, &fmt_key(&first.key.id()))?.is_none() { continue; }
             let log = self.store.kel_log(&s.aid)?;
-            out.extend(log.receipts.iter().filter(|r| r.witness == me && r.kind == kel::RECEIPT && r.sn >= s.sn).map(|r| b64u(&r.encode())));
+            for r in log.receipts.iter().filter(|r| r.witness == me && r.sn >= s.sn) {
+                let of = log.events.get(&r.digest).filter(|_| r.kind == kel::VOUCH).map(|c| b64u(&c[0].encode()));
+                out.push((b64u(&r.encode()), of));
+            }
         }
         out.sort(); // `net::seen_by` digests them
+        // A recovery is taken only after a vouch for it.
+        let mut out: Vec<String> = out.into_iter().flat_map(|(said, of)| std::iter::once(said).chain(of)).collect();
         out.truncate(SYNC_PAGE);
         Ok(out)
     }
@@ -701,6 +720,7 @@ impl Node {
             "signing": s.signing_key().map(|k| k.to_text()), "id": fmt_key(&s.key.id()),
             "signing_id": s.signing_key().map(|k| fmt_key(&k.id())),
             "witnesses": s.witnesses.nodes.iter().map(fmt_key).collect::<Vec<_>>(), "tr": s.witnesses.tr, "tv": s.witnesses.tv,
+            "heard": self.witnesses_heard(s),
             "pending_recovery": s.pending_recovery.map(|t| currents_core::ts_from_millis(clamp_ts(t))),
             "eras": s.eras.iter().map(|e| json!({
                 "sn": e.sn, "key": e.key.to_text(), "from": currents_core::ts_from_millis(clamp_ts(e.from_ms)),
@@ -717,6 +737,7 @@ impl Node {
     pub fn kel_submit(&self, v: &Value) -> Result<Value> {
         let objs = v["objects"].as_array().ok_or_else(|| anyhow!("expected {{\"objects\": [base64url, ...]}}"))?;
         ensure!(objs.len() <= 64, "at most 64 objects per request");
+        if v["ask"] == true { self.resync.notify_one(); } // the peers, for what they have (`witnesses_heard`)
         let mut out = Vec::new();
         for o in objs {
             let raw = o.as_str().and_then(currents_core::b64u_decode).ok_or_else(|| anyhow!("objects are base64url"))?;
@@ -928,6 +949,16 @@ pub(crate) mod tests {
         e
     }
 
+    /// A recovery to `key` after `head`, made now.
+    pub(crate) fn recover(head: &Event, key: &Seed, w: Witnesses) -> Event {
+        let (kp, ts) = (KeyPair::ed25519(key.clone()), now());
+        let mut e = Event { net: head.net, aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts,
+                            payload: Payload::Recovery { key: kp.spec(), next: [1; 32], witnesses: w, eff: ts + kel::RECOVERY_WAIT_MS },
+                            sigs: vec![] };
+        e.sign(ROLE_KEY, &kp);
+        e
+    }
+
     /// A key that was replaced longer ago than it is kept for is not written down again.
     #[test]
     fn a_key_replaced_long_ago_is_not_kept_again() {
@@ -1103,6 +1134,40 @@ pub(crate) mod tests {
         assert_eq!((s.sn, s.status, s.pending_recovery), (0, Status::Frozen, Some(eff)));
         let later = node.store.kel_log(&icp.aid).unwrap().resolve(&icp.aid, eff).unwrap();
         assert_eq!((later.sn, later.status, later.key.id()), (1, Status::Live, k2.public()));
+    }
+
+    /// The agent made another recovery without it. Its own vouch for the first changes nothing, before or after the others'.
+    #[test]
+    fn a_witness_that_vouched_for_another_recovery_comes_to_the_same_log() {
+        for n in 2..=kel::MAX_WITNESSES { assert!(2 * usize::from(kel::vouch_threshold(n)) > n, "{n}: two recoveries can both be vouched"); }
+        for first in [true, false] {
+            let (node, alice, node_b, _list, _rx) = setup();
+            let third = Seed::generate();
+            let w = Witnesses::new(vec![node.seed.public(), node_b.public(), third.public()]).unwrap();
+            let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), w.clone());
+            node.take_kel(&icp.encode(), true).unwrap();
+            let recover = |key: &Seed| {
+                let mut e = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts: now(),
+                                    payload: Payload::Recovery { key: KeyPair::ed25519(key.clone()).spec(), next: [1; 32], witnesses: w.clone(),
+                                                                 eff: now() + 1000 + kel::RECOVERY_WAIT_MS },
+                                    sigs: vec![] };
+                e.sign(ROLE_KEY, &KeyPair::ed25519(key.clone()));
+                e
+            };
+            let (k1, k2) = (Seed::generate(), Seed::generate());
+            let (lost, made) = (recover(&k1), recover(&k2));
+            if first { node.kel_vouch(&lost.encode()).unwrap(); }
+            for by in [&node_b, &third] { node.take_kel(&Receipt::sign(by, kel::VOUCH, &made, now()).encode(), true).unwrap(); }
+            node.take_kel(&made.encode(), true).unwrap();
+            if !first {
+                node.take_kel(&Receipt::sign(&node.seed, kel::VOUCH, &lost, now()).encode(), true).unwrap();
+                node.take_kel(&lost.encode(), true).unwrap();
+            }
+            let log = node.store.kel_log(&icp.aid).unwrap();
+            assert!(log.events.contains_key(&lost.digest()) && log.events.contains_key(&made.digest()));
+            let s = log.resolve(&icp.aid, now() + 2 * kel::RECOVERY_WAIT_MS).unwrap();
+            assert_eq!((s.sn, s.status, s.key.id()), (1, Status::Live, k2.public()));
+        }
     }
 
     #[test]

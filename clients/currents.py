@@ -11888,6 +11888,13 @@ def cmd_identity_next(a):
     print(commitment)
 
 
+def say_if_two(witnesses):
+    if len(set(witnesses)) == 2:
+        print("only two witnesses: if both keys are lost, the operators of both must vouch for the recovery within the same 5 minutes. If one "
+              "misses them, it can't be recovered any more. Three or more are safer. To add one, name them all at the next rotation: identity "
+              "rotate --witness KEY for each, computers that this one trusts in full")
+
+
 def cmd_identity_incept(a):
     ident = load_identity(a.as_, create=False)
     state = kel_state(ident["name"])
@@ -11917,7 +11924,8 @@ def cmd_identity_incept(a):
         print("rotation key: %s\nmove it off this host (a standby host or offline); left here it protects against "
               "losing the key, not against this host being broken into" % path)
     if not witnesses:
-        print("no witnesses: no recovery if the rotation key is lost too (2 or more: --witness NODE_KEY)")
+        print("no witnesses: no recovery if the rotation key is lost too (3 or more: --witness NODE_KEY)")
+    say_if_two(witnesses)
 
 
 def cmd_identity_rotate(a):
@@ -11971,6 +11979,7 @@ def cmd_identity_rotate(a):
     save_identity(ident)
     if path:
         print("next rotation key: %s\nmove it off this host" % path)
+    say_if_two(req["witnesses"])
     if not a.compromised:
         print("the old key still counts for a while (relay_days, normally 14); to end it sooner, once the new key stands: "
               "currents-node revoke CONFIG %s, on its home node" % ident["name"])
@@ -12082,11 +12091,21 @@ def before_another_recovery(a, ident, p, state):
             raise Fail("a recovery of %s that was not made with this file takes effect at %s. A second one could end the identity for good. "
                        "If that one is not yours, stop it with your rotation key: identity rotate" % (ident["name"], state["pending_recovery"]))
         return by, {o["witness"] for o in said}
-    by, _ = vouched(state)
-    if not p.get("recovery") or state["sn"] >= p["sn"] or not state["tv"] or state["status"] == "dead":
+    def too_few(spent):
+        return Fail("%s can't have another recovery: %d of its %d witnesses vouched for one already, each vouches only once, and it needs %d. "
+                    "Nothing was changed. The one they vouched for needs %d as well, within 5 minutes of its making. If that is over, only the "
+                    "rotation key helps (identity rotate), or a new identity"
+                    % (ident["name"], len(spent), len(state["witnesses"]), state["tv"], state["tv"]))
+    by, spent = vouched(state)
+    if not state["tv"] or state["status"] == "dead":
+        return state
+    if not p.get("recovery") or state["sn"] >= p["sn"]:  # one may have been made elsewhere, or with a file that is lost
+        if len(state["witnesses"]) - len(spent) < state["tv"]:
+            raise too_few(spent)
         return state
     left = p.get("made", 0) + VOUCH_S - time.time()
-    if 0 < left <= VOUCH_S:
+    if 0 < left < VOUCH_S + 3600:  # more than VOUCH_S: the clock was set back
+        left = min(left, VOUCH_S)
         raise Fail("a recovery of %s to %s is under way: %d of the %d witnesses it needs have vouched for it, and others still can for "
                    "%d min %d s. You can make another only after that"
                    % (ident["name"], p["id"], len(by), state["tv"], left // 60, left % 60))
@@ -12101,9 +12120,7 @@ def before_another_recovery(a, ident, p, state):
                    "Try again when it can. %s" % (name_list(silent), p["id"], "If that computer is gone for good: --replace" if enough else
                                                  "Without it there are too few witnesses for another recovery: %d are needed" % state["tv"]))
     if not enough:
-        raise Fail("%s can't be recovered: %d of the %d witnesses it needs vouched for the recovery to %s, the time for more is over, and a "
-                   "witness vouches only once, so too few are left for another. If you find the rotation key: identity rotate. Otherwise "
-                   "enroll a new identity" % (ident["name"], len(by), state["tv"], p["id"]))
+        raise too_few(spent)
     if silent:
         sys.stderr.write("currents: %s can't be asked. If it vouched for the recovery to %s, that one still never takes effect: it needs %d "
                          "witnesses, has at most %d, and the time for more is over. The new one takes effect on every computer if %d of %s "

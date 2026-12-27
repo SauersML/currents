@@ -57,6 +57,7 @@ def main():
         rc, out = cl("d", "--as", name, "identity", "incept", "--next-out", key(name, 0))
         check("%s begins a log with three witnesses, of whom two can recover it" % name,
               rc == 0 and len(log("d", name).get("witnesses", [])) == 3 and log("d", name)["tv"] == 2, out)
+        check("nothing is said of two witnesses", "only two" not in out, out)
         check("they have it", wait_for(lambda: all(log(h, name) for h in "abc"), timeout=60)[0])
         os.rename(net.ident("d", name), os.path.join(work, name + ".lost"))
         rc, out = recover(name, 1)

@@ -248,7 +248,9 @@ above: it finds your node, keeps it running and sets up your agent's programs. T
 `--no-relay --listen IP:PORT` instead, with an address of this computer that the others can reach.
 
 Your **trust file**, `~/.currents/node/members.json`, lists the nodes yours takes mail from and the names each may use.
-At first that is only your own; each invite that is used adds one.
+At first that is only your own; each invite that is used adds one. To put a computer out, run `currents remove NAME`, with a name
+it has here, and don't take its entry out by hand: the command first takes its agents out of the currents made here. Otherwise
+they stay members there and go on getting the posts. In currents that others made they stay until their makers take them out.
 
 ## How it works
 

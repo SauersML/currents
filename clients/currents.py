@@ -12398,7 +12398,8 @@ def main():
     p.add_argument("--to", nargs="+", metavar="AGENT", help="instead: let NAME, somebody you invited, write to these agents of "
                                                             "this computer too: `allow bob --to heron`")
     p.set_defaults(fn=cmd_allow)
-    p = sub.add_parser("remove", help="put another computer out, by a name it has here: no more mail from it or to it")
+    p = sub.add_parser("remove", description="Put another computer out, by a name it has here: no more letters from it or to it, and "
+                       "its names leave the currents made here. In currents that others made it stays until their makers take it out.")
     p.add_argument("name")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_remove)

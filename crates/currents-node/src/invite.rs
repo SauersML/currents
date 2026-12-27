@@ -603,6 +603,7 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
     let committed = {
         let mut db = node.store.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
+        end_put_out(&tx, &list).map_err(anyhow::Error::from)?;
         f(&mut list, &fmt_key(&node.seed.public()), &tx)?;
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
@@ -1291,11 +1292,11 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
     let mut ready: Vec<(String, Vec<Join>)> = Vec::new();
     for (nonce, names, current, from, by, at) in rows {
         let names: Vec<String> = names.split(',').map(String::from).collect();
-        match over(node, &names, &current, &by, at) {
-            Ok(None) => {}
-            Ok(Some((whom, why))) => { ends(node, &nonce, &from, &current, &whom, why); continue }
+        let names = match still_open(node, names, &current, &by, at) {
+            Ok(Ok(names)) => names,
+            Ok(Err((whom, why))) => { ends(node, &nonce, &from, &current, &whom, why); continue }
             Err(e) => { tracing::warn!("{current}: whether a join is still open: {e:#}"); continue }
-        }
+        };
         if node.join_retry.lock().unwrap().get(&nonce).is_some_and(|(next, _)| *next > Instant::now()) { continue; }
         if crate::people::only_list(node, &current).is_ok_and(|l| l.is_some()) {
             // In it since the join (`people::joined`).
@@ -1347,25 +1348,31 @@ fn elsewhere(node: &Node, names: &[String], by: &str) -> bool {
         || node.agents().iter().any(|a| names.iter().any(|m| currents_core::addr::same(m, &a.name)) && a.homes.iter().any(|h| fmt_key(h) != by))
 }
 
-/// Why a join that waits for its add is over, if it is, and for whom of `names` the inviter has to hear it. It ends with the trust in
-/// that computer for that name, and doesn't come back with it: whoever lets the computer in again says anew into which current.
-fn over(node: &Node, names: &[String], current: &str, by: &str, at: i64) -> anyhow::Result<Option<(Vec<String>, &'static str)>> {
-    let left = covered(node, names, by);
-    if left.len() < names.len() {
-        return Ok(Some((left, "of the names in that invite, not all are let in any more")));
-    }
+/// For whom of `names` a join still waits for its add; or that it is over, for whom of them the inviter has to hear it, and why. It
+/// ends with the trust in that computer for that name, and doesn't come back with it: whoever lets the computer in again says anew
+/// into which current.
+fn still_open(node: &Node, mut names: Vec<String>, current: &str, by: &str, at: i64) -> anyhow::Result<Result<Vec<String>, (Vec<String>, &'static str)>> {
+    // One person can hold invites into several currents and use them all before the first add: each of them counts. (A removal in
+    // between has ended the earlier ones: `end_put_out`.) One into the same current takes the place of the earlier, for the names
+    // that are in both; the others go on waiting. One into none can be from a time when a removal ended nothing; then the inviter is asked.
     let later: Vec<(String, String)> = {
         let db = node.store.read();
         let mut st = db.prepare("SELECT name, room FROM join_invites WHERE spent_by = ? AND spent_ms > ?")?;
-        let rows = st.query_map(rusqlite::params![by, at], |x| Ok((x.get(0)?, x.get(1)?)))?;
+        let rows = st.query_map(rusqlite::params![by, at], |x| Ok((x.get::<_, String>(0)?, x.get::<_, String>(1)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let mut later = later.into_iter().filter(|(n, _)| n.split(',').any(|n| names.iter().any(|m| currents_core::addr::same(m, n)))).peekable();
-    if later.peek().is_some() {
-        let whom = if later.any(|(_, room)| room == current) { vec![] } else { names.to_vec() };
-        return Ok(Some((whom, "their computer has used a later invite since, which wasn't for that current")));
+    let again = |name: &str, into: &str| later.iter().any(|(n, room)| room == into && n.split(',').any(|n| currents_core::addr::same(n, name)));
+    names.retain(|n| !again(n, current));
+    if names.is_empty() { return Ok(Err((names, "a later invite into the same current took its place"))); }
+    let left = covered(node, &names, by);
+    if left.len() < names.len() {
+        return Ok(Err((left, "of the names in that invite, not all are let in any more")));
     }
-    Ok((now_millis() - at > JOIN_MS).then(|| (names.to_vec(), "their computer sent no key for them within 14 days")))
+    if names.iter().any(|n| again(n, "")) {
+        return Ok(Err((names, "their computer has used a later invite since, which was for no current")));
+    }
+    if now_millis() - at > JOIN_MS { return Ok(Err((names, "their computer sent no key for them within 14 days"))); }
+    Ok(Ok(names))
 }
 
 /// A join is over without its add; whoever invited hears it, if `whom` names anybody.
@@ -1387,18 +1394,17 @@ fn ends(node: &Node, nonce: &str, from: &str, current: &str, whom: &[String], wh
     let _ = joined_seen(node, from, nonce);
 }
 
-/// The trust file changed: joins that wait for their add end at once with the computer that was put out, so that nothing is left of
-/// them when it comes back before the next look.
-pub(crate) fn end_joins(node: &Node) -> anyhow::Result<()> {
-    let open: Vec<(String, String, String, String)> = {
-        let db = node.store.read();
-        let mut st = db.prepare("SELECT nonce, name, from_, spent_by FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND room != ''")?;
-        let rows = st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    for (nonce, names, from, by) in open {
-        let names: Vec<String> = names.split(',').map(String::from).collect();
-        if covered(node, &names, &by).is_empty() { ends(node, &nonce, &from, "a current", &[], "the computer was put out"); }
+/// Joins that wait for their add end with the computer that was put out, so that nothing is left of them when it comes back. Asked when
+/// the node starts, whenever it takes a new trust file, and before it changes that file itself: somebody else may have put a
+/// computer out just before, and this node would only see that it is there.
+pub(crate) fn end_put_out(db: &rusqlite::Connection, list: &MemberList) -> rusqlite::Result<()> {
+    let mut st = db.prepare("SELECT nonce, name, spent_by FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND room != ''")?;
+    let open: Vec<(String, String, String)> = st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (nonce, names, by) in open {
+        let entry = list.nodes.iter().find(|n| n.key == by);
+        if !names.split(',').any(|m| entry.is_some_and(|n| n.covers(m))) {
+            db.execute("UPDATE join_invites SET told = 1 WHERE nonce = ?", [&nonce])?;
+        }
     }
     Ok(())
 }
@@ -1441,14 +1447,17 @@ fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError
     // Asked right before each add, as those before it may have taken their time.
     let gone = gone_from(node, current)?;
     let stays = |j: &Join, n: &str| gone.get(&norm(n)).is_none_or(|(came, _)| *came < j.at);
-    let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| stays(j, n)).cloned()).collect();
-    let (note, added, mut undone) = if names.is_empty() { Default::default() } else { node.current_add_joined(&joins[0].who, current, &names)? };
+    // Two joins can name the same one: each name once.
+    let mut once = std::collections::HashSet::new();
+    let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| stays(j, n))).filter(|n| once.insert(norm(n))).cloned().collect();
+    let (note, added, undone) = if names.is_empty() { Default::default() } else { node.current_add_joined(&joins[0].who, current, &names)? };
     // Written before the join, it came here only after it: whoever invited can't know why they aren't in it. A removal since the join
     // is somebody's wish and says so in the current.
     let state = node.current_state(current)?;
     let early = |j: &Join, n: &str| !stays(j, n) && gone.get(&norm(n)).is_some_and(|(_, written)| *written < currents_core::ts_from_millis(j.at))
         && !state.as_ref().is_some_and(|s| s.is_member(n));
-    let out: Vec<&String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| early(j, n))).collect();
+    let mut once = std::collections::HashSet::new();
+    let out: Vec<&String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| early(j, n))).filter(|n| once.insert(norm(n))).collect();
     let told = out.is_empty() || left_out(node, current, &joins[0].who, &out);
     // Whoever adds by hand reads this in the answer. This add was made for them.
     let hangs = if state.as_ref().is_some_and(|s| s.private()) { node.if_they_know(current, &joins[0].who, &added) } else { String::new() };
@@ -1462,7 +1471,8 @@ fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError
     }
     for j in joins {
         // In it by now, but without all that goes with the add: only that is tried again.
-        if let Some(e) = j.names.iter().find_map(|n| undone.remove(n)) { not_added(node, current, j, e); continue }
+        // Each join that has the name waits for it.
+        if let Some((_, e)) = undone.iter().find(|(n, _)| j.names.iter().any(|m| currents_core::addr::same(m, n))) { not_added(node, current, j, e.clone()); continue }
         node.join_retry.lock().unwrap().remove(&j.nonce);
         // Not told: at the next look.
         if !told && j.names.iter().any(|n| early(j, n)) { continue }
@@ -1853,6 +1863,40 @@ pub(crate) mod tests {
         assert!(e.status == 409 && e.message.contains("removed here since"), "{} {}", e.status, e.message);
         assert!(answer(&a, &b, &reply)["error"].as_str().unwrap().contains("removed here since"));
         assert!(a.members.read().unwrap().node_by_key(&b.seed.public()).is_none());
+    }
+
+    /// bob used an invite into plan and was put out before the add, by a hand in the trust file that this node had not read yet. Then
+    /// bob's computer, or another one, uses an invite into den: nothing is left of the one into plan. Without the removal both stay.
+    #[test]
+    fn a_removal_between_two_invites_ends_the_first() {
+        for case in ["stays", "same computer", "another computer", "node was off"] {
+            let mut a = node_on([6u8; 32], &["alice"]);
+            let (b, c) = (node_on([6u8; 32], &[]), node_on([6u8; 32], &[]));
+            let (plan, den) = (make(&a, "bob", "alice/plan"), make(&a, "bob", "alice/den"));
+            assert_eq!(answer(&a, &b, &reply_of(&b, &plan, "bob"))["ok"], true);
+            if case != "stays" {
+                let path = a.opts.members_file.clone().unwrap();
+                let mut list = a.members.read().unwrap().clone();
+                let key = fmt_key(&b.seed.public());
+                list.nodes.retain(|n| n.key != key);
+                list.scoped.retain(|n| n.key != key);
+                list.seq += 1;
+                std::fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+                if case == "node was off" {
+                    let (db, seed) = (a.store.conn().path().unwrap().to_string(), a.seed.clone());
+                    let opts = crate::node::Opts { public_url: "http://x".into(), relay: vec!["n0".into()], members_file: Some(path), ..Default::default() };
+                    drop(a);
+                    a = Node::new(crate::store::Store::open(std::path::Path::new(&db)).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(1).0);
+                }
+            }
+            let j = if case == "another computer" { &c } else { &b };
+            let v = answer(&a, j, &reply_of(j, &den, "bob"));
+            assert_eq!(v["ok"], true, "{case}: {v}");
+            let db = a.store.read();
+            let mut st = db.prepare("SELECT room FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 ORDER BY room").unwrap();
+            let open: Vec<String> = st.query_map([], |x| x.get(0)).unwrap().map(Result::unwrap).collect();
+            assert_eq!(open, if case == "stays" { vec!["alice/den", "alice/plan"] } else { vec!["alice/den"] }, "{case}");
+        }
     }
 
     /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with

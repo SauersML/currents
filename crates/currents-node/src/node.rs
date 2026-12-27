@@ -656,6 +656,9 @@ impl Node {
             tracing::warn!("guests that added themselves before this version: {e:#}");
         }
         node.look_at_old_grants();
+        if let Err(e) = crate::invite::end_put_out(&node.store.conn(), &node.members.read().unwrap()) {
+            tracing::warn!("ending the joins of a computer that was put out: {e:#}");
+        }
         node
     }
 
@@ -1174,7 +1177,7 @@ impl Node {
         for m in &list.members {
             let _ = self.store.seen(&m.name, &m.sub, 0);
         }
-        if let Err(e) = crate::invite::end_joins(self) {
+        if let Err(e) = crate::invite::end_put_out(&self.store.conn(), list) {
             tracing::warn!("ending the joins of a computer that was put out: {e:#}");
         }
         tracing::info!("adopted member list seq {} ({} members, {} nodes)", list.seq, list.members.len(), list.nodes.len());
@@ -2564,18 +2567,18 @@ impl Node {
         if joins {
             let mut there = HashSet::new();
             for n in names {
-                if let Some(a) = currents_core::members::named(&agents, n).next() { if self.added_as(current, a, &agents)? { there.insert(n); } }
+                for a in currents_core::members::named(&agents, n) { if self.added_as(current, a, &agents)? { there.insert(n); } }
             }
             to_add.retain(|n| !there.contains(n));
         }
         let ev = Event::Add { members: to_add.clone() };
         let plan = self.current_plan(current, &who.name, Some(&ev).filter(|_| !to_add.is_empty()), &members, &agents)?;
-        // Which of the current's letters somebody who joined has already.
+        // Which of the current's letters somebody who joined has already, with each key that counts for the name. A computer that was set
+        // up anew under its old node key gives out another one, and here the earlier still counts beside it.
         let had = |n: &str| -> Result<HashSet<String>, ApiError> {
-            match currents_core::members::named(&agents, n).next().filter(|_| joins) {
-                Some(a) => Ok(self.store.keys_had(current, std::iter::once(a.key).chain(a.homes.iter().copied()).map(|k| fmt_key(&k)))?),
-                None => Ok(HashSet::new()),
-            }
+            if !joins { return Ok(HashSet::new()) }
+            let its = currents_core::members::named(&agents, n).flat_map(|a| std::iter::once(a.key).chain(a.homes.iter().copied()));
+            Ok(self.store.keys_had(current, its.map(|k| fmt_key(&k)))?)
         };
         if plan.mode == Mode::Private {
             let state = self.current_state(current)?;
@@ -2660,8 +2663,8 @@ impl Node {
         if joins && creator {
             // First, as the grants of a long history can use up the hour.
             let last = self.latest_vouch(current, &members)?;
-            let lacks = |n: &String| currents_core::members::named(&agents, n).next()
-                .is_some_and(|a| !last.iter().any(|v| currents_core::addr::same(&v.name, n) && v.key == fmt_key(&a.key)));
+            let lacks = |n: &String| currents_core::members::named(&agents, n)
+                .any(|a| !last.iter().any(|v| currents_core::addr::same(&v.name, n) && v.key == fmt_key(&a.key)));
             if !to_add.is_empty() || plan.mode != Mode::Private || names.iter().any(lacks) {
                 if let Err(e) = self.send_vouch(who, current, None) {
                     tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
@@ -6626,6 +6629,76 @@ pub(crate) mod tests {
         assert!(!node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
     }
 
+    /// An invite for finn and gus, and then one for gus alone: into the same current it takes gus' place only, and finn is added as
+    /// well. Into none, whoever invited hears of both.
+    #[test]
+    fn a_later_invite_for_one_of_two_names_drops_nobody_in_silence() {
+        for into in ["h.eve/plan", ""] {
+            let (node, _, _, _) = homes();
+            let [eve, _finn, _gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            joined_with(&node, "f", "h.finn,h.gus", "h.eve/plan");
+            node.store.conn().execute("UPDATE join_invites SET spent_ms = spent_ms - 9", []).unwrap();
+            joined_with(&node, "g", "h.gus", into);
+            for _ in 0..2 { crate::invite::complete_held(&node); }
+            let state = node.current_state("h.eve/plan").unwrap().unwrap();
+            let q = crate::store::Query { latest: Some(20), ..Default::default() };
+            let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect();
+            let both = !into.is_empty();
+            assert_eq!((state.is_member("h.finn"), state.is_member("h.gus")), (both, both), "{told:?}");
+            assert!(if both { told.is_empty() } else { told.len() == 1 && told[0].contains("@h.finn @h.gus") }, "{told:?}");
+            assert!(crate::invite::inviters(&node).is_empty());
+        }
+    }
+
+    /// Two joins of one look have the same name: one add names it once, and what fails for it keeps both joins open.
+    #[test]
+    fn a_name_in_two_joins_is_added_once_and_both_wait_for_what_failed() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn, _gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        node.current_send(&eve, "h.eve/plan", json!({ "text": "early" }), None).unwrap();
+        joined_with(&node, "f", "h.finn,h.gus", "h.eve/plan");
+        joined_with(&node, "g", "h.gus", "h.eve/plan");
+        node.store.conn().execute("UPDATE join_invites SET spent_ms = ?", [now_millis() - 9]).unwrap();
+        let adds = || -> Vec<Vec<String>> {
+            node.store.event_steps("h.eve/plan").unwrap().iter().filter_map(|s| match currents_core::current::Meta::stored(&s.3).ok()?.event? {
+                currents_core::current::Event::Add { members } => Some(members),
+                _ => None,
+            }).collect()
+        };
+        let open = || node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0", [], |r| r.get::<_, i64>(0)).unwrap();
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        crate::invite::complete_held(&node);
+        assert_eq!((adds(), open()), (vec![vec!["h.finn".to_string(), "h.gus".into()]], 2));
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        crate::invite::try_again_now(&node);
+        crate::invite::complete_held(&node);
+        assert_eq!((adds().len(), open()), (1, 0));
+    }
+
+    /// Finn was in the current, and its computer was set up anew under the old node key: that gave out another key for the name, as it
+    /// no longer knew the first. Finn joins again with an invite, and what was written before is for the new key, too.
+    #[test]
+    fn who_joins_again_with_a_new_key_beside_the_old_one_gets_what_was_there() {
+        let (node, _, _, _) = homes();
+        let [eve, finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &["h.finn".into()], "", false).unwrap();
+        let early = node.current_send(&eve, "h.eve/plan", json!({ "text": "early" }), None).unwrap().row.env_id;
+        // The later of the two in the list of agents, so that a look at the first finds the old one.
+        let old = parse_key(&finn.key).unwrap();
+        let new = std::iter::repeat_with(Seed::generate).find(|s| s.public() > old).unwrap();
+        let cert = Cert::issue(&node.seed, node.bound_network(&node.members.read().unwrap()).as_deref(), "h.finn", &new.public(), &now_ts());
+        node.store.put_cert(&cert).unwrap();
+        node.refresh();
+        assert_eq!(members::named(&node.agents(), "h.finn").count(), 2);
+        let has = || node.store.keys_had("h.eve/plan", std::iter::once(fmt_key(&new.public()))).unwrap().contains(&early);
+        assert!(!has());
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        crate::invite::complete_held(&node);
+        assert!(has() && crate::invite::inviters(&node).is_empty());
+    }
+
     /// What ends a join that waits for its add: another computer has the name too; a later invite; the name is let in no more; 14 days.
     /// And out and in again with the same key, between two looks. The add would have shown all of the current.
     #[test]
@@ -6640,17 +6713,27 @@ pub(crate) mod tests {
             list.seq += 1;
             node.reload_members(&list).unwrap();
         };
-        for case in ["fine", "two computers", "later", "later, same current", "fewer names", "14 days", "out and in"] {
+        for case in ["fine", "two computers", "later", "later, same current", "later, another current", "out, then another current", "fewer names", "14 days", "out and in"] {
             let (node, pod, _, list) = homes();
             node.store.bind_roster(&node.me(), &list).unwrap();
             let [eve, _finn, _dana] = callers(&node, ["h.eve", "h.finn", "dana"]);
             node.new_current(&eve, "plan", &[], "", false).unwrap();
+            node.new_current(&eve, "den", &[], "", false).unwrap();
             let name = if case == "two computers" { "dana" } else { "h.finn" };
             joined_with(&node, "f", name, "h.eve/plan");
             let set = |sql: &str, p: &[&dyn rusqlite::ToSql]| { node.store.conn().execute(sql, p).unwrap(); };
             match case {
                 "later" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, ""); }
                 "later, same current" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, "h.eve/plan"); }
+                "later, another current" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, "h.eve/den"); }
+                "out, then another current" => {
+                    // finn's computer is this one here, which can't be put out; its name can.
+                    let names = node.members.read().unwrap().node_by_key(&node.me()).unwrap().names.clone();
+                    let mine = fmt_key(&node.me());
+                    trust(&node, &|l| l.nodes.iter_mut().filter(|n| n.key == mine).for_each(|n| n.names = vec!["h.eve".into()]));
+                    trust(&node, &|l| l.nodes.iter_mut().filter(|n| n.key == mine).for_each(|n| n.names = names.clone()));
+                    joined_with(&node, "g", name, "h.eve/den");
+                }
                 "14 days" => set("UPDATE join_invites SET spent_ms = ?", &[&(now_millis() - 15 * 24 * 3_600_000)]),
                 "fewer names" => {
                     set("UPDATE join_invites SET spent_by = ?, name = 'dana,h.finn'", &[&fmt_key(&pod.me())]);
@@ -6666,13 +6749,15 @@ pub(crate) mod tests {
             }
             crate::invite::complete_held(&node);
             crate::invite::complete_held(&node);
-            let added = case == "fine" || case == "later, same current";
+            let added = ["fine", "later, same current", "later, another current"].contains(&case);
+            let den = node.current_state("h.eve/den").unwrap().unwrap().is_member("h.finn");
+            assert_eq!(den, case.ends_with("another current"), "{case}");
             let state = node.current_state("h.eve/plan").unwrap().unwrap();
             assert_eq!((state.is_member("h.finn"), state.is_member("dana")), (added, false), "{case}");
             let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0 AND room != ''", [], |r| r.get(0)).unwrap();
             assert_eq!(open, 0, "{case}");
             let told = told(&node, &eve);
-            let hears = !added && case != "out and in";
+            let hears = !added && !case.starts_with("out");
             assert_eq!(told.len(), usize::from(hears), "{case}: {told:?}");
             assert!(told.iter().all(|t| t.contains("isn't in h.eve/plan") && t.contains("currents current add h.eve/plan @")), "{case}: {told:?}");
         }

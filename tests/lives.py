@@ -1627,7 +1627,7 @@ def hear():
     with open(log, "a", buffering=1) as f:
         f.write("RUN\\n")
         for line in sys.stdin:
-            f.write(line)
+            f.write(line if line.endswith("\\n") else "TORN " + line + "\\n")  # the connection ended in the middle of it
         f.write("OVER\\n")
 threading.Thread(target=hear, daemon=True).start()
 try:

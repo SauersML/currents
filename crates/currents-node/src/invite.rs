@@ -523,6 +523,12 @@ fn check_join(list: &MemberList, inv: &Invite, me: &str, meant: &[String]) -> Re
 
 static EDIT: Mutex<()> = Mutex::new(());
 
+/// As long as this is kept, `edit_trust` waits: nobody joins, and what a join wrote and the trust list in use fit each other.
+/// Not to be kept over `edit_trust`.
+pub(crate) fn trust_stands_still() -> std::sync::MutexGuard<'static, ()> {
+    EDIT.lock().unwrap()
+}
+
 /// Edits the trust file on disk (the source of truth) and adopts the result: seq one above both the file and the
 /// list in use. `f` may refuse. Its own store writes (an invite's spend) go in a transaction committed only once the
 /// edited trust file is valid and on disk: a refused edit spends nothing. A crash between the two leaves the trust file

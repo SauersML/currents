@@ -625,7 +625,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 /// Messages as clients see them; a reply carries a short quote of the message it answers, when the viewer can see it.
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
-    let mut places = HashMap::new();
+    let (mut places, mut missing) = (HashMap::new(), HashMap::<String, Vec<(String, i64)>>::new());
     rows.iter().map(|r| {
         let mut m = r.to_message();
         // Absent: it may. The client wakes nobody for a message that has it.
@@ -646,6 +646,12 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         if !who.is_node_view() && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)
             && r.received >= since && !node.receipt_readers(r).is_empty() {
             m["receipts"] = node.receipts_json(r);
+        }
+        // Members of its current who had no key here, and don't have it yet.
+        if let Some(current) = r.current().filter(|_| r.mode == "private" && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)) {
+            let without = missing.entry(current.to_string()).or_insert_with(|| node.not_reached(current).unwrap_or_default());
+            let its: Vec<&String> = without.iter().filter(|(_, add)| r.id > *add).map(|(n, _)| n).collect();
+            if !its.is_empty() { m["not_reached"] = json!(its); }
         }
         let reactions = node.reactions_json(r, who);
         if !reactions.is_empty() { m["reactions"] = json!(reactions); }

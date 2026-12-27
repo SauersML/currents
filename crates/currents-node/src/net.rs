@@ -1828,6 +1828,7 @@ fn note_sync(node: &Node, peer: EndpointId, dialable: bool, began: std::time::In
     let (id, scoped) = (peer.fmt_short(), node.members.read().unwrap().is_scoped(key));
     let error = match ended {
         Ok(new) => {
+            node.note_heard(key, began);
             if *new > 0 { tracing::info!("periodic sync with {id}: {new} new"); }
             // A scoped node gets mail only through sync (no gossip), so a failing sync with one is logged at info at
             // once: its first failure, and when it works again (the failures in between stay at debug).

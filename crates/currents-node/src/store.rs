@@ -3441,6 +3441,49 @@ impl Store {
         Ok(rows)
     }
 
+    /// Whether the key grants from before v0.5.10 were looked at, so that all of them count.
+    pub fn grants_counted(&self) -> bool {
+        self.grants_count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The last row of `thread`.
+    pub fn last_in(&self, thread: &str) -> Result<i64> {
+        Ok(self.read().prepare_cached("SELECT COALESCE(MAX(id), 0) FROM messages WHERE thread = ?")?.query_row([thread], |r| r.get(0))?)
+    }
+
+    /// Whether the letter's own audience, which its writer signed, has `key`, or one that a key event log replaced with it.
+    pub fn sealed_to(&self, env_id: &str, key: &str) -> Result<bool> {
+        Ok(self.read().prepare_cached("SELECT 1 FROM messages m, json_each(m.audience) a WHERE m.env_id = ? AND reads_as(a.value, ?)")?.exists([env_id, key])?)
+    }
+
+    /// What `who` wrote in the private current `thread` at this node `node` after the row `after`, not dated before `since`, that is
+    /// neither sealed nor granted to `key` and hasn't reached `name` with another key: (row, envelope, content key).
+    #[allow(clippy::too_many_arguments)]
+    pub fn owed(&self, thread: &str, who: &Caller, node: &str, name: &str, key: &str, after: i64, since: &str) -> Result<Vec<(i64, String, String)>> {
+        let filter = format!("mode = 'private' AND kind != 'mail' AND {} AND node = ? AND lower(sender) = ? AND id > ? AND ts >= ? \
+                              AND NOT EXISTS (SELECT 1 FROM json_each(audience) a WHERE reads_as(a.value, ?)) \
+                              AND NOT EXISTS (SELECT 1 FROM grants o WHERE o.env_id = messages.env_id AND reads_as(o.key, ?)) \
+                              AND instr(coalesce(readers, ''), ?) = 0", visible_sql(who));
+        let keys = self.content_keys(&filter, params![thread, format!(",{},", norm(&who.name)), who.key, who.key, node, norm(&who.name), after, since,
+                                                      key, key, format!(",{},", norm(name))])?;
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT id FROM messages WHERE env_id = ?")?;
+        keys.into_iter().map(|(env, ck)| Ok((st.query_row([&env], |r| r.get(0))?, env, ck))).collect()
+    }
+
+    /// Up to which row the guard of `who` said no to handing its letters in `current` to a late `key`.
+    pub fn late_no(&self, current: &str, who: &str, key: &str) -> Result<i64> {
+        let v: Option<String> = self.read().prepare_cached("SELECT v FROM settings WHERE k = ?")?
+            .query_row([format!("late_no:{current} {} {key}", norm(who))], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    pub fn set_late_no(&self, current: &str, who: &str, key: &str, row: i64) -> Result<()> {
+        self.conn().execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
+                            params![format!("late_no:{current} {} {key}", norm(who)), row.to_string()])?;
+        Ok(())
+    }
+
     pub fn set_mark(&self, key: &str) -> Result<()> {
         self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [key])?;
         Ok(())

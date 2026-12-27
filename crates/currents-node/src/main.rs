@@ -241,6 +241,19 @@ async fn run(path: &Path) -> Result<()> {
             }).await;
         }
     });
+    // Members of private currents whose key came late get what was written here meanwhile.
+    let late = node.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let n = late.clone();
+            let _ = tokio::task::spawn_blocking(move || store::in_lane(store::Lane::Background, || {
+                if let Err(e) = n.late_keys() { tracing::error!("late members of currents: {e:#}"); }
+            })).await;
+        }
+    });
     // identities_dir is re-read when a file in it is added, removed or rewritten: new held identities are certified
     // and removed ones no longer held, with no restart (which would drop every MCPL session).
     let (held_cfg, held_node) = (cfg.clone(), node.clone());

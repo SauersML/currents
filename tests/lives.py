@@ -1957,6 +1957,9 @@ class Talk:
             w.command(self.b, "live", "close", self.id)
         for e in ends:
             if not e.ended(60):
+                if not w.home[e.who].alive():  # its node is off until a later round: no close reaches it, and --again waits for it
+                    e.kill()
+                    continue
                 self.fall("a live end waits for ever", "--again, closed by both: %s: %s" % (e.who, e.said))
                 e.kill()
         for side in "ab":

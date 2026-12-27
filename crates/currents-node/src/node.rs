@@ -331,7 +331,7 @@ pub struct Node {
     /// Opening keys by (public key, epoch role), so each ML-KEM key is derived once, not once per envelope.
     openers: Mutex<HashMap<(PublicKey, bool), OpeningKey>>,
     /// When this node first wanted, and lacked, each identity's ML-KEM key (members mail waits `KEM_GRACE_MS` for it).
-    kem_missing: Mutex<HashMap<PublicKey, i64>>,
+    pub(crate) kem_missing: Mutex<HashMap<PublicKey, i64>>,
     /// When this node last logged sealing v1 for want of a key's ML-KEM key (at most hourly per key).
     kem_warned: Mutex<HashMap<PublicKey, i64>>,
     /// `state_and_adds` by current, and the trust file it goes by.
@@ -1068,8 +1068,8 @@ impl Node {
     }
 
     /// Whether any envelope `meta` grants is v2 (a grant must not carry its key under a weaker wrap than its own).
-    fn grants_v2(&self, meta: &currents_core::current::Meta) -> bool {
-        meta.grant.iter().any(|g| self.stored_version(&g.env) >= currents_core::envelope::V2)
+    pub(crate) fn grants_v2(&self, items: &[GrantItem]) -> bool {
+        items.iter().any(|g| self.stored_version(&g.env) >= currents_core::envelope::V2)
     }
 
     /// The version of a stored envelope (0 when it is not here).
@@ -1785,7 +1785,7 @@ impl Node {
         // A held send is dated up to MAX_SEND_DELAY_S ahead (and never before earlier ones, themselves held at most
         // that long), so v1 stops that long before it closes: no v1 envelope is ever dated after.
         let latest = now_millis() + MAX_SEND_DELAY_S as i64 * 1000;
-        if !self.v2_only_at(latest) && !self.grants_v2(&meta) && targets.iter().any(|w| w.target.kem.is_none()) {
+        if !self.v2_only_at(latest) && !self.grants_v2(&meta.grant) && targets.iter().any(|w| w.target.kem.is_none()) {
             // A mixed network (the default until every node runs a release that publishes ML-KEM keys): a reader whose
             // ML-KEM key is not here (an older node, or one not synced yet) gets this message sealed v1 for everyone.
             // That costs every reader its post-quantum protection and shows every node that the audience holds a node

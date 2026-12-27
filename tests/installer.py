@@ -203,6 +203,21 @@ def windows(base, work, exe):
     rc, out = run("s", "$r = Wait-Download (Start-Download '%s/still-%s' '%s') 'it'; Write-Host \"got $r\"" % (base, exe, at("still")))
     check("a download on which nothing comes any more is made again", rc == 0 and "got True" in out and whole(work, "still") and time.monotonic() - began < 45, out)
 
+    # #270: the environment that was made for the check becomes the client's own, but not over one that is there.
+    move = re.search(r"(?ms)^function Quiet.*?^\}\n", script)[0] + re.search(r"(?ms)^function Move-Venv.*?^\}\n", script)[0]
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", at("checked venv")], check=True, timeout=120)
+    ask = "$r = Move-Venv '%s' '%s'; Write-Host \"got $r\""
+    rc, out = run("v", move + ask % (at("checked venv"), at("own venv")))
+    said = subprocess.run([os.path.join(work, "own venv", "Scripts", "python.exe"), "-I", "-c", "import sys; print(sys.prefix)"], stdout=subprocess.PIPE, text=True, timeout=60).stdout.strip() if "got True" in out else ""
+    check("one Python environment: the one for the check goes on as the client's", rc == 0 and os.path.normcase(os.path.realpath(said)) == os.path.normcase(os.path.realpath(at("own venv")))
+          and not os.path.exists(at("checked venv")), (rc, out, said))
+    os.makedirs(at("another"))
+    rc, out = run("w1", move + ask % (at("another"), at("own venv")))
+    check("one that is there stays", rc == 0 and "got False" in out and os.path.exists(at("another")) and os.path.exists(os.path.join(work, "own venv", "Scripts", "python.exe")), out)
+    os.rename(at("own venv"), at("kept venv"))
+    rc, out = run("w2", move + ask % (at("another"), at("own venv")))
+    check("one that doesn't run is not taken", rc == 0 and "got False" in out and not os.path.exists(at("own venv")), out)
+
     # The installer waits for the program twice: it comes once.
     for name, times in (("twice", 1), ("late-twice", 2)):
         Files.breaks = {"late-twice": 1}

@@ -282,44 +282,49 @@ def main():
             return rc == 0 and any(m.get("thread") == "readers" and "recovery" in m.get("text", "") for m in json.loads(out))
         check("alice's node tells her, while she can still stop it with her rotation key", wait_for(told, timeout=60, every=1)[0])
 
-        # carol lost her identity file with both keys. The new file knows of the recovery it was made for.
-        rc, out, err = cl("c", "identity", "incept", "--next-out", os.path.join(offhost, "c1.json"))
-        check("carol begins a log", rc == 0, out + err)
-        carols = net.ident("c", "carol")
-        os.rename(carols, os.path.join(work, "carol.lost"))
+        # carol, then bob, lost the identity file with both keys. The new file knows of the recovery it was made for.
+        def lose(h, name):
+            rc, out, err = cl(h, "identity", "incept", "--next-out", os.path.join(offhost, name + "0.json"))
+            check("%s begins a log" % name, rc == 0, out + err)
+            os.rename(net.ident(h, name), os.path.join(work, name + ".lost"))
 
-        def recover(n):
-            return cl("c", "--as", "carol", "identity", "recover", "--out", os.path.join(work, "carol%d.event" % n),
-                      "--next-out", os.path.join(offhost, "c%d.json" % (n + 1)))
-        rc, out, err = recover(1)
-        check("without her file she builds a recovery", rc == 0 and os.path.exists(carols), out + err)
-        rc, out, err = recover(2)
-        check("and another, as nobody has vouched yet", rc == 0, out + err)
-        with open(carols) as f:
-            made = json.load(f)
-        check("the file has the key of the last one alone", made["id"] == made["pending"]["id"] and "previous" not in made)
+        def recover(h, name, n):
+            return cl(h, "--as", name, "identity", "recover", "--out", os.path.join(work, "%s%d.event" % (name, n)),
+                      "--next-out", os.path.join(offhost, "%s%d.json" % (name, n)))
+
+        def file(h, name):
+            with open(net.ident(h, name)) as f:
+                return json.load(f)
 
         def vouch(h):
-            return cl(h, "identity", "vouch", os.path.join(work, "carol2.event"), "--config",
+            return cl(h, "identity", "vouch", os.path.join(work, "carol1.event"), "--config",
                       os.path.join(work, "client-%s" % h, "node", "config.json"))
 
         def carol():
             return req("GET", net.api["c"], "/api/kel?name=carol")[1]
+        lose("c", "carol")
+        rc, out, err = recover("c", "carol", 1)
+        check("without her file carol builds a recovery", rc == 0, out + err)
+        made = file("c", "carol")
         ok, _ = wait_for(lambda: vouch("a")[0] == 0, timeout=30, every=2)
         check("a's operator vouches for carol", ok)
         ok, _ = wait_for(lambda: len(carol()["objects"]) >= 3, timeout=30)  # the inception, the recovery, a's word
-        rc, out, err = recover(3)
-        with open(carols) as f:
-            now = json.load(f)
-        check("a third is refused, with how far the second is, and its key is kept", ok and rc != 0
-              and "1 of the 2 witnesses it needs have vouched" in err and now == made, out + err)
+        rc, out, err = recover("c", "carol", 2)
+        check("a second is refused, with how far the first is, and its key is kept", ok and rc != 0
+              and "1 of the 2 witnesses it needs have vouched" in err and file("c", "carol") == made, out + err)
         rc, out, err = vouch("b")
         ok, _ = wait_for(lambda: carol().get("pending_recovery"), timeout=30)
         check("with b's word it is on its way", rc == 0 and ok, out + err)
-        os.rename(carols, os.path.join(work, "carol.lost2"))
-        rc, out, err = recover(4)
+        os.rename(net.ident("c", "carol"), os.path.join(work, "carol.lost2"))
+        rc, out, err = recover("c", "carol", 3)
         check("where the file is lost once more, no other is begun", rc != 0 and "not made with this file" in err
-              and not os.path.exists(carols), out + err)
+              and not os.path.exists(net.ident("c", "carol")), out + err)
+
+        lose("b", "bob")
+        first, second = recover("b", "bob", 1), recover("b", "bob", 2)
+        made = file("b", "bob")
+        check("bob builds one anew, as nobody has vouched, and keeps the key of the last alone", first[0] == second[0] == 0
+              and made["id"] == made["pending"]["id"] and "previous" not in made, first[2] + second[2])
     finally:
         net.stop()
     report(work)

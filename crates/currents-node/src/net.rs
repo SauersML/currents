@@ -4960,6 +4960,26 @@ mod tests {
         Ok(())
     }
 
+    /// That a peer lists a post is written down without waiting for the disk, and what was worked out from the letters stays.
+    #[test]
+    fn that_a_post_is_listed_is_a_note() -> Result<()> {
+        let (moss, seeds, nodes) = moss_and_others(&["dana"], &["eve"])?;
+        let node = &nodes[0].0;
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", node)).unwrap();
+        let id = node.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": "hello" })).unwrap().row.env_id.clone();
+        let (peer, home) = (seeds[1].public(), [fmt_key(&seeds[1].public())]);
+        let before = node.store.now();
+        for _ in 0..2 {
+            let (work, done) = node.store.counts.of(|| node.note_listed(&peer, &id));
+            done?;
+            assert_eq!((work.flushes, node.store.now()), (0, before));
+            assert!(node.has_listed(&id, &home));
+        }
+        node.forget_listed(&id)?;
+        assert!(!node.has_listed(&id, &home));
+        Ok(())
+    }
+
     /// The posts a peer is asked for are the ones that a look at each letter by itself finds, in the same order.
     #[test]
     fn the_posts_a_peer_is_asked_for_are_those_of_a_look_at_each() -> Result<()> {

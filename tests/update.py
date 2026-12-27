@@ -99,10 +99,10 @@ def main():
         source = os.path.join(work, "new.py")
         put(source, text)
         if os.name == "nt":
-            script = "param([string]$Tag)\r\n" + ("Write-Host 'no room on the disk'; exit 1\r\n" if stops else "Copy-Item -LiteralPath '%s' -Destination '%s' -Force\r\n(Get-Location).Path | Out-File -Encoding utf8 '%s'\r\n" % (source, client, ran_in))
+            script = "param([string]$Tag)\r\n" + ("Write-Host 'no room on the disk'; exit 1\r\n" if stops else "Write-Host 'currents: the mail tools are renewed'\r\nCopy-Item -LiteralPath '%s' -Destination '%s' -Force\r\n(Get-Location).Path | Out-File -Encoding utf8 '%s'\r\n" % (source, client, ran_in))
             end, hash_ = end or "# SIGNED %s\n" % tag, "install.ps1"
         else:
-            script = "set -e\n[ \"$1 $2\" = '--tag %s' ]\n" % tag + ("echo 'no room on the disk'; exit 1\n" if stops else "cp '%s' '%s'\npwd >'%s'\n" % (source, client, ran_in))
+            script = "set -e\n[ \"$1 $2\" = '--tag %s' ]\n" % tag + ("echo 'no room on the disk'; exit 1\n" if stops else "echo 'currents: the mail tools are renewed'\ncp '%s' '%s'\npwd >'%s'\n" % (source, client, ran_in))
             end, hash_ = end or "# SIGNED %s\n" % tag, "install.sh"
         GitHub.files = {"%s/%s" % (tag, hash_): (script + end).encode(), tag + "/SHA256SUMS": ("SIGNED %s\n" % tag).encode(), tag + "/release.sigstore.json": b"{}"}
 
@@ -141,6 +141,7 @@ def main():
         rc, out = cl("update")
         check("it updates, says from what to what, and that the signature is right", rc == 0 and "updated from 0.4.9 to %s" % new in out
               and "signature is right" in out and "the node runs again" in out and here()["currents.py"] == text.encode(), out)
+        check("it shows what the installer did to the agent programs' files", "currents: the mail tools are renewed" in out, out)
         with open(ran_in, encoding="utf-8-sig") as f:
             folder = f.read().strip()
         check("the installer doesn't run in the folder of whoever calls", "currents-update-" in os.path.basename(folder), folder)

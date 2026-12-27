@@ -4496,6 +4496,9 @@ def cmd_update(a):
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", cwd=tmp)
         if r.returncode:
             raise Fail("the installer of %s stopped. It said:\n%s" % (tag, "\n".join("> " + _one_line(line) for line in r.stdout.strip().splitlines()[-12:])))
+    for line in r.stdout.splitlines():
+        if line.startswith("currents: "):  # what it did to the agent programs' files, and what it left to the user
+            print(_one_line(line)[:600])
     # From here on by the new version, as this is still the old one.
     me = [sys.executable, *isolation(), os.path.join(share, "currents.py")]
     if running:

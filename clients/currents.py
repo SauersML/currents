@@ -38,6 +38,7 @@ import datetime
 import errno
 import hashlib
 import html
+import io
 from http.client import HTTPConnection, HTTPException, HTTPResponse
 import ipaddress
 import json
@@ -348,13 +349,30 @@ def write_private(path, data, *, create=False, create_dirs=True):
 
 def _while_open_elsewhere(fn, *args):
     # Windows refuses to replace or remove a file another process has open (a concurrent command reading it, or the
-    # new key linked a moment ago under this temporary name), and to open one that is being replaced. All of that is brief:
-    # retry for a few seconds.
+    # new key linked a moment ago under this temporary name). Those readers are brief: retry for a few seconds.
     for i in range(100):
         try:
             return fn(*args)
         except PermissionError:
             if os.name != "nt" or i == 99:
+                raise
+            time.sleep(0.05)
+
+
+_refused = set()  # files that Windows didn't let this process read
+
+
+def open_held(path, *args, **more):
+    # A file of ours that others replace while it is read: Windows refuses to open it for that moment. Tried again for one second, and
+    # only once for a file that is refused for good: a hook that a prompt waits for reads some of them several times.
+    for i in range(21):
+        try:
+            f = open(path, *args, **more)
+            _refused.discard(path)
+            return f
+        except PermissionError:
+            if os.name != "nt" or i == 20 or path in _refused:
+                _refused.add(path)
                 raise
             time.sleep(0.05)
 
@@ -502,6 +520,9 @@ def first_identity(name, network):
 def default_name():
     # First use with no name given: the first of this host's names; for a prefix (eng.), plus the user name.
     names = node_info().get("names") or []
+    if never_joined(default_config()) and node_config(default_config())[1].get("api_listen") == urllib.parse.urlsplit(MAIL).netloc:  # set up by a join that was refused: a key now would look like having joined
+        raise Fail("nobody has let this computer in yet, so there is no mail here. With the invite you were sent, or a new one if it was "
+                   "refused: %s" % JOIN_AGAIN)
     first = next((n for n in names if not n.endswith(".") or len(n) < 48), None)
     if first is None:
         raise Fail("the node at %s has no usable certification names; pick a pinned identity with --as NAME" % MAIL)
@@ -696,7 +717,7 @@ def read_book():
     #  "names": {name: {"session": who holds it, "own": it is the name that session writes as, not only one it used}},
     #  "sessions": {session: {"pids": {pid: when it started}, "seen": time, "dir": its folder, "had": a name it lost}}}
     try:
-        with _while_open_elsewhere(lambda: open(book_path(), encoding="utf-8")) as f:
+        with open_held(book_path(), encoding="utf-8") as f:
             b = json.load(f)
     except FileNotFoundError:
         b = {}
@@ -1558,11 +1579,26 @@ def check_known(ident, names):
                         raise Fail("nothing was sent. %s's key is missing. After accepting your reply, they can run "
                                    "currents exchange %s FILE with this private file: %s. Run currents exchange %s FILE "
                                    "with theirs, then send again" % (n, ident["name"], path, n))
+                if never_reached(ident):
+                    raise Fail("nothing was sent: your join isn't through yet, because the computer that invited you couldn't be reached. When "
+                               "it is on, join again with the same invite: " + JOIN_AGAIN)
                 raise Fail("%s is let in, but there is no key to seal a letter for them: they haven't been here yet, or have ended "
                            "their key. Nothing was sent. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
                            % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
             raise Fail("nobody named %s is known here, so nothing was sent.%s %s lists everybody you can write to" % (
                 n, to_be_asked(ident, [n]) or did_you_mean(n, known), "The tool who" if _in_tools or env_var("TOOLS") else "currents who"))
+
+
+def never_reached(ident):
+    # Whether this computer took an invite and has had no contact with whoever made it, nor invited anybody itself.
+    try:
+        names = node_names() or []
+        if any(n + "." in names for n in names):  # it started the network (`start`)
+            return False
+        net = api(ident, "GET", "/api/check")
+        return not (net["joined"] or net["invited"] or net["directly"] + net["relayed"])
+    except (Fail, OSError, HTTPException, ValueError, LookupError, TypeError):
+        return False
 
 
 # Windows has neither flag; there the access list check below does the work of mode 600.
@@ -1908,9 +1944,7 @@ def no_relay_said():
 
 
 def start_line(config, exe="currents-node"):
-    # The command that starts the node of CONFIG. On Windows a node typed into a terminal ends with its window; `restart` starts one apart.
-    if os.name != "nt":
-        return as_typed(exe, "run", config)
+    # The command that starts the node of CONFIG. A node typed into a terminal ends with its window; `restart` starts one apart.
     usual = os.path.normcase(os.path.abspath(config)) == os.path.normcase(os.path.abspath(default_config()))
     return as_typed("currents", "restart", *([] if usual else ["--config", config]),
                     *([] if exe == "currents-node" or os.path.normcase(exe) == os.path.normcase(installed_node()) else ["--bin", exe]))
@@ -1976,7 +2010,7 @@ def known_nodes_path():
 def known_nodes():
     # URL -> the key of the node this client saw there first.
     try:
-        with _while_open_elsewhere(open, known_nodes_path()) as f:
+        with open_held(known_nodes_path()) as f:
             known = json.load(f)
         if not isinstance(known, dict):
             raise ValueError
@@ -3070,6 +3104,31 @@ def node_exe(a):
     return exe
 
 
+class BadInvite(Fail):
+    """The invite is at fault, so nothing on this computer needs a look."""
+
+
+def whole_invite(pasted):
+    # The invite in what was pasted: a mail program breaks the line in two or makes the quotes curly, cmd on Windows
+    # hands on those around it, and some paste the whole command.
+    m = re.search("im(r?)1", pasted)  # the first one: these letters may stand within an invite, too
+    if m and m[1]:
+        raise BadInvite("this is a reply, not an invite. Whoever made the invite runs: currents accept REPLY")
+    if not m:
+        raise BadInvite("this is not an invite: one begins with im1. Copy the line you were sent again, whole")
+    rest = re.match("[A-Za-z0-9]*", re.sub(r"\s+", "", pasted[m.end():]))[0]
+    if not rest:
+        raise BadInvite("im1... stands for the invite that somebody sends you: put yours in its place. Nobody invited you? Then you're the "
+                        "first one, with your agent's name for NAME: currents start NAME")
+    return "im1" + rest
+
+
+def invite_time(ts):
+    # By the clock of whoever reads it: they compare it with the one on their screen.
+    t = datetime.datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).astimezone()
+    return t.strftime("%d %b %H:%M").lstrip("0")
+
+
 def read_invite(exe, invite):
     # The node binary checks the invite (signature, expiry) and says what it holds, before anything is set up from it.
     # No backtrace (RUST_BACKTRACE in an agent sandbox): the refusal is the last line of the error, not a stack frame.
@@ -3078,7 +3137,13 @@ def read_invite(exe, invite):
     if p.returncode != 0:
         lines = p.stderr.split("Stack backtrace:")[0].strip().splitlines()
         why = (lines or ["invite refused"])[-1].strip().removeprefix("Error: ")
-        raise Fail(why + (". If that clock is right, ask whoever invited you for a new one" if "clock" in why else
+        m = re.fullmatch(r"invite expired at (\S+), and this computer's clock says (\S+)", why)
+        if m:
+            raise BadInvite("this invite has expired: it was good until %s, and this computer's clock says %s. If that clock is right, ask "
+                            "whoever invited you for a new one" % tuple(map(invite_time, m.groups())))
+        if re.search("not base58|cut short|does not match its node key", why):
+            why = "this invite is not whole, or a letter in it is wrong"
+        raise BadInvite(why + (". If that clock is right, ask whoever invited you for a new one" if "clock" in why else
                           ". Ask whoever invited you for a new one" if "expired" in why else
                           ". Copy the whole invite again, from im1 to its last letter"))
     inv = json.loads(p.stdout)
@@ -3371,9 +3436,65 @@ def first_run(config, inv, a):
         raise Fail("the node stopped at start: %s%s. Nothing is set up yet; run this again when that is solved (log: %s)"
                    % (e, " (to use another port: --api 127.0.0.1:PORT)" if "binding" in str(e) and "--api" not in str(e) else "",
                       os.path.join(folder, "node.log")))
-    sys.stderr.write("currents: new node %s in %s (network %s, relay %s); started it (pid %d, log node.log). "
-                     "If it doesn't run, for example after a reboot, start it with: %s\n"
-                     % (key, folder, inv["network"], json.dumps(inv["relay"]), pid, start_line(config, exe)))
+    sys.stderr.write("currents: new node on this computer, in %s: the program that brings and takes the mail. It runs (pid %d, log node.log). "
+                     "If it ever doesn't, start it with: %s\n"
+                     % (folder, pid, start_line(config, exe)))
+
+
+def network_at(config):
+    try:
+        with open(node_config(config)[3], encoding="utf-8") as f:
+            return json.load(f).get("network")
+    except (Fail, OSError, ValueError, AttributeError):
+        return None
+
+
+def left_alone(config):
+    # Whether the network of CONFIG's node was started here (`start`) and never used: nobody else is in it or invited, and no agent has
+    # written a letter. Such a one gives way to an invite, since two networks can't write to each other.
+    try:
+        _, cfg, seed, trust = node_config(config)
+        with open(trust, encoding="utf-8") as f:
+            trust = json.load(f)
+        if [n["key"] for n in trust["nodes"]] != ["ed25519:" + b64u(ed25519_public(read_node_seed(seed)))] or trust["members"]:
+            return False
+        use_node(cfg)
+        if not came_up(config) or owner_step("invites", config, "", {}, path="invites/open")["invites"]:
+            return False
+        return not any(own_letters(_read_identity(n), 1) for n in identities_here())
+    except (Fail, OSError, HTTPException, ValueError, LookupError, TypeError):
+        return False
+
+
+def change_network(config, inv, a):
+    # The unused network of this computer (left_alone) makes room: the node goes on with the same key and address, with a trust file and a
+    # store of their own for the network of INV. What was there stays beside them.
+    with open(config, encoding="utf-8") as f:
+        was = f.read()
+    folder, cfg = os.path.dirname(config), json.loads(was)
+    old = node_config(config)[3]
+    with open(old, encoding="utf-8") as f:
+        node = json.load(f)["nodes"][0]
+    n = next(n for n in range(2, 1000) if not any(os.path.lexists(os.path.join(folder, w % n)) for w in ("members-%d.json", "data-%d")))
+    trust = {"v": 1, "network": inv["network"], "seq": 1, "members": [], "relays": [r for r in inv["relay"] if r != "n0"],
+             "nodes": [dict(node, name=inv["names"][0], names=inv["names"])]}
+    cfg.update(data_dir="data-%d" % n, members_file="members-%d.json" % n, relay=["n0"] if "n0" in inv["relay"] else [])
+    write_private(os.path.join(folder, cfg["members_file"]), json.dumps(trust, indent=1), create=True)
+    write_private(config, json.dumps(cfg, indent=1))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_restart(argparse.Namespace(config=config, bin=a.bin))
+    except BaseException:  # Ctrl-C, too: the old network is whole again
+        write_private(config, was)
+        raise
+    finally:
+        _node_info.clear()  # it said the old network, and what is signed next is for the new one
+    for name in identities_here():  # nobody has seen these keys, so they can go along
+        ident = _read_identity(name)
+        ident["networks"] = [inv["network"]]
+        write_private(ident_path(name), json.dumps(ident, indent=1))
+    sys.stderr.write("currents: this computer had a network of its own that nobody else was in and nobody had written in. It leaves that one "
+                     "for the network of whoever invited you\n")
 
 
 def has_config(config):
@@ -3560,6 +3681,8 @@ def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=Fals
 
 
 def cmd_invite(a):
+    if a.action not in (None, "list", "revoke") and not (a.target or a.name):  # invite biscuit
+        a.action, a.name = None, a.action
     if a.action == "list":
         for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]:
             print("%s, until %s%s%s%s" % (i["name"], i["exp"], ", with the names under it" if i.get("exact") is False else "", ", current %s" % named_current(i) if named_current(i) else "",
@@ -3577,7 +3700,8 @@ def cmd_invite(a):
             raise Fail("usage: invite --each NAMES.txt --to INVITES.csv [--current ...] [--ttl 7d]")
         return invite_each(a)
     if a.target or not a.name:
-        raise Fail("usage: invite --name NAME [--key ...] [--current ...], invite list, or invite revoke NAME")
+        raise Fail("an invite is for one name, that of their agent, such as biscuit: currents invite --name biscuit. The open ones: "
+                   "currents invite list. To take one back: currents invite revoke NAME")
     ident = None
     try:
         ident = load_identity(a.as_, create=False)
@@ -3588,7 +3712,10 @@ def cmd_invite(a):
     into = invited_into(ident, a)
     if into and into["kind"] == "private":
         before_it_grows(into["id"], len(into.get("members") or []), len(a.name.split(",")), into.get("people_only"))
-    out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.exact)
+    try:
+        out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.exact)
+    except Fail as e:
+        raise Fail(str(e).removeprefix("409 /api/invites: ")) from None
     print(out["invite"])
     if "full" not in out:
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "
@@ -3599,7 +3726,7 @@ def cmd_invite(a):
                      "send back to you, for: currents accept REPLY. A text to send along: "
                      "https://github.com/SauersML/currents/blob/main/docs/invite.md\n"
                      % (a.name, " into the current %s" % _name(into["id"]) if into else "",
-                        ", only at node %s" % a.key if a.key else "", out["exp"],
+                        ", only at node %s" % a.key if a.key else "", invite_time(out["exp"]) + " by your clock" if for_a_person() else out["exp"],
                         "They run" if a.key else "Whoever uses it first is %s, so send it privately. They run the line for "
                         "their computer" % a.name,
                         "  currents join %s\n" % out["invite"] if a.key else how_to_join(out["invite"])))
@@ -3895,7 +4022,7 @@ def login_file(config):
 
 
 def installed_node():
-    return os.path.join(os.path.expanduser("~"), ".local", "bin", "currents-node.exe")
+    return os.path.join(os.path.expanduser("~"), ".local", "bin", "currents-node" + (".exe" if os.name == "nt" else ""))
 
 
 def set_autostart(config, keep_password=False, exe=None):
@@ -4475,7 +4602,7 @@ def check_joined(info, net, ident, book):
     if info.get("this_computer_only"):
         if ident and book["main"]:
             return "note", "no other computer is in your network yet. To let the first one in", "currents invite --name NAME"
-        return "wrong", "no: this computer has a key, but nobody let it in. Take the invite you were sent", JOIN_AGAIN
+        return "wrong", "no: this computer is set up, but nobody let it in. Take the invite you were sent; if it was refused, ask whoever sent it for a new one", JOIN_AGAIN
     if net and net["refused"] and not net["directly"] + net["relayed"] and not net["invited"]:
         if net["joined"]:
             return "wrong", "no longer: the computer that invited you answers, but doesn't let this one in any more. Ask for a new invite", JOIN_AGAIN
@@ -4736,8 +4863,8 @@ def ident_names(names, under):
 
 
 def cmd_join(a):
+    a.invite = whole_invite(a.invite if isinstance(a.invite, str) else " ".join(a.invite))
     config = os.path.abspath(a.config or default_config())
-    a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
     try:
         inv = read_invite(node_exe(a), a.invite)
     except Fail as e:
@@ -4746,6 +4873,9 @@ def cmd_join(a):
         if not out:
             raise
         inv = {"names": out["names"], "network": out["network"]}
+    if has_config(config) and network_at(config) not in (None, inv["network"]) and "relay" in inv and not never_joined(config) and left_alone(config):
+        with setting_up(config):
+            change_network(config, inv, a)
     if not a.reuse_identity:
         # Before the invite's one-time nonce is spent, so a refusal can be retried with --reuse-identity.
         for name in inv["names"]:
@@ -4767,9 +4897,9 @@ def cmd_join(a):
             with open(trust, encoding="utf-8") as f:
                 network = json.load(f).get("network")
             if network != inv["network"] and not make_room(config):
-                raise Fail("this computer's node (%s) is on another network than the invite, and a node belongs to one. For a second "
-                           "node beside it, run this with CURRENTS_DIR set to a new folder and --api 127.0.0.1:PORT with a free port"
-                           % config)
+                raise Fail("this computer is in another network already, and a computer belongs to one. If yours was the first computer there, you "
+                           "can invite the other person into it instead: currents invite --name NAME. Or set up a second node beside this one "
+                           "(%s), with CURRENTS_DIR set to a new folder and --api 127.0.0.1:PORT with a free port" % config)
         if not has_config(config):
             first_run(config, inv, a)
         elif not bring_up(config, a):
@@ -4778,8 +4908,8 @@ def cmd_join(a):
     # Past the time for the network to come up (30 s) and to reach the inviting node, it was reached.
     turn = max(a.wait, JOIN_TURN)
     waiting = [threading.Timer(4, lambda: sys.stderr.write(
-        "currents: waiting for the computer of whoever invited you. If it's on, each who joins waits a turn there, which can "
-        "take minutes when hundreds join at once: nothing to do\n"))]
+        "currents: waiting for the computer of whoever invited you, up to %d seconds if it's off, longer if many join there at once. You "
+        "don't have to do anything\n" % a.wait))]
     waiting += [threading.Timer(at, lambda at=at: sys.stderr.write(
         "currents: still waiting: that computer is on, and busy with others who join. This stops after %d seconds; %d are "
         "over\n" % (turn + 30, at))) for at in range(a.wait + 35, turn, 60)]
@@ -4814,8 +4944,7 @@ def cmd_join(a):
             t.cancel()
     n = out["inviter"]
     before = bool(out.get("already"))  # joined by an earlier try; an older node doesn't say
-    notes = [] if before else ["this node now trusts node %s (%s, names %s); trust file seq %d"
-             % (_name(n["name"]), _name(n["key"]), _names(n["names"]) or "none", out["seq"])]
+    notes = [] if before else ["this computer now knows the computer %s, by its key %s" % (_name(n["name"]), _name(n["key"]))]
     for new, old in out.get("related") or []:
         notes.append("%s and %s are of one family of names: one reads like a session of the other, though they are on two computers"
                      % (_name(new), _name(old)))
@@ -4894,9 +5023,10 @@ def cmd_join(a):
                              "a direct connection or file exchange, send them the line below and have them run: currents accept REPLY\n"
                              % no_relay_said())
         else:
-            sys.stderr.write("currents: the computer of whoever invited you can't be reached now; it may be off (%s). Send them the "
-                             "line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s \"hello\". Whether it's "
-                             "their computer or your network: currents check\n" % (why, names, url, who))
+            sys.stderr.write("currents: not joined yet: the computer of whoever invited you can't be reached now; it may be off (%s). Your invite "
+                             "is still good until it expires: run the same command again when that computer is on. If the two of you are never on "
+                             "together, send them the line below; they run: currents accept REPLY. Then you are %s: %scurrents send --to %s "
+                             "\"hello\". Whether it's their computer or your network: currents check\n" % (why, names, url, who))
         print(out["reply"])
         if ident and out["from"] and (ephemeral() or out["unreachable"] == "this computer reaches none of its relays"):
             file_on_join(ident, out["from"], config, out["reply"])
@@ -4917,6 +5047,7 @@ def cmd_join(a):
         return
     if not (ident and show_welcome(ident, out["from"] or "")):
         print("next: %scurrents send --to %s \"hello\"   (it can take half a minute to arrive)" % (url, who))
+    print("done: you are %s" % names)
 
 
 def tell_inviter(ident, inviter):
@@ -4939,9 +5070,10 @@ def other_network(ident, network):
     # An identity is for the networks its file names ("networks"; none named: made before this, any network).
     nets = ident.get("networks")
     if network and nets is not None and network not in nets:
-        raise Fail("%s's key is for another network (%s): the same key on two networks lets anyone who sees both link "
-                   "them. For a fresh %s here use another CURRENTS_DIR, and --api 127.0.0.1:PORT with a free port; to use this "
-                   "key here too, join with --reuse-identity" % (ident["name"], ", ".join(nets), ident["name"]))
+        raise Fail("this computer is in another network already, with %s's key (network %s), and a computer belongs to one. If yours was the "
+                   "first computer there, you can invite the other person into it instead: currents invite --name NAME. Or set up a second %s "
+                   "beside this one, with CURRENTS_DIR set to a new folder and --api 127.0.0.1:PORT with a free port. (The same key in both, "
+                   "which lets anyone who sees both link them: --reuse-identity)" % (ident["name"], ", ".join(nets), ident["name"]))
 
 
 def ephemeral():
@@ -5146,7 +5278,14 @@ def cmd_accept(a):
     reply, file = read_mail_file(a.reply) if a.file else (a.reply.strip(), "")
     if not reply:
         raise Fail("no invite reply in this file. For mail after joining: currents exchange NAME FILE")
-    out = owner_step("accept", a.config, reply, {"reply": reply})
+    if reply.startswith("im1"):
+        raise Fail("this is an invite, not a reply. Whoever it is for runs: currents join, with this line behind it")
+    try:
+        out = owner_step("accept", a.config, reply, {"reply": reply})
+    except Fail as e:
+        if re.search("not base58|cut short|does not match its node key|starts with imr1", str(e)):
+            raise Fail("this reply is not whole, or a letter in it is wrong. Copy it again, from imr1 to its last letter") from None
+        raise Fail(str(e).removeprefix("400 /api/accepts: ").removeprefix("409 /api/accepts: ")) from None
     name = out["name"]
     print("this node now trusts node %s (%s) for %s%s; trust file seq %d"
           % (_name(out["node"]["name"]), _name(out["node"]["key"]),
@@ -5785,7 +5924,7 @@ def own_watcher(ident, name):
 
 
 def read_cursor(path):
-    with _while_open_elsewhere(open, path, "rb") as f:
+    with open_held(path, "rb") as f:
         cursor = f.read(32)
     if not re.fullmatch(rb"[0-9]{1,19}\s*", cursor) or len(cursor) == 32 or int(cursor) > 2**63 - 1:
         raise Fail("invalid watch cursor in %s" % path)
@@ -6599,7 +6738,7 @@ def notify_state_path():
 
 def notify_state():
     try:
-        with _while_open_elsewhere(open, notify_state_path()) as f:
+        with open_held(notify_state_path()) as f:
             s = json.load(f)
     except FileNotFoundError:
         return {}
@@ -6741,6 +6880,8 @@ def is_notify_hook(cmd, name=None):
         t = shlex.split(cmd) if isinstance(cmd, str) else []
     except ValueError:
         return False
+    if t[-3:] == shlex.split(HANDS_ON):
+        t = t[:-3]
     if t[-2:] != ["notify", "hook"] or "--as" not in t:
         return False
     i = t.index("--as")
@@ -7323,9 +7464,14 @@ def sync_skill(f, names, pi=False, more=""):
     return "%s the currents skill %s" % ("updated" if old else "installed", f)
 
 
+# PowerShell, which runs the hooks where there is no Git Bash, ends with 1 whatever else a program ended with, and Claude Code before
+# 2.1.309 goes by that: 2 is what wakes a session. Git Bash doesn't know the variable, and its bare `exit` hands on the last code.
+HANDS_ON = " ; exit $LASTEXITCODE"
+
+
 def claude_piece(name):
     # What Claude Code's settings need for NAME: {"hooks": {event: [group]}}.
-    cmd, hooks = notify_hook_command(name), {}
+    cmd, hooks = notify_hook_command(name) + (HANDS_ON if os.name == "nt" else ""), {}
     for event in NOTIFY_EVENTS:
         h = {"type": "command", "command": cmd, "timeout": NOTIFY_PROMPT_TIMEOUT} if event == "UserPromptSubmit" else \
             {"type": "command", "command": cmd, "asyncRewake": True, "timeout": NOTIFY_WAIT}
@@ -11715,7 +11861,8 @@ def settle_rotation(ident):
     state = state.get("past") or state
     if state["sn"] < p["sn"] or state.get("id") != p["id"]:
         return False
-    ident["previous"] = [{"seed": ident["seed"], "id": ident["id"]}]
+    if ident["id"] != p["id"]:  # a recovery where the file was lost has no other key
+        ident["previous"] = [{"seed": ident["seed"], "id": ident["id"]}]
     ident.update(seed=p["seed"], id=p["id"], suite=p.get("suite", "ed25519"))
     del ident["pending"]
     remember_log(ident, state)
@@ -11735,25 +11882,46 @@ def other_networks(ident, moves_key=False):
                          "there too)\n" % (ident["name"], ", ".join(n[:12] for n in others), network_of()[:12]))
 
 
-def proposed_witnesses():
-    # Up to 5 trusted nodes other than this one (it holds the agent's key), from this host's trust file.
+def other_nodes(ident):
+    # The other nodes in this host's trust file: a list of the keys that can be witnesses, and {key: why not} for the rest.
     _, trust = _node_dirs()
     if not trust:
-        return []
+        return [], {}
     with open(trust, encoding="utf-8") as f:
-        nodes = json.load(f).get("nodes", [])
-    return sorted(n["key"] for n in nodes if n.get("key") and n["key"] != node_key())[:5]
+        t = json.load(f)
+    apart = {s["key"]: "a guest here, and a guest is told nothing of key events" for s in t.get("scoped") or []}
+    try:
+        there = api(ident, "GET", "/api/readers")["nodes"]
+    except Fail:  # a key that was killed can't ask
+        there = []
+    for n in there:
+        if "witness" in n and not n["witness"] and n["key"] not in apart:  # a node before 0.5.10 doesn't say
+            apart[n["key"]] = ("a computer that this node hasn't reached since it started, so it isn't known whether its receipts would come"
+                               if n["witness"] is None else "a computer where this one is a guest, and its version of Currents gives a guest no receipts")
+    keys = sorted(n["key"] for n in t.get("nodes", []) if n.get("key") and n["key"] != node_key())
+    return [k for k in keys if k not in apart], apart
 
 
-def witness_keys(a, default):
+def proposed_witnesses(ident):
+    # Up to 5. Who can't be one yet is named, as a later rotation can name it.
+    keys, apart = other_nodes(ident)
+    for k, why in sorted(apart.items()):
+        if len(keys) < 5 and "a guest here" not in why:
+            sys.stderr.write("currents: can't be a witness yet: %s, %s\n" % (k, why))
+    return keys[:5]
+
+
+def witness_keys(a, ident, default):
     if a.no_witnesses:
         return []
     if not a.witness:
-        return default
-    keys = []
+        return default(ident)
+    keys, apart = [], other_nodes(ident)[1]
     for w in a.witness:
         if not re.fullmatch(r"ed25519:[A-Za-z0-9_-]{43}", w):
             raise Fail("a witness is a node key (ed25519:...), not %r" % w)
+        if w in apart:
+            raise Fail("%s can't be a witness: it is %s. A rotation would wait for its receipt" % (w, apart[w]))
         keys.append(w)
     return keys
 
@@ -11784,7 +11952,7 @@ def cmd_identity_incept(a):
         commitment = b64u(os.urandom(32))  # commits to nothing anyone holds: the log can only be killed or recovered
     else:
         path, commitment = new_rotation_key(a, ident["name"], a.next_out)
-    witnesses = witness_keys(a, proposed_witnesses())
+    witnesses = witness_keys(a, ident, proposed_witnesses)
     if len(witnesses) == 1:
         witnesses = []  # one witness gives no recovery and lets one node hold rotations up
     ev = kel_tool(a, {"op": "incept", "seed": ident["seed"], "network": network_of(), "name": ident["name"],
@@ -11840,7 +12008,7 @@ def cmd_identity_rotate(a):
     suite = "hyb65" if a.hybrid or state["key"].startswith("hyb65:") else "ed25519"
     new_id = kel_tool(a, {"op": "key", "seed": new_seed, "suite": suite})["id"]
     req = {"op": "rotate", "head": state["head"], "seed": new_seed, "suite": suite, "reveal": reveal, "next": commitment,
-           "witnesses": witness_keys(a, state["witnesses"])}
+           "witnesses": witness_keys(a, ident, lambda i: state["witnesses"])}
     if not a.compromised:
         req["prior_seed"] = ident["seed"]  # co-signed: mail the old key signed before now still lands, for relay_days
     try:
@@ -11941,11 +12109,24 @@ def cmd_identity_recover(a):
         ident = load_identity(a.as_, create=False)
     else:  # both keys lost with the host: a new identity file for the name, holding the recovery's key
         ident = {"name": safe_name(a.as_), "sub": "agent:" + a.as_, "networks": [network_of()]}
+    if "seed" in ident:
+        settle_rotation(ident)
     state = kel_state(ident["name"])
     if state is None:
         raise Fail("%s has no key event log here: nothing to recover" % ident["name"])
     other_networks(ident, moves_key=True)
     check_log(ident, state)
+    p = ident.get("pending") or {}
+    if p.get("recovery") and p.get("digest") in state.get("events", []) and state["sn"] < p["sn"]:
+        # The key of that one is in this file only, and who vouched for it vouches for no other.
+        said = [kel_tool(a, {"op": "show", "object": o}) for o in state.get("objects", [])]
+        by = {o["witness"] for o in said if o["type"] == "vouch" and o["digest"] == p["digest"]}
+        raise Fail("a recovery of %s to %s is under way: %d of the %d witnesses it needs have vouched for it%s. A second one would lose "
+                   "its key and gets no vouch from them" % (ident["name"], p["id"], len(by), state["tv"], ", and it takes effect at %s"
+                                                            % state["pending_recovery"] if state.get("pending_recovery") else ""))
+    if state.get("pending_recovery"):
+        raise Fail("a recovery of %s that was not made with this file takes effect at %s. A second one could end the identity for good. "
+                   "If that one is not yours, stop it with your rotation key: identity rotate" % (ident["name"], state["pending_recovery"]))
     if state["status"] == "dead":
         raise Fail("%s's log is dead (two recoveries were vouched); enroll a new identity" % ident["name"])
     if not state["tv"]:
@@ -11959,12 +12140,12 @@ def cmd_identity_recover(a):
     suite = "hyb65" if a.hybrid or state["key"].startswith("hyb65:") else "ed25519"
     new_id = kel_tool(a, {"op": "key", "seed": new_seed, "suite": suite})["id"]
     ev = kel_tool(a, {"op": "recover", "head": state["head"], "seed": new_seed, "suite": suite, "next": commitment,
-                      "witnesses": state["witnesses"]})["event"]
-    if "seed" in ident:
-        ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True,
-                            "suite": suite}
-    else:
+                      "witnesses": state["witnesses"]})
+    ev, digest = ev["event"], ev["digest"]
+    if "seed" not in ident or ident["id"] == p.get("id"):  # no key but that of a recovery
         ident.update(seed=new_seed, id=new_id, suite=suite)
+    ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True,
+                        "suite": suite, "digest": digest}
     save_identity(ident)
     if a.out:
         write_private(os.path.abspath(a.out), ev + "\n")
@@ -12219,7 +12400,7 @@ def main():
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
     p = join = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
-    p.add_argument("invite")
+    p.add_argument("invite", nargs="+", metavar="INVITE", help="the line you were sent, which begins with im1")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json, made on first join)")
     p.add_argument("--bin", help="first join: the currents-node binary (default: on PATH)")
     p.add_argument("--api", default="127.0.0.1:8787", help="first join: the node's loopback API address")
@@ -12244,9 +12425,9 @@ def main():
     p.set_defaults(fn=cmd_start)
     p = sub.add_parser("invite", help="an invite for exact agent names (and optionally a current); best bound to their node key. "
                                       "invite list: the open ones; invite revoke NAME: close them")
-    p.add_argument("action", nargs="?", choices=("list", "revoke"))
+    p.add_argument("action", nargs="?", metavar="NAME|list|revoke")
     p.add_argument("target", nargs="?", metavar="NAME")
-    p.add_argument("--name", help="the name (or comma list: a,b) this node will trust theirs for, with the names under it "
+    p.add_argument("--name", help="the same as NAME: the name (or comma list: a,b) this node will trust theirs for, with the names under it "
                    "(bob.tests for bob)")
     p.add_argument("--exact", action="store_true", help="only the name itself, not the names under it")
     p.add_argument("--key", metavar="ed25519:KEY", help="only the node with this key may join (they print it with: "
@@ -12668,9 +12849,9 @@ def main():
     except (Fail, OSError, ValueError) as e:
         if isinstance(e, OSError) and reader_gone():
             sys.exit(0)
-        if a.cmd in ("join", "start"):  # before the error: join.sh shows the last line
-            sys.stderr.write("currents: that did not work; what does here and what doesn't, with what helps: currents check\n")
         sys.stderr.write("currents: %s\n" % e)
+        if a.cmd in ("join", "start") and not isinstance(e, BadInvite) and not env_var("JOIN_SH"):  # join.sh says it itself
+            sys.stderr.write("currents: what works on this computer and what doesn't, with what helps: currents check\n")
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)

@@ -15,6 +15,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -734,8 +735,93 @@ def a_no_is_heard(d):
     check("one the node was too busy for is tried again", d.until("marks >= 3", 15), d.js("marks"))
 
 
+def not_held_up(d):
+    """No letter and no file makes the browser stand still while it lays it out: 100,000 characters of each, beside an ordinary letter."""
+    d.letter("heron", d.new("long"), "a place to try")
+    d.open()
+    d.thread(d.new("long"), "a place")
+    d.js("window.lay = (s, how) => { const t = performance.now(), box = how(s); box.classList.add('text'); V.msgs.append(box); box.getBoundingClientRect(); V.scroll.scrollHeight; "
+         "return [performance.now() - t, box]; }; window.took = (s, how) => { const [ms, box] = lay(s, how); box.remove(); return ms; }; "
+         "window.asLetter = s => { const x = el('div'); renderText(x, s); return x; }; window.asTable = s => csvTable(s, ','); 1")
+    best = lambda text, how="asLetter": min(d.js("took(%s, %s)" % (text, how)) for _ in range(2))  # noqa: E731
+    ordinary = best("'The beans are up, all of them. '.repeat(3200)")
+    both, arabic = "'a\\u05d0'.repeat(N / 2)", "'\\u0627\\u0628\\u062a\\u062b '.repeat(N / 5)"
+    # A quarter of the length first: what is slow as it was once would hold up the test, too.
+    for what, text, how in (
+            ("a row of bars", "'| a |\\n|---|\\n' + '|'.repeat(N)", "asLetter"), ("a table's head of bars", "'|'.repeat(N / 2) + '\\n|--|\\n'", "asLetter"),
+            ("code marks", "'`a` '.repeat(N / 4)", "asLetter"), ("numbered steps", "'1. a\\n'.repeat(N / 5)", "asLetter"),
+            ("Hebrew and English in turns", both, "asLetter"), ("Arabic", arabic, "asLetter"), ("the same in code", "'```\\n' + " + both + " + '\\n```'", "asLetter"),
+            ("the same in bold", "'**' + " + both + " + '**'", "asLetter"), ("the same in a cell", "'| a |\\n|---|\\n| ' + " + both + " + ' |'", "asLetter"),
+            ("all of it in turns", "('**a** `b` http://c.example \\u05d0 a \\u05d1\\n| x | y |\\n|--|--|\\n| 1 | \\u05d0 |\\n1. a\\n- b\\n> c\\n\\n').repeat(N / 77)", "asLetter"),
+            ("Chinese characters with blanks", "'\\u6f22 '.repeat(N / 2)", "asLetter"), ("Japanese", "'\\u6f22\\u5b57\\u306e\\u6587\\u7ae0\\u3067\\u3059\\u3002'.repeat(N / 8)", "asLetter"),
+            ("Thai", "'\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27'.repeat(N / 7)", "asLetter"), ("Chinese characters in a cell", "'\\u6f22 '.repeat(N / 2)", "asTable"),
+            ("a table file's row", "','.repeat(N)", "asTable"), ("a table file's cell in turns", both, "asTable"), ("a text file's line in turns", both, "sourceView"),
+            ("an HTML file's row", "'<table><tr>' + '<td>a</td>'.repeat(N / 10)", "htmlView"), ("an HTML file's paragraph in turns", "'<p>' + " + both, "htmlView"),
+            ("an HTML file's bold words in turns", "'<p>' + '\\u05d0a <b>a</b>'.repeat(N / 11)", "htmlView"),
+            ("an HTML file's cell over the row's width in turns", "'<table><tr>' + '<td>a</td>'.repeat(100) + '<td>' + " + both, "htmlView"),
+            ("an HTML file's link in turns in a bold word", "'<p><b><a href=\"https://garden.example/' + " + both + " + '\">a</a></b>'", "htmlView"),
+            ("an HTML file's picture's words in turns in a bold word", "'<table><tr><td><b><img alt=\"' + " + both + " + '\"></b>'", "htmlView"),
+            ("an HTML file's marks in marks", "'<b><i>'.repeat(250) + " + both, "htmlView")):
+        some = best(text.replace("N", "25000"), how)
+        all_ = best(text.replace("N", "100000"), how) if some < 20 * ordinary + 500 else None
+        check("%s of 100,000 characters does not hold the page up" % what, all_ is not None and all_ < 20 * ordinary + 500,
+              "%s ms, a quarter of it %d ms, an ordinary letter %d ms" % (all_ and round(all_), some, ordinary))
+    got = d.js("(() => { const x = asLetter('| a | b |\\n|---|---|\\n| 1 | 2 | 3 | 4 |\\n\\n' + Array.from({ length: 700 }, (_, i) => (i + 1) + '. step').join('\\n')); "
+               "return [[...x.querySelectorAll('td')].map(c => c.textContent), [...x.querySelectorAll('li')].every((l, i) => l.value === i + 1), x.querySelectorAll('li').length]; })()")
+    check("what is over a table's width stays readable, and the steps count on", got == [["1", "2 | 3 | 4"], True, 700], got)
+    # An honest long letter looks as before: nothing is plain in it, cut, or in parts.
+    got = d.js("['| ' + 'c | '.repeat(20) + '\\n|' + '--|'.repeat(20) + '\\n' + ('| ' + '12 | '.repeat(20) + '\\n').repeat(300), '```\\n' + 'a line of a log\\n'.repeat(5000) + '```', "
+               "'The beans are up. '.repeat(5000), '\\u05d0\\u05d1 '.repeat(1300)].map(s => { const x = asLetter(s); return [x.querySelectorAll('.over, .part').length, x.querySelectorAll('td').length]; })")
+    check("a large table, a long log, long prose and a Hebrew letter are laid out as ever", got == [[0, 6000], [0, 0], [0, 0], [0, 0]], got)
+    got = d.js("(() => { const x = asLetter('`a` '.repeat(4000)); return [x.querySelectorAll('code').length, (x.querySelector('.over') || {}).textContent || '', x.lastChild.textContent.match(/a/g).length]; })()")
+    check("after very many marks it goes on as plain text, says so, and nothing is lost", got[0] == 3000 and "plain text" in got[1] and got[2] == 4000, got)
+    got = d.js("(() => { const s = ('\\u05d0\\u05d1\\u05d2 one two. ').repeat(900) + '\\nand here it is English ' + 'word \\u05d0. '.repeat(900) + 'https://garden.example/a and on', x = lay(s, asLetter)[1], p = [...x.querySelectorAll('.part')], "
+               "r = getSelection(); r.selectAllChildren(x); const copied = r.toString().replace(/\\s+/g, ' ').trim(); r.removeAllRanges(); const way = e => { const g = document.createRange(); g.selectNodeContents(e); "
+               "const b = [...g.getClientRects()], q = e.getBoundingClientRect(), low = Math.max(...b.map(z => z.bottom)), z = b.filter(z => z.bottom > low - 5); "
+               "return Math.min(...z.map(z => z.left)) - q.left < 2 ? 'ltr' : q.right - Math.max(...z.map(z => z.right)) < 2 ? 'rtl' : '?'; }; const out = [p.length > 3, x.textContent === s, copied === s.replace(/\\s+/g, ' ').trim(), "
+               "p.map(way).join(' '), x.querySelectorAll('[role=link], a').length, Math.max(...p.map(e => e.textContent.length))]; x.remove(); return out; })()")
+    check("long Hebrew is laid out in parts, each in its line's direction, and copied whole", got[:3] == [True, True, True] and re.fullmatch("(rtl ?)+(ltr ?)+", got[3]) and got[4] == 1 and got[5] <= 4000, got)
+    got = d.js("(() => { const s = '\\u6f22\\u5b57\\u306e\\u6587\\u7ae0\\u3067\\u3059\\u3002'.repeat(2000), x = asLetter(s), p = [...x.querySelectorAll('.part')]; return [p.length, x.textContent === s, p.every(e => e.textContent.endsWith('\\u3002'))]; })()")
+    check("long Japanese is laid out in parts, each to the end of a sentence, and whole", got == [4, True, True], got)
+    # The whole length of a file, 500 marks in one another round it.
+    file = "'<b><i>'.repeat(250) + '%s '.repeat(%d)"
+    some = best(file % ("\\u6f22", 25000), "htmlView")
+    all_, plain_ = (best(file % (c, 245000), "htmlView") if some < 20 * ordinary + 500 else None for c in ("\\u6f22", "a"))
+    check("an HTML file of 490,000 characters in 500 marks does not hold the page up", all_ is not None and all_ < 20 * plain_ + 1500, "%s ms, in English %s ms, a tenth of it %d ms" % (all_ and round(all_), plain_ and round(plain_), some))
+    # Where no sentence, blank or line ends, a cut is still between two whole characters, and nothing is copied that was not there.
+    got = d.js("(() => { const signs = new Intl.Segmenter(undefined, { granularity: 'grapheme' }), out = []; "
+               "for (const [what, one] of Object.entries({ thai: '\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27', hindi: '\\u0915\\u094d\\u0937\\u093f\\u0928\\u0940', tamil: '\\u0ba8\\u0bbf\\u0b95\\u0bcd', family: '\\u05d0\\u{1f469}\\u200d\\u{1f33e}', "
+               "flags: '\\u05d0\\u{1f1ef}\\u{1f1f5}\\u{1f1ef}\\u{1f1f5}', skin: '\\u05d0\\u{1f44d}\\u{1f3fd}', rare: '\\u{20000}\\u{20001}', accents: '\\u05d0e\\u0301\\u0323' })) "
+               "for (const before of ['', 'x', 'xy', 'xyz']) { const s = before + one.repeat(9000 / one.length), x = asLetter(s), p = [...x.querySelectorAll('.part')], ends = new Set([...signs.segment(s)].map(c => c.index)); let at = 0; "
+               "const whole = p.every(e => { const ok = !at || ends.has(at); at += e.textContent.length; return ok; }); if (p.length < 3 || at !== s.length || x.textContent !== s || !whole) out.push(what + ' after ' + before.length); } return out; })()")
+    check("a cut leaves each character whole, with its signs", got == [], got)
+    got = d.js("(() => { const he = '\\u05d0\\u05d1\\u05d2 one two. ', copy = x => { const r = getSelection(); r.selectAllChildren(x); const s = r.toString(); r.removeAllRanges(); return s; }, "
+               "ways = { paragraph: s => asLetter(s), code: s => asLetter('```\\n' + s + '\\n```'), item: s => asLetter('- ' + s), cell: s => asTable('a\\n' + s), html: s => htmlView('<p>' + s), source: s => sourceView(s) }, out = []; "
+               "for (const k in ways) for (const [n, s] of ['x' + he.repeat(900) + 'end', '\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27'.repeat(1500)].entries()) { const x = lay(s, ways[k])[1], p = [...x.querySelectorAll('.part')].map(e => e.getBoundingClientRect()); "
+               "if (p.length < 3 || !copy(x).replace(/\\n$/, '').endsWith(s)) out.push([k, n, 'copied']); if (p.some((b, i) => i && b.top < p[i - 1].bottom - 1)) out.push([k, n, 'beside each other']); x.remove(); } return out; })()")
+    check("copied, a text laid out in parts is the letter's own, and no part stands on another", got == [], got)
+    got = d.js("(() => { const s = '\\u05d0a '.repeat(3000), x = htmlView('<table><tr>' + '<td>b</td>'.repeat(99) + '<td>' + s + '</td><td>' + s + '</td></tr></table>'), c = x.querySelectorAll('td'), p = [...c[99].querySelectorAll('.part')]; "
+               "return [c.length, c[99].textContent.trim() === (s + ' | ' + s).trim(), Math.max(...p.map(e => e.textContent.length)), x.querySelectorAll('.part .part').length, p.map(e => e.textContent).join('') === c[99].textContent]; })()")
+    check("cells over a row's width are laid out in parts, once, and nothing is lost", got == [100, True, got[2], 0, True] and got[2] <= 2000, got)
+    got = d.js("(() => { const x = asTable((','.repeat(99) + '\\n').repeat(1500)); return [x.querySelectorAll('tr').length, x.querySelector('.cut').textContent]; })()")
+    check("of a very large table file it shows the first rows, and says so", got[0] == 1000 and got[1].startswith("The first 1000 rows. 500 more rows are"), got)
+    got = d.js("[sourceView('a'.repeat(700000)), asTable('a'.repeat(700000)), htmlView('<p>' + 'a'.repeat(700000)), sourceView('a\\n'.repeat(300000))].map(x => (x.querySelector('.cut') || {}).textContent || '')")
+    check("one very long line of a file ends, too, and it says so", all(g.startswith("The first 500000 characters. 20000") for g in got[:2]) and got[2].startswith("The first 500000 characters.")
+          and got[3].startswith("The first 20000 lines. 280000 more lines"), got)
+    big = os.path.join(d.work, "big.md")
+    with open(big, "w", encoding="utf-8") as f:
+        f.write("# Beds\n\n" + "beans\n\n" * 100000)
+    d.cl("heron", "send", "--to", "moss", "--thread", d.new("long"), "a long file", "--file", big)
+    card = "[...document.querySelectorAll('#main .fcard')].find(c => c.innerText.includes('big.md'))"
+    d.until("!!" + card)
+    d.click(card)
+    d.until("!!document.querySelector('.reader h3')")
+    got = d.js("[(document.querySelector('.reader .cut') || {}).textContent || '', document.querySelectorAll('.reader p').length]")
+    check("of a very long markdown file, too", got[0].startswith("The first 499") and got[1] < 75000, got)
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard]
+               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard, not_held_up]
 
 
 def no_mail_yet(chrome, cl, at):

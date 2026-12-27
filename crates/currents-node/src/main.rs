@@ -195,7 +195,8 @@ async fn run(path: &Path) -> Result<()> {
         members.nodes.len(),
         identities.len()
     );
-    let mut store = store::Store::open(&cfg.data_dir.join("mail.sqlite"))?;
+    // The port is free, so no node runs with this config. The one before may still be closing its files.
+    let mut store = store::Store::open_within(&cfg.data_dir.join("mail.sqlite"), std::time::Duration::from_secs(5))?;
     store.set_cache_mb(cfg.cache_mb)?;
     if let Some(rules) = &cfg.withhold {
         store.set_withhold(rules)?;

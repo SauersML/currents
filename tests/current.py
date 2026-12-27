@@ -194,7 +194,7 @@ def main():
 
         # Leave and remove: nothing sent afterwards reaches them; only the creator removes others.
         rc, out = cl("dev.carol", "current", "remove", "alice/quiet", "alice")
-        check("a non-creator cannot remove others", rc != 0 and "creator" in out, out[-160:])
+        check("a non-creator cannot remove others", rc != 0 and "only who made the current" in out, out[-160:])
         rc, out = cl("dev.carol", "current", "leave", "alice/plan")
         check("carol leaves alice/plan", rc == 0, out[-160:])
         got, _ = wait_for(lambda: "dev.carol" not in (js("alice", "current", "info", "alice/plan") or {}).get("members", ["dev.carol"]), timeout=20)

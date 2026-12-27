@@ -217,7 +217,8 @@ impl Node {
     fn steps(&self, current: &str, name: &str) -> Result<Steps> {
         let (here, creator, last) = (fmt_key(&self.me()), creator_of(current), self.rule_after()?);
         let (parsed, adds) = self.folded_steps(current)?;
-        let effective: HashSet<&str> = adds.effective.get(&norm(name)).into_iter().flatten().map(String::as_str).collect();
+        // All that count since it came in, not only the one that brought it in.
+        let stay: HashSet<&str> = adds.stay.get(&norm(name)).into_iter().flatten().map(String::as_str).collect();
         let mut s = Steps::default();
         for (env, ts, from, event, node, received, id) in &parsed {
             let mine = same(from, name);
@@ -232,7 +233,7 @@ impl Node {
                     }
                 }
                 _ if mine => s.own = s.own.max(ts.clone().min(ts_from_millis(*received))),
-                Event::Create { members, .. } | Event::Add { members } if names(members) && effective.contains(env.as_str()) => {
+                Event::Create { members, .. } | Event::Add { members } if names(members) && stay.contains(env.as_str()) => {
                     if node == &here {
                         s.own = s.own.max(ts.clone().min(ts_from_millis(*received)));
                         continue;

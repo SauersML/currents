@@ -1386,7 +1386,7 @@ fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError
     let gone = gone_from(node, current)?;
     let stays = |j: &Join, n: &str| gone.get(&norm(n)).is_none_or(|(came, _)| *came < j.at);
     let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| stays(j, n)).cloned()).collect();
-    let (note, mut undone) = if names.is_empty() { Default::default() } else { node.current_add_joined(&joins[0].who, current, &names)? };
+    let (note, added, mut undone) = if names.is_empty() { Default::default() } else { node.current_add_joined(&joins[0].who, current, &names)? };
     // Written before the join, it came here only after it: whoever invited can't know why they aren't in it. A removal since the join
     // is somebody's wish and says so in the current.
     let state = node.current_state(current)?;
@@ -1394,6 +1394,16 @@ fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError
         && !state.as_ref().is_some_and(|s| s.is_member(n));
     let out: Vec<&String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| early(j, n))).collect();
     let told = out.is_empty() || left_out(node, current, &joins[0].who, &out);
+    // Whoever adds by hand reads this in the answer. This add was made for them.
+    let hangs = if state.as_ref().is_some_and(|s| s.private()) { node.if_they_know(current, &joins[0].who, &added) } else { String::new() };
+    if !hangs.is_empty() {
+        let text = format!("{} joined with your invite and {} added to {current}, but not everybody gets it at once. {hangs}",
+                           crate::late::ten(&added.iter().collect::<Vec<_>>()), if added.len() == 1 { "was" } else { "were" });
+        match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &joins[0].who.name, &joins[0].who.key, "joined", &text, Some(current)) {
+            Ok(row) => if let Some(row) = row { let _ = node.events.send(row.id); },
+            Err(e) => tracing::warn!("could not tell {}: {e:#}", joins[0].from),
+        }
+    }
     for j in joins {
         // In it by now, but without all that goes with the add: only that is tried again.
         if let Some(e) = j.names.iter().find_map(|n| undone.remove(n)) { not_added(node, current, j, e); continue }
@@ -1408,13 +1418,10 @@ fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError
 
 /// Tells `who`, who invited `names`, that they aren't in `current` for a removal that came here late. Whether that is written.
 fn left_out(node: &Node, current: &str, who: &crate::node::Caller, names: &[&String]) -> bool {
-    const NAMED: usize = 10;
-    let some = &names[..names.len().min(NAMED)];
-    let more = if names.len() > NAMED { format!(" and {} more", names.len() - NAMED) } else { String::new() };
-    let text = format!("{}{more} joined with your invite, but {} in {current}: a removal from it, or a departure, that was written before they joined came to \
+    let text = format!("{} joined with your invite, but {} in {current}: a removal from it, or a departure, that was written before they joined came to \
                         this computer only afterwards. If they are to be in it: currents current add {current} {}",
-                       some.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "), if names.len() == 1 { "isn't" } else { "aren't" },
-                       some.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
+                       crate::late::ten(names), if names.len() == 1 { "isn't" } else { "aren't" },
+                       names.iter().take(crate::late::NAMED).map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
     match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(current)) {
         Ok(row) => { if let Some(row) = row { let _ = node.events.send(row.id); } true }
         Err(e) => { tracing::warn!("could not tell {}: {e:#}", who.name); false }

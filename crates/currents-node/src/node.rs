@@ -2368,7 +2368,7 @@ impl Node {
             }
         }
         posted.reaches = self.current_reaches(current, who);
-        for (name, _, why) in self.keyless(current)? {
+        for (name, _, why) in self.keyless(current, &who.name)? {
             posted.reaches.retain(|n| *n != name);
             posted.no_way.retain(|(n, _)| *n != name);
             posted.no_way.push((name, why));
@@ -2516,12 +2516,12 @@ impl Node {
     }
 
     /// The same for whoever joined with invites of `who`.
-    /// Also who of them is in it by now but lacks something that goes with an add, and why: the same again gives them only that.
-    pub(crate) fn current_add_joined(&self, who: &Caller, current: &str, names: &[String]) -> Result<(String, HashMap<String, ApiError>), ApiError> {
+    /// Also whom it added, and who of them is in it by now but lacks something that goes with an add, and why: the same again gives them only that.
+    pub(crate) fn current_add_joined(&self, who: &Caller, current: &str, names: &[String]) -> Result<(String, Vec<String>, HashMap<String, ApiError>), ApiError> {
         self.current_add_by(who, current, names, By { joins: true, ..Default::default() })
     }
 
-    fn current_add_by(&self, who: &Caller, current: &str, names: &[String], by: By) -> Result<(String, HashMap<String, ApiError>), ApiError> {
+    fn current_add_by(&self, who: &Caller, current: &str, names: &[String], by: By) -> Result<(String, Vec<String>, HashMap<String, ApiError>), ApiError> {
         use currents_core::{current::Event, Mode};
         let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
         let joins = by.joins;
@@ -2680,7 +2680,7 @@ impl Node {
                 Err(e) => return Err(e),
             }
         }
-        Ok((note, undone))
+        Ok((note, to_add, undone))
     }
 
     /// A new current `who/name` (private with full history, or open) with `members` that this host knows; returns the

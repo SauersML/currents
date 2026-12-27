@@ -101,6 +101,8 @@ def main():
             rc, out = cl("moss", "invite", "--name", name)
             old[name] = next((w for line in out.splitlines() for w in line.split() if w.startswith("im1")), "")
             check("moss has an open invite for %s" % name, rc == 0 and old[name], out[-300:])
+        rc, out = cl("moss", "invite", "--name", "biscuit.tests")
+        check("none is made for a session of one that is invited", rc == 1 and "a session of biscuit" in out, out[-300:])
         invite("biscuit")
         check("the invite shares moss alone", share() == [["moss"]], share())
 

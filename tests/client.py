@@ -2300,9 +2300,9 @@ def remove_computer():
 
     def owner_step(action, config, arg, body, timeout=60, path=None):
         if path == "invites/open":
-            return {"invites": [{"name": n} for n in ("Gloom,fern", "gloomy", "biscuit")]}
+            return {"invites": [{"name": n} for n in ("Gloom,fern", "gloom", "gloom.tests", "gloomy", "biscuit")]}
         closed.append((action, arg, body, path, len(trust()["nodes"])))
-        return {"revoked": 1}
+        return {"revoked": 2 if arg == "Gloom" else 1}
     im.owner_step = owner_step
 
     def run(name):
@@ -2320,7 +2320,8 @@ def remove_computer():
             assert "nothing was changed" in str(e) and trust() == start and not did and not closed, e
     said = run("Gloom")
     assert did == [("alice", "remove", "alice/plan", ["gloom", "gloom.tests"], 3)], did  # before the trust file changes
-    assert closed == [("revoke", "gloom", {"name": "gloom"}, "invites/revoke", 3)] and "closed 1 open invite for gloom\n" in said, (closed, said)
+    assert closed == [("revoke", n, {"name": n}, "invites/revoke", 3) for n in ("Gloom", "gloom.tests")], closed
+    assert "closed 3 open invites for Gloom, gloom.tests. One was for fern as well: to let them in, make a new one\n" in said, said
     now = trust()
     assert [n["name"] for n in now["nodes"]] == ["a", "biscuit"] and [s["key"] for s in now["scoped"]] == ["ed25519:b"] and now["seq"] == 5, now
     assert "out of the currents made here: alice/plan\n" in said and "others made, where they may write: biscuit/town." in said, said

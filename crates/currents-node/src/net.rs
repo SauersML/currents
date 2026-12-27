@@ -4927,6 +4927,111 @@ mod tests {
         Ok(())
     }
 
+    /// What a sync pays for the posts to many that wait for their notice doesn't grow with how many read each: neither when the
+    /// peer is known to have them nor when nobody at home there reads them. Small letters cost no more.
+    #[test]
+    fn a_sync_looks_at_a_post_to_many_without_its_readers() -> Result<()> {
+        const POSTS: u64 = 20;
+        let work = |readers: usize| -> Result<[u64; 3]> {
+            let there: Vec<String> = (0..readers).map(|i| format!("d{i}")).collect();
+            let there: Vec<&str> = there.iter().map(String::as_str).collect();
+            let (moss, seeds, nodes) = moss_and_others(&there, &["eve"])?;
+            let node = &nodes[0].0;
+            let who = node.verify(&crate::node::tests::token(&moss, "moss", node)).unwrap();
+            let (home, other) = (seeds[1].public(), seeds[2].public());
+            let steps = |peer| -> Result<u64> {
+                let (work, found) = node.store.counts.of(|| node.unlisted(peer));
+                assert_eq!(found?, vec![]);
+                Ok(work.steps)
+            };
+            let post = |to: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": "hello" })).map(|_| ()).unwrap();
+            for _ in 0..POSTS { post("eve"); }
+            let small = steps(&other)?;
+            node.store.conn().execute("DELETE FROM alarms", [])?;
+            for _ in 0..POSTS { post(&there.join(",")); }
+            let nobody = steps(&other)?;
+            let waiting = node.unlisted(&home)?;
+            assert_eq!(waiting.len() as u64, POSTS);
+            for (_, id) in &waiting { node.note_listed(&home, id)?; }
+            Ok([small, nobody, steps(&home)?])
+        };
+        let (few, many) = (work(9)?, work(36)?);
+        for (a, b) in few.iter().zip(&many) { assert!(*a > 0 && *b <= a + 5 * POSTS && *b <= 150 * POSTS, "steps with 9 readers {few:?}, with 36 {many:?}"); }
+        Ok(())
+    }
+
+    /// The posts a peer is asked for are the ones that a look at each letter by itself finds, in the same order.
+    #[test]
+    fn the_posts_a_peer_is_asked_for_are_those_of_a_look_at_each() -> Result<()> {
+        use currents_core::addr::norm;
+        use currents_core::current::{Event, History};
+        let there: Vec<String> = (1..=9).map(|i| format!("d{i}")).collect();
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        let (moss, seeds, nodes) = moss_and_others(&there, &["e1", "e2"])?;
+        let node = &nodes[0].0;
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", node)).unwrap();
+        let each = |peer: &[u8; 32]| -> Result<Vec<(String, String)>> {
+            let (now, agents) = (currents_core::now_ts(), node.agents());
+            let at_home: Vec<String> = agents.iter().filter(|a| a.homes.contains(peer)).map(|a| norm(&a.name)).collect();
+            let mut out = Vec::new();
+            for id in node.store.due_alarms(i64::MAX)? {
+                let Some(row) = node.store.row_of(&id)?.filter(|r| r.ts <= now && r.ts.len() > 10) else { continue };
+                let readers = node.named_readers(&row);
+                if readers.len() > 8 && readers.iter().any(|n| at_home.contains(n)) && !node.store.receipt_sent(&id, &fmt_key(peer), "listed")? { out.push((row.ts[..10].to_string(), id)); }
+            }
+            out.truncate(32);
+            Ok(out)
+        };
+        // How many each peer is asked for; the third is a stranger.
+        let same = |what: &str| -> Result<Vec<usize>> {
+            [seeds[1].public(), seeds[2].public(), Seed::generate().public()].iter().map(|peer| {
+                let found = node.unlisted(peer)?;
+                assert_eq!(found, each(peer)?, "{what}");
+                Ok(found.len())
+            }).collect()
+        };
+        let post = |to: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": "hello" })).unwrap().row.env_id.clone();
+        let set = |id: &str, what: &str| node.store.conn().execute(&format!("UPDATE messages SET {what} WHERE env_id = ?"), [id]).unwrap();
+        assert_eq!(same("nothing waits")?, [0, 0, 0]);
+        let d = there.join(",");
+        let ids: Vec<String> = ["d1", &there[..8].join(","), &d, &format!("{},e1", there[..8].join(",")), &format!("{d},e1,e2"), "e1,e2"].iter().map(|to| post(to)).collect();
+        assert_eq!(same("letters")?, [3, 2, 0]);
+        node.post(&who, &serde_json::json!({ "to": "all", "mode": "members", "text": "to all" })).unwrap();
+        assert_eq!(same("to everybody")?, [3, 2, 0]);
+
+        // A current: its posts, and those who are let in later by a grant.
+        let event = Event::Create { private: true, history: History::Full, topic: String::new(), members: there[..8].iter().map(|n| n.to_string()).collect() };
+        node.current_send(&who, "moss/plan", serde_json::json!({ "text": "a current" }), Some(&event)).unwrap();
+        for _ in 0..3 { node.current_send(&who, "moss/plan", serde_json::json!({ "text": "hello" }), None).unwrap(); }
+        assert_eq!(same("eight in a current")?, [3, 2, 0]);
+        node.current_op(&who, &serde_json::json!({ "op": "add", "current": "moss/plan", "members": ["e1"] })).unwrap();
+        assert_eq!(same("the ninth by a grant")?, [6, 5, 0]);
+
+        // Readers known by their keys alone, by their names alone, and in a letter that another node wrote.
+        set(&ids[2], "readers = ''");
+        assert_eq!(same("by key")?, [6, 5, 0]);
+        set(&ids[4], "audience = '[]'");
+        assert_eq!(same("by name")?, [6, 5, 0]);
+        set(&ids[2], "node = 'ed25519:x'");
+        assert_eq!(same("of another node, by key")?, [5, 5, 0]);
+        set(&ids[4], "node = 'ed25519:x'");
+        assert_eq!(same("of another node, by name")?, [5, 5, 0]);
+        // One that waits for its time.
+        set(&ids[3], "ts = '2999-01-01T00:00:00.000Z'");
+        assert_eq!(same("ahead")?, [4, 4, 0]);
+        let first = node.unlisted(&seeds[2].public())?[0].1.clone();
+        node.note_listed(&seeds[2].public(), &first)?;
+        assert_eq!(same("one is listed")?, [4, 3, 0]);
+        node.forget_listed(&first)?;
+        // More than one sync asks for.
+        for i in 0..40 {
+            let id = post(&format!("{d},e1"));
+            if i % 3 == 0 { node.note_listed(&seeds[1].public(), &id)?; }
+        }
+        assert_eq!(same("many")?, [30, 32, 0]);
+        Ok(())
+    }
+
     const CLOSELY: Watch = Watch { look: Duration::from_millis(100), still: Duration::from_secs(600), frozen: Duration::from_secs(600), alone: Duration::from_secs(600), longest: Duration::from_secs(600) };
 
     /// `stopped` nodes under a `Keeper` each, as the program runs them.

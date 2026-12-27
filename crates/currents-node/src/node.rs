@@ -2297,7 +2297,7 @@ impl Node {
             }
         }
         posted.reaches = self.current_reaches(current, who);
-        for (name, _, why) in self.keyless(current)? {
+        for (name, _, why) in self.keyless(current, &who.name)? {
             posted.reaches.retain(|n| *n != name);
             posted.no_way.retain(|(n, _)| *n != name);
             posted.no_way.push((name, why));

@@ -1247,6 +1247,16 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
             Ok(note) => {
                 let _ = joined_seen(node, &from, &nonce);
                 tracing::info!("added {} to {current} for {from}, who invited them{note}", names.join(", "));
+                // Whoever adds by hand reads this in the answer. This add was made for them.
+                let hangs = node.if_they_know(&current, &who, &names);
+                let private = node.current_state(&current).ok().flatten().is_some_and(|s| s.private());
+                if private && !hangs.is_empty() {
+                    let text = format!("{} joined with your invite and was added to {current}, but not everybody gets it at once. {hangs}", names.join(", "));
+                    match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(&current)) {
+                        Ok(row) => if let Some(row) = row { let _ = node.events.send(row.id); },
+                        Err(e) => tracing::warn!("could not tell {from}: {e:#}"),
+                    }
+                }
             }
             // A joined agent's ML-KEM key arrives with a later sync than its certificate: try again on the next pass
             // (the add event is the first post and is refused whole, so nothing is posted twice).

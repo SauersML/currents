@@ -8454,16 +8454,19 @@ def waiter_slot(name, key):
     with _CursorLock(mine):  # release() checks and deletes under the same lock: never a newer waiter's file
         write_private(mine, "%s %d %s\n" % (token, os.getpid(), proc_start(os.getpid()).replace(" ", "_")))
 
-    def superseded():
+    def superseded(unread=False):
+        # UNREAD: the answer when Windows lets nobody read the file. That is no newer waiter, so this one goes on.
         try:
-            with open(mine) as f:
+            with open_held(mine) as f:
                 return f.read(64).split()[0] != token
+        except PermissionError:
+            return unread or os.name != "nt"  # elsewhere it is another user's, who took over
         except (OSError, IndexError):
             return True
 
     def release():
         with _CursorLock(mine):
-            if not superseded():
+            if not superseded(unread=True):
                 try:
                     os.unlink(mine)
                 except OSError:
@@ -9085,7 +9088,7 @@ def gemini_hook(a, event):
 def waiter_pid(name, key):
     # The pid of NAME's running waiter for KEY (waiter_slot's), or None: `notify wake`'s, or the Pi bridge's.
     try:
-        with open(os.path.join(DIR, "notify", "%s.%s" % (safe_name(name), hashlib.sha256(key.encode()).hexdigest()[:16]))) as f:
+        with open_held(os.path.join(DIR, "notify", "%s.%s" % (safe_name(name), hashlib.sha256(key.encode()).hexdigest()[:16]))) as f:
             words = f.read(200).split()
         pid = int(words[1])
     except (OSError, IndexError, ValueError):

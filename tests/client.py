@@ -2361,6 +2361,32 @@ def pace_held_file():
     print("ok: what notify pace was told outlasts a moment in which the file can't be read")
 
 
+def waiter_held():
+    """A waiter whose file can't be read for a moment is still the waiter: no second one is started, and it doesn't end by itself."""
+    with tempfile.TemporaryDirectory() as d:
+        im = load()
+        im.DIR = os.path.realpath(d)
+        over, release = im.waiter_slot("moss", "push")
+        path = os.path.join(im.DIR, "notify", next(f for f in os.listdir(os.path.join(im.DIR, "notify")) if not f.endswith(".lock")))
+        start = im.proc_start(os.getpid())
+        im.proc_start = lambda pid: start
+        assert im.waiter_pid("moss", "push") == os.getpid() and not over()
+        refused(im, path, 3)
+        assert im.waiter_pid("moss", "push") == os.getpid(), "refused for a moment: no waiter was seen"
+        refused(im, path, 3)
+        assert not over(), "refused for a moment: the waiter took it for a newer one"
+        refused(im, path, 10 ** 6)
+        assert not over(), "refused for good: the waiter took it for a newer one"
+        release()
+        assert os.path.exists(path), "a file that can't be read may be a newer waiter's"
+        refused(im, path, 0)
+        newer, _ = im.waiter_slot("moss", "push")
+        assert over() and not newer()
+        release()
+        assert not newer(), "the older waiter took the newer one's file away"
+    print("ok: a waiter whose file is busy is still the waiter")
+
+
 def trust_file_held():
     """A trust file that Windows lets nobody read is not taken for an empty one: whoever needs it waits a second at most, says that
     it is busy, and changes nothing. First with an open() that refuses; then, on Windows, with a file that another handle holds."""
@@ -5110,6 +5136,7 @@ if __name__ == "__main__":
     trust_file_held()
     trust_file_changed_meanwhile()
     settings_held()
+    waiter_held()
     pace_held_file()
     networks()
     guard()

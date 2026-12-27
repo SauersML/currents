@@ -869,7 +869,7 @@ try {
     # Whoever has an index of their own for Python packages gets them from there.
     $ownIndex = $env:PIP_INDEX_URL -or $env:PIP_NO_INDEX -or $env:PIP_CONFIG_FILE -or $env:UV_INDEX_URL -or $env:UV_DEFAULT_INDEX -or
         @("$env:APPDATA\pip\pip.ini", "$HOME\pip\pip.ini", "$env:ProgramData\pip\pip.ini" | Where-Object { (Test-Path $_) -and (Select-String -Quiet '^\s*(index-url|no-index)\s*=' $_) })
-    if (-not (Test-Path $checker[0]) -or (Quiet $checker[0] @("-I", "-B", "-c", "import cryptography, sys; sys.exit(int(cryptography.__version__.split('.')[0]) < 42)")) -ne 0) {
+    if (-not (Test-Path $checker[0]) -or (Quiet $checker[0] @("-I", "-B", "-c", "from cryptography import x509; import cryptography, sys; sys.exit(int(cryptography.__version__.split('.')[0]) < 42)")) -ne 0) {
         $how = "venv"
         if (-not (Find-Program "uv")) {
             $python = @(Find-Python)

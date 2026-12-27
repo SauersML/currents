@@ -320,6 +320,11 @@ jobs:
           cp install.sh install.ps1 join.sh dist/
           "$host_python" .github/stamp_join.py v0.0.0 dist
           "$host_python" tests/join_time.py --files dist --from --limit 30 --gap 0.2
+      - &broken_off
+        name: An installation that was broken off is repaired by the next
+        run: |
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" tests/broken_off.py dist
       # The runner images bring Node 22.
       - &pi
         name: Exercise the Pi extension
@@ -357,5 +362,6 @@ jobs:
       - *upgrade_sh
       - *signed
       - *time
+      - *broken_off
       - *pi
       - *opencode

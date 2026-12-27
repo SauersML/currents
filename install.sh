@@ -32,7 +32,9 @@ while [ $# -gt 0 ]; do
 done
 
 command -v curl >/dev/null || die "curl is required"
-CURL=(curl -fsSL --retry 3 --retry-delay 1 --connect-timeout 10)
+# After 30 seconds without a byte it begins anew: on a slow line that is full a connection can end without a word. With HTTP/2 each
+# new try would go out over the same dead connection; at 1 Mbit a third of the installations failed by that.
+CURL=(curl -fsSL --http1.1 --retry 3 --retry-delay 1 --connect-timeout 10 --speed-limit 1 --speed-time 30)
 
 # Platform -> release asset.
 os=$(uname -s)
@@ -197,7 +199,7 @@ unpack_packages() {
     addresses=$("$py" -I -B "$tmp/get_packages.py" list 2>/dev/null) || return 1
     mkdir -p "$tmp/wheels"
     for address in $addresses; do
-        curl -fsSL --retry 1 --connect-timeout 5 --max-time 300 -o "$tmp/wheels/${address##*/}" "$address" & pids="$pids $!"
+        curl -fsSL --retry 1 --connect-timeout 5 --speed-limit 1 --speed-time 30 --max-time 300 -o "$tmp/wheels/${address##*/}" "$address" & pids="$pids $!"
     done
     for pid in $pids; do wait "$pid" || { kill $pids 2>/dev/null || true; return 1; }; done
     "$py" -I -B "$tmp/get_packages.py" unpack "$tmp/wheels" "$tmp/packages"
@@ -211,7 +213,7 @@ get_python() {
     if "$own" -I -B "$tmp/get_packages.py" there 2>/dev/null; then echo there >"$tmp/how"; return; fi
     if "$own" -I -B -c 'from cryptography import x509; import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null; then usable=1; fi
     if ! command -v uv >/dev/null; then
-        if [ -n "$usable" ]; then py=$(find_python >/dev/null 2>&1; echo "$py"); else find_python; fi
+        if [ -n "$usable" ]; then py=$(find_python >/dev/null 2>&1; echo "$py") || true; else find_python; fi
         if [ -n "$py" ] && unpack_packages; then echo "packages $py" >"$tmp/how"; return; fi
     fi
     if [ -n "$usable" ]; then echo old >"$tmp/how"; return; fi

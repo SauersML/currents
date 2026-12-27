@@ -776,6 +776,9 @@ impl Node {
         let epoch = now.div_euclid(ROTATION_MS);
         let names: Vec<String> = nodes.iter().map(fmt_key).collect();
         let mut out = Vec::new();
+        // The public key of a seed takes a while to work out: once each, however many keys are asked for, and only if one is.
+        let held = std::cell::LazyCell::new(|| self.held().into_iter().map(|(_, s)| (s.public(), s)).collect::<HashMap<_, _>>());
+        let seed_of = |k: &PublicKey| held.get(k).cloned();
         if hybrid {
             let mut records = self.store.peer_hybrid_keys(&names, epoch)?;
             records.extend(self.store.peer_hybrid_keys(&names, epoch - 1)?);
@@ -793,7 +796,7 @@ impl Node {
                 // A sync may be storing this node's keys right now, its six-hour record before its identity's
                 // (`net::take_keys`). So the identity's is read first and the six-hour records once more after it: with
                 // an ML-KEM key from that sync, its six-hour key is there too.
-                let identity = self.identity_target(n, true)?;
+                let identity = self.identity_target(n, true, seed_of)?;
                 let name = [fmt_key(n)];
                 let mut late = self.store.peer_hybrid_keys(&name, epoch)?;
                 late.extend(self.store.peer_hybrid_keys(&name, epoch - 1)?);
@@ -816,7 +819,7 @@ impl Node {
                     Some(x) => out.push(Wrap { key: *n, target: Target { x, kem: None }, epoch: true }),
                     None => {
                         tracing::info!("no recent encryption key from node {}: wrapping to its long-lived key", &fmt_key(n)[..12]);
-                        out.push(Wrap { key: *n, target: self.identity_target(n, false)?, epoch: false });
+                        out.push(Wrap { key: *n, target: self.identity_target(n, false, seed_of)?, epoch: false });
                     }
                 }
             }
@@ -824,15 +827,16 @@ impl Node {
         for k in audience.iter().filter(|k| !node_keys.contains(*k)) {
             let homed = agents.iter().filter(|a| a.key == *k).any(|a| a.homes.iter().any(|h| listed.contains(h)));
             if !homed {
-                out.push(Wrap { key: *k, target: self.identity_target(k, hybrid)?, epoch: false });
+                out.push(Wrap { key: *k, target: self.identity_target(k, hybrid, seed_of)?, epoch: false });
             }
         }
         Ok(out)
     }
 
     /// An identity's long-lived wrap target: X25519 from its Ed25519 key and, with `hybrid`, its ML-KEM key (derived
-    /// here for this node and the identities it holds, else from the identity's signed record, if one has arrived).
-    fn identity_target(&self, key: &PublicKey, hybrid: bool) -> Result<Target> {
+    /// here for this node and the identities it holds, which `seed_of` finds, else from the identity's signed record, if one has
+    /// arrived).
+    fn identity_target(&self, key: &PublicKey, hybrid: bool, seed_of: impl Fn(&PublicKey) -> Option<Seed>) -> Result<Target> {
         #[cfg(test)]
         if let Some(f) = tests::BEFORE_IDENTITY.take() {
             f(self);
@@ -841,8 +845,7 @@ impl Node {
         if !hybrid {
             return Ok(Target { x, kem: None });
         }
-        let local = if *key == self.me() { Some(self.seed.clone()) }
-                    else { self.held().into_iter().map(|(_, s)| s).find(|s| s.public() == *key) };
+        let local = if *key == self.me() { Some(self.seed.clone()) } else { seed_of(key) };
         let kem = match local {
             Some(seed) => Some(seed.kem().public()),
             None => self.store.identity_kem(key, &self.members.read().unwrap(), self.kel_view().hybrid_key(key).as_ref())?,

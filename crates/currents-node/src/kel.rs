@@ -1137,6 +1137,36 @@ mod tests {
         node.verify(&agent_token(&k1, &me)).unwrap();
     }
 
+    /// A log speaks for a name, so only the key that the name has here can begin one: anybody can send an inception.
+    #[test]
+    fn a_log_for_a_name_begins_with_the_names_own_key() {
+        let begin = |at: &Node, name: &str, sub: &str, key: &Seed| {
+            at.take_kel(&incept(at, name, sub, key, &Seed::generate(), Witnesses::default()).encode(), true)
+        };
+        let (node, alice, ..) = setup();
+        assert!(begin(&node, "a.alice", "agent:alice@t", &Seed::generate()).is_err(), "a stranger's key for a pinned name");
+        assert!(begin(&node, "a.alice", "agent:other", &alice).is_err(), "not the pin's sub");
+        let mut forged = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
+        forged.sigs[0].1 = vec![7; 64];
+        assert!(node.take_kel(&forged.encode(), true).is_err(), "not signed by the key it names");
+        assert!(node.kel_view().of("a.alice").is_none());
+        assert!(begin(&node, "a.alice", "agent:alice@t", &alice).unwrap());
+
+        let (mac, pod, ops, _list) = homes();
+        let (dana, thief) = (Seed::generate(), Seed::generate());
+        assert!(begin(&pod, "dana", "agent:dana", &dana).is_err(), "nobody has certified a key for the name");
+        // A trusted node certifies the thief's key, but the name is not one of its own.
+        let _ = pod.take_cert(&Cert::issue(&ops, None, "dana", &thief.public(), &currents_core::now_ts()));
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap()).unwrap();
+        assert!(begin(&pod, "dana", "agent:dana", &thief).is_err(), "a key that no node of the name's certified");
+        assert!(begin(&pod, "dana", "agent:erin", &dana).is_err(), "not the sub of the name");
+        assert!(pod.kel_view().of("dana").is_none());
+        assert!(begin(&pod, "dana", "agent:dana", &dana).unwrap());
+        assert!(begin(&pod, "dana", "agent:dana", &dana).is_err(), "the name has its log");
+    }
+
     #[test]
     fn a_logs_key_is_certified_only_by_a_node_whose_names_cover_it() {
         let (mac, pod, ops, _list) = homes();

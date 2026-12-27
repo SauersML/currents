@@ -1961,17 +1961,12 @@ impl Node {
         Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits, no_way }))
     }
 
-    /// The fields of an add or a create in a private current, with the key and the computers that it means for each name.
+    /// The fields of an add or a create, with the key and the computers that it means for each name.
     /// By this computer's own knowledge, not by a vouch. Of a name that it isn't sure of it says nothing.
     fn with_means(&self, raw: String) -> Result<String, ApiError> {
         use currents_core::current::{Event, Meta, MAX_VOUCH_NODES, MEANS};
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
-        let private = match (&meta.current, &meta.event) {
-            (Some(_), Some(Event::Create { private, .. })) => *private,
-            (Some(current), Some(Event::Add { .. })) => self.current_state(current)?.is_some_and(|s| s.private()),
-            _ => false,
-        };
-        if !private { return Ok(raw) }
+        if !matches!(meta.event, Some(Event::Create { .. } | Event::Add { .. })) { return Ok(raw) }
         let agents = self.agents();
         let means: serde_json::Map<String, Value> = meta.event.iter().flat_map(|e| e.added()).filter_map(|name| {
             let mut its = members::named(&agents, name);

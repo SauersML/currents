@@ -62,12 +62,12 @@ pub enum Why {
 /// The add that brought a member in: its envelope, its row here, its date, since when a letter written here can have crossed with
 /// it, and the key and the computers that it means.
 #[derive(Clone, Debug, PartialEq)]
-struct Added {
-    env: String,
-    row: i64,
-    ts: String,
-    from: String,
-    means: Option<Vec<String>>,
+pub(crate) struct Added {
+    pub env: String,
+    pub row: i64,
+    pub ts: String,
+    pub from: String,
+    pub means: Option<Vec<String>>,
 }
 
 /// Something the writer's node still has to give, or not yet.
@@ -135,7 +135,7 @@ impl Node {
 
     /// For each of `names`, the add that brought it in for its present stay. From the fold that says who is a member (`state_and_adds`).
     /// Only that one counts: whoever is in there can write further ones.
-    fn added(&self, current: &str, names: &[String]) -> anyhow::Result<HashMap<String, Added>> {
+    pub(crate) fn added(&self, current: &str, names: &[String]) -> anyhow::Result<HashMap<String, Added>> {
         let Some((_, adds)) = self.state_and_adds(current)? else { return Ok(HashMap::new()) };
         let steps = self.store.event_steps(current)?;
         let steps: HashMap<&str, &crate::store::Step> = steps.iter().map(|r| (r.0.as_str(), r)).collect();
@@ -148,7 +148,7 @@ impl Node {
     }
 
     /// Whether `add` means this very `agent`: its key and each computer that certifies it, and `known` has the key under no other name.
-    fn meant(&self, add: &Added, agent: &Agent, known: &[Agent]) -> Result<(), Why> {
+    pub(crate) fn meant(&self, add: &Added, agent: &Agent, known: &[Agent]) -> Result<(), Why> {
         let means = add.means.as_ref().ok_or(Why::Unsaid)?;
         if known.iter().any(|a| a.key == agent.key && !same(&a.name, &agent.name)) { return Err(Why::Other) }
         let (key, homes) = means.split_first().ok_or(Why::Unsaid)?;
@@ -834,7 +834,7 @@ mod tests {
         assert_eq!(mac.current_view(&bob, PLAN).unwrap()["not_reached"][0]["name"], "dana.lab");
     }
 
-    /// What an add and a create say of whom they mean, and that an open current's say nothing.
+    /// What an add and a create say of whom they mean, in an open current as well.
     #[test]
     fn an_add_and_a_create_name_key_and_computers() {
         let (mac, pod, bob, dana) = two();
@@ -847,7 +847,7 @@ mod tests {
         let its = |seed: &Seed| Some(vec![fmt_key(&seed.public()), fmt_key(&pod.me())]);
         assert_eq!(of(&mac, PLAN, "dana.lab"), [its(&seed_at(&pod, "dana.lab"))]);
         assert_eq!(of(&mac, PLAN, "dana"), [its(&seed_at(&pod, "dana"))]);
-        assert_eq!(of(&mac, "h.bob/town", "dana"), [None]);
+        assert_eq!(of(&mac, "h.bob/town", "dana"), [its(&seed_at(&pod, "dana"))]);
     }
 
     /// Everybody who was in there then reads the add. One of them, taken out since, whose computer certifies its key for the new

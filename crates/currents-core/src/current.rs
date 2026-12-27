@@ -40,7 +40,7 @@ pub enum History {
     SinceJoin,
 }
 
-/// In `ext` of an add or a create in a private current: for each name it brings in, the key that is meant and then the computers
+/// In `ext` of an add or a create: for each name it brings in, the key that is meant and then the computers
 /// it was at, as {"fig": [key, computer, ...]}. What was written before a key came goes by this (`late.rs` of the node); an add
 /// without it, by a version before 0.5.10, says nothing of it.
 pub const MEANS: &str = "means";

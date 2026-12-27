@@ -3976,11 +3976,12 @@ def cmd_invite(a):
         out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.exact)
     except Fail as e:
         said = str(e).removeprefix("409 /api/invites: ")
-        held = re.search(r"(\S+) is (?:already held here by|taken:) node ", said)
-        if not held:
+        held, t = re.search(r' node "([^"]+)"', said), _trust_file(a.config)
+        node = next((n for n in t[1]["nodes"] if n is not t[2] and n.get("name") == held[1] and n.get("names")), None) if held and t else None
+        if not node:  # this computer itself, or nobody that `remove` knows
             raise Fail(said) from None
         raise Fail("%s. Is that computer gone for good, as an emptied sandbox is? Then put it out, and invite again: currents remove %s"
-                   % (said, shlex.quote(held[1]))) from None
+                   % (said, shlex.quote(node["names"][0].rstrip(".")))) from None
     print(out["invite"])
     if "full" not in out:
         sys.stderr.write("currents: warning: this node predates scoped invites: a node that joins with this invite "

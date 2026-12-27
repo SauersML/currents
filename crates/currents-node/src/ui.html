@@ -530,21 +530,33 @@ function allLines(text) {
   for (let i = 0; i < text.length - 1; i++) { const c = text.charCodeAt(i); if (c === 10 || c === 13 && text.charCodeAt(i + 1) !== 10) n++; }
   return n;
 }
-// Long text with Hebrew or Arabic in it, or of a script that needs fonts of its own (Chinese, Thai), is laid out in parts: at the end of a line, else of a sentence, else of a word.
-const TURNS = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u, LETTER = /\p{L}/u;
-const SLOW = /[\u0590-\u1dff\u2e80-\ud7ff\uf900-\ufaff\ufb1d-\ufdff\ufe70-\ufefc\uff00-\uffef\u{10800}-\u{10fff}\u{1e800}-\u{1efff}\u{20000}-\u{3ffff}]/u;
-const turning = (s, most = LONG) => s.length > most && SLOW.test(s);
+// Long text with Hebrew or Arabic in it, or with many characters that may need another font than the words round them, is
+// laid out in parts: at the end of a line, else of a sentence, else of a word. All count but the letters and signs that
+// the fonts for Latin have; a few emoji in a long English text change nothing.
+const TURNS = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u, LETTER = /\p{L}/u, MANY = 500;
+const OTHERS = /[^\t\r\n\x20-\x7e\xa0-\u0125\u0128-\u0137\u0139-\u0148\u014c-\u0165\u0168-\u017e\u01a0\u01a1\u01af\u01b0\u01cd-\u01dc\u0218-\u021b\u1ea0-\u1ef9\u2010\u2011\u2013\u2014\u2018-\u201a\u201c-\u201e\u2020-\u2022\u2026\u2030\u2032\u2033\u2039\u203a]/gu;
+function turning(s, most = LONG) {
+  if (s.length <= most) return false;
+  if (TURNS.test(s)) return true;
+  let n = 0;
+  for (const _ of s.matchAll(OTHERS)) if (++n > MANY) return true;
+  return false;
+}
 const FLOWS = new Set('p div section h3 h4 ul ol li blockquote pre table thead tbody tfoot tr th td caption dl dt dd hr'.split(' '));
 const WHOLE = Intl.Segmenter ? ['word', 'grapheme'].map(granularity => new Intl.Segmenter(undefined, { granularity })) : [];
 function cutAt(s, most) {
   const some = s.slice(0, most), line = some.lastIndexOf('\n') + 1;
   if (line) return line;
   let n = 0;
-  for (const m of some.matchAll(/[.!?\u061f\u06d4]\s+|[\u3002\uff01\uff1f]\s*/g)) n = m.index + m[0].length;
+  for (const m of some.matchAll(/[.!?\u061f\u06d4]\s+|[\u0964\u0965\u3002\uff01\uff1f]\s*/g)) n = m.index + m[0].length;
   if (n < most / 2) n = Math.max(n, some.search(/\s\S*$/) + 1);
   if (n) return n;
   // No such place is near: between two words, else between two characters, each with all its signs.
-  for (const by of WHOLE) { n = by.segment(s.slice(0, most + 100)).containing(most).index; if (n) return n; }
+  for (const by of WHOLE) {
+    n = by.segment(s.slice(0, most + 100)).containing(most).index;
+    if (n > 1 && /[\u0e40-\u0e44\u0ec0-\u0ec4\uaab5\uaab6\uaab9\uaabb\uaabc]/.test(s[n - 1])) n--;  // a vowel that stands before its letter
+    if (n) return n;
+  }
   n = most; while (n > 1 && n > most - 50 && /[\p{M}\u200d\udc00-\udfff]/u.test(s[n])) n--;
   return n;
 }

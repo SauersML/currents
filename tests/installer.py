@@ -186,7 +186,30 @@ def windows(base, work, exe):
         holder.wait()
 
 
+def half_an_environment(work):
+    # An installation that broke off while the packages were exchanged: the next one must not take what is left for the check.
+    folder = os.path.join(work, "half")
+    os.makedirs(os.path.join(folder, "cryptography"))
+    for name, text in (("__init__.py", "__version__ = '99.0'\n"), ("x509.py", "import part_of_cffi\n")):
+        with open(os.path.join(folder, "cryptography", name), "w") as f:
+            f.write(text)
+
+    def usable(code):
+        return subprocess.run([sys.executable, "-S", "-B", "-c", code], env=dict(os.environ, PYTHONPATH=folder), cwd=work, stderr=subprocess.DEVNULL).returncode == 0
+    for name in ("install.sh", "install.ps1"):
+        code = re.search(r"""(["'])([^"'\n]*\bimport cryptography, sys; sys\.exit\(.*? < 42\))\1""", text_of(name))
+        code = code[2] if code else "import nothing_found"
+        half = usable(code)
+        with open(os.path.join(folder, "part_of_cffi.py"), "w"):
+            pass
+        whole_one = usable(code)
+        os.unlink(os.path.join(folder, "part_of_cffi.py"))
+        check("%s: an environment with half of its packages isn't used for the check, a whole one is" % name, whole_one and not half, (code, whole_one, half))
+
+
 def main():
+    with tempfile.TemporaryDirectory() as work:
+        half_an_environment(work)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Files)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

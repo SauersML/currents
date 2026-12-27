@@ -1318,15 +1318,15 @@ class World:
             return "may"
         if l["current"] and any(e["name"] == n and e["kind"] == "out" and e["round"] >= l["round"] for e in self.member.get(l["current"], [])):
             return "may"
-        if me is not writer and not self.met(w, n) and not self.may_write(writer, n, l):
+        if me is not writer and not self.met(w, n) and not self.comes_late(l, n) and not self.may_write(writer, n, l):
             return "may"
         return "must"
 
     def comes_late(self, l, n):
-        """Whether L, a post in a private current, was for a member whose computer didn't know the writer's, and the two got to
-        know each other later: then it comes by itself."""
+        """Whether L, a post in a private current, was for a member whose computer didn't know the maker's, and the two got to
+        know each other later: then all posts since the add come by themselves, whoever of the members wrote them."""
         c = next((c for c in self.currents_made.values() if c["id"] == l["current"]), None)
-        if not c or c["open"] or l["who"] != c["who"] or not self.met(l["who"], n):
+        if not c or c["open"] or not self.met(c["who"], n):
             return False
         was = [e for e in self.member.get(c["id"], []) if e["name"] == n and e["out"] != "no"]
         return not any(e["kind"] == "out" for e in was) and any(self.surely_before(e, l) for e in was)
@@ -2290,14 +2290,22 @@ def put_out(again):
             "steps": [dict(s, id=i) for i, s in enumerate(steps, 1)], "wakers": []}
 
 
-def two_apart(meet):
+def two_apart(meet, heron=False):
     """fig is added to dana's current by moss, who invited both, and the computers of dana and fig don't know each other. MEET: later
-    dana takes the step that is offered, and what she wrote in between must come to fig, too."""
+    dana takes the step that is offered, and what she wrote in between must come to fig, too. HERON: another
+    member, whose computer knows dana's and never fig's, writes in between, too."""
     post, calm = dict(do="post", who="dana", current=2, via="api", call=None, file=False), dict(do="calm")
     steps = [calm, dict(do="new", who="dana", name="pond", members=["moss"], via="api", open=False), calm, post, calm, dict(do="add", who="moss", current=2, names=["fig"], via="api"), calm, post, calm, post, calm]
+    names = ["moss", "dana", "fig"] + ["heron"] * heron
+    if heron:
+        steps[1]["members"] = ["moss", "heron"]
+        steps = steps[:7] + [post, dict(post, who="heron"), dict(post, who="moss"), calm, dict(post, who="heron"), calm]
+        # dana's and heron's computers know each other from the start; heron's and fig's never do.
+        steps = [dict(do="meet", who="dana", name="heron"), calm] + [dict(s, current=4) if "current" in s else s for s in steps]
+        post = dict(post, current=4)
     if meet:
-        steps += [dict(do="meet", who="dana", name="fig"), calm, post, dict(post, who="moss"), calm]
-    return {"seed": 0, "circle": True, "hosts": [{"name": n, "agents": [n], "sessions": [], "by": None if n == "moss" else 0, "full": True, "version": None} for n in ("moss", "dana", "fig")],
+        steps += [dict(do="meet", who="dana", name="fig"), calm, post, dict(post, who="moss")] + [dict(post, who="heron")] * heron + [calm]
+    return {"seed": 0, "circle": True, "hosts": [{"name": n, "agents": [n], "sessions": [], "by": None if n == "moss" else 0, "full": True, "version": None} for n in names],
             "steps": [dict(s, id=i, round=i) for i, s in enumerate(steps, 1)], "wakers": []}
 
 
@@ -2355,7 +2363,7 @@ def main():
             say("\n" + tell(story) + "\n\n" + "\n".join(rs[0]["told"]) + "\n\n" + json.dumps(story))
             return
         if a.prove:
-            stories = [dict(s, clocks=clocks) for s in (example(), put_out(False), put_out(True), two_apart(False), two_apart(True))]
+            stories = [dict(s, clocks=clocks) for s in (example(), put_out(False), put_out(True), two_apart(False), two_apart(True), two_apart(True, True))]
             stories += [dict(put_out(False) if p == "put out" else two_apart(p != "adder") if p in ("adder", "linked", "in between") else example(), clocks=clocks, plant=p) for p in PLANTS]
             a.patience = min(a.patience, 25)
             weather = one(dict(example(), clocks=clocks, weather=True), a, root)

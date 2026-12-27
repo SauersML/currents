@@ -7,13 +7,17 @@ is left alone, and the entry to add is shown. No node needed.
 """
 import argparse
 import contextlib
+import hashlib
+import importlib.util
 import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import time
 
 import alone  # noqa: F401  a home of the tests' own
 from two_nodes import check, client_module, report, suite_args
@@ -289,6 +293,122 @@ def main():
     check("  and get it where they were without", all(json.loads(load(f)) == json.loads(now[f]) for f in (tools, gemini)), [load(f) for f in (tools, gemini)])
     for f in (tools, gemini):
         write(f, now[f])
+    # What earlier versions wrote for the same: without -I, and the released ones without START, too. The plugins were other files.
+    plugin, config = im.opencode_paths()[:2]
+    extension, pi_names = im.pi_paths()[:2]
+    here, im.identities_here = im.identities_here, lambda: ["bob", "bob.antigravity", "bob.gemini", "bob.pi", "bob.two"]
+    olds, im.PI_EXTENSIONS = getattr(im, "PI_EXTENSIONS", ()), (hashlib.sha256((im.PI_EXTENSION_MARK + "\n// older\n").encode()).hexdigest(),)
+    every = (agy_file, tools, gemini, plugin, config, extension, pi_names)
+    settled, started = {f: load(f) for f in every}, "-c " + json.dumps('"%s" ' % im.START)[1:-1]
+    codex_now = load(toml)
+
+    def before(released):
+        for f in (agy_file, tools, gemini):
+            text = load(f).decode().replace(" -I ", " ").replace('"-I", ', "")
+            if released:
+                text = text.replace(started, "").replace("-c '%s' " % im.START.replace("'", "''"), "")  # the second: PowerShell's
+            write(f, text)
+        write(plugin, load(plugin).decode() + "// older\n")
+        c = dict(json.loads(load(config)), sha256=hashlib.sha256(load(plugin)).hexdigest())
+        c.pop("start")
+        write(config, json.dumps(c))
+        p = json.loads(load(pi_names))
+        for i in p["identities"]:
+            i.pop("start") if released else i.update(start=["-c", im.START])
+        write(pi_names, json.dumps(dict(p, preview=False)))
+        write(extension, im.PI_EXTENSION_MARK + "\n// older\n")
+        write(toml, codex_now.decode().replace('"-I", ', ""))
+
+    def renewed(f, want):
+        return json.loads(load(f)) == want if f.endswith(".json") else load(f) == want
+    wanted = {f: json.loads(settled[f]) if f.endswith(".json") else settled[f] for f in every}
+    wanted[pi_names] = dict(wanted[pi_names], preview=False)
+    client_there = im.__file__
+    im.__file__ = os.path.abspath(client_there)
+    for released in (False, True):
+        before(released)
+        check("  lines of an earlier version", not any(renewed(f, wanted[f]) for f in every) and b"-I" not in load(toml), [f for f in every if renewed(f, wanted[f])])
+        told = setup()
+        check("  setup puts today's in the place of each, once", all(renewed(f, wanted[f]) for f in every) and load(toml) == codex_now and "mail tools in" in told,
+              (told, [(f, load(f)) for f in every if not renewed(f, wanted[f])], load(toml)))
+        was = {f: (load(f), os.stat(f).st_mtime_ns) for f in every + (toml,)}
+        told = setup()
+        check("  a second time nothing is written", all(was[f] == (load(f), os.stat(f).st_mtime_ns) for f in was if f != pi_names) and "mail tools in" not in told, told)
+    os.unlink(toml + ".bak-currents-update")
+
+    # One hook of several taken out by hand, others changed, a second name in the file: each stays as it is but for our own line.
+    before(True)
+    for f in (agy_file, gemini):
+        value = json.loads(load(f))
+        hooks = value["hooks"] if f == gemini else value["currents-bob.antigravity"]
+        gone = [k for k in hooks if k not in ("enabled", "SessionStart")][0]
+        hooks.pop(gone)
+        slower = hooks["SessionStart"][-1]["hooks"][0] if f == gemini else hooks["SessionStart"][0]
+        slower["timeout"] = 7
+        if f == agy_file:
+            value["currents-bob.two"] = json.loads(json.dumps(hooks).replace("bob.antigravity", "bob.two"))
+        write(f, json.dumps(value, indent=1))
+    texts = {f: load(f).decode() for f in (agy_file, gemini)}
+
+    def hooks_of(text):  # Gemini CLI's file has the mail tools, too, which are renewed beside them
+        value = json.loads(text)
+        return value.get("hooks", value)
+    line = {f: (im.gemini_hook_command if f == gemini else im.antigravity_hook_command) for f in texts}
+    setup()
+    for f, names in ((agy_file, ("bob.antigravity", "bob.two")), (gemini, ("bob.gemini",))):
+        want = texts[f]
+        for n in names:
+            old = sorted((c for c in im.older_lines(line[f](n)) if json.dumps(c)[1:-1] in want), key=len)
+            want = want.replace(json.dumps(old[0]), json.dumps(line[f](n)))
+        check("  one that was taken out stays out, a time of somebody's own stays, and every name gets its line: %s" % os.path.basename(f),
+              hooks_of(load(f).decode()) == hooks_of(want) != hooks_of(texts[f]) and (f == gemini or load(f).decode() == want), (load(f), want))
+    # Somebody's own command, and a name whose waking is off.
+    own = {f: load(f).decode().replace(" -I ", " -B ") for f in (agy_file, gemini)}
+    for f, text in own.items():
+        write(f, text)
+    told = setup()
+    check("  a line that somebody changed stays, and setup says so once for each name", all(load(f).decode() == own[f] for f in own)
+          and told.count("aren't as Currents writes them") == 3 and "currents --as bob.two notify install antigravity" in told, told)
+    for f in own:
+        write(f, texts[f])
+    im.change_notify_state(lambda state: state.setdefault("agents", {}).update({n: {"off": True} for n in ("bob.gemini", "bob.two")}))
+    setup()
+    check("  a name whose waking is turned off keeps what is there, and stays off", hooks_of(load(gemini).decode()) == hooks_of(texts[gemini]) and im.notify_is_off("bob.two")
+          and json.dumps(line[agy_file]("bob.two"))[1:-1] not in load(agy_file).decode() and json.dumps(line[agy_file]("bob.antigravity"))[1:-1] in load(agy_file).decode())
+    im.change_notify_state(lambda state: [state["agents"].pop(n) for n in ("bob.gemini", "bob.two")])
+    entry = json.dumps({"mcpServers": {"currents": {"command": sys.executable, "args": [im.__file__, "--as", "bob.antigravity", "mcp"], "env": {"MINE": "1"}}}})
+    write(tools, entry)
+    told = setup()
+    check("  mail tools with something of somebody's own stay", load(tools).decode() == entry and "something of somebody's own" in told, told)
+    for f in (plugin, extension):
+        write(f, load(f).decode() + "// mine\n")
+    changed, told = [load(f) for f in (plugin, extension)], setup()
+    check("  so do plugins that somebody changed", changed == [load(f) for f in (plugin, extension)] and told.count("was changed since currents wrote it") == 2, told)
+    folder, im.DIR = im.DIR, os.path.join(work, "another-client")
+    for f in (agy_file, gemini):
+        write(f, texts[f])
+    before_other = {f: load(f) for f in (agy_file, gemini, config, pi_names)}
+    os.environ["CURRENTS_DIR"] = im.DIR
+    for program, name in (("antigravity", "bob.antigravity"), ("gemini", "bob.gemini")):
+        im.renew_hooks(program, name)
+    im.renew_opencode()
+    im.renew_pi("bob.pi")
+    im.DIR = os.environ["CURRENTS_DIR"] = folder
+    check("  and what was set up for another CURRENTS_DIR", before_other == {f: load(f) for f in before_other})
+    # A Python that finds no cryptography with -I keeps the lines that work.
+    for f in every:
+        write(f, settled[f].decode())
+    before(True)
+    kept = {f: load(f) for f in (tools, toml)}
+    im._isolated[sys.executable] = False
+    told = setup()
+    check("  where -I can't work no line gets it, and setup names the installer", b'"-I"' not in load(tools) + load(toml) + load(config) and b" -I " not in load(gemini) + load(agy_file)
+          and kept == {f: load(f) for f in kept} and "own Python environment" in told, told)
+    im._isolated.clear()
+    for f in every:
+        write(f, settled[f].decode())
+    write(toml, codex_now.decode())
+    im.identities_here, im.PI_EXTENSIONS, im.__file__ = here, olds, client_there
     told = setup(remove=True)
     check("  setup --remove gives back the very files", {f: load(f) for f in theirs} == {f: t.encode() for f, t in theirs.items()}
           and "exit" not in told and not os.path.exists(im.opencode_paths()[0]) and not os.path.exists(im.pi_paths()[0]), told)
@@ -454,7 +574,250 @@ def main():
               and "[mcp_servers.currents]" in out, out)
     p = subprocess.run([sys.executable, a.currents, "notify", "off", "--help"], capture_output=True, text=True, timeout=60)
     check("the command line knows --all", p.returncode == 0 and "--all" in p.stdout, p.stdout + p.stderr)
+    earlier_entries(a, work, programs)
     report(work)
+
+
+def earlier_entries(a, work, programs):
+    """The entries for the mail tools that released clients and join.sh made (tests/data/mcp_entries.json, written down from
+    them): `currents setup` gives them today's start line, and touches nothing else."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "data", "mcp_entries.json"), encoding="utf-8") as f:
+        earlier = json.load(f)
+    home = os.path.join(work, "earlier")
+    share, codex = os.path.join(home, "share"), os.path.join(home, ".codex")
+    work_claude = os.path.join(home, ".claude-work")  # a second config folder of Claude Code
+    for d in (share, codex, os.path.join(home, ".claude"), os.path.join(work_claude, "projects")):
+        os.makedirs(d)
+    client, toml = os.path.join(share, "currents.py"), os.path.join(codex, "config.toml")
+    first, second = os.path.join(home, ".claude.json"), os.path.join(work_claude, ".claude.json")
+    for name in ("currents.py", "islandmail.py"):
+        shutil.copy(a.currents, os.path.join(share, name))
+    with open(os.path.join(here, "..", "install.sh"), encoding="utf-8") as f:
+        starter = f.read().partition('cat >"$SHARE/$was" <<\'EOF\'\n')[2].partition("EOF\n")[0]
+    assert "runpy" in starter
+    for name in ("currents_mcp.py", "islandmail_mcp.py"):
+        write(os.path.join(share, name), starter)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX", "CLAUDE"))}
+    env.update(HOME=home, USERPROFILE=home, CURRENTS_DIR=os.path.join(home, "c"), CURRENTS_URL="http://127.0.0.1:1",
+               PATH=os.pathsep.join([programs] + (["/usr/bin", "/bin"] if os.name != "nt" else [os.environ["PATH"]])))
+
+    renew = "import importlib.util as u, sys; s = u.spec_from_file_location('im', sys.argv[1]); im = u.module_from_spec(s); s.loader.exec_module(im); " \
+        "[print('currents: ' + line) for line in im.renew_tools()]"
+
+    def run(**more):
+        p = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", renew, client], capture_output=True, text=True, timeout=120, env=dict(env, **more))
+        return p.returncode, p.stdout + p.stderr
+
+    def real(text, quote=False):  # the paths of this test in what was written down
+        for word, path in (("PYTHON", sys.executable), ("SHARE/", share + os.sep)):
+            text = text.replace(word, json.dumps(path)[1:-1] if quote else path)
+        return text
+
+    def codex_text(tag):
+        if os.name != "nt" or "codex, Windows" not in earlier[tag]:
+            return real(earlier[tag]["codex"], quote=True)
+        return earlier[tag]["codex, Windows"].replace("C:\\PYTHON.exe", sys.executable).replace("C:\\SHARE\\", share + os.sep)
+
+    def with_i(text):  # what is right afterwards: "-I" in front of our script, apart from it like the next one is, and no other change
+        return re.sub(r"""\[(\s*)(["'][^"'\n]*%s[^"'\n]*\.py["'])(,\s*)""" % re.escape(json.dumps(share)[1:-1] if '"mcpServers"' in text else share),
+                      lambda m: '[%s"-I"%s%s%s' % (m.group(1), m.group(3), m.group(2), m.group(3)), text)
+    settings = {"numStartups": 7, "projects": {"/x": {"mcpServers": {"other": {"command": "x", "args": ["currents.py", "mcp"]}}}}}
+
+    def claude_text(tag, **more):
+        entries = json.loads(real(json.dumps(earlier[tag]["claude"]), quote=True))
+        for e in entries.values():
+            e.update(more)
+        return json.dumps(dict(settings, mcpServers=dict({"b": {"command": "x", "args": ["y"]}}, **entries), z="\u00f6"), indent=2, ensure_ascii=False)
+    kept = ".bak-currents-update"
+
+    def fresh(**files):
+        for f in (toml, first, second):
+            for x in (f, f + kept, f + ".lock"):
+                if os.path.isdir(x):
+                    os.rmdir(x)
+                elif os.path.lexists(x):
+                    os.unlink(x)
+        for f, text in ((toml, files.get("codex")), (first, files.get("claude")), (second, files.get("claude2"))):
+            if text is not None:
+                write(f, text)
+
+    before, behind = 'model = "x" # \u00f6\n[projects."/x"]\ntrust_level = "trusted"\n', '\n[mcp_servers.b]\ncommand = "c"\nargs = ["d"]\n'
+    for tag in earlier:
+        text, mine = before + codex_text(tag) + behind, claude_text(tag)
+        fresh(codex=text, claude=mine, claude2=mine)
+        rc, out = run()
+        want = before + with_i(codex_text(tag)) + behind
+        check("%s, Codex: today's start line in place, nothing else" % tag, rc == 0 and load(toml) == want.encode() != text.encode(),
+              (out, load(toml)))
+        check("  Claude Code: the same, in each config folder", load(first) == load(second) == with_i(mine).encode() != mine.encode(), (out, load(first)))
+        check("  with a copy of each file from before, and it says so", load(toml + kept) == text.encode() and load(first + kept) == mine.encode()
+              == load(second + kept) and out.count(kept) == 3, out)
+        now = [load(f) for f in (toml, first, second)]
+        os.unlink(toml + kept)
+        rc, out = run()
+        check("  once more: no change, no word", (rc, out) == (0, "") and now == [load(f) for f in (toml, first, second)]
+              and not os.path.exists(toml + kept), out)
+    for tag in ("v0.5.2", "v0.5.8"):
+        said = subprocess.run([sys.executable] + json.loads(load(first))["mcpServers"]["currents"]["args"], capture_output=True, timeout=120, env=env,
+                              input=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}\n') \
+            if not fresh(claude=claude_text(tag)) and not run()[0] else None
+        check("the renewed entry of %s starts the mail tools" % tag, said and b'"serverInfo"' in said.stdout, said)
+
+    # What the user added stays: in the table, behind it, in every kind of writing.
+    old = codex_text("v0.5.8")
+    line = [x for x in old.splitlines() if x.startswith("args")][0]
+    for what, text in (
+            ("settings of its own", old + 'enabled = false\nstartup_timeout_sec = 30\n\n[mcp_servers.currents.env]\nA = "b"\n'),
+            ("settings in between", old.replace(line, 'startup_timeout_sec = 30\n' + line + " # mine")),
+            ("tools that are allowed", old + '\n[mcp_servers.currents.tools.send]\napproval_mode = "approve"\n'),
+            ("no line end at its end", old[:-1]), ("Windows line ends", ("a = 1\n" + old).replace("\n", "\r\n")),
+            ("a text of many lines before it", 'a = """\nx\n[b]\n"""\n' + old),
+            ("a name for the tools", old.replace('"mcp"]', '"--as", "alice", "mcp"]'))):
+        fresh(codex=text)
+        rc, out = run()
+        check("Codex, %s: kept" % what, rc == 0 and load(toml) == with_i(text).encode() != text.encode() and "tools" in out, (out, load(toml)))
+    mine = claude_text("v0.5.8", env={"A": "b"}, timeout=30, alwaysLoad=True)
+    for what, text in (("laid out", mine), ("on one line", json.dumps(json.loads(mine), separators=(",", ":"))), ("Windows line ends", mine.replace("\n", "\r\n"))):
+        fresh(claude=text)
+        rc, out = run()
+        now = load(first).decode()
+        check("Claude Code, %s: env and the rest are kept" % what, rc == 0 and now == with_i(text) != text
+              and json.loads(now)["mcpServers"]["currents"] == {"type": "stdio", "command": sys.executable, "args": ["-I", client, "mcp"],
+                                                                "env": {"A": "b"}, "timeout": 30, "alwaysLoad": True}, (out, now))
+
+    # Anything else is somebody's own: it stays, with one line on what to do.
+    stranger = os.path.join(home, "stranger", "currents.py")
+    os.makedirs(os.path.dirname(stranger))
+    shutil.copy(a.currents, stranger)
+    q = lambda p: json.dumps(p, ensure_ascii=False)
+    table = "[mcp_servers.currents]\ncommand = %s\nargs = %s\n"
+    others = {
+        "another option": [sys.executable, ["-u", client, "mcp"]],
+        "another word": [sys.executable, [client, "mcp", "--more"]],
+        "a client elsewhere": [sys.executable, [stranger, "mcp"]],
+        "a client that isn't there": [sys.executable, [os.path.join(share, "gone", "currents.py"), "mcp"]],
+        "one argument alone": [sys.executable, [client]],
+    }
+    for what, (command, args) in others.items():
+        text, js = table % (q(command), q(args)), json.dumps({"mcpServers": {"currents": {"command": command, "args": args}}})
+        fresh(codex=text, claude=js)
+        rc, out = run()
+        check("%s: left alone, with one line for each file" % what, rc == 0 and (load(toml), load(first)) == (text.encode(), js.encode())
+              and len(out.splitlines()) == 2 and out.count('"-I"') == 2 and not os.path.exists(toml + kept) and not os.path.exists(first + kept), out)
+    text = "[mcp_servers.currents]\ncommand = %s\nargs = [\n  %s,\n  \"mcp\",\n]\n" % (q(sys.executable), q(client))
+    fresh(codex=text)
+    rc, out = run()
+    check("args on several lines: left alone, with a line", load(toml) == text.encode() and out.count("\n") == 1 and '"-I"' in out, out)
+    for what, (command, args) in {"the command itself": ["/x/bin/currents", ["mcp"]], "uv, which has options of its own": ["uv", ["run", client, "mcp"]],
+                                  "a shell": ["sh", ["-c", client + " mcp"]], "today's": [sys.executable, ["-I", client, "mcp"]],
+                                  "today's with more": [sys.executable, ["-I", "-u", stranger, "mcp"]]}.items():
+        text, js = table % (q(command), q(args)), json.dumps({"mcpServers": {"currents": {"command": command, "args": args}}})
+        fresh(codex=text, claude=js)
+        check("%s: right as it is, so not a word" % what, run() == (0, "") and (load(toml), load(first)) == (text.encode(), js.encode()))
+    fresh(codex='a = """\n%s"""\n' % (table % (q(sys.executable), q([client, "mcp"]))), claude='{"mcpServers": {"currents": {"url": "http://x"}}}')
+    was = load(toml), load(first)
+    check("a text that only looks like an entry, and a server at an address: untouched", run()[0] == 0 and (load(toml), load(first)) == was)
+    fresh()
+    check("no file: none is made", run() == (0, "") and not any(os.path.exists(f) for f in (toml, first, second)))
+    fresh(codex="[mcp_servers.b]\ncommand = \"currents\"\n", claude="{}")
+    check("no entry of ours: none is made", run() == (0, "") and load(first) == b"{}" and load(toml) == b"[mcp_servers.b]\ncommand = \"currents\"\n")
+    for what, text in (("broken", mine[:-3]), ("with a key twice", mine.replace('"numStartups": 7', '"z": 1'))):
+        fresh(codex=old, claude=text)
+        rc, out = run()
+        check("Claude Code's file is %s: left alone and said so, and Codex's is renewed" % what, rc == 0 and load(first) == text.encode()
+              and "left as it is" in out and load(toml) == with_i(old).encode(), out)
+
+    # The program itself writes its file meanwhile: Claude Code makes the folder .claude.json.lock for as long.
+    fresh(claude=mine)
+    os.mkdir(first + ".lock")
+    p = subprocess.Popen([sys.executable, "-I", "-X", "utf8", "-c", renew, client], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    time.sleep(2)
+    untouched = load(first) == mine.encode() and p.poll() is None
+    changed = json.loads(mine)
+    changed["numStartups"] = 8
+    write(first, json.dumps(changed, indent=2, ensure_ascii=False))
+    os.rmdir(first + ".lock")
+    out = p.communicate(timeout=60)[0]
+    changed["mcpServers"]["currents"]["args"].insert(0, "-I")
+    check("while Claude Code writes, it waits, and what was written stays", untouched and json.loads(load(first)) == changed, (untouched, out, load(first)))
+    check("  its lock is free again", not os.path.exists(first + ".lock"))
+    fresh(claude=mine)
+    os.mkdir(first + ".lock")
+    rc, out = run()
+    check("  and when that doesn't end, nothing changes and it says so", rc == 0 and load(first) == mine.encode() and os.path.isdir(first + ".lock")
+          and "left as it is" in out and "currents setup" in out, out)
+    fresh()
+    spec = importlib.util.spec_from_file_location("installed", client)
+    im = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(im)
+    for what, times, renewed in (("once", 1, True), ("again and again", 99, False)):
+        fresh(codex=old)
+        real_copy, n = im.write_private, [0]
+
+        def copy(*args, **kw):  # somebody writes the file between our look and our change
+            real_copy(*args, **kw)
+            n[0] += 1
+            if n[0] <= times:
+                write(toml, load(toml).decode() + "# %d\n" % n[0])
+        im.write_private = copy
+        try:
+            lines = im.renew_entries(toml, im.codex_entries)
+        except im.Fail as e:
+            lines = [str(e)]
+        finally:
+            im.write_private = real_copy
+        now = load(toml).decode()
+        check("Codex's file changes %s in that moment: nothing of it is lost" % what, now.count("# ") == min(n[0], times) and ('"-I"' in now) == renewed
+              and (renewed or "left as it is" in lines[0]), (lines, now))
+    fresh(claude=mine)
+    write_text = im.write_text
+
+    def written(*args, **kw):  # somebody takes our lock away meanwhile
+        write_text(*args, **kw)
+        os.rmdir(first + ".lock")
+    im.write_text = written
+    try:
+        im.renew_entries(first, im.claude_entries_in)
+        gone = ""
+    except OSError as e:
+        gone = str(e)
+    finally:
+        im.write_text = write_text
+    check("a lock that is gone already at the end is no error", not gone and load(first) == with_i(mine).encode(), gone)
+    fresh(codex=old + '\n[mcp_servers.currents.env]\nPYTHONPATH = "/theirs"\n',
+          claude=json.dumps({"mcpServers": {"currents": {"command": sys.executable, "args": [client, "mcp"], "env": {"PYTHONPATH": "/theirs"}}}}))
+    was = load(toml), load(first)
+    rc, out = run()
+    check("somebody's own variables for Python, which -I would shut out: left alone, with a line for each", (load(toml), load(first)) == was and out.count("\n") == 2, out)
+    if os.name != "nt":
+        target = os.path.join(home, "mine.toml")
+        fresh()
+        write(target, old)
+        os.symlink(target, toml)
+        rc, out = run()
+        check("a link stays one", os.path.islink(toml) and load(target) == with_i(old).encode(), out)
+        os.unlink(toml)
+    if os.name == "nt" or os.getuid():
+        fresh(codex=old)
+        os.chmod(toml, stat.S_IREAD)
+        rc, out = run()
+        check("a read-only file is left alone", rc == 0 and load(toml) == old.encode() and "left as it is" in out and '"-I"' in out, out)
+        os.chmod(toml, stat.S_IREAD | stat.S_IWRITE)
+    if os.name != "nt":
+        fresh(codex=old, claude=mine)
+        os.chmod(toml, 0o600)
+        os.chmod(first, 0o644)
+        run()
+        modes = [stat.S_IMODE(os.stat(f).st_mode) for f in (toml, first, toml + kept, first + kept)]
+        check("the files keep their mode, and the copies are for their owner alone", modes == [0o600, 0o644, 0o600, 0o600], [oct(m) for m in modes])
+    fresh(codex="x = 1\n")
+    write(os.path.join(work, "other.toml"), old)
+    other = os.path.join(home, "codex-2")
+    os.makedirs(other)
+    shutil.copy(os.path.join(work, "other.toml"), os.path.join(other, "config.toml"))
+    rc, out = run(CODEX_HOME=other)
+    check("CODEX_HOME: that folder's file too", load(os.path.join(other, "config.toml")) == with_i(old).encode(), out)
 
 
 if __name__ == "__main__":

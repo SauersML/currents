@@ -36,6 +36,7 @@ def load():
     spec = importlib.util.spec_from_file_location("im", os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"))
     im = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(im)
+    im._isolated[sys.executable] = True  # so that nothing is asked where a test stands in for subprocess
     im.found_proxy, im.system_proxy = im.system_proxy, lambda: None  # what this computer's settings say is nobody's business here
     return im
 
@@ -4628,6 +4629,7 @@ def words_for_cmd():
         with tempfile.TemporaryDirectory() as d:
             im.DIR, im.__dict__["__file__"] = d, os.path.join(os.sep, "Jos\u00e9", "currents.py")
             im.sys = types.SimpleNamespace(executable="/bin/python3")
+            im._isolated["/bin/python3"] = True
             line = lambda windows: im.codex_wake_text({"name": "t.alice"}, [{"id": "aaaa1111"}], {"harness": "antigravity"}, windows=windows)
             assert "Jos\u00e9" in line(False) and line(True).isascii() and ": currents --as t.alice read --batch " in line(True), line(True)
     finally:

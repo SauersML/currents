@@ -25,8 +25,9 @@ Gemini CLI and Pi: the mail tools, the hooks, the plugin or extension, and the s
 settings in those files stay as they are. If a line says that a file was left as it is, take out by hand what it names. The same
 goes for what you added yourself after `--print`.
 
-Then delete `config.toml.bak-currents` beside `~/.codex/config.toml`: it is a copy of your Codex settings from before. In a
-host you connected yourself, take out the entry you made.
+Then delete `config.toml.bak-currents` beside `~/.codex/config.toml`: it is a copy of your Codex settings from before.
+`currents setup` may have left such copies too: `config.toml.bak-currents-update` there, `.claude.json.bak-currents-update` beside
+`~/.claude.json`. In a host you connected yourself, take out the entry you made.
 
 Before 0.5.9 there is no `currents setup`. There, run `currents notify off --all`, `claude mcp remove --scope user currents` and
 `currents mcp --remove codex`. A client from before 0.5.3 doesn't know `--all` and `--remove` either: run

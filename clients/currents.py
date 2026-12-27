@@ -9874,6 +9874,277 @@ def claude_tools_out(claude, folder):
     return had
 
 
+RENEWED = ".bak-currents-update"  # beside a file whose entry for the mail tools got today's start line: the file from before
+
+
+def mail_tools_entry(command, args, more=""):
+    # Whose an entry for the mail tools is: "old", just what an earlier client or join.sh wrote for the client installed here
+    # (with a name for them or without); "right", it starts them as today's does, or by the command; "other", somebody
+    # wrote it, or it is for another client. MORE: what else is in the entry, as text; variables for Python in it may be needed.
+    if not isinstance(command, str):
+        return "right"  # a server at an address
+    if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+        return "other"
+    program = re.sub(r"\.(exe|cmd|bat)$", "", re.split(r"[\\/]", command)[-1].lower())
+    if program in ("currents", "islandmail"):
+        return "right"
+    if not re.fullmatch(r"python[0-9.]*w?", program) or not args:
+        return "right"  # what somebody else's program starts is theirs to know
+    if re.fullmatch(r"-[a-zA-Z]*I[a-zA-Z]*", args[0]):
+        return "right"
+    script, rest = args[0], args[1:]
+    if rest[:1] == ["--as"] and len(rest) > 1:
+        rest = rest[2:]
+    try:
+        if re.search("PYTHON[A-Z]", more) or not os.path.isabs(command) or not os.path.isabs(script) \
+                or not os.path.samefile(os.path.dirname(script), os.path.dirname(os.path.abspath(__file__))):
+            return "other"
+        name = os.path.basename(script)
+        if name in ("currents.py", "islandmail.py"):
+            whose = "old" if rest == ["mcp"] and os.path.isfile(script) else "other"
+        else:  # join.sh's own file up to 0.5.2: since then the installer has it start the client
+            whose = "old" if name in ("currents_mcp.py", "islandmail_mcp.py") and len(args) == 3 and not rest \
+                and 'sys.argv[1:] + ["mcp"]' in (read_raw(script) or "") else "other"
+        return "right" if whose == "old" and not isolation(command) else whose
+    except (OSError, ValueError):
+        return "other"
+
+
+def codex_entries(text):
+    # The entries for the mail tools in a config.toml: [(name, whose, the place for "-I", what comes after it)].
+    out, one = [], r"""(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*')"""
+
+    def words(s):
+        return [x[1:-1] if x[0] == "'" else json.loads(x) for x in re.findall(one, s)]
+    for m in re.finditer(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)\][ \t]*(?:#.*)?\r?$", text):
+        if any(text.count(q, 0, m.start()) % 2 for q in ('"""', "'''")):
+            continue  # inside a text of many lines
+        end = re.compile(r"(?m)^[ \t]*\[").search(text, m.end())
+        end = end.start() if end else len(text)
+        keys = re.compile(r"(?m)^[ \t]*(command|args|url)[ \t]*=[ \t]*").finditer(text, m.end(), end)
+        at = {k.group(1): k.end() for k in keys}
+        env = re.compile(r"(?m)^[ \t]*\[(?!mcp_servers\.%s\.)" % m.group(1)).search(text, m.end())
+        more = text[m.end():env.start() if env else len(text)]
+        command = re.compile("(%s)[ \t]*(?:#.*)?\r?$" % one, re.M).match(text, at.get("command", end), end)
+        args = re.compile(r"\[[ \t]*(%s)([ \t]*,[ \t]*)%s(?:[ \t]*,[ \t]*%s)*[ \t]*,?[ \t]*\][ \t]*(?:#.*)?\r?$" % ((one,) * 3), re.M).match(
+            text, at.get("args", end), end)
+        whose, first = "right" if "url" in at else "other", None
+        if command:
+            value = text[args.start():].split("\n")[0] if args else text[at.get("args", end):end].partition("]")[0]
+            try:
+                # Without the remark behind it: only the words up to the bracket that ends the list.
+                listed = re.match(r"\[(?:[ \t\r\n,]|%s)*\]?" % one, value)
+                whose = mail_tools_entry(words(command.group(1))[0], words(listed.group()) if listed else [], more)
+            except ValueError:
+                whose = "other"
+            if whose == "old" and not args:
+                whose = "other"  # on several lines: not as we wrote it
+            first = args
+        out.append((m.group(1), whose, first.start(1) if first else 0, first.group(2) if first else ""))
+    return out
+
+
+def claude_entries_in(text):
+    # The same for Claude Code's .claude.json: the servers for every folder, which is where join puts ours.
+    out = []
+    servers = dict((k, n) for k, _, n in json_tree(text)[3]).get("mcpServers") if not is_blank(text) else None
+    for name, _, node in servers[3] if servers else ():
+        if name in ("currents", "islandmail") and isinstance(node[2], dict):
+            listed = dict((k, n) for k, _, n in node[3]).get("args")
+            whose = mail_tools_entry(node[2].get("command"), node[2].get("args", []), json.dumps(node[2].get("env")))
+            parts = [n for _, _, n in listed[3]] if whose == "old" else []
+            out.append((name, whose, parts[0][0] if parts else 0, text[parts[0][1]:parts[1][0]] if parts else ""))
+    return out
+
+
+def renew_entries(path, find):
+    # Our earlier entries in PATH, a file of Codex or Claude Code, get "-I", in place: no other byte changes, so what the user
+    # added stays. Returns the lines to say. Fail, and no change, when it can't be done for sure.
+    line = 'By hand: put "-I" first in its args, in front of the path of the client'
+    lock, held = path + ".lock", False
+    try:
+        for _ in range(5):
+            text = read_raw(path)
+            entries = find(text) if text and re.search("currents|islandmail", text) else []
+            old = [e for e in entries if e[1] == "old"]
+            said = ["the entry %s in %s isn't as join wrote it, so it was left as it is. %s" % (e[0], shown_path(path), line)
+                    for e in entries if e[1] == "other"]
+            if not old:
+                return said
+            if not os.access(path, os.W_OK):
+                raise PermissionError("it is not writable")
+            if find is claude_entries_in and not held:  # Claude Code makes this folder while it writes the file, and waits for it
+                deadline = time.time() + 10
+                while not held:
+                    try:
+                        os.mkdir(lock)
+                        held = True
+                    except FileExistsError:
+                        if time.time() > deadline:
+                            raise ValueError("Claude Code is writing it (%s is there). Later, run: currents setup" % lock) from None
+                        time.sleep(0.1)
+                continue  # look again, now that nobody writes
+            new = text
+            for _, _, at, gap in sorted(old, key=lambda e: -e[2]):
+                new = new[:at] + '"-I"' + gap + new[at:]
+            if [e[1] for e in find(new)] != ["right" if e[1] == "old" else e[1] for e in entries]:
+                raise ValueError("our entry can't be changed without touching the rest")
+            if find is codex_entries:
+                was, now = toml_value(text), toml_value(new)
+                for e in old if was is not None else ():
+                    if now["mcp_servers"][e[0]]["args"].pop(0) != "-I":
+                        raise ValueError("our entry can't be changed without touching the rest")
+                if repr(was) != repr(now):
+                    raise ValueError("our entry can't be changed without touching the rest")
+            write_private(path + RENEWED, text)  # it may hold somebody's tokens
+            if read_raw(path) == text:
+                write_text(path, new, newline="")
+                return ["the mail tools in %s have their new start line (python -I); sessions opened from now on use it. The file "
+                        "from before is %s" % (shown_path(path), shown_path(path + RENEWED))] + said
+        raise ValueError("it keeps changing. Later, run: currents setup")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Fail("%s was left as it is: %s. %s" % (path, _one_line(str(e)), line)) from None
+    finally:
+        if held:
+            try:
+                os.rmdir(lock)
+            except OSError:
+                pass  # somebody took it away meanwhile
+
+
+def renew_tools():
+    # `currents setup`, for the mail tools that Codex and Claude Code have already, in every config folder. Returns the lines to say.
+    home, lines, seen = os.path.expanduser("~"), [], set()
+    files = [(f, codex_entries) for f in (codex_config(), os.path.join(home, ".codex", "config.toml"))]
+    files += [(f, claude_entries_in) for f in [os.path.join(home, ".claude.json")] + [os.path.join(d, ".claude.json") for d in claude_dirs()]]
+    for path, find in files:
+        real = os.path.realpath(path)
+        if real not in seen and os.path.isfile(path):
+            seen.add(real)
+            try:
+                lines += renew_entries(path, find)
+            except Fail as e:
+                lines.append(str(e))
+    return lines
+
+
+def older_lines(line):
+    # LINE, a hook's command as this version writes it, and as earlier ones did for the same client, name, node and folder.
+    start = next(q for q in ('-c "%s" ' % START, "-c '%s' " % START.replace("'", "''")) if q in line)
+    before, _, after = line.partition(start)
+    before = before[:-3] if before.endswith(" -I ") else before
+    return {before + i + c + after for i in ("", "-I ") for c in ("", start)}
+
+
+def renew_hooks(program, name):
+    # NAME's hooks in the settings of Antigravity or Gemini CLI get this version's line, each where it is: no other byte changes, and
+    # none is added. One that somebody changed stays. Returns the lines to say.
+    path = gemini_settings() if program == "gemini" else antigravity_hooks_path()
+    if program == "antigravity" and separate_ours(program, path):
+        path = separate_paths(program, path)[1]
+    line = (gemini_hook_command if program == "gemini" else antigravity_hook_command)(name)
+    known, theirs = older_lines(line), []
+
+    def swapped(v):
+        return {k: line if k == "command" and x in list(known) else swapped(x) for k, x in v.items()} if isinstance(v, dict) else \
+            [swapped(x) for x in v] if isinstance(v, list) else v
+
+    def commands(node):
+        for key, _, child in node[3]:
+            if key == "command" and isinstance(child[2], str):
+                yield child
+            else:
+                yield from commands(child)
+
+    def change(state):
+        text = read_raw(path) or ""
+        new, old, ours = text, [] if is_blank(text) else list(commands(json_tree(text))), gemini_hook_of if program == "gemini" else None
+        for start, end, command, _ in reversed(old):
+            if command in known and command != line:
+                new = new[:start] + json.dumps(line, ensure_ascii=False) + new[end:]
+            elif command not in known and isolation() and not re.search(r" -[a-zA-Z]*I[a-zA-Z]* ", command) \
+                    and (ours(command) == name if ours else re.search(r" --as %s notify hook --harness antigravity$" % re.escape(name), command)):
+                theirs.append(command)
+        if new == text:
+            return
+        if json_value(new) != swapped(json_value(text)):
+            raise ValueError("our lines can't be changed without touching the rest")
+        note = state.get("written", {}).get(os.path.realpath(path))
+        if note:  # what was put in, for taking it out again
+            for x in known:
+                note["pieces"] = [p.replace(json.dumps(x, ensure_ascii=False), json.dumps(line, ensure_ascii=False)) for p in note.get("pieces") or []]
+            note["put"] = swapped(note.get("put") or {})
+        write_text(path, new, newline="")
+    try:
+        change_notify_state(change)
+    except (OSError, ValueError) as e:
+        raise Fail("%s was left as it is: %s" % (path, e)) from None
+    return ["the hooks for %s in %s aren't as Currents writes them, so they stay, without python -I. To have them written anew: currents --as %s notify "
+            "install %s" % (name, shown_path(path), name, program)] if theirs else []
+
+
+def tools_as_ours(path, name):
+    # Whether the mail tools in the JSON file at PATH may be written anew for NAME: none there, or just what some version of ours wrote.
+    servers = read_settings(path, need_hooks=False).get("mcpServers")
+    entry = servers.get("currents", servers.get("islandmail")) if isinstance(servers, dict) else None
+    if entry is None:
+        return True
+    env = entry.get("env", {}) if isinstance(entry, dict) else None
+    if not isinstance(env, dict) or not set(entry) <= {"command", "args", "env"} or not set(env) <= {"CURRENTS_URL", "CURRENTS_DIR"} \
+            or env.get("CURRENTS_DIR") != (DIR if env_var("DIR") else None) or not isinstance(entry.get("args"), list):
+        return False
+    args = entry["args"][int(entry["args"][:1] == ["-I"]):]
+    return args[1:] in (["--as", name, "mcp"], ["--as", name, "mcp", "--for", "gemini"])
+
+
+PI_EXTENSIONS = (  # of 0.5.0 to 0.5.5, 0.5.6 to 0.5.8, and 0.5.9
+    "3947039bdbdbcc89bcd6589cfb2c1eaef4a52a1fb475232d3c1452b6b06a6428", "2c930344cd117529111b81963c4a5ecb0581463f1c8f8a8508ec36b9e0330f3a", "f2311f5da8be0aace47694761e8d3c5d9ae207492ff6948768b4028cc5ffa909")
+
+
+def renew_pi(name):
+    # NAME's entry for Pi's sessions starts Python as this version does, with the extension that can. One that somebody changed stays.
+    ext, path, _ = pi_paths()
+    s, code = pi_config(path), pi_extension()
+    mine = [i for i in s.get("identities", []) if isinstance(i, dict) and i.get("name") == name and i.get("python") == sys.executable
+            and i.get("client") == os.path.abspath(__file__) and i.get("dir") == os.path.abspath(DIR)]
+    start = [*isolation(), "-c", START]
+    if not mine or not os.path.exists(ext):
+        return []
+    with open(ext, encoding="utf-8") as f:
+        there = f.read()
+    if there != code and hashlib.sha256(there.encode()).hexdigest() not in PI_EXTENSIONS:
+        return ["%s was changed since currents wrote it, so it stays, and may start Python without -I. To have it written anew: currents --as %s notify "
+                "install pi" % (ext, name)]
+    old = [i for i in mine if i.get("start") in (None, ["-c", START], ["-I", "-c", START]) and i.get("start") != start]
+    for i in old:
+        i["start"] = start
+    if old:
+        write_text(path, json.dumps(s, indent=2, ensure_ascii=False) + "\n")
+    if there != code:
+        write_text(ext, code)
+    return []
+
+
+def renew_opencode():
+    # The same for OpenCode's plugin, for the name it has.
+    plugin, config, _ = opencode_paths()
+    was = read_settings(config, need_hooks=False)
+    want = opencode_options(was.get("name"))
+    if was.get("name") not in identities_here() or notify_is_off(was["name"]) or any(was.get(k) != want[k] for k in ("python", "client", "dir")):
+        return []
+    with open(plugin, "rb") as f, open(os.path.join(opencode_plugin(), "index.js"), encoding="utf-8", newline="") as g:
+        there, code = f.read(), g.read()
+    if hashlib.sha256(there).hexdigest() != was.get("sha256"):
+        return ["%s was changed since currents wrote it, so it stays, and may start Python without -I. To have it written anew (yours is kept beside "
+                "it): currents --as %s notify install opencode" % (plugin, was["name"])]
+    new = dict(was, start=want["start"], sha256=hashlib.sha256(code.encode()).hexdigest())
+    if new != was:  # the config first, as OpenCode loads the plugin when it changes
+        write_text(config, json.dumps(new, indent=2) + "\n")
+    if there != code.encode():
+        write_text(plugin, code, newline="")
+    return []
+
+
 def set_up_tools():
     # The mail tools for Claude Code and Codex, where they are here: from join.sh (`mcp --add`), and on Windows from join
     # and start. The entries name no agent: each session has a name of its own (docs/names.md). Returns whether one is here.
@@ -11630,7 +11901,10 @@ def set_up_programs(name, waking=True):
             return None
         if not waking or (opencode_ours() is None and notify_is_off(name)):
             return "left alone, since its waking is turned off (currents notify on opencode)"
-        # Ours stays as it is, for the name it has; somebody's own file under that name is refused.
+        # Ours stays, for the name it has; somebody's own file under that name is refused.
+        if opencode_ours():
+            for line in attempt("opencode", renew_opencode) or []:
+                tell(line)
         if not opencode_ours() and attempt("opencode", install_opencode, identity(name)):
             tell("OpenCode has the plugin %s: new mail wakes its sessions, and they get the mail tools. Opt out: currents --as %s "
                  "notify off" % (opencode_paths()[0], name))
@@ -11657,7 +11931,14 @@ def set_up_programs(name, waking=True):
                 return ""
             off = not waking or notify_is_off(mine)
             if have or off:
-                if tools and (have or find_program("agy" if program == "antigravity" else program)):
+                for n in have:
+                    if n in identities_here() and not notify_is_off(n):
+                        for line in attempt(program, *((renew_pi, n) if program == "pi" else (renew_hooks, program, n))) or []:
+                            tell(line)
+                if tools and attempt(program, tools_as_ours, gemini_settings() if program == "gemini" else antigravity_tools_path(), mine) is False:
+                    tell("the mail tools in %s have something of somebody's own, so they stay as they are" % shown_path(
+                        gemini_settings() if program == "gemini" else antigravity_tools_path()))
+                elif tools and (have or find_program("agy" if program == "antigravity" else program)):
                     attempt(program, tools, mine)
                 return "as %s; %s" % (mine, "its waking is turned off (currents --as %s notify on %s)" % (mine, program) if off else said)
             if attempt(program, lambda: install(identity(mine))):
@@ -11683,6 +11964,9 @@ def set_up_programs(name, waking=True):
         except Exception as e:  # noqa: BLE001 - one program's trouble doesn't keep the others from being set up
             said[program] = ""
             fails.setdefault(program, []).append("%s: %s" % (type(e).__name__, e))
+    say_isolation()
+    for line in renew_tools():
+        tell(line)
     threads = [threading.Thread(target=run, args=j) for j in jobs.items()]
     for t in threads:
         t.start()

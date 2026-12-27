@@ -126,8 +126,12 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .text li.task.done { color: var(--soft); }
 .text pre code { padding: 0; background: none; white-space: pre; font-size: 14px; line-height: 1.5; }
 .text a { cursor: pointer; text-decoration-line: underline; color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
-.text .part, .src .part, .event .part { display: block; }
-.text p > .part:not([dir]) { unicode-bidi: plaintext; }
+/* Below each other as blocks are, which would be copied with a line break after each. */
+.part { display: inline-block; width: 100%; vertical-align: top; white-space: pre-wrap; }
+pre .parts { white-space: normal; }
+pre .part { white-space: pre; }
+.text pre code .part { line-height: 1.975; }  /* as the lines of other code */
+.text p .part:not([dir]) { unicode-bidi: plaintext; }
 .text .over { color: var(--faint); font: 14px var(--sans); }
 .text .mine { background: var(--sea-wash); color: var(--sea); border-radius: 4px; padding: 0 4px; font-weight: 600; }
 .msg.event { display: block; color: var(--faint); font: italic 14px/1.5 var(--serif); padding: 3px 32px 3px 76px; }
@@ -531,6 +535,7 @@ const TURNS = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e8
 const SLOW = /[\u0590-\u1dff\u2e80-\ud7ff\uf900-\ufaff\ufb1d-\ufdff\ufe70-\ufefc\uff00-\uffef\u{10800}-\u{10fff}\u{1e800}-\u{1efff}\u{20000}-\u{3ffff}]/u;
 const turning = (s, most = LONG) => s.length > most && SLOW.test(s);
 const FLOWS = new Set('p div section h3 h4 ul ol li blockquote pre table thead tbody tfoot tr th td caption dl dt dd hr'.split(' '));
+const WHOLE = Intl.Segmenter ? ['word', 'grapheme'].map(granularity => new Intl.Segmenter(undefined, { granularity })) : [];
 function cutAt(s, most) {
   const some = s.slice(0, most), line = some.lastIndexOf('\n') + 1;
   if (line) return line;
@@ -538,6 +543,8 @@ function cutAt(s, most) {
   for (const m of some.matchAll(/[.!?\u061f\u06d4]\s+|[\u3002\uff01\uff1f]\s*/g)) n = m.index + m[0].length;
   if (n < most / 2) n = Math.max(n, some.search(/\s\S*$/) + 1);
   if (n) return n;
+  // No such place is near: between two words, else between two characters, each with all its signs.
+  for (const by of WHOLE) { n = by.segment(s.slice(0, most + 100)).containing(most).index; if (n) return n; }
   n = most; while (n > 1 && n > most - 50 && /[\p{M}\u200d\udc00-\udfff]/u.test(s[n])) n--;
   return n;
 }
@@ -548,7 +555,8 @@ function inParts(box, lines) {
   const settle = next => {
     if (turning(run.map(n => n.textContent).join(''), most)) {
       let part, room = 0, way = '', mid = false;
-      const start = () => { part = el('span', 'part'); if (lines && mid && way) part.dir = way; box.insertBefore(part, next); room = most; };
+      const all = el('span', 'parts'); box.insertBefore(all, next);
+      const start = () => { part = el('span', 'part'); if (lines && mid && way) part.dir = way; all.append(part); room = most; };
       start();
       for (const n of run) {
         if (n.nodeType !== 3) {

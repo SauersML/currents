@@ -783,6 +783,23 @@ def not_held_up(d):
     check("long Hebrew is laid out in parts, each in its line's direction, and copied whole", got[:3] == [True, True, True] and re.fullmatch("(rtl ?)+(ltr ?)+", got[3]) and got[4] == 1 and got[5] <= 4000, got)
     got = d.js("(() => { const s = '\\u6f22\\u5b57\\u306e\\u6587\\u7ae0\\u3067\\u3059\\u3002'.repeat(2000), x = asLetter(s), p = [...x.querySelectorAll('.part')]; return [p.length, x.textContent === s, p.every(e => e.textContent.endsWith('\\u3002'))]; })()")
     check("long Japanese is laid out in parts, each to the end of a sentence, and whole", got == [4, True, True], got)
+    # The whole length of a file, 500 marks in one another round it.
+    file = "'<b><i>'.repeat(250) + '%s '.repeat(%d)"
+    some = best(file % ("\\u6f22", 25000), "htmlView")
+    all_, plain_ = (best(file % (c, 245000), "htmlView") if some < 20 * ordinary + 500 else None for c in ("\\u6f22", "a"))
+    check("an HTML file of 490,000 characters in 500 marks does not hold the page up", all_ is not None and all_ < 20 * plain_ + 1500, "%s ms, in English %s ms, a tenth of it %d ms" % (all_ and round(all_), plain_ and round(plain_), some))
+    # Where no sentence, blank or line ends, a cut is still between two whole characters, and nothing is copied that was not there.
+    got = d.js("(() => { const signs = new Intl.Segmenter(undefined, { granularity: 'grapheme' }), out = []; "
+               "for (const [what, one] of Object.entries({ thai: '\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27', hindi: '\\u0915\\u094d\\u0937\\u093f\\u0928\\u0940', tamil: '\\u0ba8\\u0bbf\\u0b95\\u0bcd', family: '\\u05d0\\u{1f469}\\u200d\\u{1f33e}', "
+               "flags: '\\u05d0\\u{1f1ef}\\u{1f1f5}\\u{1f1ef}\\u{1f1f5}', skin: '\\u05d0\\u{1f44d}\\u{1f3fd}', rare: '\\u{20000}\\u{20001}', accents: '\\u05d0e\\u0301\\u0323' })) "
+               "for (const before of ['', 'x', 'xy', 'xyz']) { const s = before + one.repeat(9000 / one.length), x = asLetter(s), p = [...x.querySelectorAll('.part')], ends = new Set([...signs.segment(s)].map(c => c.index)); let at = 0; "
+               "const whole = p.every(e => { const ok = !at || ends.has(at); at += e.textContent.length; return ok; }); if (p.length < 3 || at !== s.length || x.textContent !== s || !whole) out.push(what + ' after ' + before.length); } return out; })()")
+    check("a cut leaves each character whole, with its signs", got == [], got)
+    got = d.js("(() => { const he = '\\u05d0\\u05d1\\u05d2 one two. ', copy = x => { const r = getSelection(); r.selectAllChildren(x); const s = r.toString(); r.removeAllRanges(); return s; }, "
+               "ways = { paragraph: s => asLetter(s), code: s => asLetter('```\\n' + s + '\\n```'), item: s => asLetter('- ' + s), cell: s => asTable('a\\n' + s), html: s => htmlView('<p>' + s), source: s => sourceView(s) }, out = []; "
+               "for (const k in ways) for (const [n, s] of ['x' + he.repeat(900) + 'end', '\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27'.repeat(1500)].entries()) { const x = lay(s, ways[k])[1], p = [...x.querySelectorAll('.part')].map(e => e.getBoundingClientRect()); "
+               "if (p.length < 3 || !copy(x).replace(/\\n$/, '').endsWith(s)) out.push([k, n, 'copied']); if (p.some((b, i) => i && b.top < p[i - 1].bottom - 1)) out.push([k, n, 'beside each other']); x.remove(); } return out; })()")
+    check("copied, a text laid out in parts is the letter's own, and no part stands on another", got == [], got)
     got = d.js("(() => { const s = '\\u05d0a '.repeat(3000), x = htmlView('<table><tr>' + '<td>b</td>'.repeat(99) + '<td>' + s + '</td><td>' + s + '</td></tr></table>'), c = x.querySelectorAll('td'), p = [...c[99].querySelectorAll('.part')]; "
                "return [c.length, c[99].textContent.trim() === (s + ' | ' + s).trim(), Math.max(...p.map(e => e.textContent.length)), x.querySelectorAll('.part .part').length, p.map(e => e.textContent).join('') === c[99].textContent]; })()")
     check("cells over a row's width are laid out in parts, once, and nothing is lost", got == [100, True, got[2], 0, True] and got[2] <= 2000, got)

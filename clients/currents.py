@@ -4861,15 +4861,18 @@ def start_moved(m, exe, back=False):
         return spawn_node(program, config, dict(kept.get("env", {}), **os.environ))
     if not by_service:
         proc = start()
-    began, seen, told = time.monotonic(), time.monotonic(), False
+    began, seen, told, all_ = time.monotonic(), time.monotonic(), False, set()
     while not node_up(5):
         now = time.monotonic()
-        if proc.poll() is None if proc else node_processes(config):
+        there = set() if proc else set(node_processes(config))
+        all_ |= there
+        # A service starts one that ends again and again: after the third that isn't a slow start any more.
+        if proc.poll() is None if proc else there and (len(all_ - there) < 3 or now - began < 25):
             seen = now
         elif proc and now - began < 15:  # the one before still closes its files or its port
             time.sleep(2)
             proc = start()
-        elif now - seen > (0 if proc else 25):
+        elif now - seen > (0 if proc or len(all_ - there) >= 3 else 25):
             with open(os.path.join(os.path.dirname(config), "node.log"), encoding="utf-8", errors="replace") as f:
                 raise Fail("the node stopped at start: %s" % " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400])
         if now - began > 60 and not told:

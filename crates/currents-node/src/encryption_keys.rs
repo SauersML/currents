@@ -23,6 +23,8 @@ impl EncryptionKeys {
         let dir = data_dir.join("encryption-keys");
         crate::private_fs::create_dir(&dir)?;
         crate::private_fs::check_dir(&dir).context("encryption key directory must be private")?;
+        // A copy of a seed in a backup would outlast the seed.
+        crate::store::keep_out_of_backups(&dir, "The keys here are deleted after 14 days, so that old mail can't be opened with them. A backup would keep them.")?;
         Ok(Self { dir })
     }
 
@@ -87,6 +89,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("currents-rotation-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
         let identity = Seed::generate();
         let keys = EncryptionKeys::new(&dir)?;
+        assert!(keys.dir.join("CACHEDIR.TAG").is_file(), "left out of backups");
         let first = keys.rotate(&identity, "net", 0)?;
         assert_eq!(EncryptionKeys::new(&dir)?.rotate(&identity, "net", ROTATION_MS - 1)?, first);
         let second = keys.rotate(&identity, "net", ROTATION_MS)?;

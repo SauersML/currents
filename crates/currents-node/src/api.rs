@@ -690,7 +690,8 @@ async fn questions(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
         _ => return Err(ApiError::new(400, "from=me or to=me")),
     };
     let since = p.get("since").cloned();
-    Ok(json_resp(blocking(&s.node, move |n| n.questions_json(&who, side, since.as_deref())).await?, 200))
+    // It looks at many letters: as a search, it leaves connections to the others.
+    Ok(json_resp(blocking(&s.node, move |n| in_lane(Lane::Background, || n.questions_json(&who, side, since.as_deref()))).await?, 200))
 }
 
 /// POST /api/reactions {id, text}: the caller's reaction to a letter it can read (`Node::react`). Without `text`, or with

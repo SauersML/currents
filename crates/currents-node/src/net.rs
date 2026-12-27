@@ -2622,17 +2622,17 @@ fn relay_mode(entries: &[String]) -> Result<RelayMode> {
 }
 
 /// How long a seed past retention stays once the node is in touch, so that what waited at other nodes too comes first.
-const RETIRE_WAIT: Duration = Duration::from_secs(3600);
+pub(crate) const RETIRE_WAIT: Duration = Duration::from_secs(3600);
 
 /// Since when, on a clock that nobody sets, the seeds of these intervals were found past retention with the node in touch.
 #[derive(Default)]
-struct Retiring(std::collections::HashMap<i64, std::time::Instant>);
+pub(crate) struct Retiring(std::collections::HashMap<i64, std::time::Instant>);
 
 impl Retiring {
     /// Deletes the seeds past retention, RETIRE_WAIT after the node was `in_touch`: a letter sealed to one may still wait
     /// at another node, and this node's clock alone doesn't say that the time is over. Before that the node keeps, under
     /// its store key, the content key of every stored envelope they open (an error keeps them for the next try).
-    fn look(&mut self, node: &Node, keys: &crate::encryption_keys::EncryptionKeys, now: i64, at: std::time::Instant) -> Result<()> {
+    pub(crate) fn look(&mut self, node: &Node, keys: &crate::encryption_keys::EncryptionKeys, now: i64, at: std::time::Instant) -> Result<()> {
         let past: Vec<i64> = node.epoch_keys.read().unwrap().iter().map(|(e, _)| *e).filter(|e| crate::encryption_keys::EncryptionKeys::past(*e, now)).collect();
         if past.is_empty() || !node.in_touch(now)? { return Ok(()) }
         self.0.retain(|e, _| past.contains(e));
@@ -2646,16 +2646,19 @@ impl Retiring {
         }
         keys.delete(&over.iter().map(|(e, _)| *e).collect::<Vec<_>>())?;
         *node.epoch_keys.write().unwrap() = keys.retained()?;
+        node.forget_ended_keys();
         Ok(())
     }
 }
 
 /// Moves to the current epoch's encryption keys.
-fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
+pub(crate) fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
     let (classical, hybrid) = keys.rotate(&node.seed, network, now)?;
+    // Before the new key is taken as done (`chores`): an error here is tried again soon, not in six hours.
+    *node.epoch_keys.write().unwrap() = keys.retained()?;
+    node.forget_ended_keys();
     *node.encryption_key.write().unwrap() = Some(classical);
     *node.hybrid_key.write().unwrap() = Some(hybrid);
-    *node.epoch_keys.write().unwrap() = keys.retained()?;
     Ok(())
 }
 
@@ -2746,6 +2749,8 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
         let mut retiring = Retiring::default();
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
+            // Also on a node that gets no mail, and for what a letter opened just then put back.
+            block_in_place(|| rotating.forget_ended_keys());
             let now = currents_core::now_millis();
             if let Err(e) = block_in_place(|| retiring.look(&rotating, &keys, now, std::time::Instant::now())) {
                 tracing::error!("deleting old encryption keys: {e:#}");

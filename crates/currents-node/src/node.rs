@@ -911,16 +911,20 @@ impl Node {
         seeds.extend(self.held().into_iter().map(|(_, s)| (s, false)));
         seeds.extend(self.retired_seeds().into_iter().map(|s| (s, false)));
         let mut cache = self.openers.lock().unwrap();
-        let out: Vec<OpeningKey> = seeds.iter().map(|(s, epoch_role)| {
+        seeds.iter().map(|(s, epoch_role)| {
             cache.entry((s.public(), *epoch_role))
                 .or_insert_with(|| if *epoch_role { OpeningKey::epoch(s) } else { OpeningKey::identity(s) }).clone()
-        }).collect();
-        // Retired epoch keys and dropped agents leave the cache once it grows past what is in use.
-        if cache.len() > 2 * out.len() + 16 {
-            let live: HashSet<(PublicKey, bool)> = seeds.iter().map(|(s, e)| (s.public(), *e)).collect();
-            cache.retain(|k, _| live.contains(k));
-        }
-        out
+        }).collect()
+    }
+
+    /// Wipes from memory the opening keys whose seeds this node no longer has: those of ended intervals, of agents that are
+    /// gone, and replaced identity keys past their time, whose files go here too (`retired_seeds`).
+    pub(crate) fn forget_ended_keys(&self) {
+        let mut live: HashSet<(PublicKey, bool)> = self.epoch_keys.read().unwrap().iter().map(|(_, s)| (s.public(), true)).collect();
+        live.insert((self.seed.public(), false));
+        live.extend(self.held().iter().map(|(_, s)| (s.public(), false)));
+        live.extend(self.retired_seeds().iter().map(|s| (s.public(), false)));
+        self.openers.lock().unwrap().retain(|k, _| live.contains(k));
     }
 
     /// Keeps the ML-KEM key record of an identity, with its signature in the one exact form. One that is here stays, unless
@@ -7171,6 +7175,36 @@ pub(crate) mod tests {
             let p = mac.awaiting_kem(|n| n.send(&eve, &json!({ "to": "dana", "text": "hello" }))).unwrap();
             assert_eq!(p.row.readers.as_deref(), Some(",dana,h.eve,"));
         });
+    }
+
+    /// Whoever reads the memory of a node finds no key that its files no longer have, though no mail comes in.
+    #[test]
+    fn an_ended_key_does_not_stay_in_memory() {
+        let (_mac, mut pod, _ops, _bob) = sealed_net();
+        let dir = std::env::temp_dir().join(format!("currents-ended-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        pod.opts.data_dir = Some(dir.clone());
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+        crate::net::rotate(&pod, &keys, &network, now).unwrap();
+        let ended = pod.epoch_keys.read().unwrap()[0].1.public();
+        // A replaced identity key, a moment before its time is over.
+        let replaced = Seed::generate();
+        let folder = dir.join(crate::kel::RETIRED_DIR);
+        crate::private_fs::create_dir(&folder).unwrap();
+        let file = folder.join("replaced.json");
+        let until = |t: i64| crate::private_fs::write(&file, json!({ "name": "dana", "seed": replaced.to_hex(), "until": t }).to_string().as_bytes()).unwrap();
+        until(now + 3_600_000);
+        let opened = pod.opening_keys(now);
+        assert!(opened.iter().any(|k| k.seed.public() == ended) && opened.iter().any(|k| k.seed.public() == replaced.public()));
+        drop(opened);
+        let kept = |k: PublicKey| pod.openers.lock().unwrap().keys().any(|(p, _)| *p == k);
+        assert!(kept(ended) && kept(replaced.public()));
+        std::fs::remove_file(&file).unwrap();
+        until(now - 1);
+        crate::net::rotate(&pod, &keys, &network, now + 15 * 86_400_000).unwrap();
+        assert!(!kept(ended), "the key of an ended interval");
+        assert!(!kept(replaced.public()) && !file.exists(), "a replaced identity key past its time");
+        assert!(kept(pod.seed.public()), "the node's own stays");
     }
 
     /// Forward secrecy: mail sealed to a node's epoch keys still reads there after the epoch seed is deleted (its

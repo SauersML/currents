@@ -3260,9 +3260,27 @@ pub fn key_dir(store: &Path) -> std::path::PathBuf {
     store.with_extension("nobackup")
 }
 
-const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
-    # This folder holds the currents store key. Backup tools skip it on purpose: a backup of the data folder\n\
-    # without this key cannot be read. Keep a copy of store.key apart from backups if you need to restore them.\n";
+const STORE_KEY_TAG: &str = "This folder holds the currents store key. Backup tools skip it on purpose: a backup of the data folder\n\
+    # without this key cannot be read. Keep a copy of store.key apart from backups if you need to restore them.";
+
+/// Marks the folder DIR once, saying WHY, so that backup tools and Time Machine leave it out.
+pub(crate) fn keep_out_of_backups(dir: &Path, why: &str) -> Result<()> {
+    let tag = dir.join("CACHEDIR.TAG");
+    if tag.exists() { return Ok(()); }
+    std::fs::write(&tag, format!("Signature: 8a477f597d28d172789f06886806bc55\n# {why}\n"))?;
+    // Time Machine's own exclusion as well. tmutil takes ~10 s, so it runs beside the node, never in its way.
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            if let Err(e) = std::process::Command::new("tmutil").arg("addexclusion").arg(&dir)
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
+                tracing::debug!("tmutil addexclusion {}: {e}", dir.display());
+            }
+        });
+    }
+    Ok(())
+}
 
 /// The store key (a random 32-byte seed in `<store>.nobackup/store.key`) and the two keys taken from it: SQLCipher's
 /// key for the whole database file, and the key over each kept content key.
@@ -3278,21 +3296,7 @@ impl StoreKeys {
             crate::private_fs::create_dir(&dir)?;
         }
         crate::private_fs::restrict_dir(&dir)?;
-        let tag = dir.join("CACHEDIR.TAG");
-        if !tag.exists() {
-            std::fs::write(&tag, CACHEDIR_TAG)?;
-            // Time Machine's own exclusion as well. tmutil takes ~10 s, so it runs beside the node, never in its way.
-            #[cfg(all(target_os = "macos", not(test)))]
-            {
-                let dir = dir.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = std::process::Command::new("tmutil").arg("addexclusion").arg(&dir)
-                        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
-                        tracing::debug!("tmutil addexclusion {}: {e}", dir.display());
-                    }
-                });
-            }
-        }
+        keep_out_of_backups(&dir, STORE_KEY_TAG)?;
         let file = dir.join("store.key");
         // A new key only for a new store or one still in the clear: never one that would hide an encrypted store.
         anyhow::ensure!(file.exists() || in_the_clear(store) != Some(false), "{}: the mail store is encrypted and its key {} is \

@@ -92,10 +92,12 @@ Currents protects mail from the host it runs on](../README.md#security).
 - **Forward secrecy.** Mail is wrapped to each reading node's current six-hour epoch keys (X25519 and, in v2,
   ML-KEM-1024), not to its long-lived identity. Each epoch has its own random seed in `encryption-keys/` (never
   derived from the identity seed); the identity only signs the epoch's public keys. Seeds are deleted after 14 days,
-  but not before the node has been in touch for an hour with another one whose clock agrees: letters sealed to them may
+  from the node's memory too, but not before the node has been in touch for an hour with another one whose clock agrees: letters sealed to them may
   still wait there. One such node is enough, and none can make a key go sooner. A node that was off for longer, or reaches
   none of the others in its trust file, keeps them until then, and whoever takes its files meanwhile can open that mail. A
   node with no other in its trust file goes by its own clock.
+  The folder is marked as `mail.nobackup/` is (below), so that backups leave it out; a copy that was made anyway keeps
+  its seeds.
   Before a seed is deleted, the node keeps the content key of every stored envelope it opens under its local store
   key, so old mail still reads there; after that, nothing on the node or in a recorded copy of the traffic opens that
   mail with the identity seed alone. Just after a six-hour boundary, while a reader's new record has not

@@ -168,7 +168,7 @@ pub(crate) fn stored_blob(db: &Connection, id: &str, size: usize, opened: bool) 
 }
 
 /// Whether a rule's WHAT (a name, a prefix ending in a dot, or `node:KEY`) covers `sender` writing from `node`.
-fn covers(what: &str, sender: &str, node: &str) -> bool {
+pub(crate) fn covers(what: &str, sender: &str, node: &str) -> bool {
     match what.strip_prefix("node:") {
         Some(key) => key == node,
         None if what.ends_with('.') => sender.len() > what.len() && sender.starts_with(what),

@@ -52,7 +52,7 @@ const ENDED: &str = "ended";
 /// The mark of a name in an event that was written for an earlier holder of it than the guest that has it as the event comes.
 const EARLIER: &str = "earlier";
 
-/// The mark of an event by a guest that came here since its adds count only where it is a member (`current::fold_with`).
+/// The mark of an event by a guest that came here since its adds and topics count only where it is a member (`current::fold_with`).
 const FROM_MEMBER: &str = "from_member";
 
 /// What this node keeps in memory about its guests.
@@ -463,7 +463,7 @@ impl Node {
     /// Writes down of a membership event by a guest which of its names the guest was not invited to, but for those that are
     /// `settled` otherwise. Once: later changes of the trust file change nothing in it.
     fn mark_event(&self, id: &str, event: Option<&Event>, guest: &Scope, kind: &str, settled: impl Fn(&str) -> Result<bool>) -> Result<()> {
-        let Some(event @ (Event::Create { .. } | Event::Add { .. })) = event else { return Ok(()) };
+        let Some(event @ (Event::Create { .. } | Event::Add { .. } | Event::Topic { .. })) = event else { return Ok(()) };
         if self.store.receipt_sent(id, "", BY_GUEST)? {
             return Ok(());
         }
@@ -550,7 +550,7 @@ impl Node {
             let is_marked = |marks: &HashMap<(String, String), String>, e: &str| marks.contains_key(&(e.to_string(), String::new()));
             let mut new = false;
             for (e, _, from, m) in &metas {
-                if !matches!(m.event, Some(Event::Create { .. } | Event::Add { .. })) { continue }
+                if !matches!(m.event, Some(Event::Create { .. } | Event::Add { .. } | Event::Topic { .. })) { continue }
                 let marked = is_marked(&marks, e);
                 // Whom two agents agreed on is a guest of the one here, also where its computer is trusted in full.
                 let narrowed = contacts.contains(&nodes[e]) && received[e] >= contacts_since;
@@ -608,8 +608,8 @@ impl Node {
                 .map(|event| current::Folded { id, ts, from, event, known: known.get(id), after })).collect();
         let older: HashSet<&str> = metas.iter().filter(|(.., m)| m.known_adds().is_none()).map(|(id, ..)| id.as_str()).collect();
         let found = |id: &str| older.contains(id);
-        // Anybody of ours may add to an open current. A guest does so only where it is a member, so by itself it gets into none.
-        // Its adds from before there was this rule count as they did.
+        // Anybody of ours may add to an open current or set its topic. A guest does so only where it is a member, so by itself it
+        // gets into none. What it did before there was this rule counts as it did.
         let asked = self.store.event_marks(id, &[FROM_MEMBER])?;
         let inside = |e: &str| guests.contains_key(e) && asked.contains_key(&(e.to_string(), String::new()));
         let (mut state, mut adds) = current::fold_adds(id, &mut events, None, &found, &inside);
@@ -2317,6 +2317,45 @@ mod vouched_tests {
         n.mac.store.conn().execute("DELETE FROM receipts_sent WHERE kind = 'from_member'", []).unwrap(); // as an older version kept it
         add(&ops.seed, &eve, "ops.eve");
         assert_eq!(n.mac.current_state("h.heron/team").unwrap().unwrap().members.into_keys().collect::<Vec<_>>(), ["dana", "h.heron"]);
+    }
+
+    /// The topic of an open current is set by whoever is in it, or is ours. That of a guest that isn't in it changes nothing, one
+    /// that comes before the add of its writer counts once that is here, and what is in an older store stays.
+    #[test]
+    fn a_guest_sets_the_topic_only_where_it_is_a_member() {
+        let (n, ops) = net_and_ops();
+        let eve = eve(&n, &ops, "h.bob");
+        let current = "h.heron/team";
+        let made = || n.mac.current_state(current).unwrap().unwrap().topic;
+        let shown = || n.mac.current_view(&n.heron, current).unwrap()["topic"].as_str().unwrap().to_string();
+        let change = |node: &Seed, agent: &Seed, name: &str, event: Value, at: i64| {
+            let meta = json!({ "room": current, "event": event }).to_string();
+            n.mac.ingest(craft_at(&n, node, agent, name, &format!("agent:{name}"), "all", current, &meta, "changed", &[&n.bob.key], at, &[])).unwrap().unwrap()
+        };
+        let dana = |text: &str, at: i64| change(&n.pod.seed, &seed_of(&n.pod), "dana", json!({ "op": "topic", "topic": text }), at);
+        n.mac.new_current(&n.heron, "team", &[], "tea", true).unwrap();
+        let t = now_millis();
+        let mut wrong = Vec::new();
+        let mut is = |step: &str, right: &str| if (&*made(), &*shown()) != (right, right) { wrong.push(format!("{step}: {:?}, {:?}", made(), shown())); };
+        dana("from outside", t + 100);
+        is("a guest that isn't in it", "tea");
+        // It comes before the add that it follows, which another computer of ours wrote.
+        dana("cake", t + 300);
+        is("no add of its writer is here", "tea");
+        let heron = n.mac.held().into_iter().find(|(name, _)| name == "h.heron").unwrap().1;
+        change(&n.mac.seed, &heron, "h.heron", json!({ "op": "add", "members": ["dana"] }), t + 200);
+        is("the add is here", "cake");
+        dana("pie", t + 400);
+        is("a guest that is in it", "pie");
+        n.mac.current_send(&n.bob, current, json!({ "text": "topic" }), Some(&Event::Topic { topic: "bread".into() })).unwrap();
+        is("one of ours that isn't in it", "bread");
+        // As a version before this one kept it.
+        let old = change(&ops.seed, &eve, "ops.eve", json!({ "op": "topic", "topic": "soup" }), now_millis() + 500);
+        n.mac.store.conn().execute("DELETE FROM receipts_sent WHERE of = ?", [&old.env_id]).unwrap();
+        is("from before the update", "soup");
+        change(&ops.seed, &eve, "ops.eve", json!({ "op": "topic", "topic": "salt" }), now_millis() + 700);
+        is("the same guest now", "soup");
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// An add that counts for nothing is not the one that brought somebody in: whoever is added here after it is woken as ever, and

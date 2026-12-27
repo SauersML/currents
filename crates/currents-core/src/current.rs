@@ -482,7 +482,7 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
 /// The same with two questions about an event, by its id.
 /// - `found`: a removal that does not say itself what was known, this node found it out. Such a list lets nothing count that the
 ///   next removal with a list of its own leaves out, as v0.5.9 asks that one alone.
-/// - `inside`: an add that counts only if its writer is a member then, in an open current too.
+/// - `inside`: an add or a topic that counts only if its writer is a member then, in an open current too.
 pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> State {
     fold_adds(id, events, until, found, inside).0
 }
@@ -592,7 +592,7 @@ pub fn fold_adds(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found
                 }
             }
             Event::Topic { topic } => {
-                if may_write && counts(e, at) {
+                if may_write && (member || !inside(e.id)) && counts(e, at) {
                     s.topic.clone_from(topic);
                 }
             }

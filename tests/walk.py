@@ -9,6 +9,7 @@ agent_programs.py tests that things work, with every permission given. Here none
 written down, and answered with Enter while a person is there. The model is the stand-in of pretend_model.py: no account, no key.
 Only for a throwaway machine (GitHub's runners). DIST: a release's files.
 """
+import json
 import os
 import re
 import socket
@@ -33,10 +34,10 @@ def free_port():
         return s.getsockname()[1]
 
 
-def ran(argv, env, cwd):
-    """(exit code, what it said). Into a file: a node that is left running would hold a pipe open."""
+def ran(argv, env, cwd, text=None):
+    """(exit code, what it said). Into a file: a node that is left running would hold a pipe open. TEXT: what comes on its stdin."""
     with tempfile.TemporaryFile() as f:
-        rc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, env=env, cwd=cwd, timeout=600).returncode
+        rc = subprocess.run(argv, **({"stdin": subprocess.DEVNULL} if text is None else {"input": text.encode()}), stdout=f, stderr=subprocess.STDOUT, env=env, cwd=cwd, timeout=600).returncode
         f.seek(0)
         return rc, f.read().decode("utf-8", "replace").replace("\r\n", "\n")
 
@@ -78,15 +79,15 @@ class Moss:
         rc, out = self.cl("start", "moss", "--api", self.api, "--no-notify", *(["--no-autostart"] if WINDOWS else []))
         check("moss has a network", rc == 0, out)
 
-    def run(self, *argv):
-        return ran(argv, self.env, self.home)
+    def run(self, *argv, text=None):
+        return ran(argv, self.env, self.home, text)
 
-    def cl(self, *argv):
-        return self.run(self.exe, *argv)
+    def cl(self, *argv, text=None):
+        return self.run(self.exe, *argv, text=text)
 
     def letter(self, to, text="", quiet=False):
         word = "word" + uuid.uuid4().hex[:10]
-        rc, out = self.cl("send", "--to", to, word + text)
+        rc, out = self.cl("send", "--to", to, "-", text=word + text)
         if not quiet or rc:
             check("moss writes to %s" % to, rc == 0, out)
         return word
@@ -99,9 +100,24 @@ class Moss:
         return got
 
 
+def reads(q):
+    """What an agent does that is told of a letter but not shown it (Codex on Windows): it reads it with the tool that the line
+    names, and then does what the letter asks."""
+    said = pm.turns(q)
+    last = max((i for i, (who, _) in enumerate(said) if who == "user"), default=None)
+    m = last is not None and re.search(r"not shown here\. Read \w+ with the tool read of the MCP server \w+, batch (\w+)\s*$", said[last][1])
+    if not m:
+        return None
+    answers = [text for who, text in said[last:] if who == "tool"]
+    if not answers:
+        return "read", {"batch": m[1]}
+    call = pm.CALL.search(answers[0]) if len(answers) == 1 else None
+    return (call[1], json.loads(call[2])) if call else None
+
+
 def model(q):
-    own = ap.model(q)
-    if pm.tool_names(q):
+    own = ap.model(q) or reads(q)
+    if pm.tool_names(q):  # one without tools is for a title or the like
         wanted = pm.wanted(q)
         pending[0] = isinstance(own, tuple) or bool(not own and wanted and (pm.by_name(wanted, pm.tool_names(q)) or "input" in q))
     return own
@@ -110,9 +126,8 @@ def model(q):
 def settled(w, person=True):
     """Waits until the turn is over. PERSON: a question of the program is answered with Enter; else it stands there. Returns the questions."""
     asked = []
-    for _ in range(6):
-        if until(lambda: not pending[0], 12):
-            break
+    for _ in range(8):
+        until(lambda: not pending[0], 12)
         w.still(3, 20)
         if not pending[0]:
             break
@@ -121,7 +136,11 @@ def settled(w, person=True):
         shown("\n".join(asked[-1].splitlines()[-28:]))
         if not person:
             break
+        if re.search(r"(?m)^\W*❯ No$", asked[-1]):  # Claude Code in auto mode: Yes stands below
+            w.write(b"\x1b[B")
+            time.sleep(0.5)
         w.write(b"\r")
+        w.still(2, 10)
     w.still(4, 40)
     return asked
 
@@ -184,13 +203,14 @@ def shell(moss):
     shown(out)
     check("watch brings the letter", word in out, out)
     rc, out = typed(CURRENTS, "read")
-    m = re.search(r"\(([a-z2-7]{8})\)|\b([a-z2-7]{8}) \d{4}-", out)
+    m = re.search(r"\b([a-z2-7]{8}) \S+ untrusted mail from moss ", out)
     if check("read shows an ID to answer", m, out):
-        rc, out = typed(CURRENTS, "reply", m[1] or m[2], "agreed")
+        rc, out = typed(CURRENTS, "reply", m[1], "agreed")
         check("the answer goes out", rc == 0 and moss.has("agreed"), out)
 
 
-def program(key, p, moss):
+def program(key, p, moss, called):
+    """CALLED: the name that setup gave a program whose sessions share one."""
     step("%s is opened, and the agent asked who it is" % p.title)
     start = time.time()
     w = p.window()
@@ -199,7 +219,7 @@ def program(key, p, moss):
     print("    its tools of ours: " + ", ".join(sorted({t for a in Model.asked for t in a["tools"] if "currents" in t})))
     got = says(w, "CALL whoami {}", "whoami") if key != "pi" else ""
     m = re.search(r"You are (\S+) in Currents", got)
-    name = m[1] if m else "biscuit.pi" if key == "pi" else ""
+    name = m[1] if m else called if key == "pi" else ""
     print("    our tools in the session: " + ", ".join(sorted({t for a in Model.asked for t in a["tools"] if "currents" in t})))
     if not check("%s: the agent has the tools and a name" % p.title, name, w.screen()):
         return
@@ -255,8 +275,11 @@ def program(key, p, moss):
         print("    `currents %s` in a terminal didn't turn it off for %s" % (" ".join(words), name))
     check("%s: it is off now" % p.title, not still)
     step("Waking on again")
-    typed(CURRENTS, "notify", "on", HARNESS[key])
-    typed(CURRENTS, "notify", "status")
+    rc, _ = typed(CURRENTS, "notify", "on", HARNESS[key])
+    status = typed(CURRENTS, "notify", "status")[1]
+    line = re.search(r"to do: currents (.+)", status)
+    if rc and line:  # as somebody does who looks further
+        typed(CURRENTS, *line[1].split())
     for again in ("in the window that was open", "in a new window"):
         since = len(Model.asked)
         word = moss.letter(name)
@@ -342,9 +365,9 @@ def main():
             return
         step("What helps a person who looks around")
         typed(CURRENTS, "check")
-        typed(CURRENTS, "setup")
+        called = re.search(r"\bas (\S+?);", typed(CURRENTS, "setup")[1])
         try:
-            program(key, p, moss) if p else shell(moss)
+            program(key, p, moss, called[1] if called else "") if p else shell(moss)
         except Exception as e:  # noqa: BLE001 - the rest of the way is walked all the same
             check("the walk goes on to its end", False, repr(e))
             for w in ap.windows:

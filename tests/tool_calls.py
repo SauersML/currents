@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The mail tools (`currents mcp`) don't start Python anew for each call, and yet every call is one of its own: an update of the
-client counts for the next call, a call that hangs is ended and the next one works, two at once don't mix, and nothing of one call or
-session is there in the next. Prints how long a call takes.
+client counts for the next call, also the way back to a client that has no `calls`; a call that hangs is ended and the next one works;
+two at once don't mix, and nothing of one call or session is there in the next. Prints how long a call takes.
 
   python3 tests/tool_calls.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 
@@ -114,10 +114,12 @@ def main():
         text = f.read()
     last = text.rindex('if __name__ == "__main__":')
 
-    def install(version, seconds=120):
+    def install(version, seconds=120, older=False):
         # As an update puts it there: whole, in place of the old one. Each has another size: Python takes a file of the same size and second for
         # the one it compiled.
         new = re.sub(r"(?m)^TOOL_TIME = \d+", "TOOL_TIME = %d" % seconds, text[:last]) + "PROBED = %d  %s\n" % (version, "#" * version) + PROBE + text[last:]
+        if older:  # as one from before 0.5.11, which knows no `calls`
+            new = new.replace('if sys.argv[1:] == ["calls"]:', "if False:")
         with open(probed + ".new", "w", encoding="utf-8") as f:
             f.write(new)
         os.replace(probed + ".new", probed)
@@ -207,6 +209,24 @@ def main():
               and all((tools.wait(i) or {}).get("isError") is False for i in n), calls()[-1])
         tools.call("who")
         check("and none of the old ones is used again", calls()[-1]["version"] == 3, calls()[-1])
+
+        # Back to a client from before the helpers, while the tools stay open.
+        install(4, seconds=8, older=True)
+        failed, said = tools.call("who")
+        check("after going back to a client without `calls` a call works", not failed and "fern" in said and calls()[-1]["version"] == 4, said[-300:])
+        failed, said = tools.call("send", to="fern", text="from the older client")
+        check("also one with input, and it is done once", not failed and "posted" in said and [c["cmd"] for c in calls()[-2:]] == ["who", "send"], said[-300:])
+        failed, said = tools.call("send", to="nobody.at.all", text="x")
+        check("a command that fails there says why", failed is True and "nobody.at.all" in said and "usage" not in said, said[-300:])
+        t = time.monotonic()
+        failed, said = tools.call("get", id="hang")
+        check("one that hangs there is given up in time, too", failed is True and "did not answer within 8 seconds" in said and time.monotonic() - t < 14, said[-300:])
+        hung = calls()[-1]["pid"]
+        check("and its process is gone", soon(lambda: not alive(hung), timeout=10), hung)
+        install(5, seconds=8)
+        tools.call("who")
+        failed, said = tools.call("who")
+        check("forward again, one process answers more than one call", not failed and calls()[-1]["version"] == 5 and calls()[-1]["pid"] == calls()[-2]["pid"], calls()[-2:])
 
         # The end.
         tools.start("get", "thread-one", id="hang")

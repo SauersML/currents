@@ -80,6 +80,16 @@ if (args[2] === "notify" && args[3] === "bridge") {
 	};
 	lines.on("line", (line) => { record({ reply: JSON.parse(line) }); play(); });
 	play();
+} else if (process.env.FAKE_OLDER && args.join() === "calls") {
+	process.stderr.write("currents: error: argument cmd: invalid choice: 'calls'\\n", () => process.exit(2));
+} else if (process.env.FAKE_OLDER) {
+	let stdin = "";
+	process.stdin.setEncoding("utf8").on("data", (c) => (stdin += c)).on("end", () => {
+		record({ args, stdin, start: process.execArgv, pid: process.pid });
+		if (args.includes("never")) return setInterval(() => {}, 1000);
+		if (args.includes("missing")) { process.stderr.write("currents: no message missing\\n"); process.exit(1); }
+		process.stdout.write("ok older " + args[2] + "\\n");
+	});
 } else if (args.join() === "calls") {
 	const say = (what) => process.stdout.write(JSON.stringify(what) + "\\n");
 	say({ ready: 1 });
@@ -440,6 +450,20 @@ for (const [stderr, shown] of [
 	utimesSync(client, new Date(), new Date(Date.now() - 60_000));
 	check("after an update of the client the next call is the new one's", (await run("abcdefgh")) === "ok get" && !old.has(pids().at(-1)));
 	check("and the old ones end", await until(() => [...old].every(gone)));
+	// Back to a client from before the helpers, which has no `calls`.
+	process.env.FAKE_OLDER = "1";
+	utimesSync(client, new Date(), new Date(Date.now() - 120_000));
+	const count = entries().length;
+	check("after going back to a client without `calls` a call works, and is done once", (await run("abcdefgh")) === "ok older get" && entries().length === count + 1);
+	const sent = await pi.tools.get("currents_send").execute("call", { to: "carol", text: "a letter" });
+	check("also one with input", sent.content[0].text.startsWith("ok older send") && entries().at(-1).stdin === "a letter", JSON.stringify(entries().at(-1)));
+	check("one that fails there says why", (await run("missing").catch((e) => e.message)) === "currents: no message missing");
+	const stopOlder = new AbortController();
+	const neverOlder = run("never", stopOlder.signal).catch((e) => e.message);
+	await until(() => entries().at(-1).args.includes("never"));
+	stopOlder.abort();
+	check("one that is cancelled there ends with its process", (await neverOlder) === "Currents command cancelled" && (await until(() => gone(pids().at(-1)))));
+	delete process.env.FAKE_OLDER;
 	await pi.handlers.session_shutdown({}, ctx);
 	check("with the session they all end", await until(() => pids().every(gone)));
 }

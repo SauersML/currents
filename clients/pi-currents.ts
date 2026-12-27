@@ -74,7 +74,10 @@ function selectMailbox(mailboxes: Mailbox[]): Mailbox | undefined {
 	return mailbox;
 }
 
-/** Start the mailbox's client with its own node and key folder, whatever the session's environment says. */
+/**
+ * Start the mailbox's client with its own node and key folder, whatever the session's environment says. A helper keeps the rest of the
+ * environment and the working folder that Pi had when it was started, not those of each command.
+ */
 function spawnClient(mailbox: Mailbox, args: string[]): ChildProcessWithoutNullStreams {
 	return spawn(mailbox.python, [...(mailbox.start ?? []), mailbox.client, ...args], {
 		// Under both names: the client set up here may be from before the rename.
@@ -97,6 +100,8 @@ interface Helper {
 	mailbox: Mailbox;
 	/** When the client's file was written that this one loaded. */
 	version: number | undefined;
+	/** It takes commands. A client from before 0.5.11 has no `calls` and ends before that. */
+	ready: boolean;
 	/** Takes the answer, or what the client said as it ended without one; BEGAN: in the middle of the command. */
 	done?: (answer: Answer | undefined, stderr: string, began: boolean) => void;
 	ended: boolean;
@@ -104,7 +109,7 @@ interface Helper {
 
 /** Helpers kept for the next command, and how long: each takes some memory. */
 const KEEP = 2;
-const IDLE_MS = 300_000;
+const IDLE_MS = 60_000;
 const free: Helper[] = [];
 let idle: ReturnType<typeof setTimeout> | undefined;
 
@@ -120,7 +125,7 @@ function helperFor(mailbox: Mailbox): { helper: Helper; used: boolean } {
 		helper.child.stdin.end();
 	}
 	const child = spawnClient(mailbox, ["calls"]);
-	const helper: Helper = { child, mailbox, version, ended: false };
+	const helper: Helper = { child, mailbox, version, ready: false, ended: false };
 	let stderr = "";
 	let began = false;
 	child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-STDERR_LIMIT)));
@@ -134,7 +139,8 @@ function helperFor(mailbox: Mailbox): { helper: Helper; used: boolean } {
 	createInterface({ input: child.stdout }).on("line", (line) => {
 		try {
 			const said = JSON.parse(line);
-			if (said.began) began = true;
+			if (said.ready) helper.ready = true;
+			else if (said.began) began = true;
 			else if (typeof said.code === "number") answer(said);
 		} catch {}
 	});
@@ -168,6 +174,31 @@ function keep(helper: Helper): void {
 	idle.unref();
 }
 
+/** Run one command in a process of its own. */
+async function runAlone(mailbox: Mailbox, args: string[], input: string | undefined, signal: AbortSignal | undefined): Promise<string> {
+	return await new Promise<string>((resolve, reject) => {
+		if (signal?.aborted) return reject(new Error("Currents command cancelled"));
+		const child = spawnClient(mailbox, ["--as", mailbox.name, ...args]);
+		let stdout = "";
+		let stderr = "";
+		child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+		child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+		const stop = () => {
+			child.kill();
+			reject(new Error("Currents command cancelled"));
+		};
+		signal?.addEventListener("abort", stop, { once: true });
+		child.stdin.on("error", () => {}); // it ended before it read all: "close" says so
+		child.stdin.end(input ?? "");
+		child.once("error", reject);
+		child.once("close", (code) => {
+			signal?.removeEventListener("abort", stop);
+			if (code === 0) resolve([stdout.trim(), stderr.trim()].filter(Boolean).join("\n"));
+			else reject(new Error(stderr.trim() || `currents ${args[0]} exited ${code}`));
+		});
+	});
+}
+
 /** Run one client command with INPUT on stdin; resolve with its stdout and any stderr warnings, reject with its stderr. */
 async function runClient(mailbox: Mailbox, args: string[], input: string | undefined, signal: AbortSignal | undefined): Promise<string> {
 	return await new Promise<string>((resolve, reject) => {
@@ -184,6 +215,7 @@ async function runClient(mailbox: Mailbox, args: string[], input: string | undef
 			if (answer) keep(helper);
 			// It ended while it waited, and nothing of this command was done.
 			else if (used && !began) return resolve(runClient(mailbox, args, input, signal));
+			else if (!helper.ready) return resolve(runAlone(mailbox, args, input, signal));
 			// A command that worked can still warn on stderr (a downgraded or unsealed send): the agent sees that too.
 			if (answer?.code === 0) resolve([answer.out.trim(), answer.err.trim()].filter(Boolean).join("\n"));
 			else reject(new Error((answer ? answer.err.trim() : stderr) || `currents ${args[0]} exited ${answer?.code}`));

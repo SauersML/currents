@@ -9842,6 +9842,8 @@ def tool_args(tool, a):
 
 def tool_command(tool, a):
     # The client's own command for a tool, and what goes to its stdin. No argument can pass for an option.
+    # Such a command runs in a process that others run in after it (run_calls): it must not end that with os._exit, and may change nothing of it
+    # but the environment, sys.path, sys.argv, the three streams and what Ctrl-C does, which run_calls puts back.
     a = given(tool, a)
     if tool == "send":
         return ["send", "--to=" + a["to"]] + (["--thread=" + a["thread"]] if a.get("thread") else []) + ["-"], a["text"]
@@ -10162,7 +10164,8 @@ def codex_turn(meta):
 
 # ---- commands one after another in a Python that stays: for the mail tools, which would start one for each call else. The tools' own
 # process keeps a helper, `currents calls`, and hands it one command at a time. The helper has Python's modules loaded, and runs each
-# command in a new module of this file, so nothing that a command keeps in memory is there for the next one. Two at once have two
+# command in a new module of this file, so nothing that a command keeps in memory is there for the next one. (Memory that was freed is not
+# written over: what a command read, a key too, can stay in the helper's memory until it ends.) Two at once have two
 # helpers. One that doesn't answer in time is killed, and one that loaded an older file than the one that is there now is not used again.
 
 
@@ -10326,9 +10329,19 @@ class Caller:
             t.join(2)
 
 
+def run_alone(argv, stdin, env, until):
+    # A command in a process of its own.
+    try:
+        p = subprocess.run([sys.executable, "-c", START, os.path.abspath(__file__)] + argv, input=stdin, env=env, capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=max(0, until - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise queue.Empty from None
+    return {"code": p.returncode, "out": p.stdout, "err": p.stderr}
+
+
 class Calls:
-    # The helpers of one process. KEEP of them wait for the next command, for IDLE seconds: each takes some memory.
-    KEEP, IDLE = 2, 300
+    # The helpers of one process. KEEP of them wait for the next command, for IDLE seconds: each takes some 40 MB.
+    KEEP, IDLE = 2, 60
 
     def __init__(self, env):
         self.env, self.free, self.lock, self.timer = env, [], threading.Lock(), None
@@ -10351,6 +10364,8 @@ class Calls:
                 caller.end(kill=True)
                 if used and not e.began:
                     continue  # it ended while nobody asked it anything, and nothing of this command was done
+                if caller.mark is None:  # not even ready: somebody went back to a client from before 0.5.11, which has no `calls`
+                    return run_alone(argv, stdin, dict(self.env, **env), until)
                 raise
             except BaseException:
                 caller.end(kill=True)

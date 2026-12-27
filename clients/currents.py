@@ -6711,6 +6711,8 @@ def is_notify_hook(cmd, name=None):
         t = shlex.split(cmd) if isinstance(cmd, str) else []
     except ValueError:
         return False
+    if t[-3:] == shlex.split(HANDS_ON):
+        t = t[:-3]
     if t[-2:] != ["notify", "hook"] or "--as" not in t:
         return False
     i = t.index("--as")
@@ -7293,9 +7295,14 @@ def sync_skill(f, names, pi=False, more=""):
     return "%s the currents skill %s" % ("updated" if old else "installed", f)
 
 
+# PowerShell, which runs the hooks where there is no Git Bash, ends with 1 whatever else a program ended with, and Claude Code before
+# 2.1.309 goes by that: 2 is what wakes a session. Git Bash doesn't know the variable, and its bare `exit` hands on the last code.
+HANDS_ON = " ; exit $LASTEXITCODE"
+
+
 def claude_piece(name):
     # What Claude Code's settings need for NAME: {"hooks": {event: [group]}}.
-    cmd, hooks = notify_hook_command(name), {}
+    cmd, hooks = notify_hook_command(name) + (HANDS_ON if os.name == "nt" else ""), {}
     for event in NOTIFY_EVENTS:
         h = {"type": "command", "command": cmd, "timeout": NOTIFY_PROMPT_TIMEOUT} if event == "UserPromptSubmit" else \
             {"type": "command", "command": cmd, "asyncRewake": True, "timeout": NOTIFY_WAIT}

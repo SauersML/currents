@@ -1637,7 +1637,7 @@ def hook_in_each_shell():
         subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder], check=True)
         client, keys = os.path.join(folder, "currents.py"), os.path.join(folder, "my & keys")
         with open(client, "w") as f:
-            f.write("import json, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
+            f.write("import json, os, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\nsys.exit(int(os.environ.get('ENDS_WITH', 0)))\n")
         try:
             drive, rest = os.path.splitdrive(folder)
             here = dict(HOME=folder, USERPROFILE=folder, HOMEDRIVE=drive, HOMEPATH=rest)
@@ -1662,6 +1662,13 @@ def hook_in_each_shell():
                     for shell, run in lines:
                         p = subprocess.run(run, input=b"what the hook is told", capture_output=True, timeout=60)
                         assert p.returncode == 0 and json.loads(p.stdout) == [want, "what the hook is told"], (shell, line, p)
+                    # The line in Claude Code's settings hands on the code that wakes a session, 2, and no other in its place.
+                    wakes = im.claude_piece("t.alice")["hooks"]["Stop"][0]["hooks"][0]["command"]
+                    assert im.is_notify_hook(wakes, "t.alice") and not im.is_notify_hook(wakes, "t.bob"), wakes
+                    for code in (2, 0):
+                        for shell in shells:
+                            p = subprocess.run(shell + [wakes], input=b"{}", capture_output=True, timeout=60, env=dict(os.environ, ENDS_WITH=str(code)))
+                            assert p.returncode == code and json.loads(p.stdout) == [want, "{}"], (shell, wakes, code, p)
             repo = os.path.join(d, "repo")   # with a python.exe of its own; START would run what it is given
             os.makedirs(repo)
             shutil.copy2(os.path.join(os.environ["SystemRoot"], "System32", "whoami.exe"), os.path.join(repo, "python.exe"))

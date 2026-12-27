@@ -362,7 +362,7 @@ impl Node {
         let away: Vec<&String> = names.iter().filter(|n| { let h = homes(n); h.is_empty() || h.is_disjoint(&its) }).collect();
         if away.is_empty() { return String::new() }
         let list = away.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
-        let invites = away.iter().take(3).map(|n| format!("currents invite --name {n}")).collect::<Vec<_>>().join(", ");
+        let invites = away.iter().map(|n| format!("currents invite --name {n}")).collect::<Vec<_>>().join(", ");
         format!("{list}: only once their computer and that of {creator}, who made this current, know each other, which can't be seen from here. If \
                  they don't yet, {creator} invites them ({invites}), and then it comes by itself")
     }

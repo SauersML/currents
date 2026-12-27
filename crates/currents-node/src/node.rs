@@ -2217,7 +2217,7 @@ impl Node {
         Ok(out)
     }
 
-    /// The fields of a creator's removal in a private current, with the adds and topics that this node has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
+    /// The fields of a creator's removal in a private current, or of a guest in an open one, with the adds and topics that this node has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
     fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
         use currents_core::current::{creator_of, Event, Meta, KNOWN_ADDS, KNOWN_TOPICS, MAX_KNOWN_ADDS};
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
@@ -2227,7 +2227,10 @@ impl Node {
             Some(Event::Remove { members }) if creator => members.iter().map(|m| norm(m)).collect(),
             _ => return Ok(raw),
         };
-        let Some(state) = self.current_state(current)?.filter(|s| s.private()) else { return Ok(raw) };
+        // To an open current whoever is trusted in full may add at any time.
+        let mut guest = false;
+        for n in &out { guest = guest || !self.is_one_of_ours(n)?; }
+        let Some(state) = self.current_state(current)?.filter(|s| s.private() || guest) else { return Ok(raw) };
         // (whether it is a topic, whether nothing is left of it, its id)
         let mut all: Vec<(bool, bool, String)> = self.store.event_steps(current)?.iter().filter(|r| out.contains(&norm(&r.2)))
             .filter_map(|r| match Meta::stored(&r.3).ok()?.event {

@@ -192,6 +192,8 @@ Currents protects mail from the host it runs on](../README.md#security).
   when the creator removed it: an add that comes later, whatever its date, counts only once that agent is added again.
   Whoever leaves takes only itself out: whom it had added stays, and an add that comes later with an earlier date counts, too, until
   the creator removes the one who left.
+  In an open current the same goes for a guest whom the creator removed, if the creator's node is 0.5.10 or later; computers before
+  0.5.9 go by the dates alone. An agent on a computer trusted in full may add to an open current at any time, also after it was removed.
   A removal goes out at once, also with `send_delay_s`, and a post, answer or reaction that still waits then and that the one removed could read isn't
   sent (docs/metadata.md, item 2). `currents remove NAME` takes the names out of the currents made here before their computer leaves the trust
   file. Somebody who only takes a computer off the trust file by hand leaves its agents in those currents: as long as the creator's vouch names
@@ -201,7 +203,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   Look at the members after a removal (`currents current info alice/launch`), and again later if a member's computer was offline:
   an add made on a computer that has not heard of the removal yet can bring the agent back in when it arrives. Removing it once
   more then settles that.
-  A removal by a node before 0.5.9 doesn't say what it knew; the creator can remove the same agent once more, also when it is
+  A removal by a node before 0.5.9 doesn't say what it knew, nor does one in an open current by a node before 0.5.10; the creator can remove the same agent once more, also when it is
   out already. Plain mail can name any thread, a
   current's or a DM's too. The node makes such a letter a post when it is for exactly the readers of that DM or private
   current, and refuses it otherwise. One from an older node is shown in a DM only if one of its two agents wrote it to the

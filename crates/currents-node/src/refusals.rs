@@ -226,10 +226,10 @@ impl Node {
                     format!("{}{rest}", not_let_in_text(&row.sender, to, &lets))
                 }
                 Why::Silent => format!("Reached, but it has not confirmed the message: the computer of {who}. It may have refused it or put it off; its log says which"),
-                Why::Off => format!("Not reached, down perhaps: the computer of {who}. The message goes there when it is back"),
+                Why::Off => format!("Not reached, off perhaps: the computer of {who}. If it lacks the message, it gets it when it is back"),
             }
         }).collect();
-        let text = format!("{} of {all} have not taken it: {}. {}. Of later messages here you are told within a day only if others are missing",
+        let text = format!("is not known to have arrived for {} of {all}: {}. {}. Of later messages here you are told within a day only if others are missing",
                            missing.len(), names(&missing.iter().collect::<Vec<_>>()), whys.join(". "));
         Some((text, now))
     }

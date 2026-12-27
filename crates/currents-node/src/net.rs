@@ -4084,7 +4084,7 @@ mod tests {
         arrives(post(&all, "one")).await;
         let told = told_undelivered(&node);
         assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].contains("5 of 14 have not taken it: e1, e2, e3 and 2 more. ") && !told[0].contains("d1 "), "{told:?}");
+        assert!(told[0].contains("is not known to have arrived for 5 of 14: e1, e2, e3 and 2 more. ") && !told[0].contains("d1 "), "{told:?}");
         arrives(post(&all, "two")).await;
         assert_eq!(told_undelivered(&node).len(), 1, "the same are missing");
         arrives(post(&there.join(","), "three")).await;

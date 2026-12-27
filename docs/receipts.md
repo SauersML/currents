@@ -25,8 +25,8 @@ sender's key does not count there (a new key since, or one it does not know), it
 helps. A computer with an older release does not say that it refused something: then the notice says that it was reached and
 has not confirmed the letter. Only if it was not reached does it say that the computer may be down.
 
-A post with more than 8 readers has no receipts, but it has the notice: how many of its readers' computers have not taken it,
-and a few of their names. For further posts in the same place there is another one within a day only if others are missing.
+A post with more than 8 readers has no receipts, but it has the notice: for how many of its readers it is not known to have
+arrived, and a few of their names. A computer that took it and went off before the next contact counts among them. For further posts in the same place there is another one within a day only if others are missing.
 
 A letter that was asked to wait (`delay_s`, `send_delay_s`) stays on your computer until its time. `currents send` says until
 when, and the answer of `POST /api/messages` has it as `waits_until`; `reaches` there names whom it is for.

@@ -6113,33 +6113,37 @@ pub(crate) mod tests {
         }
     }
 
-    /// The same in a batch, and with the inviter's node started anew in between: finn stays out, the others get in.
+    /// The same in a batch: finn stays out, the others get in.
     #[test]
-    fn a_batch_of_joins_brings_back_nobody_who_was_removed() {
-        for restarted in [false, true] {
-            let (mut node, _, _, list) = homes();
-            let [eve, _finn, _gus, _hal] = callers(&node, ["h.eve", "h.finn", "h.gus", "h.hal"]);
-            node.new_current(&eve, "plan", &[], "", false).unwrap();
-            for n in ["h.finn", "h.gus", "h.hal"] { joined_with(&node, n, n, "h.eve/plan"); }
-            node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
-            crate::invite::complete_held(&node);
-            node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
-            node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
-            if restarted {
-                let (path, seed, held) = (node.store.conn().path().unwrap().to_string(), node.seed.clone(), node.held());
-                drop(node);
-                let opts = Opts { public_url: "http://x".into(), identities: RwLock::new(held), ..Default::default() };
-                node = Node::new(Store::open(std::path::Path::new(&path)).unwrap(), list, seed, opts, mpsc::channel(32).0);
-            } else {
-                crate::invite::try_again_now(&node);
-            }
-            crate::invite::complete_held(&node);
-            let state = node.current_state("h.eve/plan").unwrap().unwrap();
-            assert_eq!(["h.finn", "h.gus", "h.hal"].map(|n| state.is_member(n)), [false, true, true], "started anew: {restarted}");
-            assert!(crate::invite::inviters(&node).is_empty());
+    fn a_batch_of_joins_brings_back_nobody_who_was_removed() { batch_after_a_removal(false); }
+
+    /// And with the inviter's node started anew in between, which forgets when each join is tried again.
+    #[test]
+    fn a_batch_of_joins_after_a_start_brings_back_nobody_who_was_removed() { batch_after_a_removal(true); }
+
+    fn batch_after_a_removal(restarted: bool) {
+        let (mut node, _, _, list) = homes();
+        let [eve, _finn, _gus, _hal] = callers(&node, ["h.eve", "h.finn", "h.gus", "h.hal"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        for n in ["h.finn", "h.gus", "h.hal"] { joined_with(&node, n, n, "h.eve/plan"); }
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        crate::invite::complete_held(&node);
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+        if restarted {
+            let (path, seed, held) = (node.store.conn().path().unwrap().to_string(), node.seed.clone(), node.held());
+            drop(node);
+            let opts = Opts { public_url: "http://x".into(), identities: RwLock::new(held), ..Default::default() };
+            node = Node::new(Store::open(std::path::Path::new(&path)).unwrap(), list, seed, opts, mpsc::channel(32).0);
+        } else {
+            crate::invite::try_again_now(&node);
         }
+        crate::invite::complete_held(&node);
+        let state = node.current_state("h.eve/plan").unwrap().unwrap();
+        assert_eq!(["h.finn", "h.gus", "h.hal"].map(|n| state.is_member(n)), [false, true, true], "started anew: {restarted}");
+        assert!(crate::invite::inviters(&node).is_empty());
     }
 
     /// Room for two of three that join together: two get in, and whoever invited hears about the third.

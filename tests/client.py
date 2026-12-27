@@ -2378,6 +2378,9 @@ def every_code_is_explained():
                 state, says, do = im.check_reach({}, net, web, newest)
                 assert im.code_of("others", state, says) == code, (hosted, says)
                 assert code != "O5" or "currents exchange NAME" in says + do, says
+            # The settings name no relay any more, and the node still uses the one from before: nothing was asked, so nothing is said of the internet.
+            state, says, do = im.check_reach({}, net, False, False, asked=False)
+            assert im.code_of("others", state, says) == "O8" and "internet" not in says and do == "currents restart", (hosted, says)
     finally:
         im.ephemeral = was
     print("ok: every code of check is explained")

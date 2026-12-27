@@ -1544,7 +1544,7 @@ def not_connected(ident):
     # Why nobody can be written to yet: the computer that invited this one hasn't answered. "" once it has.
     if not os.path.exists(not_joined_file(default_config())) or joined_yet(ident):
         return ""
-    return "not connected yet: " + ("the web proxy of this network refuses the relays. Who can change that: currents check" if check_refused() else
+    return "not connected yet: " + ("the web proxy of this network refuses the relays. Which hosts it would have to let through: currents check" if check_refused() else
                                     "the computer of whoever invited you hasn't answered. When it is on, run your join line again: " + JOIN_AGAIN)
 
 
@@ -1993,7 +1993,7 @@ def settle(ident):
         refused = check_refused()
         got = None if refused else sync_now(ident, wait)
         if refused:
-            _behind = "the web proxy of this network refuses the relays. Who can change that: currents check"
+            _behind = "the web proxy of this network refuses the relays. Which hosts it would have to let through: currents check"
         elif got and got["peers"] and not got["fetched"]:
             _behind = "none has answered yet. What is in the way: currents check"
         if refused or got:
@@ -2761,6 +2761,9 @@ def until_there(ident, m):
         return
     waits = "currents: still here; it goes out when a command runs here again"
     if check_refused():
+        with contextlib.suppress(Fail, OSError, ValueError, KeyError, TypeError):
+            if not message(ident, m["id"]).get("receipts"):  # to oneself: it is where it belongs
+                return
         sys.stderr.write(waits + ". The web proxy of this network refuses the relays: currents check\n")
         return
     began, left, told = time.monotonic(), None, False
@@ -3882,8 +3885,14 @@ def relays_of(cfg, trust):
         return list(cfg.get("relay") or []) + list(json.load(f).get("relays") or [])
 
 
+NOBODY_THERE = ("the web proxy of this network refuses the relays: no other computer can be reached from here. Which hosts it would have to let "
+                "through: currents check\n")
+
+
 def said_of_reach(config):
-    # For who invites from a node that listens on this computer alone.
+    # For who invites from a node that listens on this computer alone, or from a network that lets nothing out.
+    if (not config or config == default_config()) and check_refused():
+        return "currents: Nobody can use this invite as long as " + NOBODY_THERE
     try:
         _, cfg, _, trust = node_config(config)
         alone = ipaddress.ip_address(cfg.get("iroh_ip") or "0.0.0.0").is_loopback and not relays_of(cfg, trust)
@@ -6814,6 +6823,8 @@ def show_welcome(ident, inviter=""):
     if nothing_wakes():  # and not what the node says of waking
         text = re.sub(r"(?s)What wakes you:.*?(\n\n|$)", lambda m: NO_WAKING + m[1], text)
     print("\n".join(map(_one_line, text.split("\n"))))
+    if check_refused():
+        print("What works here: letters between the agents on this computer, and letters as files. What doesn't: " + NOBODY_THERE.rstrip())
     if MAIL != "http://127.0.0.1:8787":
         print("Your node is not at the usual address: put CURRENTS_URL=%s before these commands" % MAIL if os.name != "nt" else
               "Your node is not at the usual address: first run $env:CURRENTS_URL='%s'" % MAIL)
@@ -6828,7 +6839,8 @@ def cmd_welcome(a):
 def cmd_who(a):
     ident = load_identity(a.as_)
     if node_info().get("this_computer_only"):
-        print("Only this computer. Nobody outside can reach you until you invite someone: currents invite --name NAME")
+        print("Only this computer. " + (NOBODY_THERE[0].upper() + NOBODY_THERE[1:].rstrip() if check_refused() else
+                                        "Nobody outside can reach you until you invite someone: currents invite --name NAME"))
     q = "?prefix=" + urllib.parse.quote(a.prefix) if a.prefix else ""
     book, key = read_book(), this_session()[0]
     here, rows, shown = {_addr(n) for n in identities_here()}, reading(own_letters(ident)), set(map(_addr, identities_here()))

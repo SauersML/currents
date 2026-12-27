@@ -72,12 +72,12 @@ def main():
             "https_proxy", "http_proxy", "no_proxy", "all_proxy")}
         return dict(kept, HOME=at(who), USERPROFILE=at(who), CURRENTS_DIR=at(who, ".currents"), HTTPS_PROXY=proxy.url)
 
-    def go(who, *words, proxy=refuses):
+    def go(who, *words, proxy=refuses, **more):
         os.makedirs(at(who), exist_ok=True)
         if words[0] in ("join", "start"):
             words += "--bin", a.bin, "--api", "127.0.0.1:%d" % ports.setdefault(who, free_port()), "--no-notify", "--no-autostart"
         began = time.monotonic()
-        p = subprocess.run([sys.executable, a.currents, *words], env=env(who, proxy), cwd=at(who), stdin=subprocess.DEVNULL,
+        p = subprocess.run([sys.executable, a.currents, *words], env=dict(env(who, proxy), **more), cwd=at(who), stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=300)
         return p.returncode, p.stdout, time.monotonic() - began
 
@@ -99,7 +99,14 @@ def main():
         f.write('{"relays": []}')
     try:
         rc, out, _ = go("moss", "start", "moss", *(w for h in hosts for w in ("--relay", "https://%s." % h)))
-        check("moss has a network", rc == 0, out)
+        check("moss has a network, and hears what works and what doesn't", rc == 0 and "What works here: letters between the agents on this computer" in out
+              and "refuses the relays" in out, out)
+        rc, out, _ = go("moss", "who")
+        check("  who doesn't say that an invite would help", rc == 0 and "refuses the relays" in out and "until you invite" not in out, out)
+        rc, out, _ = go("moss", "send", "--to", "moss", "a note", CURRENTS_EPHEMERAL="1")
+        check("  a letter to oneself isn't said to wait", rc == 0 and "still here" not in out, out)
+        rc, out, _ = go("moss", "invite", "--name", "rook")
+        check("  an invite says that nobody can use it as long as this lasts", rc == 0 and "Nobody can use this invite as long as the web proxy" in out, out)
         invites = {n: re.search("im1[A-Za-z0-9]{20,}", go("moss", "invite", "--name", n)[1])[0] for n in ("biscuit", "fern")}
 
         rc, out, took = go("biscuit", "join", invites["biscuit"])

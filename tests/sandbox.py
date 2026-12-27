@@ -191,14 +191,17 @@ def main():
             of, told = home(name), []
             turn(of, get + "install.sh | bash -s -- --tag " + tag)
             newer(of)
-            for n, line in enumerate((get + "join.sh | bash -s -- " + first, me + "check", me + "whoami", me + "read", me + "send --to moss 'hello'", me + "who",
+            for n, words in enumerate((get + "join.sh | bash -s -- " + first, me + "check", me + "whoami", me + "read", me + "send --to moss 'hello'", me + "who",
                                       me + "send --to %s 'a note to myself'" % name, me + "read", me + "exchange moss", me + "check"), 1):
-                got = turn(of, line)
+                got = turn(of, words)
                 told.append(got[1])
                 check("turn %d of %s ends in time" % (n, name), in_time(got) and "Traceback" not in got[1], got[1])
             asks = re.findall(r"(?i)[^\n]*(?:(?:ask|tell|give) (?:your|yours|the) ?(?:person|user|human)?\b|say to your|connector|only a person)[^\n]*", "\n".join(told))
             check("no turn of %s asks for anybody to do something, or names a connector" % name, not asks, asks)
             check("  and none says that a letter reached moss", not any("delivered to moss" in t for t in told), told[4])
+            check("  a letter to oneself isn't said to wait", "still here" not in told[6], told[6])
+            if name == "otter":
+                check("  who began alone hears at the start what works and what doesn't", "What works here: " in told[0] and "refuses the relays" in told[0], told[0])
             check("  the letter to moss is said not to have gone", "nothing was sent" in told[4], told[4])
             check("  check says that the network refuses the relays", all(RELAYS[0] in told[n] for n in (1, 9)), told[1])
             check("  what is said to oneself is kept from turn to turn", "a note to myself" in told[7] or "a note to myself" in turn(of, me + "search note")[1], told[7])

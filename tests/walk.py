@@ -188,7 +188,7 @@ def several_lines(moss):
     env = dict(os.environ, PATH=os.path.dirname(CURRENTS) + os.pathsep + os.environ["PATH"])
     for sh in ("powershell", "pwsh") if WINDOWS else ("sh",):
         word = uuid.uuid4().hex[:10]
-        lines = ["first " + word, "", "Gr\u00fc\u00dfe, 100% sure", "last " + word]
+        lines = ["first " + word, "", "Gr\u00fc\u00dfe from the \"far\" coast", "last " + word]
         if WINDOWS:
             text = "$OutputEncoding = [Text.UTF8Encoding]::new()\n@'\n%s\n'@ | currents send --to moss -\n" % "\n".join(lines)
         else:
@@ -331,9 +331,14 @@ def program(key, p, moss, called):
     typed(CURRENTS, "restart")
     since = len(Model.asked)
     word = moss.letter(name)
-    if not p.wakes:
+    came = p.wakes and comes(word, since, 120, "the same session")
+    for _ in range(0 if p.wakes else 4):  # after a restart on Windows it can take half a minute to get here
         w.type("anything")
-    check("%s: a letter still comes" % p.title, comes(word, since, 120, "the same session"), w.screen())
+        came = comes(word, since, 20, "the same session, with a prompt")
+        if came:
+            break
+        quiet(w)
+    check("%s: a letter still comes" % p.title, came, w.screen())
     quiet(w)
     word = "after" + uuid.uuid4().hex[:10]
     says(w, 'CALL send {"to": "moss", "text": "%s"}' % word, "send")

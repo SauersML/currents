@@ -2188,6 +2188,10 @@ impl Ctx {
             if scoped && trust.can("pull", now) { accepts.insert(*peer.as_bytes()); } else { accepts.remove(peer.as_bytes()); }
         }
         node.gives_receipts.lock().unwrap().insert(*peer.as_bytes(), !scoped_there || trust.can("guest_receipts", now));
+        {
+            let mut tells = node.tells_vouches.lock().unwrap();
+            if scoped_there { tells.remove(peer.as_bytes()); } else { tells.insert(*peer.as_bytes()); }
+        }
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let anchor_ts = trust.can("anchor_ts", now);

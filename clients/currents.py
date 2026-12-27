@@ -5173,38 +5173,202 @@ def stop_for_good(config):
     return bool(file)
 
 
-def put_network_aside(config, inv):
-    # The network that this computer is in, with its keys and mail, goes into a folder beside it, so that INV can be taken. Nothing is
-    # deleted. Returns whether launchd or systemd runs the node: it is to run the new one, too.
-    folder = os.path.dirname(config)
-    network, _ = network_here(config)
-    use_node(node_config(config)[1])
-    seed = node_config(config)[2]
-    service = stop_for_good(config)
-    old = tempfile.mkdtemp(prefix="network-", dir=DIR)
-    bound = inv["for_key_prefix"] and os.path.exists(seed)
-    if bound:  # an invite for this computer's node key: that one is needed here, too
-        shutil.copy2(seed, os.path.join(old, "node.seed"))
-    names = [n for n in ("data", "members.json", "node.pid", "not-joined", "stopped", "woken", "node.log", "node.seed", "config.json") if os.path.lexists(os.path.join(folder, n))]
-    put_aside(folder, [n for n in names if not (bound and n == "node.seed")], old)
-    # The agents' keys for that network alone. One that is used on another, too, stays.
-    mine = [n for n in identities_here() if set(_read_identity(n).get("networks") or [network]) <= {network}]
-    os.makedirs(os.path.join(old, "identities"), mode=0o700)
+class Moves:
+    """Files moved and written one after the other, all of it or none: when a step fails or is interrupted, those before it are taken back."""
+    def __init__(self):
+        self.back = []  # how each step is taken back; noted before it is done
+
+    def folder(self, prefix):
+        old = tempfile.mkdtemp(prefix=prefix, dir=DIR)
+        self.back.append(lambda: os.path.isdir(old) and os.rmdir(old))
+        if os.name == "nt":
+            restrict(old, folder=True)
+        return old
+
+    def inside(self, path):
+        self.back.append(lambda: os.path.isdir(path) and os.rmdir(path))
+        os.makedirs(path, mode=0o700, exist_ok=True)
+
+    def move(self, path, to):
+        if os.path.lexists(to):
+            raise FileExistsError(errno.EEXIST, "it is there already", to)
+        self.back.append(lambda: os.path.lexists(to) and _while_open_elsewhere(os.replace, to, path))
+        until = time.monotonic() + FORGET_WAIT
+        while True:
+            try:
+                return os.replace(path, to)
+            except PermissionError:  # Windows moves nothing that is open, and lets go of a node's files a little after it has ended
+                if time.monotonic() >= until:
+                    raise
+                time.sleep(0.2)
+
+    def write(self, path, data):
+        was = None
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                was = f.read()
+        self.back.append(lambda: write_private(path, was) if was is not None else os.path.exists(path) and os.unlink(path))
+        write_private(path, data)
+
+    def undo(self):
+        # Every step is tried, whatever becomes of the others. Returns whether all is as it was.
+        whole = True
+        while self.back:
+            try:
+                self.back.pop()()
+            except OSError:
+                whole = False
+        return whole
+
+
+NETWORK_FILES = ("data", "members.json", "node.pid", "not-joined", "stopped", "woken", "node.log", "node.seed", "config.json")
+
+
+def keys_for(network):
+    # The agents that have a key here for NETWORK alone. One that is used on another, too, stays where it is.
+    return [n for n in identities_here() if set(_read_identity(n).get("networks") or [network]) <= {network}]
+
+
+def pack_network(moves, config, keep_key=False):
+    # What this computer has of its network, with its keys and mail, goes into a folder beside it. Returns the folder. KEEP_KEY: the
+    # node's key is needed here, too, so a copy goes.
+    folder, network = os.path.dirname(config), network_here(config)[0]
+    mine, known = keys_for(network) if network else [], known_nodes()
+    old = moves.folder("network-" if network else "unused-")
+    for n in NETWORK_FILES:
+        path = os.path.join(folder, n)
+        if n == "node.seed" and keep_key:
+            with open(node_config(config)[2], "rb") as f:
+                moves.write(os.path.join(old, n), f.read())
+        elif os.path.lexists(path):
+            moves.move(path, os.path.join(old, n))
+    if not network:
+        return old
+    moves.inside(os.path.join(old, "identities"))
     for name in mine:
-        _while_open_elsewhere(os.replace, ident_path(name), os.path.join(old, "identities", os.path.basename(ident_path(name))))
+        moves.move(ident_path(name), os.path.join(old, "identities", os.path.basename(ident_path(name))))
     if os.path.exists(book_path()) and not identities_here():
-        _while_open_elsewhere(os.replace, book_path(), os.path.join(old, os.path.basename(book_path())))
-    known = known_nodes()
+        moves.move(book_path(), os.path.join(old, os.path.basename(book_path())))
     if MAIL in known:
-        write_private(os.path.join(old, "nodes.json"), json.dumps({MAIL: known.pop(MAIL)}, indent=1))
-        write_private(known_nodes_path(), json.dumps(known, indent=1))
-    _node_info.clear()
-    sys.stderr.write("currents: the network that was here is now in %s, with its keys and its mail. Nothing was deleted\n" % old)
-    return service
+        moves.write(os.path.join(old, "nodes.json"), json.dumps({MAIL: known.pop(MAIL)}, indent=1))
+        moves.write(known_nodes_path(), json.dumps(known, indent=1))
+    return old
+
+
+@contextlib.contextmanager
+def all_or_nothing(config):
+    # Steps with the network that is here, while no other command starts its node. What fails takes all of them back, and starts the node again.
+    use_node(node_config(config)[1])
+    ran, moves = node_up(5) or bool(node_processes(config)), Moves()
+    try:
+        yield moves
+    except BaseException as e:
+        whole = moves.undo()
+        _node_info.clear()
+        runs = "" if ran else " Its node is off, as before."
+        if ran and whole:
+            try:
+                use_node(node_config(config)[1])
+                if not node_up(5):
+                    with contextlib.redirect_stdout(sys.stderr):
+                        restart_node(argparse.Namespace(config=config, bin=None), config)
+            except (Fail, OSError) as why:
+                runs = " Its node didn't start again (%s): currents restart" % _one_line(str(why))
+        if not isinstance(e, (Fail, OSError)):
+            raise
+        raise Fail("%s. %s%s" % (str(e).rstrip("."), "The network that was here is back as it was." if whole else
+                                 "Not all of the network that was here could be put back: look in %s for folders network-*. Nothing was deleted." % DIR, runs)) from None
+
+
+def way_back(old, a):
+    return as_typed("currents", "join", "--put-back", old, *(["--config", os.path.abspath(a.config)] if a.config else []))
+
+
+def aside_said(old, a):
+    sys.stderr.write("currents: the network that was here is now in %s, with its keys and its mail. Nothing was deleted. To go back to it: %s\n"
+                     % (old, way_back(old, a)))
+
+
+def put_network_back(config, a):
+    # `join --put-back FOLDER`: the network that --put-aside put there is this computer's again, and the one that is here now goes aside.
+    old, folder = os.path.abspath(a.put_back), os.path.dirname(config)
+    if not os.path.isfile(os.path.join(old, "config.json")) or os.path.realpath(old) == os.path.realpath(folder):
+        raise Fail("%s holds no network that was put aside; nothing was changed" % old)
+    keys = os.path.join(old, "identities")
+    names = [n[:-5] for n in sorted(os.listdir(keys)) if n.endswith(".json")] if os.path.isdir(keys) else []
+    if not has_config(config):
+        raise Fail("there is no node here at %s; nothing was changed" % config)
+    with setting_up(config):
+        stay = set(identities_here()) - set(keys_for(network_here(config)[0]))
+        both = [n for n in names if n in stay]
+        if both:
+            raise Fail("%s has another key here, which is used on another network, too; nothing was changed" % name_list(both))
+        with all_or_nothing(config) as moves:
+            stop_for_good(config)
+            now = pack_network(moves, config)
+            for n in NETWORK_FILES:
+                if os.path.lexists(os.path.join(old, n)):
+                    moves.move(os.path.join(old, n), os.path.join(folder, n))
+            for n in names:
+                moves.move(os.path.join(keys, n + ".json"), ident_path(n))
+            book = os.path.join(old, os.path.basename(book_path()))
+            if os.path.exists(book) and not os.path.exists(book_path()):
+                moves.move(book, book_path())
+            if os.path.exists(os.path.join(old, "nodes.json")):
+                with open(os.path.join(old, "nodes.json"), encoding="utf-8") as f:
+                    moves.write(known_nodes_path(), json.dumps(dict(known_nodes(), **json.load(f)), indent=1))
+            _node_info.clear()
+            use_node(node_config(config)[1])
+            with contextlib.redirect_stdout(sys.stderr):
+                restart_node(argparse.Namespace(config=config, bin=a.bin), config)
+    for done in ((os.unlink, os.path.join(old, "nodes.json")), (os.rmdir, keys), (os.rmdir, old)):  # what is left of it is empty
+        with contextlib.suppress(OSError):
+            done[0](done[1])
+    aside_said(now, a)
+    print("this computer is in its earlier network again%s" % (", as " + name_list(names) if names else ""))
+
+
+def may_put_aside(config, inv, a):
+    # Everything that can refuse, before anything of the network that is here is touched.
+    _, cfg, seed, _ = node_config(config)
+    if inv["for_key_prefix"]:
+        for_this_key(inv, config, a)
+    if not a.reuse_identity:
+        moved = keys_for(network_here(config)[0])
+        for name in inv["names"]:
+            if name not in moved and os.path.exists(ident_path(name)):
+                other_network(_read_identity(name), inv["network"])
+    known_nodes()
+    if a.listen and a.listen.rpartition(":")[2] != str(cfg.get("iroh_port")):  # its own port is free once it has ended
+        listen_port(a)
+
+
+def for_this_key(inv, config, a):
+    # Bound to a node key: the one `nodekey` made here, or the invite is someone else's.
+    folder = os.path.dirname(config)
+    key = new_node_key(node_exe(a), folder) if os.path.exists(os.path.join(folder, "node.seed")) else ""
+    raw = base64.urlsafe_b64decode(key[8:] + "=" * (-len(key[8:]) % 4)) if key else b""
+    if b64u(raw[:4]) != inv["for_key_prefix"]:
+        raise Fail("this invite is for another node key: send the inviter this host's key (currents nodekey) "
+                   "and join with the invite they make for it")
 
 
 def cmd_join(a):
     config = os.path.abspath(a.config or default_config())
+    if a.put_back:
+        return put_network_back(config, a)
+    if not a.invite:
+        raise Fail("join needs the invite: currents join 'im1...'")
+    a.aside = None
+    try:
+        return join_with(a, config)
+    except Fail:
+        if a.aside:
+            aside_said(a.aside, a)  # once more, near the end
+        raise
+
+
+def join_with(a, config):
     a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
     try:
         inv = read_invite(node_exe(a), a.invite)
@@ -5216,7 +5380,8 @@ def cmd_join(a):
         inv = {"names": out["names"], "network": out["network"]}
     here, others = network_here(config)
     service = False
-    if here and here != inv["network"] and not never_joined(config):
+    moving = bool(here and here != inv["network"] and not never_joined(config))
+    if moving:
         if not a.put_aside:
             # In one line, as join.sh shows the last one.
             raise Fail("this computer is in another network already, and it can be in one only. %s. To leave that one and take this invite "
@@ -5226,24 +5391,39 @@ def cmd_join(a):
                            % (others, " is" if others == 1 else "s are"),
                            as_typed("currents", "join", "--put-aside", a.invite.strip(), *(["--config", config] if a.config else []))))
         a.api = node_config(config)[1].get("api_listen", a.api)
-        service = put_network_aside(config, inv)
-    if not a.reuse_identity:
+        may_put_aside(config, inv, a)
+    elif not a.reuse_identity:
         # Before the invite's one-time nonce is spent, so a refusal can be retried with --reuse-identity.
         for name in inv["names"]:
             if os.path.exists(ident_path(name)):
                 other_network(_read_identity(name), inv["network"])
-    folder = os.path.dirname(config)
-    fresh = not has_config(config) and nothing_there(config, a)
-    if fresh:
-        if inv["for_key_prefix"]:
-            # Bound to a node key: the one `nodekey` made here, or the invite is someone else's.
-            key = new_node_key(node_exe(a), folder) if os.path.exists(os.path.join(folder, "node.seed")) else ""
-            raw = base64.urlsafe_b64decode(key[8:] + "=" * (-len(key[8:]) % 4)) if key else b""
-            if b64u(raw[:4]) != inv["for_key_prefix"]:
-                raise Fail("this invite is for another node key: send the inviter this host's key (currents nodekey) "
-                           "and join with the invite they make for it")
+    fresh = moving or not has_config(config) and nothing_there(config, a)
+    if fresh and not moving and inv["for_key_prefix"]:
+        for_this_key(inv, config, a)
     with setting_up(config):
-        if has_config(config):
+        if moving:
+            if network_here(config)[0] != here:
+                raise Fail("another command has just changed this computer's network; nothing was changed. Run the same again")
+            with all_or_nothing(config) as moves:
+                service = bool(service_file(config))
+                stop_for_good(config)
+                a.aside = pack_network(moves, config, keep_key=bool(inv["for_key_prefix"]))
+                _node_info.clear()
+                try:
+                    first_run(config, inv, a)
+                except BaseException:
+                    a.aside = None
+                    # What the new node left goes out of the way of the old one.
+                    if has_config(config):
+                        for p in node_processes(config):
+                            signal_node(p, proc_start(p), signal.SIGTERM)
+                        store_free(config, FORGET_WAIT)
+                    left = Moves()
+                    with contextlib.suppress(OSError):  # it goes away again if there was nothing
+                        os.rmdir(pack_network(left, config))
+                    raise
+            aside_said(a.aside, a)
+        elif has_config(config):
             _, _, _, trust = node_config(config)
             with open(trust, encoding="utf-8") as f:
                 network = json.load(f).get("network")
@@ -5251,7 +5431,7 @@ def cmd_join(a):
                 raise Fail("this computer's node (%s) is on another network than the invite; nothing was changed. Run the same again" % config)
         if not has_config(config):
             first_run(config, inv, a)
-        elif not bring_up(config, a):
+        elif not moving and not bring_up(config, a):
             raise Fail("the node for %s is not running. %s" % (config, start_again(config)))
     if service:
         with contextlib.redirect_stdout(sys.stderr):
@@ -12713,7 +12893,7 @@ def main():
     p.add_argument("--remove", choices=("codex",), help="take the entry that join made out of Codex's config.toml instead")
     p.set_defaults(fn=cmd_mcp)
     p = join = sub.add_parser("join", help="join a network with an invite: sets up this host's node if there is none")
-    p.add_argument("invite")
+    p.add_argument("invite", nargs="?")
     p.add_argument("--config", help="the node's config (default ~/.currents/node/config.json, made on first join)")
     p.add_argument("--bin", help="first join: the currents-node binary (default: on PATH)")
     p.add_argument("--api", default="127.0.0.1:8787", help="first join: the node's loopback API address")
@@ -12722,6 +12902,7 @@ def main():
     p.add_argument("--no-notify", action="store_true", help="leave the settings of your agent programs alone")
     p.add_argument("--put-aside", action="store_true", help="leave the network that this computer is in, such as one you started "
                    "yourself, and take this invite. Nothing is deleted: its keys and mail go into a folder beside")
+    p.add_argument("--put-back", metavar="FOLDER", help="go back to the network that --put-aside put into FOLDER; the one that is here goes aside")
     p.add_argument("--reuse-identity", action="store_true",
                    help="use an identity made for another network here too (links you across them; default: refuse)")
     p.add_argument("--lookalike", action="append", metavar="NAME",

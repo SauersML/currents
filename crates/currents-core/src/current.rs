@@ -941,6 +941,29 @@ mod tests {
         assert_eq!(there(&[first, gone(&none)]), "alice", "the creator had not heard of them");
     }
 
+    /// An add that counts only from a member waits like any other while its writer is out. It counts again once somebody else has
+    /// brought its writer back, and not by the writer's own word.
+    #[test]
+    fn an_add_that_only_a_member_may_make_waits_for_its_writer() {
+        let names = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        let (carol, bob, remove) = (Event::Add { members: names(&["carol"]) }, Event::Add { members: names(&["bob"]) }, Event::Remove { members: names(&["bob"]) });
+        let none = BTreeSet::new();
+        for private in [false, true] {
+            let create = Event::Create { private, history: History::Full, topic: String::new(), members: names(&["bob"]) };
+            let e = |id: &'static str, ts, from, event, known| Folded { id, ts, from, event, known, after: &[] };
+            let steps = [e("c", "2026-12-26T10:00:00.000Z", "alice", &create, None), e("a", "2026-12-26T10:01:00.000Z", "bob", &carol, None),
+                         e("r", "2026-12-26T10:02:00.000Z", "alice", &remove, Some(&none))];
+            let there = |by: Option<&'static str>| {
+                let back = by.map(|by| e("b", "2026-12-26T10:03:00.000Z", by, &bob, None));
+                let mut all: Vec<Folded> = steps.iter().copied().chain(back).collect();
+                fold_with("alice/tea", &mut all, None, &|id| id == "a" || (id == "b" && by == Some("bob"))).members.into_keys().collect::<Vec<_>>().join(" ")
+            };
+            assert_eq!(there(None), "alice", "private {private}");
+            assert_eq!(there(Some("bob")), "alice", "private {private}: it adds itself");
+            assert_eq!(there(Some("alice")), "alice bob carol", "private {private}");
+        }
+    }
+
     /// An add that names a later change, which comes late, stands after that one and after a removal dated between the two. It brings
     /// back nobody whom that removal took out, unless it names the removal or is dated after it. Whom else it adds is in.
     #[test]

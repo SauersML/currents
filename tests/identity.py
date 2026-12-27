@@ -324,9 +324,9 @@ def main():
 
         # a's operator vouches for bob's while neither b nor c hears it, and then a is off.
         def older(h, name):
-            # As if the recovery had been made ten minutes ago.
+            # As if the recovery had been made eleven minutes ago.
             i = file(h, name)
-            i["pending"]["made"] = int(time.time()) - 600
+            i["pending"]["made"] = int(time.time()) - 660
             write_private_json(net.ident(h, name), i)
             return i
         lose("b", "bob")
@@ -336,7 +336,7 @@ def main():
         made = file("b", "bob")
         check("the file has the key of that alone", made["id"] == made["pending"]["id"] and "previous" not in made)
         rc, out, err = recover("b", "bob", 2)
-        check("a second within five minutes is refused, with the time left", rc != 0 and re.search(r"vouch for it for 4 min \d+ s", err)
+        check("a second is refused at once, with the time left", rc != 0 and re.search(r"others still can for 9 min \d+ s", err)
               and file("b", "bob") == made, out + err)
         net.nodes["b"].stop()
         net.nodes["c"].stop()
@@ -350,7 +350,7 @@ def main():
               and file("b", "bob") == made, out + err)
         net.start("a")
         rc, out, err = recover("b", "bob", 2)
-        check("a is back: its word is heard, and there is no second", rc != 0 and "1 of the 2 witnesses it needs have vouched" in err
+        check("a is back: its word is heard, and too few are left for a second", rc != 0 and "1 of the 2 witnesses it needs vouched" in err
               and file("b", "bob") == made, out + err)
 
         # Nobody has vouched for erin's.
@@ -368,7 +368,8 @@ def main():
         rc, out, err = recover("c", "erin", 3)
         check("not while a is off", rc != 0 and net.pub["a"] in err and file("c", "erin")["id"] == made["id"], out + err)
         rc, out, err = recover("c", "erin", 4, "--replace")
-        check("unless she says that it is to be given up", rc == 0 and file("c", "erin")["id"] != made["id"], out + err)
+        check("nor with --replace: without a there are too few witnesses", rc != 0 and "too few witnesses for another" in err
+              and file("c", "erin")["id"] == made["id"], out + err)
     finally:
         net.stop()
     report(work)

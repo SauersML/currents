@@ -1123,6 +1123,40 @@ pub(crate) mod tests {
         assert_eq!((later.sn, later.status, later.key.id()), (1, Status::Live, k2.public()));
     }
 
+    /// The agent made another recovery without it. Its own vouch for the first changes nothing, before or after the others'.
+    #[test]
+    fn a_witness_that_vouched_for_another_recovery_comes_to_the_same_log() {
+        for n in 2..=kel::MAX_WITNESSES { assert!(2 * usize::from(kel::vouch_threshold(n)) > n, "{n}: two recoveries can both be vouched"); }
+        for first in [true, false] {
+            let (node, alice, node_b, _list, _rx) = setup();
+            let third = Seed::generate();
+            let w = Witnesses::new(vec![node.seed.public(), node_b.public(), third.public()]).unwrap();
+            let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), w.clone());
+            node.take_kel(&icp.encode(), true).unwrap();
+            let recover = |key: &Seed| {
+                let mut e = Event { net: icp.net, aid: icp.aid, sn: 1, prev: icp.digest(), ts: now(),
+                                    payload: Payload::Recovery { key: KeyPair::ed25519(key.clone()).spec(), next: [1; 32], witnesses: w.clone(),
+                                                                 eff: now() + 1000 + kel::RECOVERY_WAIT_MS },
+                                    sigs: vec![] };
+                e.sign(ROLE_KEY, &KeyPair::ed25519(key.clone()));
+                e
+            };
+            let (k1, k2) = (Seed::generate(), Seed::generate());
+            let (lost, made) = (recover(&k1), recover(&k2));
+            if first { node.kel_vouch(&lost.encode()).unwrap(); }
+            for by in [&node_b, &third] { node.take_kel(&Receipt::sign(by, kel::VOUCH, &made, now()).encode(), true).unwrap(); }
+            node.take_kel(&made.encode(), true).unwrap();
+            if !first {
+                node.take_kel(&Receipt::sign(&node.seed, kel::VOUCH, &lost, now()).encode(), true).unwrap();
+                node.take_kel(&lost.encode(), true).unwrap();
+            }
+            let log = node.store.kel_log(&icp.aid).unwrap();
+            assert!(log.events.contains_key(&lost.digest()) && log.events.contains_key(&made.digest()));
+            let s = log.resolve(&icp.aid, now() + 2 * kel::RECOVERY_WAIT_MS).unwrap();
+            assert_eq!((s.sn, s.status, s.key.id()), (1, Status::Live, k2.public()));
+        }
+    }
+
     #[test]
     fn a_node_vouches_only_as_a_witness_and_not_against_a_rotation_it_receipted() {
         let (node, alice, node_b, _list, _rx) = setup();

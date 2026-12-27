@@ -1016,36 +1016,53 @@ def prefix_free(prefix):
 
 
 def change_trust(path, change):
-    # CHANGE(trust, this node's entry) edits the trust file at PATH, which gets the next revision number; then wait until
+    # CHANGE(trust, this node's entry) edits the trust file at PATH, which gets a higher revision number; then wait until
     # the node goes by it (it looks every second or two). The node writes this file too (when an invite is taken), and so
-    # may a person: when it isn't what was read any more, the change is made again on what is there now.
+    # may a person: when it isn't what was read any more, the change is made again on what is there now. Also when it was written
+    # right after this, without the change. So CHANGE has to leave a trust file alone that has the change already.
+    until = None
     for _ in range(50):
         with _CursorLock(path):
             raw = read_held(path)
             trust = json.loads(raw)
             change(trust, next(n for n in trust["nodes"] if n["key"] == node_key()))
             _node_info.pop(MAIL, None)
-            trust["seq"] = max(int(trust.get("seq") or 0), int(node_info().get("members_seq") or 0)) + 1
+            # By two: a join in this moment has the number after the last one, and the node takes only a higher one than its own.
+            trust["seq"] = max(int(trust.get("seq") or 0), int(node_info().get("members_seq") or 0)) + 2
+            text = json.dumps(trust, indent=1)
             try:
                 # Asked last, after all that takes time: a join that the node wrote meanwhile would be gone.
-                write_private(path, json.dumps(trust, indent=1), still=lambda: read_held(path) == raw)
-                break
+                write_private(path, text, still=lambda: read_held(path) == raw)
             except Changed:
-                pass
+                text = None
             except PermissionError:
                 if os.name != "nt":
                     raise
                 raise Busy("the trust file %s is busy: another program has it open, so it was left as it is; try again. If it "
                            "stays so, look whether this user may write that file" % path) from None
+        until = until or time.monotonic() + 20
+        while text and time.monotonic() < until:
+            _node_info.pop(MAIL, None)
+            taken = node_info().get("members_seq", 0) >= trust["seq"]
+            try:
+                now = read_held(path)
+            except Busy:
+                time.sleep(0.2)
+                continue
+            if now != text:
+                there = json.loads(now)
+                change(there, next(n for n in there["nodes"] if n["key"] == node_key()))
+                if there != json.loads(now):
+                    text = None  # without the change: once more
+                    break
+                text = now
+            if taken:
+                return
+            time.sleep(0.2)
+        if text:
+            raise Fail("the node has not taken the changed trust file %s within 20 s; its log says why" % path)
         time.sleep(0.1)
-    else:
-        raise Fail("the trust file %s keeps changing, so it was left as it is; try again" % path)
-    for _ in range(100):
-        _node_info.pop(MAIL, None)
-        if node_info().get("members_seq", 0) >= trust["seq"]:
-            return
-        time.sleep(0.2)
-    raise Fail("the node has not taken the changed trust file %s within 20 s; its log says why" % path)
+    raise Fail("the trust file %s keeps changing, and the change isn't in it; try again" % path)
 
 
 def cover_name(name, book):
@@ -1482,13 +1499,39 @@ def cmd_allow(a):
             node = theirs(trust, me)
             if not node:
                 raise Fail("no other computer has the name %s here any more" % prefix[:-1])
-            node["names"] = list(node["names"]) + [prefix]
+            if prefix not in node["names"]:
+                node["names"] = list(node["names"]) + [prefix]
         change_trust(path, widen)
     print("allowed: this node takes mail from every name under %s that %s's computer certifies" % (prefix, prefix[:-1]))
     others = [e for n in trust["nodes"] if n is not node for e in n.get("names") or []] + [m["name"] for m in trust.get("members") or []]
     like = next((e for e in others if _mistaken(prefix, e)), None)
     if like:
         print("%s looks like %s, which is somebody else here" % (prefix, like))
+
+
+def let_in_now():
+    # The other computers that the running node lets in, whatever its trust file says; None if no agent here can ask it.
+    for name in identities_here():
+        try:
+            nodes = api(_load_identity(name, create=False), "GET", "/api/readers", timeout=10)["nodes"]
+            return [n for n in nodes if n["key"] != node_key() and isinstance(n["names"], list)]
+        except (Fail, OSError, HTTPException, ValueError, LookupError, TypeError):
+            pass
+    return None
+
+
+def put_out(path, key, drop):
+    # DROP takes the computer with KEY off the trust file at PATH. True once neither the file nor the running node has it; False if it is
+    # off the file and nobody here can ask the node. Fails otherwise: whoever puts somebody out goes by that. A node that has just written the file itself may have a number as high as ours
+    # and then doesn't take ours; the next one is higher.
+    for _ in range(5):
+        change_trust(path, drop)
+        nodes = let_in_now()
+        if nodes is None:
+            return False
+        if not any(n["key"] == key for n in nodes + json.loads(read_held(path))["nodes"]):
+            return True
+    raise Fail("the node goes on letting it in")
 
 
 def cmd_remove(a):
@@ -1504,7 +1547,8 @@ def cmd_remove(a):
 
     def theirs(trust, me):
         return next((n for n in trust["nodes"] if n is not me and want in map(_addr, n.get("names") or [])), None)
-    node = theirs(trust, me)
+    # Or it is off the file already, and the node hasn't taken that.
+    node = theirs(trust, me) or theirs({"nodes": let_in_now() or []}, me)
     if not node:
         others = [e for n in trust["nodes"] if n is not me for e in n.get("names") or []]
         raise Fail("no other computer has the name %s here, so nothing was changed.%s" % (
@@ -1531,15 +1575,17 @@ def cmd_remove(a):
                 failed.append("%s could not be taken out of %s: %s" % (", ".join(there), r["id"], e))
 
     def drop(trust, me):
-        node = theirs(trust, me)
-        if node:  # else somebody else took it off meanwhile
-            trust["nodes"].remove(node)
+        if any(n["key"] == node["key"] for n in trust["nodes"]):  # else somebody else took it off meanwhile
+            trust["nodes"] = [n for n in trust["nodes"] if n["key"] != node["key"]]
             trust["scoped"] = [s for s in trust.get("scoped") or [] if s["key"] != node["key"]]
     try:
-        change_trust(path, drop)
-    except Busy as e:
-        raise Fail("the computer of %s is still let in here%s: %s. Then run the same command again" % (
-            ", ".join(names), ", though out of the currents made here" if out else "", e)) from None
+        sure = put_out(path, node["key"], drop)
+    except (Fail, OSError, HTTPException, ValueError) as e:
+        raise Fail("%s is NOT out%s: %s. What to do: run the same command again. If it says this again: currents restart, "
+                   "then the same command once more" % (", ".join(names), ", though out of the currents made here" if out else "", e)) from None
+    if not sure:
+        raise Fail("%s is off the trust file, but no agent here could ask the running node whether it goes by that. To be sure that it is "
+                   "out: currents restart" % ", ".join(names))
     print("removed the computer of %s: this node takes no more mail from it and sends it none" % ", ".join(names))
     if out:
         print("out of the currents made here: " + ", ".join(map(_name, dict.fromkeys(out))))

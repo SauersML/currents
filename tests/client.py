@@ -2977,6 +2977,7 @@ def remove_computer():
         did.append((ident["name"], body["op"], body["current"], body["members"], len(trust()["nodes"])))
         return {}
     im.current_api = current_api
+    im.api = lambda ident, method, path, *a, **k: {"nodes": trust()["nodes"]}
 
     def run(name):
         keep, sys.stdout = sys.stdout, io.StringIO()
@@ -2994,8 +2995,15 @@ def remove_computer():
     said = run("Gloom")
     assert did == [("alice", "remove", "alice/plan", ["gloom", "gloom.tests"], 3)], did  # before the trust file changes
     now = trust()
-    assert [n["name"] for n in now["nodes"]] == ["a", "biscuit"] and [s["key"] for s in now["scoped"]] == ["ed25519:b"] and now["seq"] == 5, now
+    assert [n["name"] for n in now["nodes"]] == ["a", "biscuit"] and [s["key"] for s in now["scoped"]] == ["ed25519:b"] and now["seq"] == 6, now
     assert "out of the currents made here: alice/plan\n" in said and "others made, where they may write: biscuit/town." in said, said
+    # Off the file, and nobody can ask the node: that isn't "removed".
+    im.write_private(path, json.dumps(start))
+    im.identities_here = lambda: []
+    try:
+        raise AssertionError(run("gloom"))
+    except im.Fail as e:
+        assert "To be sure that it is out: currents restart" in str(e) and [n["name"] for n in trust()["nodes"]] == ["a", "biscuit"], e
     print("ok: remove puts a computer out of the currents made here and off the trust file, and no other")
 
 
@@ -4392,7 +4400,9 @@ def remove_with_config_port():
         im.write_private(cfg, json.dumps({
             "api_listen": "127.0.0.1:9999", "node_key_file": "node.seed", "members_file": "members.json",
         }))
-        im.identities_here = lambda: []
+        im.identities_here, im._load_identity = lambda: ["alice"], lambda name, create=True: {"name": name}
+        im.current_api = lambda *a, **k: []
+        im.api = lambda ident, method, path, *a, **k: {"nodes": json.load(open(members))["nodes"]}
         im.node_info = lambda: {"node": me_key, "members_seq": json.load(open(members))["seq"]}
         im.node_key = lambda: me_key
         keep, sys.stdout = sys.stdout, io.StringIO()
@@ -4402,7 +4412,7 @@ def remove_with_config_port():
             sys.stdout = keep
         assert im.MAIL == "http://127.0.0.1:9999", im.MAIL
         now = json.load(open(members))
-        assert [n["name"] for n in now["nodes"]] == ["a"] and now["seq"] == 3, now
+        assert [n["name"] for n in now["nodes"]] == ["a"] and now["seq"] == 4, now
     print("ok: remove --config uses the configured node address on a non-default port")
 
 

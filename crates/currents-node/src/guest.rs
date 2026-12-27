@@ -539,21 +539,23 @@ impl Node {
         let mut events: Vec<current::Folded> = metas.iter().zip(&after)
             .filter_map(|((id, ts, from, m), after)| m.event.as_ref()
                 .map(|event| current::Folded { id, ts, from, event, known: known.get(id), after })).collect();
-        let mut state = current::fold(id, &mut events);
+        let older: HashSet<&str> = metas.iter().filter(|(.., m)| m.known_adds().is_none()).map(|(id, ..)| id.as_str()).collect();
+        let found = |id: &str| older.contains(id);
+        let mut state = current::fold_with(id, &mut events, None, &found);
         for name in &later { state.members.remove(name); }
         // Between two events it is the same.
         let mut folded: HashMap<usize, Arc<current::State>> = HashMap::new();
         let then = then.iter().map(|t| folded.entry(events.iter().filter(|e| e.ts <= *t).count()).or_insert_with(|| {
-            let mut s = current::fold_until(id, &mut events, Some(*t));
+            let mut s = current::fold_with(id, &mut events, Some(*t), &found);
             for name in &later { s.members.remove(name); }
             Arc::new(s)
         }).clone()).collect();
         Ok(Some((state, by_guest, then)))
     }
 
-    /// Of a private current, by each removal of its creator: the adds and topics by those who went that the creator's node
+    /// By each removal of a current's creator: the adds and topics by those who went that the creator's node
     /// knew of. It says so itself (`KNOWN_ADDS`, `KNOWN_TOPICS`), and v0.5.9 of the adds alone: then all topics count, as there.
-    /// If a still older node wrote it,
+    /// If a still older node wrote it, and the current is private,
     /// - what is among its ancestors was known, and
     /// - what somebody whom the creator took in, and who is still there, had answered or followed before that counts too.
     /// - Some ancestors can be read by others only, as the keys that a new member gets. Then those whom the creator vouched
@@ -561,7 +563,7 @@ impl Node {
     fn known_then(&self, id: &str, metas: &[Step], came: &HashMap<String, i64>) -> Result<HashMap<String, BTreeSet<String>>> {
         let mut all = HashMap::new();
         let Some(creator) = creator_of(id) else { return Ok(all) };
-        if !metas.iter().any(|(_, _, from, m)| same(from, creator) && matches!(m.event, Some(Event::Create { private: true, .. }))) { return Ok(all) }
+        let private = metas.iter().any(|(_, _, from, m)| same(from, creator) && matches!(m.event, Some(Event::Create { private: true, .. })));
         let mut by_writer: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, (_, _, from, m)) in metas.iter().enumerate() {
             if matches!(m.event, Some(Event::Add { .. } | Event::Topic { .. })) { by_writer.entry(norm(from)).or_default().push(i); }
@@ -570,6 +572,7 @@ impl Node {
         for (i, (d, then, by, m)) in metas.iter().enumerate() {
             let Some(out) = went(creator, by, m).filter(|_| same(by, creator)) else { continue };
             let said = m.known_adds();
+            if said.is_none() && !private { continue }
             let (known, guests) = (all.entry(d.clone()).or_insert_with(BTreeSet::new), self.guests.lock().unwrap());
             if let Some(said) = said {
                 *known = said;
@@ -1355,6 +1358,21 @@ mod vouched_tests {
 
     fn in_plan(n: &Node) -> String {
         n.current_state("h.bob/plan").unwrap().unwrap().members.into_keys().collect::<Vec<_>>().join(" ")
+    }
+
+    /// In an open current with a creator, too, what a removal says of what it knew counts, as in v0.5.9. One that says nothing takes
+    /// nobody else along.
+    #[test]
+    fn the_list_of_a_removal_counts_in_an_open_current() {
+        for (ext, left) in [(json!({ "known_adds": [] }), "h.bob"), (json!({}), "h.bob h.fig")] {
+            let (n, _) = plan();
+            n.mac.new_current(&n.bob, "tea", &["h.heron".into()], "", true).unwrap();
+            n.mac.current_add(&n.heron, "h.bob/tea", &["h.fig".into()]).unwrap();
+            n.mac.post(&n.bob, &json!({ "to": currents_core::current::current_to("h.bob/tea"), "thread": "h.bob/tea", "mode": "members", "text": "removed",
+                "meta": json!({ "room": "h.bob/tea", "event": { "op": "remove", "members": ["h.heron"] }, "ext": ext }).to_string() })).unwrap();
+            let s = n.mac.current_state("h.bob/tea").unwrap().unwrap();
+            assert_eq!(s.members.into_keys().collect::<Vec<_>>().join(" "), left, "{ext}");
+        }
     }
 
     /// Whoever was removed changes nothing with what it dates before that. Every computer comes to the same members, in whatever

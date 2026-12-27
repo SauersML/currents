@@ -2122,7 +2122,7 @@ def networks():
         im.read_invite = lambda exe, s: {"names": ["t.alice"], "network": net_b, "for_key_prefix": ""}
         im.node_exe = lambda a: "currents-node"
         im.owner_step = lambda *x, **k: spent.append(x)
-        args = type("A", (), {"config": os.path.join(d, "none.json"), "invite": "im1x", "reuse_identity": False, "lookalike": None})()
+        args = type("A", (), {"config": os.path.join(d, "none.json"), "invite": "im1x", "put_aside": False, "put_back": None, "reuse_identity": False, "lookalike": None})()
         try:
             im.cmd_join(args)
             raise AssertionError("join reused an identity of another network")

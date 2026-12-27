@@ -217,6 +217,11 @@ def windows(base, work, exe):
     os.rename(at("own venv"), at("kept venv"))
     rc, out = run("w2", move + ask % (at("another"), at("own venv")))
     check("one that doesn't run is not taken", rc == 0 and "got False" in out and not os.path.exists(at("own venv")), out)
+    os.makedirs(os.path.join(work, "third", "Scripts"))
+    with open(os.path.join(work, "third", "Scripts", "python.exe"), "w") as f:
+        f.write("cut off")
+    rc, out = run("w3", move + ask % (at("third"), at("own venv")))
+    check("nor one whose python is no program", rc == 0 and "got False" in out and not os.path.exists(at("own venv")), out)
 
     # The installer waits for the program twice: it comes once.
     for name, times in (("twice", 1), ("late-twice", 2)):

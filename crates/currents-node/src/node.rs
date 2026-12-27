@@ -3133,9 +3133,13 @@ impl Node {
             }
         }
         let members = self.members.read().unwrap().clone();
-        let nodes: Vec<Value> = members.nodes.iter()
-            .map(|n| json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me,
-                             "scoped": members.scoped.iter().any(|s| s.key == n.key) })).collect();
+        // Those whose guest this node is, and its own guests: neither tells the other of key events.
+        let apart: HashSet<String> = self.accepts_pull.lock().unwrap().iter().map(fmt_key).collect();
+        let nodes: Vec<Value> = members.nodes.iter().map(|n| {
+            let scoped = members.scoped.iter().any(|s| s.key == n.key);
+            json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me, "scoped": scoped,
+                    "guest_there": !scoped && apart.contains(&n.key) })
+        }).collect();
         let consent = self.store.consents()?.into_iter().find(|(n, _, _)| currents_core::addr::same(n, &who.name));
         let currents = self.currents(who)?;
         let private: Vec<Value> = currents.iter().filter(|r| r["kind"] != "open" && r["member"] == true).map(|r| json!({

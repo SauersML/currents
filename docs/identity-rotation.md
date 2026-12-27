@@ -402,8 +402,8 @@ moves the identity to it once the rotation stands; the replaced key stays under 
 seed, which is how the standby refuses a second rotation at one `(aid, sn)` and answers a repeated request with the
 same event. With the rotation key file at hand (the offline-file case), `rotate --rotation-key FILE` signs and submits
 in one step. The default witnesses are up to 5 other nodes that the host's trust file trusts in full (not confirmed
-interactively; `--witness` overrides, but takes no guest either: a guest is told nothing of key events), and a
-single witness is dropped (n = 0), as section 4 of the migration says.
+interactively; `--witness` overrides). Neither a guest is taken nor a node where this one is a guest: no key events
+go between those. A single witness is dropped (n = 0), as section 4 of the migration says.
 
 ### Downgrade and rollback
 

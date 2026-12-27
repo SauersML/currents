@@ -11672,35 +11672,36 @@ def other_networks(ident, moves_key=False):
                          "there too)\n" % (ident["name"], ", ".join(n[:12] for n in others), network_of()[:12]))
 
 
-def other_nodes():
-    # The other nodes in this host's trust file, as two lists of keys: those trusted in full, and guests.
+def other_nodes(ident):
+    # The other nodes in this host's trust file: a list of the keys that can be witnesses, and {key: why not} for the rest.
+    # Between a node and its guest go no key events, so a rotation would wait for the other's receipt for ever.
     _, trust = _node_dirs()
     if not trust:
-        return [], []
+        return [], {}
     with open(trust, encoding="utf-8") as f:
         t = json.load(f)
-    guests = {s["key"] for s in t.get("scoped") or []}
+    apart = {s["key"]: "a guest here" for s in t.get("scoped") or []}
+    try:
+        there = [n["key"] for n in api(ident, "GET", "/api/readers")["nodes"] if n.get("guest_there")]
+    except Fail:  # a key that was killed can't ask
+        there = []
+    apart.update((k, "a computer where this one is a guest") for k in there if k not in apart)
     keys = sorted(n["key"] for n in t.get("nodes", []) if n.get("key") and n["key"] != node_key())
-    return [k for k in keys if k not in guests], [k for k in keys if k in guests]
+    return [k for k in keys if k not in apart], apart
 
 
-def proposed_witnesses():
-    # Up to 5 other nodes that are trusted in full. A guest is told nothing of key events, so it never gives a receipt.
-    return other_nodes()[0][:5]
-
-
-def witness_keys(a, default):
+def witness_keys(a, ident, default):
     if a.no_witnesses:
         return []
     if not a.witness:
         return default
-    keys = []
+    keys, apart = [], other_nodes(ident)[1]
     for w in a.witness:
         if not re.fullmatch(r"ed25519:[A-Za-z0-9_-]{43}", w):
             raise Fail("a witness is a node key (ed25519:...), not %r" % w)
-        if w in other_nodes()[1]:
-            raise Fail("%s is a guest here and is told nothing of key events: a rotation would wait for its receipt for ever. "
-                       "Name nodes that are trusted in full" % w)
+        if w in apart:
+            raise Fail("%s is %s: no key events go between the two, so a rotation would wait for its receipt for ever. "
+                       "Name nodes that are trusted in full on both sides" % (w, apart[w]))
         keys.append(w)
     return keys
 
@@ -11731,7 +11732,7 @@ def cmd_identity_incept(a):
         commitment = b64u(os.urandom(32))  # commits to nothing anyone holds: the log can only be killed or recovered
     else:
         path, commitment = new_rotation_key(a, ident["name"], a.next_out)
-    witnesses = witness_keys(a, proposed_witnesses())
+    witnesses = witness_keys(a, ident, other_nodes(ident)[0][:5])
     if len(witnesses) == 1:
         witnesses = []  # one witness gives no recovery and lets one node hold rotations up
     ev = kel_tool(a, {"op": "incept", "seed": ident["seed"], "network": network_of(), "name": ident["name"],
@@ -11787,7 +11788,7 @@ def cmd_identity_rotate(a):
     suite = "hyb65" if a.hybrid or state["key"].startswith("hyb65:") else "ed25519"
     new_id = kel_tool(a, {"op": "key", "seed": new_seed, "suite": suite})["id"]
     req = {"op": "rotate", "head": state["head"], "seed": new_seed, "suite": suite, "reveal": reveal, "next": commitment,
-           "witnesses": witness_keys(a, state["witnesses"])}
+           "witnesses": witness_keys(a, ident, state["witnesses"])}
     if not a.compromised:
         req["prior_seed"] = ident["seed"]  # co-signed: mail the old key signed before now still lands, for relay_days
     try:

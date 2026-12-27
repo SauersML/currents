@@ -1483,7 +1483,7 @@ def antigravity():
               w_env.startswith('set "CURRENTS_URL=http://127.0.0.1:9" && set "CURRENTS_DIR=C:\\my & keys" && call "'), w_env)
         u_env = im.antigravity_hook_command("t.alice", windows=False)
         check("Unix command uses shlex-quoted env prefix and --harness antigravity",
-              "CURRENTS_URL=http://127.0.0.1:9 " in u_env and u_env.endswith("--as t.alice notify hook --harness antigravity"), u_env)
+              ("--url http://127.0.0.1:9 " if os.name == "nt" else "CURRENTS_URL=http://127.0.0.1:9 ") in u_env and u_env.endswith("--as t.alice notify hook --harness antigravity"), u_env)
         im.DIR = r"C:\100% keys"
         try:
             im.antigravity_hook_command("t.alice", windows=True)

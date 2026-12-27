@@ -642,6 +642,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         // The node that wrote and signed the envelope, by this host's name for it.
         m["host"] = json!(node.host_name(&r.writer));
         m["node"] = json!(r.writer);
+        m["from_where"] = json!(node.from_where(who, r)); // this node's word; nothing in a letter gets here
         for f in m["files"].as_array_mut().into_iter().flatten() {
             if f["id"].as_str().is_some_and(|id| !node.store.holds_blob(id).unwrap_or(true)) {
                 f["missing"] = json!(true); // not fetched from another node yet
@@ -673,7 +674,7 @@ async fn search(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery)
     for k in ["q", "from", "current", "since"] {
         ask[k] = json!(p.get(k));
     }
-    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n))).await?, 200))
+    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n, &who))).await?, 200))
 }
 
 /// GET /api/questions?from=me or ?to=me [&since=TIME]: questions without an answer (`Node::questions`).

@@ -899,7 +899,7 @@ impl Conn {
                 });
                 Ok(std::iter::once(crate::node::UNTRUSTED.to_string()).chain(list).collect::<Vec<_>>().join("\n"))
             }
-            "search" => Ok(n.search(me, args)?.text(n)),
+            "search" => Ok(n.search(me, args)?.text(n, me)),
             "waiting" => n.waiting_text(me),
             // Each under its old name too: an agent or a host may still ask for it.
             "currents" | "rooms" => {
@@ -1222,7 +1222,8 @@ impl Conn {
         if r.kind == "event" { t.push(currents_core::wire::TAG_MEMBERSHIP); }
         let meta = json!({ "addressed": to_me, "isMention": mention || reply,
                            "isExplicitMention": mention, "isReplyToBot": reply, "isDM": dm, "isBot": false,
-                           "room": r.current().map(safe_current), "kind": r.kind });
+                           "room": r.current().map(safe_current), "kind": r.kind,
+                           "from_where": self.node.from_where(&self.who, r) });
         (t, meta)
     }
 
@@ -1233,7 +1234,7 @@ impl Conn {
             meta["own"] = json!(true);
         }
         let id = currents_core::short_id(&r.env_id);
-        let mut text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name);
+        let mut text = self.node.fmt_one(r, PUSH_TEXT, &self.who);
         // Others read this channel: a host that answers without replyTo would write to all of them.
         if private_letter(r) {
             meta["private"] = json!(true);
@@ -1354,7 +1355,7 @@ impl Conn {
     fn push(&mut self, r: &Row) {
         let event_id = format!("mail-{}", r.id);
         let rpc = format!("push-{event_id}-{}", currents_core::b64u(&currents_core::random_bytes::<6>()));
-        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name) + &self.more_waiting();
+        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who) + &self.more_waiting();
         let (tags, meta) = self.tags(r, true);
         let mut o = json!({ "server": currents_core::wire::HOST_ORIGIN, "messageId": currents_core::short_id(&r.env_id), "seq": r.id,
                             "thread": if plain_name(&r.thread) { r.thread.clone() } else { titled("thread", &r.thread).0 },
@@ -2381,7 +2382,7 @@ mod tests {
         let (rows, _) = node.store.query(&Query { after: Some(p.row.id - 1), ..Default::default() }, &hypha, PUSH_TEXT as i64).unwrap();
         assert_eq!(rows[0].thread, crate::store::WITHHELD_THREAD);
         assert!(rows[0].text.as_deref().unwrap().starts_with("[withheld from hypha"));
-        assert!(node.fmt_one(&rows[0], PUSH_TEXT, "hypha").find("capsid").is_none());
+        assert!(node.fmt_one(&rows[0], PUSH_TEXT, &hypha).find("capsid").is_none());
         assert!(!node.store.thread_rows(&hypha, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"));
         assert!(node.store.thread_rows(&who, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"), "others see it");
         // Search: withheld text is no hit.
@@ -2401,7 +2402,7 @@ mod tests {
         assert_eq!(node.current_info(&who, &current, &[]).unwrap()["topic"], "capsid work");
         // The header of a post in a current names its thread once.
         let post = node.current_send(&who, &current, json!({ "text": "hello lab" }), None).unwrap();
-        let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
+        let text = node.fmt_one(&post.row, PUSH_TEXT, &hypha);
         assert!(!text.contains(" to room:"), "{text}");
     }
 

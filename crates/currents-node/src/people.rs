@@ -235,6 +235,14 @@ pub(crate) fn known_by_contact(node: &Node, key: &str, from: &str) -> Result<boo
     Ok(db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])? || by_contact(&db, &list, key, from)?)
 }
 
+/// Whether `who`, or the agent whose session it is, has agreed with `them` at the computer KEY.
+pub(crate) fn agreed_with(node: &Node, key: &str, them: &str, who: &Caller) -> Result<bool> {
+    let db = node.store.read();
+    let mut st = db.prepare_cached("SELECT me FROM people_contacts WHERE node = ? AND them = ?")?;
+    let mine = st.query_map([key, &norm(them)], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(mine.iter().any(|m| who.is_node_view() || under(&who.name, m)))
+}
+
 /// The computer `node` is here by an invite now, for `names`, and may write to `share`. That is wider than a contact, which no
 /// longer limits it; what only contacts gave it beside that stays between the two who agreed.
 pub(crate) fn invited(db: &Connection, list: &mut MemberList, node: &str, names: &[String], share: &[String]) -> Result<()> {
@@ -3437,10 +3445,15 @@ mod tests {
         assert_eq!((inbox("biscuit"), inbox("bun")), (1, 0));
         b.ingest(forged(&p, &b, "pickle", &["biscuit", "bun"], "hello", Mode::Private, "")).unwrap();
         assert_eq!((inbox("biscuit"), inbox("bun")), (2, 0), "a letter to both is for the one who agreed");
+        // The mark goes by who reads: pickle agreed with biscuit, not with bun.
+        let id: String = b.store.read().query_row("SELECT env_id FROM messages WHERE sender = 'pickle' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        let mark = |name: &str| crate::api::messages_json(&b, &[b.store.row_of(&id).unwrap().unwrap()], &who(&b, name))[0]["from_where"].clone();
+        assert_eq!((mark("biscuit"), mark("bun")), (json!("contact"), json!("outside")));
         // Over: the computer is off the trust file on both sides, and its mail is refused.
         part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
         say_to(&p, &b, None, What::End { from: "biscuit".into(), to: "pickle".into() });
         assert!(!trusts(&b, &p) && !trusts(&p, &b));
+        assert_eq!(mark("biscuit"), "outside", "the letter from before too: the mark says how it stands now");
         assert!(b.ingest(forged(&p, &b, "pickle", &["biscuit"], "hello", Mode::Private, "")).is_err());
     }
 

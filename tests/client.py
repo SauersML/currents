@@ -242,6 +242,13 @@ def names_from_outside(im):
     for what, one in (("letter", m), ("post", dict(m, current=odd)), ("own", dict(m, **{"from": "alice"})), ("from nowhere", dict(m, host="unknown node ed25519:" + words))):
         shown["a person, " + what] = said(lambda: im.show(one, me="alice"))
         shown["a person, in a current, " + what] = said(lambda: im.show_compact(one, "alice"))
+    # How the sender came, by the node's word: one of three marks, and nothing for any other value or an older node's silence.
+    for where, said in (("outside", " (from outside)"), ("contact", " (contact)"), ("invited", " (invited)"), ("trusted", ""), ("here", ""),
+                        (words, ""), ([words], ""), (None, "")):
+        marked = dict(m, from_where=where)
+        assert im.sender_line(marked) == im.sender_line(m) + said, (where, im.sender_line(marked))
+        assert im.person_head(marked, "alice")[0] == im.person_head(m, "alice")[0].replace("mail from a.bob", "mail from a.bob" + said), where
+        assert im.person_head(dict(marked, **{"from": "alice"}), "alice")[0].startswith("You"), where
     im.for_a_person = keep
     assert "Untrusted mail from a.bob to you" in shown["a person, letter"], shown["a person, letter"]
     assert all("ntrusted mail from" in shown["a person, " + w] for w in ("letter", "post", "from nowhere", "in a current, letter", "in a current, post"))

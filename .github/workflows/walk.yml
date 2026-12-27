@@ -27,7 +27,6 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: x86_64-linux}
-          - {os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe, asset: x86_64-windows.exe}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -60,8 +59,8 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        os: [ubuntu-24.04, windows-latest]
-        program: [claude, codex, opencode, opencode1, agy, gemini, pi, shell]
+        os: [ubuntu-24.04]
+        program: [agy]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

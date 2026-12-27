@@ -766,7 +766,7 @@ mod tests {
         assert!(!page.contains('\r') && page.matches("<script").count() == 1 && page.matches("<style").count() == 1);
         assert_eq!(r.headers()["x-dns-prefetch-control"], "off");
         // Once: an HTML file is read into a document that is never shown, and only text comes out of it (htmlView).
-        assert_eq!((page.matches("DOMParser").count(), page.matches("new DOMParser().parseFromString(text, 'text/html').body, out);").count()), (1, 1));
+        assert_eq!((page.matches("DOMParser").count(), page.matches("new DOMParser().parseFromString(some, 'text/html').body, out);").count()), (1, 1));
         for no in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "createContextualFragment", "importNode", "adoptNode", "el('iframe", "srcdoc", "eval(", "new Function",
                    "setAttribute('on", " style=\"", " onclick=\"", " onload=\"", "javascript:"] {
             assert!(!page.contains(no), "{no}");

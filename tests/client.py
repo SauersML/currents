@@ -1622,12 +1622,13 @@ exec /bin/cat '%s'
 
 def hook_in_each_shell():
     """Windows: the command of Claude Code's hooks starts the client, with an address and a folder of one's own, too, when Python and the
-    client lie in a folder with a space and an accent in its name: in Git Bash, both PowerShells and cmd. Where the drive has no short
-    names, in all but cmd."""
+    client lie in a home folder with a space and an accent in its name: in Git Bash, both PowerShells and cmd. Where the drive has no
+    short names, in all but cmd."""
     if os.name != "nt":
         return
     im = load()
     was = sys.executable, im.short_name, im.MAIL, im.DIR, os.environ.get("CURRENTS_DIR")
+    homes = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
     system = os.path.join(os.environ["SystemRoot"], "System32")
     shells = [[os.path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-Command"]] + [[p] + more for p, more in (
         (shutil.which("pwsh"), ["-NoProfile", "-Command"]), (r"C:\Program Files\Git\bin\bash.exe", ["-c"])) if p and os.path.exists(p)]
@@ -1638,6 +1639,8 @@ def hook_in_each_shell():
         with open(client, "w") as f:
             f.write("import json, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
         try:
+            drive, rest = os.path.splitdrive(folder)
+            os.environ.update(HOME=folder, USERPROFILE=folder, HOMEDRIVE=drive, HOMEPATH=rest)
             sys.executable, im.__file__ = os.path.join(folder, "Scripts", "python.exe"), client
             for short in (was[1], lambda path: None):
                 for own in (False, True):
@@ -1650,13 +1653,17 @@ def hook_in_each_shell():
                     assert im.is_notify_hook(line, "t.alice"), line
                     want = (["--url", im.MAIL, "--dir", keys.replace("\\", "/")] if own else []) + ["--as", "t.alice", "notify", "hook"]
                     lines = [(s[0], s + [line]) for s in shells]
-                    if short(folder):
+                    if not line.startswith("~"):
                         lines.append(("cmd", '"%s" /d /s /c "%s"' % (os.path.join(system, "cmd.exe"), line)))
                     for shell, run in lines:
                         p = subprocess.run(run, input=b"what the hook is told", capture_output=True, timeout=60)
                         assert p.returncode == 0 and json.loads(p.stdout) == [want, "what the hook is told"], (shell, line, p)
         finally:
             sys.executable, im.short_name, im.MAIL, im.DIR = was[:4]
+            for k, v in homes.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
             os.environ.pop("CURRENTS_DIR", None)
             if was[4] is not None:
                 os.environ["CURRENTS_DIR"] = was[4]

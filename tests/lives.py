@@ -20,6 +20,7 @@ import argparse
 import concurrent.futures
 import datetime
 import json
+import math
 import os
 import random
 import re
@@ -564,7 +565,7 @@ class World:
         if rc != 0 or not word:
             if not self.round:
                 self.fall("setting up", "the invite for %s: %s" % (h.name, out[-500:]))
-            return False
+            return None if rc else False
         ok = self.set_up(h, "join", word)
         h.joined = h.joined or ok
         return ok
@@ -901,21 +902,23 @@ class World:
 
     # who lets whom in
     def link(self, h, kind, out):
-        self.links.append({"host": h.i, "by": h.by, "kind": kind, "out": out, "round": self.round, "from": time.time(), "t": time.time()})
+        self.links.append({"host": h.i, "by": h.by, "kind": kind, "out": out, "round": self.round, "from": time.time(), "t": math.inf})
 
     def last_link(self, host):
         """(the last invite or removal of that computer, whether it began after all others had ended). Two that ran at the same
-        moment may have been taken in either order; one that never came to its end counts as still running."""
-        said = [k for k in self.links if "kind" in k and k["host"] == host]
+        moment may have been taken in either order. An invite that was refused did nothing and doesn't count."""
+        said = [k for k in self.links if "kind" in k and k["host"] == host and k["out"] != "no"]
         last = max(said, key=lambda k: k["t"], default=None)
-        return last, all(k is last or k["out"] == "yes" and k["t"] <= last["from"] for k in said)
+        return last, all(k is last or k["t"] <= last["from"] for k in said)
 
     def do_put_out(self, s):
         h = self.hosts[s["guest"]]
         self.link(h, "out", "unknown")
         mine = self.links[-1]
         rc, _ = self.command(self.hosts[h.by].name, "remove", h.name)
-        mine.update(out="yes" if rc == 0 else "unknown", t=time.time())
+        mine.update(out="yes" if rc == 0 else "unknown", t=math.inf if rc is None else time.time())
+        if self.plant == "put out" and rc == 0:
+            self.join(h)
         for c in self.currents_made.values():
             self.event(c["id"], "out", h.agents, "unknown", self.hosts[h.by].name)
 
@@ -923,10 +926,10 @@ class World:
         h = self.hosts[s["guest"]]
         self.link(h, "in", "unknown")
         mine = self.links[-1]
-        if self.join(h):
-            mine.update(out="yes", t=time.time())
-        else:
-            self.say("  it did not join")
+        ok = self.join(h)
+        mine.update(out="yes" if ok else "no" if ok is None else "unknown", t=time.time())
+        if not ok:
+            self.say("  it did not join" if ok is False else "  the invite was refused")
 
     def do_allow(self, s):
         h = self.hosts[s["guest"]]
@@ -1262,7 +1265,7 @@ class World:
         if self.restored(l["host"], l["start"]) or l["ms"] >= SKEW or l["ms"] <= -86_400_000:
             return "may"
         for h in (me.i, writer.i):  # let in the whole time, or let in again for sure
-            said = [k for k in self.links if "kind" in k and k["host"] == h]
+            said = [k for k in self.links if "kind" in k and k["host"] == h and k["out"] != "no"]
             last, sure = self.last_link(h)
             if said and (last["kind"] == "out" or not sure or any(k["round"] >= l["round"] or k["out"] != "yes" for k in said)):
                 return "may"
@@ -2188,7 +2191,7 @@ def pool_of(a, stories, root):
 
 # One fault of each kind, planted on purpose, and what the judge has to say about it.
 PLANTS = {"lost": "a letter is lost", "double": "a letter came twice", "reader": "one too many reads it", "removed": "one too many reads it",
-          "said no": "said no, and it went out", "blocked": "one too many reads it", "receipt": "a writer is told wrong", "reaction": "a reaction is wrong",
+          "said no": "said no, and it went out", "blocked": "one too many reads it", "put out": "one too many reads it", "receipt": "a writer is told wrong", "reaction": "a reaction is wrong",
           "order": "out of order", "members": "the members differ", "live lost": "a live line is wrong", "live twice": "a live line is wrong",
           "live whole": "a live end is told wrong", "live stuck": "a live end waits for ever", "live seen": "a stranger is let in", "live left": "a live connection stays", "file": "a file is wrong", "guard": "past the guard", "wake lost": "a wake stays out", "wake again": "a wake comes again",
           "traceback": "a traceback", "data": "a node starts without its data", "start": "a node doesn't start", "memory": "memory grows"}
@@ -2209,6 +2212,18 @@ def example():
              dict(do="live", who="biscuit", to="moss", way="hold", flow="burst", size=0, midst=None, after=0, long=False, stranger=None, twice=False)]
     return {"seed": 0, "hosts": [{"name": n, "agents": [n], "sessions": [], "by": None if n == "moss" else 0, "full": False, "version": None} for n in ("moss", "biscuit", "pickle")],
             "steps": [dict(s, id=i + 1, round=i + 1) for i, s in enumerate(steps)], "wakers": ["biscuit"]}
+
+
+def put_out(again):
+    """A computer whose first new invite is refused, as it is in already, and that is put out later; AGAIN: and invited at the
+    same moment, so that it may be in or out. Then it is written to."""
+    w = {"via": "api", "file": False, "open": False, "thread": None, "secret": False, "ask": False}
+    out = [dict(do="put out", guest=1)] + [dict(do="invite", guest=1)] * again
+    rounds = [[dict(do="write", who="moss", to=["pickle"], **w)], [dict(do="invite", guest=1)], [dict(do="calm")], out, [dict(do="calm")],
+              [dict(do="write", who="moss", to=["pickle"], **w)], [dict(do="write", who="pickle", to=["moss"], **w)]]
+    steps = [dict(s, round=i) for i, r in enumerate(rounds, 1) for s in r]
+    return {"seed": 0, "hosts": [{"name": n, "agents": [n], "sessions": [], "by": None if n == "moss" else 0, "full": True, "version": None} for n in ("moss", "pickle")],
+            "steps": [dict(s, id=i) for i, s in enumerate(steps, 1)], "wakers": []}
 
 
 def main():
@@ -2260,7 +2275,7 @@ def main():
             say("\n" + tell(story) + "\n\n" + "\n".join(rs[0]["told"]) + "\n\n" + json.dumps(story))
             return
         if a.prove:
-            stories = [dict(example(), clocks=clocks)] + [dict(example(), clocks=clocks, plant=p) for p in PLANTS]
+            stories = [dict(s, clocks=clocks) for s in (example(), put_out(False), put_out(True))] + [dict(put_out(False) if p == "put out" else example(), clocks=clocks, plant=p) for p in PLANTS]
             a.patience = min(a.patience, 25)
             weather = one(dict(example(), clocks=clocks, weather=True), a, root)
             failed += bool(weather["falls"])

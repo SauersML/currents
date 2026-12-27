@@ -1207,7 +1207,7 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
 }
 
 /// The adds to currents this node can make itself: joins with an invite from an agent whose key it holds
-/// (identities_dir), once every joined name's agent is known here. The node
+/// (identities_dir), once every joined name's agent is known here, at the computer that used the invite. The node
 /// posts the add event and the history grants as that agent, as its client would, and marks the join seen. Others wait
 /// for the agent's own client.
 pub fn complete_held(node: &Node) {
@@ -1234,6 +1234,12 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
     // Those whose agents are here, by current.
     let mut ready: Vec<(String, Vec<Join>)> = Vec::new();
     for (nonce, names, current, from, by, at) in rows {
+        // Its computer was put out before the add: whoever has the name after that was not invited into this current.
+        if !node.members.read().unwrap().nodes.iter().any(|n| n.key == by) {
+            node.join_retry.lock().unwrap().remove(&nonce);
+            let _ = joined_seen(node, &from, &nonce);
+            continue;
+        }
         if node.join_retry.lock().unwrap().get(&nonce).is_some_and(|(next, _)| *next > Instant::now()) { continue; }
         if crate::people::only_list(node, &current).is_ok_and(|l| l.is_some()) {
             // In it since the join (`people::joined`).
@@ -1245,19 +1251,10 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
         // At the computer that joined: by now somebody else may have the name.
         let there = |n: &str| currents_core::members::named(&agents, n).any(|a| a.homes.iter().any(|h| fmt_key(h) == by));
         if !names.iter().all(|n| there(n)) { continue; }
-        let names = match changed_since(node, &current, &names, at) {
-            Ok(changed) => names.into_iter().filter(|n| !changed.contains(&norm(n))).collect::<Vec<_>>(),
-            Err(e) => { tracing::warn!("{current}: who came and went there: {e:#}"); continue }
-        };
-        if names.is_empty() {
-            node.join_retry.lock().unwrap().remove(&nonce);
-            let _ = joined_seen(node, &from, &nonce);
-            continue;
-        }
         let Some(who) = currents_core::members::named(&agents, &from)
             .map(|a| crate::node::Caller { key: fmt_key(&a.key), name: a.name.clone(), sub: a.sub.clone(), exp_ms: i64::MAX })
             .find(|w| node.local_key(w).is_some()) else { continue };
-        let join = Join { nonce, names, from, who };
+        let join = Join { nonce, names, from, who, at };
         match ready.iter_mut().find(|(c, _)| *c == current) {
             Some((_, all)) => all.push(join),
             None => ready.push((current, vec![join])),
@@ -1274,43 +1271,49 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
     }
 }
 
-/// Those of `names` that were added to `current`, removed from it or left it since `at`. What was done after the join counts: who
-/// was added by hand and removed again must not come back by an add that is still being tried.
-fn changed_since(node: &Node, current: &str, names: &[String], at: i64) -> anyhow::Result<std::collections::HashSet<String>> {
+/// Who was removed from `current` or left it, and when that came here last. Whoever was added by hand after a join and removed
+/// again must not come back by an add that is still being tried. An add alone settles nothing: the keys that go with it may
+/// have failed.
+fn gone_from(node: &Node, current: &str) -> anyhow::Result<std::collections::HashMap<String, i64>> {
     use currents_core::current::{Event, Meta};
-    let mut out = std::collections::HashSet::new();
+    let mut out = std::collections::HashMap::new();
     for (_, _, sender, meta, _, received, _) in node.store.event_steps(current)?.iter() {
-        if *received < at { continue }
-        match Meta::stored(meta).ok().and_then(|m| m.event) {
-            Some(Event::Add { members } | Event::Remove { members }) => out.extend(members.iter().map(|m| norm(m))),
-            Some(Event::Leave {}) => { out.insert(norm(sender)); }
-            _ => {}
+        let names = match Meta::stored(meta).ok().and_then(|m| m.event) {
+            Some(Event::Remove { members }) => members,
+            Some(Event::Leave {}) => vec![sender.clone()],
+            _ => continue,
+        };
+        for n in names {
+            let at = out.entry(norm(&n)).or_insert(*received);
+            *at = (*at).max(*received);
         }
     }
-    out.retain(|n| names.iter().any(|m| norm(m) == *n));
     Ok(out)
 }
 
 /// So many joins come into a current with one add, one vouch and one round of grants.
 pub(crate) const TOGETHER: usize = 50;
 
-struct Join { nonce: String, names: Vec<String>, from: String, who: crate::node::Caller }
+struct Join { nonce: String, names: Vec<String>, from: String, who: crate::node::Caller, at: i64 }
 
 fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError> {
-    let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().cloned()).collect();
-    let note = node.current_add_joined(&joins[0].who, current, &names)?;
+    // Asked right before each add, as those before it may have taken their time.
+    let gone = gone_from(node, current)?;
+    let stays = |j: &Join, n: &str| gone.get(&norm(n)).is_none_or(|at| *at < j.at);
+    let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| stays(j, n)).cloned()).collect();
+    let note = if names.is_empty() { String::new() } else { node.current_add_joined(&joins[0].who, current, &names)? };
     for j in joins {
         node.join_retry.lock().unwrap().remove(&j.nonce);
         let _ = joined_seen(node, &j.from, &j.nonce);
     }
-    tracing::info!("added {} to {current} for {}, who invited them{note}", names.join(", "), joins[0].from);
+    if !names.is_empty() { tracing::info!("added {} to {current} for {}, who invited them{note}", names.join(", "), joins[0].from); }
     Ok(())
 }
 
 /// A join whose add was refused: what may pass is tried again, first soon and then once an hour, and whoever invited hears of it
 /// when it comes to that. What can't pass is told at once, or the current stays closed to them without a word.
 fn not_added(node: &Node, current: &str, join: &Join, e: ApiError) {
-    let Join { nonce, names, from, who } = join;
+    let Join { nonce, names, from, who, .. } = join;
     let names = names.join(", ");
     // A joined agent's ML-KEM key arrives with a later sync than its certificate: try again on the next pass
     // (the add event is the first post and is refused whole, so nothing is posted twice).

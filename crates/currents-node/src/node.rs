@@ -6015,6 +6015,34 @@ pub(crate) mod tests {
         }
     }
 
+    fn computer_of(node: &Node, name: &str) -> String {
+        fmt_key(&currents_core::members::named(&node.agents(), name).next().unwrap().homes[0])
+    }
+
+    /// Somebody used an invite into a current and was put out before the add. The next one with that name, invited into no
+    /// current, was added in their place and read all of it.
+    #[test]
+    fn a_join_into_a_current_ends_with_the_computer_that_was_put_out() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        let join = |nonce: &str, by: &str| node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, 'h.finn', 'h.eve/plan', 'h.eve', ?, ?, 1)",
+                                                                    rusqlite::params![nonce, now_millis() + 60_000, by]).unwrap();
+        let member = || node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn");
+        join("put out", &fmt_key(&Seed::generate().public()));
+        crate::invite::complete_held(&node);
+        assert!(!member(), "the one who has the name now was not invited there");
+        assert!(crate::invite::inviters(&node).is_empty(), "and that join is over");
+        // Still let in, but h.finn is at another computer.
+        let other = node.members.read().unwrap().nodes.iter().map(|n| n.key.clone()).find(|k| *k != computer_of(&node, "h.finn")).unwrap();
+        join("elsewhere", &other);
+        crate::invite::complete_held(&node);
+        assert!(!member());
+        join("here", &computer_of(&node, "h.finn"));
+        crate::invite::complete_held(&node);
+        assert!(member());
+    }
+
     fn joined_with(node: &Node, nonce: &str, name: &str, current: &str) {
         node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, ?, ?, 'h.eve', ?, ?, ?)",
                                   rusqlite::params![nonce, name, current, now_millis() + 60_000, fmt_key(&node.me()), now_millis()]).unwrap();
@@ -6080,6 +6108,73 @@ pub(crate) mod tests {
             let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0", [], |r| r.get(0)).unwrap();
             assert_eq!(open, 0);
         }
+    }
+
+    /// The same in a batch, and with the inviter's node started anew in between: finn stays out, the others get in.
+    #[test]
+    fn a_batch_of_joins_brings_back_nobody_who_was_removed() {
+        for restarted in [false, true] {
+            let (mut node, _, _, list) = homes();
+            let [eve, _finn, _gus, _hal] = callers(&node, ["h.eve", "h.finn", "h.gus", "h.hal"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            for n in ["h.finn", "h.gus", "h.hal"] { joined_with(&node, n, n, "h.eve/plan"); }
+            node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+            crate::invite::complete_held(&node);
+            node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+            node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+            if restarted {
+                let (path, seed, held) = (node.store.conn().path().unwrap().to_string(), node.seed.clone(), node.held());
+                drop(node);
+                let opts = Opts { public_url: "http://x".into(), identities: RwLock::new(held), ..Default::default() };
+                node = Node::new(Store::open(std::path::Path::new(&path)).unwrap(), list, seed, opts, mpsc::channel(32).0);
+            } else {
+                crate::invite::try_again_now(&node);
+            }
+            crate::invite::complete_held(&node);
+            let state = node.current_state("h.eve/plan").unwrap().unwrap();
+            assert_eq!(["h.finn", "h.gus", "h.hal"].map(|n| state.is_member(n)), [false, true, true], "started anew: {restarted}");
+            assert!(crate::invite::inviters(&node).is_empty());
+        }
+    }
+
+    /// Room for two of three that join together: two get in, and whoever invited hears about the third.
+    #[test]
+    fn one_join_that_is_refused_keeps_none_of_its_batch_out() {
+        use currents_core::current::{Event, History};
+        let (node, _, _, _) = homes();
+        let [eve, _finn, _gus, _hal] = callers(&node, ["h.eve", "h.finn", "h.gus", "h.hal"]);
+        let create = Event::Create { private: true, history: History::Full, topic: String::new(), members: (0..197).map(|i| format!("far{i}")).collect() };
+        node.current_send(&eve, "h.eve/plan", json!({ "text": "created" }), Some(&create)).unwrap();
+        let joined = ["h.finn", "h.gus", "h.hal"];
+        for n in joined { joined_with(&node, n, n, "h.eve/plan"); }
+        crate::invite::complete_held(&node);
+        let state = node.current_state("h.eve/plan").unwrap().unwrap();
+        assert_eq!(joined.iter().filter(|n| state.is_member(n)).count(), 2);
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect();
+        let out = joined.iter().find(|n| !state.is_member(n)).unwrap();
+        assert!(told.len() == 1 && told[0].contains(out) && told[0].contains("no room"), "{told:?}");
+    }
+
+    /// The add went out and the keys to the earlier posts did not: the next try brings them.
+    #[test]
+    fn a_join_whose_keys_failed_gets_them_at_the_next_try() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        let early = node.current_send(&eve, "h.eve/plan", json!({ "text": "early" }), None).unwrap().row.env_id;
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        let grants = || node.store.read().query_row("SELECT count(*) FROM grants WHERE env_id = ?", [&early], |r| r.get::<_, i64>(0)).unwrap();
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn") && grants() == 0, "added, without the keys");
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        crate::invite::try_again_now(&node);
+        crate::invite::complete_held(&node);
+        assert!(grants() > 0);
+        assert!(crate::invite::inviters(&node).is_empty());
     }
 
     /// The name went to another computer before the add was made: the invite was not for that one.

@@ -54,7 +54,7 @@ lock.write("process %%d on here since now" %% os.getpid())
 lock.flush()
 def end(*a):
     if not os.fork():
-        time.sleep(4)
+        time.sleep(8)  # longer than the new node itself waits for it
     os._exit(0)
 signal.signal(signal.SIGTERM, end)
 print("ready", flush=True)

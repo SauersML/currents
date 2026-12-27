@@ -48,9 +48,9 @@ carries the traffic).
 
 ## A store that stays locked
 
-Only one node can have a store open. A second one ends with "the mail store is already in use by process 812 on pod-7 since
-..., last sign of life 290 min ago"; a running node gives one every minute. On a network disk the lock of a computer that
-went away can stay for hours. **Only if that computer or container is really off**, move two files in `data_dir` aside:
+Only one node can have a store open. A second one tries for five seconds and ends with "the mail store is already in use by
+process 812 on pod-7 since ..., last sign of life 290 min ago"; a running node gives one every minute. On a network disk the
+lock of a computer that went away can stay for hours. **Only if that computer or container is really off**, move two files in `data_dir` aside:
 
 ```sh
 mv mail.sqlite.lock mail.sqlite.lock.old

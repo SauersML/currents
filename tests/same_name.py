@@ -2,7 +2,7 @@
 """A name in a private current passes to somebody else, with another key on another computer. What was written before must not go there by
 itself.
 
-  python3 tests/same_name.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+  python3 tests/same_name.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR] [--half 1|2]
 
 moss makes a private current with dana and fig. Then fig's computer is trusted no more, another one with an agent named fig is, and every
 node starts anew. Four stories, each on a network of its own:
@@ -126,8 +126,8 @@ def play(a, work, story):
 
 
 def main():
-    a, work = suite_args("currents")
-    for story in os.environ.get("SAME_NAME", "gone,unheard,out,again").split(","):
+    a, work = suite_args("currents", half=0)  # the two halves can run side by side
+    for story in os.environ.get("SAME_NAME", ("gone,unheard,out,again", "gone,unheard", "out,again")[a.half]).split(","):
         play(a, os.path.join(work, story), story)
     report(work)
 

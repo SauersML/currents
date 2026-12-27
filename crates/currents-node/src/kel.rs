@@ -1464,6 +1464,14 @@ mod tests {
         let list = pod.members.read().unwrap().clone();
         let spec = pod.kel_view().hybrid_key(&k1.public());
         assert!(rec.verify(&list, spec.as_ref()).is_ok() && k1.kem_record(None).verify(&list, spec.as_ref()).is_err());
+        // It replaces one from before the rotation was known here, bound or not.
+        for before in [None, Some(list.network.as_str())] {
+            pod.store.conn().execute("DELETE FROM identity_kems WHERE key = ?", [&rec.key]).unwrap();
+            pod.store.put_identity_kem(&k1.kem_record(before), before.is_some()).unwrap();
+            assert!(pod.store.identity_kem(&k1.public(), &list, spec.as_ref()).unwrap().is_none());
+            crate::net::take_kems(&pod, std::slice::from_ref(&rec), "mac");
+            assert!(pod.store.identity_kem(&k1.public(), &list, spec.as_ref()).unwrap().is_some(), "{before:?}");
+        }
     }
 
     /// Whoever has the key can sign kills with any date. The first one ends the key from when it came, and the agent's own

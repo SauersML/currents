@@ -235,10 +235,10 @@ impl Node {
                         s.left = s.left.max(ts.clone().min(ts_from_millis(*received)));
                     }
                 }
-                _ if mine => s.own = s.own.max(ts.clone()),
+                _ if mine => s.own = s.own.max(ts.clone().min(ts_from_millis(*received))),
                 Event::Create { members, .. } | Event::Add { members } if names(members) && effective.contains(env.as_str()) => {
                     if node == &here {
-                        s.own = s.own.max(ts.clone());
+                        s.own = s.own.max(ts.clone().min(ts_from_millis(*received)));
                         continue;
                     }
                     if *id <= last && self.trusts_in_full(node) {

@@ -10647,22 +10647,38 @@ def install_notify_job():
         os.unlink(path)  # systemd looks elsewhere for its units: cron, then
     if shutil.which("crontab"):
         line = "@reboot " + " ".join(["%s=%s" % (k, shlex.quote(v)) for k, v in env.items()] + list(map(shlex.quote, argv))).replace("%", "\\%")
-        rest = _without_job(_quiet("crontab", "-l").stdout, label)
-        return "cron" if not _quiet("crontab", "-", input=rest + "# %s\n%s\n" % (label, line)).returncode else None
+        old = _crontab()
+        if old is None:
+            return None  # what stands in it is not known, and writing it would lose that
+        return "cron" if _write_crontab(_without_job(old, label) + ("# %s\n%s\n" % (label, line)).encode("utf-8", "surrogateescape")) else None
     return None
+
+
+def _crontab():
+    # The user's crontab as it is, in bytes: it goes back as it was, whatever its encoding. b"" if there is none, None if it can't be read.
+    r = subprocess.run(["crontab", "-l"], capture_output=True, timeout=30, env=dict(os.environ, LC_ALL="C"))
+    if r.returncode:
+        said = r.stderr.lower()  # BusyBox: can't open 'moss': No such file or directory
+        return b"" if b"no crontab" in said or b"no such file" in said else None
+    return r.stdout
+
+
+def _write_crontab(table):
+    return not subprocess.run(["crontab", "-"], input=table, capture_output=True, timeout=30).returncode
 
 
 def _without_job(table, label):
     # A crontab without our two lines: the comment with LABEL and the line after it.
     out, skip = [], False
-    for line in table.splitlines():
+    for line in table.split(b"\n"):
         if skip:
             skip = False
-        elif line == "# " + label:
+        elif line == b"# " + label.encode():
             skip = True
         else:
             out.append(line)
-    return "".join(line + "\n" for line in out)
+    text = b"\n".join(out)
+    return text if not text or text.endswith(b"\n") else text + b"\n"
 
 
 def remove_notify_job():
@@ -10681,10 +10697,9 @@ def remove_notify_job():
         os.unlink(path)
         _quiet("systemctl", "--user", "daemon-reload")
     if shutil.which("crontab"):
-        old = _quiet("crontab", "-l").stdout
-        new = _without_job(old, label)
-        if new != old:
-            _quiet("crontab", "-", input=new)
+        old = _crontab() or b""
+        if b"# " + label.encode() in old.split(b"\n"):
+            _write_crontab(_without_job(old, label))
 
 
 # ---- notify status: which session new mail wakes, and if it doesn't, why and what to do ----

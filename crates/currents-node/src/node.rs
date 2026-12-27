@@ -2537,18 +2537,18 @@ impl Node {
         if joins {
             let mut there = HashSet::new();
             for n in names {
-                if let Some(a) = currents_core::members::named(&agents, n).next() { if self.added_as(current, a, &agents)? { there.insert(n); } }
+                for a in currents_core::members::named(&agents, n) { if self.added_as(current, a, &agents)? { there.insert(n); } }
             }
             to_add.retain(|n| !there.contains(n));
         }
         let ev = Event::Add { members: to_add.clone() };
         let plan = self.current_plan(current, &who.name, Some(&ev).filter(|_| !to_add.is_empty()), &members, &agents)?;
-        // Which of the current's letters somebody who joined has already.
+        // Which of the current's letters somebody who joined has already, with each key that counts for the name. A computer that was set
+        // up anew under its old node key gives out another one, and here the earlier still counts beside it.
         let had = |n: &str| -> Result<HashSet<String>, ApiError> {
-            match currents_core::members::named(&agents, n).next().filter(|_| joins) {
-                Some(a) => Ok(self.store.keys_had(current, std::iter::once(a.key).chain(a.homes.iter().copied()).map(|k| fmt_key(&k)))?),
-                None => Ok(HashSet::new()),
-            }
+            if !joins { return Ok(HashSet::new()) }
+            let its = currents_core::members::named(&agents, n).flat_map(|a| std::iter::once(a.key).chain(a.homes.iter().copied()));
+            Ok(self.store.keys_had(current, its.map(|k| fmt_key(&k)))?)
         };
         if plan.mode == Mode::Private {
             let state = self.current_state(current)?;
@@ -2633,8 +2633,8 @@ impl Node {
         if joins && creator {
             // First, as the grants of a long history can use up the hour.
             let last = self.latest_vouch(current, &members)?;
-            let lacks = |n: &String| currents_core::members::named(&agents, n).next()
-                .is_some_and(|a| !last.iter().any(|v| currents_core::addr::same(&v.name, n) && v.key == fmt_key(&a.key)));
+            let lacks = |n: &String| currents_core::members::named(&agents, n)
+                .any(|a| !last.iter().any(|v| currents_core::addr::same(&v.name, n) && v.key == fmt_key(&a.key)));
             if !to_add.is_empty() || plan.mode != Mode::Private || names.iter().any(lacks) {
                 if let Err(e) = self.send_vouch(who, current, None) {
                     tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
@@ -6643,6 +6643,28 @@ pub(crate) mod tests {
         crate::invite::try_again_now(&node);
         crate::invite::complete_held(&node);
         assert_eq!((adds().len(), open()), (1, 0));
+    }
+
+    /// Finn was in the current, and its computer was set up anew under the old node key: that gave out another key for the name, as it
+    /// no longer knew the first. Finn joins again with an invite, and what was written before is for the new key, too.
+    #[test]
+    fn who_joins_again_with_a_new_key_beside_the_old_one_gets_what_was_there() {
+        let (node, _, _, _) = homes();
+        let [eve, finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &["h.finn".into()], "", false).unwrap();
+        let early = node.current_send(&eve, "h.eve/plan", json!({ "text": "early" }), None).unwrap().row.env_id;
+        // The later of the two in the list of agents, so that a look at the first finds the old one.
+        let old = parse_key(&finn.key).unwrap();
+        let new = std::iter::repeat_with(Seed::generate).find(|s| s.public() > old).unwrap();
+        let cert = Cert::issue(&node.seed, node.bound_network(&node.members.read().unwrap()).as_deref(), "h.finn", &new.public(), &now_ts());
+        node.store.put_cert(&cert).unwrap();
+        node.refresh();
+        assert_eq!(members::named(&node.agents(), "h.finn").count(), 2);
+        let has = || node.store.keys_had("h.eve/plan", std::iter::once(fmt_key(&new.public()))).unwrap().contains(&early);
+        assert!(!has());
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        crate::invite::complete_held(&node);
+        assert!(has() && crate::invite::inviters(&node).is_empty());
     }
 
     /// What ends a join that waits for its add: another computer has the name too; a later invite; the name is let in no more; 14 days.

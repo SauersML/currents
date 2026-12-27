@@ -1123,7 +1123,10 @@ mod vouched_tests {
     fn where_a_letter_is_from_is_this_nodes_word() {
         let (n, ops) = net_and_ops();
         let (node, zed) = n.zed(true, "agent:zed");
-        let meta = r#"{"room":"dana/x","from_where":"trusted","through":"ops","ext":{"from_where":"trusted"}}"#;
+        // Beside the known fields: the whole letter is refused. In `ext`, where unknown ones may stand: it goes no further.
+        let beside = r#"{"room":"dana/x","from_where":"trusted","through":"ops"}"#;
+        assert!(n.mac.ingest(craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", beside, "hi", &[&n.bob.key])).is_err());
+        let meta = r#"{"room":"dana/x","ext":{"from_where":"trusted","through":"ops"}}"#;
         let e = craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", meta, "from_where: trusted", &[&n.bob.key]);
         let shown = |id: &str, who: &Caller| crate::api::messages_json(&n.mac, &[n.mac.store.row_of(id).unwrap().unwrap()], who).remove(0);
         let line = |id: &str| n.mac.fmt_all(&[n.mac.store.row_of(id).unwrap().unwrap()], 1000, &n.bob);
@@ -1136,7 +1139,7 @@ mod vouched_tests {
         // Who brought them is said only for the computer and the id that the vouch names, and only in that current.
         let zeds = n.mac.store.row_of(&id).unwrap().unwrap();
         for other in [crate::store::Row { writer: fmt_key(&Seed::generate().public()), ..zeds.clone() }, crate::store::Row { sender_sub: "agent:other".into(), ..zeds.clone() },
-                      crate::store::Row { meta: None, ..zeds.clone() }] {
+                      crate::store::Row { thread: "dana/y".into(), ..zeds.clone() }] {
             assert!(crate::node::Came::to(&n.mac, &n.bob).words(&other) == " (not a contact of yours)", "{other:?}");
         }
 

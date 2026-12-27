@@ -31,8 +31,8 @@ const SAID_FOR: Duration = Duration::from_secs(86_400);
 
 #[derive(Default)]
 pub(crate) struct Refusals {
-    /// By a peer: its letters that were refused here, and why.
-    here: HashMap<PublicKey, Vec<(String, &'static str)>>,
+    /// By a peer: its letters that were refused here, and why, with the name each gives as its sender's.
+    here: HashMap<PublicKey, Vec<(String, NotASender)>>,
     /// By a peer: the letters that it says it refuses, and why.
     there: HashMap<PublicKey, BTreeMap<String, String>>,
     /// By a sender and a thread with many readers: whom the last notice was about, and since when.
@@ -41,11 +41,6 @@ pub(crate) struct Refusals {
 
 /// Readers a notice was about, and whether their computer refused the letter.
 pub(crate) type Named = HashSet<(String, bool)>;
-
-#[cfg(test)]
-impl Refusals {
-    pub(crate) fn clear(&mut self) { *self = Self::default(); }
-}
 
 /// A reader a letter has not arrived for, and the nodes it is at home on.
 pub(crate) type Missing = (String, Vec<String>);
@@ -86,14 +81,8 @@ impl Node {
     pub(crate) fn keep_refusal(&self, writer: &str, id: &str, e: &anyhow::Error) {
         if matches!(e.downcast_ref::<OneCopy>(), Some(OneCopy::Unproven)) || e.downcast_ref::<rusqlite::Error>().is_some() { return; }
         let Ok(writer) = parse_key(writer) else { return };
-        // A guest hears it only of its own names: under any other it could try out which names there are here, and since when.
-        let scope = {
-            let members = self.members.read().unwrap();
-            if !members.is_node(&writer) { return; }
-            members.scope(&writer)
-        };
-        let its_own = |name: &str| scope.as_ref().is_none_or(|s| s.names.iter().any(|n| currents_core::cert::entry_covers(n, name)));
-        let why = e.downcast_ref::<NotASender>().filter(|e| its_own(e.name())).map(word);
+        if !self.members.read().unwrap().is_node(&writer) { return; }
+        let why = e.downcast_ref::<NotASender>().cloned();
         let mut all = self.refusals.lock().unwrap();
         let list = all.here.entry(writer).or_default();
         list.retain(|(i, _)| i != id);
@@ -102,10 +91,18 @@ impl Node {
         list.drain(..over);
     }
 
-    /// The letters written at `peer` that were refused here and still are.
+    /// The letters written at `peer` that were refused here and still are. What `peer` is now decides, not what it was when they
+    /// were refused. A guest hears it only of its own names: under any other it could try out which names there are here, and
+    /// since when. One that is not trusted any more hears nothing.
     pub(crate) fn refusals_for(&self, peer: &PublicKey) -> BTreeMap<String, String> {
         let list = self.refusals.lock().unwrap().here.get(peer).cloned().unwrap_or_default();
-        list.into_iter().filter(|(id, _)| !self.store.has(id).unwrap_or(true)).map(|(id, why)| (id, why.into())).collect()
+        let scope = {
+            let members = self.members.read().unwrap();
+            if !members.is_node(peer) { return BTreeMap::new(); }
+            members.scope(peer)
+        };
+        let may_hear = |name: &str| scope.as_ref().is_none_or(|s| s.names.iter().any(|n| currents_core::cert::entry_covers(n, name)));
+        list.into_iter().filter(|(id, why)| may_hear(why.name()) && !self.store.has(id).unwrap_or(true)).map(|(id, why)| (id, word(&why).into())).collect()
     }
 
     /// What `peer` says now of the letters it refuses. It stands for all it said before.

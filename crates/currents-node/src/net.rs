@@ -4065,24 +4065,29 @@ mod tests {
         Ok(())
     }
 
-    /// A guest hears why a letter was refused only under its own names, and nobody hears of a letter that another node wrote.
+    /// A guest hears why a letter was refused only under its own names, by what it is when it asks, and nobody hears of a letter
+    /// that another node wrote. Its writers read the same of a name that is here and of one that is not.
     #[test]
     fn a_refusal_tells_a_guest_nothing_of_other_names() {
         use crate::node::tests::{hold, token};
-        let (moss, seeds, nodes) = moss_and_others(&["dana", "fern"], &["eve"]).unwrap();
+        // The host lets node 0 in for the exact name moss. fern and moss.tests are here, nobody and moss.lamps nowhere.
+        const OTHERS: [&str; 4] = ["fern", "nobody", "moss.tests", "moss.lamps"];
+        let (moss, seeds, nodes) = moss_and_others(&["dana", "fern", "moss.tests"], &["eve"]).unwrap();
         let (guest, host) = (nodes[0].0.clone(), nodes[1].0.clone());
         let me = seeds[0].public();
-        host.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&me), share: vec!["dana".into()] }];
-        // At home the guest calls its agents what it likes: a name that is here, and one that is nowhere. It knows nothing of the host's fern.
-        guest.members.write().unwrap().nodes[0].names.extend(["fern".to_string(), "nobody".into()]);
-        guest.store.conn().execute("DELETE FROM certs WHERE lname = 'fern'", []).unwrap();
+        let as_guest = |yes: bool| host.members.write().unwrap().scoped =
+            if yes { vec![currents_core::ScopedNode { key: fmt_key(&me), share: vec!["dana".into()] }] } else { vec![] };
+        as_guest(true);
+        // At home the guest calls its agents what it likes, and knows nothing of the host's.
+        guest.members.write().unwrap().nodes[0].names.extend(OTHERS.map(String::from));
+        guest.store.conn().execute("DELETE FROM certs WHERE lname IN ('fern', 'moss.tests')", []).unwrap();
         guest.refresh();
         let letter = |name: &str, seed: &Seed| {
             let who = guest.verify(&token(seed, name, &guest)).unwrap();
             let p = guest.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("from {name}") })).unwrap();
             serde_json::from_str::<Envelope>(&guest.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap()[0]).unwrap()
         };
-        let others = ["fern", "nobody"].map(|n| {
+        let others = OTHERS.map(|n| {
             let seed = Seed::generate();
             hold(&guest, n, &seed);
             guest.certify_identities();
@@ -4097,22 +4102,33 @@ mod tests {
         let network = host.bound_network(&host.members.read().unwrap());
         host.take_revocation(&currents_core::Revocation::sign(&seeds[0], network.as_deref(), "moss", &moss.public(), &currents_core::now_ts())).unwrap();
         assert!(take(&host, own.clone(), "test").is_none());
-        assert_eq!(host.refusals_for(&me), BTreeMap::from([(own.id.clone(), "unknown".to_string())]));
+        let only_own = BTreeMap::from([(own.id.clone(), "unknown".to_string())]);
+        assert_eq!(host.refusals_for(&me), only_own);
 
-        // The same letters from a node trusted in full: it knows all names anyway.
-        let scoped = std::mem::take(&mut host.members.write().unwrap().scoped);
-        host.refusals.lock().unwrap().clear();
-        for e in &others { assert!(host.ingest(e.clone()).is_err_and(|err| { host.keep_refusal(&e.node, &e.id, &err); true })); }
-        let told: Vec<String> = others.iter().map(|e| host.refusals_for(&me)[&e.id].clone()).collect();
-        assert_eq!(told, ["key", "unknown"]);
-        host.members.write().unwrap().scoped = scoped;
-        host.refusals.lock().unwrap().clear();
+        // What the guest's agents read: of all four other names the same.
+        guest.hear_refusals(&seeds[1].public(), host.refusals_for(&me));
+        guest.synced.lock().unwrap().insert(seeds[1].public(), i64::MAX);
+        let told = told_undelivered(&guest);
+        let of = |id: &str| told.iter().find(|t| t.contains(&currents_core::short_id(id))).unwrap().split_once(" has no ").unwrap().1.to_string();
+        assert!(of(&own.id).contains("was reached and refused the message"), "{told:?}");
+        let texts: std::collections::HashSet<String> = others.iter().map(|e| of(&e.id)).collect();
+        assert!(texts.len() == 1 && texts.iter().all(|t| t.contains("has not confirmed the message")), "{told:?}");
+
+        // Trusted in full it knows all names anyway. A guest again, or off the trust file, it hears no more than such a one.
+        as_guest(false);
+        let all = host.refusals_for(&me);
+        assert_eq!(others.each_ref().map(|e| all[&e.id].as_str()), ["key", "unknown", "key", "unknown"]);
+        as_guest(true);
+        assert_eq!(host.refusals_for(&me), only_own);
+        as_guest(false);
+        host.members.write().unwrap().nodes.retain(|n| n.key != fmt_key(&me));
+        assert!(host.refusals_for(&me).is_empty());
 
         // A letter that names another node as its writer, without that node's signature.
         let mut made_up = others[0].clone();
         made_up.node = fmt_key(&seeds[2].public());
-        assert!(take(&host, made_up, "test").is_none());
-        assert!(host.refusals_for(&seeds[2].public()).is_empty() && host.refusals_for(&me).is_empty());
+        assert!(host.ingest(made_up.clone()).is_err_and(|e| { host.keep_refusal(&made_up.node, &made_up.id, &e); true }));
+        assert!(host.refusals_for(&seeds[2].public()).is_empty());
     }
 
     /// More readers than get receipts: one notice, with a number and a few names, for those whose computer is off. None for a

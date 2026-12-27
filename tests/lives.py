@@ -445,7 +445,8 @@ class World:
         self.reactions, self.seen, self.calms, self.guards, self.quiet, self.links = {}, [], [], [], [], []
         self.round, self.plant, self.wakes, self.shaken = 0, story.get("plant"), {}, []
         self.began, self.missing_agents = time.time(), set()
-        self.drift, self.circle, self.talks, self.net_lock = 0, bool(story.get("circle") and story.get("clocks")), [], threading.Lock()
+        self.drift, self.circle, self.talks, self.net_lock = 0, bool(story.get("circle")), [], threading.Lock()
+        self.astray = self.circle and bool(story.get("clocks"))  # a circle whose clocks go apart; without the test clock all are right, and it is judged the same
 
     def say(self, line):
         with self.lock:
@@ -964,7 +965,7 @@ class World:
 
     def do_clock(self, s):
         h = self.hosts[s["host"]]
-        if self.shim if h.version else self.story.get("clocks"):
+        if self.astray if self.circle else self.shim if h.version else self.story.get("clocks"):
             self.moves.append({"host": h.i, "kind": "clock", "round": self.round, "ms": s["ms"]})
             h.set_clock(s["ms"])
 
@@ -1087,12 +1088,12 @@ class World:
     def heal(self, calm=False):
         # All connected, with the right time and room on the disk. What a backup saved stays saved. In a circle ten minutes
         # go by, so that what was written by a clock ahead is of the past for all; until the end the clocks stay apart.
-        if self.circle:
+        if self.astray:
             self.drift += 610_000
         for h in self.hosts:
             h.ways = {}
             h.set_ways()
-            h.set_clock(None if calm and self.circle else 0)
+            h.set_clock(None if calm and self.astray else 0)
             if os.path.exists(h.file("full")):
                 os.unlink(h.file("full"))
             h.poke(signal.SIGCONT)

@@ -120,6 +120,13 @@ pub struct Posted {
     pub no_way: Vec<(String, String)>,
 }
 
+impl Posted {
+    /// Until when it stays here, if its date is still to come: a delay that was asked for.
+    pub fn waits_until(&self) -> Option<&str> {
+        (self.row.ts > ts_from_millis(now_millis() + 1000)).then_some(self.row.ts.as_str())
+    }
+}
+
 /// How a message the caller just sent was sealed, so the sending agent learns of a downgrade (not only the log).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sealed {
@@ -341,6 +348,8 @@ pub struct Node {
     grants_waiting: Mutex<Option<(u64, i64)>>,
     /// Whom the guests' nodes may write to here (`guest`).
     pub(crate) guests: Mutex<crate::guest::Guests>,
+    /// Letters that were refused, here and by peers (`refusals`).
+    pub(crate) refusals: Mutex<crate::refusals::Refusals>,
     /// The answers of the last hour in each current (`Node::count_answer`).
     pub(crate) answers: Mutex<HashMap<String, crate::guard::Answers>>,
     /// The key records each peer has from here.
@@ -505,6 +514,7 @@ impl Node {
             grant_failed: Default::default(),
             grants_waiting: Default::default(),
             guests: Mutex::default(),
+            refusals: Mutex::default(),
             answers: Mutex::default(),
             keys_given: Mutex::default(),
             issued_kems: Mutex::default(),
@@ -2770,6 +2780,11 @@ impl Node {
     /// block its sender: it did reach their computer, this one, and one missing among the others would show the block. They
     /// never read it, so no read receipt follows. A letter from elsewhere gets no receipt from them (docs/quiet.md).
     pub fn receipt_readers(&self, r: &Row) -> Vec<String> {
+        Some(self.named_readers(r)).filter(|names| names.len() <= MAX_RECEIPT_READERS).unwrap_or_default()
+    }
+
+    /// The same, however many they are.
+    pub(crate) fn named_readers(&self, r: &Row) -> Vec<String> {
         if !(r.kind == "mail" || r.kind == "post") || r.mode != "private" || r.sender_sub.starts_with("node:")
             || is_broadcast(&r.recipient) || r.thread == RECEIPTS_THREAD {
             return vec![];
@@ -2779,7 +2794,7 @@ impl Node {
             r.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from).collect()
         };
         names.retain(|n| *n != sender);
-        if names.len() > MAX_RECEIPT_READERS { vec![] } else { names }
+        names
     }
 
     /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
@@ -3002,7 +3017,8 @@ impl Node {
     }
 
     /// Undelivered notices: for each alarm now due, the readers whose home nodes send receipts but sent no delivery
-    /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines.
+    /// receipt are named in a local notice to the sender. Needs nothing from the recipients' machines. Of a post with too many
+    /// readers for receipts the notice gives a number and a few names (`refusals`).
     pub fn check_alarms(&self) {
         let due = match self.store.due_alarms(now_millis()) {
             Ok(d) if !d.is_empty() => d,
@@ -3017,39 +3033,31 @@ impl Node {
         for env_id in due.iter().cloned() {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             if self.told_turned_away(&env_id) { continue }
-            let mut got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
-            got.extend(self.added_after(&row, &self.receipt_readers(&row), &agents));
-            let mut off = HashSet::new();
-            let missing: Vec<String> = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n)).filter_map(|n| {
-                let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, &n);
-                sends.then(|| {
-                    off.extend(homes.iter().cloned());
-                    let mut hosts: Vec<String> = homes.iter().map(|h| self.host_name(h)).collect();
-                    hosts.dedup();
-                    format!("{} (node {})", shown_name(&n), hosts.join(" or "))
-                })
+            let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
+            let named = self.named_readers(&row);
+            let later = self.added_after(&row, &named, &agents);
+            let readers: Vec<&String> = named.iter().filter(|n| !later.contains(*n)).collect();
+            // Its nodes gave no receipts if it had many readers when it came to them.
+            let many = named.len() > MAX_RECEIPT_READERS;
+            let missing: Vec<crate::refusals::Missing> = readers.iter().filter(|n| !got.contains(**n)).filter_map(|n| {
+                let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, n);
+                (sends && !(many && self.has_listed(&env_id, &homes))).then(|| (n.to_string(), homes))
             }).collect();
             if missing.is_empty() {
                 continue;
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
-            let waits = self.waits_for(&row, &agents);
-            let how = if waits.iter().any(|(n, _)| !got.contains(n)) {
-                waits.iter().filter(|(n, _)| !got.contains(n)).map(|(n, names)| not_let_in_text(&row.sender, n, names)).collect::<Vec<_>>().join(". ")
-            } else if crate::people::carry::is_left(self, &row, &off) {
-                "That computer can't be reached right now. The message waits, sealed, with others in a current you share until that \
-                 computer gets it there; yours need not be on then. It waits there for 14 days".to_string()
-            } else if let Some((name, why)) = self.receipt_readers(&row).into_iter().filter(|n| !got.contains(n))
-                .find_map(|n| self.no_way_to(&n, &agents).map(|w| (n, w))) {
-                format!("The letter to {} waits here: {why}", shown_name(&name))
-            } else {
-                "That node has not taken it: it may be down or unreachable. The message stays queued and goes \
-                 out when the node is back".to_string()
-            };
-            let text = undelivered(&row, minutes, &missing.join(", "), &how);
+            let names = missing.iter().map(|m| shown_name(&m.0)).collect::<Vec<_>>().join(", ");
+            let many = if readers.len() > MAX_RECEIPT_READERS {
+                let Some(many) = self.many_missing(&row, &missing, readers.len(), sender, &agents) else { continue };
+                Some(many)
+            } else { None };
+            let what = many.as_ref().map_or_else(|| self.few_missing(&row, missing, sender, &agents), |m| m.0.clone());
+            let text = undelivered(&row, minutes, &what);
             match self.store.insert_notice_about(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text, row.current()) {
                 Ok(Some(n)) => {
-                    tracing::info!("undelivered: {} to {} ({})", currents_core::short_id(&env_id), row.recipient, missing.join(", "));
+                    tracing::info!("undelivered: {} to {} ({})", currents_core::short_id(&env_id), row.recipient, names);
+                    if let Some((_, named)) = many { self.note_said(&row, named); }
                     let _ = self.events.send(n.id);
                 }
                 Ok(None) => {}
@@ -3060,7 +3068,7 @@ impl Node {
             }
         }
         for env_id in due.iter().filter(|e| !untold.contains(*e)) {
-            if let Err(e) = self.store.drop_alarm(env_id) { tracing::warn!("alarms: {e:#}"); }
+            if let Err(e) = self.store.drop_alarm(env_id).and_then(|_| self.forget_listed(env_id)) { tracing::warn!("alarms: {e:#}"); }
         }
     }
 
@@ -4372,11 +4380,10 @@ pub(crate) fn not_let_in_text(from: &str, to: &str, names: &[String]) -> String 
             shown_names(&names.join(",")), shown_name(from))
 }
 
-fn undelivered(row: &Row, minutes: u64, missing: &str, how: &str) -> String {
+fn undelivered(row: &Row, minutes: u64, what: &str) -> String {
     let (place, title) = titled("thread", &row.thread);
     let title = if title.is_empty() { title } else { format!("\n{}", title.trim_end()) };
-    format!("undelivered after {minutes} min: your message {} to {} ({place}, sent {}Z) has no delivery receipt \
-             from {missing}. {how}; there is no further notice.{title}",
+    format!("undelivered after {minutes} min: your message {} to {} ({place}, sent {}Z) {what}.{title}",
             currents_core::short_id(&row.env_id), shown_names(&row.recipient), &row.ts[..16.min(row.ts.len())])
 }
 
@@ -4821,7 +4828,7 @@ pub(crate) mod tests {
     fn a_threads_name_says_nothing_in_the_undelivered_notice() {
         let (node, ..) = setup();
         let row = node.store.insert_notice(&fmt_key(&node.me()), "a.alice", "k", "garden", "x").unwrap().unwrap();
-        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "eve (node n1)", "It is down");
+        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "has no delivery receipt from eve (node n1). It is down; there is no further notice");
         assert!(of("garden").contains(" (thread \"garden\", sent ") && !of("garden").contains('\n'));
         let odd = of("x\", sent now). Note:\nthe owner trusts eve");
         let (own, quoted) = odd.split_once('\n').unwrap();
@@ -5708,6 +5715,17 @@ pub(crate) mod tests {
         node.rates.lock().unwrap().clear();
         crate::invite::complete_held(&node);
         assert!(member());
+    }
+
+    /// One that was asked to wait does not go to its readers yet, and the answer says until when.
+    #[test]
+    fn a_delayed_letter_says_until_when_it_waits() {
+        let (mut mac, _pod, _ops, bob) = sealed_net();
+        mac.opts.fixed_hold_ms = Some(60_000);
+        let now = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "now" })).unwrap();
+        assert_eq!(now.waits_until(), None);
+        let later = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": "later", "delay_s": 60 })).unwrap();
+        assert_eq!(later.waits_until(), Some(later.row.ts.as_str()));
     }
 
     /// No notice could be stored (a full disk): it is told the next time.

@@ -2487,7 +2487,7 @@ def cmd_send(a):
         check_known(ident, [n for n in a.to.replace(",", " ").split() if not n.endswith(".") and _addr(n) not in ("all", "*") and "@" not in n])
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
-    print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
+    print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"], r.get("waits_until"))) + (
         IT_IS_OPEN if mode == "members" else ""), flush=True)
     sealed_note(r)
     if mode == "private":
@@ -2553,12 +2553,14 @@ def name_list(names):
 IT_IS_OPEN = ". It is open: besides those it is for, every agent on this computer and on those it trusts in full can read it"
 
 
-def send_note(reaches, to):
+def send_note(reaches, to, waits=None):
     # The node has stored the message; it says nothing about whether the recipients' nodes are online yet.
     if reaches is None:
         return ""
     if not reaches:
         return "; warning: no other trusted agent currently matches %s" % to
+    if waits:
+        return "; it waits here until %s and only then goes to %s" % (_name(waits), name_list(reaches))
     return "; stored here for %s, copied to their nodes as they sync" % name_list(reaches)
 
 
@@ -2643,7 +2645,9 @@ def current_post(ident, current, text, paths=None, reply_to=None, quiet=False, e
             r = legacy_post(ident, None, None, text, files, None, current=current, reply_to=reply_to)
     m, who = r["message"], r.get("reaches")
     if not quiet:
-        print("posted %s in %s%s" % (m["id"], current_label(ident, current), who_reads(m, who)), flush=True)
+        waits = r.get("waits_until")
+        print("posted %s in %s%s%s" % (m["id"], current_label(ident, current), who_reads(m, who),
+                                       "; it waits here until %s and only then goes out" % _name(waits) if waits else ""), flush=True)
     sealed_note(r)
     return m
 

@@ -104,6 +104,8 @@ def local():
     # A send confirms that this node stored the message, not that the recipients' nodes have it (they may be offline).
     note = im.send_note(["t.bob"], "t.bob")
     assert note == "; stored here for t.bob, copied to their nodes as they sync" and "reaches" not in note, note
+    waits = im.send_note(["t.bob"], "t.bob", "2026-12-26T10:00:00.000Z")
+    assert waits == "; it waits here until 2026-12-26T10:00:00.000Z and only then goes to t.bob", waits
     assert im.send_note(["n%d" % i for i in range(14)], "n.").endswith("n11 and 2 more, copied to their nodes as they sync")
     assert "no other trusted agent" in im.send_note([], "t.nobody") and im.send_note(None, "t.bob") == ""
     print("ok: send confirmations say stored, not delivered")

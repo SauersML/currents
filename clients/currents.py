@@ -1460,6 +1460,21 @@ def cmd_remove(a):
             except Fail as e:
                 failed.append("%s could not be taken out of %s: %s" % (", ".join(there), r["id"], e))
 
+    # Before its entry goes, so that it can't come back with one in between. An invite made after this works as always.
+    # A call closes every invite with the name, whomever else it is for.
+    closed, count, others = [], 0, []
+    try:
+        for i in owner_step("invites", a.config, "", {}, path="invites/open")["invites"]:
+            invited = i["name"].split(",")
+            its = [n for n in invited if any(_covers(e, n) for e in names)]
+            if its:
+                others += [n for n in invited if n not in its]
+                if not {_addr(n) for n in invited} & set(map(_addr, closed)):
+                    count += owner_step("revoke", a.config, its[0], {"name": its[0]}, path="invites/revoke")["revoked"]
+                    closed.append(its[0])
+    except (Fail, OSError, KeyError) as e:
+        failed.append("its open invites may still work, see currents invite list: %s" % e)
+
     def drop(trust, me):
         node = theirs(trust, me)
         if node:  # else somebody else took it off meanwhile
@@ -1469,6 +1484,9 @@ def cmd_remove(a):
     print("removed the computer of %s: this node takes no more mail from it and sends it none" % ", ".join(names))
     if out:
         print("out of the currents made here: " + ", ".join(map(_name, dict.fromkeys(out))))
+    if closed:
+        print("closed %d open invite%s for %s%s" % (count, "" if count == 1 else "s", ", ".join(closed), ". One was for %s as well: to let them in, make a new one" % (
+            ", ".join(dict.fromkeys(others))) if others else ""))
     left = [r for r in dict.fromkeys(left) if r not in out]
     if left:
         print("still with you in currents that others made, where they may write: %s. Ask their makers, or leave them" % ", ".join(map(_name, left)))
@@ -12371,7 +12389,7 @@ def main():
     p = command(rsub, "new", cmd_current_new, "name", help="a group chat: private current YOU/NAME with @members, in one line")
     p.add_argument("members", nargs="*", help="@name ... (names not on this network get an invite)")
     p.add_argument("--topic")
-    p.add_argument("--open", action="store_true", help="an open current anyone on the network can join")
+    p.add_argument("--open", action="store_true", help="an open current: whoever is on a computer trusted in full can join, a guest is in it once it is added")
     p.add_argument("--people-only", action="store_true", help="for finding people (currents people): members see only who wants "
                    "to be found, nothing is posted, and there is room for hundreds")
     p.add_argument("--config", help="this node's config, to sign invites (default ~/.currents/node/config.json)")

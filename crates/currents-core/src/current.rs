@@ -461,7 +461,7 @@ pub struct FoldAdds {
 
 /// `fold`, together with the effective and current-stay Create/Add envelope ids for each member.
 pub fn fold_adds(id: &str, events: &mut [Folded<'_>]) -> (State, FoldAdds) {
-    fold_noting(id, events, None, &|_| false)
+    fold_noting(id, events, None, &|_| false, &|_| false)
 }
 
 /// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
@@ -472,10 +472,15 @@ pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> S
 /// The same, where the removals with an id for which `found` is true do not say themselves what was known: this node found it out.
 /// Such a list lets nothing count that the next removal with a list of its own leaves out, as v0.5.9 asks that one alone.
 pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool) -> State {
-    fold_noting(id, events, until, found).0
+    fold_by(id, events, until, found, &|_| false)
 }
 
-fn fold_noting(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool) -> (State, FoldAdds) {
+/// The same, where also the add with an id for which `inside` is true counts only if its writer is a member then, in an open current too.
+pub fn fold_by(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> State {
+    fold_noting(id, events, until, found, inside).0
+}
+
+fn fold_noting(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> (State, FoldAdds) {
     if let Some((a, b)) = dm_pair(id) {
         let members = [(a, String::new()), (b, String::new())].into_iter().collect();
         return (State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),
@@ -532,7 +537,7 @@ fn fold_noting(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: 
             }
             _ if !s.created => {}
             Event::Add { .. } => {
-                if !may_write {
+                if !may_write || (!member && inside(e.id)) {
                     continue;
                 }
                 let mut todo = vec![(at, e)];
@@ -991,6 +996,29 @@ mod tests {
         assert_eq!(there(&[first, l2]), "alice carol dave");
         assert_eq!(there(&[l1, gone(&knew)]), "alice carol dave");
         assert_eq!(there(&[first, gone(&none)]), "alice", "the creator had not heard of them");
+    }
+
+    /// An add that counts only from a member waits like any other while its writer is out. It counts again once somebody else has
+    /// brought its writer back, and not by the writer's own word.
+    #[test]
+    fn an_add_that_only_a_member_may_make_waits_for_its_writer() {
+        let names = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        let (carol, bob, remove) = (Event::Add { members: names(&["carol"]) }, Event::Add { members: names(&["bob"]) }, Event::Remove { members: names(&["bob"]) });
+        let none = BTreeSet::new();
+        for private in [false, true] {
+            let create = Event::Create { private, history: History::Full, topic: String::new(), members: names(&["bob"]) };
+            let e = |id: &'static str, ts, from, event, known| Folded { id, ts, from, event, known, after: &[] };
+            let steps = [e("c", "2026-12-26T10:00:00.000Z", "alice", &create, None), e("a", "2026-12-26T10:01:00.000Z", "bob", &carol, None),
+                         e("r", "2026-12-26T10:02:00.000Z", "alice", &remove, Some(&none))];
+            let there = |by: Option<&'static str>| {
+                let back = by.map(|by| e("b", "2026-12-26T10:03:00.000Z", by, &bob, None));
+                let mut all: Vec<Folded> = steps.iter().copied().chain(back).collect();
+                fold_by("alice/tea", &mut all, None, &|_| false, &|id| id == "a" || (id == "b" && by == Some("bob"))).members.into_keys().collect::<Vec<_>>().join(" ")
+            };
+            assert_eq!(there(None), "alice", "private {private}");
+            assert_eq!(there(Some("bob")), "alice", "private {private}: it adds itself");
+            assert_eq!(there(Some("alice")), "alice bob carol", "private {private}");
+        }
     }
 
     /// An add that names a later change, which comes late, stands after that one and after a removal dated between the two. It brings

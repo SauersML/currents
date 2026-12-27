@@ -16,6 +16,7 @@ reaches dana. Time then goes on until dana can post in it."""
 import argparse
 import itertools
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,7 @@ import tempfile
 import lives
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+OLD = "0.5.8"
 
 
 def story(ahead, restart, creator=None, member=None, then=None, added=False, alone=False):
@@ -49,6 +51,61 @@ def story(ahead, restart, creator=None, member=None, then=None, added=False, alo
             "steps": [dict(s, id=i, round=i, **({"current": made} if "current" in s else {})) for i, s in enumerate(steps, 1)]}
 
 
+def again(late, pear, old):
+    """moss made the current and took fig out with an older release, updates, and takes fig out once more. LATE: moss's
+    clock was 20 minutes ahead when it made the current ("made") or added fig ("added"). PEAR, whom fig added, on fig's computer: moss knew of it
+    before the first removal ("known"), it came between the two ("between") or after both ("after")."""
+    names = ["moss", "fig", "dana"]  # pear is on fig's computer
+    hosts = [{"name": n, "agents": [n] + ["pear"] * (n == "fig" and bool(pear)), "sessions": [], "by": None if n == "moss" else 0, "full": True, "version": OLD if n == "moss" or old else None} for n in names]
+    clock = lambda ms: dict(do="clock", host=0, ms=ms, last=None)  # noqa: E731
+    post = lambda who: dict(do="post", who=who, current=None, via="api", call=None, file=False)  # noqa: E731
+    calm, look = dict(do="calm", brief=True), dict(do="members", names=["moss", "dana"], current=None)
+    new = dict(do="new", who="moss", name="party", members=["dana"] if late == "added" else ["fig", "dana"], via="api", open=False)
+    cuts = [dict(do="cut", host=1, other=i, last=None) for i in range(len(names)) if i != 1] if pear in ("between", "after") else []
+    adds = [dict(do="add", who="fig", current=None, names=["pear"], via="api")] if pear else []
+    out = dict(do="out", who="moss", current=None, names=["fig"], via="command")
+    steps = [clock(1_200_000), new, calm, clock(0)] if late == "made" else [new, calm]
+    if late == "added":
+        steps += [clock(1_200_000), dict(do="add", who="moss", current=None, names=["fig"], via="api"), calm, clock(0), dict(do="time", ms=700_000), calm]
+    steps += [post("moss")] + ([calm] if late != "made" else []) + (cuts + adds if cuts else adds + [calm] * bool(adds))
+    steps += [dict(out), post("moss")] + ([calm] if pear != "after" else []) + [look, dict(do="update", host=0), dict(out, second=True), look, post("moss")]
+    steps += ([dict(do="time", ms=1_200_000)] if late else []) + [calm, dict(do="known", who="dana", current=None, secs=90), post("dana"), post("moss"), calm, look]
+    made, second = steps.index(new) + 1, next(i for i, x in enumerate(steps, 1) if x.get("second"))
+    return {"seed": 0, "hosts": hosts, "wakers": [], "clocks": True, "gone": "fig", "from": second, "aside": "pear" if pear else None,
+            "steps": [dict(x, id=i, round=i, **({"current": made} if "current" in x else {})) for i, x in enumerate(steps, 1)]}
+
+
+AGAIN = [dict(late=None, pear=None, old=False), dict(late=None, pear="known", old=False), dict(late=None, pear="known", old=True), dict(late=None, pear="between", old=False),
+         dict(late=None, pear="after", old=False), dict(late="made", pear=None, old=False), dict(late="added", pear=None, old=False), dict(late="added", pear="known", old=False)]
+
+
+def play_again(a, root):
+    """Taken out on an older release, updated, taken out once more: what the notes of 0.5.9 ask for."""
+    bad = 0
+    for c, r in zip(AGAIN, lives.pool_of(a, [dict(again(**c), plant="again-%d" % i) for i, c in enumerate(AGAIN)], root)):
+        st = again(**c)
+        # What was posted before the second removal is the older release's matter.
+        falls = [(k, t) for k, t in r["falls"] if k not in ("a writer isn't told", "out of order", "lists that don't agree")
+                 and not (k in ("one too many reads it", "a letter is lost") and (int(re.match(r"#(\d+)", t).group(1)) < st["from"] or "pear" in t))]
+        told = [line[7:].strip() for line in r["told"]]
+        answers = [t for t in told if t.startswith("moss$ current remove")]
+        if c["pear"] and not any(t.startswith("fig add: 200") for t in told):
+            falls.append(("the test itself", "fig could not add pear: %s" % [t for t in told if t.startswith("fig add")]))
+        if len(answers) != 2 or " -> 0 " not in answers[-1]:
+            falls.append(("the second removal", "it does not say done: %s" % answers[-1:]))
+        pears = [t for t in told if re.match(r"#\d+ of .*pear$", t) and int(re.match(r"#(\d+)", t).group(1)) > st["from"]]
+        if c["pear"] == "after" and any("not sealed" not in t or "not open" not in t for t in pears) or c["pear"] and not pears:
+            falls.append(("one too many reads it", "pear, whom fig added and moss never knew of: %s" % "; ".join(pears)))
+        bad += bool(falls)
+        print("%s moss's clock %s; %s; the others are on %s" % ("FAIL" if falls else "PASS", {None: "right", "made": "20 minutes ahead when it made the current", "added": "20 minutes ahead when it added fig"}[c["late"]],
+              {None: "fig added nobody", "known": "fig had added pear, and moss knew", "between": "fig's add of pear came after the first removal", "after": "fig's add of pear came after both removals"}[c["pear"]],
+              OLD if c["old"] else "this build"), flush=True)
+        for t in ["%s: %s" % f for f in falls] + answers + [t for t in told if t.startswith("members #")] + pears + [t for t in told if "in the stores" in t]:
+            print("       " + t.replace("\n", " / ")[:420], flush=True)
+    print("%d second removals, %d wrong" % (len(AGAIN), bad), flush=True)
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("bin", "currents", "old", "workdir", "keep"):
@@ -56,6 +113,7 @@ def main():
     ap.add_argument("--version", default="0.5.8", help="the older release in --old DIR")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--only", default="", help="only the stories whose name has these words in it")
+    ap.add_argument("--again", action="store_true", help="only: taken out on 0.5.8, updated, and taken out once more (--old DIR, Linux)")
     a = ap.parse_args()
     with open(a.bin, "rb") as f:
         if os.name == "nt" or b"TEST_CLOCK" not in f.read():
@@ -65,6 +123,11 @@ def main():
     if sys.platform == "linux" and shutil.which("cc"):
         a.shim = os.path.join(root, "lives.so")
         subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", a.shim, os.path.join(HERE, "lives.c"), "-ldl"], check=True)
+    if a.again:
+        try:
+            sys.exit(1 if not (a.old and a.shim) or play_again(a, root) else 0)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
     times = {"2 minutes": 120_000, "20 minutes": 1_200_000, "15 days": 15 * 86_400_000}
     cases = [dict(ahead=t, restart=r) for t, r in itertools.product(times, (False, True))]
     cases += [dict(ahead=t, restart=True, added=True) for t in times]

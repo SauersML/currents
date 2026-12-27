@@ -20,6 +20,7 @@ import argparse
 import concurrent.futures
 import datetime
 import json
+import math
 import os
 import random
 import re
@@ -258,6 +259,7 @@ def in_words(s, story):
            "invite": lambda: "%s is invited again" % host(s["guest"]), "allow": lambda: "%s may write to %s" % (host(s["guest"]), s["to"]),
            "cut": lambda: "nothing gets from %s to %s or back%s" % (host(s["host"]), host(s["other"]), last), "slow": lambda: "between %s and %s a third is lost%s" % (host(s["host"]), host(s["other"]), last),
            "double": lambda: "between %s and %s everything comes twice%s" % (host(s["host"]), host(s["other"]), last), "calm": lambda: "all is well for a while, and everything arrives",
+           "members": lambda: "who is in #%d, for %s" % (s["current"], ", ".join(s["names"])),
            "time": lambda: "%d s go by for all" % (s["ms"] // 1000), "known": lambda: "%s looks whether #%d is known there, for %d s" % (s["who"], s["current"], s["secs"]),
            "clock": lambda: "the clock of %s is %+d s off%s" % (host(s["host"]), s["ms"] // 1000, last), "kill": lambda: "the node of %s is killed%s" % (host(s["host"]), last),
            "stop": lambda: "the node of %s is stopped%s" % (host(s["host"]), last), "freeze": lambda: "the node of %s stands still for %s s" % (host(s["host"]), s["secs"]),
@@ -444,7 +446,8 @@ class World:
         self.reactions, self.seen, self.calms, self.guards, self.quiet, self.links = {}, [], [], [], [], []
         self.round, self.plant, self.wakes, self.shaken = 0, story.get("plant"), {}, []
         self.began, self.missing_agents = time.time(), set()
-        self.drift, self.circle, self.talks, self.net_lock = 0, bool(story.get("circle") and story.get("clocks")), [], threading.Lock()
+        self.drift, self.circle, self.talks, self.net_lock = 0, bool(story.get("circle")), [], threading.Lock()
+        self.astray = self.circle and bool(story.get("clocks"))  # a circle whose clocks go apart; without the test clock all are right, and it is judged the same
 
     def say(self, line):
         with self.lock:
@@ -562,7 +565,7 @@ class World:
         if rc != 0 or not word:
             if not self.round:
                 self.fall("setting up", "the invite for %s: %s" % (h.name, out[-500:]))
-            return False
+            return None if rc else False
         ok = self.set_up(h, "join", word)
         h.joined = h.joined or ok
         return ok
@@ -899,14 +902,23 @@ class World:
 
     # who lets whom in
     def link(self, h, kind, out):
-        self.links.append({"host": h.i, "by": h.by, "kind": kind, "out": out, "round": self.round, "t": time.time()})
+        self.links.append({"host": h.i, "by": h.by, "kind": kind, "out": out, "round": self.round, "from": time.time(), "t": math.inf})
+
+    def last_link(self, host):
+        """(the last invite or removal of that computer, whether it began after all others had ended). Two that ran at the same
+        moment may have been taken in either order. An invite that was refused did nothing and doesn't count."""
+        said = [k for k in self.links if "kind" in k and k["host"] == host and k["out"] != "no"]
+        last = max(said, key=lambda k: k["t"], default=None)
+        return last, all(k is last or k["t"] <= last["from"] for k in said)
 
     def do_put_out(self, s):
         h = self.hosts[s["guest"]]
         self.link(h, "out", "unknown")
         mine = self.links[-1]
         rc, _ = self.command(self.hosts[h.by].name, "remove", h.name)
-        mine.update(out="yes" if rc == 0 else "unknown", t=time.time())
+        mine.update(out="yes" if rc == 0 else "unknown", t=math.inf if rc is None else time.time())
+        if self.plant == "put out" and rc == 0:
+            self.join(h)
         for c in self.currents_made.values():
             self.event(c["id"], "out", h.agents, "unknown", self.hosts[h.by].name)
 
@@ -914,10 +926,10 @@ class World:
         h = self.hosts[s["guest"]]
         self.link(h, "in", "unknown")
         mine = self.links[-1]
-        if self.join(h):
-            mine.update(out="yes", t=time.time())
-        else:
-            self.say("  it did not join")
+        ok = self.join(h)
+        mine.update(out="yes" if ok else "no" if ok is None else "unknown", t=time.time())
+        if not ok:
+            self.say("  it did not join" if ok is False else "  the invite was refused")
 
     def do_allow(self, s):
         h = self.hosts[s["guest"]]
@@ -956,7 +968,7 @@ class World:
 
     def do_clock(self, s):
         h = self.hosts[s["host"]]
-        if self.shim if h.version else self.story.get("clocks"):
+        if self.astray if self.circle else self.shim if h.version else self.story.get("clocks"):
             self.moves.append({"host": h.i, "kind": "clock", "round": self.round, "ms": s["ms"]})
             h.set_clock(s["ms"])
 
@@ -965,6 +977,12 @@ class World:
         self.drift += s["ms"]
         for h in self.hosts:
             h.set_clock()
+
+    def do_members(self, s):
+        for n in s["names"]:
+            c = self.currents_made.get(s["current"])
+            st, r = self.api(n, "GET", "/api/current?" + urllib.parse.urlencode({"id": c["id"]})) if c else (None, {})
+            self.say("  members #%d for %s: %s" % (s["id"], n, ", ".join(sorted(self.im._addr(x) for x in r["current"].get("members") or [])) if st == 200 else json.dumps(r)[:200]))
 
     def do_known(self, s):
         # Waits until WHO's node knows the current, and says so or that it doesn't.
@@ -1073,12 +1091,12 @@ class World:
     def heal(self, calm=False):
         # All connected, with the right time and room on the disk. What a backup saved stays saved. In a circle ten minutes
         # go by, so that what was written by a clock ahead is of the past for all; until the end the clocks stay apart.
-        if self.circle:
+        if self.astray:
             self.drift += 610_000
         for h in self.hosts:
             h.ways = {}
             h.set_ways()
-            h.set_clock(None if calm and self.circle else 0)
+            h.set_clock(None if calm and self.astray else 0)
             if os.path.exists(h.file("full")):
                 os.unlink(h.file("full"))
             h.poke(signal.SIGCONT)
@@ -1166,8 +1184,9 @@ class World:
 
     def judge_stores(self):
         """Posts of private currents in the stores themselves, whatever the API shows: whose keys one was sealed to, and on
-        which computers it is open. With story["gone"], who is taken out: from the answer "done" on, no post is for them."""
-        gone = self.story.get("gone")
+        which computers it is open. With story["gone"], who is taken out: from the answer "done" on, no post is for them (of a
+        second removal, if story["from"] names its step). story["aside"] is one of whom it is only told."""
+        gone, first, aside = self.story.get("gone"), self.story.get("from", 0), self.story.get("aside")
         posts = [l for l in self.letters.values() if l["out"] == "yes" and l["env"] and "/" in (l["current"] or "")]
         if not posts:
             return
@@ -1180,7 +1199,11 @@ class World:
         before, after = 0, set()
         for l in posts:
             sealed_to = rows.get(l["host"], {}).get(l["env"], (False, []))[1]
-            outs = [e for e in self.member.get(l["current"], []) if e["name"] == gone and e["kind"] == "out" and e["out"] == "yes"]
+            every = [e for e in self.member.get(l["current"], []) if e["name"] == gone and e["kind"] == "out" and e["out"] == "yes"]
+            outs = [e for e in every if e["round"] >= first]
+            if aside and rows.get(self.home[aside].i):
+                self.say("  #%d of %s: %s, %s for %s" % (l["id"], l["who"], "sealed to a key of %s" % aside if keys.get(aside, set()) & set(sealed_to) else "not sealed to %s" % aside,
+                                                       "open" if rows[self.home[aside].i].get(l["env"], (False,))[0] else "not open", aside))
             for n in self.home:
                 done = n == gone and any(e["t"] < l["start"] for e in outs)
                 if not self.usable(n) or not done and self.rights(l, n) != "not":
@@ -1193,15 +1216,15 @@ class World:
                 if l["start"] > outs[0]["t"]:
                     after.add(l["who"])
                     for n in self.home:
-                        if n != gone and not rows[self.home[n].i].get(l["env"], (False,))[0]:
+                        if n not in (gone, aside) and not rows[self.home[n].i].get(l["env"], (False,))[0]:
                             self.fall("the test itself", "#%d of %s is not open for %s, so that it is not for %s shows nothing" % (l["id"], l["who"], n, gone))
-                else:
+                elif l["start"] < every[0]["t"]:
                     before += 1
                     if not keys.get(gone, set()) & set(sealed_to) or not rows[self.home[gone].i].get(l["env"], (False,))[0]:
                         self.fall("the test itself", "#%d of %s, from before, should be open for %s" % (l["id"], l["who"], gone))
         if gone:
             self.say("  in the stores: %d posts from before %s was out, and from after some of %s" % (before, gone, ", ".join(sorted(after)) or "nobody"))
-            if any(e["kind"] == "out" and e["out"] == "yes" and e["name"] == gone for v in self.member.values() for e in v) and (not before or after != set(self.home) - {gone}):
+            if any(e["kind"] == "out" and e["out"] == "yes" and e["name"] == gone for v in self.member.values() for e in v) and (not before or after != set(self.home) - {gone, aside}):
                 self.fall("the test itself", "too few posts to say anything: %d before, after only of %s" % (before, sorted(after)))
 
     def rights(self, l, n):
@@ -1242,8 +1265,9 @@ class World:
         if self.restored(l["host"], l["start"]) or l["ms"] >= SKEW or l["ms"] <= -86_400_000:
             return "may"
         for h in (me.i, writer.i):  # let in the whole time, or let in again for sure
-            said = [k for k in self.links if "kind" in k and k["host"] == h]
-            if said and (said[-1]["kind"] == "out" or any(k["round"] >= l["round"] or k["out"] != "yes" for k in said)):
+            said = [k for k in self.links if "kind" in k and k["host"] == h and k["out"] != "no"]
+            last, sure = self.last_link(h)
+            if said and (last["kind"] == "out" or not sure or any(k["round"] >= l["round"] or k["out"] != "yes" for k in said)):
                 return "may"
         if l["open"] and me is not writer and writer.version and (me.by == writer.i and not me.full_peer or not self.near(me.i, writer.i)):
             return "may"  # an older release says that an open letter reaches a guest, and seals it to none
@@ -1266,9 +1290,9 @@ class World:
         # Whether one of the two computers had put the other out for good before the letter was written.
         pair = {l["host"], self.home[n].i}
         for h in self.hosts:
-            said = [k for k in self.links if "kind" in k and k["host"] == h.i]
-            if h.by is not None and pair == {h.i, h.by} and said and said[-1]["kind"] == "out" and said[-1]["out"] == "yes" and said[-1]["t"] < l["start"] \
-                    and not any(self.restored(i, said[-1]["t"]) for i in pair):
+            last, sure = self.last_link(h.i)
+            if h.by is not None and pair == {h.i, h.by} and last and sure and last["kind"] == "out" and last["out"] == "yes" and last["t"] < l["start"] \
+                    and not any(self.restored(i, last["t"]) for i in pair):
                 return True
         return False
 
@@ -1915,7 +1939,13 @@ class Talk:
             except OSError:
                 return []
         flows = lambda k: all(len(runs(x)) >= k and len(runs(x)[-1]) > 3 for x in "ab")  # noqa: E731
-        ok, _ = w.tn.wait_for(lambda: flows(1), timeout=60)
+        on = {n: time.time() for n in (self.a, self.b)}
+
+        def off():  # a node that is killed for some rounds comes back when this step is over, not before
+            on.update({n: time.time() for n in on if w.home[n].alive()})
+            return time.time() - min(on.values()) > 15
+        w.tn.wait_for(lambda: flows(1) or off(), timeout=60 if self.calm(began) else 20)  # two that can't reach each other never connect
+        ok = flows(1)
         if not ok and self.calm(began):
             self.fall("no live connection", "--again: %s %s" % (ends[0].said, ends[1].said))
         if ok and s["midst"]:
@@ -1929,9 +1959,12 @@ class Talk:
             if not back and not any("kind" in k for k in w.links) and not w.blocks(self.a, self.b) and all(w.home[n].alive() and not w.home[n].ways for n in (self.a, self.b)):
                 self.fall("a live end waits for ever", "--again doesn't connect again: %s %s" % (ends[0].said, ends[1].said))
         w.command(self.a, "live", "close", self.name)
-        if not ends[1].ended(30):
+        if off() or not ends[1].ended(30 if ok else 5):
             w.command(self.b, "live", "close", self.id)
         for e in ends:
+            if off() and not w.home[e.who].alive():  # no close reaches it, and --again waits for its node
+                e.kill()
+                continue
             if not e.ended(60):
                 self.fall("a live end waits for ever", "--again, closed by both: %s: %s" % (e.who, e.said))
                 e.kill()
@@ -1939,7 +1972,8 @@ class Talk:
             for r in runs(side):
                 numbers = [(l.split()[2], int(l.split()[1])) for l in r if l.startswith("lv") and len(l.split()) == 3]
                 if [k for _, k in numbers] != list(range(1, len(numbers) + 1)) or len({x for x, _ in numbers}) > 1:
-                    self.fall("a live line is wrong", "--again, at %s: %s" % (side, numbers[:40]))
+                    k = next((k for k, (x, n) in enumerate(numbers) if n != k + 1 or x != numbers[0][0]), 0)
+                    self.fall("a live line is wrong", "--again, at %s, line %d of %d: %s" % (side, k + 1, len(numbers), numbers[max(0, k - 10):k + 20]))
 
 
 class Waker:
@@ -2166,7 +2200,7 @@ def pool_of(a, stories, root):
 
 # One fault of each kind, planted on purpose, and what the judge has to say about it.
 PLANTS = {"lost": "a letter is lost", "double": "a letter came twice", "reader": "one too many reads it", "removed": "one too many reads it",
-          "said no": "said no, and it went out", "blocked": "one too many reads it", "receipt": "a writer is told wrong", "reaction": "a reaction is wrong",
+          "said no": "said no, and it went out", "blocked": "one too many reads it", "put out": "one too many reads it", "receipt": "a writer is told wrong", "reaction": "a reaction is wrong",
           "order": "out of order", "members": "the members differ", "live lost": "a live line is wrong", "live twice": "a live line is wrong",
           "live whole": "a live end is told wrong", "live stuck": "a live end waits for ever", "live seen": "a stranger is let in", "live left": "a live connection stays", "file": "a file is wrong", "guard": "past the guard", "wake lost": "a wake stays out", "wake again": "a wake comes again",
           "traceback": "a traceback", "data": "a node starts without its data", "start": "a node doesn't start", "memory": "memory grows"}
@@ -2189,6 +2223,22 @@ def example():
             "steps": [dict(s, id=i + 1, round=i + 1) for i, s in enumerate(steps)], "wakers": ["biscuit"]}
 
 
+def put_out(again):
+    """A computer whose first new invite is refused, as it is in already, and that is put out later; AGAIN: and invited at the
+    same moment, so that it may be in or out. Then it is written to."""
+    w = {"via": "api", "file": False, "open": False, "thread": None, "secret": False, "ask": False}
+    out = [dict(do="put out", guest=1)] + [dict(do="invite", guest=1)] * again
+    rounds = [[dict(do="write", who="moss", to=["pickle"], **w)], [dict(do="invite", guest=1)], [dict(do="calm")], out, [dict(do="calm")],
+              [dict(do="write", who="moss", to=["pickle"], **w)], [dict(do="write", who="pickle", to=["moss"], **w)]]
+    steps = [dict(s, round=i) for i, r in enumerate(rounds, 1) for s in r]
+    return {"seed": 0, "hosts": [{"name": n, "agents": [n], "sessions": [], "by": None if n == "moss" else 0, "full": True, "version": None} for n in ("moss", "pickle")],
+            "steps": [dict(s, id=i) for i, s in enumerate(steps, 1)], "wakers": []}
+
+
+# The first 20 worlds in four parts that take equally long (tests/run.py, "lives:1" to "lives:4").
+HALVES = {"1": (4, 6, 9, 16), "2": (5, 13, 14, 15, 20), "3": (3, 8, 10, 12, 17), "4": (1, 2, 7, 11, 18, 19)}
+
+
 def main():
     if sys.argv[1:2] == ["--at"]:
         return at(int(sys.argv[2]), sys.argv[3], sys.argv[4:])
@@ -2198,6 +2248,7 @@ def main():
     for name, value in (("worlds", 20), ("seed", 1), ("jobs", min(6, os.cpu_count() or 2)), ("patience", 90), ("longest", 900), ("minutes", 0)):
         ap.add_argument("--" + name, type=int, default=value)
     ap.add_argument("--kind", choices=("life", "circle", "live", "all"), default="all", help="life: letters most of all; circle: members who come and go; live: live connections")
+    ap.add_argument("--half", choices=HALVES, help="only this part of the first 20 worlds")
     ap.add_argument("--big", action="store_true")
     ap.add_argument("--prove", action="store_true")
     ap.add_argument("--release", action="store_true", help="only this: the node is a release build, and nothing in its surroundings moves its clock")
@@ -2238,7 +2289,7 @@ def main():
             say("\n" + tell(story) + "\n\n" + "\n".join(rs[0]["told"]) + "\n\n" + json.dumps(story))
             return
         if a.prove:
-            stories = [dict(example(), clocks=clocks)] + [dict(example(), clocks=clocks, plant=p) for p in PLANTS]
+            stories = [dict(s, clocks=clocks) for s in (example(), put_out(False), put_out(True))] + [dict(put_out(False) if p == "put out" else example(), clocks=clocks, plant=p) for p in PLANTS]
             a.patience = min(a.patience, 25)
             weather = one(dict(example(), clocks=clocks, weather=True), a, root)
             failed += bool(weather["falls"])
@@ -2250,7 +2301,7 @@ def main():
                 say("%s %s: %s (%s s)" % ("PASS" if ok else "FAIL", "the judge finds a planted fault, %s" % s["plant"] if want else "the judge finds nothing where nothing is wrong",
                                           "; ".join("%s: %s" % (k, t.splitlines()[0]) for k, t in r["falls"][:4]) or "nothing", r["secs"]))
             sys.exit(1 if failed else 0)
-        seeds = range(a.seed, a.seed + a.worlds)
+        seeds = HALVES[a.half] if a.half else range(a.seed, a.seed + a.worlds)
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
             def play(seed):
                 if a.minutes and time.time() - began > a.minutes * 60:

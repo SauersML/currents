@@ -423,6 +423,10 @@ def nobody_waits(d):
     check("afterwards new mail comes again", d.until("V.msgs.innerText.includes('are you awake?')", 20))
     d.js("way = 'off'; 1")
     d.click(d.row(many))
+    check("a thread that was open before has its letters also while the node is away", d.until("V.msgs.innerText.includes('a day at the lake')", 2), d.js("V.msgs.innerText"))
+    d.click(d.row(next_door))
+    d.js("HELD.clear(); 1")
+    d.click(d.row(many))
     check("a thread that is opened while the node is away says so", d.until("V.msgs.innerText.includes('the node does not answer')", 10), d.js("V.msgs.innerText"))
     d.js("way = 'ok'; 1")
     check("and opens when it is back", d.until("S.loaded && V.msgs.innerText.includes('a day at the lake')", 10), d.js("V.msgs.innerText"))
@@ -839,8 +843,134 @@ def not_held_up(d):
     check("of a very long markdown file, too", got[0].startswith("The first 499") and got[1] < 75000, got)
 
 
+def in_a_long_thread(d):
+    """Where the new letters begin, the way to an old one and back, and a thread that was open before."""
+    long, other = d.new("ages"), d.new("aside")
+    d.letter("basil", other, "a short aside")
+    out = d.cl("heron", "send", "--to", "moss", "--thread", long, "the very first letter")[1]
+    first = re.search(r"sent (\w{8}) ", out).group(1)
+    for i in range(12):
+        d.letter("basil" if i % 2 else "heron", long, "\n\n".join("part %d of old letter %d" % (k, i) for k in range(6)))
+    d.open()
+    d.thread(long, "old letter 11")
+    d.until("(S.currents.find(r => r.id === S.cur) || {}).unread === 0")
+    d.thread(other, "a short aside")
+    d.until("S.currents.every(r => !r.unread || r.id !== %s)" % json.dumps(long))
+    d.js("HELD.clear(); 1")
+    rc, out = d.cl("heron", "reply", first, "about the first one, again")
+    check("heron answers the first letter", rc == 0, out[-200:])
+    d.letter("basil", long, "the news of today")
+    d.until("(S.currents.find(r => r.id === %s) || {}).unread === 2" % json.dumps(long), 20)
+    d.js("window.real = call; call = (p, b, l) => real(p.replace(/limit=(200|60|100)\\b/, 'limit=4'), b, l); 1")
+    d.thread(long, "the news of today")
+    got = d.js("[...V.msgs.querySelectorAll('.since')].map(e => [e.textContent, e.closest('.msg').innerText.includes('the news of today')])")
+    check("a line stands where the new letters begin", got == [["New from here", True]], got)
+    d.letter("heron", long, "do you still have it?")
+    d.until("V.msgs.innerText.includes('do you still have it?')", 20)
+    d.js("window.ask = S.msgs.find(m => m.text === 'do you still have it?'); jumpTo(%s, %s); 1" % (json.dumps(first), "S.currents.find(r => r.id === S.cur).last.seq - 14"))
+    got = d.until("(() => { const n = document.querySelector('.here'); if (!n || !n.innerText.includes('the very first letter')) return false; const b = n.getBoundingClientRect(); return b.top > 0 && b.bottom < innerHeight; })()", 12)
+    check("an old letter is found with one press, and is in sight", got, d.js("[S.msgs.map(m => m.text.slice(0, 20)), V.said.textContent]"))
+    check("and those that came after it follow", d.js("!V.later.hidden && !S.tail"))
+    d.click("V.later")
+    check("one press after the other", d.until("V.msgs.innerText.includes('old letter 4')", 10), d.js("S.msgs.map(m => m.text.slice(0, 24))"))
+    check("the way back is there, and says where it goes", d.js("!V.way.hidden && V.way.textContent") == "To the newest", d.js("V.way.textContent"))
+    d.click("V.way")
+    check("and leads to the end", d.until("S.tail && V.pinned && V.msgs.innerText.includes('do you still have it?')", 10))
+    d.js("call = real; 1")
+    d.js("V.scroll.scrollTop = 0; 1")
+    time.sleep(0.3)
+    d.letter("basil", long, "one more for the end")
+    got = d.until("V.way.textContent === 'New messages below' && !V.way.hidden", 20)
+    check("who reads further up is told of a new letter below, and nothing moves", got and d.js("V.scroll.scrollTop") == 0, d.js("[V.way.textContent, V.scroll.scrollTop]"))
+    d.click("V.way")
+    check("and gets to it", d.until("(() => { const n = document.querySelector('.here'); return !!n && n.innerText.includes('one more for the end') && V.way.hidden; })()", 5), d.js("V.way.textContent"))
+    d.thread(other, "a short aside")
+    d.click(d.row(long))
+    check("a thread that was open before is there at once", d.js("S.loaded && V.msgs.innerText.includes('one more for the end')"))
+    d.letter("heron", long, "while you looked")
+    check("and gets what comes", d.until("V.msgs.innerText.includes('while you looked')", 15))
+    got = d.js("(() => { const old = S.msgs.slice(), at = S.maxSeq; for (let i = 0; i < 900; i++) { const m = Object.assign({}, old[0], { env: 'x' + i, id: 'x' + i, seq: at, ts: new Date(Date.parse(old[0].ts) - 1e6 + i).toISOString(), text: 'n' + i, "
+               "reply_to: null, quote: null, order_ts: null, files: [] }); S.byEnv.set(m.env, m); } S.msgs = displayOrder([...S.byEnv.values()]); V.pinned = true; const had = S.msgs.length; trim(); sync(); "
+               "return [had > 900, S.msgs.length, V.msgs.querySelectorAll('.msg').length, S.more, S.msgs[S.msgs.length - 1].text]; })()")
+    check("who follows a thread all day has its last letters here, not all", got[0] and 400 <= got[1] < 420 and got[2] == got[1] and got[3] is True and got[4] == "while you looked", got)
+
+
+def rows_keep_still(d):
+    """While somebody is about to choose a thread, the rows stay where they are."""
+    a, b = d.new("early"), d.new("late")
+    d.letter("heron", a, "came first")
+    d.letter("heron", b, "came second")
+    d.open()
+    d.until("!!%s && !!%s" % (d.row(a), d.row(b)))
+    top = "%s.getBoundingClientRect().top"
+    order = "[...document.querySelectorAll('#list .conv .n')].map(n => n.textContent).filter(n => %s.includes(n))" % json.dumps([a, b])
+    check("the newest thread stands first", d.js(order) == [b, a], d.js(order))
+    x, y = d.js("(() => { const r = %s.getBoundingClientRect(); return [r.left + 50, r.top + 10]; })()" % d.row(b))
+    d.js("window.passing = setInterval(() => listEl.dispatchEvent(new PointerEvent('pointermove')), 500); 1")
+    d.letter("basil", a, "and now this is the newest")
+    came = d.until("%s.innerText.includes('and now this')" % d.row(a), 20)
+    check("a letter that comes in moves no row under the pointer", came and d.js(order) == [b, a], (came, d.js(order)))
+    d.js("clearInterval(passing); 1")
+    check("and when the pointer rests, the newest is first again", d.until(order + "[0] === " + json.dumps(a), 15), d.js("[%s, Date.now() - still, S.currents.map(r => r.id + ' ' + (r.last || {}).ts + ' ' + waitingOn(r))]" % order))
+
+
+def from_letter_to_letter(d):
+    """With the keys alone: the letters are one stop, and the arrows go through them. Everybody in a current can be seen."""
+    many = d.new("steps")
+    for i in range(6):
+        d.letter("basil" if i % 2 else "heron", many, "letter number %d" % i)
+    d.open()
+    d.thread(many, "letter number 5")
+    got = d.js("[...V.msgs.querySelectorAll('.msg, .rep')].filter(e => e.tabIndex === 0).map(e => e.className.split(' ')[0])")
+    check("for the Tab key the letters are one stop, with its Reply", got == ["msg", "rep"], got)
+    d.js("V.c.ta.focus(); 1")
+    d.key("Tab", 9, modifiers=8)
+    for _ in range(4):
+        if d.js("document.activeElement.classList.contains('msg')"):
+            break
+        d.key("Tab", 9, modifiers=8)
+    said = "document.activeElement.innerText.match(/number \\d/)"
+    check("Shift and Tab lead from the field to the last letter", d.js("(%s || [''])[0]" % said) == "number 5", d.js("document.activeElement.outerHTML.slice(0, 200)"))
+    d.key("ArrowUp", 38)
+    d.key("ArrowUp", 38)
+    check("the arrows go from letter to letter", d.js("(%s || [''])[0]" % said) == "number 3", d.js("document.activeElement.innerText"))
+    check("each says whose it is", d.js("document.activeElement.getAttribute('aria-label')").startswith("basil, "), d.js("document.activeElement.getAttribute('aria-label')"))
+    d.key("Tab", 9)
+    d.key("Enter", 13, text="\r")
+    check("and the next stop is its Reply", d.until("V.c.replyTo === S.msgs.find(m => m.text === 'letter number 3').id", 3), d.js("document.activeElement.outerHTML.slice(0, 200)"))
+    d.js("setReply(null); 1")
+    d.js("everybody(Array.from({ length: 60 }, (_, i) => 'finch' + i)); 1")
+    check("everybody in a current is in one list", d.js("document.querySelectorAll('.reader .folk li').length") == 60)
+    d.key("Escape", 27)
+    d.size(320, 640, True)
+    got = d.js("(() => { const t = V.c.ta; return [getComputedStyle(t).whiteSpaceCollapse + ' ' + getComputedStyle(t).textWrapMode, t.scrollHeight <= t.clientHeight + 1]; })()")
+    check("on a narrow screen the field's own words stay in one line", "nowrap" in got[0] and got[1], got)
+    d.size()
+
+
+def finds_letters(d):
+    """The field above the list finds letters by their words, and leads to them."""
+    place = d.new("tins")
+    d.letter("heron", place, "The marrow seeds%s are in the blue tin." % d.mark)
+    for i in range(3):
+        d.letter("basil", place, "\n\n".join("part %d of filler %d" % (k, i) for k in range(12)))
+    d.open()
+    d.js("findEl.focus(); 1")
+    d.type("marrow seeds%s" % d.mark)
+    got = d.until("document.querySelectorAll('#list .hit').length === 1", 12)
+    check("a letter is found by its words", got and "blue tin" in d.js("document.querySelector('#list .hit').innerText"), d.js("listEl.innerText")[:300])
+    d.click("document.querySelector('#list .hit')")
+    got = d.until("(() => { const n = document.querySelector('.here'); if (!n || !n.innerText.includes('blue tin')) return false; const b = n.getBoundingClientRect(); return b.top >= 0 && b.bottom <= innerHeight; })()", 12)
+    check("and a press on it shows it in its thread", got, d.js("mainEl.innerText")[:200])
+    d.js("findEl.value = 'no such words at all'; find(); 1")
+    check("where nothing is found, it says so", d.until("listEl.innerText.includes('No letter has these words.')", 12), d.js("listEl.innerText")[:200])
+    d.js("findEl.value = ''; find(); 1")
+    check("an empty field shows the threads alone", d.js("!document.querySelector('#list .hit') && !listEl.innerText.toLowerCase().includes('in letters')"))
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard, not_held_up]
+              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard,
+              not_held_up, in_a_long_thread, rows_keep_still, from_letter_to_letter, finds_letters]
 
 
 def no_mail_yet(chrome, cl, at):

@@ -267,6 +267,7 @@ fn data_routes(state: AppState, full: bool) -> Router {
         .route("/ui/api/me", get(me))
         .route("/ui/api/currents", get(|s: State<AppState>, v: Viewer| currents(s, v, "currents")))
         .route("/ui/api/rooms", get(|s: State<AppState>, v: Viewer| currents(s, v, "rooms"))) // the old name
+        .route("/ui/api/search", get(search))
         // Only a view of an agent, on this computer, opens a file: what it opens is fetched, and counts as opened.
         .route("/ui/api/files/{id}", get(move |s: State<AppState>, v: Viewer, id: axum::extract::Path<String>, q: RawQuery| {
             let may = full && !v.0.is_node_view();
@@ -606,6 +607,17 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
         Ok(out)
     }).await?;
     Ok(json_resp(out, 200))
+}
+
+/// GET /ui/api/search?q=WORDS[&from=][&limit=]: a line of each letter with these words, as GET /api/search gives an agent.
+/// Nothing is marked as read by it. Not for a node view: what it masks could be found out by searching for it.
+async fn search(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
+    if who.is_node_view() {
+        return Err(ApiError::new(403, "a node view has no search in letters"));
+    }
+    let p = params(&raw);
+    let ask = json!({ "q": p.get("q"), "from": p.get("from"), "limit": p.get("limit").and_then(|v| v.parse::<i64>().ok()) });
+    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n))).await?, 200))
 }
 
 /// GET /ui/api/files/{id}: an attachment. With ?open=1 somebody opens it: it is fetched if it waited for that, and stays when

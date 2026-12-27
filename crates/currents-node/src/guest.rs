@@ -55,6 +55,9 @@ const EARLIER: &str = "earlier";
 /// The mark of an event by a guest that came here since its adds and topics count only where it is a member (`current::fold_with`).
 const FROM_MEMBER: &str = "from_member";
 
+/// The thread of the notice to those who made open currents that guests are in by their own word (`Node::tell_makers`).
+pub(crate) const GUESTS_THREAD: &str = "guests";
+
 /// What this node keeps in memory about its guests.
 #[derive(Default)]
 pub struct Guests {
@@ -228,7 +231,50 @@ fn invited(scope: &Scope, name: &str) -> bool {
     scope.share.iter().any(|e| entry_covers(e, name) || (!e.ends_with('.') && entry_covers(&format!("{e}."), name)))
 }
 
+/// How many guests `by_own_word` names.
+const NAMED: usize = 10;
+
+/// What whoever made the currents of ALL is told of the guests in each.
+fn by_own_word(all: &[(String, Vec<String>)]) -> String {
+    let (mut left, mut lines) = (NAMED, String::new());
+    for (current, names) in all {
+        let some: Vec<String> = names.iter().take(left).map(|n| shown_name(n)).collect();
+        if some.is_empty() { continue }
+        left -= some.len();
+        let current = shown_name(current);
+        lines += &format!("{current}: {}. To take out: currents current remove {current} @{}\n", some.join(", "), some.join(" @"));
+    }
+    let more = all.iter().map(|(_, names)| names.len()).sum::<usize>() - (NAMED - left);
+    if more > 0 { lines += &format!("And {more} more. Who is in a current: currents current info NAME\n"); }
+    format!("Guests are in open currents of yours by their own word alone. They can read what is written there:\n{lines}Before this version \
+        a guest could add itself or another one to an open current. Now somebody who is in it, or is on your side, has to. Whoever was in is still in \
+        until you take them out; for those who may stay there is nothing to do. This is said once.")
+}
+
 impl Node {
+    /// Once, at the first start with a version where a guest's own add counts for nothing: tells each agent here that made open
+    /// currents of the guests that are in them by such an add from before.
+    pub(crate) fn tell_makers(&self) -> Result<()> {
+        if self.store.makers_told()? { return Ok(()) }
+        let (list, agents) = (self.members.read().unwrap().clone(), self.agents());
+        let currents = self.store.event_threads()?;
+        let mut notices = Vec::new();
+        for who in self.local_agents() {
+            let mut all = Vec::new();
+            for current in currents.iter().filter(|c| creator_of(c).is_some_and(|m| same(m, &who.name))) {
+                let Some(s) = self.current_state(current)?.filter(|s| !s.private()) else { continue };
+                let Some((asked, ..)) = self.fold_current(current, false, true, &[])? else { continue };
+                // A name that no agent known here has reads nothing.
+                let names: Vec<String> = s.members.into_keys().filter(|m| !asked.is_member(m)
+                    && members::named(&agents, m).next().is_some() && members::named(&agents, m).all(|a| !self.is_ours(a, &list))).collect();
+                if !names.is_empty() { all.push((current.clone(), names)); }
+            }
+            if !all.is_empty() { notices.push((who, by_own_word(&all), all.into_iter().map(|(current, _)| current).collect::<Vec<_>>())); }
+        }
+        let notices: Vec<_> = notices.iter().map(|(who, text, about)| (&*who.name, &*who.key, &**text, about.iter().map(String::as_str).collect())).collect();
+        self.store.tell_makers(&fmt_key(&self.me()), &notices)
+    }
+
     /// Whether this node is a home of `a` (or only a pin names it): an agent it answers for.
     fn is_here(&self, a: &Agent) -> bool {
         a.homes.is_empty() || a.homes.contains(&self.me())
@@ -496,22 +542,23 @@ impl Node {
     /// The same with the adds that made it so, of the same fold: whoever goes by who added somebody goes by the members, too.
     pub(crate) fn state_and_adds(&self, id: &str) -> Result<Option<(current::State, Arc<current::FoldAdds>)>> {
         let at = self.states_at();
-        crate::store::Kept::get(&self.states, crate::store::KEPT, at, id, || Ok(self.fold_current(id, false, &[])?.map(|(state, adds, ..)| (state, Arc::new(adds)))))
+        crate::store::Kept::get(&self.states, crate::store::KEPT, at, id, || Ok(self.fold_current(id, false, false, &[])?.map(|(state, adds, ..)| (state, Arc::new(adds)))))
     }
 
     /// The same, and as it was at each of the times `then`.
     pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<Arc<current::State>>)>> {
-        Ok(self.fold_current(id, false, then)?.map(|(state, _, _, then)| (state, then)))
+        Ok(self.fold_current(id, false, false, then)?.map(|(state, _, _, then)| (state, then)))
     }
 
     /// `current_state` as it counts for a guest's post, and whether a guest made the current. In such a one it is without
     /// the agents here that only another guest added.
     fn state_for_guests(&self, id: &str) -> Result<Option<(current::State, bool)>> {
-        Ok(self.fold_current(id, true, &[])?.map(|(state, _, by_guest, _)| (state, by_guest)))
+        Ok(self.fold_current(id, true, false, &[])?.map(|(state, _, by_guest, _)| (state, by_guest)))
     }
 
+    /// AS_NEW: what guests added before there was the rule for it is asked what new adds are.
     #[allow(clippy::type_complexity)]
-    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, current::FoldAdds, bool, Vec<Arc<current::State>>)>> {
+    fn fold_current(&self, id: &str, for_guests: bool, as_new: bool, then: &[&str]) -> Result<Option<(current::State, current::FoldAdds, bool, Vec<Arc<current::State>>)>> {
         if current::dm_pair(id).is_some() {
             let state = current::fold(id, &mut []);
             return Ok(Some((state.clone(), Default::default(), false, vec![Arc::new(state); then.len()])));
@@ -611,7 +658,7 @@ impl Node {
         // Anybody of ours may add to an open current or set its topic. A guest does so only where it is a member, so by itself it
         // gets into none. What it did before there was this rule counts as it did.
         let asked = self.store.event_marks(id, &[FROM_MEMBER])?;
-        let inside = |e: &str| guests.contains_key(e) && asked.contains_key(&(e.to_string(), String::new()));
+        let inside = |e: &str| guests.contains_key(e) && (as_new || asked.contains_key(&(e.to_string(), String::new())));
         let (mut state, mut adds) = current::fold_adds(id, &mut events, None, &found, &inside);
         for name in &later {
             state.members.remove(name);
@@ -2356,6 +2403,39 @@ mod vouched_tests {
         change(&ops.seed, &eve, "ops.eve", json!({ "op": "topic", "topic": "salt" }), now_millis() + 700);
         is("the same guest now", "soup");
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Who made an open current here is told once of the guests that are in it by their own word alone, from before the update.
+    #[test]
+    fn who_made_an_open_current_hears_once_of_guests_that_added_themselves() {
+        for old in [true, false] {
+            let (n, ops) = net_and_ops();
+            let _eve = eve(&n, &ops, "h.bob");
+            n.mac.new_current(&n.bob, "plan", &["dana".into()], "", false).unwrap();
+            for name in ["team", "town"] { n.mac.new_current(&n.heron, name, &[], "", true).unwrap(); }
+            let meta = json!({ "room": "h.heron/team", "event": { "op": "add", "members": ["dana", "h.bob", "nobody"] } }).to_string();
+            n.mac.ingest(craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.heron/team", &meta, "added", &[&n.bob.key])).unwrap().unwrap();
+            n.mac.current_add(&n.heron, "h.heron/team", &["ops.eve".into()]).unwrap();
+            if old { n.mac.store.conn().execute("DELETE FROM receipts_sent WHERE kind = 'from_member'", []).unwrap(); }
+            n.mac.store.conn().execute("DELETE FROM settings WHERE k = 'makers_told'", []).unwrap(); // as the first start finds it
+            for _ in 0..2 { n.mac.tell_makers().unwrap(); }
+            let told = n.mac.store.notices(GUESTS_THREAD).unwrap();
+            if !old { assert!(told.is_empty(), "it isn't in: {told:?}"); continue }
+            assert_eq!(told.iter().map(|t| &*t.0).collect::<Vec<_>>(), ["h.heron"], "{told:?}");
+            let text = &told[0].1;
+            assert!(text.contains("\nh.heron/team: dana. To take out: currents current remove h.heron/team @dana\n") && !text.contains("ops.eve") && !text.contains("nobody"), "{text}");
+            assert!(n.mac.current_state("h.heron/team").unwrap().unwrap().is_member("dana"), "it stays until somebody takes it out");
+            n.mac.current_op(&n.heron, &json!({ "op": "remove", "current": "h.heron/team", "members": ["dana"] })).unwrap();
+            assert!(!n.mac.current_state("h.heron/team").unwrap().unwrap().is_member("dana"));
+        }
+    }
+
+    #[test]
+    fn ten_guests_are_named_and_the_others_counted() {
+        let all = |n: usize| vec![("moss/a".to_string(), (0..8).map(|i| format!("a{i}")).collect::<Vec<_>>()), ("moss/b".to_string(), (0..n).map(|i| format!("b{i}")).collect())];
+        let text = by_own_word(&all(5));
+        assert!(text.contains("\nmoss/b: b0, b1. To take out: currents current remove moss/b @b0 @b1\n") && text.contains("\nAnd 3 more. Who is in a current: currents current info NAME\n"), "{text}");
+        assert!(!by_own_word(&all(2)).contains("more"));
     }
 
     /// An add that counts for nothing is not the one that brought somebody in: whoever is added here after it is woken as ever, and

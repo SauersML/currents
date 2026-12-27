@@ -643,6 +643,9 @@ impl Node {
         if let Err(e) = node.note_vouched() {
             tracing::warn!("who was vouched for before this version: {e:#}");
         }
+        if let Err(e) = node.tell_makers() {
+            tracing::warn!("guests that added themselves before this version: {e:#}");
+        }
         node.look_at_old_grants();
         node
     }

@@ -424,6 +424,12 @@ def nobody_waits(d):
     d.js("way = 'off'; 1")
     d.click(d.row(many))
     check("a thread that was open before has its letters also while the node is away", d.until("V.msgs.innerText.includes('a day at the lake')", 2), d.js("V.msgs.innerText"))
+    line = "(V.since.hidden ? '' : V.since.textContent)"
+    check("and says under them that the node does not answer, and from when they are",
+          d.until("/^The node does not answer. This is as of .*\\d.*; newer letters may be missing.$/.test(%s)" % line, 10), d.js(line))
+    d.js("way = 'ok'; 1")
+    check("which goes when it answers again", d.until("!%s" % line, 10), d.js(line))
+    d.js("way = 'off'; 1")
     d.click(d.row(next_door))
     d.js("HELD.clear(); 1")
     d.click(d.row(many))

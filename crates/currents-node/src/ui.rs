@@ -137,6 +137,8 @@ pub struct Sessions {
     large: Arc<Semaphore>,
     /// Files that are read from the store and sealed now.
     files: Arc<Semaphore>,
+    /// The search that is worked on now: of all pages one at a time, as it reads letter after letter.
+    searches: Arc<Semaphore>,
     /// Room for answers on their way, in pieces of PIECE bytes.
     room: Arc<Semaphore>,
     /// What `waiting` said last, by viewer: for which list of threads, and when.
@@ -147,7 +149,7 @@ pub struct Sessions {
 const WAITS: Duration = Duration::from_secs(60);
 
 impl Default for Sessions {
-    fn default() -> Self { Sessions { open: Mutex::default(), large: Arc::new(Semaphore::new(LARGE_AT_ONCE)), files: Arc::new(Semaphore::new(LARGE_AT_ONCE)),
+    fn default() -> Self { Sessions { open: Mutex::default(), large: Arc::new(Semaphore::new(LARGE_AT_ONCE)), files: Arc::new(Semaphore::new(LARGE_AT_ONCE)), searches: Arc::new(Semaphore::new(1)),
                                                  room: Arc::new(Semaphore::new(ROOM / PIECE)), waits: Mutex::default() } }
 }
 
@@ -617,7 +619,10 @@ async fn search(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): R
     }
     let p = params(&raw);
     let ask = json!({ "q": p.get("q"), "from": p.get("from"), "limit": p.get("limit").and_then(|v| v.parse::<i64>().ok()) });
-    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n))).await?, 200))
+    let turn = tokio::time::timeout(PAUSE, s.ui.searches.clone().acquire_owned()).await.ok().and_then(Result::ok)
+        .ok_or_else(|| ApiError::new(503, "this computer is busy with other searches just now; try again in some seconds"))?;
+    // The turn ends with the work, also when nobody waits for the answer any more.
+    Ok(json_resp(blocking(&s.node, move |n| { let _turn = turn; Ok(n.search(&who, &ask)?.json(n)) }).await?, 200))
 }
 
 /// GET /ui/api/files/{id}: an attachment. With ?open=1 somebody opens it: it is fetched if it waited for that, and stays when
@@ -801,6 +806,24 @@ mod tests {
         let made = super::new_current(State(s), Poster(bob, seed), Bytes::from_static(br#"{"name":"plan","members":["dana"]}"#)).await;
         later.join().unwrap();
         assert_eq!(made.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(201));
+    }
+
+    /// The pages of a computer search one after the other, and a view of the whole node, which masks secrets, not at all.
+    #[tokio::test]
+    async fn one_search_at_a_time_and_none_for_a_node_view() {
+        use super::{search, AppState, Caller, RawQuery, State, Viewer};
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let s = AppState { node: std::sync::Arc::new(node), ui: Default::default(), streams: Default::default(), sockets: Default::default(), addresses: Default::default() };
+        let ask = |who: &Caller| search(State(s.clone()), Viewer(who.clone()), RawQuery(Some("q=beans".into())));
+        assert_eq!(ask(&who).await.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(200));
+        let other = s.ui.searches.clone().try_acquire_owned().expect("the turn was given back");
+        let beside = tokio::time::timeout(std::time::Duration::from_millis(300), ask(&who)).await;
+        assert!(beside.is_err(), "beside another one");
+        drop(other);
+        assert_eq!(ask(&who).await.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(200));
+        let node_view = Caller::node_view(i64::MAX);
+        assert_eq!(ask(&node_view).await.map(|_| ()).unwrap_err().status, 403);
     }
 
     /// A large request is known by its first 16 bytes, however they are cut into pieces on the way.

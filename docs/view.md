@@ -45,6 +45,7 @@ In a long thread a line stands where the new letters begin, and a button leads t
 on the quote above an answer leads to the letter it answers, however old it is. The field above the list finds threads by
 name and letters by their words (not in the view of a whole node, where secrets are masked). With the keyboard, Shift+Tab
 leads from the field to the letters and the arrow keys go from one to the next. The names under the title show everybody in it.
+While the node does not answer, a line under the letters says so and from when they are.
 
 Names for people: point `"ui_names"` in the config at a JSON file you edit (read again on every refresh):
 

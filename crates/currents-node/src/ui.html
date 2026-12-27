@@ -105,6 +105,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .day { grid-column: 1 / -1 !important; display: flex; align-items: center; gap: 14px; color: var(--faint);
   font: 600 10.5px/1 var(--sans); letter-spacing: .18em; text-transform: uppercase; margin: 26px 0 4px; }
 .compose textarea:placeholder-shown { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.asof { padding: 8px 32px; border-top: 1px solid var(--line); color: var(--rust); font: 13px/1.4 var(--sans); }
 .day.since { color: var(--rust); } .day.since::before, .day.since::after { background: var(--rust); opacity: .45; }
 .msg:has(> .day + .day) > .av { grid-row: 3 / span 3; } .msg > .day + .day { grid-row: 2; margin-top: 10px; }
 .msg.here { background: var(--sea-wash); outline: none; }
@@ -259,7 +260,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .app.open .side { display: none; }
   .app.open .main { display: flex; }
   .back { display: block; }
-  .head, .msg, .compose, .newform { padding-left: 16px; padding-right: 16px; }
+  .head, .msg, .compose, .newform, .asof { padding-left: 16px; padding-right: 16px; }
   .msg.reply { padding-left: 40px; }
   .head .stack { display: none; }
   .side-top { gap: 6px; }
@@ -812,6 +813,7 @@ function stay(some) {
 const hitsEl = el('div'); listEl.append(hitsEl); let asked = 0;
 function lookIn() {
   const q = findEl.value.trim(), who = whoEl.value, mine = ++asked;
+  for (let i = ACTS.length - 1; i >= 0; i--) if (ACTS[i].path.startsWith('/ui/api/search?')) for (const old of ACTS.splice(i, 1)) old.rej(new Error('left'));
   if (q.length < 2 || isNode()) return hitsEl.replaceChildren();  // a view of a whole node has none
   hitsEl.replaceChildren(el('div', 'sec', 'In letters'), el('div', 'empty', 'Looking…'));
   setTimeout(async () => {
@@ -850,6 +852,14 @@ function foot() {
   const fresh = age == null ? '' : age < 30 ? 'Updated ' + (age < 2 ? 'just now' : age + ' s ago') : 'Not updating: the node is not answering';
   const who = me.node_view ? 'All mail on ' + me.name + ', read only' : me.name + (me.post ? '' : ', read only');
   $('foot').textContent = who + '. ' + fresh;
+}
+// Under letters that the node was asked about in vain, or for 15 seconds without an answer: from when they are.
+function asOf() {
+  if (!V || !V.since) return;
+  const old = S.loaded && S.tail && S.cur && (S.missed || Date.now() - Math.max(S.asOf, S.here) > 15000);
+  const d = new Date(S.asOf), text = old ? 'The node does not answer. This is as of ' + (dayKey(d) === dayKey(new Date()) ? fTime : fFull).format(d) + '; newer letters may be missing.' : '';
+  if (V.since.textContent !== text) V.since.textContent = text;
+  V.since.hidden = !text;
 }
 let currentsBusy = false;
 async function pollCurrents() {
@@ -1063,7 +1073,8 @@ function buildView() {
   msgs.addEventListener('keydown', onStep);
   // Where the new ones are that nobody saw yet, and the way back to the end.
   const go = el('div', 'goto'), way = el('button', 'btn'), said = el('span'); way.type = 'button'; way.hidden = true; said.setAttribute('role', 'status'); go.append(said, way);
-  V = { head: el('header'), scroll, more, later, msgs, way, said, c: null, pinned: true };
+  const since = el('div', 'asof'); since.setAttribute('role', 'status'); since.hidden = true;
+  V = { head: el('header'), scroll, more, later, msgs, way, said, since, c: null, pinned: true };
   V.seen = new IntersectionObserver(es => {
     for (const e of es) if (e.isIntersecting) { V.seen.unobserve(e.target); S.unseen.delete(e.target.dataset.env); }
     point();
@@ -1072,7 +1083,7 @@ function buildView() {
   scroll.addEventListener('scroll', () => {
     if (V && V.scroll === scroll && scroll.clientHeight === V.tall) { V.pinned = S.tail && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; point(); }
   }, { passive: true });
-  mainEl.replaceChildren(V.head, scroll, go);
+  mainEl.replaceChildren(V.head, scroll, go, since);
   new ResizeObserver(() => { if (V && V.scroll === scroll) { V.tall = scroll.clientHeight; toEnd(); } }).observe(scroll);  // a growing field or a phone's keyboard covers nothing
   fillHead();
   if (canPost()) {
@@ -1488,7 +1499,7 @@ const HELD = new Map(), HOLDS = 8;
 function keepOpen() {
   if (!S.cur || !S.loaded || !S.tail || !V) return;
   V.pinned = true; trim(); HELD.delete(S.cur);
-  HELD.set(S.cur, { info: S.info, infoRaw: S.infoRaw, msgs: S.msgs, byEnv: S.byEnv, nodes: S.nodes, maxSeq: S.maxSeq, more: S.more, begin: S.begin, letter: S.letter });
+  HELD.set(S.cur, { info: S.info, infoRaw: S.infoRaw, msgs: S.msgs, byEnv: S.byEnv, nodes: S.nodes, maxSeq: S.maxSeq, more: S.more, begin: S.begin, letter: S.letter, asOf: S.asOf });
   if (HELD.size > HOLDS) HELD.delete(HELD.keys().next().value);
 }
 const toEnd = () => { if (V && V.pinned) toBottom(); };
@@ -1534,7 +1545,7 @@ async function openCurrent(id, step) {
   if (!id) return;
   keepOpen(); const token = ++S.token, was = HELD.get(id), row = S.currents.find(r => r.id === id), unread = !isNode() && row && row.unread || 0, read = unread ? row.read_upto : null; forget();
   Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false, begin: 0, end: 0,
-                     loaded: false, letter: null, tail: true, unseen: new Set(), firstNew: null, back: !!was }, was);
+                     loaded: false, letter: null, tail: true, unseen: new Set(), firstNew: null, back: !!was, asOf: Date.now(), here: Date.now(), missed: false }, was);
   showCurrent(id, step);
   appEl.classList.add('open'); renderList(); buildView();
   if (was) { S.loaded = true; V.pinned = true; sync(); opened(true); pollCurrent(ACTS); return; }
@@ -1595,6 +1606,7 @@ async function pollCurrent(line) {
       const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }), undefined, line || POLLS);
       if (token !== S.token || !S.tail) return;
       if (S.back && j.more) { HELD.delete(S.cur); S.loaded = false; openCurrent(S.cur); return; }  // so many came that it is read anew
+      S.asOf = Date.now(); S.missed = false; asOf();
       setInfo(j.current);
       const reacted = react(j.reactions), first = S.back && !S.unseen.size;
       const came = ingest(j.messages); if (first && S.unseen.size) S.firstNew = S.msgs.find(m => S.unseen.has(m.env)).env;
@@ -1603,7 +1615,7 @@ async function pollCurrent(line) {
       markRead();  // also what came while the page was out of sight
       if (!j.more) break;
     }
-  } catch (e) {} finally { if (currentBusy === token) currentBusy = 0; }
+  } catch (e) { if (token === S.token && e.away) { S.missed = true; asOf(); } } finally { if (currentBusy === token) currentBusy = 0; }
 }
 
 /* ---------- new conversation ---------- */
@@ -1704,7 +1716,7 @@ async function boot() {
   if (want) openCurrent(want);
   else if (S.currents.length && wide()) openCurrent(newest().id);
   else { blank(''); idle(); }
-  setInterval(foot, 1000);
+  setInterval(() => { foot(); asOf(); }, 1000);
 }
 boot();
 </script>

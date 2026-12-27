@@ -491,11 +491,11 @@ impl Envelope {
         let m = match members::find(agents, &h.from, &k) {
             Some(m) => m,
             None if members::named(agents, &h.from).next().is_some() =>
-                bail!("signed by a key that is not {}'s key on the member list or in its certificates", h.from),
-            None => bail!("{} is not on the member list and has no certificate from a trusted node", h.from),
+                return Err(NotASender::OtherKey(h.from.clone()).into()),
+            None => return Err(NotASender::Unknown(h.from.clone()).into()),
         };
         if !m.pinned && !m.certs.iter().any(|c| c.issued_by(ts)) {
-            bail!("message predates the sender's certificates");
+            return Err(NotASender::TooEarly.into());
         }
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("bad digest");
@@ -546,6 +546,26 @@ impl Envelope {
         Ok(())
     }
 }
+
+/// Why a letter's sender does not count (`Envelope::verify_opened`), apart from its signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotASender {
+    OtherKey(String),
+    Unknown(String),
+    TooEarly,
+}
+
+impl std::fmt::Display for NotASender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotASender::OtherKey(name) => write!(f, "signed by a key that is not {name}'s key on the member list or in its certificates"),
+            NotASender::Unknown(name) => write!(f, "{name} is not on the member list and has no certificate from a trusted node"),
+            NotASender::TooEarly => f.write_str("message predates the sender's certificates"),
+        }
+    }
+}
+
+impl std::error::Error for NotASender {}
 
 pub fn is_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())

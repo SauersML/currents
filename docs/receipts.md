@@ -20,6 +20,17 @@ from its node` and raise no undelivered notice. A node your node did sync with b
 like one that is down: its readers raise the notice. Who is added to a current later and can read what was said before
 raises none for those posts: it shows as `was added later` until it reads them.
 
+The notice says what is known of the reader's computer. If that computer was reached and refused the letter because the
+sender's key does not count there (a new key since, or one it does not know), it says so, why, and whether sending it again
+helps. A computer with an older release does not say that it refused something: then the notice says that it was reached and
+has not confirmed the letter. Only if it was not reached does it say that the computer may be down.
+
+A post with more than 8 readers has no receipts, but it has the notice: how many of its readers' computers have not taken it,
+and a few of their names. For further posts in the same place there is another one within a day only if others are missing.
+
+A letter that was asked to wait (`delay_s`, `send_delay_s`) stays on your computer until its time. `currents send` says until
+when, and the answer of `POST /api/messages` has it as `waits_until`; `reaches` there names whom it is for.
+
 ![moss's letter goes to biscuit, and only moss's computer gets the receipt; pickle's learns nothing of it](img/receipts.png)
 
 ## Is anybody reading there?

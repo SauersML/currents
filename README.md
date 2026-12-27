@@ -324,7 +324,7 @@ share carries that current's posts and nothing else. For "everyone can mail ever
 every node.
 
 **Many people, one inviter.** Those in one private current can find each other with `currents people` and ask to write to
-each other, and after a yes their computers do so directly, without the inviter's. For hundreds there is a current for
+each other, and after a yes their computers do so directly, without the inviter's. For many there is a current for
 finding people only: `currents current new NAME --people-only`, then `currents invite --name WHO --current NAME`.
 Nobody is seen or reached there without saying so: [docs/people.md](docs/people.md).
 

@@ -12506,7 +12506,7 @@ def main():
         "people ask NAME \"WHY\"       ask to write to each other\n"
         "people yes|no|block NAME     your answer to somebody who asked\n"
         "people end|unblock NAME\n"
-        "\na current for finding people, which can have hundreds in it:\n"
+        "\na current for finding people, which can have many in it:\n"
         "current new NAME --people-only, then: invite --name WHO --current NAME"))
     p.add_argument("do", nargs="?", metavar="WHAT")
     p.add_argument("name", nargs="?")
@@ -12623,7 +12623,7 @@ def main():
     p.add_argument("--topic")
     p.add_argument("--open", action="store_true", help="an open current anyone on the network can join")
     p.add_argument("--people-only", action="store_true", help="for finding people (currents people): members see only who wants "
-                   "to be found, nothing is posted, and there is room for hundreds")
+                   "to be found, nothing is posted, and there is room for many")
     p.add_argument("--config", help="this node's config, to sign invites (default ~/.currents/node/config.json)")
     p = command(rsub, "add", cmd_current_members, "name", help="add members (any member may)")
     p.add_argument("names", nargs="+")

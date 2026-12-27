@@ -903,6 +903,32 @@ mod tests {
         for n in &names { assert!(note.contains(&format!("currents invite --name {n}")), "{n}: {note}"); }
     }
 
+    /// Members whose ML-KEM key isn't here, however many, in whatever current, keep nothing from anybody else.
+    #[test]
+    fn many_without_a_key_hold_up_nobody_in_another_current() {
+        let (mac, pod, bob, dana) = two();
+        // dana is a guest here, invited to h.bob.
+        mac.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        let id = post(&mac, &bob, "a pebble");
+        pod.new_current(&dana, "pond", &["h.bob".into()], "", false).unwrap();
+        let entries: Vec<VouchEntry> = (0..AT_ONCE).map(|i| VouchEntry { name: format!("juniper{i}"), sub: format!("agent:juniper{i}"),
+            key: fmt_key(&Seed::generate().public()), nodes: vec![fmt_key(&Seed::generate().public())] }).collect();
+        let means: serde_json::Map<String, Value> = entries.iter().map(|e| (e.name.clone(), json!([e.key, e.nodes[0]]))).collect();
+        pod.post(&dana, &json!({ "to": current_to("dana/pond"), "thread": "dana/pond", "mode": "private", "text": "added", "meta": json!({ "room": "dana/pond",
+            "event": { "op": "add", "members": entries.iter().map(|e| &e.name).collect::<Vec<_>>() }, "ext": { currents_core::current::MEANS: means } }).to_string() })).unwrap();
+        hand_on(&pod, &mac);
+        std::thread::sleep(Duration::from_millis(5));
+        let pond = mac.current_send(&bob, "dana/pond", json!({ "text": "a leaf" }), None).unwrap().row.env_id;
+        pod.current_send(&dana, "dana/pond", json!({ "text": "vouched" }), Some(&Event::Vouch { members: entries })).unwrap();
+        hand_on(&pod, &mac);
+        assert_eq!(mac.known_in("dana/pond").unwrap().1.len(), AT_ONCE, "the vouch counts");
+        trusted(&mac, &pod);
+        for _ in 0..3 { look(&mac); }
+        assert_eq!(grants(&mac, &pond), 0, "no ML-KEM key, nothing to give");
+        assert!(grants(&mac, &id) > 0, "dana.lab lacks what was written in {PLAN} since it was added");
+    }
+
     /// The key is the right one, but a computer that the add didn't mean certifies it, too: a grant would be sealed to that one.
     #[test]
     fn a_computer_that_the_add_did_not_mean_gets_nothing() {

@@ -739,7 +739,7 @@ mod tests {
         }
     }
 
-    /// Sending that has to be tried again (`awaiting_kem`) doesn't ask again; the next letter does, though it is the same.
+    /// Sending that has to be tried again (`waits::for_key`) doesn't ask again; the next letter does, though it is the same.
     #[test]
     fn a_yes_holds_until_the_letter_is_out() {
         let (mac, [_, eve, _], dir) = with_folder();

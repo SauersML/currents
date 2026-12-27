@@ -1023,26 +1023,17 @@ impl Node {
         Ok(fits)
     }
 
-    /// `download`, waiting a while for an attachment that is fetched only now that somebody opens it.
+    /// `download`, for somebody who opens it (`waits::for_file` comes first).
     pub fn open_file(&self, id: &str, who: &Caller) -> Result<(Value, Vec<u8>), ApiError> {
-        let got = self.download(id, who);
-        if got.is_ok() {
-            self.store.blob_opened(id)?;
-            return got;
-        }
+        let got = self.download(id, who)?;
+        self.store.blob_opened(id)?;
+        Ok(got)
+    }
+
+    /// Whether attachment `id` is fetched only now that somebody opens it; it is asked for then.
+    pub(crate) fn ask_for_file(&self, id: &str, who: &Caller) -> Result<bool, ApiError> {
         // Only somebody who may read a letter naming it makes this node fetch it.
-        if self.store.find_files(id, who)?.is_empty() || !self.store.want_blob(id, true)? { return got; }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        while std::time::Instant::now() < deadline {
-            self.resync.notify_one();
-            for _ in 0..10 {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                if self.store.holds_blob(id)? { return self.download(id, who); }
-            }
-        }
-        let from = self.store.blob_writer(id)?.map(|k| self.host_name(&fmt_key(&k))).unwrap_or_default();
-        Err(ApiError::new(404, format!("that file is fetched only once somebody opens it, and it has not come yet: the computer {from} has to be on. \
-                                        It is asked for from now on; try again later")))
+        Ok(!self.store.holds_blob(id)? && !self.store.find_files(id, who)?.is_empty() && self.store.want_blob(id, true)?)
     }
 
     /// Frees what nobody here opened of computers that were put out, and forgets old decisions.

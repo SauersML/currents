@@ -108,6 +108,16 @@ impl Caller {
     }
 }
 
+/// Who has the node write a letter: its agent itself (the default), or the node for it.
+#[derive(Clone, Copy, Default)]
+struct By<'a> {
+    /// The node wrote it itself, so the agent's guard isn't asked (leaving.rs). Everything whose words come from a caller
+    /// has false here, whatever kind it says it is.
+    own: bool,
+    /// The agent's key, where its page lent one (ui.rs): it signs what that page posts, and nothing else here takes it.
+    lent: Option<&'a Seed>,
+}
+
 pub struct Posted {
     pub row: Row,
     pub reaches: Vec<String>,
@@ -225,10 +235,8 @@ type FileRef = (Value, Option<Vec<u8>>);
 /// goes without that member, and how long an add to a current waits for a new member's key before its v2 history is
 /// left out.
 const KEM_GRACE_MS: i64 = 15_000;
-/// How long `awaiting_kem` retries a send whose reader's ML-KEM key is missing, syncing meanwhile.
-const KEM_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const KEM_RECHECK_MS: i64 = 3_600_000;
-/// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`awaiting_kem`).
+/// End of the 409 for a letter to somebody the trust file has by name, whose key comes with a sync (`waits::for_key`).
 pub(crate) const KEY_COMING: &str = "'s key has not reached this node yet, and nothing was sent; it comes when their computer is on. Try again then";
 /// Start of the 503 a v2 writer answers when it lacks a reader's ML-KEM key (the API waits for a sync, then retries).
 pub const NO_KEM: &str = "not sent: this node writes post-quantum envelopes (v2) and has no ML-KEM key for ";
@@ -363,12 +371,10 @@ pub struct Node {
     pub unanswered: Mutex<HashMap<String, (i64, u32)>>,
     /// What the guards of agents here are busy with (leaving.rs).
     pub guard_asked: crate::leaving::Asked,
+    pub(crate) waiting: crate::waits::Waiting,
     pub(crate) rates: Mutex<HashMap<(String, &'static str), Vec<i64>>>,
     touched: Mutex<HashMap<String, i64>>,
     auth_seen: Mutex<HashSet<String>>,
-    /// Agent keys a post-capable /ui session lent this node (in memory only, until the session expires): agent key ->
-    /// (seed, expiry ms).
-    lent: Mutex<HashMap<String, (Seed, i64)>>,
     /// Envelopes and attachments refused, by id or (`OneCopy`) by peer and id, with the trust generation (`trust`) they
     /// were refused at and, if deferred (`Deferred`), until when: sync skips a deferred one until then and a refused
     /// one until trust, certificates, held identities or a current's vouch change. Each is logged once.
@@ -516,10 +522,10 @@ impl Node {
             live_news: watch::channel(0).0,
             unanswered: Mutex::default(),
             guard_asked: Default::default(),
+            waiting: Default::default(),
             rates: Mutex::new(HashMap::new()),
             touched: Mutex::new(HashMap::new()),
             auth_seen: Mutex::new(HashSet::new()),
-            lent: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
             meter: Mutex::default(),
             sealed_seen: Mutex::new(HashSet::new()),
@@ -720,22 +726,6 @@ impl Node {
             *first = now;
         }
         now - *first >= KEM_GRACE_MS
-    }
-
-    /// Every send (API, /ui, MCPL, the operations on currents) goes through here: while a reader's ML-KEM key may still
-    /// arrive (503 NO_KEM), or the key of somebody who was let in (`key_is_coming`), sync now and try again, up to KEM_WAIT. Blocking: call it off the async runtime.
-    pub fn awaiting_kem<T>(&self, f: impl Fn(&Node) -> Result<T, ApiError>) -> Result<T, ApiError> {
-        let deadline = std::time::Instant::now() + KEM_WAIT;
-        loop {
-            match f(self) {
-                Err(e) if (e.status == 503 && e.message.starts_with(NO_KEM) || e.message.ends_with(KEY_COMING))
-                    && std::time::Instant::now() < deadline => {
-                    self.resync.notify_one();
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                }
-                other => return other.map_err(|e| self.or_no_way(e)),
-            }
-        }
     }
 
     /// E, but for a key that doesn't come although their computer may well be on, as the two have no way to each other.
@@ -1408,22 +1398,20 @@ impl Node {
 
     /// `post`, sealed to what `keys` gives, if there is one: a reaction goes to the readers of its letter, whom no "to" names.
     pub(crate) fn post_to(&self, who: &Caller, body: &Value, keys: Option<&Keys>) -> Result<Posted, ApiError> {
-        self.post_by(who, body, keys, false)
+        self.post_by(who, body, keys, By::default())
     }
 
-    /// `own`: the node wrote it itself for `who`, so the agent's guard isn't asked (leaving.rs). Everything whose words come
-    /// from a caller goes through `post` or `post_to`, whatever kind it says it is.
-    fn post_by(&self, who: &Caller, body: &Value, keys: Option<&Keys>, own: bool) -> Result<Posted, ApiError> {
+    fn post_by(&self, who: &Caller, body: &Value, keys: Option<&Keys>, by: By) -> Result<Posted, ApiError> {
         // The guard takes its time, and who can read the letter may change meanwhile. So after each yes all is worked out
         // anew; if nothing has changed the yes holds, and the letter goes out.
         for _ in 0..4 {
-            if let Some(p) = self.post_once(who, body, keys, own)? { return Ok(p) }
+            if let Some(p) = self.post_once(who, body, keys, by)? { return Ok(p) }
         }
         Err(ApiError::new(409, "not sent: who can read it changed each time while your guard looked at it. Send it again"))
     }
 
     /// None: the guard has said yes just now.
-    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, own: bool) -> Result<Option<Posted>, ApiError> {
+    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent }: By) -> Result<Option<Posted>, ApiError> {
         if !self.active(who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
         }
@@ -1531,15 +1519,18 @@ impl Node {
                     _ => None,
                 };
                 Self::recipients(&members, &agents, narrowed.as_deref().unwrap_or(&to), &who.name, mode).inspect_err(|e| {
-                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`awaiting_kem`)
+                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`waits::for_key`)
                 })?
             }
         };
-        // The node signs with the caller's agent key, which it holds (identities_dir) or was lent (/ui), so the
-        // envelope carries a signature instead of the caller's bearer token (README.md, Security).
-        let (key, seed) = self.local_key(who).ok_or_else(|| ApiError::new(400, format!(
-            "this node does not hold {}'s agent key: add identities_dir to its config (the folder with the identity files)",
-            who.name)))?;
+        // The node signs with the caller's agent key, which it holds (identities_dir) or the page lent for this (/ui), so
+        // the envelope carries a signature instead of the caller's bearer token (README.md, Security).
+        let (key, seed) = match lent {
+            Some(seed) => { who.owns(seed)?; (who.key.clone(), seed.clone()) }
+            None => self.local_key(who).ok_or_else(|| ApiError::new(400, format!(
+                "this node does not hold {}'s agent key: add identities_dir to its config (the folder with the identity files)",
+                who.name)))?,
+        };
         // A refusal that the caller retries after a sync must not use up the sender's hourly allowance, nor one by its guard.
         let giveback = || {
             if !bookkeeping {
@@ -1994,38 +1985,24 @@ impl Node {
     }
 
     /// The caller's agent key, if this node holds it: an identity named like the caller with the caller's key
-    /// (which the token check already tied to the pin or certificate). (key string, seed)
+    /// (which the token check already tied to the pin or certificate). (key string, seed). It also says that the caller is
+    /// an agent of this computer; a key that its page lent never counts here (`By::lent`).
     pub fn local_key(&self, who: &Caller) -> Option<(String, Seed)> {
         let find = || self.held().into_iter()
             .find(|(n, s)| currents_core::addr::same(n, &who.name) && fmt_key(&s.public()) == who.key)
             .map(|(_, s)| (who.key.clone(), s));
         // A file written a moment ago (a new identity's first command) is read now, not at the next poll.
-        let held = find().or_else(|| self.reload_identities().then(find).flatten());
-        held.or_else(|| {
-            let mut lent = self.lent.lock().unwrap();
-            let now = now_millis();
-            lent.retain(|_, (_, exp)| *exp > now);
-            lent.get(&who.key).filter(|(s, _)| fmt_key(&s.public()) == who.key).map(|(s, _)| (who.key.clone(), s.clone()))
-        })
+        find().or_else(|| self.reload_identities().then(find).flatten())
     }
 
-    /// Lend this node the caller's agent key until `exp_ms` so it can sign the caller's posts from /ui (memory only).
-    pub fn lend_key(&self, who: &Caller, seed: Seed, exp_ms: i64) -> Result<(), ApiError> {
-        who.owns(&seed)?;
-        let mut lent = self.lent.lock().unwrap();
-        let keep = lent.get(&who.key).map_or(0, |(_, e)| *e);
-        lent.insert(who.key.clone(), (seed, exp_ms.max(keep)));
-        Ok(())
-    }
-
-    /// Post as `who` in a current, signed by this node with the caller's held or lent key: the current's plan decides
+    /// Post as `who` in a current, signed by this node with the caller's held key: the current's plan decides
     /// the recipients and mode. `reply_to` is a message id prefix or envelope hash; `event` a membership event.
     pub fn current_send(&self, who: &Caller, current: &str, body: Value, event: Option<&currents_core::current::Event>)
                      -> Result<Posted, ApiError> {
-        self.current_send_by(who, current, body, event, false)
+        self.current_send_by(who, current, body, event, By::default())
     }
 
-    fn current_send_by(&self, who: &Caller, current: &str, mut body: Value, event: Option<&currents_core::current::Event>, own: bool)
+    fn current_send_by(&self, who: &Caller, current: &str, mut body: Value, event: Option<&currents_core::current::Event>, by: By)
                      -> Result<Posted, ApiError> {
         crate::people::no_posts(self, current)?;
         let members = self.members.read().unwrap().clone();
@@ -2039,13 +2016,13 @@ impl Node {
         if let Some(e) = event {
             body["event"] = serde_json::to_value(e).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
         }
-        let mut posted = self.post_by(who, &body, None, own)?;
+        let mut posted = self.post_by(who, &body, None, by)?;
         // The creator vouches again whenever it changes who is in the current, so hosts that trust only some of the
         // members' nodes take the others' mail here (and stop when they leave).
         use currents_core::current::Event;
         if matches!(event, Some(Event::Create { .. } | Event::Add { .. } | Event::Remove { .. }))
             && currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
-            if let Err(e) = self.send_vouch(who, current) {
+            if let Err(e) = self.send_vouch(who, current, by.lent) {
                 tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
             }
         }
@@ -2074,12 +2051,13 @@ impl Node {
     /// What somebody writes in the browser view. An answer to a private letter goes to those who were in it, its sender and
     /// whom it was to, and is private too: that others read the thread changes nothing. `open` with one is refused.
     pub fn page_answer(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool) -> Result<Posted, ApiError> {
-        self.page_answer_with(who, current, text, reply_to, open, &[])
+        self.page_answer_with(who, current, text, reply_to, open, &[], None)
     }
 
     /// `page_answer` with files attached: ids from POST /ui/api/files (or /api/files).
-    pub fn page_answer_with(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool, files: &[String])
-        -> Result<Posted, ApiError> {
+    pub fn page_answer_with(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool, files: &[String],
+                            lent: Option<&Seed>) -> Result<Posted, ApiError> {
+        let by = By { own: false, lent };
         let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
         // A post in a private current is private as well, but its answer belongs there (as in `channel_answer`).
         // A letter that only has the name of a DM or a current is shown beside it (`shown_in`), and answered there.
@@ -2093,7 +2071,7 @@ impl Node {
             }
         };
         let Some(o) = letter else {
-            return self.current_send(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id), "open": open, "files": files }), None);
+            return self.current_send_by(who, current, json!({ "text": text, "reply_to": orig.map(|o| o.env_id), "open": open, "files": files }), None, by);
         };
         if open {
             return Err(ApiError::new(400, "a reply to private mail must be private too"));
@@ -2108,7 +2086,7 @@ impl Node {
         to.sort();
         to.dedup();
         if to.is_empty() { to.push(me); }
-        self.post(who, &json!({ "to": to.join(","), "thread": o.thread, "text": text, "reply_to": o.env_id, "files": files }))
+        self.post_by(who, &json!({ "to": to.join(","), "thread": o.thread, "text": text, "reply_to": o.env_id, "files": files }), None, by)
     }
 
     /// POST /api/current-ops {op, ...}: new {name, members, topic, open}, add/remove {current, members}, leave
@@ -2166,7 +2144,7 @@ impl Node {
                 if !currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
                     return Err(ApiError::new(403, "only the current's creator vouches for its members"));
                 }
-                self.send_vouch(who, current).map(|_| json!({}))
+                self.send_vouch(who, current, None).map(|_| json!({}))
             }
             "accept" if crate::people::accept(self, who, current)? => Ok(json!({ "people_only": true })),
             "accept" => self.accept_current(who, current),
@@ -2250,7 +2228,7 @@ impl Node {
                     v1
                 } else { keys.clone() };
                 let items: Vec<GrantItem> = keys.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
-                self.post_grants(who, json!({ "to": n, "thread": current, "mode": "private" }), None, &items)?;
+                self.post_grants(who, json!({ "to": n, "thread": current, "mode": "private" }), None, &items, None)?;
             }
             let older = if v1_only.is_empty() { String::new() }
                         else { format!(" (on an older node, fewer: {})", v1_only.join(", ")) };
@@ -2263,11 +2241,11 @@ impl Node {
             note += &kept_back.unwrap_or_default();
         }
         if currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
-            if let Err(e) = self.send_vouch(who, current) {
+            if let Err(e) = self.send_vouch(who, current, None) {
                 tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
             }
         } else if plan.mode != Mode::Private {
-            self.grant_open_events(who, current)?;
+            self.grant_open_events(who, current, None)?;
         }
         Ok(note)
     }
@@ -2275,6 +2253,12 @@ impl Node {
     /// A new current `who/name` (private with full history, or open) with `members` that this host knows; returns the
     /// current's id and the names it does not know (to invite).
     pub fn new_current(&self, who: &Caller, name: &str, members: &[String], topic: &str, open: bool)
+                    -> Result<(String, Vec<String>), ApiError> {
+        self.new_current_with(who, name, members, topic, open, None)
+    }
+
+    /// `new_current`, signed with the key its page lent, if it is one of the page's.
+    pub fn new_current_with(&self, who: &Caller, name: &str, members: &[String], topic: &str, open: bool, lent: Option<&Seed>)
                     -> Result<(String, Vec<String>), ApiError> {
         let current = format!("{}/{}", norm(&who.name), name.trim());
         let ok = |c: char| c.is_alphanumeric() || "._-".contains(c);
@@ -2296,7 +2280,7 @@ impl Node {
         if !known.is_empty() {
             text += &format!(" with {}", known.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", "));
         }
-        self.current_send(who, &current, json!({ "text": text }), Some(&event))?;
+        self.current_send_by(who, &current, json!({ "text": text }), Some(&event), By { own: false, lent })?;
         Ok((current, unknown))
     }
 
@@ -2914,7 +2898,7 @@ impl Node {
         // Short and of a fixed shape (no thread name), so a receipt stays in the smallest padding bucket.
         let text = format!("{kind} receipt: your message {} {what} {} at {}Z", currents_core::short_id(of), who.name, &at[..16]);
         let body = json!({ "to": orig.sender, "thread": RECEIPTS_THREAD, "mode": "private", "text": text, "meta": meta });
-        match self.post_by(&who, &body, None, true) {
+        match self.post_by(&who, &body, None, By { own: true, lent: None }) {
             Ok(_) => { self.store.claim_receipt(of, name, kind)?; }
             Err(e) => tracing::warn!("{kind} receipt from {} for {}: {}", who.name, currents_core::short_id(of), e.message),
         }
@@ -3297,7 +3281,7 @@ impl Node {
         let meta = json!({ "ui_consent": consent }).to_string();
         let text = if consent { "consents to showing its mail on its node owners' read-only view" }
                    else { "withdraws its consent to showing its mail on its node owners' read-only view" };
-        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, true)
+        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, lent: None })
     }
 
     /* Names */
@@ -3706,7 +3690,7 @@ impl Node {
         // What was refused from them is asked for again.
         self.trust.send_modify(|g| *g += 1);
         self.resync.notify_one();
-        // Refused while their ML-KEM key is on its way: tried again (`awaiting_kem`), and then they are let in already.
+        // Refused while their ML-KEM key is on its way: tried again (`waits::for_key`), and then they are let in already.
         self.pass_on_own(current, a)?;
         Ok(json!({ "already": false }))
     }
@@ -3734,7 +3718,7 @@ impl Node {
                 Ok(mark) => self.gone(mark),
                 Err(e) => { held.push(format!("{}'s earlier posts did not go to {}: {}", who.name, a.name, e.message)); continue }
             }
-            self.post_grants(who, json!({ "to": currents_core::current::current_to(current), "thread": current, "mode": "private" }), Some(current), &items)?;
+            self.post_grants(who, json!({ "to": currents_core::current::current_to(current), "thread": current, "mode": "private" }), Some(current), &items, None)?;
         }
         // Without the mark: `allow` again tries again.
         if !held.is_empty() { return Err(ApiError::new(422, format!("{} is let in, but {}", a.name, held.join("; ")))) }
@@ -3835,13 +3819,13 @@ impl Node {
 
     /// Post the creator's vouch for `current`'s members (after it created the current or changed who is in it), then
     /// (open current) the grant of its membership events.
-    pub fn send_vouch(&self, who: &Caller, current: &str) -> Result<(), ApiError> {
+    fn send_vouch(&self, who: &Caller, current: &str, lent: Option<&Seed>) -> Result<(), ApiError> {
         let entries = self.vouch_entries(current)?;
         if !entries.is_empty() {
             let text = format!("vouched for the nodes of {}", entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "));
-            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), true)?;
+            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), By { own: true, lent })?;
         }
-        self.grant_open_events(who, current)?;
+        self.grant_open_events(who, current, lent)?;
         Ok(())
     }
 
@@ -3850,7 +3834,7 @@ impl Node {
     /// membership events. Each event was sealed to the hosts its writer trusted when it was sent, so a host trusted
     /// later has no slot for the create event and no current at all. Posts are not granted. Sent after each add and
     /// vouch, so a host that was stuck gets the keys the next time. Returns how many keys it granted.
-    pub fn grant_open_events(&self, who: &Caller, current: &str) -> Result<usize, ApiError> {
+    fn grant_open_events(&self, who: &Caller, current: &str, lent: Option<&Seed>) -> Result<usize, ApiError> {
         use currents_core::current::creator_of;
         if creator_of(current).is_none() || !self.current_state(current)?.is_some_and(|s| s.created && !s.private()) {
             return Ok(0);
@@ -3859,13 +3843,13 @@ impl Node {
         let members = self.members.read().unwrap().clone();
         let plan = self.current_plan(current, &who.name, None, &members, &self.agents())?;
         let items: Vec<GrantItem> = keys.iter().map(|(env, ck)| GrantItem { env: env.clone(), ck: ck.clone() }).collect();
-        self.post_grants(who, json!({ "to": plan.to, "thread": current, "mode": plan.mode.as_str() }), Some(current), &items)?;
+        self.post_grants(who, json!({ "to": plan.to, "thread": current, "mode": plan.mode.as_str() }), Some(current), &items, lent)?;
         Ok(keys.len())
     }
 
     /// Posts key grants in chunks of GRANT_CHUNK, each meta padded to one length, so a grant's size says nothing of
     /// how many messages it grants: a current's history shows only to the nearest chunk.
-    fn post_grants(&self, who: &Caller, body: Value, current: Option<&str>, items: &[GrantItem]) -> Result<Vec<String>, ApiError> {
+    fn post_grants(&self, who: &Caller, body: Value, current: Option<&str>, items: &[GrantItem], lent: Option<&Seed>) -> Result<Vec<String>, ApiError> {
         let mut sent = Vec::new();
         for chunk in items.chunks(GRANT_CHUNK) {
             let mut meta = serde_json::to_string(&Meta { current: current.map(String::from), grant: chunk.to_vec(), ..Default::default() })
@@ -3874,7 +3858,7 @@ impl Node {
             let mut body = body.clone();
             body["meta"] = json!(meta);
             body["text"] = json!(format!("key grant: earlier messages of {}", body["thread"].as_str().unwrap_or("")));
-            sent.push(self.post_by(who, &body, None, true)?.row.env_id);
+            sent.push(self.post_by(who, &body, None, By { own: true, lent })?.row.env_id);
         }
         Ok(sent)
     }
@@ -5843,6 +5827,13 @@ pub(crate) mod tests {
         assert_eq!(from_before_the_start(now - up_ms() - 60_000, now).err().unwrap().status, 401);
     }
 
+    /// A new key for the agent `name` arrives at `node`.
+    pub(crate) fn certified(node: &Node, name: &str) {
+        let seed = Seed::generate();
+        hold(node, name, &seed);
+        assert_eq!(node.certify(&proof(&seed, name, node)).unwrap().0, 201);
+    }
+
     /// What `send` says when it refuses `body`; nothing is stored then.
     fn not_sent(node: &Node, who: &Caller, body: Value) -> String {
         let before = node.store.last_id().unwrap();
@@ -6855,49 +6846,6 @@ pub(crate) mod tests {
         assert!(mac.kem_waited(&k, now + KEM_RECHECK_MS + KEM_GRACE_MS));
     }
 
-    /// Every send path retries while a reader's key may still sync (and asks for a sync), and no other error.
-    #[test]
-    fn awaiting_kem_retries_only_a_missing_key() {
-        let (mac, ..) = sealed_net();
-        let tries = std::cell::Cell::new(0);
-        let got = mac.awaiting_kem(|_| {
-            tries.set(tries.get() + 1);
-            if tries.get() < 3 { Err(ApiError::new(503, format!("{NO_KEM}node pod yet"))) } else { Ok(tries.get()) }
-        });
-        assert_eq!(got.unwrap(), 3);
-        tries.set(0);
-        let e = mac.awaiting_kem(|_| -> Result<(), ApiError> { tries.set(tries.get() + 1); Err(ApiError::new(503, "busy")) });
-        assert_eq!((e.unwrap_err().message.as_str(), tries.get()), ("busy", 1));
-    }
-
-    /// The first thing after a join is a letter, and the other's key comes a few seconds later with a sync.
-    #[test]
-    fn a_letter_to_somebody_let_in_waits_for_their_key() {
-        let (mac, _, _, _) = homes();
-        let [eve] = callers(&mac, ["h.eve"]);
-        // "dana" is on the trust file, and no key for it is here yet. The tool `send` and a DM.
-        for body in [json!({ "to": "dana", "text": "hello" }), json!({ "to": "dana", "text": "hello", "thread": currents_core::current::dm_id("dana", "h.eve") })] {
-            let e = mac.send(&eve, &body).err().unwrap();
-            assert!(e.status == 409 && e.message.starts_with("dana's key has not reached this node yet"), "{}", e.message);
-        }
-        // Nobody waits for a name that no node was given: under a prefix, or unknown.
-        for (to, status) in [("ops.typo", 400), ("nobody", 400)] {
-            let tries = std::cell::Cell::new(0);
-            let e = mac.awaiting_kem(|n| { tries.set(tries.get() + 1); n.send(&eve, &json!({ "to": to, "text": "hello" })) }).err().unwrap();
-            assert_eq!((e.status, tries.get()), (status, 1), "{}", e.message);
-        }
-        let dana = Seed::generate();
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                hold(&mac, "dana", &dana);
-                assert_eq!(mac.certify(&proof(&dana, "dana", &mac)).unwrap().0, 201);
-            });
-            let p = mac.awaiting_kem(|n| n.send(&eve, &json!({ "to": "dana", "text": "hello" }))).unwrap();
-            assert_eq!(p.row.readers.as_deref(), Some(",dana,h.eve,"));
-        });
-    }
-
     /// Forward secrecy: mail sealed to a node's epoch keys still reads there after the epoch seed is deleted (its
     /// content keys were kept under the store key first, including mail kept sealed until then), and the node's
     /// identity seed with every file left opens none of it.
@@ -7153,7 +7101,7 @@ pub(crate) mod tests {
         mac.opts.send_delay_s = MAX_SEND_DELAY_S;
         // The node's own bookkeeping is neither held nor counted against the agent's message allowance.
         let items: Vec<GrantItem> = (0..65).map(|i| GrantItem { env: format!("{i:064x}"), ck: currents_core::b64u(&[7u8; 32]) }).collect();
-        let grants = mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items).unwrap();
+        let grants = mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items, None).unwrap();
         let row = |e: &String| mac.store.row_of(e).unwrap().unwrap();
         assert!(grants.len() == 2 && grants.iter().all(|e| row(e).ts <= soon()));
         assert!(!mac.rates.lock().unwrap().keys().any(|k| k.1 == "message"), "not charged as messages");
@@ -7186,7 +7134,7 @@ pub(crate) mod tests {
             .collect::<Vec<_>>();
         let len = |env_id: &String| mac.store.envelopes(std::slice::from_ref(env_id)).unwrap()[0].len();
         let sizes: Vec<usize> = [1, GRANT_CHUNK, GRANT_CHUNK + 1].iter()
-            .flat_map(|&n| mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items(n)).unwrap())
+            .flat_map(|&n| mac.post_grants(&bob, json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private" }), None, &items(n), None).unwrap())
             .map(|e| len(&e)).collect();
         assert_eq!(sizes.len(), 4, "a chunk per GRANT_CHUNK keys");
         assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");

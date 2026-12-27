@@ -3624,9 +3624,14 @@ mod tests {
     /// The same after the posts PARENTS.
     #[allow(clippy::too_many_arguments)]
     fn forged_after(p: &Node, b: &Node, from: &str, to: &[&str], thread: &str, mode: Mode, meta: &str, parents: &[&str]) -> Envelope {
+        forged_at(p, b, from, to, thread, mode, meta, parents, now_ts())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forged_at(p: &Node, b: &Node, from: &str, to: &[&str], thread: &str, mode: Mode, meta: &str, parents: &[&str], ts: String) -> Envelope {
         let list = p.members.read().unwrap().clone();
         let agent = key_of(p, from);
-        let (salt, ts, text) = (currents_core::random_bytes::<16>(), now_ts(), "psst");
+        let (salt, text) = (currents_core::random_bytes::<16>(), "psst");
         let mut keys: Vec<PublicKey> = to.iter().map(|n| key_of(b, n).public()).chain([b.me(), p.me(), agent.public()]).collect();
         keys.sort();
         let names = if meta.is_empty() { to.join(",") } else { format!("room:{thread}") };
@@ -3638,6 +3643,17 @@ mod tests {
         let body = Body { text: text.into(), files: vec![], salt: b64u(&salt), meta: meta.into() };
         Envelope::seal(Draft { thread, parents: parents.iter().map(|p| p.to_string()).collect(), ts: ts.clone(), from, to: &names, mode, body: &body, blobs: vec![], attest,
                                recipients: &keys }, &p.seed).unwrap()
+    }
+
+    /// A guest's letters can have old dates, too, and this node lists their days. They come between no two nodes:
+    /// `net::tests::old_dates_of_a_third_node_come_between_no_two_others`.
+    #[test]
+    fn a_guest_can_write_with_an_old_date() {
+        let (_, p, b, _) = tidepool();
+        agree(&p, &b);
+        let old = forged_at(&p, &b, "pickle", &["biscuit"], "hello", Mode::Private, "", &[], "2012-03-04T05:06:07.000Z".into());
+        assert!(b.ingest(old).unwrap().is_some());
+        assert!(b.store.day_hashes().unwrap().contains_key("2012-03-04"));
     }
 
     #[test]

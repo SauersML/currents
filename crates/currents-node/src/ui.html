@@ -648,7 +648,7 @@ function renderList() {
   alertsEl.hidden = !alerts.length;
   alertsEl.setAttribute('aria-expanded', String(S.alertsOpen));
   // Most often only what the node itself says; the names file can name other automatic senders.
-  const ofNode = alerts.every(r => (r.senders || []).every(p => SYSTEM.has(norm(p))));
+  const ofNode = alerts.every(r => (r.senders || []).every(p => norm(p) === NOTICES));
   const what = alerts.length === 1 ? (ofNode ? ' notice of this node' : ' automatic thread') : ofNode ? ' notices of this node' : ' automatic threads';
   alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + what;
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;

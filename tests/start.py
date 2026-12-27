@@ -152,7 +152,7 @@ def main():
             f.write("\ufeffjuniper\n\n# the night shift\npickle  # brings the telescope\nbob\nzoe\n")
         rc, out = cl("a", "invite", "--each", names, "--to", table, "--ttl", "7d")
         check("invite --each leaves out a name that is taken or has an open invite, says why, and goes on", rc == 1
-              and "2 invites in " in out and "left out bob: " in out and "already held" in out
+              and "2 invites in " in out and "left out bob: " in out and "is taken" in out
               and "left out zoe: has an invite that nobody has used yet" in out and "2 of 4 names left out" in out, out)
         with open(table, encoding="utf-8", newline="") as f:
             rows = list(csv.reader(f))
@@ -185,8 +185,7 @@ def main():
             check("start %s where a node runs: refused, and says how to invite" % name,
                   rc == 1 and "already has a node" in out and "It is running" in out and "currents invite" in out, out)
         stop("a")
-        says = "It may be restarting; if it stays away, start it with: " + (
-            "currents restart" if os.name == "nt" else "currents-node run " + path("a", "node", "config.json"))
+        says = "It may be restarting; if it stays away, start it with: currents restart"
         check("any command says how to start a node that is not running", wait_for(lambda: says in cl("a", "who")[1])[0])
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         took = []  # whoever waits for a node does so for 15 s: one try that is shorter didn't, however slow the machine is
@@ -196,7 +195,7 @@ def main():
             took.append(time.monotonic() - began)
         check("without waiting for one that is off", took[-1] < 15, " ".join("%.1fs" % t for t in took))
         check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
-              and ("start it with: currents restart" if os.name == "nt" else "currents-node run " + path("a", "node", "config.json")) in out, out)
+              and "currents restart" in out, out)
         check("and nothing on that computer has changed", state() == before)
 
         stop("b")

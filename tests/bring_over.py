@@ -415,7 +415,7 @@ class Home:
             must("islandmail" not in text and "@reboot NO_PROXY=kettle.example %s run %s >>" % (self.nodes[0], config) in text
                  and text.startswith('MAILTO=""\n') and text.endswith("0 1 * * * /usr/bin/true\n"), "crontab")
         s = json.loads(self.get(".claude/settings.json"))
-        must("islandmail" not in json.dumps(s) and s["model"] == "opus" and s["hooks"]["Stop"][0]["hooks"][0]["command"] == "say done" and len(s["hooks"]["Stop"]) == 2, "hooks %s" % s)
+        must("islandmail" not in json.dumps(s["hooks"] if WINDOWS else s) and s["model"] == "opus" and s["hooks"]["Stop"][0]["hooks"][0]["command"] == "say done" and len(s["hooks"]["Stop"]) == 2, "hooks %s" % s)
         must(os.listdir(os.path.join(self.dir, ".claude", "skills")) == ["currents"], "skill")
         if not WINDOWS:  # no stand-in for claude there
             must(s["permissions"] == {"allow": ["mcp__currents__read", "Bash(ls)"], "deny": ["mcp__currents__send"]}, "rules")

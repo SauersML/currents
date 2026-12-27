@@ -1659,6 +1659,31 @@ mod tests {
         match c.call_tool(name, args) { live::tools::Call::Now(r) => r, live::tools::Call::Later(_) => panic!("{name} takes its time") }
     }
 
+    /// A live tool that is given something it can't use says so. It said "Taken." of a text that never went.
+    #[tokio::test]
+    async fn live_tools_say_what_they_cannot_use() {
+        let (_node, _who, c) = registered_conn();
+        for (tool, args, why) in [
+            ("live_write", json!({ "id": "x" }), "live_write needs \"text\""),
+            ("live_write", json!({ "id": "x", "text": ["a"] }), "\"text\" must be a text"),
+            ("live_write", json!({ "id": "x", "text": "a", "end": "maybe" }), "\"end\" must be true or false"),
+            ("live_wake", json!({ "id": "x", "wake": "loud" }), "\"wake\" must be one of quiet, new"),
+            ("live_wake", json!({ "id": "x", "pace": -4 }), "\"pace\" must be a whole number"),
+            ("live_read", json!({ "id": "x", "before": "soon" }), "\"before\" must be a whole number"),
+            ("live_open", json!({ "name": "x" }), "live_open needs \"agent\""),
+            ("live_open", json!({ "name": "x", "agent": "bob", "way": "in" }), "\"way\" must be one of send, receive, both"),
+            ("live_close", json!({}), "live_close needs \"id\""),
+        ] {
+            let said = match c.call_tool(tool, &args) { live::tools::Call::Now(r) => r.unwrap_err().message, live::tools::Call::Later(_) => "it began".into() };
+            assert!(said.contains(why), "{tool} {args}: {said}");
+        }
+        // What can only mean one thing is taken as that.
+        for args in [json!({ "id": "x", "text": 5 }), json!({ "id": "x", "text": "a", "end": "true" }), json!({ "id": "x", "end": true }), json!({ "id": "@x", "text": "a", "soon": null })] {
+            let said = called(&c, "live_write", &args).unwrap_err().message;
+            assert!(said.contains("no live connection a.alice/x"), "{args}: {said}");
+        }
+    }
+
     fn sent(c: &mut Conn) -> Vec<Value> {
         c.out.drain(..).filter_map(|m| match m { Message::Text(t) => serde_json::from_str(&t).ok(), _ => None }).collect()
     }

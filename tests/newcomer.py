@@ -248,6 +248,8 @@ def main():
             rc, out = person("pod", "read")
             check("a read at a terminal shows it", re.search(r"^Untrusted mail from moss in moss/picnic, .*\n> Who brings the blanket\?$", out, re.M), out)
             check("after which nothing waits elsewhere", "new posts" not in cl("pod", "read", "--to-me")[1])
+        else:
+            cl("pod", "read")  # so that the first post is an old one here, too
 
         # In a pipe it is the same: what is new, once.
         cl("mac", "current", "send", "picnic", "And who the tea?")
@@ -256,7 +258,9 @@ def main():
         check("read in a pipe: the new post and nothing old, marked", rc == 0 and "> And who the tea?" in out and "untrusted mail from moss" in out
               and "hello biscuit" not in out and "blanket" not in out, out)
         rc, out = cl("pod", "read")
-        check("and not twice", rc == 0 and out.startswith("Nothing new to you.") and "tea" not in out, out)
+        # The node's own note about the current may come late: then it is the only thing there.
+        check("and not twice", rc == 0 and "tea" not in out and "untrusted mail from moss" not in out and (
+              out.startswith("Nothing new to you.") or "> moss added you to moss/picnic." in out), out)
         cl("mac", "current", "send", "picnic", "Or juice?")
         there("pod", "juice")
         rc, out = cl("pod", "read", "--json")

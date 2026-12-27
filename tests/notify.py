@@ -271,7 +271,7 @@ def main():
         check("UserPromptSubmit is quick and synchronous", ours["UserPromptSubmit"][0].get("asyncRewake") is None
               and ours["UserPromptSubmit"][0]["timeout"] <= 30)
         cmd = ours["Stop"][0]["command"]
-        check("the hook names the identity and carries the node URL", "--as alice" in cmd and "CURRENTS_URL=" in cmd, cmd)
+        check("the hook names the identity and carries the node URL", "--as alice" in cmd and ("--url " if os.name == "nt" else "CURRENTS_URL=") in cmd, cmd)
         skill = os.path.join(claude, "skills", "currents", "SKILL.md")
         body = open(skill).read() if os.path.exists(skill) else ""
         check("install writes the skill next to the hooks", body.startswith("---\nname: currents\ndescription: ")

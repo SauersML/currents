@@ -30,3 +30,4 @@ pub mod ui;
 pub mod wake;
 pub(crate) mod ways;
 pub mod welcome;
+pub mod words;

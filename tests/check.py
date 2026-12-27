@@ -80,13 +80,14 @@ else: sys.exit(1)
 
 
 class GitHub(http.server.BaseHTTPRequestHandler):
-    newest, ahead, asked = "0.0.1", 0, []
+    newest, ahead, asked, age = "0.0.1", 0, [], None
 
     def do_HEAD(self):
         GitHub.asked.append(dict(self.headers))
         self.send_response_only(302)
         # The plain address gets an answer from an hour ago, as GitHub's own can be minutes old.
         self.send_header("Date", email.utils.formatdate(time.time() - GitHub.ahead - (0 if "?" in self.path else 3600), usegmt=True))
+        if GitHub.age: self.send_header("Age", GitHub.age)
         self.send_header("Location", "https://github.com/SauersML/currents/releases/tag/v" + GitHub.newest)
         self.end_headers()
 
@@ -100,6 +101,8 @@ def main():
     with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
         there = re.search(r'^version = "(.+)"', f.read(), re.M)[1]
     check("the client's version is the one in Cargo.toml", im.VERSION == there, "%s, %s" % (im.VERSION, there))
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+        check("README.md has no link to the files of this version, which isn't published yet", "releases/download/v%s" % there not in f.read())
     GitHub.newest = im.VERSION
     web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
     threading.Thread(target=web.serve_forever, daemon=True).start()
@@ -148,8 +151,8 @@ def main():
 
     def look(host, *args, **more):
         before = files(host)
-        rc, out = cl(host, "check", *args, **more)
-        rc2, js = cl(host, "check", "--json", *args, **more)
+        rc, out = cl(host, "check", "--web", *args, **more)
+        rc2, js = cl(host, "check", "--web", "--json", *args, **more)
         printed.extend([out, js])
         rows = {r["what"]: r for r in json.loads(js)["checks"]}
         wrong = [w for w, r in rows.items() if r["state"] == "wrong"]
@@ -205,8 +208,7 @@ def main():
         check("version, clock and disk", rows["program"]["state"] == rows["clock"]["state"] == "good" and im.VERSION in rows["program"]["says"], str(rows))
 
         # A join that is refused leaves a node behind, and perhaps a key: that is not joined.
-        # Another invite stays open meanwhile: without any, moss's node closes its network, and nobody would be there to refuse.
-        invite("clover")
+        invite("heron")  # stays open: with none, moss's node closes its network after a few seconds, and nobody would refuse
         spent = invite("biscuit")
         rc, out = cl("a", "invite", "revoke", "biscuit")
         check("the invite is cancelled", rc == 0, out)
@@ -215,7 +217,6 @@ def main():
         check("the join is refused, and the error names check before its last line", rc == 1 and "helps: currents check" in out
               and "currents check" not in out.splitlines()[-1], out)
         said("not joined, only set up", "b", "joined", "nobody let it in", im.JOIN_AGAIN)
-        check("the other invite is cancelled, too", cl("a", "invite", "revoke", "clover")[0] == 0)
         cl("b", "whoami")
         check("a key was made there", os.path.exists(path("b", "mail", "identities", "biscuit.json")))
         said("not joined, only a key", "b", "joined", "nobody let it in", im.JOIN_AGAIN)
@@ -232,6 +233,10 @@ def main():
         said("a clock that is ahead", "b", "clock", "30 minutes ahead", "currents check")
         GitHub.ahead = -3 * 86400
         said("a clock that is behind", "b", "clock", "3 days behind", "currents check")
+        GitHub.ahead, GitHub.age = 1800, "1800"
+        rows = look("b")[0]
+        check("an answer that somebody kept, with the time of then, says nothing about the clock", rows["clock"]["state"] == "unknown", str(rows["clock"]))
+        GitHub.age = None
         GitHub.ahead, GitHub.newest = 0, "99.0.0"
         said("a newer release", "b", "program", "99.0.0 is out", im.INSTALL)
         GitHub.newest = im.VERSION
@@ -369,7 +374,7 @@ def main():
             by_hand = pid("a")
             rc, out = cl("a", "restart", **under)
             check("with a service, the service runs it, and the one started by hand is gone", rc == 0 and im.proc_start(service())
-                  and not im.proc_start(by_hand) and pid("a") == by_hand, out)
+                  and not im.proc_start(by_hand) and pid("a") == service() != by_hand, out)
             first = service()
             rc, out = cl("a", "restart", **under)
             check("again: the service alone is asked", rc == 0 and service() != first and im.proc_start(service()) and not im.proc_start(first), out)
@@ -453,7 +458,7 @@ def main():
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             def bound():
                 try:
-                    s.bind(("0.0.0.0", ports["d"][1]))
+                    s.bind(("127.0.0.1", ports["d"][1]))  # where d listens: Windows gives that away beside 0.0.0.0
                 except OSError:
                     return False
                 return True

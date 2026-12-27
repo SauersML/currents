@@ -1482,8 +1482,9 @@ def antigravity():
         check("Windows custom URL/DIR uses set && set && call",
               w_env.startswith('set "CURRENTS_URL=http://127.0.0.1:9" && set "CURRENTS_DIR=C:\\my & keys" && call "'), w_env)
         u_env = im.antigravity_hook_command("t.alice", windows=False)
-        check("Unix command uses shlex-quoted env prefix and --harness antigravity",
-              "CURRENTS_URL=http://127.0.0.1:9 " in u_env and u_env.endswith("--as t.alice notify hook --harness antigravity"), u_env)
+        # As Claude Code's (`notify_hook_command`): on Windows the address goes in as an argument.
+        check("a shell's command has the node's address and --harness antigravity",
+              ("--url http://127.0.0.1:9 " if os.name == "nt" else "CURRENTS_URL=http://127.0.0.1:9 ") in u_env and u_env.endswith("--as t.alice notify hook --harness antigravity"), u_env)
         im.DIR = r"C:\100% keys"
         try:
             im.antigravity_hook_command("t.alice", windows=True)
@@ -1573,6 +1574,100 @@ def fake_node(im, state, live=False):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeNode)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
+
+
+def crontab_stays():
+    """Setting the job up and taking it out leaves every other line of a crontab byte for byte, and one that can't be read alone."""
+    if os.name == "nt":
+        return
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        table, fault, tool = (os.path.join(d, n) for n in ("table", "fault", "crontab"))
+        with open(tool, "w") as f:
+            f.write("""#!/bin/sh
+[ "$1" = - ] && exec /bin/cat > '%s'
+[ -f '%s' ] && { /bin/cat '%s' >&2; exit 1; }
+exec /bin/cat '%s'
+""" % (table, fault, fault, table))
+        os.chmod(tool, 0o755)
+
+        def write(path, data):
+            with open(path, "wb") as f:
+                f.write(data)
+
+        def read():
+            with open(table, "rb") as f:
+                return f.read()
+        own = b"# caf\xe9 \x0c \xe2\x80\xa8 beds\n0 5 * * * water\r\n\n@daily seeds"
+        had = os.environ["PATH"], sys.platform, im.job_paths
+        os.environ["PATH"], sys.platform = d, "linux"
+        im.job_paths = lambda: ("currents-test", os.path.join(d, "none.service"))
+        try:
+            write(table, own)
+            assert im.install_notify_job() == "cron" and im.install_notify_job() == "cron"
+            now = read()
+            assert now.startswith(own + b"\n# currents-test\n@reboot ") and now.count(b"@reboot") == 1, now
+            assert im.notify_job()
+            im.remove_notify_job()
+            assert read() == own + b"\n", read()
+            write(fault, b"crontab: you are not allowed to use this program")
+            assert im.install_notify_job() is None and read() == own + b"\n", read()
+            for none in (b"no crontab for moss", b"crontab: can't open 'moss': No such file or directory"):
+                write(fault, none)
+                assert im.install_notify_job() == "cron" and read().startswith(b"# currents-test\n@reboot "), read()
+        finally:
+            os.environ["PATH"], sys.platform, im.job_paths = had
+    print("ok: the other lines of a crontab stay as they are")
+
+
+def hook_in_each_shell():
+    """Windows: the command of Claude Code's hooks starts the client, with an address and a folder of one's own, too, when Python and the
+    client lie in a home folder with a space and an accent in its name: in Git Bash, both PowerShells and cmd. Where the drive has no
+    short names, in all but cmd."""
+    if os.name != "nt":
+        return
+    im = load()
+    was = sys.executable, im.short_name, im.MAIL, im.DIR, os.environ.get("CURRENTS_DIR")
+    homes = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
+    system = os.path.join(os.environ["SystemRoot"], "System32")
+    shells = [[os.path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-Command"]] + [[p] + more for p, more in (
+        (shutil.which("pwsh"), ["-NoProfile", "-Command"]), (r"C:\Program Files\Git\bin\bash.exe", ["-c"])) if p and os.path.exists(p)]
+    with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
+        folder = os.path.join(d, "Zo\u00eb Test")
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder], check=True)
+        client, keys = os.path.join(folder, "currents.py"), os.path.join(folder, "my & keys")
+        with open(client, "w") as f:
+            f.write("import json, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
+        try:
+            drive, rest = os.path.splitdrive(folder)
+            os.environ.update(HOME=folder, USERPROFILE=folder, HOMEDRIVE=drive, HOMEPATH=rest)
+            sys.executable, im.__file__ = os.path.join(folder, "Scripts", "python.exe"), client
+            for short in (was[1], lambda path: None):
+                for own in (False, True):
+                    im.short_name = short
+                    im.MAIL, im.DIR = ("http://127.0.0.1:9", keys) if own else ("http://127.0.0.1:8787", was[3])
+                    os.environ.pop("CURRENTS_DIR", None)
+                    if own:
+                        os.environ["CURRENTS_DIR"] = keys
+                    line = im.notify_hook_command("t.alice")
+                    assert im.is_notify_hook(line, "t.alice"), line
+                    want = (["--url", im.MAIL, "--dir", keys.replace("\\", "/")] if own else []) + ["--as", "t.alice", "notify", "hook"]
+                    lines = [(s[0], s + [line]) for s in shells]
+                    if not line.startswith("~"):
+                        lines.append(("cmd", '"%s" /d /s /c "%s"' % (os.path.join(system, "cmd.exe"), line)))
+                    for shell, run in lines:
+                        p = subprocess.run(run, input=b"what the hook is told", capture_output=True, timeout=60)
+                        assert p.returncode == 0 and json.loads(p.stdout) == [want, "what the hook is told"], (shell, line, p)
+        finally:
+            sys.executable, im.short_name, im.MAIL, im.DIR = was[:4]
+            for k, v in homes.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+            os.environ.pop("CURRENTS_DIR", None)
+            if was[4] is not None:
+                os.environ["CURRENTS_DIR"] = was[4]
+    print("ok: the hooks' command runs in %d shells of Windows" % (len(shells) + 1))
 
 
 def pushes():
@@ -1853,7 +1948,7 @@ def pi():
         assert rc == 0 and "installed Pi notifications for t.alice" in out, out
         assert open(ext).read() == open(os.path.join(os.path.dirname(client), "pi-currents.ts")).read()
         cfg = json.load(open(config))
-        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "client": client,
+        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "start": ["-c", im.START], "client": client,
                                                                 "url": env["CURRENTS_URL"], "dir": keys}], cfg
         body = open(skill).read()
         # Claude Code's skill as it is, then the part for Pi.
@@ -2055,6 +2150,24 @@ def downloads():
                            capture_output=True, text=True, timeout=60)
         assert p.returncode == 0 and json.loads(p.stdout) == ["currents-k3vq7d2a-1" + e for e in names.values()], p.stdout + p.stderr
     print("ok: attachments are saved under a name of ours")
+
+
+def notify_state_held():
+    """notify.json is read also when the system refuses it for a moment, as Windows does while it is replaced or looked through."""
+    from types import SimpleNamespace
+    im, times = load(), [3]
+    with tempfile.TemporaryDirectory() as im.DIR:
+        im.write_private(im.notify_state_path(), '{"agents": {"moss": {}}}')
+
+        def refuses(*a, **k):
+            times[0] -= 1
+            if times[0] >= 0:
+                raise PermissionError(13, "Permission denied", a[0])
+            return open(*a, **k)
+        im.open, im.os = refuses, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)})
+        im.os.name = "nt"
+        assert im.notify_state() == {"agents": {"moss": {}}} and times == [-1], times
+    print("ok: notify.json is waited for when it is refused for a moment")
 
 
 def networks():
@@ -2278,6 +2391,23 @@ def every_code_is_explained():
     assert im.code_of("clock", *im.check_clock(5)[:2]) is None
     with open(os.path.join(here, "..", ".github", "ISSUE_TEMPLATE", im.REPORT.rpartition("=")[2]), encoding="utf-8") as f:
         assert "currents check" in f.read()
+    # No relay is reached: an ordinary computer and a hosted session both get a code, and both hear of the way by file.
+    net, was = {"network": "up", "relay": "unreachable", "directly": 0, "relayed": 0, "refused": 0, "tried": 1, "invited": False, "joined": False}, im.ephemeral
+    try:
+        for hosted in (False, True):
+            im.ephemeral = lambda: hosted
+            assert im.code_of("joined", *im.check_joined({}, net, object(), {"main": "fern"})[:2]) == "J6", hosted
+            says = [im.check_joined({}, dict(net, relay=r), object(), {"main": "fern"})[1] for r in ("connected", "unreachable")]
+            assert not any("still good" in x for x in says), "nobody has answered, so nobody here knows that"
+            for web, newest, code in ((False, False, "O3"), (True, False, "O5" if hosted else "O4"), (True, True, "O5")):
+                state, says, do = im.check_reach({}, net, web, newest)
+                assert im.code_of("others", state, says) == code, (hosted, says)
+                assert code != "O5" or "currents exchange NAME" in says + do, says
+            # The settings name no relay any more, and the node still uses the one from before: nothing was asked, so nothing is said of the internet.
+            state, says, do = im.check_reach({}, net, False, False, asked=False)
+            assert im.code_of("others", state, says) == "O8" and "internet" not in says and do == "currents restart", (hosted, says)
+    finally:
+        im.ephemeral = was
     print("ok: every code of check is explained")
 
 
@@ -2322,6 +2452,15 @@ def options_among_the_words():
                              env=dict(os.environ, CURRENTS_URL="http://127.0.0.1:1", CURRENTS_DIR=os.path.join(tempfile.gettempdir(), "no-currents-here")))
         assert "unrecognized arguments" not in got.stderr, (option, got.stderr[-300:])
     print("ok: an option of people may stand between its words")
+
+
+def one_function_for_each_name():
+    # Two branches that each bring a function of one name merge without a conflict, and the second one takes the first one's place.
+    import ast
+    with open(os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"), encoding="utf-8") as f:
+        names = [n.name for n in ast.parse(f.read()).body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
+    assert len(names) == len(set(names)), sorted({n for n in names if names.count(n) > 1})
+    print("ok: one function for each name")
 
 
 def every_command_in_help():
@@ -2803,33 +2942,68 @@ def hosted_mail():
         im.ensure_local = lambda a: visits.append(a.cmd)
         letter = {"mode": "private", "from": "fern", "to": "moss", "id": "k3vq7d2a", "env": "a" * 64}
         packet = {"letters": [{"id": "b" * 64}]}
+        imports = []
 
         def export(*args, **kw):
+            imports.append(json.loads(args[2])[2])
             return {"file": "cm1." + im.b64u(json.dumps(packet).encode()) + ".sig",
                     "added": 0, "letters": len(packet["letters"]), "more": False}
 
-        def run(cmd):
+        def run(cmd, to="moss", opened=False):
             def command(a):
                 calls.append(a.cmd)
-                if cmd == "send":
-                    return letter
+                if cmd in ("send", "dm"):
+                    return dict(letter, to=to, mode="members" if opened else "private")
             with contextlib.redirect_stderr(io.StringIO()) as err:
-                im.mail_command(SimpleNamespace(cmd=cmd, fn=command, as_=None))
+                im.mail_command(SimpleNamespace(cmd=cmd, fn=command, as_=None, to=to, name=to, open=opened))
             return err.getvalue()
 
         im.owner_step = export
         out = run("send")
         assert "file exchange failed" in out and "pass this file" not in out and calls == ["send"], out
+        assert "--include " + letter["env"] in out and "--as fern" in out, out
+        retry = SimpleNamespace(config=None, as_="fern", peer="moss", file=None, folder=None, include=letter["env"])
+        with contextlib.redirect_stdout(io.StringIO()) as screen:
+            try:
+                im.cmd_exchange(retry)
+                assert False, "a retry must check the very same letter"
+            except im.Fail as e:
+                assert "does not include" in str(e) and not screen.getvalue()
         packet["letters"].append({"id": letter["env"]})
+        with contextlib.redirect_stdout(io.StringIO()) as screen:
+            im.cmd_exchange(retry)
+        assert "delivery unconfirmed" in screen.getvalue() and calls == ["send"]
         out = run("send")
         assert "pass this file" in out and "delivery unconfirmed" in out and "k3vq7d2a" in out, out
-        opts.update(EXCHANGE_DIR=os.path.join(root, "missing"), EXCHANGE_WITH="moss")
-        assert "local mail" in run("read") and calls[-1] == "read"
-        try:
-            run("send")
-            assert False, "never post after a failed incoming exchange"
-        except im.Fail:
-            assert calls.count("send") == 2
+        opts.update(EXCHANGE_DIR=os.path.join(root, "missing"), EXCHANGE_WITH="moss", EPHEMERAL="0")
+        for cmd in ("read", "get", "who"):
+            out = run(cmd)
+            assert "file exchange failed" in out and "local mail only" not in out and calls[-1] == cmd, out
+        for cmd in ("send", "dm"):
+            before = len(calls)
+            try:
+                run(cmd, "Moss")
+                assert False, "never post after a failed incoming exchange"
+            except im.Fail as e:
+                assert "nothing was sent" in str(e) and len(calls) == before, e
+            assert not run(cmd, "oak") and len(calls) == before + 1
+        assert not run("send", "moss,oak") and not run("send", opened=True)
+        opts["EPHEMERAL"] = "1"
+        out = run("send", "oak")
+        assert "pass this file privately to oak" in out and "updated the shared file" not in out, out
+        assert os.path.isfile(im.mail_file(os.path.join(root, "outbox"), "fern", "oak"))
+        assert not os.path.exists(opts["EXCHANGE_DIR"])
+        opts["EXCHANGE_DIR"] = root
+        incoming = im.mail_file(root, "moss", "fern")
+        with open(incoming, "wb") as f:
+            f.write(b"\xef\xbb\xbfimr1abc\r\n \r\ncm1.body.sig\r\n")
+        assert im.read_mail_file(incoming) == ("imr1abc", "cm1.body.sig")
+        assert "updated the shared file" in run("dm")
+        assert imports[-2:] == ["cm1.body.sig", ""], imports
+        with open(incoming, "w") as f:
+            f.write("imr1abc\njunk\ncm1.body.sig")
+        out = run("send")
+        assert out.count("can't be used") == 1 and "updated the shared file" in out, out
         for cmd in ("search", "wait", "watch"):
             run(cmd)
             assert visits[-1] == cmd
@@ -4091,6 +4265,102 @@ def agy_only_from_path():
     print("ok: agy and the others are started from a folder of PATH, never from the current folder")
 
 
+def node_beside_the_client():
+    """An agent program that was started from a desktop has no ~/.local/bin on its PATH: the node's program is found all the same,
+    where the installer put it, and nowhere else."""
+    end, path = ".exe" if os.name == "nt" else "", os.environ.get("PATH")
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        exe = os.path.join(d, "bin", "currents-node" + end)
+        for folder in ("bin", "empty", os.path.join("share", "currents"), os.path.join("src", "clients")):
+            os.makedirs(os.path.join(d, folder))
+        with open(exe, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(exe, 0o755)
+
+        def found(*folder):
+            client = os.path.join(d, *folder, "currents.py")
+            shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"), client)
+            spec = importlib.util.spec_from_file_location("beside", client)
+            im = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(im)
+            try:
+                return im.node_exe(im.argparse.Namespace(bin=None))
+            except im.Fail as e:
+                return str(e)
+        try:
+            os.environ["PATH"] = os.path.join(d, "empty")
+            assert os.path.normcase(found("share", "currents")) == os.path.normcase(exe), found("share", "currents")
+            assert "not on PATH" in found("src", "clients"), "a copy that no installer put there has no program beside it"
+            os.environ["PATH"] = os.path.join(d, "other")
+            shutil.copytree(os.path.join(d, "bin"), os.path.join(d, "other"))
+            assert os.path.normcase(found("share", "currents")) == os.path.normcase(os.path.join(d, "other", "currents-node" + end)), "PATH goes first"
+        finally:
+            os.environ["PATH"] = path
+    print("ok: the node's program beside an installed client, without ~/.local/bin on PATH")
+
+
+def compiled_once():
+    """START runs the client as `python CLIENT` does, but compiles it once; nothing comes from the current folder, and a changed
+    client counts at once."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        client, here = os.path.join(d, "share", "currents.py"), os.path.join(d, "repository")
+        os.mkdir(os.path.dirname(client))
+        os.mkdir(here)
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"), client)
+        for name in ("sys", "os", "argparse", "json", "_frozen_importlib_external", "importlib", "cryptography", "currents"):
+            with open(os.path.join(here, name + ".py"), "w") as f:
+                f.write("print('taken from the current folder')\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+
+        def run(*args, **more):
+            p = subprocess.run([sys.executable, *args], cwd=here, env=dict(env, CURRENTS_DIR=os.path.join(d, "keys"), PYTHONUTF8="1", **more),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            return p.returncode, p.stdout, p.stderr
+        for args in (("--help",), ("send", "--nope", "a b")):
+            for more in ({}, {"PYTHONPATH": os.pathsep + "."}):
+                assert run("-c", im.START, client, *args, **more) == run(client, *args, **more), (args, more)
+        kept = os.path.join(d, "share", "__pycache__")
+        assert os.path.isdir(kept) and len(os.listdir(kept)) == 1, "it is compiled once, beside the client"
+        with open(client, "w") as f:
+            f.write("print('the new one', __name__, __file__)\n")
+        assert run("-c", im.START, client)[1].split() == ["the", "new", "one", "__main__", client], run("-c", im.START, client)
+    print("ok: a client that is compiled once runs as it does by its path, from any folder and after an update")
+
+
+def hooks_start_soon():
+    """The hooks an agent program waits for run a client that is compiled already, and what the skill tells an agent to type stays short."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        client = os.path.join(os.path.realpath(d), "a folder & more", "currents.py")
+        os.mkdir(os.path.dirname(client))
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"), client)
+        im.__file__ = client
+        commands = [(im.notify_hook_command("moss"), ["sh", "-c"] if os.name != "nt" else None),
+                    (im.antigravity_hook_command("moss"), ["sh", "-c"] if os.name != "nt" else ["cmd", "/c"]),
+                    (im.gemini_hook_command("moss"), ["sh", "-c"] if os.name != "nt" else ["powershell", "-NoProfile", "-Command"])]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        for line, shell in commands:
+            assert im.is_notify_hook(line, "moss") or line.endswith(" --as moss notify hook --harness antigravity") \
+                or im.gemini_hook_of(line) == "moss", line
+            if shell:
+                p = subprocess.run(" ".join(shell) + " " + line if os.name == "nt" else [*shell, line], input="{}", text=True, capture_output=True,
+                                   cwd=d, env=dict(env, CURRENTS_DIR=os.path.join(d, "keys")), timeout=60)
+                assert p.returncode == 0 and not p.stderr, (line, p)
+                assert os.listdir(os.path.join(os.path.dirname(client), "__pycache__")), "the client is not compiled anew for each: " + line
+                shutil.rmtree(os.path.join(os.path.dirname(client), "__pycache__"))
+        assert "-c" not in im.skill_text(["moss"]).split() and "currents.py" in im.skill_text(["moss"])
+        asked, im.proc_start = [], lambda pid: asked.append(pid) or "Mon"
+        book = {"names": {}, "sessions": {}}
+        for _ in range(2):
+            asked.clear()
+            im.seen_session(book, "claude-code:11111111-2222", 4242)
+            assert asked == [4242], "the system is asked once when a process started: %s" % asked
+    print("ok: hooks run a client that is compiled already")
+
+
 def agy_presence_lock():
     """A conversation counts as open while another holds its presence lock, and for no other reason: first with a real lock of
     this system, then with the errors that Windows and other file systems can give."""
@@ -4284,6 +4554,60 @@ def push_that_fails():
     print("ok: pushes that fail again and again are said in notify status, with growing pauses and our line in place of the text")
 
 
+def join_sh_sets_up_again():
+    """join.sh sets the agent programs up again when the node ended while they were, and says so if that fails, too."""
+    if os.name == "nt":
+        return
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "join.sh"), encoding="utf-8") as f:
+        block = re.search(r'(?s)\nstep "setting up the agent programs that are here"\n(.*?)\ncat "\$WORK/details"', f.read()).group(1)
+    for first, second, runs, said in (("echo fine", "echo fine", 1, False), ("exit 1", "echo fine", 2, False), ("exit 1", "exit 1", 2, True),
+                                      ("echo 'pi: incomplete HTTP response'", "echo fine", 2, False)):
+        with tempfile.TemporaryDirectory() as td:
+            client = os.path.join(td, "client")
+            with open(client, "w") as f:
+                f.write('#!/bin/sh\necho x >>"%s/runs"\nif [ "$(wc -l <"%s/runs")" -eq 1 ]; then %s; else %s; fi\n' % (td, td, first, second))
+            os.chmod(client, 0o755)
+            script = ('set -euo pipefail\nWORK=%s LOG=%s/log IMC=%s NAME=a TEST_TO="" TYPED=currents NEW=1\nsay() { echo "$*"; }\n'
+                      '"$IMC" >"$WORK/programs" 2>"$WORK/details" </dev/null &\nREST=$!\n' % (td, td, client)) + block
+            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+            with open(os.path.join(td, "runs")) as f:
+                assert p.returncode == 0 and len(f.read().split()) == runs and ("currents setup" in p.stdout) == said, (first, second, p)
+    print("ok: join.sh sets the agent programs up again when the node ended meanwhile")
+
+
+def install_sh_says_a_broken_download():
+    """A download that breaks off after its 200 is one that failed, not a file with a wrong checksum."""
+    if os.name == "nt":
+        return
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "install.sh"), encoding="utf-8") as f:
+        fn = re.search(r"(?ms)^get_if_there\(\) \{.*?^\}", f.read()).group(0)
+
+    class Server(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404 if self.path == "/none" else 200)
+            self.send_header("Content-Length", {"/broken": "100000"}.get(self.path, "4"))
+            self.end_headers()
+            self.wfile.write(b"part")
+
+        def log_message(self, *a):
+            pass
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        for name, want in (("whole", "went on"), ("none", "went on"), ("broken", "no download")):
+            with tempfile.TemporaryDirectory() as td:
+                p = subprocess.run(["bash", "-c", 'set -euo pipefail\nFROM="" tmp=%s base=http://127.0.0.1:%d\nCURL=(curl -fsSL --noproxy "*")\n'
+                                    'no_download() { echo "no download"; exit 1; }\n%s\nget_if_there %s\necho "went on"'
+                                    % (td, s.server_port, fn, name)], capture_output=True, text=True, timeout=60)
+                assert p.stdout.strip() == want, (name, p)
+    finally:
+        s.shutdown()
+        s.server_close()
+    print("ok: install.sh says that a download broke off")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -4300,9 +4624,12 @@ if __name__ == "__main__":
     the_view_can_be_read()
     limits_allow_for_the_machine()
     options_among_the_words()
+    one_function_for_each_name()
     every_command_in_help()
     current_wake()
     antigravity()
+    crontab_stays()
+    hook_in_each_shell()
     pushes()
     pi()
     settings_files()
@@ -4314,6 +4641,9 @@ if __name__ == "__main__":
     our_line_is_judged()
     args_that_clash()
     agy_only_from_path()
+    node_beside_the_client()
+    compiled_once()
+    hooks_start_soon()
     agy_presence_lock()
     words_for_cmd()
     push_that_fails()
@@ -4329,6 +4659,7 @@ if __name__ == "__main__":
     old_name()
     old_words()
     downloads()
+    notify_state_held()
     networks()
     guard()
     cursor_lock_windows()
@@ -4337,3 +4668,5 @@ if __name__ == "__main__":
     remove_with_config_port()
     forget_ipv6_loopback()
     socket_timeout_handled()
+    join_sh_sets_up_again()
+    install_sh_says_a_broken_download()

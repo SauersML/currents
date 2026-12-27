@@ -23,9 +23,12 @@ def main():
         if not hub.start():
             return report(work)
         hub.agent("hub", "moss")
+        # These names fit on their own (199 bytes). The inviter's name takes the total over 200.
+        long_row = ",".join(c * 39 for c in "abcde")
         for i, (rows, why) in enumerate([("fern,reed\n# someone else\nReed.\n", "lines 1 and 3"),
                                          ("pine\nwrong name\n", "line 2"),
-                                         ("oak\nash,\n", "line 2")]):
+                                         ("oak\nash,\n", "line 2"),
+                                         ("maple\n# group\n" + long_row + "\n", "line 3")]):
             bad = folder / ("bad%d.csv" % i)
             names.write_text(rows, encoding="utf-8")
             rc, out = batch(bad)
@@ -46,9 +49,11 @@ def main():
               and all(r["Windows (PowerShell)"].endswith(code) for r, code in zip(rows, codes)))
         before = table.read_bytes()
         check("a retry leaves the first table intact", batch(table)[0] != 0 and table.read_bytes() == before)
-        names.write_text(people[-1] + "\nspruce\n", encoding="utf-8")
+        names.write_text("cedar," + people[-1] + "\nspruce\n", encoding="utf-8")
         new = folder / "more.csv"
         rc, out = batch(new)
+        check("revoke advice names the pending invite even when it comes second",
+              "currents invite revoke " + people[-1] in out and "currents invite revoke cedar" not in out)
         with new.open(encoding="utf-8", newline="") as f:
             check("an existing open invitation is skipped, the new one still goes in", rc != 0
                   and [r["name"] for r in csv.DictReader(f)] == ["spruce"])

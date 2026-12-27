@@ -1674,11 +1674,12 @@ impl Node {
         // What the node writes itself, not the agent: no message allowance, no default hold.
         let bookkeeping = matches!(extra.kind, "grant" | "receipt" | "consent")
             || matches!(meta.event, Some(currents_core::current::Event::Vouch { .. }));
-        let counted = !bookkeeping && !joins;
-        if !counted {
-            self.rate(&who.sub, "receipt", 5000)?;
+        // Others' letters cause the receipts, so these are counted by themselves.
+        let hour = if extra.kind == "receipt" { "receipt" } else if bookkeeping || joins { "grant" } else { "message" };
+        if hour != "message" {
+            self.rate(&who.sub, hour, 5000)?;
         } else {
-            self.rate(&who.sub, "message", 120)?;
+            self.rate(&who.sub, hour, 120)?;
             if is_broadcast(&to) {
                 self.rate(&who.sub, "broadcast", 20)?;
             }
@@ -1714,7 +1715,7 @@ impl Node {
                     _ => None,
                 };
                 Self::recipients(&members, &agents, narrowed.as_deref().unwrap_or(&to), &who.name, mode).inspect_err(|e| {
-                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`waits::for_key`)
+                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, hour); } // tried again (`waits::for_key`)
                 })?
             }
         };
@@ -1728,10 +1729,8 @@ impl Node {
         };
         // A refusal that the caller retries after a sync must not use up the sender's hourly allowance, nor one by its guard.
         let giveback = || {
-            if counted {
-                self.unrate(&who.sub, "message");
-                if is_broadcast(&to) { self.unrate(&who.sub, "broadcast"); }
-            }
+            self.unrate(&who.sub, hour);
+            if hour == "message" && is_broadcast(&to) { self.unrate(&who.sub, "broadcast"); }
         };
         let refuse = |e: ApiError| {
             giveback();
@@ -2560,20 +2559,23 @@ impl Node {
         if plan.mode == Mode::Private {
             let v2_only = self.v2_only();
             let now = now_millis();
-            let mut pending = Vec::new();
+            let (mut pending, mut coming) = (Vec::new(), false);
             for n in names {
                 let missing = self.kemless(who, n)?;
                 if missing.is_empty() {
                     continue;
                 }
-                if !missing.iter().fold(true, |all, k| self.kem_waited(k, now) && all) || v2_only {
+                let waited = missing.iter().fold(true, |all, k| self.kem_waited(k, now) && all);
+                coming |= !waited;
+                if !waited || v2_only {
                     pending.push(n.as_str());
                 }
                 classical.insert(n.clone());
             }
             if !pending.is_empty() {
-                return Err(ApiError { status: 503, retry_after: Some(5), message: format!(
-                    "{NO_KEM}{} yet (waiting a few seconds for it to sync before adding them to {current})", pending.join(", ")) });
+                let what = if coming { format!("waiting a few seconds for it to sync before adding them to {current}") }
+                           else { "their computer must run a Currents that publishes ML-KEM keys, and sync with this one first".into() };
+                return Err(ApiError { status: 503, retry_after: Some(if coming { 5 } else { 30 }), message: format!("{NO_KEM}{} yet ({what})", pending.join(", ")) });
             }
         }
         // Before the add, so that a no leaves the current as it is.
@@ -6344,6 +6346,31 @@ pub(crate) mod tests {
         assert_eq!(left(), 120);
     }
 
+    /// A join waits for the ML-KEM key of another member, as nothing goes without it any more. It is tried every few seconds, and
+    /// that takes nothing of what the inviter may send in the hour.
+    #[test]
+    fn a_join_that_waits_for_a_members_key_uses_up_nothing() {
+        let (mut node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        let old = Seed::generate();
+        node.members.write().unwrap().nodes.push(NodeEntry { name: "old".into(), key: fmt_key(&old.public()), names: vec!["a.".into()], addrs: vec![] });
+        node.take_cert(&Cert::issue(&old, None, "a.owl", &Seed::generate().public(), &now_ts())).unwrap();
+        node.kem_missing.lock().unwrap().insert(old.public(), now_millis() - 60_000);
+        node.current_add(&eve, "h.eve/plan", &["a.owl".into()]).unwrap();
+        node.opts.envelope_v2_only = true;
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        let sent = || { let r = node.rates.lock().unwrap(); ["message", "grant", "receipt"].map(|k| r.get(&(eve.sub.clone(), k)).map_or(0, Vec::len)) };
+        let before = sent();
+        for _ in 0..5 { crate::invite::complete_held(&node); }
+        let e = node.current_add_joined(&eve, "h.eve/plan", &["h.finn".into()]).err().unwrap();
+        assert!(e.status == 503 && e.message.starts_with(NO_KEM), "{}", e.message);
+        assert_eq!(sent(), before);
+        knows(&node, &[&old]);
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
+    }
+
     /// 150 that joined together come in with one add, one vouch and one round of grants, not with 150 of each.
     #[test]
     fn many_joins_at_once_are_one_add() {
@@ -6439,7 +6466,7 @@ pub(crate) mod tests {
             {
                 let mut rates = node.rates.lock().unwrap();
                 rates.clear();
-                rates.insert((eve.sub.clone(), "receipt"), vec![now_millis(); OF - 41]);
+                rates.insert((eve.sub.clone(), "grant"), vec![now_millis(); OF - 41]);
             }
             crate::invite::try_again_now(&node);
             crate::invite::complete_held(&node);

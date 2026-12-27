@@ -1441,7 +1441,7 @@ fn not_added(node: &Node, current: &str, join: &Join, e: ApiError) {
         return;
     }
     let inside = node.current_state(current).ok().flatten().is_some_and(|s| join.names.iter().all(|n| s.is_member(n)));
-    let but = if inside { format!("and is in {current}, but can't read all of its earlier letters") } else { format!("but isn't in {current}") };
+    let but = if inside { format!("and is in {current}, but may not be able to read all of it") } else { format!("but isn't in {current}") };
     if e.status >= 500 || e.status == 409 || e.status == 429 {
         let mut all = node.join_retry.lock().unwrap();
         let (next, wait) = all.entry(nonce.clone()).or_insert((Instant::now(), Duration::from_secs(5)));

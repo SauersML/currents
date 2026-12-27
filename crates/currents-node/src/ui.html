@@ -126,6 +126,9 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .text li.task.done { color: var(--soft); }
 .text pre code { padding: 0; background: none; white-space: pre; font-size: 14px; line-height: 1.5; }
 .text a { cursor: pointer; text-decoration-line: underline; color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.text .part, .src .part, .event .part { display: block; }
+.text p > .part:not([dir]) { unicode-bidi: plaintext; }
+.text .over { color: var(--faint); font: 14px var(--sans); }
 .text .mine { background: var(--sea-wash); color: var(--sea); border-radius: 4px; padding: 0 4px; font-weight: 600; }
 .msg.event { display: block; color: var(--faint); font: italic 14px/1.5 var(--serif); padding: 3px 32px 3px 76px; }
 .msg.event > .day { margin-left: -44px; }
@@ -192,11 +195,11 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .reader .full { display: block; max-width: 100%; margin: 0 auto; max-height: 78vh; }
 .reader .page { padding: 18px 26px 26px; }
 .text.page, .text.page p, .text.page blockquote { white-space: normal; }
-.text.page * { unicode-bidi: plaintext; }
+.text.page *:not([dir]) { unicode-bidi: plaintext; }
 .text.page pre { white-space: pre; font: 14px/1.5 var(--mono); }
 .reader .src { margin: 0; padding: 14px 0; font: 13px/1.55 var(--mono); overflow: auto; max-height: 78vh; counter-reset: ln; }
-.reader .src span { display: block; padding: 0 22px 0 0; white-space: pre; }
-.reader .src span::before { counter-increment: ln; content: counter(ln); display: inline-block; width: 52px; padding-right: 16px;
+.reader .src > span { display: block; padding: 0 22px 0 0; white-space: pre; }
+.reader .src > span::before { counter-increment: ln; content: counter(ln); display: inline-block; width: 52px; padding-right: 16px;
   text-align: right; color: var(--faint); user-select: none; }
 .reader .grid { width: 100%; }
 .reader .hbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 22px;
@@ -236,7 +239,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .reader .rh .nav { gap: 12px; width: 100%; }
   .reader .rh .meta { flex-basis: 100%; }
   .reader .body { padding: 14px 16px 20px; }
-  .reader .src span::before { width: 36px; padding-right: 10px; }
+  .reader .src > span::before { width: 36px; padding-right: 10px; }
   .app { grid-template-columns: minmax(0, 1fr); }
   .main { display: none; }
   .app.open .side { display: none; }
@@ -251,7 +254,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .who-pick { flex-basis: 104px; padding: 7px 2px; }
   .side-top .btn { padding: 7px 10px; }
 }
-@media (max-width: 350px) { .side-top { padding-left: 12px; padding-right: 12px; } }
+@media (max-width: 350px) { .side-top { padding-left: 12px; padding-right: 12px; flex-wrap: wrap; } .find { flex-basis: 100%; } .who-pick { flex-grow: 1; } }
 @media (max-width: 700px) {
 }
 </style>
@@ -494,33 +497,116 @@ function link(text, url) {
   return a;
 }
 const cut = (s, marks) => { let n = s.length; while (n && marks.includes(s[n - 1])) n--; return s.slice(0, n); };
-function inline(box, text) {
+/* ---------- limits: how much one letter or file can make the browser lay out ---------- */
+// A browser takes ever longer for each column of a table, each mark in a line and each turn of direction in a block, and
+// stands still meanwhile. So whatever shows a letter or a file does it inside laidOut, which counts; what is over a limit
+// stands there as plain text, and nothing is left out. A list goes on in another one after so many steps.
+const COLUMNS = 100, CELLS = 100000, MARKS = 3000, STEPS = 300, LONG = 4000, LONG_CELL = 2000, READABLE = 500000;
+let marks = 0, cells = 0, over = false;
+function laidOut(box, work) {
+  marks = cells = 0; over = false; work(box);
+  if (over) box.prepend(el('p', 'info over', 'So many links, marks or cells that some of it stands here as plain text. Nothing is left out.'));
+  return box;
+}
+const narrow = (row, most, sep) => { if (row.length > COLUMNS) over = true; return row.length > most ? [...row.slice(0, most - 1), row.slice(most - 1).join(sep)] : row; };
+// The part of a file that is shown, up to the end of a line if there is one, and what is said about the rest.
+function readable(text) {
+  if (text.length <= READABLE) return [text, null];
+  let n = text.lastIndexOf('\n', READABLE - 1) + 1;
+  if (n < READABLE / 2) n = READABLE - (/[\ud800-\udbff]/.test(text[READABLE - 1]) ? 1 : 0);
+  return [text.slice(0, n), onlyFirst(n, text.length - n, 'character')];
+}
+function linesFrom(text, i) {
+  let n = 0;
+  while (i < text.length) { let end = text.indexOf('\n', i); if (end < 0) end = text.length; if (end > i) n++; i = end + 1; }
+  return n;
+}
+function allLines(text) {
+  let n = 1;
+  for (let i = 0; i < text.length - 1; i++) { const c = text.charCodeAt(i); if (c === 10 || c === 13 && text.charCodeAt(i + 1) !== 10) n++; }
+  return n;
+}
+// Long text with Hebrew or Arabic in it is laid out in parts: at the end of a line, else of a sentence, else of a word.
+const TURNS = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u, LETTER = /\p{L}/u;
+const turning = (s, most = LONG) => s.length > most && TURNS.test(s);
+const FLOWS = new Set('p div section h3 h4 ul ol li blockquote pre table thead tbody tfoot tr th td caption dl dt dd hr'.split(' '));
+function cutAt(s, most) {
+  const some = s.slice(0, most), line = some.lastIndexOf('\n') + 1;
+  if (line) return line;
+  let n = 0;
+  for (const m of some.matchAll(/[.!?\u061f\u06d4]\s+/g)) n = m.index + m[0].length;
+  if (n < most / 2) n = Math.max(n, some.search(/\s\S*$/) + 1);
+  if (n) return n;
+  n = most; while (n > 1 && n > most - 50 && /[\p{M}\u200d\udc00-\udfff]/u.test(s[n])) n--;
+  return n;
+}
+// `lines`: each line has a direction of its own, which goes on where the line is cut.
+function inParts(box, lines) {
+  let run = [];
+  const most = box.closest('td, th') ? LONG_CELL : LONG;  // a table measures its cells several times
+  const settle = next => {
+    if (turning(run.map(n => n.textContent).join(''), most)) {
+      let part, room = 0, way = '', mid = false;
+      const start = () => { part = el('span', 'part'); if (lines && mid && way) part.dir = way; box.insertBefore(part, next); room = most; };
+      start();
+      for (const n of run) {
+        if (n.nodeType !== 3) {
+          const size = n.textContent.length;
+          if (size > room && room < most) { mid = true; start(); }
+          part.append(n); room -= size; if (!way) { const c = n.textContent.match(LETTER); if (c) way = TURNS.test(c[0]) ? 'rtl' : 'ltr'; }
+          continue;
+        }
+        let s = n.data; n.remove();
+        while (s) {
+          const held = lines && mid && part.dir ? s.indexOf('\n') + 1 : 0;  // the rest of a cut line, then a part of its own
+          if (room < 1) { mid = !/\n$/.test(part.textContent); if (!mid) way = ''; start(); }
+          const k = held && held <= room ? held : s.length <= room ? s.length : room < most && !/\s/.test(s.slice(0, room)) ? 0 : cutAt(s, room);
+          const some = s.slice(0, k), last = some.slice(some.lastIndexOf('\n') + 1); s = s.slice(k);
+          part.append(some); room -= k;
+          if (last !== some) way = '';
+          if (!way) { const c = last.match(LETTER); if (c) way = TURNS.test(c[0]) ? 'rtl' : 'ltr'; }
+          if (s || k === held && held) { mid = k ? !!last : !/\n$/.test(part.textContent); start(); }
+        }
+      }
+      if (!part.firstChild) part.remove();
+    }
+    run = [];
+  };
+  for (const n of [...box.childNodes]) if (n.nodeType === 1 && FLOWS.has(n.localName)) settle(n); else run.push(n);
+  settle(null);
+  return box;
+}
+function inline(box, text) { marked(box, text); return inParts(box, box.localName === 'p'); }
+function marked(box, text) {
   const re = new RegExp(INLINE.source, 'g');
   let i = 0, m;
   while ((m = re.exec(text))) {
+    if (marks >= MARKS) { over = true; break; }
+    if (turning(m[0])) continue;  // so long that it is laid out in parts, as plain text
     let at = m.index, node;
     if (m[3] != null && /^\w+$/.test(m[3])) continue;  // a name: __init__
     if (m[1] != null) node = el('code', null, m[1]);
-    else if (m[2] != null || m[3] != null) { node = el('strong'); inline(node, m[2] != null ? m[2] : m[3]); }
-    else if (m[5] != null) { at += m[4].length; node = el('em'); inline(node, m[5]); }
+    else if (m[2] != null || m[3] != null) { node = el('strong'); marked(node, m[2] != null ? m[2] : m[3]); }
+    else if (m[5] != null) { at += m[4].length; node = el('em'); marked(node, m[5]); }
     else if (m[6] != null) node = link(m[6], m[7]);
     else if (m[0][0] === '@') {
       const nm = cut(m[0].slice(1), '.-:/');
       if (!isYou(nm) || (at > 0 && /[\w.]/.test(text[at - 1]))) continue;
-      box.append(text.slice(i, at), el('span', 'mine', '@' + nm));
+      marks++; box.append(text.slice(i, at), el('span', 'mine', '@' + nm));
       i = at + 1 + nm.length; re.lastIndex = i; continue;
     } else {
       let url = cut(m[0], '.,;:!?\'"]}>*');
       if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1);
-      box.append(text.slice(i, at), link(url, url));
+      marks++; box.append(text.slice(i, at), link(url, url));
       i = at + url.length; re.lastIndex = i; continue;
     }
-    box.append(text.slice(i, at), node);
+    marks++; box.append(text.slice(i, at), node);
     i = m.index + m[0].length;
   }
   if (i < text.length) box.append(text.slice(i));
 }
-function renderText(box, text) {
+const renderText = (box, text) => laidOut(box, () => fromMarkdown(box, text));
+function fromMarkdown(box, text) {
   const lines = shown(text).replace(/\r\n?/g, '\n').split('\n');
   let para = [], list = null, steps = [];
   const row = s => { s = s.trim(); return s.length > 1 && s[0] === '|' && s.endsWith('|'); };
@@ -531,20 +617,21 @@ function renderText(box, text) {
       flush();
       const code = [];
       while (++k < lines.length && !/^\s*```/.test(lines[k])) code.push(lines[k]);
-      const pre = el('pre'); pre.append(el('code', null, code.join('\n'))); box.append(pre); continue;
+      const pre = el('pre'); pre.append(inParts(el('code', null, code.join('\n')))); box.append(pre); continue;
     }
     let m;
     if (!ln.trim()) { flush(); continue; }
     // a table: a | row, then a |---| rule
-    if (row(ln) && k + 1 < lines.length && /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(lines[k + 1].trim())) {
+    if (cells < CELLS && row(ln) && k + 1 < lines.length && /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(lines[k + 1].trim())) {
       flush();
-      const cells = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
-      const t = el('table'), hr = el('tr');
-      for (const c of cells(ln)) { const th = block('th'); inline(th, c); hr.append(th); }
+      const parts = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+      const t = el('table'), hr = el('tr'), top = narrow(parts(ln), COLUMNS, ' | ');
+      for (const c of top) { const th = block('th'); inline(th, c); hr.append(th); }
       const thead = el('thead'); thead.append(hr); const tb = el('tbody'); t.append(thead, tb);
       k++;
       while (k + 1 < lines.length && row(lines[k + 1])) {
-        k++; const tr = el('tr'); for (const c of cells(lines[k])) { const td = block('td'); inline(td, c); tr.append(td); } tb.append(tr);
+        if (cells >= CELLS) { over = true; break; }
+        k++; const tr = el('tr'); for (const c of narrow(parts(lines[k]), top.length, ' | ')) { const td = block('td'); inline(td, c); tr.append(td); cells++; } tb.append(tr);
       }
       const wide = el('div', 'wide'); wide.append(t); box.append(wide); continue;
     }
@@ -553,7 +640,7 @@ function renderText(box, text) {
     if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/))) {
       const kind = /\d/.test(m[1]) ? 'ol' : 'ul';
       if (para.length) flush();
-      if (!list || list.tagName.toLowerCase() !== kind) { list = block(kind); box.append(list); }
+      if (!list || list.tagName.toLowerCase() !== kind || list.childElementCount >= STEPS) { list = block(kind); box.append(list); }
       const task = m[2].match(/^\[([ xX])\]\s+(.*)$/), li = el('li');
       if (kind === 'ol') li.value = parseInt(m[1], 10);  // its own number, also after a gap or some code
       const deep = ln.replace(/\t/g, '    ').search(/\S/);
@@ -944,7 +1031,7 @@ function displayOrder(arr) {
 function msgNode(m, newDay, first) {
   const d = when(m.ts), row = el('div', 'msg' + (first ? ' first' : ''));
   if (newDay) row.append(el('div', 'day', d ? dayLabel(d) : ''));
-  if (m.kind === 'event') { row.classList.add('event'); row.append(shown(dn(m.from) + ' ' + (m.text || ''))); return row; }
+  if (m.kind === 'event') { row.classList.add('event'); row.append(shown(dn(m.from) + ' ' + (m.text || ''))); return inParts(row); }
   if (m.reply_to) row.classList.add('reply');
   if (first) row.append(avatar(m.from));
   const top = first ? el('div') : row;
@@ -1081,7 +1168,7 @@ function openViewer(f, stem) {
       dl.href = mk(data, 'application/octet-stream'); dl.download = savedName(g.stem || 'file', g.name || 'file'); dl.hidden = false;
       const text = () => td.decode(data);
       if (kind === 'image') { const img = el('img', 'full'); img.alt = g.name || ''; img.onerror = () => m.body.replaceChildren(el('p', 'info', 'This is not a picture that can be shown here. Download it to open it.')); img.src = mk(data, g.type); m.body.replaceChildren(img); }
-      else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'); renderText(t, text()); m.body.append(t); }
+      else if (kind === 'markdown') { m.body.replaceChildren(); const t = el('div', 'text'), [some, rest] = readable(text()); renderText(t, some); if (rest) t.prepend(rest); m.body.append(t); }
       else if (kind === 'table') { m.body.replaceChildren(csvTable(text(), /\.tsv$/i.test(g.name || '') ? '\t' : ',')); }
       else if (kind === 'html') {
         const bar = el('div', 'hbar'), other = el('button'), words = el('span'); other.type = 'button';
@@ -1109,53 +1196,70 @@ for (const t of ['p', 'div', 'section', 'ul', 'ol', 'li', 'blockquote', 'pre', '
 for (const t of ['article', 'main', 'header', 'footer', 'aside', 'nav', 'figure', 'figcaption', 'address', 'details', 'summary', 'center', 'form', 'fieldset']) HTML_AS[t] = 'div';
 const HTML_NOT = new Set(['script', 'style', 'template', 'noscript', 'title', 'iframe', 'object', 'svg', 'math', 'video', 'audio', 'canvas', 'select', 'textarea']);
 function htmlView(text) {
-  const out = el('div', 'text page');
-  const walk = (from, to) => {
+  const out = el('div', 'text page'), [some, rest] = readable(text);
+  const put = (to, s) => { if (to.lastChild && to.lastChild.nodeType === 3) to.lastChild.appendData(s); else to.append(s); };
+  const walk = (from, to, pre) => {
     for (const n of from.childNodes) {
-      if (n.nodeType === 3) { to.append(shown(n.data)); continue; }
+      if (n.nodeType === 3) { put(to, pre ? shown(n.data) : shown(n.data).replace(/\s+/g, ' ')); continue; }
       const tag = n.nodeType === 1 ? n.localName : '';
       if (!tag || HTML_NOT.has(tag)) continue;
-      if (tag === 'img') { const alt = oneLine(n.getAttribute('alt')); if (alt) to.append(shown('[' + alt + ']')); continue; }
+      if (tag === 'img') { const alt = oneLine(n.getAttribute('alt')); if (alt) put(to, shown('[' + alt + ']')); continue; }
       if (!Object.hasOwn(HTML_AS, tag)) {
-        walk(n, to);
+        walk(n, to, pre);
         // Where a link goes stands behind its words, as text: whoever wants to go there copies it.
         const href = tag === 'a' ? oneLine(n.getAttribute('href')) : '';
-        if (/^https?:\/\//i.test(href) && oneLine(n.textContent) !== href) to.append(shown(' (' + href + ')'));
+        if (/^https?:\/\//i.test(href) && oneLine(n.textContent) !== href) put(to, shown(' (' + href + ')'));
         continue;
       }
-      const e = el(HTML_AS[tag]); walk(n, e);
+      const as = HTML_AS[tag], flows = FLOWS.has(as), cell = as === 'td' || as === 'th';
+      if (cell && to.lastElementChild && (to.childElementCount >= COLUMNS || cells >= CELLS)) { over = true; put(to.lastElementChild, ' | '); walk(n, to.lastElementChild, pre); continue; }
+      if (cell) cells++;
+      if (!flows && as !== 'br') {
+        if (marks >= MARKS) { over = true; walk(n, to, pre); continue; }
+        marks++;
+      }
+      const e = el(as); walk(n, e, pre || as === 'pre');
       if (tag === 'table') { const wide = el('div', 'wide'); wide.append(e); to.append(wide); } else to.append(e);
     }
   };
-  walk(new DOMParser().parseFromString(text, 'text/html').body, out);
+  laidOut(out, () => { walk(new DOMParser().parseFromString(some, 'text/html').body, out);
+    // Only now, as nothing is added any more: a cell takes the cells after it, and a bold word the address of a link in it.
+    for (const e of out.querySelectorAll('*')) if (!FLOWS.has(e.localName) && turning(e.textContent)) e.replaceWith(...e.childNodes);
+    out.normalize();
+    for (const e of [out, ...out.querySelectorAll('*')]) if (e === out || FLOWS.has(e.localName)) inParts(e, true);
+  });
+  if (rest) out.prepend(rest);
   return out.textContent.trim() ? out : el('p', 'info page', 'There is no text in this page. Download it to see it as it was sent.');
 }
 // Text with line numbers (drawn by CSS, so a copy takes only the text).
 function sourceView(text) {
-  const pre = el('pre', 'src'), lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const [some, rest] = readable(text), pre = el('pre', 'src'), lines = some.replace(/\r\n?/g, '\n').split('\n');
   if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-  for (const ln of lines.slice(0, 20000)) pre.append(el('span', null, ln));
-  if (lines.length <= 20000) return pre;
-  const all = el('div'); all.append(onlyFirst(20000, lines.length - 20000, 'line'), pre); return all;
+  for (const ln of lines.slice(0, 20000)) pre.append(inParts(el('span', null, ln)));
+  if (lines.length <= 20000 && !rest) return pre;
+  const all = el('div'); all.append(lines.length > 20000 ? onlyFirst(20000, allLines(text) - 20000, 'line') : rest, pre); return all;
 }
 const onlyFirst = (n, rest, what) => el('p', 'info cut', 'The first ' + n + ' ' + what + 's. ' + rest + (rest === 1 ? ' more ' + what + ' is' : ' more ' + what + 's are') + ' in the file: download it to see it all.');
 function csvTable(text, sep) {
-  const rows = [], t = el('table', 'grid'), tb = el('tbody');
+  const [some, more] = readable(text), rows = [], t = el('table', 'grid'), tb = el('tbody');
   let row = [], cell = '', q = false;
-  let i = 0;
-  for (; i < text.length && rows.length < 5000; i++) {
-    const c = text[i];
-    if (q) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') q = false; else cell += c; }
+  let i = 0, n = 0;
+  for (; i < some.length && rows.length < 5000 && n < CELLS; i++) {
+    const c = some[i];
+    if (q) { if (c === '"' && some[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') q = false; else cell += c; }
     else if (c === '"' && !cell) q = true;  // inside a cell it is only a sign: 5" wide
     else if (c === sep) { row.push(cell); cell = ''; }
-    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && some[i + 1] === '\n') i++; row.push(cell); rows.push(row); n += Math.min(row.length, COLUMNS); row = []; cell = ''; }
     else cell += c;
   }
   if (cell || row.length) { row.push(cell); rows.push(row); }
-  rows.forEach((r, k) => { const tr = el('tr'); for (const c of r) tr.append(el(k ? 'td' : 'th', null, c)); (k ? tb : t).append(tr); });
-  const wrap = el('div', 'text'), rest = text.slice(i).split('\n').filter(Boolean).length;
-  if (rest) wrap.append(onlyFirst(5000, rest, 'row'));
-  t.append(tb); wrap.append(t); return wrap;
+  const wrap = laidOut(el('div', 'text'), box => {
+    rows.forEach((r, k) => { const tr = el('tr'); for (const c of narrow(r, COLUMNS, sep)) tr.append(inParts(el(k ? 'td' : 'th', null, c))); (k ? tb : t).append(tr); });
+    t.append(tb); box.append(t);
+  });
+  const rest = i < some.length ? linesFrom(text, i) : 0;
+  if (rest) wrap.prepend(onlyFirst(rows.length, rest, 'row')); else if (more) wrap.prepend(more);
+  return wrap;
 }
 // Every file in the open thread, newest last.
 function openGallery() {

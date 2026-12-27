@@ -1230,6 +1230,11 @@ mod tests {
             let case = || format!("round {round}, until {until:?}, {all:#?}\nin v0.5.9 {before:#?}\nnow {now:#?}");
             assert!(now.members.keys().all(|m| before.members.contains_key(m)), "somebody is in who is out in v0.5.9: {}", case());
             assert_eq!((now.created, now.kind), (before.created, before.kind), "{}", case());
+            // Also if some adds count only from a member (`inside`).
+            let today = as_in_059::fold_until("dana/plan", &mut events(false), None);
+            let inside = |id: &str| all.iter().any(|e| e.0 == id && e.2 != "dana" && id.as_bytes()[4] % 2 == 0);
+            let guests = fold_with("dana/plan", &mut events(true), None, &|id| all.iter().any(|e| e.0 == id && e.4.is_none()), &inside);
+            assert!(guests.members.keys().all(|m| today.members.contains_key(m)), "somebody is in now who is out in v0.5.9: {}", case());
             waited += usize::from({ let (mut a, mut b) = (events(false), events(false)); in_order(&mut a); b.sort_by(|x, y| (x.ts, x.event.rank(), x.id).cmp(&(y.ts, y.event.rank(), y.id)));
                                     !a.iter().map(|e| e.id).eq(b.iter().map(|e| e.id)) });
             same += usize::from(now == before);

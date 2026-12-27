@@ -124,11 +124,14 @@ else
             TAG=$RELEASE is_said="which release is the newest can't be seen from here, and this script brings $TAG"
             say "Which release is the newest can't be seen from here ($latest doesn't answer), so this installs $TAG, which this script came with" ;;
         esac
-        [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the newest release is said to be $TAG, which is not a finished one. Nothing was changed. If you want it, run this again and give its version with --tag"
+        # A trial's own script brings that trial; as the newest release only a finished one counts.
+        [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$TAG" = "$RELEASE" && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.]+$ && "$is_said" != the* ]] || die "the newest release is said to be $TAG, which is not a finished one. Nothing was changed. If you want it, run this again and give its version with --tag"
         # Somebody who can choose what is shown as the newest release could pass off an old one, with its right signature.
         have=$("$BIN_DIR/currents-node" --version 2>/dev/null || "$BIN_DIR/islandmail-node" --version 2>/dev/null || true)
         have=${have##* }
-        if awk -v a="$have" -v b="${TAG#v}" 'BEGIN { split(a, x, "."); split(b, y, "."); for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0); exit 1 }'; then
+        if awk -v a="$have" -v b="${TAG#v}" 'BEGIN { split(a, x, "."); split(b, y, "."); for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
+                # A trial is older than the finished one of its number; which of two trials is newer, nobody can tell from here.
+                exit !(b ~ /-/ && a != b) }'; then
             die "v$have is here, and $is_said. Nothing was changed. If you want the older one, run this again with --tag $TAG"
         fi
     fi

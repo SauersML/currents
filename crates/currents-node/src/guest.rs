@@ -52,7 +52,7 @@ const ENDED: &str = "ended";
 /// The mark of a name in an event that was written for an earlier holder of it than the guest that has it as the event comes.
 const EARLIER: &str = "earlier";
 
-/// The mark of an event by a guest that came here since its adds count only where it is a member (`current::fold_by`).
+/// The mark of an event by a guest that came here since its adds count only where it is a member (`current::fold_with`).
 const FROM_MEMBER: &str = "from_member";
 
 /// What this node keeps in memory about its guests.
@@ -587,18 +587,18 @@ impl Node {
         let mut events: Vec<current::Folded> = metas.iter().zip(&after)
             .filter_map(|((id, ts, from, m), after)| m.event.as_ref()
                 .map(|event| current::Folded { id, ts, from, event, known: known.get(id), after })).collect();
+        let older: HashSet<&str> = metas.iter().filter(|(.., m)| m.known_adds().is_none()).map(|(id, ..)| id.as_str()).collect();
+        let found = |id: &str| older.contains(id);
         // Anybody of ours may add to an open current. A guest does so only where it is a member, so by itself it gets into none.
         // Its adds from before there was this rule count as they did.
         let asked = self.store.event_marks(id, &[FROM_MEMBER])?;
         let inside = |e: &str| guests.contains_key(e) && asked.contains_key(&(e.to_string(), String::new()));
-        let older: HashSet<&str> = metas.iter().filter(|(.., m)| m.known_adds().is_none()).map(|(id, ..)| id.as_str()).collect();
-        let found = |id: &str| older.contains(id);
-        let mut state = current::fold_by(id, &mut events, None, &found, &inside);
+        let mut state = current::fold_with(id, &mut events, None, &found, &inside);
         for name in &later { state.members.remove(name); }
         // Between two events it is the same.
         let mut folded: HashMap<usize, Arc<current::State>> = HashMap::new();
         let then = then.iter().map(|t| folded.entry(events.iter().filter(|e| e.ts <= *t).count()).or_insert_with(|| {
-            let mut s = current::fold_by(id, &mut events, Some(*t), &found, &inside);
+            let mut s = current::fold_with(id, &mut events, Some(*t), &found, &inside);
             for name in &later { s.members.remove(name); }
             Arc::new(s)
         }).clone()).collect();

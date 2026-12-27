@@ -466,17 +466,14 @@ pub fn fold_adds(id: &str, events: &mut [Folded<'_>]) -> (State, FoldAdds) {
 
 /// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
 pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> State {
-    fold_with(id, events, until, &|_| false)
+    fold_with(id, events, until, &|_| false, &|_| false)
 }
 
-/// The same, where the removals with an id for which `found` is true do not say themselves what was known: this node found it out.
-/// Such a list lets nothing count that the next removal with a list of its own leaves out, as v0.5.9 asks that one alone.
-pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool) -> State {
-    fold_by(id, events, until, found, &|_| false)
-}
-
-/// The same, where also the add with an id for which `inside` is true counts only if its writer is a member then, in an open current too.
-pub fn fold_by(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> State {
+/// The same with two questions about an event, by its id.
+/// - `found`: a removal that does not say itself what was known, this node found it out. Such a list lets nothing count that the
+///   next removal with a list of its own leaves out, as v0.5.9 asks that one alone.
+/// - `inside`: an add that counts only if its writer is a member then, in an open current too.
+pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> State {
     fold_noting(id, events, until, found, inside).0
 }
 
@@ -1013,7 +1010,7 @@ mod tests {
             let there = |by: Option<&'static str>| {
                 let back = by.map(|by| e("b", "2026-12-26T10:03:00.000Z", by, &bob, None));
                 let mut all: Vec<Folded> = steps.iter().copied().chain(back).collect();
-                fold_by("alice/tea", &mut all, None, &|_| false, &|id| id == "a" || (id == "b" && by == Some("bob"))).members.into_keys().collect::<Vec<_>>().join(" ")
+                fold_with("alice/tea", &mut all, None, &|_| false, &|id| id == "a" || (id == "b" && by == Some("bob"))).members.into_keys().collect::<Vec<_>>().join(" ")
             };
             assert_eq!(there(None), "alice", "private {private}");
             assert_eq!(there(Some("bob")), "alice", "private {private}: it adds itself");
@@ -1229,7 +1226,7 @@ mod tests {
                 Folded { id, ts, from, event, known: said.as_ref().or(found.as_ref().filter(|_| found_too)), after }).collect::<Vec<_>>();
             let until = (dice(3) == 0).then(|| format!("2026-12-26T10:00:{:02}.000Z", dice(8)));
             let until = until.as_deref();
-            let (before, now) = (as_in_059::fold_until("dana/plan", &mut events(false), until), fold_with("dana/plan", &mut events(true), until, &|id| all.iter().any(|e| e.0 == id && e.4.is_none())));
+            let (before, now) = (as_in_059::fold_until("dana/plan", &mut events(false), until), fold_with("dana/plan", &mut events(true), until, &|id| all.iter().any(|e| e.0 == id && e.4.is_none()), &|_| false));
             let case = || format!("round {round}, until {until:?}, {all:#?}\nin v0.5.9 {before:#?}\nnow {now:#?}");
             assert!(now.members.keys().all(|m| before.members.contains_key(m)), "somebody is in who is out in v0.5.9: {}", case());
             assert_eq!((now.created, now.kind), (before.created, before.kind), "{}", case());

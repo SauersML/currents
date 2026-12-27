@@ -414,6 +414,7 @@ impl Node {
         let (now, mut waits, mut unmeant) = (now_ts(), false, Unmeant::new());
         // What a member has by now, of what the writer was told that it doesn't go there.
         let mut has: Vec<(String, String, i64)> = Vec::new();
+        let (mut tell, lately) = (vec![Vec::new(); own.len()], ts_from_millis(currents_core::now_millis() - LATELY_MS));
         for name in &names {
             let Some((agent, by_vouch)) = Self::the_one(name, &known, &vouched) else {
                 waits |= !known.iter().chain(&vouched).any(|a| same(&a.name, name));
@@ -426,7 +427,7 @@ impl Node {
                 !self.trusts_in_full(node) && (same(by, name) || agent.homes.iter().any(|h| fmt_key(h) == *node)));
             let meant = if its_own { Err(Why::Itself) } else { self.meant(add, agent, &known) };
             let key = fmt_key(&agent.key);
-            for (who, posts) in &own {
+            for (i, (who, posts)) in own.iter().enumerate() {
                 let (mut items, mut not) = (Vec::new(), HashSet::new());
                 if self.unmeant_in(current, &who.name).contains_key(name) {
                     for (env, ..) in posts.iter().filter(|(_, _, keys)| keys.iter().any(|k| self.store.reads_as(k, &key))) {
@@ -440,7 +441,13 @@ impl Node {
                     else if let Some(ck) = self.store.content_key(env)? { items.push(GrantItem { env: env.clone(), ck: currents_core::b64u(&ck) }); }
                 }
                 if !not.is_empty() {
-                    unmeant.entry((current.to_string(), norm(&who.name))).or_default().insert(name.clone(), (meant.err().unwrap_or(Why::Early), not));
+                    let why = meant.err().unwrap_or(Why::Early);
+                    // By a notice only once every peer that answers was heard: a certificate may be on its way, and then it goes after all.
+                    if add.from > lately {
+                        if self.heard(&mut self.looked.lock().unwrap(), &key) { tell[i].push((name.as_str(), format!("{} {key}", add.env), why)); }
+                        else { waits = true }
+                    }
+                    unmeant.entry((current.to_string(), norm(&who.name))).or_default().insert(name.clone(), (why, not));
                 }
                 if items.is_empty() { continue }
                 match self.give_in_open(current, who, (agent, by_vouch), add, &items) {
@@ -454,6 +461,7 @@ impl Node {
                 }
             }
         }
+        for ((who, _), late) in own.iter().zip(&tell) { self.tell_late(current, who, late, true)?; }
         // This look may have begun later than one before it, whose words stay as long as the member does.
         let mut all = self.unmeant.lock().unwrap();
         for ((c, _), of) in all.iter_mut() { if c == current { of.retain(|name, _| state.members.contains_key(name)); } }
@@ -1241,6 +1249,32 @@ mod tests {
         mac.take_revocation(&currents_core::cert::Revocation::sign(&other, None, "dana.lab", &key.public(), &now_ts())).unwrap();
         look_open(&mac);
         assert!(grants(&mac, &crossed) > 0 && !said());
+    }
+
+    /// bob hears by a notice of what doesn't go to dana.lab in an open current: once every peer was heard, and once, also after a
+    /// restart. What goes is not in it.
+    #[test]
+    fn who_wrote_before_the_add_came_is_told_once_in_an_open_current() {
+        for early in [true, false] {
+            let (mac, pod, bob, dana, _) = town();
+            let id = open_post(&mac, &bob, "written while cut off");
+            let ts = ts_from_millis(currents_core::now_millis() - 20 * 60_000);
+            if early { mac.store.conn().execute("UPDATE messages SET ts = ? WHERE env_id = ?", [&ts, &id]).unwrap(); }
+            added_with_date(&mac, &pod, &dana, if early { 30 } else { 1 });
+            let told = || count(&mac, "thread = 'left out' AND recipient = 'h.bob' AND text LIKE '%h.bob/town%dana.lab lacks it%'");
+            look_open(&mac);
+            assert_eq!(told(), 0, "nobody was heard yet");
+            let peers: Vec<PublicKey> = mac.members.read().unwrap().node_keys().into_iter().collect();
+            for p in &peers { mac.note_heard(p, Instant::now()); }
+            look_open(&mac);
+            assert_eq!((told(), grants(&mac, &id) > 0), (i64::from(early), !early));
+            *mac.looked.lock().unwrap() = Looked::default();
+            mac.unmeant.lock().unwrap().clear();
+            look_open(&mac);
+            for p in &peers { mac.note_heard(p, Instant::now()); }
+            look_open(&mac);
+            assert_eq!(count(&mac, "thread = 'left out'"), i64::from(early));
+        }
     }
 
     /// The mac never knew the dana.lab that was added, and by now another key has the name: it gets nothing, and bob is told.

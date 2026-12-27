@@ -2591,6 +2591,11 @@ def sealed_note(r):
         print("note: %s" % not_let_in(r["message"]["from"], w["to"], w["as"]), file=sys.stderr, flush=True)
     for w in r.get("no_way") or []:
         print("note: the letter to %s waits here: %s" % (_name(w["to"]), _one_line(w["why"])), file=sys.stderr, flush=True)
+    also = ["%s calls the key of %s %s" % (_name(c["says"]), _name(c["key_of"]), _name(c["name"])) for c in r.get("also_called") or []]
+    if r.get("also_called_more"):
+        also.append("and %d more like that" % r["also_called_more"])
+    if also:
+        print("note: a guest's computer has another name for a reader's key (%s). That name gives it no copy" % ", ".join(also), file=sys.stderr, flush=True)
 
 
 def not_let_in(sender, to, names):

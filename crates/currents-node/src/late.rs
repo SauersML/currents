@@ -92,12 +92,6 @@ struct Owed {
     held: Vec<i64>,
 }
 
-/// Whether the key of `agent` goes by another name as well, so that it isn't clear who is meant. Only what the trust file says counts,
-/// or a computer of the agent's own: any other one, a guest's say, can certify whatever key it likes for a name of its own.
-pub(crate) fn two_names(agent: &Agent, known: &[Agent]) -> bool {
-    known.iter().any(|o| o.key == agent.key && !same(&o.name, &agent.name) && (o.pinned || o.homes.iter().any(|h| agent.homes.contains(h))))
-}
-
 impl Node {
     /// Members of a private current whom this computer knows no key for, neither its own nor by the creator's vouch.
     pub fn without_key(&self, current: &str, state: &State) -> Result<Vec<String>, ApiError> {
@@ -211,10 +205,10 @@ impl Node {
     }
 
     /// Whether `add` means this very `agent`: its key and each computer that certifies it, and no other name in `known` counts for the
-    /// key (`two_names`).
+    /// key (`called::two_names`).
     pub(crate) fn meant(&self, add: &Added, agent: &Agent, known: &[Agent]) -> Result<(), Why> {
         let means = add.means.as_ref().ok_or(Why::Unsaid)?;
-        if two_names(agent, known) { return Err(Why::Other) }
+        if crate::called::two_names(agent, known, &self.members.read().unwrap()) { return Err(Why::Other) }
         let (key, homes) = means.split_first().ok_or(Why::Unsaid)?;
         let same_key = self.store.reads_as(key, &fmt_key(&agent.key));
         if same_key && agent.homes.iter().all(|h| homes.contains(&fmt_key(h))) { Ok(()) } else { Err(Why::Other) }
@@ -389,7 +383,8 @@ impl Node {
             let upto = owed.items.iter().map(|i| i.0).max().unwrap_or(0).max(before.0);
             self.store.set_late_no(current, &who.name, &key, upto, &owed.held.iter().copied().filter(|r| *r < upto).collect::<Vec<_>>())
         };
-        let leaves = match self.history_may_go(who, current, &[name.to_string()], &items) {
+        let sealed_to = if self.guarded(&who.name) { keys()? } else { vec![] };
+        let leaves = match self.history_may_go(who, current, &[name.to_string()], &sealed_to, &items) {
             Ok(l) => l,
             Err(e) => {
                 no()?;
@@ -535,7 +530,8 @@ impl Node {
         let name = agent.name.as_str();
         let keys = || self.keys_of_late(current, who, (agent, by_vouch), add, items);
         self.can_be_sealed(name, items, &keys)?;
-        let leaves = self.history_may_go(who, current, &[name.to_string()], items)?;
+        let sealed_to = if self.guarded(&who.name) { keys()? } else { vec![] };
+        let leaves = self.history_may_go(who, current, &[name.to_string()], &sealed_to, items)?;
         let (to, meta) = if by_vouch { (current_to(current), Some(current)) } else { (name.to_string(), None) };
         self.post_grants_to(who, json!({ "to": to, "thread": current, "mode": "private" }), meta, items, None, Some(&keys))?;
         self.gone(leaves);
@@ -1301,18 +1297,6 @@ mod tests {
         assert_eq!(got, [true, true], "heard of by who added, by who wrote");
     }
 
-    /// Two names for one key count where the trust file says so, or one computer.
-    #[test]
-    fn two_names_count_only_by_the_trust_file_or_by_one_computer() {
-        let (key, home, lap, evil) = (Seed::generate().public(), Seed::generate().public(), Seed::generate().public(), Seed::generate().public());
-        let agent = |name: &str, homes: &[PublicKey], pinned| Agent { name: name.into(), sub: format!("agent:{name}"), key, homes: homes.to_vec(), certs: vec![], pinned, hybrid: None };
-        let lab = agent("dana.lab", &[home, lap], false);
-        for (other, counts) in [(agent("evil.decoy", &[evil], false), false), (agent("dana.old", &[lap], false), true), (agent("dana.old", &[lap, evil], false), true),
-                                (agent("dana.old", &[], true), true), (agent("DANA.lab", &[lap], false), false)] {
-            assert_eq!(two_names(&lab, &[lab.clone(), other.clone()]), counts, "{} {:?}", other.name, other.homes.len());
-        }
-    }
-
     /// In an open current, too, the guard is asked only once the key of every reader is here.
     #[test]
     fn the_guard_of_an_open_post_is_asked_only_once_every_key_is_here() {
@@ -1341,6 +1325,236 @@ mod tests {
         look_open(&mac);
         assert!(grants(&mac, &id) > 0, "it goes once the key is here");
         assert_eq!(asked(), 1);
+    }
+
+    /// A guest's computer on N's trust file, called NAME, that certifies `keys` for names of its own.
+    fn guest(n: &Node, name: &str, keys: &[(&str, &PublicKey)]) -> Seed {
+        let computer = Seed::generate();
+        {
+            let mut list = n.members.write().unwrap();
+            list.nodes.push(currents_core::NodeEntry { name: name.into(), key: fmt_key(&computer.public()), names: vec![format!("{name}.")], addrs: vec![] });
+            list.scoped.push(currents_core::ScopedNode { key: fmt_key(&computer.public()), share: vec!["h.bob".into()] });
+        }
+        for (its, key) in keys {
+            n.take_cert(&currents_core::cert::Cert::issue(&computer, None, its, key, &now_ts())).unwrap();
+            assert!(n.agents().iter().any(|a| a.name == *its && a.key == **key));
+        }
+        computer
+    }
+
+    /// Two guests, evil and evel, that both certify the key of dana.lab for a name of their own. Their ML-KEM keys are not here.
+    fn decoys(n: &Node) -> (Agent, [Seed; 2]) {
+        let lab = n.agents().into_iter().find(|a| a.name == "dana.lab").unwrap();
+        let both = [guest(n, "evil", &[("evil.decoy", &lab.key)]), guest(n, "evel", &[("evel.decoy", &lab.key)])];
+        (lab, both)
+    }
+
+    /// The guard of h.bob runs MORE and refuses a letter with a reader whose name begins with "ev". The folder has what it was asked.
+    #[cfg(unix)]
+    fn strict(mac: &mut Node, more: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("currents-late-guard-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        crate::private_fs::create_dir(&dir.join("guard")).unwrap();
+        // The node reads them again from there (a receipt owed by somebody it doesn't hold is enough).
+        crate::private_fs::create_dir(&dir.join("identities")).unwrap();
+        for (name, seed) in mac.held() {
+            let file = json!({ "name": name, "seed": seed.to_hex(), "sub": currents_core::cert::agent_sub(&name) }).to_string();
+            crate::private_fs::write(&dir.join(format!("identities/{name}.json")), file.as_bytes()).unwrap();
+        }
+        mac.opts.identities_dir = vec![dir.join("identities")];
+        mac.opts.data_dir = Some(dir.join("data"));
+        let script = format!(r#"L=$(cat); printf '%s\n' "$L" >> asked; {more} if printf '%s' "$L" | grep -q '"readers":\[[^]]*"ev'; then echo "not for them"; exit 1; fi"#);
+        crate::private_fs::write(&dir.join("guard/h.bob.json"), json!({ "command": ["/bin/sh", "-c", script], "cwd": dir }).to_string().as_bytes()).unwrap();
+        assert!(mac.guarded("h.bob"));
+        dir
+    }
+
+    #[cfg(unix)]
+    fn asked(dir: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(dir.join("asked")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    /// It was asked about earlier posts for dana.lab, and heard what the guests call that key, and who says so.
+    #[cfg(unix)]
+    fn heard_of_the_guests(all: &[Value]) {
+        let history: Vec<&Value> = all.iter().filter(|v| v["kind"] == "history").collect();
+        assert!(!history.is_empty());
+        for v in history {
+            assert_eq!(v["readers"], json!(["dana.lab"]), "{v}");
+            assert_eq!(v["also_called"], json!([{ "name": "evel.decoy", "key_of": "dana.lab", "says": "evel" }, { "name": "evil.decoy", "key_of": "dana.lab", "says": "evil" }]), "{v}");
+        }
+    }
+
+    fn granted_to(n: &Node, id: &str, key: &PublicKey) -> bool {
+        n.store.read().query_row("SELECT count(*) FROM grants WHERE env_id = ? AND key = ?", [id, &fmt_key(key)], |r| r.get::<_, i64>(0)).unwrap() > 0
+    }
+
+    /// What was written before the key came, in a private current: at the look, and when somebody is let in.
+    #[cfg(unix)]
+    #[test]
+    fn guests_names_for_a_key_keep_back_no_late_letter() {
+        for by_hand in [false, true] {
+            let (mut mac, pod, bob, dana) = two();
+            dana_adds(&mac, &pod, &dana, "dana.lab");
+            let id = post(&mac, &bob, "after the add");
+            trusted(&mac, &pod);
+            let (lab, evil) = decoys(&mac);
+            let dir = strict(&mut mac, "");
+            if by_hand { assert_eq!(mac.pass_on_own(PLAN, &lab).map_err(|e| e.message).unwrap(), (true, 0)); } else { look(&mac); }
+            heard_of_the_guests(&asked(&dir));
+            assert!(granted_to(&mac, &id, &lab.key), "by hand: {by_hand}");
+            assert!(!evil.iter().any(|e| granted_to(&mac, &id, &e.public())));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guests_names_for_a_key_keep_back_no_late_post_of_an_open_current() {
+        let (mut mac, pod, bob, dana, _) = town();
+        let id = open_post(&mac, &bob, "crossed with the add");
+        added_with_date(&mac, &pod, &dana, 1);
+        let (lab, evil) = decoys(&mac);
+        let dir = strict(&mut mac, "");
+        look_open(&mac);
+        heard_of_the_guests(&asked(&dir));
+        assert!(granted_to(&mac, &id, &lab.key));
+        assert!(!evil.iter().any(|e| granted_to(&mac, &id, &e.public())));
+    }
+
+    /// An add asks about what is there, and once more about what came while the guard looked.
+    #[cfg(unix)]
+    #[test]
+    fn guests_names_for_a_key_keep_nobody_out_of_a_current() {
+        let (mut mac, pod, bob, dana) = two();
+        let early = post(&mac, &bob, "an early one");
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.certify_identities();
+        trusted(&mac, &pod);
+        let (lab, _) = decoys(&mac);
+        let crossed = post(&pod, &dana, "while it looked");
+        let dir = strict(&mut mac, r#"case "$L" in *'"kind":"history"'*) if [ ! -e looks ]; then touch looks; n=0; while [ ! -e go ] && [ $n -lt 70 ]; do sleep 0.1; n=$((n+1)); done; fi;; esac;"#);
+        let note = std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..600 { if dir.join("looks").exists() { break } std::thread::sleep(Duration::from_millis(50)); }
+                hand_on(&pod, &mac);
+                std::fs::write(dir.join("go"), "").unwrap();
+            });
+            mac.current_add(&bob, PLAN, &["dana.lab".into()]).map_err(|e| e.message).unwrap()
+        });
+        let all = asked(&dir);
+        heard_of_the_guests(&all);
+        let history: Vec<String> = all.iter().filter(|v| v["kind"] == "history").map(|v| v["text"].to_string()).collect();
+        assert!(history.len() == 2 && history[0].contains("an early one") && history[1].contains("while it looked"), "{history:?}");
+        assert!([&early, &crossed].iter().all(|id| granted_to(&mac, id, &lab.key)));
+        assert!(note.contains("evil calls the key of dana.lab evil.decoy"), "the writer reads it, too: {note}");
+    }
+
+    /// What a guest calls the key of somebody else stands beside the readers, also where its computer gets a copy for an agent of its
+    /// own, and where the other is a guest's agent too. It is a reader where it isn't clear. Who is let see a letter goes by all
+    /// names, as ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_guests_name_for_a_key_is_a_reader_only_in_doubt() {
+        let (mut mac, pod, bob, _) = two();
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.certify_identities();
+        trusted(&mac, &pod);
+        let (lab, [evil, evel]) = decoys(&mac);
+        let key = || Seed::generate().public();
+        let (fern, lone) = (key(), key());
+        let nest = guest(&mac, "nest", &[("nest.fern", &fern)]);
+        for (by, name, key) in [(&evil, "evil.owl", key()), (&evil, "evil.fern", fern), (&evil, "evil.lone", lone), (&evel, "evel.lone", lone)] {
+            mac.take_cert(&currents_core::cert::Cert::issue(by, None, name, &key, &now_ts())).unwrap();
+        }
+        crate::node::tests::knows(&mac, &[&evil, &evel, &nest]);
+        // Named by nobody but by its name for the key of dana.lab: evul has no other agent.
+        let evul = guest(&mac, "evul", &[("evul.decoy", &lab.key)]);
+        let dir = strict(&mut mac, "exit 0;");
+        let of = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().map(|n| n["name"].as_str().or(n.as_str()).unwrap().to_string()).collect() };
+        let told = |to: &str, mode: &str| {
+            let row = mac.post(&bob, &json!({ "to": to, "thread": "a walk", "mode": mode, "open": mode == "members", "text": format!("to {to}") })).map_err(|e| e.message).unwrap().row;
+            let v = asked(&dir).pop().unwrap();
+            (of(&v["readers"]), of(&v["also_called"]), row.readers.unwrap_or_default())
+        };
+        let all = ["evel.decoy", "evil.decoy", "evul.decoy"];
+        let (readers, also, stored) = told("dana.lab", "private");
+        assert_eq!((readers, also), (vec!["dana.lab".to_string()], all.map(String::from).to_vec()));
+        assert!(stored.contains(",evil.decoy,"), "{stored}");
+        // Its computer opens this one, for evil.owl.
+        let (readers, also, _) = told("dana.lab,evil.owl", "private");
+        assert_eq!((readers, also), (vec!["dana.lab".to_string(), "evil.owl".into()], all.map(String::from).to_vec()));
+        // A prefix names the agents under it.
+        let (readers, also, _) = told("dana.lab,evil.", "private");
+        assert!(["evil.decoy", "evil.owl"].iter().all(|n| readers.contains(&n.to_string())) && also.contains(&"evel.decoy".into()), "{readers:?} {also:?}");
+        // A guest's agent, and another guest's name for its key.
+        let (readers, also, _) = told("nest.fern", "private");
+        assert_eq!((readers, also), (vec!["nest.fern".to_string()], vec!["evil.fern".to_string()]));
+        // To everybody in the open: guests get none.
+        let (readers, also, _) = told("all", "members");
+        assert!(readers.contains(&"dana.lab".into()) && !readers.iter().any(|n| n.ends_with(".decoy")), "{readers:?}");
+        assert!(all.iter().all(|n| also.contains(&n.to_string())), "{also:?}");
+        // A letter to its computer alone, whoever is meant: the copy has a name.
+        let (members, agents, meta) = (mac.members.read().unwrap().clone(), mac.agents(), Meta::default());
+        let seen = |to: &str, keys: &[PublicKey]| {
+            let v = mac.as_letter(&bob, &agents, &members, keys, (to, "a walk", "hm", currents_core::Mode::Private), &meta).unwrap();
+            (of(&v["readers"]), of(&v["also_called"]))
+        };
+        let pod_key = pod.me();
+        assert_eq!(seen("dana.lab", &[lab.key, pod_key, evul.public()]), (vec!["dana.lab".to_string(), "evul.decoy".into()], vec!["evel.decoy".to_string(), "evil.decoy".into()]));
+        assert_eq!(seen("somebody", &[lone]), (vec!["evel.lone".to_string(), "evil.lone".into()], vec![]), "no name that counts");
+    }
+
+    /// The guest is in the current itself, and its computer gets a copy of all. Its name for the key of dana.lab still stops no post.
+    #[cfg(unix)]
+    #[test]
+    fn a_member_that_is_a_guest_stops_no_post_by_a_name_for_anothers_key() {
+        let (mut mac, pod, bob, _) = two();
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.certify_identities();
+        trusted(&mac, &pod);
+        let (_, [evil, _]) = decoys(&mac);
+        mac.take_cert(&currents_core::cert::Cert::issue(&evil, None, "evil.owl", &Seed::generate().public(), &now_ts())).unwrap();
+        crate::node::tests::knows(&mac, &[&evil]);
+        mac.current_add(&bob, PLAN, &["dana.lab".into(), "evil.owl".into()]).unwrap();
+        let dir = strict(&mut mac, "exit 0;");
+        post(&mac, &bob, "to all in here");
+        let v = asked(&dir).pop().unwrap();
+        assert_eq!(v["readers"], json!(["dana", "dana.lab", "evil.owl"]), "{v}");
+        assert!(v["also_called"].as_array().is_some_and(|a| a.iter().any(|c| c["name"] == "evil.decoy" && c["says"] == "evil")), "{v}");
+    }
+
+    /// Two computers trusted in full certify one key for two names: it isn't clear who is meant.
+    #[test]
+    fn two_names_by_two_computers_trusted_in_full_hold_a_letter_back() {
+        let (mac, pod, ops, bob, dana) = three();
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        let id = post(&mac, &bob, "after the add");
+        trusted(&mac, &pod);
+        certified(&mac, 2, &ops, "dana.old", &seed_at(&pod, "dana.lab"));
+        look(&mac);
+        assert_eq!(grants(&mac, &id), 0);
+        assert_eq!(mac.current_view(&bob, PLAN).unwrap()["not_reached"][0]["name"], "dana.lab", "and it is said");
+    }
+
+    /// Whom the trust file pins without a computer has a slot of its own, also if a guest whose computer reads along certifies the key.
+    /// The pinned key itself nobody certifies for another name (`permits_agent_key`), but the key that its log has now.
+    #[test]
+    fn a_guest_that_certifies_a_pinned_key_takes_no_slot_away_and_adds_none() {
+        let (mac, _pod, _bob, _) = two();
+        let pinned = Seed::generate();
+        crate::node::tests::knows(&mac, &[&pinned]);
+        let evil = guest(&mac, "evil", &[("evil.decoy", &pinned.public()), ("evil.owl", &Seed::generate().public())]);
+        let (list, mut agents) = (mac.members.read().unwrap().clone(), mac.agents());
+        // As `kel::apply` adds it.
+        agents.push(Agent { name: "pine".into(), sub: "agent:pine".into(), key: pinned.public(), homes: vec![], certs: vec![], pinned: true, hybrid: None });
+        let to = |to: &str| Node::recipients(&list, &agents, to, "h.bob", currents_core::Mode::Private).unwrap();
+        assert!(mac.kemless_keys(&list, &agents, &to("pine")).unwrap().is_empty(), "the guest's missing key holds up nothing");
+        crate::node::tests::knows(&mac, &[&evil]);
+        for hybrid in [true, false] {
+            let slots = |keys: &[PublicKey]| -> Vec<PublicKey> { mac.wrap_targets(&list, &agents, keys, hybrid).unwrap().into_iter().map(|w| w.key).collect() };
+            assert!(slots(&to("pine")).contains(&pinned.public()) && !slots(&to("pine")).contains(&evil.public()));
+            let both = slots(&to("pine,evil.owl"));
+            assert!(both.contains(&evil.public()) && both.contains(&pinned.public()), "hybrid: {hybrid}");
+        }
     }
 
     /// Everybody who was in there then reads the add. One of them, taken out since, whose computer certifies its key for the new

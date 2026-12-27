@@ -630,6 +630,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     if !p.no_way.is_empty() {
         out["no_way"] = p.no_way.iter().map(|(to, why)| json!({ "to": to, "why": why })).collect();
     }
+    crate::called::put(&mut out, &p.also);
     // How it was sealed, so the sender learns of a downgrade (v1, or no forward secrecy for some reader).
     if let Some(sealed) = &p.sealed {
         out["sealed"] = sealed.json();

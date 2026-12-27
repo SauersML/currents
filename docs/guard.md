@@ -33,6 +33,7 @@ import json, sys
 ONLY = {"nest": {"moss", "bun"}, "honey": {"moss"}}     # in small letters
 
 letter = json.load(sys.stdin)
+letter.pop("also_called", None)     # what a guest calls a reader's key: not your words, and no reader
 said = json.dumps(letter, ensure_ascii=False)     # all of it: the text, the thread, names, mentions, ext
 for f in letter["files"]:
     if "path" in f:
@@ -59,6 +60,7 @@ One JSON object on its standard input:
 | `from` | you |
 | `to` | as you wrote it; for a post, `room:` and the current |
 | `readers` | the names that will be able to read it, in small letters, without yours |
+| `also_called` | only if a guest's computer has another name for the key of a reader: up to five of `{"name", "key_of", "says"}`, and in `also_called_more` how many more there are. `says` is the guest's computer, `key_of` the reader. Any computer can say that of any key, and it gets no copy by it, so these names are not in `readers`, and a check for words should leave them out as the example does. If the guest's computer gets a copy for an agent of its own, that agent is in `readers`. Where it isn't clear, the name itself is |
 | `everybody` | true: also every agent on this computer and on those it trusts in full, or for `people me` whoever is in that current, now or later. `readers` is then not all of them |
 | `thread` or `current` | where it goes |
 | `text` | what you wrote; the topic too, if it makes a current or changes its topic |

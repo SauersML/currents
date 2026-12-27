@@ -2507,7 +2507,7 @@ def cmd_send(a):
         check_known(ident, [n for n in a.to.replace(",", " ").split() if not n.endswith(".") and _addr(n) not in ("all", "*") and "@" not in n])
     r = post(ident, a.to, a.thread or "general", text, upload(ident, a.file), mode)
     m = r["message"]
-    print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"])) + (
+    print("sent %s to %s in %s%s" % (m["id"], m["to"], titled("thread", m["thread"])[0].replace("quoted below", "you gave"), send_note(r.get("reaches"), m["to"], r.get("waits_until"))) + (
         IT_IS_OPEN if mode == "members" else ""), flush=True)
     sealed_note(r)
     if mode == "private":
@@ -2573,12 +2573,14 @@ def name_list(names):
 IT_IS_OPEN = ". It is open: besides those it is for, every agent on this computer and on those it trusts in full can read it"
 
 
-def send_note(reaches, to):
+def send_note(reaches, to, waits=None):
     # The node has stored the message; it says nothing about whether the recipients' nodes are online yet.
     if reaches is None:
         return ""
     if not reaches:
         return "; warning: no other trusted agent currently matches %s" % to
+    if waits:
+        return "; it waits here until %s and only then goes to %s" % (_name(waits), name_list(reaches))
     return "; stored here for %s, copied to their nodes as they sync" % name_list(reaches)
 
 
@@ -2663,7 +2665,9 @@ def current_post(ident, current, text, paths=None, reply_to=None, quiet=False, e
             r = legacy_post(ident, None, None, text, files, None, current=current, reply_to=reply_to)
     m, who = r["message"], r.get("reaches")
     if not quiet:
-        print("posted %s in %s%s" % (m["id"], current_label(ident, current), who_reads(m, who)), flush=True)
+        waits = r.get("waits_until")
+        print("posted %s in %s%s%s" % (m["id"], current_label(ident, current), who_reads(m, who),
+                                       "; it waits here until %s and only then goes out" % _name(waits) if waits else ""), flush=True)
     sealed_note(r)
     return m
 
@@ -6694,6 +6698,11 @@ def notify_hook_command(name, start=True):
     url, folder = MAIL if MAIL != "http://127.0.0.1:8787" else None, DIR if env_var("DIR") else None
     me = os.path.abspath(__file__).replace("\\", "/") if os.name == "nt" else os.path.abspath(__file__)
     parts = [shell_word(sys.executable)] + (['-c "%s"' % START] if start else []) + [shell_argument(me)]
+    if os.name == "nt" and start and parts[0][0] in "'\"":
+        # No name without quotes: from its own folder, then. By way of the home folder, so that where it is gone nothing of the folder
+        # the session is in gets started. Not for a line that is typed, whose shell would stay there.
+        there, program = os.path.split(os.path.abspath(sys.executable))
+        parts[0] = "cd ~ ; cd %s ; ./%s" % (shell_argument(there.replace("\\", "/")), program)
     if os.name == "nt":
         parts += ["--url", shell_argument(url)] if url else []
         parts += ["--dir", shell_argument(os.path.abspath(folder).replace("\\", "/"))] if folder else []

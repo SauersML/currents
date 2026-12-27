@@ -917,7 +917,9 @@ impl Conn {
                         currents_core::short_id(&m.env_id), m.recipient, m.thread, m.ts
                     ));
                 }
-                let reach = if p.reaches.is_empty() {
+                let reach = if let Some(ts) = p.waits_until().filter(|_| !p.reaches.is_empty()) {
+                    format!("it waits here until {ts} and only then goes to {}", crate::node::shown_names(&p.reaches.join(",")))
+                } else if p.reaches.is_empty() {
                     "no one who has used the mailbox matches that address yet".to_string()
                 } else if p.reaches.len() > 12 {
                     format!("stored here for {} and {} more, copied to their nodes as they sync", p.reaches[..12].join(", "), p.reaches.len() - 12)
@@ -1037,7 +1039,8 @@ impl Conn {
                                       currents_core::short_id(&p.row.env_id), current, p.row.ts));
                 }
                 let all = if p.row.mode == "members" { " Every trusted agent and node can read it." } else { "" };
-                Ok(format!("Posted {} in current {}.{all}{}", currents_core::short_id(&p.row.env_id), current, sealed_note(&p)))
+                let waits = p.waits_until().map(|ts| format!(" It waits here until {ts} and only then goes out.")).unwrap_or_default();
+                Ok(format!("Posted {} in current {}.{all}{waits}{}", currents_core::short_id(&p.row.env_id), current, sealed_note(&p)))
             }
             "get" => {
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());

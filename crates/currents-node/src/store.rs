@@ -3707,6 +3707,16 @@ impl Store {
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
     }
 
+    pub fn drop_marks(&self, of: &str, kind: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM receipts_sent WHERE of = ? AND kind = ?", params![of, kind])?;
+        Ok(())
+    }
+
+    /// The key a letter's sender signed it with.
+    pub fn signed_with(&self, env_id: &str) -> Result<Option<String>> {
+        Ok(self.read().query_row("SELECT agent_key FROM messages WHERE env_id = ?", [env_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+    }
+
     /// The marks (`claim_receipt`) of `kinds` on the membership events of `thread`: by event and name ("": the event's).
     pub fn event_marks(&self, thread: &str, kinds: &[&str]) -> Result<std::collections::HashMap<(String, String), String>> {
         let db = self.read();

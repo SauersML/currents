@@ -6667,6 +6667,55 @@ pub(crate) mod tests {
         assert!(has() && crate::invite::inviters(&node).is_empty());
     }
 
+    /// A join is written down before the list that lets its computer in is in use. A look, or an older list taken in, that falls in
+    /// between must not end it.
+    #[test]
+    fn a_join_that_comes_beside_a_look_or_a_change_of_trust_goes_on_waiting() {
+        use crate::invite::tests::{answer, make, node_on, reply_of};
+        let open = |a: &Node| -> Vec<String> {
+            let db = a.store.read();
+            let mut st = db.prepare("SELECT room FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 ORDER BY room").unwrap();
+            let rooms = st.query_map([], |x| x.get(0)).unwrap().map(Result::unwrap).collect();
+            rooms
+        };
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+        // The look.
+        let (a, b) = (node_on([6u8; 32], &["alice"]), node_on([6u8; 32], &[]));
+        let reply = reply_of(&b, &make(&a, "bob", "alice/plan"), "bob");
+        std::thread::scope(|s| {
+            let not_yet = a.issuance.lock().unwrap();
+            let join = s.spawn(|| answer(&a, &b, &reply));
+            while open(&a).is_empty() { pause(); }
+            let look = s.spawn(|| crate::invite::complete_held(&a));
+            for _ in 0..25 { pause(); }
+            drop(not_yet);
+            look.join().unwrap();
+            assert_eq!(join.join().unwrap()["ok"], true);
+        });
+        assert_eq!(open(&a), ["alice/plan"], "after a look");
+        // Bob's computer is put out by a hand in the file, and comes back with another invite while that list is taken in.
+        let reply = reply_of(&b, &make(&a, "bob", "alice/den"), "bob");
+        let path = a.opts.members_file.clone().unwrap();
+        let mut list = a.members.read().unwrap().clone();
+        let key = fmt_key(&b.seed.public());
+        list.nodes.retain(|n| n.key != key);
+        list.scoped.retain(|n| n.key != key);
+        list.seq += 1;
+        let raw = serde_json::to_vec(&list).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        std::thread::scope(|s| {
+            let not_yet = a.refreshing.lock().unwrap();
+            let taken = s.spawn(|| crate::net::take_trust(&path, &raw, &a));
+            while a.issuance.try_lock().is_ok() { pause(); }
+            let join = s.spawn(|| answer(&a, &b, &reply));
+            for _ in 0..50 { if open(&a).contains(&"alice/den".to_string()) { break } pause(); }
+            drop(not_yet);
+            assert_eq!(taken.join().unwrap().unwrap(), Some(true));
+            assert_eq!(join.join().unwrap()["ok"], true);
+        });
+        assert_eq!(open(&a), ["alice/den"], "after a change of trust");
+    }
+
     /// What ends a join that waits for its add: another computer has the name too; a later invite; the name is let in no more; 14 days.
     /// And out and in again with the same key, between two looks. The add would have shown all of the current.
     #[test]

@@ -29,6 +29,8 @@ const HEAR: Duration = Duration::from_secs(60);
 
 /// A writer is told of a member that lacks something if the add came within this time.
 const LATELY_MS: i64 = 14 * 86_400_000;
+/// How many members one such notice names.
+const TELL_MOST: usize = 10;
 
 /// What the last looks found, so that the next reads only what is new.
 #[derive(Default)]
@@ -153,10 +155,11 @@ impl Node {
         for (name, what, why) in late {
             let key = format!("late_told:{} {current} {name} {what}", norm(&who.name));
             if self.store.has_setting(&key)? { continue }
-            lines.push(format!("{place}: {}", Self::late_words(*why, arg, name, open)));
+            if lines.len() < TELL_MOST { lines.push(format!("{place}: {}", Self::late_words(*why, arg, name, open))); }
             keys.push(key);
         }
         if keys.is_empty() { return Ok(()) }
+        if keys.len() > lines.len() { lines.push(format!("The same goes for {} more. Who they are: currents current info {arg}", keys.len() - lines.len())); }
         if let Some(n) = self.store.notice_once(&fmt_key(&self.me()), &who.name, &who.key, "left out", &lines.join("\n\n"), &keys)? {
             let _ = self.events.send(n.id);
         }
@@ -269,7 +272,11 @@ impl Node {
                     }
                     if !rows.is_empty() {
                         let why = meant.err().unwrap_or(Why::Early);
-                        if add.from > lately { tell[i].push((name.as_str(), format!("{} {}", add.env, fmt_key(&agent.key)), why)); }
+                        if add.from > lately {
+                            // What would change it may be on its way: a certificate, a removal.
+                            if self.heard(looked, &fmt_key(&agent.key)) { tell[i].push((name.as_str(), format!("{} {}", add.env, fmt_key(&agent.key)), why)); }
+                            else { rest = false; }
+                        }
                         unmeant.entry((current.to_string(), norm(&who.name))).or_default().insert(name.clone(), (why, rows));
                     }
                 }
@@ -954,13 +961,28 @@ mod tests {
         mac.store.conn().execute("UPDATE messages SET ts = ? WHERE id > ? AND kind = 'event'", rusqlite::params![at(30), before]).unwrap();
         mac.store.conn().execute("UPDATE messages SET ts = ? WHERE id <= ? AND kind = 'event'", rusqlite::params![at(60), before]).unwrap();
         trusted(&mac, &pod);
+        mac.late_keys().unwrap();
+        let heard_first = count(&mac, "thread = 'left out'");
         look(&mac);
         assert_eq!(grants(&mac, &id), 0);
         let told = "thread = 'left out' AND recipient = 'h.bob' AND text LIKE '%h.bob/plan%currents current add h.bob/plan @dana.lab%'";
         assert_eq!(count(&mac, told), 1);
+        assert_eq!(heard_first, 0, "a certificate or a removal may be on its way: the peers are heard first");
         *mac.looked.lock().unwrap() = Looked::default();
         look(&mac);
         assert_eq!((count(&mac, told), count(&mac, "thread = 'left out'")), (1, 1));
+    }
+
+    #[test]
+    fn a_notice_of_many_late_members_stays_short() {
+        let (mac, _pod, bob, _dana) = two();
+        let names: Vec<String> = (0..13).map(|i| format!("dana.m{i}")).collect();
+        let late: Vec<(&str, String, Why)> = names.iter().map(|n| (n.as_str(), "an add and a key".to_string(), Why::Early)).collect();
+        mac.tell_late(PLAN, &bob, &late, false).unwrap();
+        let text: String = mac.store.read().query_row("SELECT text FROM messages WHERE thread = 'left out'", [], |r| r.get(0)).unwrap();
+        assert!(text.matches("currents current add").count() == TELL_MOST && text.contains("3 more. Who they are: currents current info h.bob/plan"), "{text}");
+        mac.tell_late(PLAN, &bob, &late, false).unwrap();
+        assert_eq!(count(&mac, "thread = 'left out'"), 1, "all of them count as told");
     }
 
     /// Whoever is in there can write a further add for a name. It says nothing of whom the first one meant.

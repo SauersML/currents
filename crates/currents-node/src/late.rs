@@ -745,6 +745,62 @@ mod tests {
         assert_eq!((grants(&mac, &id), count(&mac, "kind = 'event'")), (0, events));
     }
 
+    /// Everybody who was in there then reads the add. One of them, taken out since, whose computer certifies its key for the new
+    /// member's name is not who was added.
+    #[test]
+    fn a_former_member_that_takes_the_new_name_gets_nothing() {
+        let (mac, pod, ops, bob, dana) = three();
+        let old = Seed::generate();
+        // dana's computer knows it, bob's doesn't.
+        certified(&pod, 2, &ops, "dana.old", &old);
+        pod.current_add(&dana, PLAN, &["dana.old".into()]).unwrap();
+        hand_on(&pod, &mac);
+        assert!(mac.current_state(PLAN).unwrap().unwrap().is_member("dana.old"));
+        std::thread::sleep(Duration::from_millis(5));
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        std::thread::sleep(Duration::from_millis(5));
+        mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": ["dana.old"] })).unwrap();
+        let id = post(&mac, &bob, "not for the old one");
+        let events = count(&mac, "kind = 'event'");
+        std::thread::sleep(Duration::from_millis(5));
+        certified(&mac, 2, &ops, "dana.lab", &old);
+        let named: Vec<String> = mac.agents().iter().filter(|a| a.key == old.public()).map(|a| a.name.clone()).collect();
+        assert_eq!(named, ["dana.lab"], "the key goes by the new name alone");
+        assert!(mac.current_state(PLAN).unwrap().unwrap().is_member("dana.lab"));
+        look(&mac);
+        assert_eq!((grants(&mac, &id), count(&mac, "kind = 'event'")), (0, events), "vouched for {:?}", vouched(&mac));
+        assert_eq!(mac.current_view(&bob, PLAN).unwrap()["not_reached"][0]["name"], "dana.lab", "and it is said");
+    }
+
+    /// The date in an add is its writer's word: by somebody who has left, say, and dated before that.
+    #[test]
+    fn an_add_dated_back_opens_nothing_from_before_it_came() {
+        let (mac, pod, bob, dana) = two();
+        let at = |min: i64| currents_core::ts_from_millis(currents_core::now_millis() - min * 60_000);
+        mac.store.conn().execute("UPDATE messages SET ts = ?, received = received - 7200000 WHERE thread = ?", [&at(120), PLAN]).unwrap();
+        let early = post(&mac, &bob, "an hour ago");
+        mac.store.conn().execute("UPDATE messages SET ts = ?, received = received - 3600000 WHERE env_id = ?", [&at(60), &early]).unwrap();
+        let crossed = post(&mac, &bob, "crossed with the add");
+        let before = mac.store.last_id().unwrap();
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.certify_identities();
+        pod.current_add(&dana, PLAN, &["dana.lab".into()]).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        pod.current_op(&dana, &json!({ "op": "leave", "current": PLAN })).unwrap();
+        hand_on(&pod, &mac);
+        mac.store.conn().execute("UPDATE messages SET ts = ? WHERE id > ? AND kind = 'event' AND meta LIKE '%\"add\"%'", rusqlite::params![at(90), before]).unwrap();
+        let state = mac.current_state(PLAN).unwrap().unwrap();
+        assert!(state.is_member("dana.lab") && !state.is_member("dana") && state.members["dana.lab"] < at(80), "{state:?}");
+        trusted(&mac, &pod);
+        look(&mac);
+        assert_eq!(grants(&mac, &early), 0, "it went out for a date");
+        assert!(grants(&mac, &crossed) > 0, "what crossed with the add goes");
+        // The writer hears of what stays behind.
+        let row = mac.store.row_of(&early).unwrap().unwrap();
+        assert_eq!(crate::api::messages_json(&mac, std::slice::from_ref(&row), &bob)[0]["not_reached"], json!(["dana.lab"]));
+        assert!(mac.current_view(&bob, PLAN).unwrap()["not_reached"][0]["why"].as_str().unwrap().contains("currents current add h.bob/plan @dana.lab"));
+    }
+
     #[test]
     fn two_looks_at_once_give_it_once() {
         let (mac, pod, bob, dana) = two();

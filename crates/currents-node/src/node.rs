@@ -6116,6 +6116,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// A removal from before the invite was even used that comes here only after the join keeps finn out, and whoever invited hears
+    /// it, once. One written since the join is no news. Gus, who joined at the same time, gets in.
+    #[test]
+    fn who_is_kept_out_by_a_removal_that_came_late_is_told_to_the_inviter() {
+        for late in [true, false] {
+            let (node, _, _, _) = homes();
+            let [eve, _finn, _gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+            for n in ["h.finn", "h.gus"] { joined_with(&node, n, n, "h.eve/plan"); }
+            // It came a second after the join; written an hour before it, or since.
+            let (joined, removal) = (now_millis(), r#"kind = 'event' AND meta LIKE '%"remove"%'"#);
+            let ts = |min: i64| currents_core::ts_from_millis(joined + min * 60_000);
+            let set = |sql: String, p: &[&dyn rusqlite::ToSql]| assert!(node.store.conn().execute(&sql, p).unwrap() > 0);
+            set("UPDATE messages SET ts = ? WHERE kind = 'event'".into(), &[&ts(-120)]);
+            set(format!("UPDATE messages SET ts = ?, received = ? WHERE {removal}"), &[&ts(if late { -60 } else { 1 }), &(joined + 1000)]);
+            for _ in 0..3 { crate::invite::complete_held(&node); }
+            let state = node.current_state("h.eve/plan").unwrap().unwrap();
+            assert_eq!((state.is_member("h.finn"), state.is_member("h.gus")), (false, true));
+            assert!(crate::invite::inviters(&node).is_empty());
+            let q = crate::store::Query { latest: Some(20), ..Default::default() };
+            let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect();
+            assert_eq!(told.len(), late as usize, "{told:?}");
+            if late { assert!(told[0].starts_with("h.finn joined") && told[0].ends_with("currents current add h.eve/plan @h.finn"), "{told:?}"); }
+        }
+    }
+
     /// The same in a batch: finn stays out, the others get in.
     #[test]
     fn a_batch_of_joins_brings_back_nobody_who_was_removed() { batch_after_a_removal(false); }

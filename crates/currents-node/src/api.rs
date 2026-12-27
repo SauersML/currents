@@ -1392,4 +1392,81 @@ mod tests {
         assert_eq!(max_connections(100), 16);
         assert_eq!(max_connections(65536), 1024);
     }
+
+    /// A current of MEMBERS, and LETTERS in it by h.eve, one of them. Each answers the one before and has an attachment, that is
+    /// here, on its way, or waits to be opened. Dana has read some, reacted to some, and was let in after half of them.
+    fn letters_with_all_beside_them(members: usize, letters: i64) -> (Node, Caller, Vec<crate::store::Row>) {
+        use currents_core::current::{Event, History};
+        let (node, ..) = crate::node::tests::homes();
+        let [dana, eve, _finn] = crate::node::tests::callers(&node, ["dana", "h.eve", "h.finn"]);
+        let mut names: Vec<String> = (3..members).map(|i| format!("far{i}")).collect();
+        names.extend(["dana".to_string(), "h.finn".into()]);
+        let create = Event::Create { private: true, history: History::Full, topic: String::new(), members: names };
+        node.current_send(&eve, "h.eve/tea", json!({ "text": "created" }), Some(&create)).unwrap();
+        let first = node.current_send(&eve, "h.eve/tea", json!({ "text": "When does the ferry go?" }), None).unwrap().row;
+        node.react(&dana, &first.env_id, Some("at nine")).unwrap();
+        let reaction: String = node.store.read().query_row("SELECT env FROM reactions", [], |r| r.get(0)).unwrap();
+        let at = currents_core::now_millis();
+        let env = |kind: &str, i: i64| format!("{kind}{i:063x}");
+        let db = node.store.conn();
+        db.execute_batch("BEGIN").unwrap();
+        for i in 1..=letters {
+            let (id, file, ts) = (env("a", i), env("f", i), currents_core::ts_from_millis(at + if i % 2 == 0 { -3_600_000 } else { 1000 } + i));
+            let files = json!([{ "id": file, "name": "tea.txt", "size": 3, "key": "k" }]).to_string();
+            let copy = "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, files, readers, parents, received, kind, \
+                        meta, mentions, reply_to, audience, agent_key, ck, node) SELECT ?1, day, ?2, sender, sender_sub, recipient, thread, mode, ?3, ?4, readers, \
+                        '[]', received, kind, meta, mentions, ?5, ?6, agent_key, ck, node FROM messages WHERE env_id = ?7";
+            db.execute(copy, rusqlite::params![id, ts, format!("letter {i}"), files, env("a", i - 1), json!([eve.key]).to_string(), first.env_id]).unwrap();
+            match i % 3 {
+                0 => { db.execute("INSERT INTO blobs (id, data, size, created) VALUES (?, x'00', 1, 0)", [&file]).unwrap(); }
+                1 => { db.execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?, 'n', NULL, 0)", [&file]).unwrap(); }
+                _ => {}
+            }
+            if i % 4 == 0 {
+                db.execute("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, 'dana', ?, ?, ?)", [&id, &first.writer, &ts, &ts]).unwrap();
+            }
+            if i % 5 == 0 {
+                let said = env("b", i);
+                db.execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, received, kind, meta, \
+                            audience, agent_key, ck, node) SELECT ?1, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, '[]', received, kind, \
+                            replace(meta, ?2, ?3), audience, agent_key, ck, node FROM messages WHERE env_id = ?4", [&said, &first.env_id, &id, &reaction]).unwrap();
+                db.execute("INSERT INTO reactions (of, agent, ts, env, seq, received, waits) SELECT ?1, agent, ts, ?2, ?3, received, 0 FROM reactions WHERE of = ?4",
+                           rusqlite::params![id, said, db.last_insert_rowid(), first.env_id]).unwrap();
+            }
+        }
+        db.execute_batch("COMMIT").unwrap();
+        drop(db);
+        let rows = (1..=letters).map(|i| node.store.row_of(&env("a", i)).unwrap().unwrap()).collect();
+        (node, eve, rows)
+    }
+
+    /// What stands beside a page's letters costs as many queries whether they are ten or two hundred: the letters they answer,
+    /// their attachments, their receipts and the reactions to them.
+    #[test]
+    fn what_stands_beside_the_letters_is_asked_for_once() {
+        let work = |letters: i64| {
+            let (node, eve, rows) = letters_with_all_beside_them(200, letters);
+            let mut said = vec![];
+            for rule in [None, Some("letter 7")] {
+                node.store.set_withhold(&rule.iter().map(|r| ("h.eve".to_string(), r.to_string())).collect()).unwrap();
+                messages_json(&node, &rows, &eve);
+                let (work, page) = node.store.counts.of(|| messages_json(&node, &rows, &eve));
+                said.push(work.statements);
+                let one = |i: usize| messages_json(&node, &rows[i..i + 1], &eve).pop().unwrap();
+                for (i, m) in page.iter().enumerate().take(12) { assert_eq!(*m, one(i), "the same as alone"); }
+                assert!(page[0].get("quote").is_none(), "the letter it answers isn't here");
+                let quoted = page[7]["quote"]["text"].as_str().unwrap();
+                assert!(if rule.is_some() { quoted.contains("withheld") } else { quoted == "letter 7" }, "{quoted}");
+                let files = |i: usize| (&page[i]["files"][0]["missing"], &page[i]["files"][0]["on_demand"]);
+                assert_eq!((files(0), files(1), files(2)), ((&json!(true), &json!(true)), (&json!(true), &json!(null)), (&json!(null), &json!(null))));
+                let danas = |i: usize| page[i]["receipts"].as_array().unwrap().iter().find(|r| r["to"] == "dana").unwrap().clone();
+                assert!(danas(3)["read"].is_string() && danas(2)["read"].is_null() && danas(2).get("added_later").is_none(), "{} {}", danas(3), danas(2));
+                assert_eq!(danas(1)["added_later"], true, "written before the current was made");
+                assert_eq!((&page[4]["reactions"][0]["text"], page[5].get("reactions")), (&json!("at nine"), None));
+            }
+            said
+        };
+        let (few, many) = (work(12), work(200));
+        assert_eq!(few, many, "queries for a page of 12 letters, and for one of 200");
+    }
 }

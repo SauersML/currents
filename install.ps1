@@ -45,8 +45,9 @@ function Again([scriptblock]$do) {
 # A download that goes on by itself, until Wait-Download asks for it. WebClient, because every PowerShell has it.
 [Net.ServicePointManager]::DefaultConnectionLimit = 16   # Windows PowerShell's .NET would make all but two wait
 function Start-Download([string]$url, [string]$to) {
-    $client = New-Object Net.WebClient
-    @{ Url = $url; To = $to; Client = $client; Began = [Diagnostics.Stopwatch]::StartNew(); Task = $client.DownloadFileTaskAsync([Uri]$url, $to) }
+    # Under a name of its own until it is whole: PowerShell 7 may keep the file of a try that was given up open.
+    $client = New-Object Net.WebClient; $part = "$to.$([guid]::NewGuid().ToString('N'))"
+    @{ Url = $url; To = $to; Part = $part; Client = $client; Began = [Diagnostics.Stopwatch]::StartNew(); Task = $client.DownloadFileTaskAsync([Uri]$url, $part) }
 }
 $Began = [Diagnostics.Stopwatch]::StartNew()
 $SaidAt = 0
@@ -62,20 +63,22 @@ function Wait-Download($d, [string]$what) {
         $size, $grew = -1, [Diagnostics.Stopwatch]::StartNew()
         try {
             while (-not $d.Task.Wait(200)) {
-                $now = Get-Size $d.To
-                if ($now -ne $size) { $size = $now; $grew.Restart() } elseif ($grew.Elapsed.TotalSeconds -ge $Quiet) { $d.Client.CancelAsync() }
+                $now = Get-Size $d.Part
+                if ($now -ne $size) { $size = $now; $grew.Restart() } elseif ($grew.Elapsed.TotalSeconds -ge $Quiet) { throw "nothing came for $Quiet seconds" }
+                if ($d.Began.Elapsed.TotalSeconds -ge 300) { $try = 3; throw "it took longer than five minutes" }
                 $s = [int]$Began.Elapsed.TotalSeconds
-                if ($d.Began.Elapsed.TotalSeconds -ge 300 -and $try -lt 3) { $try = 3; $d.Client.CancelAsync() }
                 if ($s -ge 10 -and $s -ge $script:SaidAt + 10) {
                     $script:SaidAt = $s
-                    $mb = $(if (Test-Path $d.To) { ", {0:n1} MB so far" -f ((Get-Item $d.To).Length / 1e6) })
+                    $mb = $(if ($size -ge 0) { ", {0:n1} MB so far" -f ($size / 1e6) })
                     Write-Host "  still downloading $what after $s seconds$mb"
                 }
             }
+            Move-Item -Force -LiteralPath $d.Part -Destination $d.To
             return $true
         } catch { $why = $_.Exception }
+        if (-not $d.Task.IsCompleted) { $d.Client.CancelAsync(); try { [void]$d.Task.Wait(2000) } catch { } }
         while ($why.InnerException -and -not ($why -is [Net.WebException] -and $why.Response)) { $why = $why.InnerException }
-        if (Test-Path $d.To) { Remove-Item -Force $d.To }
+        Remove-Item -Force -LiteralPath $d.Part -ErrorAction SilentlyContinue
         if ($why -is [Net.WebException] -and $why.Response -and [int]$why.Response.StatusCode -eq 404) { return $false }
         if ($try -eq 3) { Die "could not download $($d.Url): $($why.Message). Does github.com open in a browser here? Nothing was changed" }
         Write-Host "  trying again to download $($d.Url): $($why.Message)"

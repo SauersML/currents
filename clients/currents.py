@@ -3065,7 +3065,8 @@ class BadInvite(Fail):
 
 
 def whole_invite(pasted):
-    # The invite in what was pasted: a mail program breaks the line in two or makes the quotes curly, and some paste the whole command.
+    # The invite in what was pasted: a mail program breaks the line in two or makes the quotes curly, cmd on Windows
+    # hands on those around it, and some paste the whole command.
     m = re.search("im(r?)1", pasted)  # the first one: these letters may stand within an invite, too
     if m and m[1]:
         raise BadInvite("this is a reply, not an invite. Whoever made the invite runs: currents accept REPLY")
@@ -4814,7 +4815,6 @@ def ident_names(names, under):
 def cmd_join(a):
     a.invite = whole_invite(a.invite if isinstance(a.invite, str) else " ".join(a.invite))
     config = os.path.abspath(a.config or default_config())
-    a.invite = a.invite.strip().strip("'\"")  # cmd on Windows hands on the quotes around it in the line people are sent
     try:
         inv = read_invite(node_exe(a), a.invite)
     except Fail as e:

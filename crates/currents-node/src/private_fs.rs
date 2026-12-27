@@ -51,6 +51,18 @@ pub fn check_dir(path: &Path) -> Result<()> {
 #[cfg(any(windows, test))]
 const PRIVILEGED: [&str; 8] = ["SY", "S-1-5-18", "BA", "S-1-5-32-544", "OW", "S-1-3-4", "CO", "S-1-3-0"];
 
+/// FULL, an absolute path, as a call of Windows' own takes it when it is long: verbatim, `\\?\` before it. None for one that
+/// is short enough as it is, or has such a beginning already. The same length as in std, whose own calls do this.
+#[cfg(any(windows, test))]
+fn verbatim(full: &[u16]) -> Option<Vec<u16>> {
+    let begins = |s: &str| full.iter().copied().take(s.len()).eq(s.encode_utf16());
+    if full.len() + 1 < 248 || [r"\\?\", r"\\.\", r"\??\"].into_iter().any(begins) {
+        return None;
+    }
+    let (prefix, rest) = if begins(r"\\") { (r"\\?\UNC\", &full[2..]) } else { (r"\\?\", full) };
+    Some(prefix.encode_utf16().chain(rest.iter().copied()).collect())
+}
+
 /// The owner in an SDDL string: a SID, or two letters for a well-known one.
 #[cfg(any(windows, test))]
 fn sddl_owner(sddl: &str) -> Option<String> {
@@ -214,6 +226,20 @@ mod imp {
         s.encode_wide().chain(Some(0)).collect()
     }
 
+    /// PATH for a call that std doesn't make for us.
+    fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut name = wide(path.as_os_str());
+        if name[..name.len() - 1].contains(&0) {
+            return Err(Error::new(std::io::ErrorKind::InvalidInput, "NUL in file name"));
+        }
+        let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+        if let Some(long) = verbatim(&full) {
+            name = long;
+            name.push(0);
+        }
+        Ok(name)
+    }
+
     /// Copy and free a string the system allocated with LocalAlloc.
     unsafe fn take_wide(p: PWSTR) -> String {
         let mut n = 0;
@@ -333,9 +359,9 @@ mod imp {
     }
 
     pub fn set_dacl(path: &Path, sddl: &str) -> Result<()> {
-        let sd = Descriptor::new(sddl)?;
+        let (sd, name) = (Descriptor::new(sddl)?, wide_path(path)?);
         let err = unsafe {
-            SetNamedSecurityInfoW(wide(path.as_os_str()).as_ptr(), SE_FILE_OBJECT,
+            SetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null_mut(), null_mut(), sd.dacl()?,
                 null_mut())
         };
@@ -386,10 +412,7 @@ mod imp {
                 return OpenOptions::new().read(self.read).create(self.create).create_new(self.create_new)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path);
             }
-            let name = wide(path.as_os_str());
-            if name[..name.len() - 1].contains(&0) {
-                return Err(Error::new(std::io::ErrorKind::InvalidInput, "NUL in file name"));
-            }
+            let name = wide_path(path)?;
             let access = GENERIC_WRITE | WRITE_DAC | if self.read { GENERIC_READ } else { 0 };
             let disposition = if self.create_new { CREATE_NEW } else if self.create { OPEN_ALWAYS } else { OPEN_EXISTING };
             // CreateFileW uses this protected list only for a new file. Existing files are restricted by handle.
@@ -525,6 +548,41 @@ mod tests {
         let here = std::env::temp_dir();
         assert!(free_space(&here).is_some_and(|b| b > 1 << 20 && b < 1 << 60), "{:?}", free_space(&here));
         assert_eq!(free_space(&here.join("currents-no-such-folder").join("x")), None);
+    }
+
+    #[test]
+    fn only_a_long_path_becomes_verbatim() {
+        let long = |begin: &str| verbatim(&format!("{begin}{}", "x".repeat(247 - begin.len())).encode_utf16().collect::<Vec<_>>())
+            .map(|v| String::from_utf16(&v).unwrap());
+        assert_eq!(long(r"C:\"), Some(format!(r"\\?\C:\{}", "x".repeat(244))));
+        assert_eq!(long(r"\\host\share\"), Some(format!(r"\\?\UNC\host\share\{}", "x".repeat(234))));
+        for already in [r"\\?\C:\", r"\\?\UNC\host\share\", r"\\.\pipe\", r"\??\C:\"] { assert_eq!(long(already), None, "{already}"); }
+        assert_eq!(verbatim(&format!(r"C:\{}", "x".repeat(243)).encode_utf16().collect::<Vec<_>>()), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_files_in_a_deep_folder() -> Result<()> {
+        let top = std::env::temp_dir().join(format!("currents-node-deep-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let mut dir = top.clone();
+        while dir.as_os_str().len() < 300 { dir.push("a folder with a long name"); }
+        create_dir(&dir)?;
+        check_dir(&dir)?;
+        let path = dir.join("key");
+        write(&path, b"one")?;
+        assert_eq!(options().write(true).create_new(true).open(&path).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(options().read(true).write(true).open(dir.join("none")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let file = options().read(true).write(true).create(true).open(&path)?;
+        restrict_file(&file, &path)?;
+        check_file(&file, &path)?;
+        drop(file);
+        // Under the name it has already, too, and with the other separator.
+        for same in [std::fs::canonicalize(&path)?, path.to_string_lossy().replace('\\', "/").into()] {
+            check_file(&options().read(true).write(true).open(&same)?, &same)?;
+        }
+        assert_eq!(std::fs::read(&path)?, b"one");
+        std::fs::remove_dir_all(top)?;
+        Ok(())
     }
 
     #[cfg(unix)]

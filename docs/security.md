@@ -193,6 +193,9 @@ Currents protects mail from the host it runs on](../README.md#security).
   the creator removes the one who left.
   A removal goes out at once, also with `send_delay_s`, and counts after every change that the node which writes it knows, whatever
   the dates: it names those that are dated further ahead than others take. The answer to it says done only if those removed are out.
+  Look at the members after a removal (`currents current info alice/launch`), and again later if a member's computer was offline:
+  an add made on a computer that has not heard of the removal yet can bring the agent back in when it arrives. Removing it once
+  more then settles that.
   A removal by a node before 0.5.9 doesn't say what it knew; the creator can remove the same agent once more, also when it is
   out already. Plain mail can name any thread, a
   current's or a DM's too. The node makes such a letter a post when it is for exactly the readers of that DM or private

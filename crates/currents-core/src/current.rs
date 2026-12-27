@@ -40,6 +40,11 @@ pub enum History {
     SinceJoin,
 }
 
+/// In `ext` of an add or a create: for each name it brings in, the key that is meant and then the computers
+/// it was at, as {"fig": [key, computer, ...]}. What was written before a key came goes by this (`late.rs` of the node); an add
+/// without it, by a version before 0.5.10, says nothing of it.
+pub const MEANS: &str = "means";
+
 impl History {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -166,6 +171,16 @@ impl Meta {
     pub fn known_topics(&self) -> Option<BTreeSet<String>> {
         let ids = self.ext.get(KNOWN_TOPICS).filter(|_| matches!(self.event, Some(Event::Remove { .. })))?.as_array()?;
         Some(ids.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+    }
+
+    /// `MEANS`, of an add or a create: what it says of `name`.
+    pub fn means(&self, name: &str) -> Option<Vec<String>> {
+        let name = norm(name);
+        if !self.event.as_ref()?.added().iter().any(|m| norm(m) == name) { return None }
+        let of: Vec<_> = self.ext.get(MEANS)?.as_object()?.iter().filter(|(n, _)| norm(n) == name).collect();
+        let [(_, keys)] = of[..] else { return None };
+        let keys: Vec<String> = keys.as_array()?.iter().map(|k| k.as_str().map(String::from)).collect::<Option<_>>()?;
+        (2..=MAX_VOUCH_NODES + 1).contains(&keys.len()).then_some(keys)
     }
 
     /// `AFTER`, of any event but a vouch.

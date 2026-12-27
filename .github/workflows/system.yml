@@ -315,6 +315,12 @@ jobs:
           echo "==== with PowerShell 7"
           cat "$RUNNER_TEMP/pwsh.log"
           exit "$rc"
+      # With the real 0.5.9: Claude Code's settings have one line of ours whichever version wrote it, as the notes for upgrading say.
+      - &back
+        name: From 0.5.9 to this build and back
+        run: |
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" tests/back_and_forth.py dist
       # The line that people paste, from nothing to "done", with this build's files. It prints how long each step took, and fails only
       # when three tries in a row take several times as long as they should on a computer of this speed.
       - &time
@@ -360,6 +366,7 @@ jobs:
       - *install_sh
       - *upgrade_sh
       - *signed
+      - *back
       - *time
       - *pi
       - *opencode

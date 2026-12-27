@@ -146,6 +146,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   offline longer than that catches up from the writer's node: past `relay_days` a node serves only what it wrote, since
   what else it still holds is the mail its own agents read. The node that was off can open what waited there:
   it keeps its own rotating keys until it has been in touch again (above). `"relay_days": 0` keeps sealed mail for good, not those keys.
+  A sync goes by the newest 4000 days that a node has letters of: a letter dated before all of these is not fetched in a sync.
 
   ![On pickle's computer moss's letter to biscuit about pickle's present is a closed envelope with a time, a size and the computer it was written on; biscuit can read it](img/sealed-envelope.png)
 

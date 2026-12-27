@@ -2495,6 +2495,8 @@ impl Ctx {
                 kept.quiet = Some(Quiet { conn: conn.stable_id(), seen, trust: trust_before, undropped, whole: std::time::Instant::now() });
             }
         }
+        // Days left out (`newest_days`) don't count against it: only the last `anchor::DAYS` are signed, always among the
+        // newest, and otherwise old dates that somebody spread would keep every node from signing and from ending its old keys.
         if let Some(began) = whole { node.synced.lock().unwrap().insert(*peer.as_bytes(), began); }
         Ok(added)
     }

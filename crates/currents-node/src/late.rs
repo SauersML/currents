@@ -152,6 +152,17 @@ impl Node {
         }).collect())
     }
 
+    /// Whether an add that still holds in `current` lets in this very `agent` (`meant`).
+    pub(crate) fn added_as(&self, current: &str, agent: &Agent, known: &[Agent]) -> anyhow::Result<bool> {
+        let Some((_, adds)) = self.state_and_adds(current)? else { return Ok(false) };
+        let name = norm(&agent.name);
+        let Some(ids) = adds.stay.get(&name) else { return Ok(false) };
+        Ok(self.store.event_steps(current)?.iter().filter(|s| ids.contains(&s.0)).any(|(env, ts, _, meta, _, _, row)| {
+            let means = Meta::stored(meta).ok().and_then(|m| m.means(&name));
+            self.meant(&Added { env: env.clone(), row: *row, ts: ts.clone(), from: ts.clone(), means }, agent, known).is_ok()
+        }))
+    }
+
     /// Whether `add` means this very `agent`: its key and each computer that certifies it, and `known` has the key under no other name.
     pub(crate) fn meant(&self, add: &Added, agent: &Agent, known: &[Agent]) -> Result<(), Why> {
         let means = add.means.as_ref().ok_or(Why::Unsaid)?;

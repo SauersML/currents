@@ -2512,19 +2512,37 @@ impl Node {
     /// Adds `names` to a current as `who`: the membership event, the grants of a private current's history, then the
     /// creator's vouch (or, in another member's open current, the grant of its membership events). Returns a note.
     pub fn current_add(&self, who: &Caller, current: &str, names: &[String]) -> Result<String, ApiError> {
-        self.current_add_by(who, current, names, By::default())
+        Ok(self.current_add_by(who, current, names, By::default())?.0)
     }
 
     /// The same for whoever joined with invites of `who`.
-    pub(crate) fn current_add_joined(&self, who: &Caller, current: &str, names: &[String]) -> Result<String, ApiError> {
+    /// Also who of them is in it by now but lacks something that goes with an add, and why: the same again gives them only that.
+    pub(crate) fn current_add_joined(&self, who: &Caller, current: &str, names: &[String]) -> Result<(String, HashMap<String, ApiError>), ApiError> {
         self.current_add_by(who, current, names, By { joins: true, ..Default::default() })
     }
 
-    fn current_add_by(&self, who: &Caller, current: &str, names: &[String], by: By) -> Result<String, ApiError> {
+    fn current_add_by(&self, who: &Caller, current: &str, names: &[String], by: By) -> Result<(String, HashMap<String, ApiError>), ApiError> {
         use currents_core::{current::Event, Mode};
-        let ev = Event::Add { members: names.to_vec() };
         let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
-        let plan = self.current_plan(current, &who.name, Some(&ev), &members, &agents)?;
+        let joins = by.joins;
+        // A join that is tried again gets what is missing: no second add for whom one lets in already, with the key and computer of now.
+        let mut to_add = names.to_vec();
+        if joins {
+            let mut there = HashSet::new();
+            for n in names {
+                if let Some(a) = currents_core::members::named(&agents, n).next() { if self.added_as(current, a, &agents)? { there.insert(n); } }
+            }
+            to_add.retain(|n| !there.contains(n));
+        }
+        let ev = Event::Add { members: to_add.clone() };
+        let plan = self.current_plan(current, &who.name, Some(&ev).filter(|_| !to_add.is_empty()), &members, &agents)?;
+        // Which of the current's letters somebody who joined has already.
+        let had = |n: &str| -> Result<HashSet<String>, ApiError> {
+            match currents_core::members::named(&agents, n).next().filter(|_| joins) {
+                Some(a) => Ok(self.store.keys_had(current, std::iter::once(a.key).chain(a.homes.iter().copied()).map(|k| fmt_key(&k)))?),
+                None => Ok(HashSet::new()),
+            }
+        };
         if plan.mode == Mode::Private {
             let state = self.current_state(current)?;
             for n in names.iter().filter(|n| !agents.iter().any(|a| currents_core::addr::same(&a.name, n)) && !key_is_coming(&members, n)) {
@@ -2536,9 +2554,11 @@ impl Node {
         // Mixed network (not v2-only): a new member whose ML-KEM key is not here is waited for (a node that just
         // joined syncs it within seconds), checked before anything is posted; after KEM_GRACE_MS it is taken for an
         // older node, which gets the current and its v1 history (it cannot read v2 envelopes anyway). The same clock as
-        // `post`'s, so the add's own posts then go out at once.
+        // `post`'s, so the add's own posts then go out at once. In a network that is v2-only nothing goes without the key, and that is
+        // said before a guard is asked.
         let mut classical: HashSet<String> = HashSet::new();
-        if plan.mode == Mode::Private && !self.v2_only() {
+        if plan.mode == Mode::Private {
+            let v2_only = self.v2_only();
             let now = now_millis();
             let mut pending = Vec::new();
             for n in names {
@@ -2546,7 +2566,7 @@ impl Node {
                 if missing.is_empty() {
                     continue;
                 }
-                if !missing.iter().fold(true, |all, k| self.kem_waited(k, now) && all) {
+                if !missing.iter().fold(true, |all, k| self.kem_waited(k, now) && all) || v2_only {
                     pending.push(n.as_str());
                 }
                 classical.insert(n.clone());
@@ -2561,7 +2581,11 @@ impl Node {
         // What it can't be shown is not passed on.
         let mut can: HashMap<String, bool> = HashMap::new(); // each is opened once for this
         let mut earlier = || -> Result<(Vec<GrantItem>, usize), ApiError> {
-            let all: Vec<GrantItem> = self.current_keys(who, current)?.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+            let mut all: Vec<GrantItem> = self.current_keys(who, current)?.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+            if joins {
+                let had = names.iter().map(|n| had(n)).collect::<Result<Vec<_>, _>>()?;
+                all.retain(|i| had.iter().any(|h| !h.contains(&i.env)));
+            }
             let (mut items, before) = (Vec::new(), all.len());
             for i in all {
                 let known = can.get(&i.env).copied();
@@ -2578,8 +2602,8 @@ impl Node {
             seen.extend(items.iter().map(|i| i.env.clone()));
             self.history_may_go(who, current, names, &items)?
         } else { vec![] };
-        let text = format!("added {}", names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", "));
-        self.post_by(who, &json!({ "to": plan.to, "thread": current, "text": text, "mode": plan.mode.as_str(), "room": current, "event": ev }), None, by).map(|p| seen.insert(p.row.env_id.clone()))?;
+        let text = format!("added {}", to_add.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", "));
+        if !to_add.is_empty() { self.post_by(who, &json!({ "to": plan.to, "thread": current, "text": text, "mode": plan.mode.as_str(), "room": current, "event": ev }), None, by).map(|p| seen.insert(p.row.env_id.clone()))?; }
         self.gone(leaves);
         // What was posted while the guard looked: those who came since don't have it, and it goes to them only if they may.
         let mut kept_back = None;
@@ -2591,6 +2615,21 @@ impl Node {
                 Err(e) => kept_back = Some(format!("; what was posted there just now was not passed on to them: {}", e.message)),
             }
             kept_back.get_or_insert_default().push_str(&crate::leaving::unseen(unseen));
+        }
+        // The add is out. What fails from here on for some who joined together holds up none of the others, and is told by name.
+        let mut undone: HashMap<String, ApiError> = HashMap::new();
+        let creator = currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name));
+        if joins && creator {
+            // First, as the grants of a long history can use up the hour.
+            let last = self.latest_vouch(current, &members)?;
+            let lacks = |n: &String| currents_core::members::named(&agents, n).next()
+                .is_some_and(|a| !last.iter().any(|v| currents_core::addr::same(&v.name, n) && v.key == fmt_key(&a.key)));
+            if !to_add.is_empty() || plan.mode != Mode::Private || names.iter().any(lacks) {
+                if let Err(e) = self.send_vouch(who, current, None) {
+                    tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
+                    undone.extend(names.iter().map(|n| (n.clone(), e.clone())));
+                }
+            }
         }
         let mut note = String::new();
         if plan.mode == Mode::Private {
@@ -2607,8 +2646,13 @@ impl Node {
                     v1_only.push(format!("{n} {}", v1.len()));
                     v1
                 } else { keys.clone() };
-                let items: Vec<GrantItem> = keys.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
-                self.post_grants(who, json!({ "to": n, "thread": current, "mode": "private" }), None, &items, None)?;
+                let mut items: Vec<GrantItem> = keys.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+                if joins { let had = had(n)?; items.retain(|i| !had.contains(&i.env)); }
+                match self.post_grants(who, json!({ "to": n, "thread": current, "mode": "private" }), None, &items, None) {
+                    Ok(_) => {}
+                    Err(e) if joins => { undone.insert(n.clone(), e); }
+                    Err(e) => return Err(e),
+                }
             }
             let older = if v1_only.is_empty() { String::new() }
                         else { format!(" (on an older node, fewer: {})", v1_only.join(", ")) };
@@ -2625,14 +2669,18 @@ impl Node {
                 note = format!(". Not everybody gets this current{earlier} at once. {hangs}{older}");
             }
         }
-        if currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
+        if creator && !joins {
             if let Err(e) = self.send_vouch(who, current, None) {
                 tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
             }
-        } else if plan.mode != Mode::Private {
-            self.grant_open_events(who, current, None)?;
+        } else if !creator && plan.mode != Mode::Private {
+            match self.grant_open_events(who, current, None) {
+                Ok(_) => {}
+                Err(e) if joins => undone.extend(names.iter().map(|n| (n.clone(), e.clone()))),
+                Err(e) => return Err(e),
+            }
         }
-        Ok(note)
+        Ok((note, undone))
     }
 
     /// A new current `who/name` (private with full history, or open) with `members` that this host knows; returns the
@@ -6368,6 +6416,62 @@ pub(crate) mod tests {
             assert_eq!(told.len(), late as usize, "{told:?}");
             if late { assert!(told[0].starts_with("h.finn joined") && told[0].ends_with("currents current add h.eve/plan @h.finn"), "{told:?}"); }
         }
+    }
+
+    /// Fifty join together, and what the inviter may send in an hour is less than the earlier letters need for all. Each hour gets
+    /// some further, and nothing is sent twice: one add, one vouch, each key once for each.
+    #[test]
+    fn a_batch_that_needs_more_than_an_hour_gets_everything_in_the_end() {
+        const OF: usize = 5000;
+        let (node, _, _, _) = homes();
+        let [eve] = callers(&node, ["h.eve"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        for i in 0..GRANT_CHUNK + 6 { node.rates.lock().unwrap().clear(); node.current_send(&eve, "h.eve/plan", json!({ "text": format!("letter {i}") }), None).unwrap(); }
+        let earlier: Vec<String> = node.store.current_keys("h.eve/plan", &eve, false).unwrap().into_iter().map(|k| k.0).collect();
+        let who: Vec<(String, Caller)> = (0..50).map(|i| { let [c] = callers(&node, [&*format!("h.n{i:02}").leak()]); (c.name.clone(), c) }).collect();
+        for (n, _) in &who { joined_with(&node, n, n, "h.eve/plan"); }
+        let complete = || who.iter().filter(|(_, c)| {
+            let had = node.store.keys_had("h.eve/plan", [c.key.clone()].into_iter()).unwrap();
+            earlier.iter().all(|e| had.contains(e))
+        }).count();
+        let mut rounds = Vec::new();
+        for _ in 0..8 {
+            {
+                let mut rates = node.rates.lock().unwrap();
+                rates.clear();
+                rates.insert((eve.sub.clone(), "receipt"), vec![now_millis(); OF - 41]);
+            }
+            crate::invite::try_again_now(&node);
+            crate::invite::complete_held(&node);
+            rounds.push(complete());
+            if crate::invite::inviters(&node).is_empty() { break }
+        }
+        assert!(rounds[0] > 0 && rounds[0] < 50 && rounds.len() > 1, "{rounds:?}");
+        assert_eq!(rounds.last(), Some(&50), "{rounds:?}");
+        let n = |what: &str| node.store.read().query_row(&format!("SELECT count(*) FROM messages WHERE {what}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(n(r#"kind = 'event' AND meta LIKE '%"add"%'"#), 1);
+        // Two grants each: the keys of the letters and events of before are more than one holds.
+        assert_eq!(n("kind = 'grant'"), 100);
+        let last = node.latest_vouch("h.eve/plan", &node.members.read().unwrap().clone()).unwrap();
+        assert!(who.iter().all(|(n, _)| last.iter().any(|v| v.name == *n)));
+    }
+
+    /// A removal that doesn't count, as somebody else than the creator wrote it for a third, keeps nobody out who joined.
+    #[test]
+    fn a_removal_that_doesnt_count_keeps_no_join_out() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn, gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
+        node.new_current(&eve, "plan", &["h.gus".into()], "", false).unwrap();
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // As a changed node could write it: the event of eve's own removal, with gus as its writer.
+        node.current_op(&eve, &json!({ "op": "add", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+        node.store.conn().execute(r#"DELETE FROM messages WHERE kind = 'event' AND meta LIKE '%"add"%'"#, []).unwrap();
+        assert_eq!(node.store.conn().execute(r#"UPDATE messages SET sender = ? WHERE kind = 'event' AND meta LIKE '%"remove"%'"#, [&gus.name]).unwrap(), 1);
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
     }
 
     /// The same in a batch: finn stays out, the others get in.

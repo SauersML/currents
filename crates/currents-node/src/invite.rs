@@ -1351,11 +1351,15 @@ pub(crate) fn end_joins(node: &Node) -> anyhow::Result<()> {
 /// again must not come back by an add that is still being tried. An add alone settles nothing: the keys that go with it may
 /// have failed.
 fn gone_from(node: &Node, current: &str) -> anyhow::Result<std::collections::HashMap<String, (i64, String)>> {
-    use currents_core::current::{Event, Meta};
+    use currents_core::current::{creator_of, Event, Meta};
     let mut out = std::collections::HashMap::new();
     for (_, ts, sender, meta, _, received, _) in node.store.event_steps(current)?.iter() {
         let names = match Meta::stored(meta).ok().and_then(|m| m.event) {
-            Some(Event::Remove { members }) => members,
+            // Somebody else's removal counts only if the creator wrote it, as in the fold.
+            Some(Event::Remove { mut members }) => {
+                if !creator_of(current).is_some_and(|c| currents_core::addr::same(c, sender)) { members.retain(|m| currents_core::addr::same(m, sender)); }
+                members
+            }
             Some(Event::Leave {}) => vec![sender.clone()],
             _ => continue,
         };
@@ -1382,7 +1386,7 @@ fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError
     let gone = gone_from(node, current)?;
     let stays = |j: &Join, n: &str| gone.get(&norm(n)).is_none_or(|(came, _)| *came < j.at);
     let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| stays(j, n)).cloned()).collect();
-    let note = if names.is_empty() { String::new() } else { node.current_add_joined(&joins[0].who, current, &names)? };
+    let (note, mut undone) = if names.is_empty() { Default::default() } else { node.current_add_joined(&joins[0].who, current, &names)? };
     // Written before the join, it came here only after it: whoever invited can't know why they aren't in it. A removal since the join
     // is somebody's wish and says so in the current.
     let state = node.current_state(current)?;
@@ -1391,6 +1395,8 @@ fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError
     let out: Vec<&String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| early(j, n))).collect();
     let told = out.is_empty() || left_out(node, current, &joins[0].who, &out);
     for j in joins {
+        // In it by now, but without all that goes with the add: only that is tried again.
+        if let Some(e) = j.names.iter().find_map(|n| undone.remove(n)) { not_added(node, current, j, e); continue }
         node.join_retry.lock().unwrap().remove(&j.nonce);
         // Not told: at the next look.
         if !told && j.names.iter().any(|n| early(j, n)) { continue }
@@ -1416,7 +1422,8 @@ fn left_out(node: &Node, current: &str, who: &crate::node::Caller, names: &[&Str
 }
 
 /// A join whose add was refused: what may pass is tried again, first soon and then once an hour, and whoever invited hears of it
-/// when it comes to that. What can't pass is told at once, or the current stays closed to them without a word.
+/// when it comes to that. What can't pass is told at once, or the current stays closed to them without a word. Those that are in it by now
+/// lack only what goes with the add.
 fn not_added(node: &Node, current: &str, join: &Join, e: ApiError) {
     let Join { nonce, names, from, who, .. } = join;
     let names = names.join(", ");
@@ -1426,6 +1433,8 @@ fn not_added(node: &Node, current: &str, join: &Join, e: ApiError) {
         tracing::debug!("adding {names} to {current} for {from}: waiting for an ML-KEM key ({})", e.message);
         return;
     }
+    let inside = node.current_state(current).ok().flatten().is_some_and(|s| join.names.iter().all(|n| s.is_member(n)));
+    let but = if inside { format!("and is in {current}, but can't read all of its earlier letters") } else { format!("but isn't in {current}") };
     if e.status >= 500 || e.status == 409 || e.status == 429 {
         let mut all = node.join_retry.lock().unwrap();
         let (next, wait) = all.entry(nonce.clone()).or_insert((Instant::now(), Duration::from_secs(5)));
@@ -1436,7 +1445,7 @@ fn not_added(node: &Node, current: &str, join: &Join, e: ApiError) {
         *wait = (*wait * 4).min(hourly);
         drop(all);
         if first {
-            let text = format!("{names} joined with your invite, but isn't in {current} yet: {}. It is tried again every hour.", e.message.trim_end_matches('.'));
+            let text = format!("{names} joined with your invite, {but} yet: {}. It is tried again every hour.", e.message.trim_end_matches('.'));
             match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(current)) {
                 Ok(row) => if let Some(row) = row { let _ = node.events.send(row.id); },
                 Err(e) => tracing::warn!("could not tell {from}: {e:#}"),
@@ -1445,7 +1454,7 @@ fn not_added(node: &Node, current: &str, join: &Join, e: ApiError) {
         return;
     }
     let full = node.current_state(current).ok().flatten().is_some_and(|s| currents_core::current::fits(&s, &join.names).is_err());
-    let text = format!("{names} joined with your invite, but isn't in {current}: {}. {}: currents current add {current} {}", e.message.trim_end_matches('.'),
+    let text = format!("{names} joined with your invite, {but}: {}. {}: currents current add {current} {}", e.message.trim_end_matches('.'),
                        if full { "When there is room" } else { "Once that is mended" },
                        join.names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
     match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(current)) {

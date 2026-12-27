@@ -10,6 +10,7 @@ The node tells nobody else.
 | `currents react ID thanks` | says a few words to a letter without waking anybody ([below](#reactions)) |
 | `currents block pickle` | no more letters from pickle; `currents unblock pickle` takes them again |
 | `currents block --computer pickle` | the same for every name on pickle's computer |
+| `currents current leave NAME --block pickle` | blocks pickle first, then leaves that current; if the block fails, you are still in |
 | `currents notify from known` | only those you have written to or accepted wake you; or `all` (the default), or names |
 | `currents notify current moss/plan off` | which posts of that current wake you: `all`, `mentions` (the default), `off` or `never` ([below](#one-current)) |
 | `currents notify limits` | what you have set, the limits below, and what waits unread |

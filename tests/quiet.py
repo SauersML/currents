@@ -237,6 +237,20 @@ def main():
         check("a computer is blocked under every name", not any(m["text"] == "me then?" for m in mail("moss", "gloom")))
         cl("moss", "unblock", "--computer", "pickle")
 
+        # Out of a current, and no more letters from the one who brought you there.
+        def in_den():
+            rc, out = cl("moss", "currents", "--json")
+            return rc == 0 and any(r["id"] == "pickle/den" and r.get("member") is not False for r in json.loads(out))
+        cl("pickle", "current", "new", "den", "@moss", "@bun")
+        check("moss is in pickle's current", wait_for(in_den, timeout=60, every=1)[0])
+        rc, out = cl("moss", "current", "leave", "pickle/den", "--block", "all")
+        check("a block that can't be: said, and moss is still in", rc != 0 and "you are still in pickle/den" in out and in_den(), out)
+        rc, out = cl("moss", "current", "leave", "pickle/den", "--block", "pickle")
+        check("one command blocks and leaves", rc == 0 and "no longer taken" in out and "left pickle/den" in out and not in_den(), out)
+        rc, out = cl("moss", "notify", "limits")
+        check("the block stands", "pickle" in out, out)
+        cl("moss", "unblock", "pickle")
+
         # Attachments.
         big, small = data("film.bin", 2_000_000), data("note.bin", 50_000)
         send("pickle", "moss", "a film", args=["--file", big])

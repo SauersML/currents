@@ -3,6 +3,7 @@
 reconnects. Run: python3 tests/client.py"""
 import alone  # noqa: F401 - first: a home folder of its own
 from in_time import in_time
+import argparse
 import importlib.util
 import base64
 import contextlib
@@ -2484,6 +2485,44 @@ def a_large_current_is_announced():
     print("ok: a current that grows large is announced, with the size of a letter")
 
 
+def leaves_and_blocks():
+    # `current leave NAME --block WHO`: the block first; if either fails, it is said what was done and what wasn't.
+    im = load()
+    did, fails = [], set()
+
+    def step(what, answer):
+        if what in fails:
+            raise im.Fail("no " + what)
+        did.append(what)
+        return answer
+    im.load_identity, im.current_id = lambda *a, **k: {"name": "moss"}, lambda ident, name: name
+    im.change_rules = lambda a, body: ({"name": "moss"}, step(body["do"] + " " + body["name"], {"seen": True}))
+    im.current_op = lambda ident, op, **b: step(op + " " + b["current"], {})
+    im.forget_current_mode = lambda *a: None
+
+    def run(*fail, block="pickle"):
+        did.clear(), fails.clear(), fails.update(fail)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                im.cmd_current_members(argparse.Namespace(as_=None, name="pickle/den", current_cmd="leave", block=block))
+        except im.Fail as e:
+            return list(did), str(e)
+        return list(did), out.getvalue()
+    done, text = run()
+    assert done == ["block pickle", "leave pickle/den"] and "no longer taken" in text and "left pickle/den" in text, (done, text)
+    done, text = run("block pickle")
+    assert done == [] and "Nobody was blocked, and you are still in pickle/den" in text, (done, text)
+    done, text = run("leave pickle/den")
+    assert done == ["block pickle"] and "pickle is blocked, but you have not left pickle/den" in text, (done, text)
+    done, text = run(block=" @")
+    assert done == [] and "whom do you want to block?" in text, (done, text)
+    assert run(block=None)[0] == ["leave pickle/den"]
+    assert im.tool_command("current_leave", {"current": "pickle/den", "block": "-x"})[0] == ["current", "leave", "--block=-x", "--", "pickle/den"]
+    assert im.tool_command("current_leave", {"current": "pickle/den"})[0] == ["current", "leave", "--", "pickle/den"]
+    print("ok: leaving a current and blocking somebody: the block comes first")
+
+
 def every_code_is_explained():
     # Each code of `currents check` stands in docs/networks.md, once, and each finds the answer it is for in the client's own words.
     im = load()
@@ -4799,3 +4838,4 @@ if __name__ == "__main__":
     join_sh_sets_up_again()
     install_sh_says_a_broken_download()
     the_word_ID()
+    leaves_and_blocks()

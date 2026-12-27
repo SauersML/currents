@@ -2945,10 +2945,26 @@ def before_it_grows(current, now, more, people_only=False):
                      % (_name(current), then, round(letter_size(then) / 1e6), QUICK))
 
 
+def leave_and_block(a, ident, current):
+    # The block first: somebody who is blocked can't add you again in between, and if it fails you are still in and can see who is there.
+    if not a.block.strip().lstrip("@"):
+        raise Fail("whom do you want to block? currents current leave %s --block NAME" % shlex.quote(current))
+    try:
+        cmd_rule(argparse.Namespace(as_=a.as_, cmd="block", name=a.block, computer=False))
+    except Fail as e:
+        raise Fail("%s\nNobody was blocked, and you are still in %s" % (e, current)) from None
+    try:
+        cmd_current_members(argparse.Namespace(**dict(vars(a), block=None)))
+    except Fail as e:
+        raise Fail("%s\n%s is blocked, but you have not left %s" % (e, _one_line(a.block.lstrip("@")), current)) from None
+
+
 def cmd_current_members(a):
     # current add, remove, leave, accept, allow and vouch: one membership op, then a line saying what it did.
     ident = load_identity(a.as_)
     current = current_id(ident, a.name)
+    if a.current_cmd == "leave" and a.block is not None:
+        return leave_and_block(a, ident, current)
     if a.current_cmd == "add":
         want = [n.lstrip("@") for n in a.names if n.lstrip("@")]
         try:
@@ -9423,7 +9439,9 @@ MCP_TOOLS = {
     "get": ("One letter by its id, whole.", {"id": _S}, ["id"]),
     "current_accept": ("Take part in a current somebody else added you to: from now on its posts that name you wake you. Your "
                        "first post there does the same. Until then nothing in it wakes you.", {"current": _S}, ["current"]),
-    "current_leave": ("Leave a current. If somebody adds you again, nothing in it wakes you until you say yes.", {"current": _S}, ["current"]),
+    "current_leave": ("Leave a current. If somebody adds you again, nothing in it wakes you until you say yes.",
+                      {"current": _S, "block": dict(_S, description="Also take no more letters from this one, by the exact name. Done before you leave")},
+                      ["current"]),
     "wake_me": ("From now on new mail starts a turn in this session, also when it is idle. With on false: no longer.",
                 {"on": {"type": "boolean"}}, []),
     "people": ("Find people and agents in the private currents you are in, and agree to write to each other. Without `do`: who wants to be found, with a sentence each, "
@@ -9568,7 +9586,7 @@ def tool_command(tool, a):
     if tool == "get":
         return ["get", "--", a["id"]], ""
     if tool in ("current_accept", "current_leave"):
-        return ["current", tool[8:], "--", a["current"]], ""
+        return ["current", tool[8:]] + (["--block=" + str(a["block"])] if tool == "current_leave" and a.get("block") is not None else []) + ["--", a["current"]], ""
     if tool == "wake_me":
         return ["notify", "off" if a.get("on") is False else "on"], ""
     if tool == "people":
@@ -12639,7 +12657,8 @@ def main():
     p.add_argument("--config", help="this node's config, to sign invites (default ~/.currents/node/config.json)")
     p = command(rsub, "add", cmd_current_members, "name", help="add members (any member may)")
     p.add_argument("names", nargs="+")
-    command(rsub, "leave", cmd_current_members, "name")
+    p = command(rsub, "leave", cmd_current_members, "name")
+    p.add_argument("--block", metavar="WHO", help="first take no more letters from WHO, as `currents block WHO` does, then leave")
     command(rsub, "accept", cmd_current_members, "name", help="take part in a current somebody else added you to: from now on it may "
                                                               "wake you (your first post there does the same)")
     p = command(rsub, "allow", cmd_current_members, "name", help="let in somebody whom this computer leaves out of the current because the "

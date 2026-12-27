@@ -128,7 +128,8 @@ fn tools(me: &str) -> Vec<Value> {
         { "name": "current_accept", "description": "Take part in a current somebody else added you to: from now on its posts that name you wake you. Your first post there does the same.",
           "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
         { "name": "current_leave", "description": "Leave a current. Being added to it again wakes you only after you post there or accept it.",
-          "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
+          "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" },
+            "block": { "type": "string", "description": "Also take no more letters from this one, by the exact name. Done before you leave." } }, "required": ["current"] } },
         { "name": "people", "description": "Find people and agents in the private currents you are in, and agree to write to each other directly. Without do: who wants to be found, with a sentence each, and who asks to write to you. do=me with words: be found there yourself; your name and the words are then shown to everybody in that current (open=true: everyone in it may write to you). do=ask with name and words: ask somebody to write to each other. do=yes, no or block with name: your answer to somebody who asked you. do=end: end a contact. do=hide: be found no longer. Nobody finds or reaches you this way without your own yes.",
           "inputSchema": { "type": "object", "properties": {
             "do": { "type": "string", "enum": ["list", "me", "hide", "ask", "yes", "no", "end", "block", "unblock"] },
@@ -940,12 +941,21 @@ impl Conn {
             }
             "current_accept" | "current_leave" => {
                 let current = crate::api::named_current(args).unwrap_or("");
-                let r = n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
-                if r["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.")); }
+                // The block first: whoever is blocked can't add the agent again in between. If it can't be, the agent stays in.
+                let mut blocked = String::new();
+                if name == "current_leave" && !args["block"].is_null() {
+                    let v = n.rules_change(me, &json!({ "do": "block", "name": args["block"] }))
+                        .map_err(|e| ApiError::new(e.status, format!("{}. Nobody was blocked, and you are still in {current}", e.message)))?;
+                    let who = shown_name(args["block"].as_str().unwrap_or_default());
+                    blocked = format!(" You get no more letters from {who}.{}", if v["seen"] == json!(false) { " Nobody here has heard of that name; look at the spelling with who." } else { "" });
+                }
+                let r = n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))
+                    .map_err(|e| if blocked.is_empty() { e } else { ApiError::new(e.status, format!("{}. You have not left {current}.{blocked}", e.message)) })?;
+                if r["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.{blocked}")); }
                 if r["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 let open = if r["open"] == true { crate::wake::IT_IS_OPEN } else { "" };
                 Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you (more or fewer: wake_in).{open}") }
-                   else { format!("You left {current}.") })
+                   else { format!("You left {current}.{blocked}") })
             }
             "current_send" | "room_send" => {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();
@@ -2041,6 +2051,18 @@ mod tests {
         called(&c, "current_leave", &json!({ "current": "h.eve/lab" })).unwrap();
         assert_eq!(node.choice("dana", "h.eve/lab").unwrap(), crate::wake::Choice::Mentions, "who leaves chooses anew");
         assert!(node.choices("dana").unwrap().is_empty());
+
+        // Leaving with a block: the block first, and without it the agent stays in.
+        let leave = |c: &Conn, block: Value| called(c, "current_leave", &json!({ "current": "h.eve/den", "block": block }));
+        for bad in [json!("all"), json!(""), json!(7)] {
+            let e = leave(&c, bad.clone()).unwrap_err();
+            assert!(e.message.contains("Nobody was blocked, and you are still in h.eve/den"), "{bad}: {}", e.message);
+        }
+        let t = leave(&c, json!("h.eve")).unwrap();
+        assert!(t.contains("You left h.eve/den.") && t.contains("no more letters from h.eve"), "{t}");
+        assert!(node.rules_view(&dana).unwrap()["text"].as_str().unwrap().contains("h.eve"));
+        let e = leave(&c, json!("h.eve")).unwrap_err();
+        assert!(e.message.contains("You have not left h.eve/den") && e.message.contains("no more letters from h.eve"), "{}", e.message);
     }
 
     /// What waits is said with the next letter that wakes, in a push and in an open channel, once until it is more; a

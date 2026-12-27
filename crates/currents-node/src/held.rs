@@ -405,6 +405,8 @@ mod tests {
             for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
         }
         mac.opts.fixed_hold_ms = Some(120_000);
+        // As at every start, before any mail: only then does the store take a changed trust file.
+        mac.store.bind_roster(&mac.me(), &mac.members.read().unwrap()).unwrap();
         with_notices(&mac);
         mac.new_current(&bob, "plan", &["dana".to_string()], "", false).unwrap();
         (mac, pod, bob)

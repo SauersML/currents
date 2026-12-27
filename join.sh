@@ -463,7 +463,12 @@ m.set_main_name(sys.argv[2]); sys.exit(3 if m.notify_is_off(sys.argv[2]) else 0)
 }
 step "setting up the agent programs that are here"
 if [ -n "$NEW" ]; then
-    wait "$REST" || true
+    # The node may have ended just as it was asked something. It runs again now, and what is set up already stays as it is.
+    if ! wait "$REST" || grep -qE 'incomplete HTTP response|cannot reach ' "$WORK/programs" "$WORK/details"; then
+        cat "$WORK/details" "$WORK/programs" >>"$LOG"
+        "$IMC" --as "$NAME" after-join --inviter="$TEST_TO" --screen "$WORK/screen" >"$WORK/programs" 2>"$WORK/details" </dev/null \
+            || say "the agent programs here could not all be set up; run: $TYPED setup   (why: $LOG)"
+    fi
 else
     older_client >"$WORK/programs" 2>"$WORK/details"
 fi

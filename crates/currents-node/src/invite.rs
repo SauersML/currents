@@ -563,6 +563,7 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
     let committed = {
         let mut db = node.store.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
+        end_put_out(&tx, &list).map_err(anyhow::Error::from)?;
         f(&mut list, &fmt_key(&node.seed.public()), &tx)?;
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
@@ -1298,16 +1299,19 @@ fn over(node: &Node, names: &[String], current: &str, by: &str, at: i64) -> anyh
     if left.len() < names.len() {
         return Ok(Some((left, "of the names in that invite, not all are let in any more")));
     }
-    let later: Vec<(String, String)> = {
+    // One person can hold invites into several currents and use them all before the first add: each of them counts. (A removal in
+    // between has ended the earlier ones: `end_put_out`.) One into the same current takes the place of the earlier. One into
+    // none can be from a time when a removal ended nothing; then the inviter is asked.
+    let later: Vec<String> = {
         let db = node.store.read();
         let mut st = db.prepare("SELECT name, room FROM join_invites WHERE spent_by = ? AND spent_ms > ?")?;
-        let rows = st.query_map(rusqlite::params![by, at], |x| Ok((x.get(0)?, x.get(1)?)))?;
-        rows.collect::<rusqlite::Result<_>>()?
+        let rows = st.query_map(rusqlite::params![by, at], |x| Ok((x.get::<_, String>(0)?, x.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter()
+            .filter(|(n, _)| n.split(',').any(|n| names.iter().any(|m| currents_core::addr::same(m, n)))).map(|(_, room)| room).collect()
     };
-    let mut later = later.into_iter().filter(|(n, _)| n.split(',').any(|n| names.iter().any(|m| currents_core::addr::same(m, n)))).peekable();
-    if later.peek().is_some() {
-        let whom = if later.any(|(_, room)| room == current) { vec![] } else { names.to_vec() };
-        return Ok(Some((whom, "their computer has used a later invite since, which wasn't for that current")));
+    if later.iter().any(|room| room == current) { return Ok(Some((vec![], "a later invite into the same current took its place"))); }
+    if later.iter().any(String::is_empty) {
+        return Ok(Some((names.to_vec(), "their computer has used a later invite since, which was for no current")));
     }
     Ok((now_millis() - at > JOIN_MS).then(|| (names.to_vec(), "their computer sent no key for them within 14 days")))
 }
@@ -1331,18 +1335,17 @@ fn ends(node: &Node, nonce: &str, from: &str, current: &str, whom: &[String], wh
     let _ = joined_seen(node, from, nonce);
 }
 
-/// The trust file changed: joins that wait for their add end at once with the computer that was put out, so that nothing is left of
-/// them when it comes back before the next look.
-pub(crate) fn end_joins(node: &Node) -> anyhow::Result<()> {
-    let open: Vec<(String, String, String, String)> = {
-        let db = node.store.read();
-        let mut st = db.prepare("SELECT nonce, name, from_, spent_by FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND room != ''")?;
-        let rows = st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    for (nonce, names, from, by) in open {
-        let names: Vec<String> = names.split(',').map(String::from).collect();
-        if covered(node, &names, &by).is_empty() { ends(node, &nonce, &from, "a current", &[], "the computer was put out"); }
+/// Joins that wait for their add end with the computer that was put out, so that nothing is left of them when it comes back. Asked when
+/// the node starts, whenever it takes a new trust file, and before it changes that file itself: somebody else may have put a
+/// computer out just before, and this node would only see that it is there.
+pub(crate) fn end_put_out(db: &rusqlite::Connection, list: &MemberList) -> rusqlite::Result<()> {
+    let mut st = db.prepare("SELECT nonce, name, spent_by FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND room != ''")?;
+    let open: Vec<(String, String, String)> = st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (nonce, names, by) in open {
+        let entry = list.nodes.iter().find(|n| n.key == by);
+        if !names.split(',').any(|m| entry.is_some_and(|n| n.covers(m))) {
+            db.execute("UPDATE join_invites SET told = 1 WHERE nonce = ?", [&nonce])?;
+        }
     }
     Ok(())
 }
@@ -1785,6 +1788,40 @@ pub(crate) mod tests {
         assert!(e.status == 409 && e.message.contains("removed here since"), "{} {}", e.status, e.message);
         assert!(answer(&a, &b, &reply)["error"].as_str().unwrap().contains("removed here since"));
         assert!(a.members.read().unwrap().node_by_key(&b.seed.public()).is_none());
+    }
+
+    /// bob used an invite into plan and was put out before the add, by a hand in the trust file that this node had not read yet. Then
+    /// bob's computer, or another one, uses an invite into den: nothing is left of the one into plan. Without the removal both stay.
+    #[test]
+    fn a_removal_between_two_invites_ends_the_first() {
+        for case in ["stays", "same computer", "another computer", "node was off"] {
+            let mut a = node_on([6u8; 32], &["alice"]);
+            let (b, c) = (node_on([6u8; 32], &[]), node_on([6u8; 32], &[]));
+            let (plan, den) = (make(&a, "bob", "alice/plan"), make(&a, "bob", "alice/den"));
+            assert_eq!(answer(&a, &b, &reply_of(&b, &plan, "bob"))["ok"], true);
+            if case != "stays" {
+                let path = a.opts.members_file.clone().unwrap();
+                let mut list = a.members.read().unwrap().clone();
+                let key = fmt_key(&b.seed.public());
+                list.nodes.retain(|n| n.key != key);
+                list.scoped.retain(|n| n.key != key);
+                list.seq += 1;
+                std::fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+                if case == "node was off" {
+                    let (db, seed) = (a.store.conn().path().unwrap().to_string(), a.seed.clone());
+                    let opts = crate::node::Opts { public_url: "http://x".into(), relay: vec!["n0".into()], members_file: Some(path), ..Default::default() };
+                    drop(a);
+                    a = Node::new(crate::store::Store::open(std::path::Path::new(&db)).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(1).0);
+                }
+            }
+            let j = if case == "another computer" { &c } else { &b };
+            let v = answer(&a, j, &reply_of(j, &den, "bob"));
+            assert_eq!(v["ok"], true, "{case}: {v}");
+            let db = a.store.read();
+            let mut st = db.prepare("SELECT room FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 ORDER BY room").unwrap();
+            let open: Vec<String> = st.query_map([], |x| x.get(0)).unwrap().map(Result::unwrap).collect();
+            assert_eq!(open, if case == "stays" { vec!["alice/den", "alice/plan"] } else { vec!["alice/den"] }, "{case}");
+        }
     }
 
     /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with

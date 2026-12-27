@@ -1748,7 +1748,12 @@ async fn say(node: &Arc<Node>, to: &NodeEntry, call: Vec<u8>, wait: Duration) ->
     #[cfg(test)]
     {
         let stand_in = tests::STAND_INS.lock().unwrap().get(&to.key).cloned();
-        if let Some(f) = stand_in { return Ok(f(&serde_json::from_slice(&call).unwrap())); }
+        if let Some(f) = stand_in {
+            let call = serde_json::from_slice(&call).unwrap();
+            // On a thread of its own: it may take its time.
+            let r = tokio::time::timeout(wait, tokio::task::spawn_blocking(move || f(&call))).await;
+            return r.map(|r| r.unwrap()).map_err(|_| Unreached::Failed("no answer in time".into()));
+        }
     }
     let mut to = to.clone();
     if !node.members.read().unwrap().nodes.iter().any(|n| n.key == to.key) {
@@ -2076,13 +2081,21 @@ async fn leave_word(node: &Arc<Node>, id: &str, to: &str, pair: String, call: Ve
 
 /// Fetches what others left for this node. False: none of those who might have something was there.
 async fn look(node: &Arc<Node>, id: &str) -> bool {
+    look_for(node, id, LOOK).await
+}
+
+/// `most`: how long it goes on asking for more.
+async fn look_for(node: &Arc<Node>, id: &str, most: Duration) -> bool {
+    use futures::StreamExt;
     let i = id.to_string();
     let ready = blocking(node, move |n| {
         let c = group(&n.store.read(), &i)?.ok_or_else(|| bad(409, "no longer in this current"))?;
         let pass = my_pass(n, &n.store.read(), &c);
         Ok((pass, holders(n, &i, &me(n))?))
     }).await;
-    let Ok((pass, whom)) = ready else { return true };
+    let Ok((pass, mut whom)) = ready else { return true };
+    // The list's home first, the others in any order: nobody is always before the rest.
+    whom.sort_by_cached_key(|n| (n.key != home_of(id), currents_core::random_bytes::<8>()));
     if whom.is_empty() { return true; }
     let ask = |h: usize, got: Vec<String>, want: Vec<String>, secs: u64| {
         let (call, to) = (call_of(node, pass.clone(), What::Collect { got, want }), whom[h].clone());
@@ -2092,34 +2105,55 @@ async fn look(node: &Arc<Node>, id: &str) -> bool {
     let answers = futures::future::join_all((0..whom.len()).map(|h| ask(h, vec![], vec![], 15))).await;
     if answers.iter().all(Option::is_none) { return false; }
     let began = tokio::time::Instant::now();
+    let kept = now_millis() - TRIED_FOR_MS..now_millis() + 3_600_000;
     let mut todo: BTreeMap<(i64, String), Vec<usize>> = BTreeMap::new();
     for (h, r) in answers.iter().enumerate() {
-        for (id, ts) in r.iter().flat_map(|r| &r.there).take(NAMED).filter(|t| !waits(node, &t.0)) { todo.entry((*ts, id.clone())).or_default().push(h); }
+        for (id, ts) in r.iter().flat_map(|r| &r.there).take(NAMED).filter(|t| kept.contains(&t.1) && !waits(node, &t.0)) { todo.entry((*ts, id.clone())).or_default().push(h); }
     }
     let mut got: Vec<String> = Vec::new();
-    while let Some((first, from)) = todo.iter().next().map(|(k, v)| (k.clone(), v.clone())) {
+    // All of them at the same time, so whoever takes long keeps nobody else waiting; no item from two at once. Whoever has
+    // answered comes after those who are free already.
+    let (mut free, mut asked): (Vec<usize>, HashSet<String>) = ((0..whom.len()).collect(), HashSet::new());
+    let mut under_way = futures::stream::FuturesUnordered::new();
+    loop {
         // The rest at the next look.
-        let left = LOOK.saturating_sub(began.elapsed()).as_secs();
-        if left == 0 { break; }
-        let Some(h) = from.first().copied() else { todo.remove(&first); continue };
-        let want: Vec<String> = todo.iter().filter(|(_, v)| v.contains(&h)).map(|(k, _)| k.1.clone()).take(NAMED).collect();
-        let r = ask(h, vec![], want.clone(), left.min(60)).await;
-        // Its id is the hash of its signature: nobody can put another item in its place.
-        let mut items: Vec<(String, Left)> = r.into_iter().flat_map(|r| r.left).filter(|(id, l)| *id == id_of(l) && want.contains(id)).collect();
-        // Whoever gives nothing of what it named is not asked again.
-        if items.is_empty() { todo.values_mut().for_each(|v| v.retain(|x| *x != h)); continue; }
+        let left = most.saturating_sub(began.elapsed()).as_secs();
+        for h in std::mem::take(&mut free) {
+            let want: Vec<String> = todo.iter().filter(|(k, v)| left > 0 && v.contains(&h) && !asked.contains(&k.1)).map(|(k, _)| k.1.clone()).take(NAMED).collect();
+            if want.is_empty() { free.push(h); continue; }
+            asked.extend(want.iter().cloned());
+            let answer = ask(h, vec![], want.clone(), left.min(60));
+            under_way.push(async move { (h, want, answer.await) });
+        }
+        let Some((h, want, r)) = under_way.next().await else { break };
+        for id in &want { asked.remove(id); }
+        free.push(h);
+        let want: HashSet<String> = want.into_iter().collect();
+        let mut items: Vec<(String, Left)> = r.into_iter().flat_map(|r| r.left).filter(|(id, _)| want.contains(id)).collect();
         items.sort_by(|a, b| (&a.1.ts, &a.0).cmp(&(&b.1.ts, &b.0)));
-        let handed: HashSet<String> = items.iter().map(|i| i.0.clone()).collect();
-        if !handed.contains(&first.1) { if let Some(v) = todo.get_mut(&first) { v.retain(|x| *x != h); } }
-        todo.retain(|k, _| !handed.contains(&k.1));
-        got.extend(blocking(node, move |n| Ok(items.into_iter().filter_map(|(id, item)| match take_left(n, &item) {
-            Err(e) if e.status >= 500 && item.check(&network(n)).is_ok() => {
-                tracing::debug!("people: left for this node, not taken yet: {}", e.message);
-                put_off(n, id, &item.from);
-                None
+        let named: HashMap<String, i64> = todo.iter().filter(|(_, v)| v.contains(&h)).map(|(k, _)| (k.1.clone(), k.0)).collect();
+        // What was handed over, what of it is done with, and whether it was all as its writer signed it, and as the holder
+        // had named it. A changed copy counts for nothing: another holder may have the whole one.
+        let (handed, done, whole) = blocking(node, move |n| {
+            let (net, mine) = (network(n), me(n));
+            let (mut handed, mut done, mut whole) = (HashSet::new(), Vec::new(), true);
+            for (id, item) in items {
+                if id != id_of(&item) || item.to != mine || item.check(&net).is_err() || named.get(&id) != Some(&when(&item.ts)) { whole = false; continue; }
+                handed.insert(id.clone());
+                match take_left(n, &item) {
+                    Err(e) if e.status >= 500 => {
+                        tracing::debug!("people: left for this node, not taken yet: {}", e.message);
+                        put_off(n, id, &item.from);
+                    }
+                    r => { if let Err(e) = r { tracing::debug!("people: left for this node: {}", e.message); } done.push(id) }
+                }
             }
-            r => { if let Err(e) = r { tracing::debug!("people: left for this node: {}", e.message); } Some(id) }
-        }).collect::<Vec<_>>())).await.unwrap_or_default());
+            Ok((handed, done, whole))
+        }).await.unwrap_or_default();
+        got.extend(done);
+        // Whoever gives nothing of what it named, or something else, is not asked again.
+        if handed.is_empty() || !whole { todo.values_mut().for_each(|v| v.retain(|x| *x != h)); }
+        todo.retain(|k, _| !handed.contains(&k.1));
     }
     futures::future::join_all(answers.iter().enumerate().filter_map(|(h, r)| {
         let done: Vec<String> = r.iter().flat_map(|r| &r.there).filter(|t| got.contains(&t.0)).map(|t| t.0.clone()).take(NAMED).collect();
@@ -3720,7 +3754,7 @@ mod tests {
         let c = n.clone();
         stand_in(me(&k), move |call| {
             if let What::Collect { want, .. } = &call.what { if !want.is_empty() { c.fetch_add(1, Ordering::SeqCst); } }
-            Reply { there: (0..2000).map(|i| (format!("made-up-{i}"), i)).collect(), ..Reply::state("ok") }
+            Reply { there: (0..2000).map(|i| (format!("made-up-{i}"), now_millis() - i)).collect(), ..Reply::state("ok") }
         });
         let r = tokio::time::timeout(Duration::from_secs(100), look(&b, &tide(&k))).await;
         let n = n.load(Ordering::SeqCst);
@@ -3901,17 +3935,122 @@ mod tests {
         let b = Arc::new(b);
         let call = call_of(&g, None, What::Carried(Carried::default()));
         let item = Left::issue(&g.seed, &network(&g), &me(&b), &now_ts(), &call).unwrap();
-        let id = id_of(&item);
+        let (id, ts) = (id_of(&item), when(&item.ts));
         let n = Arc::new(AtomicUsize::new(0));
         let c = n.clone();
         stand_in(me(&k), move |call| {
-            let mut r = Reply { there: vec![(id.clone(), 1)], ..Reply::state("ok") };
+            let mut r = Reply { there: vec![(id.clone(), ts)], ..Reply::state("ok") };
             if let What::Collect { want, .. } = &call.what { if want.contains(&id) { c.fetch_add(1, Ordering::SeqCst); r.left.insert(id.clone(), item.clone()); } }
             r
         });
         for _ in 0..5 { look(&b, &tide(&k)).await; }
         let n = n.load(Ordering::SeqCst);
         assert!(n <= 1, "the same item of somebody who is no contact was fetched {n} times in 5 looks");
+    }
+
+    /// What `from` leaves for `to`: pickle's or gloom's ask to biscuit.
+    fn ask_left(from: &Node, to: &Node, name: &str, ts: i64) -> (String, i64, Left) {
+        let item = Left::issue(&from.seed, &network(from), &me(to), &ts_from_millis(ts), &call_of(from, Some(pass(from)), ask_words(name, "biscuit"))).unwrap();
+        (id_of(&item), when(&item.ts), item)
+    }
+
+    /// Something from a computer nobody here knows, as anybody can make.
+    fn from_nowhere(to: &Node, ts: i64) -> (String, i64, Left) {
+        let item = Left::issue(&Seed::generate(), &network(to), &me(to), &ts_from_millis(ts), b"{}").unwrap();
+        (id_of(&item), when(&item.ts), item)
+    }
+
+    /// Answers as a node that holds ITEMS, up to `most` at a time, each time after `pause`. Counts what it has handed over.
+    fn holds(items: Vec<(String, i64, Left)>, most: usize, pause: Duration) -> (impl Fn(&Call) -> Reply + Send + Sync + 'static, Arc<AtomicUsize>) {
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = n.clone();
+        (move |call: &Call| {
+            let mut r = Reply { there: items.iter().map(|i| (i.0.clone(), i.1)).collect(), ..Reply::state("ok") };
+            let What::Collect { want, .. } = &call.what else { return r };
+            if want.is_empty() { return r; }
+            std::thread::sleep(pause);
+            r.left = items.iter().filter(|i| want.contains(&i.0)).take(most).map(|i| (i.0.clone(), i.2.clone())).collect();
+            c.fetch_add(r.left.len(), Ordering::SeqCst);
+            r
+        }, n)
+    }
+
+    fn waiting_asks(n: &Node) -> Vec<String> {
+        let mut names: Vec<String> = asks(&n.store.read(), "mine = 0 AND state = 'waiting'", []).unwrap().into_iter().map(|a| a.them).collect();
+        names.sort();
+        names
+    }
+
+    /// One holder names many things from long ago, and hands over one at a time, slowly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_holder_that_takes_its_time_keeps_nobody_else_waiting() {
+        let (k, p, b, g) = tidepool();
+        let old = now_millis() - 10 * DAY_MS;
+        let (many, _) = holds((0..60).map(|i| from_nowhere(&b, old + i)).collect(), 1, Duration::from_millis(300));
+        stand_in(me(&p), many);
+        let (home, n) = holds(vec![ask_left(&g, &b, "gloom", now_millis() - 1000)], 10, Duration::ZERO);
+        stand_in(me(&k), home);
+        let b = Arc::new(b);
+        assert!(look_for(&b, &tide(&k), Duration::from_secs(6)).await);
+        assert_eq!((waiting_asks(&b), n.load(Ordering::SeqCst)), (vec!["gloom".to_string()], 1));
+    }
+
+    /// Two hold the same ask, and whichever is asked first has changed its copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_copy_does_not_take_the_place_of_the_whole_one() {
+        let (k, p, b, g) = tidepool();
+        show_me(&g, &who(&g, "gloom"), Some("I sulk"), false, "").unwrap();
+        for n in [&g, &b] { fetch(&k, n); }
+        stand_in(me(&k), |_| Reply::state("ok"));
+        let (id, ts, item) = ask_left(&g, &b, "gloom", now_millis() - 1000);
+        let (asked, thrown) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        for n in [&p, &g] {
+            let (id, item, asked, thrown) = (id.clone(), item.clone(), asked.clone(), thrown.clone());
+            stand_in(me(n), move |call| {
+                let mut r = Reply { there: vec![(id.clone(), ts)], ..Reply::state("ok") };
+                let What::Collect { got, want } = &call.what else { return r };
+                if got.contains(&id) { thrown.fetch_add(1, Ordering::SeqCst); }
+                if want.contains(&id) {
+                    let mut l = item.clone();
+                    if asked.fetch_add(1, Ordering::SeqCst) == 0 { l.data.push(' '); }
+                    r.left.insert(id.clone(), l);
+                }
+                r
+            });
+        }
+        let b = Arc::new(b);
+        look_for(&b, &tide(&k), Duration::from_secs(10)).await;
+        assert_eq!((waiting_asks(&b), asked.load(Ordering::SeqCst), thrown.load(Ordering::SeqCst)), (vec!["gloom".to_string()], 2, 2));
+    }
+
+    /// A holder with a slow line and 300 things, most of which this node cannot use yet; and clocks up to an hour off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_holder_with_much_to_hand_over_is_heard_out() {
+        let (k, p, b, g) = tidepool();
+        stand_in(me(&p), |_| Reply::state("ok"));
+        let call = call_of(&g, None, What::Carried(Carried::default()));
+        let mut items: Vec<_> = (0..298).map(|i| {
+            let item = Left::issue(&g.seed, &network(&g), &me(&b), &ts_from_millis(now_millis() - 60_000 + i), &call).unwrap();
+            (id_of(&item), when(&item.ts), item)
+        }).collect();
+        items.push(ask_left(&g, &b, "gloom", now_millis() + 3_500_000));
+        items.push(ask_left(&p, &b, "pickle", now_millis() - 3_500_000));
+        let (home, n) = holds(items, 60, Duration::from_millis(600));
+        stand_in(me(&k), home);
+        let b = Arc::new(b);
+        look_for(&b, &tide(&k), Duration::from_secs(30)).await;
+        assert_eq!((waiting_asks(&b), n.load(Ordering::SeqCst)), (vec!["gloom".to_string(), "pickle".into()], 300));
+    }
+
+    /// Dates outside the time for which things are kept are nobody's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_asks_for_nothing_dated_outside_the_time_things_are_kept() {
+        let (k, p, b, _) = tidepool();
+        stand_in(me(&p), |_| Reply::state("ok"));
+        let (home, n) = holds([-15 * DAY_MS, 2 * 3_600_000].map(|t| from_nowhere(&b, now_millis() + t)).into(), 10, Duration::ZERO);
+        stand_in(me(&k), home);
+        look_for(&Arc::new(b), &tide(&k), Duration::from_secs(10)).await;
+        assert_eq!(n.load(Ordering::SeqCst), 0);
     }
 
     /// Why a card was refused, in the words of the creator's node.
@@ -3935,9 +4074,9 @@ mod tests {
         let call = call_of(&p, None, What::Carried(Carried::default()));
         let item = Left::issue(&p.seed, &network(&p), &me(&b), &now_ts(), &call).unwrap();
         let (id, n) = (id_of(&item), Arc::new(AtomicUsize::new(0)));
-        let (i, c) = (id.clone(), n.clone());
+        let (i, c, ts) = (id.clone(), n.clone(), when(&item.ts));
         stand_in(me(&k), move |call| {
-            let mut r = Reply { there: vec![(i.clone(), 1)], ..Reply::state("ok") };
+            let mut r = Reply { there: vec![(i.clone(), ts)], ..Reply::state("ok") };
             if let What::Collect { want, .. } = &call.what { if want.contains(&i) { c.fetch_add(1, Ordering::SeqCst); r.left.insert(i.clone(), item.clone()); } }
             r
         });

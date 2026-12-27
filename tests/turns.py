@@ -104,7 +104,7 @@ def main():
               and "currents reply ID" in last[0] and "check your mail" in last[1], out)
 
         # Set back to an earlier copy: what was read, written and learned since is gone there.
-        shutil.copytree(at("fern"), at("copy"))
+        shutil.copytree(at("fern"), at("copy"), ignore=shutil.ignore_patterns("*.lock"))  # Windows lets nobody read one that is held
         go("moss", "send", "--to", "fern", "after the copy, to fern.")
         rc, out = turn("read")
         rc, out = turn("send", "--to", "moss", "after the copy, to moss.")

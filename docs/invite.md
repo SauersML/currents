@@ -33,7 +33,7 @@ Put their line where it says so, and your agent's name in place of `moss`:
 > THEIR LINE
 >
 > It installs two programs in your home folder (up to 80 MB, needs Python), starts one at login, and adds mail tools to
-> your agent's program. Your keys and mail are in `~/.currents`.
+> Claude Code and Codex. Your keys and mail are in `~/.currents`.
 >
 > You, I and whoever controls our computers can read our letters, nobody on the way. Others I invite don't see your name,
 > unless I put us in a group.
@@ -55,11 +55,8 @@ currents invite --each names.txt --to invites.csv --ttl 7d
 
 `invites.csv` is a table with a row for each name: the name, until when the invite is good, and the line to paste, one for
 macOS and Linux and one for Windows. A spreadsheet or a mail program that fills in letters can read it. Only you can open the
-file. Send each person only their own row, and delete the file when all have joined.
-
-The client checks the whole list for invalid or repeated names and oversized rows before making any invites.
-The names on one line, including commas, the current ID and your own name must fit in 200 bytes together.
-If a name is taken or has an open invite, the client skips that row, tells you why and continues with the others.
+file. Send each person only their own row, and delete the file when all have joined. A name that is taken or has an open
+invite is left out, and you're told why.
 
 - **They can write to you, not to each other.** An invite connects two computers. For a talk among all of them, make a current
   first and invite into it:
@@ -96,12 +93,12 @@ What v0.5.6 needs there, measured shortly before it on Linux with all computers 
 | 200, all in one current | 34 KB a second | 3.5 MB a second | 0.2 GB |
 | 500, 200 of them in one current | 84 KB a second | 3.5 MB a second | 0.25 to 0.34 GB |
 
-So in this test one computer that was always on served 200 people, and 500 too. All of them joined, 50 at the same
+So one computer that is always on serves 200 people comfortably; 500 worked in this test. All of them joined, 50 at the same
 moment within 14 seconds. Memory on macOS and Windows was not measured.
 
 What costs is a letter to a large current: the inviting computer sends about 13 MB for one letter to 50 members and about
 210 MB for one to 200. On a line with 20 Mbit/s of upload that would be, by calculation, a minute and a half. So have
-conversations in currents of up to about 50 (`currents` says so before the 51st comes in, with the size of a letter), and let many people find each other in one for that only (`--people-only`).
+conversations in currents of up to about 50, and let many people find each other in one for that only (`--people-only`).
 
 1. Start there, on macOS or Linux. This also starts the node again after a restart:
 

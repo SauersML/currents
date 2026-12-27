@@ -34,6 +34,9 @@ class Files(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         name = self.path.rpartition("/")[2]
         Files.asked.append(name)
+        if name.startswith("reset") and Files.asked.count(name) == 1:   # as on a line that is full: no answer at all
+            self.close_connection = True
+            return None
         if name.startswith("missing"):
             return self.send_error(404)
         self.send_response(200)
@@ -94,6 +97,15 @@ def shell(base, work):
     rc, out, there = run("c", "get_if_there first missing-1 second")
     check("a file that isn't there is left out, beside one that broke off", rc == 0 and whole(there, "first") and whole(there, "second")
           and not os.path.exists(os.path.join(there, "missing-1")), out)
+
+    Files.breaks = {"middle": 1}   # curl's exit code is that of the last file alone
+    rc, out, there = run("g", "get_if_there one middle missing-1 last")
+    check("one that broke off before others that arrived is noticed", rc == 0 and all(whole(there, n) for n in ("one", "middle", "last")), out)
+    rc, out, there = run("f", "get_if_there reset-1 missing-1 fine\nget reset-2")
+    check("a connection that ends before any answer is made again", rc == 0 and all(whole(there, n) for n in ("reset-1", "reset-2", "fine")), out)
+    # The signature has no connection of its own: made while the program comes over a slow line, that one is refused.
+    check("the signature comes with the other small files", re.search(r"(?m)^begin files get_if_there .*\brelease\.sigstore\.json\b", script)
+          and "get_signature" not in script)
 
     # One part fails while another still downloads, on a computer without pkill.
     few = os.path.join(work, "few")

@@ -27,6 +27,9 @@ const VOUCH_EVERY: Duration = Duration::from_secs(30);
 /// A removal may be on its way beside the key: every peer that answers is heard first, for this long at most.
 const HEAR: Duration = Duration::from_secs(60);
 
+/// A writer is told of a member that lacks something if the add came within this time.
+const LATELY_MS: i64 = 14 * 86_400_000;
+
 /// What the last looks found, so that the next reads only what is new.
 #[derive(Default)]
 pub struct Looked {
@@ -125,17 +128,39 @@ impl Node {
             .map(|(n, (why, _))| (n.clone(), *why)).collect();
         late.sort_by(|a, b| a.0.cmp(&b.0));
         let open = self.current_state(current)?.is_some_and(|s| !s.private());
-        out.extend(late.into_iter().map(|(n, why)| {
-            let why = match why {
-                Why::Unsaid => format!("what you wrote before {n}'s key came here doesn't go there by itself, as the add doesn't say which key it means"),
-                Why::Other => format!("the key or computer that {n} has now isn't the one it was added with, so what you wrote before that came doesn't go there"),
-                Why::Itself => format!("{n} was brought in by its own computer, so what you wrote before that doesn't go there by itself"),
-                Why::Early => format!("what you wrote before this computer heard that {n} was added doesn't go there by itself"),
-            };
-            let helps = if open { format!("Unless you have sent it again since, {n} lacks it") } else { format!("If it is the {n} you mean and they lack it: currents current add {current} @{n}") };
-            json!({ "why": format!("{why}. {helps}"), "name": n })
-        }));
+        out.extend(late.into_iter().map(|(n, why)| json!({ "why": Self::late_words(why, current, &n, open), "name": n })));
         Ok(out)
+    }
+
+    /// Why `n` doesn't get by itself what was written before, and what helps.
+    fn late_words(why: Why, current: &str, n: &str, open: bool) -> String {
+        let why = match why {
+            Why::Unsaid => format!("what you wrote before {n}'s key came here doesn't go there by itself, as the add doesn't say which key it means"),
+            Why::Other => format!("the key or computer that {n} has now isn't the one it was added with, so what you wrote before that came doesn't go there"),
+            Why::Itself => format!("{n} was brought in by its own computer, so what you wrote before that doesn't go there by itself"),
+            Why::Early => format!("what you wrote before this computer heard that {n} was added doesn't go there by itself"),
+        };
+        if open { format!("{why}. Unless you have sent it again since, {n} lacks it") }
+        else { format!("{why}. If it is the {n} you mean and they lack it: currents current add {current} @{n}") }
+    }
+
+    /// The same as a notice to `who`, quietly and once for each add and key: when it was written, nobody could say that it doesn't
+    /// go to them. `late`: the name, the add and the key, and why.
+    fn tell_late(&self, current: &str, who: &Caller, late: &[(&str, String, Why)], open: bool) -> Result<(), ApiError> {
+        let (place, arg) = if crate::wake::plain(current) { (current, current) }
+                           else { ("a current whose name is not shown here (currents list has it)", "CURRENT") };
+        let (mut lines, mut keys) = (Vec::new(), Vec::new());
+        for (name, what, why) in late {
+            let key = format!("late_told:{} {current} {name} {what}", norm(&who.name));
+            if self.store.has_setting(&key)? { continue }
+            lines.push(format!("{place}: {}", Self::late_words(*why, arg, name, open)));
+            keys.push(key);
+        }
+        if keys.is_empty() { return Ok(()) }
+        if let Some(n) = self.store.notice_once(&fmt_key(&self.me()), &who.name, &who.key, "left out", &lines.join("\n\n"), &keys)? {
+            let _ = self.events.send(n.id);
+        }
+        Ok(())
     }
 
     /// For each of `names`, the add that brought it in for its present stay. From the fold that says who is a member (`state_and_adds`).
@@ -226,12 +251,14 @@ impl Node {
         let (known, vouched) = self.known_in(current)?;
         let adds = self.added(current, &names)?;
         let (mut rest, mut unmeant) = (true, Unmeant::new());
+        // Whom a notice is due for. Not for the adds of long ago that an older version left behind: the current's page has those.
+        let (mut tell, lately) = (vec![Vec::new(); mine.len()], ts_from_millis(currents_core::now_millis() - LATELY_MS));
         for name in &names {
             let Some((agent, by_vouch)) = Self::the_one(name, &known, &vouched) else { continue };
             let Some(add) = adds.get(name) else { continue };
             let since = if state.history == History::SinceJoin { state.members[name].as_str() } else { "" };
             let meant = self.meant(add, agent, &known);
-            for who in mine.iter().filter(|w| !same(&w.name, name)) {
+            for (i, who) in mine.iter().enumerate().filter(|(_, w)| !same(&w.name, name)) {
                 let at = (current.to_string(), norm(&who.name), add.env.clone(), fmt_key(&agent.key));
                 // What doesn't go by itself is said: all of it, or what was written too long before the add came.
                 if meant.is_err() || add.ts < add.from && !looked.none_early.contains(&at) {
@@ -241,7 +268,9 @@ impl Node {
                         if rows.is_empty() { looked.none_early.insert(at.clone()); }
                     }
                     if !rows.is_empty() {
-                        unmeant.entry((current.to_string(), norm(&who.name))).or_default().insert(name.clone(), (meant.err().unwrap_or(Why::Early), rows));
+                        let why = meant.err().unwrap_or(Why::Early);
+                        if add.from > lately { tell[i].push((name.as_str(), format!("{} {}", add.env, fmt_key(&agent.key)), why)); }
+                        unmeant.entry((current.to_string(), norm(&who.name))).or_default().insert(name.clone(), (why, rows));
                     }
                 }
                 if meant.is_err() { continue }
@@ -265,6 +294,7 @@ impl Node {
             all.retain(|(c, _), _| c != current);
             all.extend(unmeant);
         }
+        for (who, late) in mine.iter().zip(&tell) { self.tell_late(current, who, late, false)?; }
         if let Some(who) = creator_of(current).and_then(|c| mine.iter().find(|w| same(&w.name, c))) {
             rest &= self.vouch_for_late(current, who, looked)?;
         }
@@ -910,6 +940,27 @@ mod tests {
         mac.current_add(&bob, PLAN, &["dana.lab".into()]).unwrap();
         look(&mac);
         assert!(grants(&mac, &p.row.env_id) > 0 && mac.current_view(&bob, PLAN).unwrap()["not_reached"].is_null());
+    }
+
+    /// bob's computer was cut off when dana.lab was added, so nobody could tell him as he wrote. He hears of it once, also after a restart.
+    #[test]
+    fn who_wrote_before_the_add_came_is_told_once_by_a_notice() {
+        let (mac, pod, bob, dana) = two();
+        let id = post(&mac, &bob, "written while cut off");
+        let at = |min: i64| ts_from_millis(currents_core::now_millis() - min * 60_000);
+        mac.store.conn().execute("UPDATE messages SET ts = ? WHERE env_id = ?", [&at(20), &id]).unwrap();
+        let before = mac.store.last_id().unwrap();
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        mac.store.conn().execute("UPDATE messages SET ts = ? WHERE id > ? AND kind = 'event'", rusqlite::params![at(30), before]).unwrap();
+        mac.store.conn().execute("UPDATE messages SET ts = ? WHERE id <= ? AND kind = 'event'", rusqlite::params![at(60), before]).unwrap();
+        trusted(&mac, &pod);
+        look(&mac);
+        assert_eq!(grants(&mac, &id), 0);
+        let told = "thread = 'left out' AND recipient = 'h.bob' AND text LIKE '%h.bob/plan%currents current add h.bob/plan @dana.lab%'";
+        assert_eq!(count(&mac, told), 1);
+        *mac.looked.lock().unwrap() = Looked::default();
+        look(&mac);
+        assert_eq!((count(&mac, told), count(&mac, "thread = 'left out'")), (1, 1));
     }
 
     /// Whoever is in there can write a further add for a name. It says nothing of whom the first one meant.

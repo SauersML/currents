@@ -4147,6 +4147,14 @@ def cmd_autostart(a):
 
 def cmd_run_node(a):
     # What Windows starts at login, without a window: the node, if none answers yet. Then this ends, and the node goes on.
+    if not a.config and os.path.exists(moving_path()):
+        # The computer went off while `restart` brought the folder over. A node with half of that would make a second folder.
+        if moving():
+            return
+        try:
+            finish_move()
+        except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
+            notify_log("an earlier restart was cut off, and at login it could not be finished: %s" % _one_line(e))
     config = os.path.abspath(a.config or default_config())
     folder = os.path.dirname(config)
     use_node(node_config(config)[1])
@@ -4790,7 +4798,10 @@ def start_files_over(m, back=False):
             move_step("back-put" if back else "put")
             # Only now, with TO in its place: one of the two is there at any time.
             if leave != to and os.path.lexists(leave) and os.path.isfile(to):
-                if ctl:
+                if ctl:  # and one of the two starts at the next login, also if the computer goes off here
+                    _quiet("systemctl", "--user", "daemon-reload")
+                    _quiet("systemctl", "--user", "enable", service_name(to))
+                    move_step("back-enabled" if back else "enabled")
                     _quiet("systemctl", "--user", "disable", service_name(leave))
                 os.unlink(leave)
         if ctl:
@@ -4847,7 +4858,8 @@ def go_forward(m, exe):
     global DIR
     stop_for_move(m)
     move_step("stopped")
-    keeper = m["folder"] and stop_keeper()
+    # One that was killed after it had stopped the job starts it, too: else no session would be woken until the next login.
+    keeper = m["folder"] and (stop_keeper() or os.name == "nt" and notify_job())
     try:
         if m["folder"] and not os.path.isdir(m["new"]):
             with store_held(moving_config(m)):

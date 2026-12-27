@@ -342,6 +342,12 @@ class Home:
             out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,stat=,args="], capture_output=True, text=True, errors="replace").stdout
         return [int(line.split()[0]) for line in out.splitlines() if self.dir in line and re.search(r'(?i)-node(\.exe)?"? run ', line) and (WINDOWS or line.split()[1][0] != "Z")]
 
+    def at_login(self):
+        # Whether the system would start a node now, if the computer went off here.
+        if self.by == "systemd":
+            return any(os.path.exists(os.path.join(self.state, n + ".enabled")) for n in ("islandmail-node", "currents-node"))
+        return self.by != "launchd" or bool(login_files(self))
+
     def stop_all(self):
         for f in os.listdir(self.state):
             if f.endswith(".run"):
@@ -469,6 +475,7 @@ def killed(h, steps):
         h.fresh()
         rc, out = h.cl("restart", CURRENTS_TEST_KILL_AT=step)
         check("killed when %s" % step, rc == 9, "exit %d: %s" % (rc, out[-400:]))
+        check("killed when %s: the computer's next start starts a node" % step, h.at_login())
         h.cl("--as", "moss", "whoami")  # in between other commands run, and make nothing anew
         real = [d for d in (h.old, h.new) if os.path.isdir(d) and os.path.realpath(d) == d]
         line = h.old_line()
@@ -794,7 +801,8 @@ def main():
             homes[-1].stop_all()
         h = homes[0]
         login = h.by in ("launchd", "systemd")
-        killed(h, [s for s in STEPS if not (WINDOWS and s in ("held", "linked")) and (login or s not in ("put", "preparing start"))] + ["renamed"])
+        killed(h, [s for s in STEPS if not (WINDOWS and s in ("held", "linked")) and (login or s not in ("put", "preparing start"))] + ["renamed"]
+               + ["enabled"] * (h.by == "systemd"))
         killed_back(h, [s for s in BACK if login or s != "back-put"])
         changed_meanwhile(h)
         only_login(h)

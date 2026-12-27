@@ -333,6 +333,11 @@ jobs:
           .\old-install.ps1 -From dist
           & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "islandmail does not run" }
+      # The same as the installers of v0.4.4 and v0.5.8 set it up in this very home, with its entries in the Run key.
+      - name: Bring an old installation over with what Windows starts at login
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python -u tests/real_login_windows.py dist
       # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
       - &signed
         name: Install only what is rightly signed

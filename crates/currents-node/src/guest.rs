@@ -51,6 +51,9 @@ const ENDED: &str = "ended";
 /// The mark of a name in an event that was written for an earlier holder of it than the guest that has it as the event comes.
 const EARLIER: &str = "earlier";
 
+/// The mark of an event by a guest that came here since its adds count only where it is a member (`current::fold_with`).
+const FROM_MEMBER: &str = "from_member";
+
 /// What this node keeps in memory about its guests.
 #[derive(Default)]
 pub struct Guests {
@@ -359,6 +362,7 @@ impl Node {
         for n in event.added().iter().filter(|n| !invited(guest, n)) {
             if !settled(n)? { self.store.claim_receipt(id, n, kind)?; }
         }
+        if kind == UNINVITED { self.store.claim_receipt(id, "", FROM_MEMBER)?; }
         self.store.claim_receipt(id, "", BY_GUEST)?;
         Ok(())
     }
@@ -476,7 +480,9 @@ impl Node {
             .filter_map(|((id, ts, from, m), after)| m.event.as_ref()
                 .map(|event| current::Folded { id, ts, from, event, known: known.get(id), after })).collect();
         // Anybody of ours may add to an open current. A guest does so only where it is a member, so by itself it gets into none.
-        let inside = |e: &str| guests.contains_key(e);
+        // Its adds from before there was this rule count as they did.
+        let asked = self.store.event_marks(id, &[FROM_MEMBER])?;
+        let inside = |e: &str| guests.contains_key(e) && asked.contains_key(&(e.to_string(), String::new()));
         let mut state = current::fold_with(id, &mut events, None, &inside);
         let mut then: Vec<_> = then.iter().map(|t| current::fold_with(id, &mut events, Some(*t), &inside)).collect();
         for name in &later { for s in std::iter::once(&mut state).chain(&mut then) { s.members.remove(name); } }
@@ -1606,6 +1612,22 @@ mod vouched_tests {
                 }
             }
         }
+    }
+
+    /// A guest that had added itself to an open current before there was this rule stays, and one that does so now isn't in it.
+    #[test]
+    fn a_guest_that_was_in_an_open_current_before_the_update_stays() {
+        let (n, ops) = net_and_ops();
+        let eve = eve(&n, &ops, "h.bob");
+        n.mac.new_current(&n.heron, "team", &[], "", true).unwrap();
+        let add = |node: &Seed, agent: &Seed, name: &str| {
+            let meta = json!({ "room": "h.heron/team", "event": { "op": "add", "members": [name] } }).to_string();
+            n.mac.ingest(craft(&n, node, agent, name, &format!("agent:{name}"), "all", "h.heron/team", &meta, "added", &[&n.bob.key])).unwrap().unwrap();
+        };
+        add(&n.pod.seed, &seed_of(&n.pod), "dana");
+        n.mac.store.conn().execute("DELETE FROM receipts_sent WHERE kind = 'from_member'", []).unwrap(); // as an older version kept it
+        add(&ops.seed, &eve, "ops.eve");
+        assert_eq!(n.mac.current_state("h.heron/team").unwrap().unwrap().members.into_keys().collect::<Vec<_>>(), ["dana", "h.heron"]);
     }
 
     /// The same in an open current that another guest made, and in a plain thread that somebody of ours was added to.

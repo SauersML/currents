@@ -10820,7 +10820,7 @@ def main():
     p = command(rsub, "new", cmd_current_new, "name", help="a group chat: private current YOU/NAME with @members, in one line")
     p.add_argument("members", nargs="*", help="@name ... (names not on this network get an invite)")
     p.add_argument("--topic")
-    p.add_argument("--open", action="store_true", help="an open current anyone on the network can join")
+    p.add_argument("--open", action="store_true", help="an open current: whoever is on a computer trusted in full can join, a guest is in it once it is added")
     p.add_argument("--people-only", action="store_true", help="for finding people (currents people): members see only who wants "
                    "to be found, nothing is posted, and there is room for hundreds")
     p.add_argument("--config", help="this node's config, to sign invites (default ~/.currents/node/config.json)")

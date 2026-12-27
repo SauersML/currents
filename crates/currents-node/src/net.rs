@@ -4980,6 +4980,51 @@ mod tests {
         Ok(())
     }
 
+    /// A lost mark leads to one more question, and the answer writes it again. Without an answer that lists the post it doesn't count
+    /// as listed: not at a computer that is off, and not at one that was reached and refused it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_mark_is_asked_for_again_and_no_other_post_counts_as_listed() -> Result<()> {
+        let there: Vec<String> = (1..=9).map(|i| format!("d{i}")).collect();
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        for refused in [false, true] {
+            let (moss, seeds, mut nodes) = moss_and_others(&there, &["eve"])?;
+            nodes.pop();
+            let node = nodes[0].0.clone();
+            let who = node.verify(&crate::node::tests::token(&moss, "moss", &node)).unwrap();
+            let post = |text: &str| node.post(&who, &serde_json::json!({ "to": format!("{},eve", there.join(",")), "mode": "private", "text": text })).unwrap().row.env_id.clone();
+            let (peer, off) = (seeds[1].public(), seeds[2].public());
+            let listed = |id: &str, at: &[u8; 32]| node.has_listed(id, &[fmt_key(at)]);
+            let asked = |id: &str, at: &[u8; 32]| node.unlisted(at).unwrap().iter().any(|(_, i)| i == id);
+            let id = post("one");
+            assert!(!listed(&id, &peer) && asked(&id, &peer));
+            if refused {
+                // moss got a new key while its letter waited.
+                let network = node.bound_network(&node.members.read().unwrap());
+                node.take_revocation(&currents_core::Revocation::sign(&seeds[0], network.as_deref(), "moss", &moss.public(), &currents_core::now_ts()))?;
+                node.opts.identities.write().unwrap().clear();
+                crate::node::tests::hold(&node, "moss", &Seed::generate());
+                node.certify_identities();
+            }
+            let up = running(nodes).await?;
+            if refused {
+                until("n1 was reached and has refused it", || node.refused_by(&peer, &id).is_some() && node.synced.lock().unwrap().contains_key(&peer)).await;
+                assert!(!up[1].0.store.has(&id)?);
+                assert!(!listed(&id, &peer) && asked(&id, &peer), "refused, so not listed");
+            } else {
+                until("n1 lists it", || listed(&id, &peer)).await;
+                assert!(up[1].0.store.has(&id)? && !asked(&id, &peer));
+                node.store.conn().execute("DELETE FROM receipts_sent WHERE of = ? AND kind = 'listed'", [&id])?;
+                assert!(!listed(&id, &peer) && asked(&id, &peer), "the mark is lost");
+                let next = post("two");
+                until("n1 is asked for both", || listed(&id, &peer) && listed(&next, &peer)).await;
+                assert!(!asked(&id, &peer) && !asked(&next, &peer));
+            }
+            assert!(!listed(&id, &off) && asked(&id, &off), "eve's computer is off");
+            for (_, net) in up { net.shutdown().await?; }
+        }
+        Ok(())
+    }
+
     /// The posts a peer is asked for are the ones that a look at each letter by itself finds, in the same order.
     #[test]
     fn the_posts_a_peer_is_asked_for_are_those_of_a_look_at_each() -> Result<()> {

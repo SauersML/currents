@@ -89,7 +89,10 @@ def install(script, option, value):
 
 
 def cl(*args):
-    rc, out = run(os.path.join(HOME, ".local", "bin", "currents" + (".cmd" if WINDOWS else "")), *args)
+    command = os.path.join(HOME, ".local", "bin", "currents")
+    if WINDOWS:  # as the shells find it; releases before 0.5.10 have only the .cmd
+        command += ".exe" if os.path.exists(command + ".exe") else ".cmd"
+    rc, out = run(command, *args)
     check("currents " + " ".join(args[:4]), rc == 0, out)
     return out
 

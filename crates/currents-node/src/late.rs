@@ -929,6 +929,33 @@ mod tests {
         assert!(grants(&mac, &id) > 0, "dana.lab lacks what was written in {PLAN} since it was added");
     }
 
+    /// Whom a guest brings into its own current gets the keys of what is written there, and that takes nothing of the hour that an
+    /// agent's own adds need.
+    #[test]
+    fn members_that_a_guest_adds_take_nothing_of_the_hour_for_own_adds() {
+        let (mac, pod, bob, dana) = two();
+        mac.members.write().unwrap().scoped = vec![currents_core::ScopedNode { key: fmt_key(&pod.me()), share: vec!["h.bob".into()] }];
+        pod.new_current(&dana, "pond", &["h.bob".into()], "", false).unwrap();
+        let seeds: Vec<(Seed, Seed)> = (0..3).map(|_| (Seed::generate(), Seed::generate())).collect();
+        let entries: Vec<VouchEntry> = seeds.iter().enumerate().map(|(i, (own, home))| VouchEntry { name: format!("juniper{i}"), sub: format!("agent:juniper{i}"),
+            key: fmt_key(&own.public()), nodes: vec![fmt_key(&home.public())] }).collect();
+        let means: serde_json::Map<String, Value> = entries.iter().map(|e| (e.name.clone(), json!([e.key, e.nodes[0]]))).collect();
+        pod.post(&dana, &json!({ "to": current_to("dana/pond"), "thread": "dana/pond", "mode": "private", "text": "added", "meta": json!({ "room": "dana/pond",
+            "event": { "op": "add", "members": entries.iter().map(|e| &e.name).collect::<Vec<_>>() }, "ext": { currents_core::current::MEANS: means } }).to_string() })).unwrap();
+        hand_on(&pod, &mac);
+        std::thread::sleep(Duration::from_millis(5));
+        let leaf = mac.current_send(&bob, "dana/pond", json!({ "text": "a leaf" }), None).unwrap().row.env_id;
+        pod.current_send(&dana, "dana/pond", json!({ "text": "vouched" }), Some(&Event::Vouch { members: entries.clone() })).unwrap();
+        hand_on(&pod, &mac);
+        for (own, home) in &seeds { crate::node::tests::knows(&mac, &[own, home]); }
+        let used = || mac.rates.lock().unwrap().get(&(bob.sub.clone(), "grant")).map_or(0, |v| v.len());
+        let before = used();
+        for _ in 0..3 { look(&mac); }
+        let has = mac.store.granted_keys(&leaf).unwrap();
+        assert!(entries.iter().all(|e| has.contains(&e.key)), "each gets what it lacks");
+        assert_eq!(used(), before, "three members of a guest's current");
+    }
+
     /// The key is the right one, but a computer that the add didn't mean certifies it, too: a grant would be sealed to that one.
     #[test]
     fn a_computer_that_the_add_did_not_mean_gets_nothing() {

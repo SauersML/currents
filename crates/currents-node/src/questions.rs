@@ -161,10 +161,11 @@ impl Node {
         }
         out.push(format!("Nobody has answered {} of yours{}, the oldest first:", if mine.len() == 1 { "this one".into() } else { format!("these {}", mine.len()) },
             if mine.len() > LISTED { format!(" (here the first {LISTED})") } else { String::new() }));
-        for q in mine.iter().take(LISTED) {
+        let listed: Vec<_> = mine.iter().take(LISTED).map(|q| (&q.row, self.receipt_readers(&q.row))).collect();
+        for (q, receipts) in mine.iter().zip(self.receipts_of(&listed)) {
             let r = &q.row;
             let (place, title) = where_of(r);
-            let got: Vec<String> = self.receipts_json(r).as_array().into_iter().flatten().map(|g| {
+            let got: Vec<String> = receipts.as_array().into_iter().flatten().map(|g| {
                 let at = |k: &str| g[k].as_str().and_then(|t| t.get(..16)).map(|t| format!("{t}Z"));
                 let to = shown_name(g["to"].as_str().unwrap_or(""));
                 match (at("delivered"), at("read")) {

@@ -628,13 +628,26 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     Ok(json_resp(out, if p.repeated { 200 } else { 201 }))
 }
 
+/// Characters of a letter that stand above an answer to it.
+const QUOTED: i64 = 280;
+
 /// Messages as clients see them; a reply carries a short quote of the message it answers, when the viewer can see it.
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
     let mut places = HashMap::new();
-    let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
-    rows.iter().map(|r| {
-        let mut m = r.to_message();
+    // What stands beside the letters is asked for once for all of them.
+    let mut out: Vec<Value> = rows.iter().map(|r| r.to_message()).collect();
+    let files: Vec<&str> = out.iter().flat_map(|m| m["files"].as_array()).flatten().filter_map(|f| f["id"].as_str()).collect();
+    let not_here = node.store.not_here(&files).unwrap_or_default();
+    // The sender's own mail: who has it (delivered) and who has seen it (read), per reader. Mail this node stored
+    // before it sent receipts has none (not "not delivered yet").
+    let own: Vec<&crate::store::Row> = rows.iter().filter(|r| !who.is_node_view() && r.sender_sub == who.sub
+        && currents_core::addr::same(&r.sender, &who.name) && r.received >= since).collect();
+    let mut receipts = node.receipts_beside(&own);
+    let mut reactions = node.reactions_beside(&rows.iter().collect::<Vec<_>>(), who);
+    let answered: Vec<&str> = rows.iter().filter_map(|r| r.reply_to.as_deref()).collect();
+    let quotes = node.store.by_envs(&answered, who, QUOTED).unwrap_or_default();
+    for (m, r) in out.iter_mut().zip(rows) {
         // Absent: it may. The client wakes nobody for a message that has it.
         if !node.wakes_by(who, r, &mut places) {
             m["wakes"] = json!(false);
@@ -643,27 +656,19 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         m["host"] = json!(node.host_name(&r.writer));
         m["node"] = json!(r.writer);
         for f in m["files"].as_array_mut().into_iter().flatten() {
-            if f["id"].as_str().is_some_and(|id| !node.store.holds_blob(id).unwrap_or(true)) {
+            if let Some(on_demand) = f["id"].as_str().and_then(|id| not_here.get(id)) {
                 f["missing"] = json!(true); // not fetched from another node yet
-                if f["id"].as_str().is_some_and(|id| node.store.on_demand(id).unwrap_or(false)) { f["on_demand"] = json!(true); } // nor before somebody opens it
+                if *on_demand { f["on_demand"] = json!(true); } // nor before somebody opens it
             }
         }
-        // The sender's own mail: who has it (delivered) and who has seen it (read), per reader. Mail this node stored
-        // before it sent receipts has none (not "not delivered yet").
-        if !who.is_node_view() && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)
-            && r.received >= since && !node.receipt_readers(r).is_empty() {
-            m["receipts"] = node.receipts_json(r);
-        }
-        if reacted.contains(&r.env_id) {
-            let reactions = node.reactions_json(r, who);
-            if !reactions.is_empty() { m["reactions"] = json!(reactions); }
-        }
-        if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
-            let text: String = q.text.unwrap_or_default().chars().take(280).collect();
+        if let Some(receipts) = receipts.remove(&r.env_id) { m["receipts"] = receipts; }
+        if let Some(reactions) = reactions.remove(&r.env_id) { m["reactions"] = json!(reactions); }
+        if let Some(q) = r.reply_to.as_deref().and_then(|e| quotes.get(e)) {
+            let text: String = q.text.as_deref().unwrap_or("").chars().take(QUOTED as usize).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
         }
-        m
-    }).collect()
+    }
+    out
 }
 
 /// GET /api/search?q=WORDS[&from=NAME&current=NAME&since=TIME&limit=N]: `Node::search`, a line of each letter.

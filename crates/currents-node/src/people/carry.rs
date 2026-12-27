@@ -270,9 +270,19 @@ async fn tell_large(node: &Arc<Node>, to: &str, id: &str, large: Vec<String>) {
 
 /// For the notice of a message without a receipt: whether it waits with others for each of `nodes`.
 pub fn is_left(node: &Node, row: &Row, nodes: &HashSet<String>) -> bool {
-    let db = node.store.read();
-    !nodes.is_empty() && nodes.iter().all(|n| db.prepare_cached("SELECT 1 FROM people_carried WHERE node = ? AND what = ? AND at > 0")
-        .and_then(|mut s| s.exists([n, &row.env_id])).unwrap_or(false))
+    let left = left(node, &[&row.env_id], &nodes.iter().map(String::as_str).collect());
+    !nodes.is_empty() && nodes.iter().all(|n| left.contains(&(n.clone(), row.env_id.clone())))
+}
+
+/// Of the letters `envs`: each that waits with others for one of `nodes`, as (node, letter).
+pub fn left(node: &Node, envs: &[&str], nodes: &HashSet<&str>) -> HashSet<(String, String)> {
+    let (db, list) = (node.store.read(), |l: Vec<&str>| serde_json::json!(l).to_string());
+    let found = || -> rusqlite::Result<_> {
+        db.prepare_cached("SELECT node, what FROM people_carried WHERE node IN (SELECT value FROM json_each(?))
+                           AND what IN (SELECT value FROM json_each(?)) AND at > 0")?
+            .query_map([list(nodes.iter().copied().collect()), list(envs.to_vec())], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    };
+    found().unwrap_or_default()
 }
 
 /// What a contact's node `from` left for this one at `ts`. An error of 500 or more: it stays where it was, for later.

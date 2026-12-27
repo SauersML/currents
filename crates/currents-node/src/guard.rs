@@ -380,6 +380,16 @@ impl Store {
         Ok(self.read().prepare_cached("SELECT 1 FROM guard_ask WHERE id = ? AND wanted = 0")?.exists([id])?)
     }
 
+    /// Those of the attachments `ids` that are not here, each with whether it is fetched only once somebody opens it (`on_demand`).
+    pub fn not_here(&self, ids: &[&str]) -> Result<HashMap<String, bool>> {
+        if ids.is_empty() { return Ok(HashMap::new()); }
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT value, EXISTS (SELECT 1 FROM guard_ask WHERE id = value AND wanted = 0) FROM json_each(?)
+                                        WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id = value)")?;
+        let out = st.query_map([serde_json::to_string(ids)?], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
+    }
+
     /// Somebody here opened it: it stays when its writer is put out.
     fn blob_opened(&self, id: &str) -> Result<()> {
         if self.read().prepare_cached("SELECT 1 FROM guard_blobs WHERE id = ? AND opened = 0")?.exists([id])? {

@@ -495,7 +495,7 @@ impl Envelope {
             None => return Err(NotASender::Unknown(h.from.clone()).into()),
         };
         if !m.pinned && !m.certs.iter().any(|c| c.issued_by(ts)) {
-            return Err(NotASender::TooEarly.into());
+            return Err(NotASender::TooEarly(h.from.clone()).into());
         }
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("bad digest");
@@ -552,7 +552,14 @@ impl Envelope {
 pub enum NotASender {
     OtherKey(String),
     Unknown(String),
-    TooEarly,
+    TooEarly(String),
+}
+
+impl NotASender {
+    /// The name the letter gives as its sender's.
+    pub fn name(&self) -> &str {
+        match self { NotASender::OtherKey(name) | NotASender::Unknown(name) | NotASender::TooEarly(name) => name }
+    }
 }
 
 impl std::fmt::Display for NotASender {
@@ -560,7 +567,7 @@ impl std::fmt::Display for NotASender {
         match self {
             NotASender::OtherKey(name) => write!(f, "signed by a key that is not {name}'s key on the member list or in its certificates"),
             NotASender::Unknown(name) => write!(f, "{name} is not on the member list and has no certificate from a trusted node"),
-            NotASender::TooEarly => f.write_str("message predates the sender's certificates"),
+            NotASender::TooEarly(_) => f.write_str("message predates the sender's certificates"),
         }
     }
 }

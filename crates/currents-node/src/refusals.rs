@@ -1,6 +1,6 @@
 //! What the writer of a letter hears when it does not arrive. A node that refuses a letter because its sender doesn't count
 //! there says so to the node that wrote it, in the answer to `certs` (`net::Resp`, "refused"): the letter's id and a word
-//! for the reason. The writer's node keeps what each peer said last, and the notice of a letter that did not arrive goes by
+//! for the reason. A guest's node hears it only of the guest's own names. The writer's node keeps what each peer said last, and the notice of a letter that did not arrive goes by
 //! it (`Node::check_alarms`). Every other refusal stays unsaid, also one that would show a block. A node from before this
 //! says nothing: then the notice only says that the node was reached and has not confirmed the letter.
 //!
@@ -15,7 +15,7 @@ use currents_core::envelope::NotASender;
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::members::Agent;
 
-use crate::node::{not_let_in_text, shown_name, Deferred, Node, OneCopy, MAX_RECEIPT_READERS};
+use crate::node::{not_let_in_text, shown_name, Node, OneCopy, MAX_RECEIPT_READERS};
 use crate::store::Row;
 
 /// Refused letters a peer is told of, the latest ones, and most taken from one.
@@ -42,6 +42,11 @@ pub(crate) struct Refusals {
 /// Readers a notice was about, and whether their computer refused the letter.
 pub(crate) type Named = HashSet<(String, bool)>;
 
+#[cfg(test)]
+impl Refusals {
+    pub(crate) fn clear(&mut self) { *self = Self::default(); }
+}
+
 /// A reader a letter has not arrived for, and the nodes it is at home on.
 pub(crate) type Missing = (String, Vec<String>);
 
@@ -58,7 +63,7 @@ fn word(e: &NotASender) -> &'static str {
     match e {
         NotASender::OtherKey(_) => "key",
         NotASender::Unknown(_) => "unknown",
-        NotASender::TooEarly => "early",
+        NotASender::TooEarly(_) => "early",
     }
 }
 
@@ -76,12 +81,19 @@ fn reason(word: &str, from: &str, changed: bool) -> String {
 }
 
 impl Node {
-    /// Remembers for the writing node `writer` that its letter `id` was refused here, if that is for its sender.
+    /// Remembers for the writing node `writer` that its letter `id` was refused here, if that is for its sender. Its signature on
+    /// the letter is proven by then (`Node::ingest`: any other is `Unproven`), so nobody fills the list of another node.
     pub(crate) fn keep_refusal(&self, writer: &str, id: &str, e: &anyhow::Error) {
         if matches!(e.downcast_ref::<OneCopy>(), Some(OneCopy::Unproven)) || e.downcast_ref::<rusqlite::Error>().is_some() { return; }
         let Ok(writer) = parse_key(writer) else { return };
-        if !self.members.read().unwrap().is_node(&writer) { return; }
-        let why = e.downcast_ref::<NotASender>().filter(|_| e.downcast_ref::<Deferred>().is_none()).map(word);
+        // A guest hears it only of its own names: under any other it could try out which names there are here, and since when.
+        let scope = {
+            let members = self.members.read().unwrap();
+            if !members.is_node(&writer) { return; }
+            members.scope(&writer)
+        };
+        let its_own = |name: &str| scope.as_ref().is_none_or(|s| s.names.iter().any(|n| currents_core::cert::entry_covers(n, name)));
+        let why = e.downcast_ref::<NotASender>().filter(|e| its_own(e.name())).map(word);
         let mut all = self.refusals.lock().unwrap();
         let list = all.here.entry(writer).or_default();
         list.retain(|(i, _)| i != id);

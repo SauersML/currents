@@ -6353,11 +6353,18 @@ mod tests {
     /// A peer with more than `MAX_KEL_PAGES` pages of KEL objects still delivers later objects by resuming across syncs, also
     /// while this node comes to trust others all the time. Only then does this node count as having all of it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn kel_sync_resumes_past_max_kel_pages_across_syncs() -> Result<()> {
+    async fn kel_sync_resumes_past_max_kel_pages_across_syncs() -> Result<()> { long_key_logs(false).await }
+
+    /// A key event that is refused on an early page, as this node doesn't trust its name yet, is asked for again after the
+    /// way through the logs during which that changed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_event_refused_on_a_way_through_long_logs_comes_with_the_next() -> Result<()> { long_key_logs(true).await }
+
+    async fn long_key_logs(refused_first: bool) -> Result<()> {
         use currents_core::kel::{commitment, Event, Payload, Witnesses, ROLE_KEY};
         use currents_core::sigs::KeyPair;
         #[derive(Debug)]
-        struct ManyKelPages { first: String, tail: String, total: i64 }
+        struct ManyKelPages { first: String, early: String, tail: String, total: i64, asked: Arc<AtomicU64> }
         impl ProtocolHandler for ManyKelPages {
             async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -6371,8 +6378,9 @@ mod tests {
                         }
                         Req::Kel { after } => {
                             let next = after + 1;
+                            self.asked.store(after as u64, Relaxed);
                             if next < self.total {
-                                resp.kel = vec![self.first.clone()];
+                                resp.kel = vec![if after == 1 { self.early.clone() } else { self.first.clone() }];
                                 resp.kel_more = Some(next);
                             } else if next == self.total {
                                 resp.kel = vec![self.tail.clone()];
@@ -6387,14 +6395,15 @@ mod tests {
                 Ok(())
             }
         }
-        let (a, c, olga, olga2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let (a, c, olga, olga2, olga3) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
         let mut list = on_loopback(&[&a, &c], "olga");
-        list.nodes[1].names.push("olga2".into());
+        list.nodes[1].names.extend(["olga2".into(), "olga3".into()]);
         let now = currents_core::now_millis();
         let certs = [
             currents_core::Cert::issue(&c, None, "olga", &olga.public(), &currents_core::ts_from_millis(now - 86_400_000)),
             currents_core::Cert::issue(&c, None, "olga2", &olga2.public(), &currents_core::ts_from_millis(now - 86_400_000)),
         ];
+        let later = currents_core::Cert::issue(&c, None, "olga3", &olga3.public(), &currents_core::ts_from_millis(now - 86_400_000));
         let mut nodes = stopped(&[list.clone(), list.clone()], &[a, c.clone()], &certs)?;
         let (writer, addr, ..) = nodes.pop().unwrap();
         let mk_icp = |name: &str, seed: &Seed| {
@@ -6413,9 +6422,13 @@ mod tests {
         };
         let icp1 = mk_icp("olga", &olga);
         let icp2 = mk_icp("olga2", &olga2);
+        let icp3 = mk_icp("olga3", &olga3);
         drop(writer);
+        let asked = Arc::new(AtomicU64::new(0));
         let handler = ManyKelPages {
+            asked: asked.clone(),
             first: currents_core::b64u(&icp1.encode()),
+            early: currents_core::b64u(&icp3.encode()),
             tail: currents_core::b64u(&icp2.encode()),
             total: 3 * (MAX_KEL_PAGES as i64) + 5,
         };
@@ -6426,8 +6439,21 @@ mod tests {
         let tail_raw = icp2.encode();
         let (node, them) = (nodes[0].0.clone(), c.public());
         let synced = || node.synced.lock().unwrap().contains_key(&them);
+        if refused_first {
+            let on_the_way = MAX_KEL_PAGES as u64 + 1..3 * MAX_KEL_PAGES as u64;
+            until("the way goes on in a second session", || on_the_way.contains(&asked.load(Relaxed))).await;
+            assert!(!node.store.kel_has(&icp3.encode())?, "its name is not certified yet");
+            let certified = currents_core::now_millis();
+            node.take_cert(&later)?;
+            assert!(!node.store.kel_has(&tail_raw)?, "the way isn't through");
+            // The way comes to its end without that event. It counts from when it began, as a sync does that ended before.
+            until("the way is through", synced).await;
+            assert!(node.store.kel_has(&tail_raw)? && node.synced.lock().unwrap()[&them] < certified);
+            until("the event that was refused is here", || node.store.kel_has(&icp3.encode()).unwrap()).await;
+            until("a way that began since is through", || node.synced.lock().unwrap()[&them] >= certified).await;
+        }
         until("the KEL object past MAX_KEL_PAGES arrives on a subsequent sync", || {
-            node.trust.send_modify(|g| *g += 1);
+            if !refused_first { node.trust.send_modify(|g| *g += 1); }
             let early = synced();
             let here = node.store.kel_has(&tail_raw).unwrap();
             assert!(here || !early, "it counts as synced without the last of the key events");

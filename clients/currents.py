@@ -1873,6 +1873,9 @@ def wake_own_node():
     except Fail:
         return False  # then the refusal itself is said
     _tried = time.monotonic()
+    if _until is not None:
+        start_for_later(exe, config)
+        return False
     with setting_up(config):  # two commands at once start one node
         if not node_up(5):
             if os.path.exists(stopped_file(config)) or not store_free(config, 5):
@@ -1886,6 +1889,17 @@ def wake_own_node():
             sys.stderr.write("currents: started this computer's node again\n")
             sys.stderr.flush()
     return True
+
+
+def start_for_later(exe, config):
+    # In a hook that a prompt waits for: the node is started and not waited for. Its mail comes with the next one.
+    ago = woken_ago()
+    if ago is not None and ago < 60:  # just now, by another; one that stops at its start isn't tried at each prompt
+        return
+    with contextlib.suppress(Fail, OSError):
+        with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time() + 0.2):  # held: somebody is starting it
+            if not os.path.exists(stopped_file(config)) and not runs_node(config) and store_free(config, 0):
+                write_private(woken_file(config), "%d\n" % spawn_node(exe, config).pid)
 
 
 def at_own_address(config):
@@ -4365,12 +4379,16 @@ def cmd_stop(a):
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
     with setting_up(config):
-        with contextlib.suppress(FileExistsError):
+        try:
             write_private(stopped_file(config), "", create=True)
+            made = True
+        except FileExistsError:
+            made = False  # somebody has stopped it before, and that counts whatever becomes of this
         try:
             service = stop_for_good(config)
-        except Fail:
-            os.unlink(stopped_file(config))
+        except BaseException:
+            if made:
+                os.unlink(stopped_file(config))
             raise
     print("the node is stopped. No mail comes or goes until it runs again%s: currents restart\nTo have mail that wakes no agent: currents notify off"
           % (", at your next login or with" if service else ""))

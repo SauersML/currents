@@ -3290,6 +3290,7 @@ mod tests {
     #[test]
     fn nothing_is_left_for_whom_only_an_old_grant_names() {
         let (k, p, mut b, _) = agree_apart();
+        for c in k.store.certs_at(Some("moss"), i64::MAX).unwrap() { assert!(b.take_cert(&c).unwrap()); }
         for r in k.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
         let writer = who(&b, "biscuit");
         let send = |to: &str| b.post(&writer, &json!({ "to": to, "text": "psst", "mode": "private" })).unwrap().row.env_id;

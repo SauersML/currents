@@ -626,6 +626,9 @@ impl Node {
             tracing::warn!("who was vouched for before this version: {e:#}");
         }
         node.look_at_old_grants();
+        if let Err(e) = crate::invite::end_put_out(&node.store.conn(), &node.members.read().unwrap()) {
+            tracing::warn!("ending the joins of a computer that was put out: {e:#}");
+        }
         node
     }
 
@@ -1138,7 +1141,7 @@ impl Node {
         for m in &list.members {
             let _ = self.store.seen(&m.name, &m.sub, 0);
         }
-        if let Err(e) = crate::invite::end_joins(self) {
+        if let Err(e) = crate::invite::end_put_out(&self.store.conn(), list) {
             tracing::warn!("ending the joins of a computer that was put out: {e:#}");
         }
         tracing::info!("adopted member list seq {} ({} members, {} nodes)", list.seq, list.members.len(), list.nodes.len());
@@ -6213,17 +6216,27 @@ pub(crate) mod tests {
             list.seq += 1;
             node.reload_members(&list).unwrap();
         };
-        for case in ["fine", "two computers", "later", "later, same current", "fewer names", "14 days", "out and in"] {
+        for case in ["fine", "two computers", "later", "later, same current", "later, another current", "out, then another current", "fewer names", "14 days", "out and in"] {
             let (node, pod, _, list) = homes();
             node.store.bind_roster(&node.me(), &list).unwrap();
             let [eve, _finn, _dana] = callers(&node, ["h.eve", "h.finn", "dana"]);
             node.new_current(&eve, "plan", &[], "", false).unwrap();
+            node.new_current(&eve, "den", &[], "", false).unwrap();
             let name = if case == "two computers" { "dana" } else { "h.finn" };
             joined_with(&node, "f", name, "h.eve/plan");
             let set = |sql: &str, p: &[&dyn rusqlite::ToSql]| { node.store.conn().execute(sql, p).unwrap(); };
             match case {
                 "later" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, ""); }
                 "later, same current" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, "h.eve/plan"); }
+                "later, another current" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, "h.eve/den"); }
+                "out, then another current" => {
+                    // finn's computer is this one here, which can't be put out; its name can.
+                    let names = node.members.read().unwrap().node_by_key(&node.me()).unwrap().names.clone();
+                    let mine = fmt_key(&node.me());
+                    trust(&node, &|l| l.nodes.iter_mut().filter(|n| n.key == mine).for_each(|n| n.names = vec!["h.eve".into()]));
+                    trust(&node, &|l| l.nodes.iter_mut().filter(|n| n.key == mine).for_each(|n| n.names = names.clone()));
+                    joined_with(&node, "g", name, "h.eve/den");
+                }
                 "14 days" => set("UPDATE join_invites SET spent_ms = ?", &[&(now_millis() - 15 * 24 * 3_600_000)]),
                 "fewer names" => {
                     set("UPDATE join_invites SET spent_by = ?, name = 'dana,h.finn'", &[&fmt_key(&pod.me())]);
@@ -6239,13 +6252,15 @@ pub(crate) mod tests {
             }
             crate::invite::complete_held(&node);
             crate::invite::complete_held(&node);
-            let added = case == "fine" || case == "later, same current";
+            let added = ["fine", "later, same current", "later, another current"].contains(&case);
+            let den = node.current_state("h.eve/den").unwrap().unwrap().is_member("h.finn");
+            assert_eq!(den, case.ends_with("another current"), "{case}");
             let state = node.current_state("h.eve/plan").unwrap().unwrap();
             assert_eq!((state.is_member("h.finn"), state.is_member("dana")), (added, false), "{case}");
             let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0 AND room != ''", [], |r| r.get(0)).unwrap();
             assert_eq!(open, 0, "{case}");
             let told = told(&node, &eve);
-            let hears = !added && case != "out and in";
+            let hears = !added && !case.starts_with("out");
             assert_eq!(told.len(), usize::from(hears), "{case}: {told:?}");
             assert!(told.iter().all(|t| t.contains("isn't in h.eve/plan") && t.contains("currents current add h.eve/plan @")), "{case}: {told:?}");
         }

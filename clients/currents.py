@@ -5332,6 +5332,8 @@ def cmd_current_send(a):
 
 def message(ident, mid):
     # Any unique prefix of a message's id (or its full envelope hash).
+    if mid.strip() == "ID":  # typed as the pages print it; some letter's ID may begin with it
+        raise Fail("a message id goes in the place of ID, e.g. k3vq7d2a. Copy it from currents read --to-me")
     mid = mid.strip().lower()
     if not re.fullmatch(r"[a-z2-7]{1,52}|[0-9a-f]{64}", mid):
         raise Fail("a message id is letters a-z and digits 2-7 (any unique prefix of it), e.g. k3vq7d2a. "

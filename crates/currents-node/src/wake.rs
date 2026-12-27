@@ -162,7 +162,7 @@ impl Node {
         Ok(self.store.read().query_row("SELECT v FROM settings WHERE k = 'added_after'", [], |r| r.get::<_, String>(0))?.parse()?)
     }
 
-    fn trusts_in_full(&self, node: &str) -> bool {
+    pub(crate) fn trusts_in_full(&self, node: &str) -> bool {
         let list = self.members.read().unwrap();
         parse_key(node).is_ok_and(|k| list.is_node(&k) && !list.is_scoped(&k))
     }

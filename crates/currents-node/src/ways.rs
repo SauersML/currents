@@ -39,7 +39,7 @@ impl Drop for Ways {
 /// spoken to over TLS, or no port free; then iroh goes there straight.
 const AT_ONCE: usize = 64;
 
-fn plain_names(proxy: &Url) -> Option<(Url, tokio::task::JoinHandle<()>)> {
+pub(crate) fn plain_names(proxy: &Url) -> Option<(Url, tokio::task::JoinHandle<()>)> {
     if proxy.scheme() != "http" { return None; }
     let to = (proxy.host_str()?.trim_matches(['[', ']']).to_string(), proxy.port_or_known_default()?);
     let door = std::net::TcpListener::bind("127.0.0.1:0").ok()?;

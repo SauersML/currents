@@ -5103,22 +5103,25 @@ def cmd_join(a):
     if copied:
         raise BadInvite("this invite is for %s, which stands for the name of an agent, so nothing was set up. Ask whoever made it for one with "
                         "your agent's name, such as moss: currents invite --name moss" % copied)
-    with joining(config):
+    with joining():
         join_network(a, config, inv)
 
 
 @contextlib.contextmanager
-def joining(config):
+def joining():
     # One join at a time on this computer, from its first look until whoever invited has answered: before that a network that somebody here is
     # just joining looks like one that nobody uses, and a second join would put it aside. So the second waits, and then sees what is so.
-    folder = os.path.dirname(config)
-    setting_up(config)  # makes the folder
-    lock = _CursorLock(os.path.join(folder, "joining"), time.time())
+    # Its file is in our own folder and not in the node's: a join that is refused leaves no node folder behind.
+    if not os.path.isdir(DIR):
+        os.makedirs(DIR, mode=0o700, exist_ok=True)
+        if os.name == "nt":
+            restrict(DIR, folder=True)
+    lock = _CursorLock(os.path.join(DIR, "joining"), time.time())
     try:
         lock.__enter__()
     except TimeoutError:
         sys.stderr.write("currents: another command on this computer is just joining a network; waiting until it is done\n")
-        lock = _CursorLock(os.path.join(folder, "joining"), time.time() + JOIN_TURN + 120)
+        lock = _CursorLock(os.path.join(DIR, "joining"), time.time() + JOIN_TURN + 120)
         try:
             lock.__enter__()
         except TimeoutError:

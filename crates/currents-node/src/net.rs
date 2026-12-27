@@ -4487,7 +4487,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_guest_that_was_ended_is_heard_soon() -> Result<()> {
         let (_, mut nodes) = inviter_and_guest()?;
-        let [cara] = crate::node::tests::callers(&nodes[1].0, ["cara"]);
+        let ([_dana], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
         for n in &mut nodes { n.2.sync_secs = 600; } // the next round of its own would come too late to help
         let mut nodes = running(nodes).await?;
         let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());

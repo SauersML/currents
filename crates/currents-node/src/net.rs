@@ -6027,16 +6027,16 @@ mod tests {
         assert_eq!(newest_days(days, now), (all(0..MAX_SYNC_DAYS as i64), 4004));
 
         // Out of an answer, however it is cut into pieces and whatever else stands in it.
-        let answer = |r: &Resp| -> (BTreeMap<String, String>, usize) {
+        let days_in = |r: &Resp| -> (BTreeMap<String, String>, usize) {
             let mut d = DaysAnswer::new(now);
             serde_json::to_vec(r).unwrap().chunks(7).for_each(|c| d.feed(c).unwrap());
             d.finish().unwrap()
         };
         let mut resp = Resp { days: all(0..50), ids: vec!["days".into(), "2023-01-01".into()], blob: Some("\"}: {\"days\": \\".into()), ..Default::default() };
-        assert_eq!(answer(&resp), (all(0..50), 0));
+        assert_eq!(days_in(&resp), (all(0..50), 0));
         resp.days.insert("2020-02-02".into(), "a\"b".into());
-        assert_eq!(answer(&resp), (all(0..50), 1));
-        assert_eq!(answer(&Resp::default()), (BTreeMap::new(), 0));
+        assert_eq!(days_in(&resp), (all(0..50), 1));
+        assert_eq!(days_in(&Resp::default()), (BTreeMap::new(), 0));
         for broken in ["", "{\"days\":{\"2023-01-01\":\"1:a", "{\"days\":{}", "}"] {
             let mut d = DaysAnswer::new(now);
             assert!(d.feed(broken.as_bytes()).and_then(|_| d.finish()).is_err(), "{broken}");

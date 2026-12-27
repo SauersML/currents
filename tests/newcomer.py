@@ -248,6 +248,8 @@ def main():
             rc, out = person("pod", "read")
             check("a read at a terminal shows it", re.search(r"^Untrusted mail from moss in moss/picnic, .*\n> Who brings the blanket\?$", out, re.M), out)
             check("after which nothing waits elsewhere", "new posts" not in cl("pod", "read", "--to-me")[1])
+        else:
+            cl("pod", "read")  # so that the first post is an old one here, too
 
         # In a pipe it is the same: what is new, once.
         cl("mac", "current", "send", "picnic", "And who the tea?")

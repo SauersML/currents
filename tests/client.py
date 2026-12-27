@@ -4482,6 +4482,60 @@ def push_that_fails():
     print("ok: pushes that fail again and again are said in notify status, with growing pauses and our line in place of the text")
 
 
+def join_sh_sets_up_again():
+    """join.sh sets the agent programs up again when the node ended while they were, and says so if that fails, too."""
+    if os.name == "nt":
+        return
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "join.sh"), encoding="utf-8") as f:
+        block = re.search(r'(?s)\nstep "setting up the agent programs that are here"\n(.*?)\ncat "\$WORK/details"', f.read()).group(1)
+    for first, second, runs, said in (("echo fine", "echo fine", 1, False), ("exit 1", "echo fine", 2, False), ("exit 1", "exit 1", 2, True),
+                                      ("echo 'pi: incomplete HTTP response'", "echo fine", 2, False)):
+        with tempfile.TemporaryDirectory() as td:
+            client = os.path.join(td, "client")
+            with open(client, "w") as f:
+                f.write('#!/bin/sh\necho x >>"%s/runs"\nif [ "$(wc -l <"%s/runs")" -eq 1 ]; then %s; else %s; fi\n' % (td, td, first, second))
+            os.chmod(client, 0o755)
+            script = ('set -euo pipefail\nWORK=%s LOG=%s/log IMC=%s NAME=a TEST_TO="" TYPED=currents NEW=1\nsay() { echo "$*"; }\n'
+                      '"$IMC" >"$WORK/programs" 2>"$WORK/details" </dev/null &\nREST=$!\n' % (td, td, client)) + block
+            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+            with open(os.path.join(td, "runs")) as f:
+                assert p.returncode == 0 and len(f.read().split()) == runs and ("currents setup" in p.stdout) == said, (first, second, p)
+    print("ok: join.sh sets the agent programs up again when the node ended meanwhile")
+
+
+def install_sh_says_a_broken_download():
+    """A download that breaks off after its 200 is one that failed, not a file with a wrong checksum."""
+    if os.name == "nt":
+        return
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "install.sh"), encoding="utf-8") as f:
+        fn = re.search(r"(?ms)^get_if_there\(\) \{.*?^\}", f.read()).group(0)
+
+    class Server(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404 if self.path == "/none" else 200)
+            self.send_header("Content-Length", {"/broken": "100000"}.get(self.path, "4"))
+            self.end_headers()
+            self.wfile.write(b"part")
+
+        def log_message(self, *a):
+            pass
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        for name, want in (("whole", "went on"), ("none", "went on"), ("broken", "no download")):
+            with tempfile.TemporaryDirectory() as td:
+                p = subprocess.run(["bash", "-c", 'set -euo pipefail\nFROM="" tmp=%s base=http://127.0.0.1:%d\nCURL=(curl -fsSL --noproxy "*")\n'
+                                    'no_download() { echo "no download"; exit 1; }\n%s\nget_if_there %s\necho "went on"'
+                                    % (td, s.server_port, fn, name)], capture_output=True, text=True, timeout=60)
+                assert p.stdout.strip() == want, (name, p)
+    finally:
+        s.shutdown()
+        s.server_close()
+    print("ok: install.sh says that a download broke off")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -4540,3 +4594,5 @@ if __name__ == "__main__":
     remove_with_config_port()
     forget_ipv6_loopback()
     socket_timeout_handled()
+    join_sh_sets_up_again()
+    install_sh_says_a_broken_download()

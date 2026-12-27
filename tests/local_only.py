@@ -91,6 +91,11 @@ def main():
         check("start on one computer alone", rc == 0, out)
         with open(config) as f:
             check("its config keeps the address it was given", json.load(f).get("iroh_ip") == "127.0.0.1")
+        wait_for(lambda: "mail from islandmail" in cl("a", "read", "--thread", "readers")[1], timeout=30, every=1)
+        rc, out = cl("a", "read", "--thread", "readers")
+        check("a notice of the node says that it is from this computer's node", "mail from islandmail, this computer's node [node:" in out, out)
+        sent = im.sender_line({"from": "islandmail", "sub": "agent:islandmail"}), im.sender_line({"from": "bob", "sub": "node:bob"})
+        check("and nobody else is called that", not any("this computer's node" in s for s in sent), str(sent))
         rc, out = cl("a", "invite", "--name", "bob")
         invite = re.search("im1[A-Za-z0-9]{20,}", out)[0]
         at, _ = wait_for(lambda: udp_of(noted("a"), ports["a"][1]), timeout=20)

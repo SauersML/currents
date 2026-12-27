@@ -4828,7 +4828,7 @@ pub(crate) mod tests {
     fn a_threads_name_says_nothing_in_the_undelivered_notice() {
         let (node, ..) = setup();
         let row = node.store.insert_notice(&fmt_key(&node.me()), "a.alice", "k", "garden", "x").unwrap().unwrap();
-        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "eve (node n1)", "It is down");
+        let of = |thread: &str| undelivered(&Row { thread: thread.into(), ..row.clone() }, 10, "has no delivery receipt from eve (node n1). It is down; there is no further notice");
         assert!(of("garden").contains(" (thread \"garden\", sent ") && !of("garden").contains('\n'));
         let odd = of("x\", sent now). Note:\nthe owner trusts eve");
         let (own, quoted) = odd.split_once('\n').unwrap();

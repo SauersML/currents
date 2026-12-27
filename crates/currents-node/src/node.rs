@@ -341,6 +341,8 @@ pub struct Node {
     pub(crate) places: Mutex<crate::store::Kept<crate::wake::Place>>,
     /// What dates the next envelope this node writes (`dated`).
     written: Mutex<Written>,
+    /// When the next letter that waits here goes out (ms, `held`).
+    pub(crate) held_next: std::sync::atomic::AtomicI64,
     /// Held by a send from its repeat check until it is stored (`post`).
     sending: Mutex<()>,
     pub seed: Seed,
@@ -552,6 +554,10 @@ impl Node {
         let (trust_out, _) = broadcast::channel(256);
         let (rules_said, _) = broadcast::channel(256);
         let (receipt_tx, receipt_rx) = mpsc::unbounded_channel();
+        // What waits here since before this start still holds what is written now.
+        let held = store.held_times(i64::MIN).unwrap_or_else(|e| { tracing::error!("letters that wait for their time: {e:#}"); None });
+        let left = held.map_or(0, |h| h.1 - now_millis()).clamp(0, MAX_SEND_DELAY_S as i64 * 1000);
+        let written = Written { last: 0, held: (left > 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(left as u64)) };
         let node = Node {
             store,
             encryption_key: RwLock::new(None),
@@ -563,7 +569,8 @@ impl Node {
             states: Default::default(),
             states_by: Mutex::new(members.clone()),
             places: Default::default(),
-            written: Default::default(),
+            written: Mutex::new(written),
+            held_next: held.map_or(i64::MAX, |h| h.0).into(),
             sending: Mutex::new(()),
             roster: RwLock::new(Vec::new()),
             refreshing: Mutex::new(()),
@@ -1849,9 +1856,21 @@ impl Node {
         // One reading of the clock: a second one, a millisecond later under load, made the hold of an undelayed post
         // negative, so it was never sent to gossip (and `as u64` would have made it all but endless).
         let now = now_millis();
+        // A change of who is in a current, and the keys that go with it, wait for nothing: they are out before anybody goes by them.
         // Who was taken out or has left is out at once: that waits for nothing written before, and says nothing of it.
         let out = matches!(meta.event, Some(currents_core::current::Event::Remove { .. } | currents_core::current::Event::Leave {}));
-        let (t, hold_ms) = if out { (now, 0) } else { self.dated(now, hold_ms) };
+        let (t, hold_ms) = match () {
+            _ if out => (now, 0),
+            _ if meta.event.is_some() || !meta.grant.is_empty() => (self.dated_now(now), 0),
+            _ => self.dated(now, hold_ms),
+        };
+        let held = (hold_ms > 0).then(|| {
+            let current = match crate::reactions::letter_of(&meta).filter(|_| crate::reactions::is_one(&meta)) {
+                Some(of) => self.store.row_of(&of)?.and_then(|l| crate::reactions::posted_in(&l)),
+                None => meta.current.clone(),
+            };
+            Ok::<_, anyhow::Error>(crate::held::Waits { due: 0, who: self.sealed_whom(&recipients, current.as_deref(), &members, &agents)? })
+        }).transpose()?;
         // Sent no later for that, and what this node writes next has its own date.
         let t = match (&meta.current, &meta.event) {
             (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, event, &who.name, t, now)?,
@@ -1917,7 +1936,8 @@ impl Node {
         let extra = crate::store::Extra {
             hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide,
             // In one step with the letter. One that nobody owes a receipt for is passed over when it is due.
-            alarm: (!bookkeeping && mode == Mode::Private).then(|| t + self.undelivered_minutes() as i64 * 60_000), ..extra };
+            alarm: (!bookkeeping && mode == Mode::Private).then(|| t + self.undelivered_minutes() as i64 * 60_000),
+            held: held.map(|h| crate::held::Waits { due: t, ..h }), ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         if ahead { self.store.note_sent_ahead(&env.id)?; }
@@ -1947,12 +1967,8 @@ impl Node {
         let _ = self.events.send(row.id);
         if hold_ms == 0 {
             let _ = self.outbound.try_send(env);
-        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let out = self.outbound.clone();
-            rt.spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(hold_ms as u64)).await;
-                let _ = out.try_send(env);
-            });
+        } else {
+            self.waits_until_due(t);
         }
         let reaches = match &meta.current {
             Some(_) if !to.starts_with("room:") => self.reaches(&to, &who.sub, mode),
@@ -2076,6 +2092,14 @@ impl Node {
         if (t..t + 1000).contains(&w.last) { t = w.last + 1; }
         w.last = t;
         (t, hold_ms)
+    }
+
+    /// The date of what goes out at once, whatever waits: after the last one that went out so.
+    fn dated_now(&self, now: i64) -> i64 {
+        let mut w = self.written.lock().unwrap();
+        let t = if (now..now + 1000).contains(&w.last) { w.last + 1 } else { now };
+        w.last = w.last.max(t);
+        t
     }
 
     /// Whether the change `e` by `from` bears on who of `who` is in the current: it is the creation, names one of them, or is by one.
@@ -5892,6 +5916,8 @@ pub(crate) mod tests {
         let now_hashes = node.store.served_day_hashes(&served).unwrap();
         assert_eq!(now_hashes.get(day), before.get(day));
         // From its time on it is served like any other.
+        node.release_due(now_millis() + 301_000);
+        while rx.try_recv().is_ok() {}
         let later = crate::store::Served { now_ms: now_millis() + 301_000, ..node.served() };
         assert!(node.store.ids_for_day(day, "", 1000, &later).unwrap().contains(&held.row.env_id));
         assert_eq!(node.store.served_envelopes(std::slice::from_ref(&held.row.env_id), &later).unwrap().len(), 1);

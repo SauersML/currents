@@ -641,6 +641,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
     let (mut places, mut missing) = (HashMap::new(), HashMap::<String, Vec<(String, i64, String)>>::new());
+    let not_out = node.store.not_out(rows.iter().map(|r| &r.env_id)).unwrap_or_else(|e| { tracing::warn!("letters that have not gone out: {e:#}"); Default::default() });
     let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
     rows.iter().map(|r| {
         let mut m = r.to_message();
@@ -658,13 +659,16 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
             }
         }
         // The sender's own mail: who has it (delivered) and who has seen it (read), per reader. Mail this node stored
-        // before it sent receipts has none (not "not delivered yet").
-        if !who.is_node_view() && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)
+        // before it sent receipts has none (not "not delivered yet"), and of one that stays here (`held`) it says why.
+        let own = !who.is_node_view() && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name);
+        if let Some(why) = not_out.get(&r.env_id).filter(|_| own) {
+            if why.is_empty() { m["waits_until"] = json!(r.ts); } else { m["not_sent"] = json!(why); }
+        } else if own
             && r.received >= since && !node.receipt_readers(r).is_empty() {
             m["receipts"] = node.receipts_json(r);
         }
         // Members of its current who had no key here, and don't have it yet.
-        if let Some(current) = r.current().filter(|_| r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)) {
+        if let Some(current) = r.current().filter(|_| not_out.get(&r.env_id).is_none_or(|why| why.is_empty()) && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)) {
             let without = missing.entry(current.to_string()).or_insert_with(|| node.keyless(current).unwrap_or_default());
             let mut its: Vec<String> = without.iter().filter(|(_, add, _)| r.id > *add).map(|(n, ..)| n.clone()).collect();
             its.extend(node.unmeant_in(current, &who.name).into_iter().filter(|(_, rows)| rows.contains(&r.id)).map(|(n, _)| n));

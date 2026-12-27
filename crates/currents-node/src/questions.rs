@@ -17,6 +17,7 @@ use rusqlite::params_from_iter;
 use serde_json::{json, Value};
 
 use crate::api::messages_json;
+use crate::held::NOT_KEPT;
 use crate::node::{is_line_break, one_line, shown_name, shown_names, where_of, ApiError, Caller, Node, UNTRUSTED};
 use crate::store::{viewer_params, visible_sql, Query, Row, Store, MAX_TEXT, PAGE};
 
@@ -77,7 +78,7 @@ impl Store {
         let db = self.read();
         let asked = all.iter().map(|q| json!({ "id": q.row.env_id, "by": norm(&q.row.sender) })).collect();
         let mut st = db.prepare_cached(&format!("SELECT q.key FROM json_each(?) q WHERE EXISTS (SELECT 1 FROM messages \
-            WHERE reply_to = q.value->>'id' AND lower(sender) != q.value->>'by' AND kind IN ('mail', 'post') AND {see})"))?;
+            WHERE reply_to = q.value->>'id' AND lower(sender) != q.value->>'by' AND kind IN ('mail', 'post') AND {see} AND {NOT_KEPT})"))?;
         let args = std::iter::once(list(asked)?).chain(viewer_params(viewer));
         let mut out: HashSet<usize> = st.query_map(params_from_iter(args), |r| r.get::<_, i64>(0).map(|i| i as usize))?.collect::<rusqlite::Result<_>>()?;
         // The others by thread and who was asked, then by who asks: (time, place). One look at what those asked wrote since.
@@ -92,7 +93,7 @@ impl Store {
         let args = [list(threads.into_iter().map(Value::from).collect())?, Sql::Text(first.into()), list(names.into_iter().map(Value::from).collect())?];
         let mut st = db.prepare_cached(&format!("SELECT thread, lower(sender), ts, mode = 'private', readers FROM messages \
             WHERE thread IN (SELECT value FROM json_each(?)) AND ts > ? AND reply_to IS NULL AND lower(sender) IN (SELECT value FROM json_each(?)) \
-                AND +kind IN ('mail', 'post') AND {see}"))?; // `+`: by thread and time, not by kind through the whole thread
+                AND +kind IN ('mail', 'post') AND {see} AND {NOT_KEPT}"))?; // `+`: by thread and time, not by kind through the whole thread
         let mut rows = st.query(params_from_iter(args.into_iter().chain(viewer_params(viewer))))?;
         while let Some(r) = rows.next()? {
             let of: (String, String) = (r.get(0)?, r.get(1)?);
@@ -117,7 +118,10 @@ impl Node {
         let (mut rows, _) = self.store.query(&query, who, MAX_TEXT)?;
         let mut places = std::collections::HashMap::new();
         match side {
-            Side::Mine => rows.retain(|r| r.sender_sub == who.sub),
+            Side::Mine => {
+                let kept = self.store.kept_back(rows.iter().map(|r| &r.env_id))?;
+                rows.retain(|r| r.sender_sub == who.sub && !kept.contains_key(&r.env_id));
+            }
             // Not from the node itself, not from whom the agent muted, and not in a current it was added to and hasn't accepted
             // or that it set to never (both: `wakes_by`).
             Side::ToMe => {

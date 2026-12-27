@@ -2354,6 +2354,24 @@ mod vouched_tests {
         assert_eq!(n.pod.effective_added_by("h.bob/plan", "h.fig").as_deref(), Some("h.heron"));
     }
 
+    /// A post in an open current that waits for its time stays here if a guest it is sealed to was taken out meanwhile.
+    #[test]
+    fn a_post_in_an_open_current_goes_to_no_guest_who_is_out() {
+        for removed in [false, true] {
+            let (mut n, ops) = net_and_ops();
+            eve(&n, &ops, "h.bob");
+            n.mac.new_current(&n.heron, "team", &[], "", true).unwrap();
+            n.mac.current_add(&n.heron, "h.heron/team", &["ops.eve".into()]).unwrap();
+            n.mac.opts.fixed_hold_ms = Some(120_000);
+            let held = n.mac.current_send(&n.heron, "h.heron/team", json!({ "text": "later", "delay_s": 300 }), None).unwrap().row;
+            if removed { n.mac.current_op(&n.heron, &json!({ "op": "remove", "current": "h.heron/team", "members": ["ops.eve"] })).unwrap(); }
+            n.mac.release_due(now_millis() + 301_000);
+            let day: String = n.mac.store.read().query_row("SELECT day FROM messages WHERE id = ?", [held.id], |r| r.get(0)).unwrap();
+            assert_eq!(day == "local", removed);
+            assert_eq!(n.mac.store.kept_back([&held.env_id]).unwrap().get(&held.env_id).is_some_and(|w| w.contains("ops.eve")), removed);
+        }
+    }
+
     /// The same in an open current that another guest made, and in a plain thread that somebody of ours was added to.
     #[test]
     fn a_guest_adds_itself_to_no_current_of_others() {

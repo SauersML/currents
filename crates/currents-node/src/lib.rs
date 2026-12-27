@@ -8,6 +8,7 @@ pub mod encryption_keys;
 pub mod exchange;
 pub mod guard;
 pub mod guest;
+pub(crate) mod held;
 pub mod invite;
 pub mod kel;
 pub mod key_records;

@@ -1125,15 +1125,24 @@ class World:
             if len({json.dumps(v) for v in views.values()}) > 1:
                 return "%s: %s" % (c["id"], views)
 
+    def strangers(self, a, b):
+        """Whether the computers of A and B were never told of each other: neither invited the other, and nobody let one use the other."""
+        a, b = self.home[a], self.home[b]
+        return a is not b and a.by != b.i and b.by != a.i and not any(
+            {k["host"], k.get("by")} == {a.i, b.i} or "allow" in k and k["host"] in (a.i, b.i) for k in self.links)
+
     def members_differ(self):
         """What is wrong with the members of the currents when all are connected: every node of a member names the same, and
         whoever was surely added or removed last is in or out."""
         out = []
         for c in self.currents_made.values():
             events = self.member.get(c["id"], [])
-            views = {}
+            views, helped = {}, set()
             for n in {e["name"] for e in events if self.usable(e["name"])}:
                 st, r = self.api(n, "GET", "/api/current?" + urllib.parse.urlencode({"id": c["id"]}))
+                # Two computers that never knew each other stay strangers. Then N hears that, and the one step that helps.
+                if st == 404 and self.strangers(c["who"], n) and "currents invite --name %s" % n in str(r.get("error")):
+                    helped.add(n)
                 m = sorted(self.im._addr(x) for x in r["current"].get("members") or []) if st == 200 else []
                 views[n] = m if n in m and (st != 200 or r["current"].get("kind") != "open" or c["open"]) else None
             if self.plant == "members" and c["who"] in views and views[c["who"]]:
@@ -1147,7 +1156,7 @@ class World:
                 continue
             listed = next(iter(said.values()))
             for n in listed:
-                if n in views and views[n] is None and (self.home[n].full_peer or self.home[n].by is None):
+                if n in views and views[n] is None and n not in helped and (self.home[n].full_peer or self.home[n].by is None):
                     out.append(("a member doesn't know it", "%s: %s is one for %s" % (c["id"], n, ", ".join(sorted(said)))))
             for n in sorted(views):
                 last = events and max((e for e in events if e["name"] == n), key=lambda e: e["t"])

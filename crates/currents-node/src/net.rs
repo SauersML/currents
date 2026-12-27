@@ -1990,8 +1990,10 @@ struct Kept {
     quiet: Option<Quiet>,
     /// The peer said that there is something new.
     prompted: bool,
-    /// Resume position for multi-page KEL sync (`Req::Kel { after }`), with the trust generation and time it began.
-    kel: Option<(i64, u64, std::time::Instant)>,
+    /// The way through the peer's key event logs, where they have more than one page.
+    kel: Option<KelLook>,
+    /// When the last one of these that is through began: this node was told all key events that the peer had then.
+    kel_as_of: Option<i64>,
     look: Option<Look>,
     /// It was said that days of this peer are left out.
     days_told: bool,
@@ -2002,8 +2004,24 @@ struct Kept {
 #[derive(Clone)]
 struct Look {
     began: i64,
+    /// `Kept::kel_as_of` when it began: letters signed with keys of later events may have been refused.
+    kel_as_of: Option<i64>,
     day: String,
     after: String,
+}
+
+/// A way through a peer's key event logs. One that needs more than MAX_KEL_PAGES goes on in the next session to its end,
+/// whatever this node comes to trust meanwhile; so it has one, however long the logs are that others made. After that the
+/// next session asks from the last page on, as long as the trust is the same, for WHOLE_EVERY.
+#[derive(Clone, Copy)]
+struct KelLook {
+    /// `Req::Kel { after }` goes on here.
+    after: i64,
+    /// The trust generation and the time when it began.
+    trust: u64,
+    at: std::time::Instant,
+    began: i64,
+    through: bool,
 }
 
 /// After a whole sync on a connection that stays open (`Lines`): what the next one asks first.
@@ -2355,7 +2373,8 @@ impl Ctx {
         // Key event logs before envelopes (mail from a rotated key needs the rotation), paged.
         let mut kel_complete = true;
         let (mut kel, mut more, mut prev_after) = (kel_first, kel_more, 0i64);
-        let resume = kept.kel.filter(|&(_, trust, at)| trust == trust_before && at.elapsed() < WHOLE_EVERY);
+        let resume = kept.kel.filter(|l| !l.through || l.trust == trust_before && l.at.elapsed() < WHOLE_EVERY);
+        let way = resume.unwrap_or(KelLook { after: 0, trust: trust_before, at: std::time::Instant::now(), began, through: false });
         let mut pages = 0;
         let mut resumed = false;
         loop {
@@ -2376,23 +2395,20 @@ impl Ctx {
             }).await?;
             pages += 1;
             let Some(next_after) = more else {
-                kept.kel = if pages == 1 {
-                    None
-                } else {
-                    Some((prev_after, trust_before, resume.map_or_else(std::time::Instant::now, |r| r.2)))
-                };
+                kept.kel = (pages > 1).then_some(KelLook { after: prev_after, through: true, ..way });
+                kept.kel_as_of = Some(way.began);
                 break;
             };
             anyhow::ensure!(next_after > prev_after, "non-increasing kel_more");
             if pages >= MAX_KEL_PAGES {
-                kept.kel = Some((next_after, trust_before, resume.map_or_else(std::time::Instant::now, |r| r.2)));
+                kept.kel = Some(KelLook { after: next_after, through: false, ..way });
                 kel_complete = false;
                 break;
             }
             let ask_after = if !resumed {
                 resumed = true;
                 match resume {
-                    Some((saved, ..)) if saved > next_after => saved,
+                    Some(l) if l.after > next_after => l.after,
                     _ => next_after,
                 }
             } else {
@@ -2455,7 +2471,8 @@ impl Ctx {
         // the first part, not after every older day. Within a part it comes last, so when a writer is over its share
         // (`Node::charge`), its newest mail is what waits.
         let look = kept.look.clone();
-        let mut whole = Some(look.as_ref().map_or(began, |l| l.began));
+        let (look_began, kel_as_of) = look.as_ref().map_or((began, kept.kel_as_of), |l| (l.began, l.kel_as_of));
+        let mut whole = kel_as_of.map(|at| at.min(look_began));
         let fetched: Result<()> = async {
             let mut id_pages = 0usize;
             'days: for day in differ.into_iter().rev() {
@@ -2474,7 +2491,7 @@ impl Ctx {
                             }
                             if id_pages >= MAX_ID_PAGES {
                                 remembered = false;
-                                kept.look = Some(Look { began: look.as_ref().map_or(began, |l| l.began), day, after });
+                                kept.look = Some(Look { began: look_began, kel_as_of, day, after });
                                 whole = None;
                                 return Ok(());
                             }
@@ -6333,7 +6350,8 @@ mod tests {
         assert!(!busy.lock().unwrap().contains(&scoped_pub), "BusyGuard must release key on panic");
     }
 
-    /// A peer with more than `MAX_KEL_PAGES` pages of KEL objects still delivers later objects by resuming across syncs.
+    /// A peer with more than `MAX_KEL_PAGES` pages of KEL objects still delivers later objects by resuming across syncs, also
+    /// while this node comes to trust others all the time. Only then does this node count as having all of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn kel_sync_resumes_past_max_kel_pages_across_syncs() -> Result<()> {
         use currents_core::kel::{commitment, Event, Payload, Witnesses, ROLE_KEY};
@@ -6399,14 +6417,23 @@ mod tests {
         let handler = ManyKelPages {
             first: currents_core::b64u(&icp1.encode()),
             tail: currents_core::b64u(&icp2.encode()),
-            total: (MAX_KEL_PAGES as i64) + 5,
+            total: 3 * (MAX_KEL_PAGES as i64) + 5,
         };
         let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
         let router = Router::builder(peer).accept(SYNC_ALPN, handler).spawn();
         let nodes = running(nodes).await?;
         let tail_raw = icp2.encode();
-        until("the KEL object past MAX_KEL_PAGES arrives on a subsequent sync", || nodes[0].0.store.kel_has(&tail_raw).unwrap()).await;
+        let (node, them) = (nodes[0].0.clone(), c.public());
+        let synced = || node.synced.lock().unwrap().contains_key(&them);
+        until("the KEL object past MAX_KEL_PAGES arrives on a subsequent sync", || {
+            node.trust.send_modify(|g| *g += 1);
+            let early = synced();
+            let here = node.store.kel_has(&tail_raw).unwrap();
+            assert!(here || !early, "it counts as synced without the last of the key events");
+            here
+        }).await;
+        until("then it counts as synced", synced).await;
         for (_, net) in nodes { net.shutdown().await?; }
         router.shutdown().await?;
         Ok(())

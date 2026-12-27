@@ -3871,7 +3871,7 @@ impl Store {
         rows.into_iter().map(|(id, ts, sealed, granted)| {
             let mut keys: HashSet<String> = serde_json::from_str(&sealed)?;
             keys.extend(serde_json::from_str::<Vec<String>>(&granted)?);
-            Ok((id, ts, keys.into_iter().map(|k| k.trim_end_matches('=').to_string()).collect()))
+            Ok((id, ts, keys))
         }).collect()
     }
 

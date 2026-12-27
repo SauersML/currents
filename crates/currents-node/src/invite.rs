@@ -1234,11 +1234,11 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
     // Those whose agents are here, by current.
     let mut ready: Vec<(String, Vec<Join>)> = Vec::new();
     for (nonce, names, current, from, by, at) in rows {
-        // Its computer was put out before the add: whoever has the name after that was not invited into this current.
-        if !node.members.read().unwrap().nodes.iter().any(|n| n.key == by) {
-            node.join_retry.lock().unwrap().remove(&nonce);
-            let _ = joined_seen(node, &from, &nonce);
-            continue;
+        let names: Vec<String> = names.split(',').map(String::from).collect();
+        match over(node, &names, &current, &by, at) {
+            Ok(None) => {}
+            Ok(Some((whom, why))) => { ends(node, &nonce, &from, &current, &whom, why); continue }
+            Err(e) => { tracing::warn!("{current}: whether a join is still open: {e:#}"); continue }
         }
         if node.join_retry.lock().unwrap().get(&nonce).is_some_and(|(next, _)| *next > Instant::now()) { continue; }
         if crate::people::only_list(node, &current).is_ok_and(|l| l.is_some()) {
@@ -1247,14 +1247,18 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
             continue;
         }
         let agents = node.agents();
-        let names: Vec<String> = names.split(',').map(String::from).collect();
         // At the computer that joined: by now somebody else may have the name.
         let there = |n: &str| currents_core::members::named(&agents, n).any(|a| a.homes.iter().any(|h| fmt_key(h) == by));
         if !names.iter().all(|n| there(n)) { continue; }
+        // An add goes by the name, so all of them would get the current, invited or not.
+        if elsewhere(node, &names, &by) {
+            ends(node, &nonce, &from, &current, &names, "more than one computer here has that name, and the invite was for one of them. An add lets in all of them");
+            continue;
+        }
         let Some(who) = currents_core::members::named(&agents, &from)
             .map(|a| crate::node::Caller { key: fmt_key(&a.key), name: a.name.clone(), sub: a.sub.clone(), exp_ms: i64::MAX })
             .find(|w| node.local_key(w).is_some()) else { continue };
-        let join = Join { nonce, names, from, who, at };
+        let join = Join { nonce, names, from, who, by, at };
         match ready.iter_mut().find(|(c, _)| *c == current) {
             Some((_, all)) => all.push(join),
             None => ready.push((current, vec![join])),
@@ -1269,6 +1273,78 @@ pub fn complete_held_of(node: &Node, inviter: &str) {
             }
         }
     }
+}
+
+/// A join waits this long for its add.
+const JOIN_MS: i64 = 14 * 24 * 3600 * 1000;
+
+/// Those of `names` that the trust file lets the computer `by` have.
+fn covered(node: &Node, names: &[String], by: &str) -> Vec<String> {
+    let list = node.members.read().unwrap();
+    let entry = list.nodes.iter().find(|n| n.key == by);
+    names.iter().filter(|m| entry.is_some_and(|n| n.covers(m))).cloned().collect()
+}
+
+/// Whether another computer than `by` has one of `names` here, or may have it.
+fn elsewhere(node: &Node, names: &[String], by: &str) -> bool {
+    node.members.read().unwrap().nodes.iter().any(|n| n.key != by && names.iter().any(|m| n.covers(m)))
+        || node.agents().iter().any(|a| names.iter().any(|m| currents_core::addr::same(m, &a.name)) && a.homes.iter().any(|h| fmt_key(h) != by))
+}
+
+/// Why a join that waits for its add is over, if it is, and for whom of `names` the inviter has to hear it. It ends with the trust in
+/// that computer for that name, and doesn't come back with it: whoever lets the computer in again says anew into which current.
+fn over(node: &Node, names: &[String], current: &str, by: &str, at: i64) -> anyhow::Result<Option<(Vec<String>, &'static str)>> {
+    let left = covered(node, names, by);
+    if left.len() < names.len() {
+        return Ok(Some((left, "of the names in that invite, not all are let in any more")));
+    }
+    let later: Vec<(String, String)> = {
+        let db = node.store.read();
+        let mut st = db.prepare("SELECT name, room FROM join_invites WHERE spent_by = ? AND spent_ms > ?")?;
+        let rows = st.query_map(rusqlite::params![by, at], |x| Ok((x.get(0)?, x.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut later = later.into_iter().filter(|(n, _)| n.split(',').any(|n| names.iter().any(|m| currents_core::addr::same(m, n)))).peekable();
+    if later.peek().is_some() {
+        let whom = if later.any(|(_, room)| room == current) { vec![] } else { names.to_vec() };
+        return Ok(Some((whom, "their computer has used a later invite since, which wasn't for that current")));
+    }
+    Ok((now_millis() - at > JOIN_MS).then(|| (names.to_vec(), "their computer sent no key for them within 14 days")))
+}
+
+/// A join is over without its add; whoever invited hears it, if `whom` names anybody.
+fn ends(node: &Node, nonce: &str, from: &str, current: &str, whom: &[String], why: &str) {
+    tracing::info!("no add to {current} for a join with an invite of {from}: {why}");
+    let agents = node.agents();
+    let who = currents_core::members::named(&agents, from).find(|a| {
+        node.local_key(&crate::node::Caller { key: fmt_key(&a.key), name: a.name.clone(), sub: a.sub.clone(), exp_ms: i64::MAX }).is_some()
+    });
+    if let (Some(a), false) = (who, whom.is_empty()) {
+        let text = format!("{} joined with your invite, but isn't in {current}: {why}. If that is right for you: currents current add {current} {}",
+                           whom.join(", "), whom.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
+        match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &a.name, &fmt_key(&a.key), "joined", &text, Some(current)) {
+            Ok(row) => if let Some(row) = row { let _ = node.events.send(row.id); },
+            Err(e) => { tracing::warn!("could not tell {from}: {e:#}"); return } // at the next look
+        }
+    }
+    node.join_retry.lock().unwrap().remove(nonce);
+    let _ = joined_seen(node, from, nonce);
+}
+
+/// The trust file changed: joins that wait for their add end at once with the computer that was put out, so that nothing is left of
+/// them when it comes back before the next look.
+pub(crate) fn end_joins(node: &Node) -> anyhow::Result<()> {
+    let open: Vec<(String, String, String, String)> = {
+        let db = node.store.read();
+        let mut st = db.prepare("SELECT nonce, name, from_, spent_by FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND room != ''")?;
+        let rows = st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (nonce, names, from, by) in open {
+        let names: Vec<String> = names.split(',').map(String::from).collect();
+        if covered(node, &names, &by).is_empty() { ends(node, &nonce, &from, "a current", &[], "the computer was put out"); }
+    }
+    Ok(())
 }
 
 /// Who was removed from `current` or left it, and when that came here last. Whoever was added by hand after a join and removed
@@ -1294,9 +1370,13 @@ fn gone_from(node: &Node, current: &str) -> anyhow::Result<std::collections::Has
 /// So many joins come into a current with one add, one vouch and one round of grants.
 pub(crate) const TOGETHER: usize = 50;
 
-struct Join { nonce: String, names: Vec<String>, from: String, who: crate::node::Caller, at: i64 }
+struct Join { nonce: String, names: Vec<String>, from: String, who: crate::node::Caller, by: String, at: i64 }
 
 fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError> {
+    // The trust file can have changed since the look.
+    if joins.iter().any(|j| covered(node, &j.names, &j.by).len() < j.names.len() || elsewhere(node, &j.names, &j.by)) {
+        return Err(ApiError::new(409, "who has that name here has just changed"));
+    }
     // Asked right before each add, as those before it may have taken their time.
     let gone = gone_from(node, current)?;
     let stays = |j: &Join, n: &str| gone.get(&norm(n)).is_none_or(|at| *at < j.at);

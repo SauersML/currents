@@ -1138,6 +1138,9 @@ impl Node {
         for m in &list.members {
             let _ = self.store.seen(&m.name, &m.sub, 0);
         }
+        if let Err(e) = crate::invite::end_joins(self) {
+            tracing::warn!("ending the joins of a computer that was put out: {e:#}");
+        }
         tracing::info!("adopted member list seq {} ({} members, {} nodes)", list.seq, list.members.len(), list.nodes.len());
         if cur.nodes.iter().any(|n| !list.nodes.iter().any(|m| m.key == n.key)) {
             if let Err(e) = self.guard_upkeep() {
@@ -6029,8 +6032,8 @@ pub(crate) mod tests {
         let (node, _, _, _) = homes();
         let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
         node.new_current(&eve, "plan", &[], "", false).unwrap();
-        let join = |nonce: &str, by: &str| node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, 'h.finn', 'h.eve/plan', 'h.eve', ?, ?, 1)",
-                                                                    rusqlite::params![nonce, now_millis() + 60_000, by]).unwrap();
+        let join = |nonce: &str, by: &str| node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, 'h.finn', 'h.eve/plan', 'h.eve', ?, ?, ?)",
+                                                                    rusqlite::params![nonce, now_millis() + 60_000, by, now_millis()]).unwrap();
         let member = || node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn");
         join("put out", &fmt_key(&Seed::generate().public()));
         crate::invite::complete_held(&node);
@@ -6196,6 +6199,58 @@ pub(crate) mod tests {
         assert!(!node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
     }
 
+    /// What ends a join that waits for its add: another computer has the name too; a later invite; the name is let in no more; 14 days.
+    /// And out and in again with the same key, between two looks. The add would have shown all of the current.
+    #[test]
+    fn a_join_that_waits_for_its_add_ends_with_what_it_was_for() {
+        let told = |node: &Node, eve: &Caller| -> Vec<String> {
+            let q = crate::store::Query { latest: Some(20), ..Default::default() };
+            node.store.thread_causal("joined", eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect()
+        };
+        let trust = |node: &Node, change: &dyn Fn(&mut MemberList)| {
+            let mut list = node.members.read().unwrap().clone();
+            change(&mut list);
+            list.seq += 1;
+            node.reload_members(&list).unwrap();
+        };
+        for case in ["fine", "two computers", "later", "later, same current", "fewer names", "14 days", "out and in"] {
+            let (node, pod, _, list) = homes();
+            node.store.bind_roster(&node.me(), &list).unwrap();
+            let [eve, _finn, _dana] = callers(&node, ["h.eve", "h.finn", "dana"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            let name = if case == "two computers" { "dana" } else { "h.finn" };
+            joined_with(&node, "f", name, "h.eve/plan");
+            let set = |sql: &str, p: &[&dyn rusqlite::ToSql]| { node.store.conn().execute(sql, p).unwrap(); };
+            match case {
+                "later" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, ""); }
+                "later, same current" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, "h.eve/plan"); }
+                "14 days" => set("UPDATE join_invites SET spent_ms = ?", &[&(now_millis() - 15 * 24 * 3_600_000)]),
+                "fewer names" => {
+                    set("UPDATE join_invites SET spent_by = ?, name = 'dana,h.finn'", &[&fmt_key(&pod.me())]);
+                }
+                "out and in" => {
+                    // The computer of `pod` used the invite.
+                    set("UPDATE join_invites SET spent_by = ?, name = 'dana'", &[&fmt_key(&pod.me())]);
+                    let entry = node.members.read().unwrap().node_by_key(&pod.me()).unwrap().clone();
+                    trust(&node, &|l| l.nodes.retain(|n| n.key != entry.key));
+                    trust(&node, &|l| l.nodes.push(entry.clone()));
+                }
+                _ => {}
+            }
+            crate::invite::complete_held(&node);
+            crate::invite::complete_held(&node);
+            let added = case == "fine" || case == "later, same current";
+            let state = node.current_state("h.eve/plan").unwrap().unwrap();
+            assert_eq!((state.is_member("h.finn"), state.is_member("dana")), (added, false), "{case}");
+            let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0 AND room != ''", [], |r| r.get(0)).unwrap();
+            assert_eq!(open, 0, "{case}");
+            let told = told(&node, &eve);
+            let hears = !added && case != "out and in";
+            assert_eq!(told.len(), usize::from(hears), "{case}: {told:?}");
+            assert!(told.iter().all(|t| t.contains("isn't in h.eve/plan") && t.contains("currents current add h.eve/plan @")), "{case}: {told:?}");
+        }
+    }
+
     /// An add that keeps failing: whoever invited hears it once, when it comes to be tried by the hour, and it goes on.
     #[test]
     fn whoever_invited_hears_that_an_add_keeps_failing() {
@@ -6222,10 +6277,10 @@ pub(crate) mod tests {
     #[test]
     fn a_join_that_failed_once_is_not_given_up() {
         let (node, _, _, _) = homes();
-        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        let [eve, _finn, _gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
         node.new_current(&eve, "plan", &[], "", false).unwrap();
         joined_with(&node, "f", "h.finn", "h.eve/plan");
-        joined_with(&node, "g", "h.finn", "h.eve/nowhere");
+        joined_with(&node, "g", "h.gus", "h.eve/nowhere");
         node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
         crate::invite::complete_held(&node);
         let member = || node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn");

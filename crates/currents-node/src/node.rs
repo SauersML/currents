@@ -7201,7 +7201,13 @@ pub(crate) mod tests {
         assert!(kept(ended) && kept(replaced.public()));
         std::fs::remove_file(&file).unwrap();
         until(now - 1);
-        crate::net::rotate(&pod, &keys, &network, now + 15 * 86_400_000).unwrap();
+        let later = now + 15 * 86_400_000;
+        crate::net::rotate(&pod, &keys, &network, later).unwrap();
+        // With no other node nothing waits for the old key, so it goes by this one's clock.
+        let me = fmt_key(&pod.me());
+        pod.members.write().unwrap().nodes.retain(|n| n.key == me);
+        let (mut retiring, start) = (crate::net::Retiring::default(), std::time::Instant::now());
+        for at in [start, start + crate::net::RETIRE_WAIT] { retiring.look(&pod, &keys, later, at).unwrap(); }
         assert!(!kept(ended), "the key of an ended interval");
         assert!(!kept(replaced.public()) && !file.exists(), "a replaced identity key past its time");
         assert!(kept(pod.seed.public()), "the node's own stays");

@@ -16,6 +16,8 @@ from names import Tools
 from two_nodes import RESULTS, Network, check, report, run_client, suite_args, wait_for
 
 SYNC = 2
+# A node from before the mark on its notices: they are known by the sender's name alone, and that never spares them the "untrusted".
+UNMARKED = " untrusted mail from Currents via b to "
 OURS, AGENT = " note from Currents on this computer to ", "untrusted mail from currents [agent:currents] (an agent, not Currents itself) "
 
 
@@ -47,6 +49,7 @@ def main():
 
     def views(who, letter=None):
         # Every way in which WHO's own node and this client show the notices, and the letter LETTER of the agent currents.
+        ours = UNMARKED if net.nodes[home[who]].bin != a.bin else OURS
         got, _ = wait_for(lambda: js(who, "read", "--peek", "--from", "islandmail"), timeout=60, every=1)
         check("%s has a notice of the node, found by its old sender" % who, got and all(m["from"] == "islandmail" for m in got), str(got)[:300])
         ids = {m["id"] for m in got or []}
@@ -64,9 +67,9 @@ def main():
         shown["the mail tool get"] = "".join(tools.call("get", id=i)[1] for i in found)
         tools.end()
         for what, text in shown.items():
-            check("%s: %s says that it is from Currents" % (who, what), OURS in text and "islandmail" not in text, text[:500])
+            check("%s: %s says that it is from Currents" % (who, what), ours in text and "islandmail" not in text, text[:500])
             if letter and what != "search":
-                check("  and that the letter is an agent's", text.count(AGENT) == 1 and text.count(OURS) == len(ids), text[:900])
+                check("  and that the letter is an agent's", text.count(AGENT) == 1 and text.count(ours) == len(ids), text[:900])
         return got or []
 
     try:

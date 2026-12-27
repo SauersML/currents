@@ -16,9 +16,13 @@ import subprocess
 import sys
 import time
 
-from bring_over import BROKEN, LETTERS
+REAL = dict(os.environ)
+from bring_over import BROKEN, LETTERS  # noqa: E402
 
-HOME = os.path.expanduser("~")
+os.environ.clear()
+os.environ.update(REAL)  # the suites work in a throwaway home; this one is about the real one
+
+HOME = os.path.realpath(os.path.expanduser("~"))
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OLD, NEW, BIN, SHARE = (os.path.join(HOME, *p) for p in ((".islandmail",), (".currents",), (".local", "bin"), (".local", "share")))
 KEPT = os.path.join(os.environ.get("RUNNER_TEMP") or "C:\\", "real-login")
@@ -200,6 +204,8 @@ def main():
         if v == "v0.4.4":
             rc, said = cl("start", "moss", "--no-relay", "--listen", "127.0.0.1:18701", "--no-notify", by="islandmail")
             check("v0.4.4 starts a node", rc == 0, said[-1500:])
+            cl("--as", "moss.tea", "whoami", by="islandmail")
+            waited(lambda: "moss.tea" in cl("--as", "moss", "who", by="islandmail")[1], 30)
             for t in LETTERS:
                 rc, said = cl("--as", "moss", "send", "--to", "moss.tea", t, by="islandmail")
                 check("a letter", rc == 0, said)

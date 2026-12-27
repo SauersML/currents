@@ -15,7 +15,11 @@ import subprocess
 import sys
 import time
 
-from bring_over import BROKEN, LETTERS, STEPS
+REAL = dict(os.environ)
+from bring_over import BROKEN, LETTERS, STEPS  # noqa: E402
+
+os.environ.clear()
+os.environ.update(REAL)  # the suites work in a throwaway home; this one is about the real one
 
 MAC, HOME = sys.platform == "darwin", os.path.expanduser("~")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

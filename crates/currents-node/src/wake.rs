@@ -184,8 +184,9 @@ impl Node {
             return Some(last_idx);
         }
         if let Some(stay) = adds.stay.get(&me) {
+            let places: std::collections::HashMap<&str, usize> = parsed.iter().enumerate().rev().map(|(i, p)| (p.0.as_str(), i)).collect();
             for env in stay {
-                if let Some(idx) = find(env) {
+                if let Some(&idx) = places.get(env.as_str()) {
                     if (!remote_only || (parsed[idx].6 != here && !same(&parsed[idx].2, name))) && !is_blocked(idx) {
                         return Some(idx);
                     }

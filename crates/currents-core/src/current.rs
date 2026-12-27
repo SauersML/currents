@@ -551,7 +551,7 @@ fn fold_noting(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: 
                             s.members.insert(m, e.ts.to_string());
                         } else {
                             let list = adds.stay.entry(m).or_default();
-                            if !list.iter().any(|id| id == add.id) { list.push(add.id.to_string()); }
+                            if list.last().is_none_or(|id| id != add.id) { list.push(add.id.to_string()); } // an add that names somebody twice
                         }
                     }
                 }

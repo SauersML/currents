@@ -78,6 +78,10 @@ def main():
         with open(trust + ".tmp", "w") as f:
             json.dump(body, f)
         os.replace(trust + ".tmp", trust)
+        def reached():
+            nodes = req("GET", net.api["a"], "/api/readers", token=net.token("a"))[1]["nodes"]
+            return {net.pub["b"], net.pub["c"]} <= {n["key"] for n in nodes if n["witness"]}
+        check("alice's node has heard from b and c", wait_for(reached, timeout=30)[0])
         rc, out, err = cl("a", "identity", "incept", "--no-rotation-key", "--witness", net.pub["b"], "--witness", guest)
         check("a guest is refused as a witness", rc != 0 and "is a guest here" in err, out + err)
         check("and no log is begun with it", state("a") is None)

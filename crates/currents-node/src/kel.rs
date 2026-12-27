@@ -590,6 +590,19 @@ impl Node {
         Ok(())
     }
 
+    /// This node's receipts for the logs of the names in `own`, a guest's, from where each log stands: all that a guest is
+    /// told of key events. It has the rotations themselves, and without the receipts of its witnesses they never stand.
+    pub fn receipts_for_guest(&self, own: &[String]) -> Result<Vec<String>> {
+        let (view, me, mut out) = (self.kel_view(), self.me(), Vec::new());
+        for s in view.states.values().filter(|s| own.iter().any(|e| currents_core::cert::entry_covers(e, &s.name))) {
+            let log = self.store.kel_log(&s.aid)?;
+            out.extend(log.receipts.iter().filter(|r| r.witness == me && r.kind == kel::RECEIPT && r.sn >= s.sn).map(|r| b64u(&r.encode())));
+        }
+        out.sort(); // `net::seen_by` digests them
+        out.truncate(SYNC_PAGE);
+        Ok(out)
+    }
+
     /// A home node revokes its certificate for each key a log replaced or killed, so pre-KEL nodes follow too: from
     /// the event or kill for a key presumed stolen, and relay_days after a co-signed rotation (mail arriving before
     /// then still counts, as here). For a void key from now on: the times in the events of a fork are its maker's word.
@@ -869,7 +882,7 @@ pub fn command(input: &str) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::node::tests::{agent_token, envelope_at, homes, hold, revoke_request, setup, token};
     use currents_core::kel::{commitment, Kill, Witnesses, ROLE_KEY, ROLE_PRIOR, ROLE_REVEAL};
@@ -879,7 +892,7 @@ mod tests {
         currents_core::now_millis() as u64
     }
 
-    fn incept(at: &Node, name: &str, sub: &str, cur: &Seed, next: &Seed, w: Witnesses) -> Event {
+    pub(crate) fn incept(at: &Node, name: &str, sub: &str, cur: &Seed, next: &Seed, w: Witnesses) -> Event {
         let mut e = Event::inception(at.network_id().unwrap(), name, sub, &KeyPair::ed25519(cur.clone()).spec(),
                                      commitment(&KeyPair::ed25519(next.clone()).spec()), w, now()).unwrap();
         e.sign(ROLE_KEY, &KeyPair::ed25519(cur.clone()));
@@ -888,7 +901,7 @@ mod tests {
 
     /// A rotation after `head` from `cur` to `key`, revealing `reveal`, committing to `next`; co-signed by `cur` if
     /// given.
-    fn rotate(head: &Event, cur: Option<&Seed>, reveal: &Seed, key: &Seed, next: &Seed, w: Witnesses, ts: u64) -> Event {
+    pub(crate) fn rotate(head: &Event, cur: Option<&Seed>, reveal: &Seed, key: &Seed, next: &Seed, w: Witnesses, ts: u64) -> Event {
         let kp = |s: &Seed| KeyPair::ed25519(s.clone());
         let mut e = Event { net: head.net, aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts,
                             payload: Payload::Rotation { reveal: kp(reveal).spec(), key: kp(key).spec(),

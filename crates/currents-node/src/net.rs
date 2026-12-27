@@ -1144,11 +1144,14 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
     let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
     if let Some(scope) = scope {
         r.caps.push("scoped".into());
+        r.caps.push("guest_receipts".into());
         r.turned_away = node.turned_away(peer);
         // Of the public keys, those it has use for.
         at = node.records_at(&node.keys_for(peer, scope)?, epoch);
-        // Only the certificates of its own and its shared names, and their revocations; no key event logs.
+        // Only the certificates of its own and its shared names, and their revocations; of key event
+        // logs only this node's receipts for its own.
         (r.certs, r.revocations) = node.store.trust_of(|name| scope.may_know(name))?;
+        r.kel = node.receipts_for_guest(&scope.names)?;
     } else {
         r.kems = node.kem_records(None);
         r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
@@ -2092,6 +2095,7 @@ impl Ctx {
             let mut accepts = node.accepts_pull.lock().unwrap();
             if scoped && trust.can("pull", now) { accepts.insert(*peer.as_bytes()); } else { accepts.remove(peer.as_bytes()); }
         }
+        node.gives_receipts.lock().unwrap().insert(*peer.as_bytes(), !scoped_there || trust.can("guest_receipts", now));
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
@@ -3678,6 +3682,33 @@ mod tests {
             assert!(!r.certs.is_empty() && r.certs.iter().all(|c| c.name == "alice"), "{req:?}");
             assert!(!r.revocations.is_empty() && r.revocations.iter().all(|v| v.name == "alice"), "{req:?}");
         }
+    }
+
+    /// A guest named this node as witness: it gets this node's receipts for its own log, and no other word of key events.
+    #[test]
+    fn a_guest_gets_the_receipts_for_its_own_log_and_nothing_else_of_key_events() {
+        use crate::kel::tests::{incept, rotate};
+        let (a, guest, network) = with_a_guest();
+        let other = Seed::generate();
+        let w = currents_core::kel::Witnesses::new(vec![a.seed.public(), other.public()]).unwrap();
+        let told = || -> Resp { serde_json::from_slice(&answer(&a, &guest.public(), &serde_json::to_vec(&(&network, Req::Certs)).unwrap()).unwrap()).unwrap() };
+        // Of bob, who is the guest's; of alice, whom the guest may know; and of heron.
+        for (name, home) in [("alice", &a.seed), ("heron", &a.seed), ("bob", &guest)] {
+            let (key, r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+            a.take_cert(&currents_core::Cert::issue(home, Some(&network), name, &key.public(), &currents_core::now_ts())).unwrap();
+            let icp = incept(&a, name, &currents_core::cert::agent_sub(name), &key, &r1, w.clone());
+            a.take_kel(&icp.encode(), true).unwrap();
+            let rot = rotate(&icp, Some(&key), &r1, &k1, &r2, w.clone(), currents_core::now_millis() as u64);
+            a.take_kel(&rot.encode(), true).unwrap();
+            let receipts = a.store.kel_log(&icp.aid).unwrap().receipts.iter().map(|r| currents_core::b64u(&r.encode())).collect::<Vec<_>>();
+            assert_eq!(receipts.len(), 1, "{name}: this node is a witness");
+            assert_eq!(told().kel, if name == "bob" { receipts } else { vec![] }, "{name}");
+            // The other witness's word comes from that one.
+            a.take_kel(&currents_core::kel::Receipt::sign(&other, currents_core::kel::RECEIPT, &rot, currents_core::now_millis() as u64).encode(), true).unwrap();
+            assert_eq!(told().kel.len(), usize::from(name == "bob"), "{name}: it stands now");
+        }
+        let r = told();
+        assert!(r.kel_more.is_none() && r.can("scoped", 0) && r.can("guest_receipts", 0));
     }
 
     /// A node hands on the records of others. One it made itself would let it read what is sealed to them.

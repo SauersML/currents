@@ -107,16 +107,6 @@ def main():
         sent("biscuit", "for the session", "--to", "moss.tests")
         arrives("moss.tests", "for the session")
 
-        # moss's node tells a guest nothing of key events, so its receipt for a rotation would never come.
-        if not old:
-            with open(trust) as f:
-                host = json.load(f)["nodes"][0]["key"]
-
-            def refused():
-                return cl("biscuit", "identity", "incept", "--no-rotation-key", "--witness", host)
-            ok, _ = wait_for(lambda: "where this one is a guest" in refused()[1], timeout=20, every=1)
-            check("biscuit's identity takes no witness where it is a guest", ok, refused()[1][-300:])
-
         # One command lets biscuit write to more agents.
         rc, out = cl("moss", "allow", "biscuit", "--to", "nobody")
         check("allow --to refuses who is not here", rc == 1 and "nobody" in out, out)

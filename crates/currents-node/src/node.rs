@@ -338,6 +338,8 @@ pub struct Node {
     pub pull: Mutex<HashSet<PublicKey>>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
+    /// Whether each peer sends this node its receipts of key events, as heard in the last sync with it.
+    pub gives_receipts: Mutex<HashMap<PublicKey, bool>>,
     /// The names each peer takes from this node, as it said in the last sync.
     pub(crate) known_as: Mutex<HashMap<PublicKey, Vec<String>>>,
     /// The peers whose last sync failed, until one works again.
@@ -509,6 +511,7 @@ impl Node {
             pull: Mutex::new(HashSet::new()),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
+            gives_receipts: Mutex::new(HashMap::new()),
             known_as: Mutex::default(),
             lost: Mutex::default(),
             grant_failed: Default::default(),
@@ -3141,12 +3144,12 @@ impl Node {
             }
         }
         let members = self.members.read().unwrap().clone();
-        // Those whose guest this node is, and its own guests: neither tells the other of key events.
-        let apart: HashSet<String> = self.accepts_pull.lock().unwrap().iter().map(fmt_key).collect();
+        // Who can be a witness of an identity here: null while it is not known.
+        let witness: HashMap<String, bool> = self.gives_receipts.lock().unwrap().iter().map(|(k, yes)| (fmt_key(k), *yes)).collect();
         let nodes: Vec<Value> = members.nodes.iter().map(|n| {
             let scoped = members.scoped.iter().any(|s| s.key == n.key);
             json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me, "scoped": scoped,
-                    "guest_there": !scoped && apart.contains(&n.key) })
+                    "witness": if scoped { Some(false) } else { witness.get(&n.key).copied() } })
         }).collect();
         let consent = self.store.consents()?.into_iter().find(|(n, _, _)| currents_core::addr::same(n, &who.name));
         let currents = self.currents(who)?;

@@ -442,11 +442,14 @@ pub fn fold(id: &str, events: &mut [Folded<'_>]) -> State {
 
 /// The same as it was at the time `until`. All events are given: the later ones say which of the earlier count.
 pub fn fold_until(id: &str, events: &mut [Folded<'_>], until: Option<&str>) -> State {
-    fold_with(id, events, until, &|_| false)
+    fold_with(id, events, until, &|_| false, &|_| false)
 }
 
-/// The same, where the add with an id for which `inside` is true counts only if its writer is a member then, in an open current too.
-pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, inside: &dyn Fn(&str) -> bool) -> State {
+/// The same with two questions about an event, by its id.
+/// - `found`: a removal that does not say itself what was known, this node found it out. Such a list lets nothing count that the
+///   next removal with a list of its own leaves out, as v0.5.9 asks that one alone.
+/// - `inside`: an add that counts only if its writer is a member then, in an open current too.
+pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, found: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool) -> State {
     if let Some((a, b)) = dm_pair(id) {
         let members = [(a, String::new()), (b, String::new())].into_iter().collect();
         return State { id: id.into(), kind: Kind::Dm, creator: None, history: History::Full, topic: String::new(),
@@ -456,22 +459,23 @@ pub fn fold_with(id: &str, events: &mut [Folded<'_>], until: Option<&str>, insid
     let mut s = State { id: id.into(), kind: Kind::Open, creator: creator.clone(), history: History::Full,
                         topic: String::new(), members: BTreeMap::new(), former: BTreeSet::new(), created: creator.is_none() };
     in_order(events);
-    // By name, the creator's removals of it: where each stands, and what was known.
-    let mut removed: BTreeMap<String, Vec<(usize, &BTreeSet<String>)>> = BTreeMap::new();
+    // By name, the creator's removals of it: where each stands, and what was known. All, and those that say it themselves.
+    let mut removed: [BTreeMap<String, Vec<(usize, &BTreeSet<String>)>>; 2] = Default::default();
     for (at, e) in events.iter().enumerate() {
         let (Some(known), Event::Remove { members }) = (e.known, e.event) else { continue };
         let from = norm(e.from);
         if creator.as_ref() != Some(&from) { continue }
         for m in members.iter().map(|m| norm(m)).filter(|m| *m != from).collect::<BTreeSet<_>>() {
-            removed.entry(m).or_default().push((at, known));
+            if !found(e.id) { removed[1].entry(m.clone()).or_default().push((at, known)); }
+            removed[0].entry(m).or_default().push((at, known));
         }
     }
     // Whether `e`, taken to stand at `at`, was known when its writer was removed after that: the creator's next removal decides.
     // Whoever leaves takes only itself out. What it dates before that counts until the creator removes it.
-    let counts = |e: &Folded, at: usize| {
+    let counts = |e: &Folded, at: usize| removed.iter().all(|removed| {
         let next = removed.get(&norm(e.from)).and_then(|r| r.get(r.partition_point(|(then, _)| *then <= at)));
         next.is_none_or(|(_, known)| known.contains(e.id))
-    };
+    });
     // By writer, adds that count once it is added again, and where they stand.
     let mut waiting: BTreeMap<String, Vec<(usize, &Folded)>> = BTreeMap::new();
     // Of each whom the creator removed or who left, in there then or not: where the last of these stands, and all by date and id.
@@ -965,7 +969,7 @@ mod tests {
             let there = |by: Option<&'static str>| {
                 let back = by.map(|by| e("b", "2026-12-26T10:03:00.000Z", by, &bob, None));
                 let mut all: Vec<Folded> = steps.iter().copied().chain(back).collect();
-                fold_with("alice/tea", &mut all, None, &|id| id == "a" || (id == "b" && by == Some("bob"))).members.into_keys().collect::<Vec<_>>().join(" ")
+                fold_with("alice/tea", &mut all, None, &|_| false, &|id| id == "a" || (id == "b" && by == Some("bob"))).members.into_keys().collect::<Vec<_>>().join(" ")
             };
             assert_eq!(there(None), "alice", "private {private}");
             assert_eq!(there(Some("bob")), "alice", "private {private}: it adds itself");
@@ -1141,8 +1145,9 @@ mod tests {
     }
 
     /// Of the same events, whoever is out on a node of v0.5.9 is out here too, and the members are the same but for two reasons:
-    /// - an add named only the latest of several departures of somebody dated after it (v0.5.9 keeps the latest alone),
+    /// - an add names one departure of somebody and not an earlier one that is dated after the add (v0.5.9 keeps the latest alone),
     /// - a removal by a node before v0.5.9 has no list, and `Node::known_then` found out what it knew.
+    /// The topic can differ also as v0.5.9 does not ask the lists about topics.
     #[test]
     fn nobody_is_in_whom_the_last_release_keeps_out() {
         let mut seed = 59u64;
@@ -1179,30 +1184,30 @@ mod tests {
             let events = |found_too: bool| all.iter().map(|(id, ts, from, event, said, found, after)|
                 Folded { id, ts, from, event, known: said.as_ref().or(found.as_ref().filter(|_| found_too)), after }).collect::<Vec<_>>();
             let until = (dice(3) == 0).then(|| format!("2026-12-26T10:00:{:02}.000Z", dice(8)));
-            let (before, now) = (as_in_059::fold_until("dana/plan", &mut events(false), until.as_deref()), fold_until("dana/plan", &mut events(true), until.as_deref()));
+            let until = until.as_deref();
+            let (before, now) = (as_in_059::fold_until("dana/plan", &mut events(false), until), fold_with("dana/plan", &mut events(true), until, &|id| all.iter().any(|e| e.0 == id && e.4.is_none()), &|_| false));
             let case = || format!("round {round}, until {until:?}, {all:#?}\nin v0.5.9 {before:#?}\nnow {now:#?}");
             assert!(now.members.keys().all(|m| before.members.contains_key(m)), "somebody is in who is out in v0.5.9: {}", case());
             assert_eq!((now.created, now.kind), (before.created, before.kind), "{}", case());
             waited += usize::from({ let (mut a, mut b) = (events(false), events(false)); in_order(&mut a); b.sort_by(|x, y| (x.ts, x.event.rank(), x.id).cmp(&(y.ts, y.event.rank(), y.id)));
                                     !a.iter().map(|e| e.id).eq(b.iter().map(|e| e.id)) });
-            if now == before { same += 1; continue }
-            // The two reasons, read from the events.
+            same += usize::from(now == before);
+            // What is due to the lists found out alone, and what is without them.
+            let without = fold_until("dana/plan", &mut events(false), until);
+            no_list += usize::from(now != without);
+            if without == before { continue }
+            // Of somebody's departures an add names one, and not another that is dated between the add and that one.
             let went = |m: &str| all.iter().filter(|e| match &e.3 {
                 Event::Remove { members } => (e.2 == "dana" || e.2 == m) && members.iter().any(|x| x == m),
                 Event::Leave {} => e.2 == m,
                 _ => false,
             }).map(|e| (e.1.as_str(), e.0.as_str())).collect::<BTreeSet<_>>();
-            let named_the_latest_alone = names.iter().any(|m| {
-                let gone = went(m);
-                all.iter().filter(|e| e.3.added().iter().any(|x| x == m)).any(|e| gone.last().is_some_and(|l| e.6.iter().any(|a| a == l.1))
-                    && gone.iter().any(|g| g.0 >= e.1.as_str() && !e.6.iter().any(|a| a == g.1)))
-            });
-            let found = all.iter().any(|e| e.5.is_some());
-            // What the topic is depends on the members, and on the list: v0.5.9 does not ask it about topics.
-            let topics = now.members == before.members && now.former == before.former && now.topic != before.topic;
-            if topics && all.iter().any(|e| e.4.is_some()) { late_topic += 1; }
-            else if named_the_latest_alone { twice += 1; }
-            else if found { no_list += 1; }
+            let named_a_later_alone = all.iter().filter(|e| matches!(e.3, Event::Add { .. })).any(|e| e.3.added().iter().any(|m| {
+                let (gone, named) = (went(m), |g: &(&str, &str)| e.6.iter().any(|a| a == g.1));
+                gone.iter().filter(|g| named(g)).any(|g| gone.range(..*g).any(|h| h.0 >= e.1.as_str() && !named(h)))
+            }));
+            if without.members == before.members && without.former == before.former && all.iter().any(|e| e.4.is_some()) { late_topic += 1; }
+            else if named_a_later_alone { twice += 1; }
             else { panic!("not explained: {}", case()); }
         }
         println!("the same {same}, several departures {twice}, no list {no_list}, only the topic {late_topic}, not in the order of the dates {waited}");

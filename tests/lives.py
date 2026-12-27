@@ -1939,7 +1939,13 @@ class Talk:
             except OSError:
                 return []
         flows = lambda k: all(len(runs(x)) >= k and len(runs(x)[-1]) > 3 for x in "ab")  # noqa: E731
-        ok, _ = w.tn.wait_for(lambda: flows(1), timeout=60)
+        on = {n: time.time() for n in (self.a, self.b)}
+
+        def off():  # a node that is killed for some rounds comes back when this step is over, not before
+            on.update({n: time.time() for n in on if w.home[n].alive()})
+            return time.time() - min(on.values()) > 15
+        w.tn.wait_for(lambda: flows(1) or off(), timeout=60 if self.calm(began) else 20)  # two that can't reach each other never connect
+        ok = flows(1)
         if not ok and self.calm(began):
             self.fall("no live connection", "--again: %s %s" % (ends[0].said, ends[1].said))
         if ok and s["midst"]:
@@ -1953,13 +1959,13 @@ class Talk:
             if not back and not any("kind" in k for k in w.links) and not w.blocks(self.a, self.b) and all(w.home[n].alive() and not w.home[n].ways for n in (self.a, self.b)):
                 self.fall("a live end waits for ever", "--again doesn't connect again: %s %s" % (ends[0].said, ends[1].said))
         w.command(self.a, "live", "close", self.name)
-        if not ends[1].ended(30):
+        if off() or not ends[1].ended(30 if ok else 5):
             w.command(self.b, "live", "close", self.id)
         for e in ends:
+            if off() and not w.home[e.who].alive():  # no close reaches it, and --again waits for its node
+                e.kill()
+                continue
             if not e.ended(60):
-                if not w.home[e.who].alive():  # its node is off until a later round: no close reaches it, and --again waits for it
-                    e.kill()
-                    continue
                 self.fall("a live end waits for ever", "--again, closed by both: %s: %s" % (e.who, e.said))
                 e.kill()
         for side in "ab":
@@ -2229,6 +2235,10 @@ def put_out(again):
             "steps": [dict(s, id=i) for i, s in enumerate(steps, 1)], "wakers": []}
 
 
+# The first 20 worlds in four parts that take equally long (tests/run.py, "lives:1" to "lives:4").
+HALVES = {"1": (4, 6, 9, 16), "2": (5, 13, 14, 15, 20), "3": (3, 8, 10, 12, 17), "4": (1, 2, 7, 11, 18, 19)}
+
+
 def main():
     if sys.argv[1:2] == ["--at"]:
         return at(int(sys.argv[2]), sys.argv[3], sys.argv[4:])
@@ -2238,6 +2248,7 @@ def main():
     for name, value in (("worlds", 20), ("seed", 1), ("jobs", min(6, os.cpu_count() or 2)), ("patience", 90), ("longest", 900), ("minutes", 0)):
         ap.add_argument("--" + name, type=int, default=value)
     ap.add_argument("--kind", choices=("life", "circle", "live", "all"), default="all", help="life: letters most of all; circle: members who come and go; live: live connections")
+    ap.add_argument("--half", choices=HALVES, help="only this part of the first 20 worlds")
     ap.add_argument("--big", action="store_true")
     ap.add_argument("--prove", action="store_true")
     ap.add_argument("--release", action="store_true", help="only this: the node is a release build, and nothing in its surroundings moves its clock")
@@ -2290,7 +2301,7 @@ def main():
                 say("%s %s: %s (%s s)" % ("PASS" if ok else "FAIL", "the judge finds a planted fault, %s" % s["plant"] if want else "the judge finds nothing where nothing is wrong",
                                           "; ".join("%s: %s" % (k, t.splitlines()[0]) for k, t in r["falls"][:4]) or "nothing", r["secs"]))
             sys.exit(1 if failed else 0)
-        seeds = range(a.seed, a.seed + a.worlds)
+        seeds = HALVES[a.half] if a.half else range(a.seed, a.seed + a.worlds)
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
             def play(seed):
                 if a.minutes and time.time() - began > a.minutes * 60:

@@ -3976,7 +3976,7 @@ def login_file(config):
 
 
 def installed_node():
-    return os.path.join(os.path.expanduser("~"), ".local", "bin", "currents-node.exe")
+    return os.path.join(os.path.expanduser("~"), ".local", "bin", "currents-node" + (".exe" if os.name == "nt" else ""))
 
 
 def set_autostart(config, keep_password=False, exe=None):

@@ -102,6 +102,8 @@ impl PullBudget {
         self.0.retain(|k, _| keep(k));
     }
 }
+/// Most KEL pages fetched in one sync session; larger logs resume from the saved rowid watermark on the next sync.
+const MAX_KEL_PAGES: usize = 64;
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Req {
@@ -1172,7 +1174,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Anchors { .. } | Req::DayIds { .. } if scope.is_some() => {}
         Req::Anchors { days } => for (day, digest) in days.into_iter().take(ANCHOR_DAYS_PER_REQ) {
             let held = node.store.anchors(&[day])?;
-            if currents_core::anchor::digest(&held) != digest {
+            if currents_core::anchor::digest(&held) != digest && currents_core::anchor::digest_with_ts(&held) != digest {
                 r.anchors.extend(held);
             }
         },
@@ -1232,7 +1234,8 @@ fn seen_by(node: &Node, trust: &Resp, at: &key_records::Id, served: &crate::stor
 /// and expect its delivery receipts), "fetches_receipts" (it fetches its agents' receipts with `receipts`; older builds
 /// take them as mail) and "day_anchors" (it takes the `anchors` and `dayids` requests).
 /// "pull" accepts a prompt to sync instead of waiting for the periodic timer.
-const CAPS: [&str; 4] = ["receipts", "fetches_receipts", "day_anchors", "pull"];
+/// "anchor_ts" understands `anchor::digest_with_ts` so earlier signing times for the same anchor converge.
+const CAPS: [&str; 5] = ["receipts", "fetches_receipts", "day_anchors", "pull", "anchor_ts"];
 
 impl Resp {
     /// Says `caps` at `now`: as the list and, before v1 closes, as the booleans builds before it read.
@@ -1866,6 +1869,8 @@ struct Kept {
     quiet: Option<Quiet>,
     /// The peer said that there is something new.
     prompted: bool,
+    /// Resume position for multi-page KEL sync (`Req::Kel { after }`), with the trust generation and time it began.
+    kel: Option<(i64, u64, std::time::Instant)>,
 }
 
 /// After a whole sync on a connection that stays open (`Lines`): what the next one asks first.
@@ -2175,6 +2180,7 @@ impl Ctx {
         }
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
+        let anchor_ts = trust.can("anchor_ts", now);
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         block_in_place(|| crate::people::heard(node, peer.as_bytes(), &trust.people));
         node.note_known_as(peer.as_bytes(), std::mem::take(&mut trust.known_as));
@@ -2207,8 +2213,11 @@ impl Ctx {
         }
         let began = currents_core::now_millis();
         // Key event logs before envelopes (mail from a rotated key needs the rotation), paged.
-        let (mut kel, mut more) = (kel_first, kel_more);
+        let mut kel_complete = true;
+        let (mut kel, mut more, mut prev_after) = (kel_first, kel_more, 0i64);
+        let resume = kept.kel.filter(|&(_, trust, at)| trust == trust_before && at.elapsed() < WHOLE_EVERY);
         let mut pages = 0;
+        let mut resumed = false;
         loop {
             anyhow::ensure!(kel.len() <= crate::kel::SYNC_PAGE, "oversize key event log page");
             let n = node.clone();
@@ -2226,9 +2235,40 @@ impl Ctx {
                 }
             }).await?;
             pages += 1;
-            let Some(after) = more.filter(|_| pages < 64) else { break };
-            let page = call(&conn, &network, &Req::Kel { after }).await?;
-            (kel, more) = (page.kel, page.kel_more);
+            let Some(next_after) = more else {
+                kept.kel = if pages == 1 {
+                    None
+                } else {
+                    Some((prev_after, trust_before, resume.map_or_else(std::time::Instant::now, |r| r.2)))
+                };
+                break;
+            };
+            anyhow::ensure!(next_after > prev_after, "non-increasing kel_more");
+            if pages >= MAX_KEL_PAGES {
+                kept.kel = Some((next_after, trust_before, resume.map_or_else(std::time::Instant::now, |r| r.2)));
+                kel_complete = false;
+                break;
+            }
+            let ask_after = if !resumed {
+                resumed = true;
+                match resume {
+                    Some((saved, ..)) if saved > next_after => saved,
+                    _ => next_after,
+                }
+            } else {
+                next_after
+            };
+            let page = call(&conn, &network, &Req::Kel { after: ask_after }).await?;
+            if ask_after > next_after && page.kel.is_empty() && page.kel_more.is_none() {
+                // Peer's KEL rowids shrank (e.g. recreated store): restart from page 2.
+                kept.kel = None;
+                prev_after = next_after;
+                let page = call(&conn, &network, &Req::Kel { after: next_after }).await?;
+                (kel, more) = (page.kel, page.kel_more);
+            } else {
+                prev_after = ask_after;
+                (kel, more) = (page.kel, page.kel_more);
+            }
         }
         let theirs = call(&conn, &network, &Req::Days).await?.days;
         check_days(&theirs)?;
@@ -2246,14 +2286,14 @@ impl Ctx {
             let mut days: Vec<String> = recent.chain(differ.iter().cloned()).collect();
             days.sort();
             days.dedup();
-            self.take_anchors(&conn, &network, &days).await?;
+            self.take_anchors(&conn, &network, &days, anchor_ts).await?;
             for day in &days {
                 self.prove_day(&conn, &network, day, theirs.get(day)).await?;
             }
         }
         kept.compared.retain(|d, c| theirs.get(d) == Some(&c.theirs) && mine.get(d) == c.mine.as_ref()
                                     && c.undropped == undropped && c.at.elapsed() < COMPARED_FOR);
-        let (mut added, mut remembered) = (0, true);
+        let (mut added, mut remembered) = (0, kel_complete);
         let source = source(&peer);
         // Agents read mail in the order it was stored, and ids, the order it is fetched in, are random.
         let (mut held, mut bytes, mut since) = (Vec::new(), 0, std::time::Instant::now());
@@ -2432,14 +2472,18 @@ impl Ctx {
         }
     }
 
-    /// The peer's anchors for `days` where its set differs from this node's (`anchor::digest`).
-    async fn take_anchors(&self, conn: &Connection, network: &str, days: &[String]) -> Result<()> {
+    /// The peer's anchors for `days` where its set differs from this node's (`anchor::digest` or `digest_with_ts`).
+    async fn take_anchors(&self, conn: &Connection, network: &str, days: &[String], anchor_ts: bool) -> Result<()> {
         let trusted: std::collections::HashSet<String> =
             self.node.members.read().unwrap().full_node_keys().iter().map(currents_core::keys::fmt_key).collect();
         for chunk in days.chunks(ANCHOR_DAYS_PER_REQ) {
             let (n2, c) = (self.node.clone(), chunk.to_vec());
             let mine = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>> {
-                c.into_iter().map(|d| Ok((d.clone(), currents_core::anchor::digest(&n2.store.anchors(&[d])?)))).collect()
+                c.into_iter().map(|d| {
+                    let held = n2.store.anchors(&[d.clone()])?;
+                    let dig = if anchor_ts { currents_core::anchor::digest_with_ts(&held) } else { currents_core::anchor::digest(&held) };
+                    Ok((d, dig))
+                }).collect()
             }).await??;
             // A peer whose trust file lists more nodes sends their anchors too: only this trust file's count, and an
             // answer over two per node and day is cut, not the session (it carries mail too).
@@ -5638,5 +5682,84 @@ mod tests {
         }));
         assert!(res.is_err());
         assert!(!busy.lock().unwrap().contains(&scoped_pub), "BusyGuard must release key on panic");
+    }
+
+    /// A peer with more than `MAX_KEL_PAGES` pages of KEL objects still delivers later objects by resuming across syncs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kel_sync_resumes_past_max_kel_pages_across_syncs() -> Result<()> {
+        use currents_core::kel::{commitment, Event, Payload, Witnesses, ROLE_KEY};
+        use currents_core::sigs::KeyPair;
+        #[derive(Debug)]
+        struct ManyKelPages { first: String, tail: String, total: i64 }
+        impl ProtocolHandler for ManyKelPages {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let mut resp = Resp::default();
+                    match req {
+                        Req::Certs | Req::CertsSince { .. } => {
+                            resp.kel = vec![self.first.clone()];
+                            resp.kel_more = Some(1);
+                        }
+                        Req::Kel { after } => {
+                            let next = after + 1;
+                            if next < self.total {
+                                resp.kel = vec![self.first.clone()];
+                                resp.kel_more = Some(next);
+                            } else if next == self.total {
+                                resp.kel = vec![self.tail.clone()];
+                                resp.kel_more = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c, olga, olga2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let mut list = on_loopback(&[&a, &c], "olga");
+        list.nodes[1].names.push("olga2".into());
+        let now = currents_core::now_millis();
+        let certs = [
+            currents_core::Cert::issue(&c, None, "olga", &olga.public(), &currents_core::ts_from_millis(now - 86_400_000)),
+            currents_core::Cert::issue(&c, None, "olga2", &olga2.public(), &currents_core::ts_from_millis(now - 86_400_000)),
+        ];
+        let mut nodes = stopped(&[list.clone(), list.clone()], &[a, c.clone()], &certs)?;
+        let (writer, addr, ..) = nodes.pop().unwrap();
+        let mk_icp = |name: &str, seed: &Seed| {
+            let k = KeyPair::ed25519(seed.clone());
+            let r = KeyPair::ed25519(Seed::generate());
+            let mut e = Event {
+                net: currents_core::b64u_decode(&list.network).unwrap().try_into().unwrap(),
+                aid: [0; 32], sn: 0, prev: [0; 32], ts: now as u64,
+                payload: Payload::Inception { name: name.into(), sub: format!("agent:{name}"), key: k.spec(),
+                                              next: commitment(&r.spec()), witnesses: Witnesses::default() },
+                sigs: vec![],
+            };
+            e.aid = e.digest();
+            e.sign(ROLE_KEY, &k);
+            e
+        };
+        let icp1 = mk_icp("olga", &olga);
+        let icp2 = mk_icp("olga2", &olga2);
+        drop(writer);
+        let handler = ManyKelPages {
+            first: currents_core::b64u(&icp1.encode()),
+            tail: currents_core::b64u(&icp2.encode()),
+            total: (MAX_KEL_PAGES as i64) + 5,
+        };
+        let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, handler).spawn();
+        let nodes = running(nodes).await?;
+        let tail_raw = icp2.encode();
+        until("the KEL object past MAX_KEL_PAGES arrives on a subsequent sync", || nodes[0].0.store.kel_has(&tail_raw).unwrap()).await;
+        for (_, net) in nodes { net.shutdown().await?; }
+        router.shutdown().await?;
+        Ok(())
     }
 }

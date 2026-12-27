@@ -2686,8 +2686,12 @@ impl Node {
     /// Takes a day anchor signed by a node on the trust file. Ok(true) when new here. A day it newly fixes retries
     /// refused envelopes (a revoked certificate's mail may now be shown to be in it).
     pub fn take_anchor(&self, a: &currents_core::anchor::Anchor, now_ms: i64) -> Result<bool> {
-        if self.store.has_anchor(&a.day, &a.node, Some(&a.hash))? {
-            return Ok(false);
+        if let Some(prev) = self.store.anchor_ts(&a.day, &a.node, &a.hash)? {
+            if let (Some(new_ms), Some(prev_ms)) = (currents_core::parse_ts(&a.ts), currents_core::parse_ts(&prev)) {
+                if prev_ms <= new_ms {
+                    return Ok(false);
+                }
+            }
         }
         anyhow::ensure!(self.members.read().unwrap().is_node(&parse_key(&a.node)?), "anchor from a node that is not trusted");
         let network = self.members.read().unwrap().network.clone();
@@ -6564,7 +6568,7 @@ pub(crate) mod tests {
         /// `to` takes what `from` answers to its digest-based anchor request for `day`, as a sync does. Returns how
         /// many anchors were sent.
         fn exchange(from: &Node, to: &Node, day: &str) -> usize {
-            let digest = currents_core::anchor::digest(&to.store.anchors(&[day.to_string()]).unwrap());
+            let digest = currents_core::anchor::digest_with_ts(&to.store.anchors(&[day.to_string()]).unwrap());
             let r = ask(from, to, json!({"anchors": {"days": [[day, digest]]}}));
             let anchors: Vec<Anchor> = serde_json::from_value(r["anchors"].clone()).unwrap_or_default();
             anchors.iter().for_each(|a| { to.take_anchor(a, now_millis()).unwrap(); });
@@ -6760,6 +6764,25 @@ pub(crate) mod tests {
             for n in [&pod, &ops] {
                 assert_eq!(n.fixed_day(&day2).unwrap().unwrap().at_ms, t2, "the earliest majority decides, on every host");
             }
+            // Same (day, node, hash) signed twice at different times: an earlier signing time replaces the later one
+            // via anchor sync so hosts cannot stay split on Fixed::at_ms.
+            let day3 = day_of(now - 5 * DAY);
+            let h3 = ops.store.anchored_hash(&day3).unwrap();
+            let sign3 = |n: &Node, ms: i64| Anchor::sign(&key(n), &net, &day3, &h3, &at(ms));
+            pod.take_anchor(&sign3(&mac, t1), now).unwrap();
+            pod.take_anchor(&sign3(&pod, t1), now).unwrap();
+            ops.take_anchor(&sign3(&mac, t3), now).unwrap();
+            ops.take_anchor(&sign3(&pod, t1), now).unwrap();
+            assert_eq!(pod.fixed_day(&day3).unwrap().unwrap().at_ms, t1);
+            assert_eq!(ops.fixed_day(&day3).unwrap().unwrap().at_ms, t3);
+            assert!(exchange(&pod, &ops, &day3) > 0, "digest_with_ts must differ when an anchor has an earlier ts");
+            assert_eq!(ops.fixed_day(&day3).unwrap().unwrap().at_ms, t1, "earlier anchor ts must replace later ts");
+            assert_eq!(exchange(&pod, &ops, &day3), 0, "nothing resent once earlier ts converged");
+            assert!(!ops.take_anchor(&sign3(&mac, t3), now).unwrap(), "later ts must not overwrite earlier ts");
+            // An older (<= 0.5.9) peer sending legacy anchor::digest (without ts) also gets 0 anchors resent once sets match.
+            let old_digest = currents_core::anchor::digest(&ops.store.anchors(&[day3.clone()]).unwrap());
+            let r = ask(&pod, &ops, json!({"anchors": {"days": [[&day3, old_digest]]}}));
+            assert!(r["anchors"].as_array().is_none_or(Vec::is_empty), "legacy digest must not resend anchors: {r}");
         }
 
         /// Peers answer `dayids` only for settled days: an open day could list a node's own held mail before its time.

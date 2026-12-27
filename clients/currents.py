@@ -6904,10 +6904,20 @@ def saved_current_modes(name):
         if isinstance(currents, dict) else {}
 
 
-def notify_current_modes(ident):
+def first_page(ident, path):
+    # For a hook that a prompt waits for: (the cursor PATH, the node's answer on the mail after it), and in that answer which
+    # currents wake ("currents") and the newest post of each set to all ("newest"). A node before 0.5.11 leaves both out.
+    after = read_cursor(path)
+    return after, api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50&rules=1" % after, timeout=10)
+
+
+def notify_current_modes(ident, page=None):
+    # PAGE: what first_page got, which may say it already.
     saved = saved_current_modes(ident["name"])
     try:
-        modes = api(ident, "GET", "/api/rules", timeout=10).get("currents")
+        modes = page[1].get("currents") if page else None
+        if not isinstance(modes, dict):
+            modes = api(ident, "GET", "/api/rules", timeout=10).get("currents")
         if not isinstance(modes, dict):
             return saved
         if saved:
@@ -7000,13 +7010,21 @@ def notify_keeps(m, name, modes):
     return mode not in ("off", "never") or mode == "off" and for_me(m, name, direct=True)
 
 
-def that_wake(ident, msgs, until=None):
+def that_wake(ident, msgs, until=None, said=None):
+    # SAID (a dict) gets the node's last answer, which also says what else waits (waiting_line).
     # Those of MSGS that wake this agent. The node decides it, for every program alike (its guard.rs): who is muted, who
     # may, and how many an hour. What wakes is decided nowhere else. A node that can't say it holds nothing back.
     now = set()
     try:
         for i in range(0, len(msgs), 200):
-            now.update(api(ident, "POST", "/api/wake", {"ids": [m["seq"] for m in msgs[i:i + 200]]}, timeout=_left(until))["now"])
+            ask = {"ids": [m["seq"] for m in msgs[i:i + 200]]}
+            if said is not None:
+                ask["reactions"] = reactions_seen(ident)[1]
+            got = api(ident, "POST", "/api/wake", ask, timeout=_left(until))
+            now.update(got["now"])
+            if said is not None:
+                said.clear()
+                said.update(got)
     except (Fail, OSError, HTTPException, KeyError, TypeError, ValueError) as e:
         if not str(e).startswith("404 "):  # a node from before 0.5.3 has no such question
             notify_log("%s: which mail wakes: %s" % (ident["name"], e))
@@ -7018,14 +7036,14 @@ def current_cursor(ident, current):
     return start_cursor(ident, "notify-room-" + hashlib.sha256(current.encode()).hexdigest()[:16])
 
 
-def current_chatter(ident, current, limit, claims=None, have=(), until=None):
+def current_chatter(ident, current, limit, claims=None, have=(), until=None, said=None):
     # The first LIMIT posts of others after the current's cursor that wake, as notify_claim claims them. HAVE: the ids of
     # those the notice has already.
     path, _ = current_cursor(ident, current)
     return notify_claim(ident, path, claims=claims, query=urllib.parse.urlencode({"thread": current}), most=limit, until=until,
                         keep=lambda page: that_wake(ident, [
                             m for m in page if m["from"] != ident["name"] and m.get("kind") != "event"
-                            and m.get("wakes") is not False and m["id"] not in have], until))
+                            and m.get("wakes") is not False and m["id"] not in have], until, said))
 
 
 def currents_waiting(ident, modes, quiet, waking=None):
@@ -7054,14 +7072,16 @@ def currents_waiting(ident, modes, quiet, waking=None):
     return newest
 
 
-def notify_collect(ident, path, modes, seen=0, claims=None):
+def notify_collect(ident, path, modes, seen=0, claims=None, page=None, said=None):
     # This agent's mail its settings per current keep, then posts in currents set to all while the notice has room.
     # CLAIMS (a list) gets each cursor move, the notify cursor's and the currents', so a notice not taken can be put
     # back. What doesn't wake (that_wake) is passed over: it stays unread. However much of it there is, what wakes behind
     # it comes now, or, when that takes longer than NOTIFY_LOOKING, with the next notice: a hook has only seconds.
+    # PAGE: what first_page got, not asked for again. SAID: as that_wake fills it, for notify_text.
     until = time.time() + NOTIFY_LOOKING
-    msgs, more = notify_claim(ident, path, seen, claims, until=until, keep=lambda page: that_wake(
-        ident, [m for m in page if notify_keeps(m, ident["name"], modes)], until))
+    newest = page[1].get("newest") if page else None
+    msgs, more = notify_claim(ident, path, seen, claims, until=until, first=page, keep=lambda got: that_wake(
+        ident, [m for m in got if notify_keeps(m, ident["name"], modes)], until, said))
     for current in sorted(r for r, mode in modes.items() if mode == "all"):
         if len(msgs) >= NOTIFY_MAX:
             break
@@ -7069,7 +7089,10 @@ def notify_collect(ident, path, modes, seen=0, claims=None):
             more = True
             break
         try:
-            posts, rest = current_chatter(ident, current, NOTIFY_MAX - len(msgs), claims, {m["id"] for m in msgs}, until)
+            upto = newest.get(current) if isinstance(newest, dict) else None
+            if type(upto) is int and current_cursor(ident, current)[1] >= upto:
+                continue  # nothing there after the cursor
+            posts, rest = current_chatter(ident, current, NOTIFY_MAX - len(msgs), claims, {m["id"] for m in msgs}, until, said)
             msgs += posts
             more = more or rest and time.time() >= until
         except (Fail, OSError, HTTPException) as e:
@@ -8581,12 +8604,13 @@ def start_cursor(ident, name):
         return path, seq
 
 
-def notify_claim(ident, path, seen=0, claims=None, query="to_me=1", most=NOTIFY_MAX, keep=None, until=None):
+def notify_claim(ident, path, seen=0, claims=None, query="to_me=1", most=NOTIFY_MAX, keep=None, until=None, first=None):
     # Under the lock: the first MOST messages of QUERY after the cursor of which KEEP (all, without it) says that they
     # count, oldest first, and whether more may wait. The cursor moves past them and past what doesn't count before them
     # (and, once nothing waits, past SEEN, the newest message the caller's stream showed, so a message the query does not
     # return is not seen again). It looks at one page at least, and at no further one after UNTIL: the next claim goes on
-    # from there. CLAIMS (a list) gets (path, before, after) when the cursor moved, for notify_unclaim.
+    # from there. CLAIMS (a list) gets (path, before, after) when the cursor moved, for notify_unclaim. FIRST: (cursor, the
+    # first page after it), if the caller has it: used only while the cursor still stands there.
     try:
         lock = _CursorLock(path, until).__enter__()
     except TimeoutError:
@@ -8596,7 +8620,9 @@ def notify_claim(ident, path, seen=0, claims=None, query="to_me=1", most=NOTIFY_
         msgs, more = [], True
         while more and len(msgs) <= most:
             try:
-                page = api(ident, "GET", "/api/messages?%s&after=%d&limit=50" % (query, last), timeout=_left(until))
+                page = first[1] if first and first[0] == last else api(
+                    ident, "GET", "/api/messages?%s&after=%d&limit=50" % (query, last), timeout=_left(until))
+                first = None
                 got = page.get("messages") or []
                 new = sorted((m for m in got if m["seq"] > last), key=lambda m: m["seq"])
                 kept = keep(new) if keep else new
@@ -8649,7 +8675,8 @@ def notify_unclaim(claims, msgs=None):
             notify_log("put back %s: %s" % (os.path.basename(path), e))
 
 
-def notify_text(ident, msgs, more, preview=True):
+def notify_text(ident, msgs, more, preview=True, said=None):
+    # SAID: as that_wake fills it, not asked for again.
     # The text can be left out (Pi's preview: false). Keep command examples out of incoming messages. Every line of
     # the sender's text starts with "> ", so none can pass for a line of the notice itself.
     me = ident["name"]
@@ -8670,7 +8697,7 @@ def notify_text(ident, msgs, more, preview=True):
         blocks.append("\n".join(block))
     # The newest messages first, while the notice stays within NOTICE_MAX (room kept for the lines after them).
     news = []
-    tail = list(filter(None, [waiting_line(ident, news)])) + news + pace_notes(me, msgs)
+    tail = list(filter(None, [waiting_line(ident, news, said)])) + news + pace_notes(me, msgs)
     room, kept = NOTICE_MAX - len("\n".join(head + tail)) - 200, []
     for b in reversed(blocks):
         if kept and len(b) + 1 > room:
@@ -8697,18 +8724,23 @@ def reaction_news(ident, got, path):
     return ["- Reactions to your letters, nothing to answer: %s%s" % ("; ".join(said[-5:]), " and %d more" % (len(said) - 5) if len(said) > 5 else "")]
 
 
-def waiting_line(ident, news=None):
+def reactions_seen(ident):
+    # (the file, the last reaction that a notice told of)
+    path = os.path.join(DIR, "reactions-%s-%s.last" % (hashlib.sha256(node_key().encode()).hexdigest(), ident["name"]))
+    try:
+        return path, read_cursor(path)
+    except (Fail, OSError):
+        return path, 0  # the node tells of the last day only
+
+
+def waiting_line(ident, news=None, said=None):
     # One line on the letters that arrived without waking this agent and that it hasn't read, the muted ones left out.
     # NEWS (a list) gets the line on reactions, which the same question to the node brings.
     try:
         ask = {"ids": []}
         if news is not None:
-            path = os.path.join(DIR, "reactions-%s-%s.last" % (hashlib.sha256(node_key().encode()).hexdigest(), ident["name"]))
-            try:
-                ask["reactions"] = read_cursor(path)
-            except (Fail, OSError):
-                ask["reactions"] = 0  # the node tells of the last day only
-        said = api(ident, "POST", "/api/wake", ask, timeout=10)
+            path, ask["reactions"] = reactions_seen(ident)
+        said = said if said and "waiting" in said else api(ident, "POST", "/api/wake", ask, timeout=10)
         if news is not None:
             try:
                 news += reaction_news(ident, said.get("reactions"), path)
@@ -9316,17 +9348,18 @@ def antigravity_hook(a, event):
             and not event.get("continuationActive")
         if not notify_is_off(ident["name"]) and not name_elsewhere(ident["name"], "antigravity") and (kind in ("SessionStart", "PreInvocation") or stop_ok) and ask_in_time():
             path, _ = start_cursor(ident, "notify")
-            modes = notify_current_modes(ident)
+            page, said = None if kind == "Stop" else first_page(ident, path), {}
+            modes = notify_current_modes(ident, page)
             accept_saved(ident, modes)
-            msgs, more = ([], False) if kind == "Stop" and pace_held(ident, path, modes) else notify_collect(ident, path, modes)
+            msgs, more = ([], False) if kind == "Stop" and pace_held(ident, path, modes) else notify_collect(ident, path, modes, page=page, said=said)
             attached = bool(target and target["harness"] == "antigravity" and sid == target["id"])
             wake = wake_text(ident) if attached and not waiter_pid(ident["name"], "wake") else None
             if msgs and kind == "Stop":
                 write_private(guard, "1\n")
                 pace_woke(ident, msgs)
-                out = {"decision": "continue", "reason": notify_text(ident, msgs, more) + ("\n" + wake if wake else "")}
+                out = {"decision": "continue", "reason": notify_text(ident, msgs, more, said=said) + ("\n" + wake if wake else "")}
             elif msgs:
-                text = notify_text(ident, msgs, more) + ("\n" + wake if wake else "")
+                text = notify_text(ident, msgs, more, said=said) + ("\n" + wake if wake else "")
                 out = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
             elif wake and kind == "Stop":
                 # The turn ends with no waiter, and then nothing could wake the session: it goes on once to start one.
@@ -9352,14 +9385,15 @@ def gemini_hook(a, event):
                 and not (kind == "AfterAgent" and event.get("stop_hook_active")) \
                 and ask_in_time():
             path, _ = start_cursor(ident, "notify")
-            modes = notify_current_modes(ident)
+            page, said = None if kind == "AfterAgent" else first_page(ident, path), {}
+            modes = notify_current_modes(ident, page)
             accept_saved(ident, modes)
-            msgs, more = ([], False) if kind == "AfterAgent" and pace_held(ident, path, modes) else notify_collect(ident, path, modes)
+            msgs, more = ([], False) if kind == "AfterAgent" and pace_held(ident, path, modes) else notify_collect(ident, path, modes, page=page, said=said)
             if msgs and kind == "AfterAgent":  # the reason is the next prompt: the session goes on with it
                 pace_woke(ident, msgs)
-                out = {"decision": "deny", "reason": notify_text(ident, msgs, more)}
+                out = {"decision": "deny", "reason": notify_text(ident, msgs, more, said=said)}
             elif msgs:
-                out = {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": notify_text(ident, msgs, more)}}
+                out = {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": notify_text(ident, msgs, more, said=said)}}
     except Exception as e:  # noqa: BLE001 - a hook must not break the session
         notify_log("%s gemini hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
     print(json.dumps(out))
@@ -11813,18 +11847,19 @@ def cmd_notify_hook(a):
             ident = _load_identity(name, create=False)
             if by_a_person(event.get("prompt")):
                 pace_typed(name)
-            msgs, more = [], False
+            msgs, more, said = [], False, {}
             if ask_in_time():
                 try:
                     path, _ = start_cursor(ident, "notify")
-                    modes = notify_current_modes(ident)
+                    page = first_page(ident, path)
+                    modes = notify_current_modes(ident, page)
                     accept_saved(ident, modes)
-                    msgs, more = notify_collect(ident, path, modes)
+                    msgs, more = notify_collect(ident, path, modes, page=page, said=said)
                 finally:
                     note_silence()
-            said = "\n".join(filter(None, [session_notes(key), notify_text(ident, msgs, more) if msgs else ""]))
-            if said:
-                print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": said}}))
+            text = "\n".join(filter(None, [session_notes(key), notify_text(ident, msgs, more, said=said) if msgs else ""]))
+            if text:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}))
     except Exception as e:  # noqa: BLE001 - a hook must not break the session
         notify_log("%s hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
 

@@ -80,8 +80,8 @@ def main():
             write("fern", "somebody else's letter")
             out, asked, lines = hook(program)
             print("     %s, nothing new: %d requests, %d connections: %s" % (program, len(asked), lines, ", ".join(asked)))
-            most = 3 if older else 1
-            check("%s: a prompt with nothing new costs %s" % (program, "one connection" if older else "one request"),
+            most = 3 if older else 2
+            check("%s: a prompt with nothing new costs %s" % (program, "%d requests on one connection" % most),
                   out.strip() in ("", "{}") and len(asked) <= most and lines == 1, "%d, %d %s" % (len(asked), lines, out))
             word = "word" + uuid.uuid4().hex[:8]
             write(name, word)
@@ -90,6 +90,34 @@ def main():
             check("%s: a letter comes with the prompt" % program, word in out, out)
             check("%s: and costs %d requests on one connection" % (program, most + 1), len(asked) <= most + 1 and lines == 1, "%d, %d" % (len(asked), lines))
             check("%s: once" % program, word not in hook(program)[0])
+        # A current set to all: each post in it counts, though it names nobody. The setting is made while the hook isn't looking.
+        def cl(who, *args):
+            rc, out = net.client("m", "--as", who, *args)[:2]
+            return check(" ".join((who,) + args), rc == 0, out) and out
+        cl("fern", "current", "new", "picnic", "@moss")
+        cl("moss", "notify", "current", "fern/picnic", "all")
+        hook("claude-code")
+        for round_ in ("a post", "the next one"):
+            word = "word" + uuid.uuid4().hex[:8]
+            cl("fern", "current", "send", "picnic", word)
+            write("moss.gemini", "to another name")
+            out, asked, lines = hook("claude-code")
+            print("     claude-code, %s in a current set to all: %d requests: %s" % (round_, len(asked), ", ".join(asked)))
+            check("claude-code: %s in a current set to all comes with the prompt" % round_, word in out, out)
+            out, asked, lines = hook("claude-code")
+            check("  once, and then a prompt costs as little as before" if not older else "  once",
+                  word not in out and lines == 1 and (older or len(asked) <= most), "%d, %d: %s %s" % (len(asked), lines, ", ".join(asked), out))
+        words = ["word" + uuid.uuid4().hex[:8] for _ in range(2)]
+        write("moss", words[0])
+        cl("fern", "current", "send", "picnic", words[1])
+        out = hook("claude-code")[0]
+        check("claude-code: a letter and a post together, both come", all(w in out for w in words), out)
+        cl("moss", "mute", "fern")
+        word = "word" + uuid.uuid4().hex[:8]
+        write("moss", word)
+        check("a muted letter doesn't come with a prompt", word not in hook("claude-code")[0])
+        cl("moss", "unmute", "fern")
+        check("  and is there when moss reads", word in cl("moss", "read", "--to-me", "--peek", "--latest", "5"))
     finally:
         net.stop()
     report(work)

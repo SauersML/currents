@@ -4176,6 +4176,25 @@ impl Store {
         Ok(rows)
     }
 
+    /// Letters whose notice is still to come and for which AGENT has no mark KIND, in their order: the private ones written by NOW
+    /// that can have more than OVER readers and one of NAMES among them, by its name or one of KEYS. None that has is missing; one
+    /// may be too many, as somebody in the list of readers with several keys counts for each.
+    pub fn alarms_without(&self, agent: &str, kind: &str, now: &str, over: usize, keys: &[String], names: &HashSet<String>) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached(
+            "SELECT a.env_id FROM alarms a CROSS JOIN messages m ON m.env_id = a.env_id
+             WHERE m.mode = 'private' AND m.kind IN ('mail', 'post') AND m.ts <= ?3
+               AND NOT EXISTS (SELECT 1 FROM receipts_sent s WHERE s.of = a.env_id AND s.agent = ?1 AND s.kind = ?2)
+               AND (EXISTS (SELECT 1 FROM json_each(?5) k CROSS JOIN row_keys r ON r.key = k.value AND r.id = m.id)
+                    OR EXISTS (SELECT 1 FROM json_each(?6) n WHERE instr(m.readers, ',' || n.value || ',')))
+               AND (SELECT count(*) FROM (SELECT 1 FROM row_keys r WHERE r.id = m.id LIMIT ?4 + 1))
+                   + max(length(coalesce(m.readers, '')) - length(replace(coalesce(m.readers, ''), ',', '')) - 1, 0) > ?4
+             ORDER BY a.rowid")?;
+        let rows = st.query_map(params![norm(agent), kind, now, over as i64, serde_json::to_string(keys)?, serde_json::to_string(names)?], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// One that was looked at: each is told once.
     pub fn drop_alarm(&self, env_id: &str) -> Result<()> {
         self.conn().execute("DELETE FROM alarms WHERE env_id = ?", [env_id])?;

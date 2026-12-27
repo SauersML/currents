@@ -1144,14 +1144,14 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
     let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
     if let Some(scope) = scope {
         r.caps.push("scoped".into());
-        r.caps.push("guest_receipts".into());
+        r.caps.extend(["guest_receipts".into(), "guest_vouches".into()]);
         r.turned_away = node.turned_away(peer);
         // Of the public keys, those it has use for.
         at = node.records_at(&node.keys_for(peer, scope)?, epoch);
         // Only the certificates of its own and its shared names, and their revocations; of key event
-        // logs only this node's receipts for its own.
+        // logs only what this node said of its own.
         (r.certs, r.revocations) = node.store.trust_of(|name| scope.may_know(name))?;
-        r.kel = node.receipts_for_guest(&scope.names)?;
+        r.kel = node.said_to_guest(peer, &scope.names)?;
     } else {
         r.kems = node.kem_records(None);
         r.hybrid_keys = node.store.hybrid_keys_at(epoch, MAX_HYBRID_KEYS)?;
@@ -2098,7 +2098,7 @@ impl Ctx {
         node.gives_receipts.lock().unwrap().insert(*peer.as_bytes(), !scoped_there || trust.can("guest_receipts", now));
         {
             let mut tells = node.tells_vouches.lock().unwrap();
-            if scoped_there { tells.remove(peer.as_bytes()); } else { tells.insert(*peer.as_bytes()); }
+            if scoped_there && !trust.can("guest_vouches", now) { tells.remove(peer.as_bytes()); } else { tells.insert(*peer.as_bytes()); }
         }
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
@@ -3713,6 +3713,39 @@ mod tests {
         }
         let r = told();
         assert!(r.kel_more.is_none() && r.can("scoped", 0) && r.can("guest_receipts", 0));
+    }
+
+    /// It vouches for recoveries of three logs, and the guest is told of its own: the vouch, then the recovery.
+    #[test]
+    fn a_guest_gets_the_vouch_for_the_recovery_of_its_own_log_alone() {
+        use crate::kel::tests::{incept, recover};
+        let (a, guest, network) = with_a_guest();
+        let (other, gone) = (Seed::generate(), Seed::generate());
+        let w = currents_core::kel::Witnesses::new(vec![a.seed.public(), other.public()]).unwrap();
+        let told = || answer(&a, &guest.public(), &serde_json::to_vec(&(&network, Req::Certs)).unwrap()).unwrap();
+        let kel = || serde_json::from_slice::<Resp>(&told()).unwrap().kel;
+        // Of alice, whom the guest may know; of heron; of birch, a name of the guest's that another computer had before; of bob.
+        {
+            let mut list = a.members.write().unwrap();
+            list.nodes.iter_mut().find(|n| n.name == "bob").unwrap().names.push("birch".into());
+            list.nodes.push(NodeEntry { name: "gone".into(), key: fmt_key(&gone.public()), addrs: vec![], names: vec!["birch".into()] });
+        }
+        for (name, home) in [("alice", &a.seed), ("heron", &a.seed), ("birch", &gone), ("bob", &guest)] {
+            let key = Seed::generate();
+            a.take_cert(&currents_core::Cert::issue(home, Some(&network), name, &key.public(), &currents_core::now_ts())).unwrap();
+            let icp = incept(&a, name, &currents_core::cert::agent_sub(name), &key, &Seed::generate(), w.clone());
+            a.take_kel(&icp.encode(), true).unwrap();
+            assert!(kel().is_empty(), "{name}");
+            let before = told().len();
+            let rec = recover(&icp, &Seed::generate(), w.clone());
+            a.kel_vouch(&rec.encode()).unwrap();
+            let vouch = |by: &PublicKey| a.store.kel_log(&icp.aid).unwrap().receipts.iter().find(|r| r.witness == *by).unwrap().encode();
+            let own = [vouch(&a.seed.public()), rec.encode()].map(|o| currents_core::b64u(&o));
+            if name == "bob" { assert_eq!(kel(), own); } else { assert_eq!((kel().len(), told().len()), (0, before), "{name}"); }
+            // The other witness's word comes from that one.
+            a.take_kel(&currents_core::kel::Receipt::sign(&other, currents_core::kel::VOUCH, &rec, currents_core::now_millis() as u64).encode(), true).unwrap();
+            assert_eq!(kel().len(), if name == "bob" { 2 } else { 0 }, "{name}");
+        }
     }
 
     /// A node hands on the records of others. One it made itself would let it read what is sealed to them.

@@ -12135,6 +12135,10 @@ def cmd_identity_recover(a):
     print("recovery to %s built. Within 5 minutes, %d of the operators of %s run: currents identity vouch %s "
           "--config THEIR_NODE_CONFIG\nIt takes effect 72 hours after now; this identity moves to the new key then."
           % (new_id, state["tv"], ", ".join(state["witnesses"]), a.out or ev))
+    old = [w for w in state["witnesses"] if (state.get("heard") or {}).get(w) is False]
+    if old:
+        print("%s: too old to tell this computer, a guest there, that it vouched. Until Currents is updated there, the recovery can't take "
+              "effect here" % name_list(old))
 
 
 def cmd_identity_vouch(a):

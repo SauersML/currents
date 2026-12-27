@@ -898,9 +898,14 @@ pub struct Served {
 /// sealed to it: their audience (the keys their content key was wrapped to) or a later key grant names its node or one
 /// of its agents. That is its private mail and DMs, and the currents it is a member of; never members mail (not sealed
 /// to a scoped node, `Node::recipients`), nor rows this node cannot open (their audience is unknown here).
+///
+/// It is asked for one letter after the other (`served_envelopes`, `any_served`). So it looks up the grants of that letter, by their
+/// primary key, and never all grants of a person: nothing finds those without reading the whole table. `granted` is there because
+/// `env_id` has to be the row's own.
 const SCOPE_SQL: &str = "(?5 IS NULL OR node = json_extract(?5, '$.node')
     OR EXISTS (SELECT 1 FROM json_each(audience) a, json_each(?5, '$.keys') k WHERE a.value = k.value)
-    OR env_id IN (SELECT g.env_id FROM grants g, json_each(?5, '$.keys') k WHERE g.key = k.value AND grants_count()))";
+    OR EXISTS (SELECT 1 FROM json_each(?5, '$.keys') k, (SELECT env_id AS granted, key AS its FROM grants) g
+               WHERE g.granted = env_id AND g.its = k.value AND grants_count()))";
 
 impl Served {
     /// Whether a `replicated` row is served; ?1 to ?5 are `params`' own, a query's start at ?6.
@@ -5648,6 +5653,74 @@ mod tests {
         s.conn().execute("DELETE FROM grants WHERE env_id = 'd1'", [])?;
         s.conn().execute("DELETE FROM messages WHERE env_id = 'd0'", [])?;
         check(&s)?;
+        Ok(())
+    }
+
+    /// What it costs to see whether one letter is for a guest doesn't grow with how many others were granted how many letters: it was a
+    /// look at every grant there is, for each letter of each guest that fills up.
+    #[test]
+    fn whether_a_letter_is_served_costs_the_same_among_many_grants() -> Result<()> {
+        let s = derived_store()?;
+        let at = currents_core::ts_from_millis(currents_core::now_millis() - 86_400_000);
+        let all: Vec<String> = (0..20).map(|i| format!("p{i}")).collect();
+        for id in &all { put_row(&s, id, &at, "a.alice/r", "private", "post", "a.alice", Some("x"), Some(",a.alice,"), &["kA"], None, "me")?; }
+        let served = Served { me: "me".into(), cutoff_ms: 0, now_ms: currents_core::now_millis(), scope: Some(Served::scope_for("robin", &["robin".into(), "kK".into()])) };
+        // Each step that SQLite takes for a letter.
+        let steps = || -> Result<Vec<(bool, usize)>> {
+            use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+            let taken = std::sync::Arc::new(AtomicUsize::new(0));
+            let (count, mut db) = (taken.clone(), s.conn());
+            db.progress_handler(1, Some(move || { count.fetch_add(1, SeqCst); false }))?;
+            let mut out = Vec::new();
+            for id in &all {
+                let mut st = db.prepare(&format!("SELECT env FROM replicated WHERE env_id = ?6 AND {}", Served::sql()))?;
+                taken.store(0, SeqCst);
+                let there = st.exists(served.params([id.clone().into()]))?;
+                out.push((there, taken.load(SeqCst)));
+            }
+            db.progress_handler(1, None::<fn() -> bool>)?;
+            Ok(out)
+        };
+        for id in &all[1..] { s.put_grant(id, &["kK".to_string()], "ck", "g", "a.alice/r")?; }
+        let few = steps()?;
+        let others: Vec<String> = (0..60).map(|i| format!("k{i}")).collect();
+        for id in &all { s.put_grant(id, &others, "ck", "g2", "a.alice/r")?; }
+        let many = steps()?;
+        assert!(!many[0].0 && many[1..].iter().all(|m| m.0), "{many:?}");
+        for ((_, a), (_, b)) in few.iter().zip(&many) { assert!(*a > 0 && *b <= a + 20, "{a} steps among 19 grants, {b} among 1,219"); }
+        Ok(())
+    }
+
+    /// `SCOPE_SQL` looks at the grants of the letter in question. It lets the same letters through as when it looked for the letter among
+    /// all grants of the peer's keys.
+    #[test]
+    fn a_guest_is_served_the_same_letters_as_by_all_its_grants() -> Result<()> {
+        const BY_ALL: &str = "(?5 IS NULL OR node = json_extract(?5, '$.node')
+            OR EXISTS (SELECT 1 FROM json_each(audience) a, json_each(?5, '$.keys') k WHERE a.value = k.value)
+            OR env_id IN (SELECT g.env_id FROM grants g, json_each(?5, '$.keys') k WHERE g.key = k.value AND grants_count()))";
+        let s = derived_store()?;
+        let at = currents_core::ts_from_millis(currents_core::now_millis() - 86_400_000);
+        for (id, keys, node) in [("sealed", &["kA", "kK"][..], "n"), ("own", &[][..], "robin"), ("granted", &["kA"][..], "n"), ("granted2", &["kA"][..], "n"), ("both", &["kK"][..], "n"),
+                                 ("other", &["kA"][..], "n"), ("none", &["kA"][..], "n")] {
+            put_row(&s, id, &at, "a.alice/r", "private", "post", "a.alice", Some("x"), Some(",a.alice,"), keys, None, node)?;
+        }
+        for (id, keys) in [("granted", &["kK", "kB"][..]), ("granted2", &["kL"][..]), ("both", &["kK", "kL"][..]), ("other", &["kB"][..]), ("not_here", &["kK"][..])] {
+            for k in keys { s.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, 'ck', 'g', 'a.alice/r')", [id, k])?; }
+        }
+        let ask = |table: &str, scoped: &str, scope: Option<&str>| -> Result<Vec<String>> {
+            let db = s.read();
+            let mut st = db.prepare(&format!("SELECT env_id FROM {table} WHERE ?1 = ?1 AND ?2 = ?2 AND ?3 = ?3 AND ?4 = ?4 AND {scoped} ORDER BY env_id"))?;
+            let ids = st.query_map(params![1, 1, 1, 1, scope], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids)
+        };
+        let scope = |node: &str, keys: &[&str]| Served::scope_for(node, &keys.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        assert_eq!(ask("replicated", SCOPE_SQL, Some(&scope("robin", &["kK"])))?, ["both", "granted", "own", "sealed"]);
+        for of in [None, Some(scope("robin", &["kK"])), Some(scope("robin", &["kK", "kL"])), Some(scope("robin", &[])), Some(scope("x", &["kB"])), Some(scope("x", &["kX"]))] {
+            // `served_blob` asks for `messages m`.
+            for table in ["replicated", "messages m"] {
+                assert_eq!(ask(table, SCOPE_SQL, of.as_deref())?, ask(table, BY_ALL, of.as_deref())?, "{table} {of:?}");
+            }
+        }
         Ok(())
     }
 

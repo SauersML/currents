@@ -1,6 +1,7 @@
 //! The node's modules, as a library for the binary (main.rs) and the fuzz targets.
 
 pub mod api;
+mod called;
 pub mod config;
 #[cfg(test)]
 pub(crate) mod counted;

@@ -899,6 +899,7 @@ impl Conn {
         fn sealed_note(p: &crate::node::Posted) -> String {
             p.waits.iter().map(|(to, names)| format!(" {}.", crate::node::not_let_in_text(&p.row.sender, to, names)))
                 .chain(p.no_way.iter().map(|(to, why)| format!(" The letter to {} waits here: {why}.", crate::node::shown_name(to))))
+                .chain(Some(crate::called::words(&p.also)).filter(|w| !w.is_empty()).map(|w| format!(" Note: {w}.")))
                 .chain(p.sealed.as_ref().and_then(|s| s.note()).map(|n| format!(" Note: {n}."))).collect()
         }
         let cap = |v: &Value, d: i64| v.as_i64().unwrap_or(d).clamp(1, 100);

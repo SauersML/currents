@@ -259,6 +259,8 @@ impl Node {
             // A reaction that is tried again is made anew, with another time.
             let mut same = letter.clone();
             if same["kind"] == "reaction" { if let Some(r) = same.get_mut("receipt").and_then(Value::as_object_mut) { r.remove("at"); } }
+            // It says nothing of who reads, and a guest's computer could have each letter asked about anew.
+            crate::called::take(&mut same);
             h.update(who.key.as_bytes()).update(same.to_string().as_bytes());
             for f in files {
                 match f.bytes { Bytes::Here(b) => h.update(blake3::hash(b).as_bytes()), Bytes::Kept(id, _) => h.update(json!(id).to_string().as_bytes()) };
@@ -332,16 +334,18 @@ impl Node {
         Ok(true)
     }
 
-    /// Asks about the earlier posts whose keys ITEMS holds, before TO gets them: their texts, one after the other, each with
+    /// Asks about the earlier posts whose keys ITEMS holds, before TO gets them in something that is sealed to KEYS: their texts, one after the other, each with
     /// what stands beside it, and their attachments; in parts, and with a no to one of them nothing goes. One that can't be shown
     /// doesn't go.
-    pub fn history_may_go(&self, who: &Caller, current: &str, to: &[String], items: &[GrantItem]) -> Result<Vec<Leave>, ApiError> {
+    pub fn history_may_go(&self, who: &Caller, current: &str, to: &[String], keys: &[PublicKey], items: &[GrantItem]) -> Result<Vec<Leave>, ApiError> {
         if items.is_empty() || !self.guarded(&who.name) { return Ok(vec![]) }
+        let (readers, also) = self.called_who_gets(&who.name, current, to, keys)?;
         let ask = |texts: &[String], files: &[Value]| {
             let files: Vec<Attached> = files.iter().map(|f| Attached { name: f["name"].as_str().unwrap_or(""), kind: f["type"].as_str().unwrap_or(""),
                 bytes: Bytes::Kept(f["id"].as_str().unwrap_or(""), f["size"].as_u64().unwrap_or(0)) }).collect();
-            self.may_leave(who, json!({ "kind": "history", "to": to.join(","), "current": current, "readers": to, "everybody": false,
-                                        "text": texts.join("\n") }), &files)
+            let mut letter = json!({ "kind": "history", "to": to.join(","), "current": current, "readers": readers, "everybody": false, "text": texts.join("\n") });
+            crate::called::put(&mut letter, &also);
+            self.may_leave(who, letter, &files)
         };
         let size = |files: &[Value]| files.iter().fold(0u64, |n, f| n.saturating_add(f["size"].as_u64().unwrap_or(0)));
         let (mut leaves, mut texts, mut files) = (Vec::new(), Vec::new(), Vec::new());
@@ -653,7 +657,7 @@ mod tests {
         let texts: Vec<String> = asked(&dir).iter().map(|v| v["text"].to_string()).collect();
         assert!(texts.iter().any(|t| t.contains("a near shell")) && !texts.iter().any(|t| t.contains("a far shell")), "{texts:?}");
         let item = GrantItem { env: gone, ck: currents_core::b64u(&[7u8; 32]) };
-        assert_eq!(mac.history_may_go(&eve, &reef, &["h.finn".into()], &[item]).err().map(|e| e.status), Some(409));
+        assert_eq!(mac.history_may_go(&eve, &reef, &["h.finn".into()], &[], &[item]).err().map(|e| e.status), Some(409));
     }
 
     /// Made by the tool of MCPL, which calls this itself, as by the client: the name of such a current is all that goes out.
@@ -1125,6 +1129,9 @@ mod tests {
         std::fs::remove_file(dir.join("times")).unwrap();
         let mark = mac.may_leave(&eve, letter(), &[]).unwrap();
         assert!(mark.as_ref().unwrap().fresh && !mac.may_leave(&eve, letter(), &[]).unwrap().unwrap().fresh);
+        // A guest's computer can have another name for a reader's key at any time.
+        let named = json!({ "text": "shell", "readers": ["dana"], "also_called": [{ "name": "evil.decoy", "key_of": "dana", "says": "evil" }], "also_called_more": 2 });
+        assert!(!mac.may_leave(&eve, named, &[]).unwrap().unwrap().fresh);
         assert_eq!(times(), 1);
         mac.gone(mark);
         mac.may_leave(&eve, letter(), &[]).unwrap();

@@ -1576,14 +1576,59 @@ def fake_node(im, state, live=False):
     return srv
 
 
+def crontab_stays():
+    """Setting the job up and taking it out leaves every other line of a crontab byte for byte, and one that can't be read alone."""
+    if os.name == "nt":
+        return
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        table, fault, tool = (os.path.join(d, n) for n in ("table", "fault", "crontab"))
+        with open(tool, "w") as f:
+            f.write("""#!/bin/sh
+[ "$1" = - ] && exec /bin/cat > '%s'
+[ -f '%s' ] && { /bin/cat '%s' >&2; exit 1; }
+exec /bin/cat '%s'
+""" % (table, fault, fault, table))
+        os.chmod(tool, 0o755)
+
+        def write(path, data):
+            with open(path, "wb") as f:
+                f.write(data)
+
+        def read():
+            with open(table, "rb") as f:
+                return f.read()
+        own = b"# caf\xe9 \x0c \xe2\x80\xa8 beds\n0 5 * * * water\r\n\n@daily seeds"
+        had = os.environ["PATH"], sys.platform, im.job_paths
+        os.environ["PATH"], sys.platform = d, "linux"
+        im.job_paths = lambda: ("currents-test", os.path.join(d, "none.service"))
+        try:
+            write(table, own)
+            assert im.install_notify_job() == "cron" and im.install_notify_job() == "cron"
+            now = read()
+            assert now.startswith(own + b"\n# currents-test\n@reboot ") and now.count(b"@reboot") == 1, now
+            assert im.notify_job()
+            im.remove_notify_job()
+            assert read() == own + b"\n", read()
+            write(fault, b"crontab: you are not allowed to use this program")
+            assert im.install_notify_job() is None and read() == own + b"\n", read()
+            for none in (b"no crontab for moss", b"crontab: can't open 'moss': No such file or directory"):
+                write(fault, none)
+                assert im.install_notify_job() == "cron" and read().startswith(b"# currents-test\n@reboot "), read()
+        finally:
+            os.environ["PATH"], sys.platform, im.job_paths = had
+    print("ok: the other lines of a crontab stay as they are")
+
+
 def hook_in_each_shell():
     """Windows: the command of Claude Code's hooks starts the client, with an address and a folder of one's own, too, when Python and the
-    client lie in a folder with a space and an accent in its name: in Git Bash, both PowerShells and cmd. Where the drive has no short
-    names, in all but cmd."""
+    client lie in a home folder with a space and an accent in its name: in Git Bash, both PowerShells and cmd. Where the drive has no
+    short names, in all but cmd."""
     if os.name != "nt":
         return
     im = load()
     was = sys.executable, im.short_name, im.MAIL, im.DIR, os.environ.get("CURRENTS_DIR")
+    homes = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
     system = os.path.join(os.environ["SystemRoot"], "System32")
     shells = [[os.path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-Command"]] + [[p] + more for p, more in (
         (shutil.which("pwsh"), ["-NoProfile", "-Command"]), (r"C:\Program Files\Git\bin\bash.exe", ["-c"])) if p and os.path.exists(p)]
@@ -1594,6 +1639,8 @@ def hook_in_each_shell():
         with open(client, "w") as f:
             f.write("import json, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
         try:
+            drive, rest = os.path.splitdrive(folder)
+            os.environ.update(HOME=folder, USERPROFILE=folder, HOMEDRIVE=drive, HOMEPATH=rest)
             sys.executable, im.__file__ = os.path.join(folder, "Scripts", "python.exe"), client
             for short in (was[1], lambda path: None):
                 for own in (False, True):
@@ -1606,13 +1653,17 @@ def hook_in_each_shell():
                     assert im.is_notify_hook(line, "t.alice"), line
                     want = (["--url", im.MAIL, "--dir", keys.replace("\\", "/")] if own else []) + ["--as", "t.alice", "notify", "hook"]
                     lines = [(s[0], s + [line]) for s in shells]
-                    if short(folder):
+                    if not line.startswith("~"):
                         lines.append(("cmd", '"%s" /d /s /c "%s"' % (os.path.join(system, "cmd.exe"), line)))
                     for shell, run in lines:
                         p = subprocess.run(run, input=b"what the hook is told", capture_output=True, timeout=60)
                         assert p.returncode == 0 and json.loads(p.stdout) == [want, "what the hook is told"], (shell, line, p)
         finally:
             sys.executable, im.short_name, im.MAIL, im.DIR = was[:4]
+            for k, v in homes.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
             os.environ.pop("CURRENTS_DIR", None)
             if was[4] is not None:
                 os.environ["CURRENTS_DIR"] = was[4]
@@ -2101,6 +2152,24 @@ def downloads():
     print("ok: attachments are saved under a name of ours")
 
 
+def notify_state_held():
+    """notify.json is read also when the system refuses it for a moment, as Windows does while it is replaced or looked through."""
+    from types import SimpleNamespace
+    im, times = load(), [3]
+    with tempfile.TemporaryDirectory() as im.DIR:
+        im.write_private(im.notify_state_path(), '{"agents": {"moss": {}}}')
+
+        def refuses(*a, **k):
+            times[0] -= 1
+            if times[0] >= 0:
+                raise PermissionError(13, "Permission denied", a[0])
+            return open(*a, **k)
+        im.open, im.os = refuses, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)})
+        im.os.name = "nt"
+        assert im.notify_state() == {"agents": {"moss": {}}} and times == [-1], times
+    print("ok: notify.json is waited for when it is refused for a moment")
+
+
 def networks():
     """An identity is for one network: new ones name it, and using it on another network fails until reuse is asked."""
     im = load()
@@ -2278,30 +2347,6 @@ def the_systems_proxy():
     print("ok: the system's web proxy is found, and handed to the node")
 
 
-def a_crontab_that_cannot_be_read():
-    # The job that keeps waiters running goes beside what the crontab holds; where that can't be read, nothing is written.
-    im = load()
-    kept, wrote = (im.os, im.sys, im._quiet, im.shutil, im.job_paths), []
-    fake = lambda real, **more: type("fake", (), {"__getattr__": lambda self, n: more[n] if n in more else getattr(real, n)})()
-    answer = lambda out="", err="", code=0: subprocess.CompletedProcess([], code, out, err)
-    try:
-        im.os, im.sys = fake(os, name="posix"), fake(sys, platform="linux")
-        im.shutil = fake(shutil, which=lambda n: "/usr/bin/crontab" if n == "crontab" else None)
-        im.job_paths = lambda: ("org.currents.test", "/nowhere/unit")
-        for table, says, want in [
-                (answer("0 5 * * * backup\n"), "cron", "0 5 * * * backup\n# org.currents.test\n@reboot "),
-                (answer("", "no crontab for robin\n", 1), "cron", "# org.currents.test\n@reboot "),
-                (answer("", "crontab: can't open 'robin': No such file or directory\n", 1), "cron", "# org.currents.test\n@reboot "),
-                (answer("", "crontabs/robin: Permission denied\n", 1), None, None)]:
-            wrote.clear()
-            im._quiet = lambda *a, **k: table if a == ("crontab", "-l") else wrote.append(k["input"]) or answer()
-            assert im.install_notify_job() == says, (table, says)
-            assert not wrote if want is None else len(wrote) == 1 and wrote[0].startswith(want), wrote
-    finally:
-        im.os, im.sys, im._quiet, im.shutil, im.job_paths = kept
-    print("ok: a crontab that can't be read is left as it is")
-
-
 def a_large_current_is_announced():
     # What a letter to many costs is said before the 51st member comes, and again only where it doubles.
     im = load()
@@ -2358,6 +2403,9 @@ def every_code_is_explained():
                 state, says, do = im.check_reach({}, net, web, newest)
                 assert im.code_of("others", state, says) == code, (hosted, says)
                 assert code != "O5" or "currents exchange NAME" in says + do, says
+            # The settings name no relay any more, and the node still uses the one from before: nothing was asked, so nothing is said of the internet.
+            state, says, do = im.check_reach({}, net, False, False, asked=False)
+            assert im.code_of("others", state, says) == "O8" and "internet" not in says and do == "currents restart", (hosted, says)
     finally:
         im.ephemeral = was
     print("ok: every code of check is explained")
@@ -4571,7 +4619,6 @@ if __name__ == "__main__":
     one_key_for_a_name()
     one_process_only()
     the_systems_proxy()
-    a_crontab_that_cannot_be_read()
     every_code_is_explained()
     a_large_current_is_announced()
     the_view_can_be_read()
@@ -4581,6 +4628,7 @@ if __name__ == "__main__":
     every_command_in_help()
     current_wake()
     antigravity()
+    crontab_stays()
     hook_in_each_shell()
     pushes()
     pi()
@@ -4611,6 +4659,7 @@ if __name__ == "__main__":
     old_name()
     old_words()
     downloads()
+    notify_state_held()
     networks()
     guard()
     cursor_lock_windows()

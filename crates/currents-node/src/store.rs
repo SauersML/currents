@@ -1073,10 +1073,11 @@ impl Store {
         // Use a separate lock file so the process lock cannot contend with SQLite's own locks.
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let lock = options.clone().create(true).open(&lock_path)?;
+        let opening = |path: &Path| format!("opening {}", path.display());
+        let lock = options.clone().create(true).open(&lock_path).with_context(|| opening(Path::new(&lock_path)))?;
         secure(&lock, Path::new(&lock_path))?;
         lock_or_say_who(&lock, Path::new(&lock_path), wait)?;
-        let file = options.clone().create(true).open(path)?;
+        let file = options.clone().create(true).open(path).with_context(|| opening(path))?;
         secure(&file, path)?;
         drop(file);
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -1085,7 +1086,7 @@ impl Store {
             match options.open(&sibling) {
                 Ok(file) => secure(&file, Path::new(&sibling))?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e).with_context(|| opening(Path::new(&sibling))),
             }
         }
         let keys = StoreKeys::load(path)?;

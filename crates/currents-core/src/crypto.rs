@@ -447,4 +447,45 @@ mod tests {
         assert_eq!(blob.len(), 1024 + 40);
         assert_eq!(open_blob(&blob, &k).unwrap(), b"tiny");
     }
+
+    /// The wraps as the head of this file says them, worked out here by hand: the secret only the reader shares is part of
+    /// the key, and mail of older builds goes on opening.
+    #[test]
+    fn wraps_are_made_of_the_letters_key_the_readers_key_and_their_secret() {
+        let me = Seed::generate();
+        let key = OpeningKey::identity(&me);
+        let (rx, sk) = (key.target().x, me.x25519_secret());
+
+        let s = seal(b"x", b"", &[rx]).unwrap();
+        let shared = sk.diffie_hellman(&XPublic::from(s.epk));
+        let material = [&s.epk[..], &rx[..], &shared.as_bytes()[..]].concat();
+        let tag = blake3::derive_key("islandmail v1 wrap tag", &material);
+        let slot = s.keys.iter().find(|w| w.tag == tag[..16]).expect("the slot is labelled so");
+        let ck = unwrap(&blake3::derive_key("islandmail v1 key wrap", &material), &slot.k, &rx).unwrap();
+        assert_eq!(ck, content_key(&s.epk, &s.keys, &me).unwrap());
+
+        let s = seal_v2(b"x", b"", &[key.target()]).unwrap();
+        let shared = sk.diffie_hellman(&XPublic::from(s.epk));
+        let hash = *key.kem().public().hash();
+        let found = s.keys.iter().find_map(|w| {
+            let c: [u8; CT_LEN] = w.c.as_slice().try_into().unwrap();
+            let kem = key.kem().decapsulate(&c);
+            let ss = blake3::derive_key("islandmail v2 hybrid wrap",
+                                        &[&s.epk[..], &rx[..], &hash[..], &c[..], &shared.as_bytes()[..], &kem[..]].concat());
+            let tag = blake3::derive_key("islandmail v2 wrap tag", &ss);
+            (w.tag == tag[..16]).then(|| unwrap(&blake3::derive_key("islandmail v2 key wrap", &ss), &w.k, &[rx, hash].concat()).unwrap())
+        }).expect("the slot is labelled so");
+        assert_eq!(found, content_key_v2(&s.epk, &s.keys, &key).unwrap());
+    }
+
+    #[test]
+    fn a_key_everybody_can_work_out_the_secret_of_is_refused() {
+        let me = OpeningKey::identity(&Seed::generate());
+        let (one, two) = (seal(b"x", b"", &[me.target().x]).unwrap(), seal_v2(b"x", b"", &[me.target()]).unwrap());
+        for low in [[0; 32], { let mut k = [0; 32]; k[0] = 1; k }] {
+            assert!(seal(b"x", b"", &[low]).is_err() && seal_v2(b"x", b"", &[Target { x: low, ..me.target() }]).is_err());
+            assert!(content_key(&low, &one.keys, &me.seed).is_err() && content_key_v2(&low, &two.keys, &me).is_err());
+        }
+        assert!(seal(b"x", b"", &[]).is_err() && seal_v2(b"x", b"", &[]).is_err(), "for nobody");
+    }
 }

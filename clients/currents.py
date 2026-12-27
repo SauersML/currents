@@ -30,6 +30,13 @@ if __name__ == "__main__" and os.environ.get("PYTHONPATH"):
     except OSError:  # the current folder is gone
         pass
 
+if __name__ == "__main__":
+    # Ctrl-C while the rest is loaded ends this as it ends any program, without a Python error; main takes over from there.
+    import signal
+    _ours = signal.getsignal(signal.SIGINT) is signal.default_int_handler  # not where nohup or a script's & leaves it out
+    if _ours:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+
 import argparse
 import base64
 import contextlib
@@ -440,7 +447,9 @@ def _load_identity(name, create=True):
     if same:
         return _read_identity(same)
     if not create:
-        raise Fail("no identity named %s in %s.%s" % (name, folder, did_you_mean(name or "", have)))
+        if not name:
+            raise Fail("no agent has a key on this computer yet. With an invite: currents join im1...; without one: currents start NAME")
+        raise Fail("no identity named %s in %s.%s" % (name, folder, did_you_mean(name, have)))
     new = [p for p in (known_nodes_path(), folder, DIR) if not os.path.lexists(p)]
     made = None
     try:
@@ -1763,6 +1772,13 @@ def check_proof(info, nonce, expected):
         raise Fail("the server at %s does not prove it holds the node key %s; not sending anything to it" % (MAIL, key))
 
 
+def disk_is_full():
+    try:
+        return shutil.disk_usage(DIR).free < 5 << 20
+    except OSError:
+        return False
+
+
 def http_error(e):
     with e:
         try:
@@ -1771,6 +1787,8 @@ def http_error(e):
             msg = e.reason
     # One line of ours; what the node puts below it (another computer's words) stays quoted.
     first, *more = _BREAKS.split(str(msg))
+    if e.code == 500 and disk_is_full():
+        first = _one_line(first) + ". This computer's disk is full: make some room, and it goes on"
     return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, _one_line(first))
                 + "".join("\n> " + _one_line(l.removeprefix("> ")) for l in more if l.strip()))
 
@@ -1788,6 +1806,12 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
         else:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
+            if b"\\ud" in data:  # half a character, as Python keeps bytes of another encoding: no node takes it
+                try:
+                    json.dumps(body, ensure_ascii=False).encode()
+                except UnicodeEncodeError:
+                    raise Fail("this holds bytes that are not text in UTF-8, so nothing was sent. Is the terminal, or the program that wrote "
+                               "it, set to another encoding?") from None
     req = urllib.request.Request(url, data=data, headers=h, method=method)
     timeout = in_time(timeout)
     try:
@@ -1801,7 +1825,15 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
                 raise Fail("response exceeds %d bytes" % limit)
             if expected is not None and len(out) != expected:
                 raise Fail("incomplete response")
-            return out if raw else json.loads(out or b"{}")
+            if raw:
+                return out
+            try:
+                said = json.loads(out or b"{}")
+            except ValueError:
+                said = None
+            if not isinstance(said, dict):
+                raise Fail("what answers at %s is not a node: another program has its port" % urllib.parse.urlsplit(url).netloc)
+            return said
     except urllib.error.HTTPError as e:
         raise http_error(e)
     except HTTPException as e:
@@ -1811,6 +1843,8 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
         _node_info.clear()
         at = urllib.parse.urlsplit(url).netloc
         refused = isinstance(e.reason, ConnectionRefusedError)
+        if isinstance(e.reason, PermissionError):
+            raise Barred("cannot reach %s (%s). %s" % (at, e.reason, IN_A_SANDBOX)) from e
         raise (Refused if refused else Unreached)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
     except (TimeoutError, socket.timeout) as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
@@ -1823,6 +1857,32 @@ class Unreached(Fail):
 
 class Refused(Unreached):
     """Nothing listens at the node's address, so nothing of the request went out."""
+
+
+class Barred(Unreached):
+    """The system doesn't let this process make a connection to the node."""
+
+
+IN_A_SANDBOX = ("This command runs in a sandbox, as Codex gives its commands, and that keeps it from Currents, which may be running well. An "
+                "agent takes its mail tools instead (send, read, reply), or asks its user to let this command run outside the sandbox")
+
+
+def why_barred(e):
+    # What the system's refusal E of a file of ours comes from, and what helps; "" where its own words have to do.
+    if os.name == "nt" or not isinstance(e, OSError) or e.errno not in (errno.EPERM, errno.EACCES, errno.EROFS):
+        return ""
+    path = e.filename if isinstance(e.filename, str) else ""
+    if path != DIR and not path.startswith(DIR + os.sep):
+        return ". " + IN_A_SANDBOX if e.errno == errno.EPERM and path == "ps" else ""
+    while not os.path.lexists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    if st.st_uid == os.geteuid():  # our own, and its mode lets us: something else doesn't
+        return ". " + IN_A_SANDBOX if e.errno != errno.EACCES or st.st_mode & 0o600 == 0o600 else ""
+    return ""
 
 
 REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for: systemd starts a node again after 10
@@ -2020,8 +2080,9 @@ def node_info():
             if plain and str(e).startswith("403 "):
                 raise not_its_address() from None
             raise
-        if info.get("envelope_version") not in (1, 2) or "agent-token" not in info.get("auth", []):
-            raise Fail("node must support envelope version 1 and agent tokens")
+        if info.get("envelope_version") not in (1, 2) or "agent-token" not in (info.get("auth") or []):
+            raise Fail("what answers at %s is not a node of Currents, or one of another time (it has to support envelope version 1 and agent "
+                       "tokens)" % url.netloc)
         known = known_nodes()
         check_proof(info, nonce, known.get(MAIL))
         if MAIL not in known and not LOOK_ONLY:
@@ -2541,7 +2602,7 @@ def put_letter(ident, body, files):
     # A letter that got no answer may have gone out: whoever wrote it has to hear that before they send it again.
     try:
         return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
-    except Refused:
+    except (Refused, Barred):
         raise
     except (Unreached, TimeoutError, ConnectionError) as e:
         raise Fail("%s. The letter may have gone out all the same. %s" % (
@@ -3107,14 +3168,28 @@ def invite_time(ts):
     return t.strftime("%d %b %H:%M").lstrip("0")
 
 
+def run_exe(exe, *words):
+    # What the node's program EXE answers to WORDS, and None or its own reason why not. Fail: it doesn't run here at all.
+    # No backtrace (RUST_BACKTRACE in an agent sandbox): the reason is the last line of the error, not a stack frame.
+    env = dict(os.environ, RUST_BACKTRACE="0", RUST_LIB_BACKTRACE="0")
+    try:
+        p = subprocess.run([exe, *words], capture_output=True, encoding="utf-8", errors="replace", env=env)
+    except OSError as e:  # for another kind of processor, not a program, or not there
+        raise Fail("currents-node doesn't run here (%s): %s%s. Get the one for this computer: %s" % (
+            exe, e.strerror or e, why_barred(e), INSTALL)) from None
+    if p.returncode == 0:
+        return p.stdout.strip(), None
+    said = p.stderr.split("Stack backtrace:")[0].strip().splitlines()
+    if any(line.startswith("Error: ") for line in said):
+        return None, said[-1].strip().removeprefix("Error: ")
+    raise Fail("currents-node doesn't run here (%s): %s. Get the one for this computer: %s" % (
+        exe, _one_line(said[-1])[:300] if said else "the system ended it (%d)" % p.returncode, INSTALL))
+
+
 def read_invite(exe, invite):
     # The node binary checks the invite (signature, expiry) and says what it holds, before anything is set up from it.
-    # No backtrace (RUST_BACKTRACE in an agent sandbox): the refusal is the last line of the error, not a stack frame.
-    env = dict(os.environ, RUST_BACKTRACE="0", RUST_LIB_BACKTRACE="0")
-    p = subprocess.run([exe, "invite-info", invite.strip()], capture_output=True, text=True, env=env)
-    if p.returncode != 0:
-        lines = p.stderr.split("Stack backtrace:")[0].strip().splitlines()
-        why = (lines or ["invite refused"])[-1].strip().removeprefix("Error: ")
+    said, why = run_exe(exe, "invite-info", invite.strip())
+    if why is not None:
         m = re.fullmatch(r"invite expired at (\S+), and this computer's clock says (\S+)", why)
         if m:
             raise BadInvite("this invite has expired: it was good until %s, and this computer's clock says %s. If that clock is right, ask "
@@ -3124,7 +3199,7 @@ def read_invite(exe, invite):
         raise BadInvite(why + (". If that clock is right, ask whoever invited you for a new one" if "clock" in why else
                           ". Ask whoever invited you for a new one" if "expired" in why else
                           ". Copy the whole invite again, from im1 to its last letter"))
-    inv = json.loads(p.stdout)
+    inv = json.loads(said)
     check_invite_words(inv)
     return inv
 
@@ -3147,10 +3222,21 @@ def check_invite_words(inv):
 def node_up(wait=10):
     # One that takes the connection and says nothing for WAIT seconds, as on a busy computer just after its start, isn't up.
     try:
-        http("GET", MAIL + "/api/node", timeout=wait)
-        return True
+        return "node" in http("GET", MAIL + "/api/node", timeout=wait)
     except (Fail, OSError):
         return False
+
+
+def taken_by_another():
+    # Whether something that is no node answers at MAIL, or holds the port in silence.
+    try:
+        return "node" not in http("GET", MAIL + "/api/node", timeout=5)
+    except Barred:
+        raise
+    except Refused:
+        return False
+    except (Fail, OSError):
+        return True
 
 
 def runs_node(config):
@@ -3187,7 +3273,10 @@ def new_node_key(exe, folder):
     if os.name == "nt":
         restrict(folder, folder=True)
     step = "pubkey" if os.path.exists(seed) else "keygen"
-    return subprocess.run([exe, step, seed], check=True, capture_output=True, text=True).stdout.strip()
+    key, why = run_exe(exe, step, seed)
+    if why is not None:
+        raise Fail("this computer's node key %s can't be %s: %s" % (seed, "read" if step == "pubkey" else "made", why))
+    return key
 
 
 def cmd_nodekey(a):
@@ -3210,10 +3299,14 @@ def no_node_at(api):
     # mail.
     use_node({"api_listen": api})
     just_starting()
-    if node_up():
+    up = node_up()
+    if up or taken_by_another():
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             free = s.getsockname()[1]
+        if not up:
+            raise Fail("another program on this computer has the address %s, where the node would answer; nothing was changed. Give the node a "
+                       "port of its own: the same command with --api 127.0.0.1:%d" % (urllib.parse.urlsplit(MAIL).netloc, free))
         raise Fail("a node already answers at %s, and it isn't set up in %s. If it is yours, give its --config CONFIG.json. If it is "
                    "somebody else's who uses this computer, give yours a port of its own: the same command with --api 127.0.0.1:%d"
                    % (MAIL, os.path.dirname(default_config()), free))
@@ -3528,7 +3621,9 @@ def cmd_start(a):
                    % (name, ident_path(name)))
     if not there:
         relay = [] if a.no_relay else a.relay or ["n0"]
-        network = subprocess.run([node_exe(a), "network-id"], check=True, capture_output=True, text=True).stdout.strip()
+        network, why = run_exe(node_exe(a), "network-id")
+        if why is not None:
+            raise Fail(why)
         with setting_up(config):
             if has_config(config):
                 raise Fail("another command is setting up this computer's node right now; run this again")
@@ -4154,6 +4249,26 @@ def cmd_restart(a):
         held = re.search(r"(\d+)", _quiet("systemctl", "--user", "show", "-p", "MainPID", "--value", service).stdout)
         by = lambda: _quiet("systemctl", "--user", "restart", service).returncode == 0
 
+    kept = login_file(config)[1] if os.name == "nt" else {}
+
+    def runs(exe):
+        why = run_exe(exe, "--version")[1]
+        if why is not None:
+            raise Fail("currents-node doesn't run here (%s): %s. The node was left as it is" % (exe, why))
+
+    def program():
+        exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
+        runs(exe)
+        return exe
+    # While the node still runs: one that can't be started again isn't stopped.
+    exe = None if by else program()
+    if by:
+        with open(file, encoding="utf-8") as f:
+            its = re.search(r"(?m)(?:<string>|^ExecStart=\"?)(/[^<>\"\n]*?-node)(?:</string>|\"? run )", f.read())
+        its = its and (html.unescape(its[1]) if file.endswith(".plist") else re.sub(r"\\(.)", r"\1", its[1]).replace("%%", "%"))
+        if its:  # else a script of the person's own starts it
+            runs(its)
+
     def stop(which):
         for p in which:
             signal_node(p, before[p], signal.SIGTERM)
@@ -4180,8 +4295,7 @@ def cmd_restart(a):
         if not gone(15):
             raise Fail("the node did not stop; try this again in a minute")
         store_free(config, 15)  # if it isn't, the new node says who has it
-        kept = login_file(config)[1] if os.name == "nt" else {}
-        exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
+        exe = exe or program()
         started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
     while not (gone(0) and node_up(5)):
@@ -4555,6 +4669,8 @@ def check_node():
     try:
         http("GET", MAIL + "/api/node", timeout=10)
         return ("good", "it runs and answers", None), node_info()
+    except Barred:
+        return ("wrong", "it can't be seen from here. " + IN_A_SANDBOX, None), None
     except Refused:
         if own or known:
             return ("wrong", "it isn't running" + by_hand, again), None
@@ -4725,7 +4841,7 @@ CHECKS = (("program", "program"), ("node", "node"), ("joined", "joined"), ("othe
 CODES = {
     "program": (("P1", "missing or doesn't run"), ("P2", "of different versions"), ("P3", " is out"), ("P4", "still runs"), ("P5", "whether that is the newest")),
     "node": (("N1", "missing or damaged"), ("N2", "cut off before it was done"), ("N3", "nothing is set up"), ("N4", "isn't running"), ("N5", "doesn't answer"),
-             ("N6", "another program answers"), ("N7", "doesn't take this computer's key")),
+             ("N6", "another program answers"), ("N7", "doesn't take this computer's key"), ("N8", "it can't be seen from here")),
     "joined": (("J1", "nobody let it in"), ("J2", "no longer"), ("J3", "hasn't let this one in"), ("J4", "has no key yet"), ("J5", "a node older than"),
                ("J6", "the trouble is on this side"), ("J7", "has never let this one in"), ("J8", "no other computer is in your network")),
     "others": (("W4", "This network opens"), ("W3", "web proxy"), ("W2", "through a relay"), ("W1", "directly"),
@@ -5401,6 +5517,7 @@ def cmd_current_read(a):
         if not msgs:
             print("(no messages you can read yet)")
     if msgs:
+        all_out()
         current_api(ident, "POST", "-read", body={"current": current, "room": current, "seq": max(m["seq"] for m in msgs)})
 
 
@@ -5739,9 +5856,16 @@ def stands_in(m, rows):
     return beside if not named_current(m) and beside in rows else t
 
 
+def all_out():
+    # What was printed is with whoever reads it; an error if that one has gone away or its disk is full. Then nothing counts as shown.
+    if sys.stdout:
+        sys.stdout.flush()
+
+
 def mark_shown(ident, msgs):
     # MSGS were shown to IDENT. A current whose unread letters are all among them is read now, so that `list` and the page
     # say so too; where one was left out nothing is marked, or nobody would hear of it. Returns what is still unread.
+    all_out()
     if all(_addr(m["from"]) == _addr(ident["name"]) for m in msgs):
         return new_in(ident)
     left = new_in(ident)
@@ -5841,6 +5965,7 @@ def none_here(ident, a):
 
 def cmd_read(a):
     ident = load_identity(a.as_, using=None if a.peek or getattr(a, "batch", None) else "read")  # a batch is named only to the thread it woke
+    page = []
     if getattr(a, "batch", None) is not None:
         if a.to_me or a.peek or any(getattr(a, k) is not None for k in (
                 "thread", "from_", "to", "q", "after", "before", "latest", "limit")):
@@ -5859,16 +5984,16 @@ def cmd_read(a):
               "can't ask for it by batch: open this thread anew to get the present ones. For other recent mail, call read again.")
         return
     else:
-        msgs = api(ident, "GET", query(a))["messages"]
-        if not a.peek:
-            advance_watch_cursor(ident, a, msgs)
+        page = msgs = api(ident, "GET", query(a))["messages"]
         if not a.all:
             msgs = [m for m in msgs if not is_event(m)]
     if a.json:
-        print(json.dumps(msgs, indent=1))
-    else:
-        for m in msgs:
-            show(m, me=ident["name"])
+        print(json.dumps(msgs, indent=1), flush=True)
+    for m in [] if a.json else msgs:
+        show(m, me=ident["name"])
+    if page and not a.peek:  # only now: whoever reads this may have gone away
+        advance_watch_cursor(ident, a, page)
+    if not a.json:
         if not msgs and for_a_person():
             print(none_here(ident, a))
         if not a.peek:
@@ -12352,8 +12477,8 @@ def main():
     # Pipes are UTF-8 everywhere (the views of currents use · and ↳; Pi's tools pipe text in); a Windows pipe would
     # otherwise be cp1252 and fail.
     for stream in (sys.stdin, sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8")
+        if hasattr(stream, "reconfigure"):  # a file's or folder's name may hold bytes that are no text: shown as \xff, no error
+            stream.reconfigure(encoding="utf-8", errors="strict" if stream is sys.stdin else "backslashreplace")
     class Parser(argparse.ArgumentParser):
         def format_help(self):
             return help_text() if self.prog == "currents" else super().format_help()
@@ -12847,7 +12972,7 @@ def main():
     if words in (["--version"], ["version"], ["-V"]):
         print("currents " + VERSION)
         return
-    if len(words) > 1 and words[0] == "help":
+    if words[:1] == ["help"]:
         argv = argv[:len(argv) - len(words)] + words[1:] + ["--help"]
         words = words[1:] + ["--help"]
     asked = words[0] if words else ""
@@ -12866,14 +12991,17 @@ def main():
         MAIL = checked_node_url(MAIL)
         own_node()
         mail_command(a)
-    except (Fail, OSError, ValueError) as e:
+    except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
         if isinstance(e, OSError) and reader_gone():
             sys.exit(0)
-        sys.stderr.write("currents: %s\n" % e)
+        sys.stderr.write("currents: %s%s\n" % (e, why_barred(e)))
         if a.cmd in ("join", "start") and not isinstance(e, BadInvite) and not env_var("JOIN_SH"):  # join.sh says it itself
             sys.stderr.write("currents: what works on this computer and what doesn't, with what helps: currents check\n")
         sys.exit(1)
     except KeyboardInterrupt:
+        if a.cmd == "restart":
+            sys.stderr.write("currents: cut off, and the node may be stopped now. This starts it: %s\n" % as_typed(
+                "currents", "restart", *(["--config", a.config] if a.config else [])))
         sys.exit(130)
 
 
@@ -12893,6 +13021,12 @@ def reader_gone():
 
 if __name__ == "__main__":
     try:
+        if _ours:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
         main()
+    except KeyboardInterrupt:
+        sys.exit(130)
     finally:
+        if _ours:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
         reader_gone()

@@ -46,6 +46,7 @@ that you can read them out or look them up.
 | N5 | the node hangs |
 | N6 | another program has its address |
 | N7 | the node doesn't take this computer's key |
+| N8 | the command runs in a sandbox, as Codex gives its commands, and can't reach the node from there |
 | J1 | nobody has let this computer in |
 | J2 | it was let in, and removed since |
 | J3 | the inviting computer answers, but hasn't let this one in |

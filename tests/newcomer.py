@@ -424,6 +424,10 @@ def main():
             rc, out = cl("mac", word, "x")
             check("%s: the right word" % word, rc == 2 and "there is no command %s." % word in out and says in out and "invalid choice" not in out
                   and "service-proxy" not in out, out)
+        for args in (("help",), ("--as", "moss", "help")):  # docs/harnesses.md tells an agent to run the first
+            check("currents %s: the first commands" % " ".join(args), cl("mac", *args) == cl("mac", "--help"), cl("mac", *args))
+        rc, out = cl("mac")
+        check("currents alone: no error either", rc == 0 and "currents read" in out, (rc, out))
         check("help send", cl("mac", "help", "send")[1].startswith("usage: currents send"))
         for args in (("--as", "moss", "help", "send"), ("--as=moss", "help", "send")):
             check(" ".join(args), cl("mac", *args)[1].startswith("usage: currents send"), cl("mac", *args)[1])

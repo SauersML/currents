@@ -145,6 +145,10 @@ struct Resp {
     /// for (`guest`). Older nodes skip the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     turned_away: Vec<String>,
+    /// For `certs`: letters the asker wrote that were refused here because their sender does not count, and why
+    /// (`refusals`). Older nodes skip the field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused: BTreeMap<String, String>,
     /// For `certs`: the names this node takes from the asker's (`Node::known_as`). Older nodes don't say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     known_as: Vec<String>,
@@ -1136,6 +1140,7 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
     r.people = crate::people::versions_for(node, peer)?;
     r.known_as = node.members.read().unwrap().node_by_key(peer).map(|n| n.names.clone()).unwrap_or_default();
     r.relays = Some(relay_entries(&node.members.read().unwrap(), &node.opts.relay));
+    r.refused = node.refusals_for(peer);
     let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
     if let Some(scope) = scope {
         r.caps.push("scoped".into());
@@ -1651,11 +1656,12 @@ fn gossip_received(node: &Node, content: &[u8]) {
 
 /// Stores `env` from `source` unless it was refused and nothing changed since; remembers a refusal.
 fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Row>> {
-    let (id, v1) = (env.id.clone(), env.v == currents_core::envelope::V1);
+    let (id, writer, v1) = (env.id.clone(), env.node.clone(), env.v == currents_core::envelope::V1);
     let trust = *node.trust.borrow();
     if node.refused_from(source, &id) { return None; }
     node.ingest(env).unwrap_or_else(|e| {
         let e = if v1 && e.downcast_ref::<OneCopy>().is_none() { e.context(OneCopy::V1) } else { e };
+        node.keep_refusal(&writer, &id, &e);
         node.note_refused(&id, source, trust, &e);
         None
     })
@@ -2091,6 +2097,7 @@ impl Ctx {
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         block_in_place(|| crate::people::heard(node, peer.as_bytes(), &trust.people));
         node.note_known_as(peer.as_bytes(), std::mem::take(&mut trust.known_as));
+        node.hear_refusals(peer.as_bytes(), std::mem::take(&mut trust.refused));
         if let Some(theirs) = trust.relays.take() {
             if let Err(e) = block_in_place(|| note_relays(node, &key, &theirs)) { tracing::warn!("keeping which relays a peer uses: {e:#}"); }
         }
@@ -2143,6 +2150,8 @@ impl Ctx {
             let page = call(&conn, &network, &Req::Kel { after }).await?;
             (kel, more) = (page.kel, page.kel_more);
         }
+        // Before the days are compared: each of these is among this node's then.
+        let unlisted = block_in_place(|| node.unlisted(peer.as_bytes()))?;
         let theirs = call(&conn, &network, &Req::Days).await?.days;
         // A scoped peer holds only the mail it is served, so its days are compared with that part of ours. No cutoff:
         // old mail that relay_days keeps us from serving is still held on both sides. A day can still differ for good
@@ -2151,6 +2160,12 @@ impl Ctx {
         let mine = tokio::task::spawn_blocking(move || {
             n2.store.served_day_hashes(&crate::store::Served { cutoff_ms: 0, ..n2.served_for(&peer_key) })
         }).await??;
+        for (day, id) in unlisted {
+            // Alike: it has all that this node has of that day.
+            let listed = theirs.contains_key(&day) && theirs.get(&day) == mine.get(&day)
+                || call(&conn, &network, &Req::Ids { day, after: id[..id.len() - 1].into() }).await?.ids.contains(&id);
+            if listed { block_in_place(|| node.note_listed(peer.as_bytes(), &id))?; }
+        }
         let differ: Vec<String> = theirs.iter().filter(|(d, h)| mine.get(*d) != Some(*h)).map(|(d, _)| d.clone()).collect();
         if day_anchors {
             let now = currents_core::now_millis();
@@ -4040,6 +4055,179 @@ mod tests {
         up.extend(running(vec![off]).await?);
         until("the peer is back", || node.lost.lock().unwrap().is_empty()).await;
         assert!(node.lost_peers(std::time::Instant::now() + LOST_AFTER).is_empty());
+        for (_, net) in up { net.shutdown().await?; }
+        Ok(())
+    }
+
+    /// Nodes of moss (n0), of `at_1` and of `at_2`, not started yet, which know each other's agents, and moss's key.
+    fn moss_and_others(at_1: &[&str], at_2: &[&str]) -> Result<(Seed, Vec<Seed>, Vec<Stopped>)> {
+        let seeds = vec![Seed::generate(), Seed::generate(), Seed::generate()];
+        let mut list = on_loopback(&[&seeds[0], &seeds[1], &seeds[2]], "");
+        for (entry, names) in list.nodes.iter_mut().zip([&["moss"][..], at_1, at_2]) { entry.names = names.iter().map(|n| n.to_string()).collect(); }
+        let nodes = stopped(&[list.clone(), list.clone(), list], &seeds, &[])?;
+        let moss = Seed::generate();
+        for ((node, ..), names) in nodes.iter().zip([&["moss"][..], at_1, at_2]) {
+            for n in names { crate::node::tests::hold(node, n, if *n == "moss" { &moss } else { Box::leak(Box::new(Seed::generate())) }); }
+            node.certify_identities();
+        }
+        for (from, ..) in &nodes {
+            for (to, ..) in nodes.iter().filter(|(to, ..)| to.me() != from.me()) {
+                for c in from.store.certs_at(None, i64::MAX)? { to.take_cert(&c)?; }
+                for r in from.kem_records(None) { to.store.put_identity_kem(&r, false)?; }
+                to.receipt_node(&fmt_key(&from.me()));
+            }
+        }
+        Ok((moss, seeds, nodes))
+    }
+
+    /// What the mailbox has said of letters that did not arrive, once the time for it has come for all.
+    fn told_undelivered(node: &Node) -> Vec<String> {
+        node.store.conn().execute("UPDATE alarms SET due = 0", []).unwrap();
+        node.check_alarms();
+        let db = node.store.conn();
+        let mut st = db.prepare("SELECT text FROM messages WHERE thread = 'undelivered' ORDER BY id").unwrap();
+        let all = st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        all
+    }
+
+    /// moss got a new key while its letter waited: dana's node was reached and refuses it. The notice says so, and what to do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn who_wrote_a_refused_letter_reads_that_it_was_refused() -> Result<()> {
+        let (moss, seeds, mut nodes) = moss_and_others(&["dana"], &["eve"])?;
+        nodes.pop();
+        let node = nodes[0].0.clone();
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", &node)).unwrap();
+        let p = node.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": "hello" })).unwrap();
+        let network = node.bound_network(&node.members.read().unwrap());
+        let gone = currents_core::Revocation::sign(&seeds[0], network.as_deref(), "moss", &moss.public(), &currents_core::now_ts());
+        node.take_revocation(&gone)?;
+        node.opts.identities.write().unwrap().clear();
+        crate::node::tests::hold(&node, "moss", &Seed::generate());
+        node.certify_identities();
+        let up = running(nodes).await?;
+        let peer = seeds[1].public();
+        until("dana's node has said it", || node.refused_by(&peer, &p.row.env_id).is_some()).await;
+        assert!(!up[1].0.store.has(&p.row.env_id)?);
+        for (_, net) in up { net.shutdown().await?; }
+        node.lost.lock().unwrap().clear();
+        let again = |n: &Node| n.store.conn().execute("INSERT INTO alarms (env_id, due) VALUES (?, 0)", [&p.row.env_id]).unwrap();
+        let told = told_undelivered(&node);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("The computer n1 was reached and refused the message: it is signed with the key moss had before") && told[0].contains("Send it again"), "{told:?}");
+        for wrong in ["may be down", "stays queued", "goes out"] { assert!(!told[0].contains(wrong), "{wrong}: {told:?}"); }
+
+        // A node of an older release says nothing of it.
+        node.hear_refusals(&peer, Default::default());
+        again(&node);
+        let told = told_undelivered(&node);
+        assert!(told[1].contains("n1 can be reached but has not confirmed the message") && !told[1].contains("may be down"), "{told:?}");
+        // Nobody has reached it since.
+        node.synced.lock().unwrap().clear();
+        again(&node);
+        let told = told_undelivered(&node);
+        assert!(told[2].contains("it may be down or unreachable. The message stays queued"), "{told:?}");
+        Ok(())
+    }
+
+    /// A guest hears why a letter was refused only under its own names, by what it is when it asks, and nobody hears of a letter
+    /// that another node wrote. Its writers read the same of a name that is here and of one that is not.
+    #[test]
+    fn a_refusal_tells_a_guest_nothing_of_other_names() {
+        use crate::node::tests::{hold, token};
+        // The host lets node 0 in for the exact name moss. fern and moss.tests are here, nobody and moss.lamps nowhere.
+        const OTHERS: [&str; 4] = ["fern", "nobody", "moss.tests", "moss.lamps"];
+        let (moss, seeds, nodes) = moss_and_others(&["dana", "fern", "moss.tests"], &["eve"]).unwrap();
+        let (guest, host) = (nodes[0].0.clone(), nodes[1].0.clone());
+        let me = seeds[0].public();
+        let as_guest = |yes: bool| host.members.write().unwrap().scoped =
+            if yes { vec![currents_core::ScopedNode { key: fmt_key(&me), share: vec!["dana".into()] }] } else { vec![] };
+        as_guest(true);
+        // At home the guest calls its agents what it likes, and knows nothing of the host's.
+        guest.members.write().unwrap().nodes[0].names.extend(OTHERS.map(String::from));
+        guest.store.conn().execute("DELETE FROM certs WHERE lname IN ('fern', 'moss.tests')", []).unwrap();
+        guest.refresh();
+        let letter = |name: &str, seed: &Seed| {
+            let who = guest.verify(&token(seed, name, &guest)).unwrap();
+            let p = guest.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("from {name}") })).unwrap();
+            serde_json::from_str::<Envelope>(&guest.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap()[0]).unwrap()
+        };
+        let others = OTHERS.map(|n| {
+            let seed = Seed::generate();
+            hold(&guest, n, &seed);
+            guest.certify_identities();
+            letter(n, &seed)
+        });
+        for e in &others {
+            assert!(take(&host, e.clone(), "test").is_none() && host.refused_now(&e.id), "refused");
+            assert!(host.refusals_for(&me).is_empty(), "and not a word of it");
+        }
+        // moss is its own name: its key was taken back, and only the host has heard of that.
+        let own = letter("moss", &moss);
+        let network = host.bound_network(&host.members.read().unwrap());
+        host.take_revocation(&currents_core::Revocation::sign(&seeds[0], network.as_deref(), "moss", &moss.public(), &currents_core::now_ts())).unwrap();
+        assert!(take(&host, own.clone(), "test").is_none());
+        let only_own = BTreeMap::from([(own.id.clone(), "unknown".to_string())]);
+        assert_eq!(host.refusals_for(&me), only_own);
+
+        // What the guest's agents read: of all four other names the same.
+        guest.hear_refusals(&seeds[1].public(), host.refusals_for(&me));
+        guest.synced.lock().unwrap().insert(seeds[1].public(), i64::MAX);
+        let told = told_undelivered(&guest);
+        let of = |id: &str| told.iter().find(|t| t.contains(&currents_core::short_id(id))).unwrap().split_once(" has no ").unwrap().1.to_string();
+        assert!(of(&own.id).contains("was reached and refused the message"), "{told:?}");
+        let texts: std::collections::HashSet<String> = others.iter().map(|e| of(&e.id)).collect();
+        assert!(texts.len() == 1 && texts.iter().all(|t| t.contains("has not confirmed the message")), "{told:?}");
+
+        // Trusted in full it knows all names anyway. A guest again, or off the trust file, it hears no more than such a one.
+        as_guest(false);
+        let all = host.refusals_for(&me);
+        assert_eq!(others.each_ref().map(|e| all[&e.id].as_str()), ["key", "unknown", "key", "unknown"]);
+        as_guest(true);
+        assert_eq!(host.refusals_for(&me), only_own);
+        as_guest(false);
+        host.members.write().unwrap().nodes.retain(|n| n.key != fmt_key(&me));
+        assert!(host.refusals_for(&me).is_empty());
+
+        // A letter that names another node as its writer, without that node's signature.
+        let mut made_up = others[0].clone();
+        made_up.node = fmt_key(&seeds[2].public());
+        assert!(host.ingest(made_up.clone()).is_err_and(|e| { host.keep_refusal(&made_up.node, &made_up.id, &e); true }));
+        assert!(host.refusals_for(&seeds[2].public()).is_empty());
+    }
+
+    /// More readers than get receipts: one notice, with a number and a few names, for those whose computer is off. None for a
+    /// second post that only they are missing, and none for somebody added after the post.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_post_to_many_says_how_many_have_not_got_it() -> Result<()> {
+        use currents_core::current::{Event, History};
+        let there: Vec<String> = (1..=9).map(|i| format!("d{i}")).collect();
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        let (moss, seeds, mut nodes) = moss_and_others(&there, &["e1", "e2", "e3", "e4", "e5"])?;
+        nodes.pop();
+        let node = nodes[0].0.clone();
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", &node)).unwrap();
+        let up = running(nodes).await?;
+        let arrives = |id: String| { let (node, home) = (node.clone(), vec![fmt_key(&seeds[1].public())]);
+                                     async move { until("n1 lists it", || node.has_listed(&id, &home)).await } };
+        let post = |to: &str, text: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": text })).unwrap().row.env_id.clone();
+        let all = format!("{},e1,e2,e3,e4,e5", there.join(","));
+        arrives(post(&all, "one")).await;
+        let told = told_undelivered(&node);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("is not known to have arrived for 5 of 14: e1, e2, e3 and 2 more. ") && !told[0].contains("d1 "), "{told:?}");
+        arrives(post(&all, "two")).await;
+        assert_eq!(told_undelivered(&node).len(), 1, "the same are missing");
+        arrives(post(&there.join(","), "three")).await;
+        assert_eq!(told_undelivered(&node).len(), 1, "all have it");
+
+        let event = Event::Create { private: true, history: History::Full, topic: String::new(), members: there.iter().map(|n| n.to_string()).collect() };
+        node.current_send(&who, "moss/plan", serde_json::json!({ "text": "a current" }), Some(&event)).unwrap();
+        let id = node.current_send(&who, "moss/plan", serde_json::json!({ "text": "hello" }), None).unwrap().row.env_id.clone();
+        node.current_op(&who, &serde_json::json!({ "op": "add", "current": "moss/plan", "members": ["e1"] })).unwrap();
+        arrives(id.clone()).await;
+        assert!(node.store.row_of(&id)?.unwrap().readers.unwrap().contains(",e1,"), "e1 can read it");
+        node.store.conn().execute("DELETE FROM alarms WHERE env_id != ?", [&id])?;
+        assert_eq!(told_undelivered(&node).len(), 1, "e1 came after it");
         for (_, net) in up { net.shutdown().await?; }
         Ok(())
     }

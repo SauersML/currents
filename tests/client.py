@@ -104,6 +104,8 @@ def local():
     # A send confirms that this node stored the message, not that the recipients' nodes have it (they may be offline).
     note = im.send_note(["t.bob"], "t.bob")
     assert note == "; stored here for t.bob, copied to their nodes as they sync" and "reaches" not in note, note
+    waits = im.send_note(["t.bob"], "t.bob", "2026-12-26T10:00:00.000Z")
+    assert waits == "; it waits here until 2026-12-26T10:00:00.000Z and only then goes to t.bob", waits
     assert im.send_note(["n%d" % i for i in range(14)], "n.").endswith("n11 and 2 more, copied to their nodes as they sync")
     assert "no other trusted agent" in im.send_note([], "t.nobody") and im.send_note(None, "t.bob") == ""
     print("ok: send confirmations say stored, not delivered")
@@ -1622,8 +1624,8 @@ exec /bin/cat '%s'
 
 def hook_in_each_shell():
     """Windows: the command of Claude Code's hooks starts the client, with an address and a folder of one's own, too, when Python and the
-    client lie in a home folder with a space and an accent in its name: in Git Bash, both PowerShells and cmd. Where the drive has no
-    short names, in all but cmd."""
+    client lie in a folder with a space and an accent in its name, be it the home folder or another one: in Git Bash, both PowerShells and
+    cmd. Where the drive has no short names, in all but cmd. Where that Python is gone, nothing of the current folder is started."""
     if os.name != "nt":
         return
     im = load()
@@ -1640,9 +1642,13 @@ def hook_in_each_shell():
             f.write("import json, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
         try:
             drive, rest = os.path.splitdrive(folder)
-            os.environ.update(HOME=folder, USERPROFILE=folder, HOMEDRIVE=drive, HOMEPATH=rest)
+            here = dict(HOME=folder, USERPROFILE=folder, HOMEDRIVE=drive, HOMEPATH=rest)
             sys.executable, im.__file__ = os.path.join(folder, "Scripts", "python.exe"), client
-            for short in (was[1], lambda path: None):
+            for short, home in ((was[1], here), (lambda path: None, here), (lambda path: None, homes)):
+                for k, v in home.items():
+                    os.environ.pop(k, None)
+                    if v is not None:
+                        os.environ[k] = v
                 for own in (False, True):
                     im.short_name = short
                     im.MAIL, im.DIR = ("http://127.0.0.1:9", keys) if own else ("http://127.0.0.1:8787", was[3])
@@ -1653,11 +1659,20 @@ def hook_in_each_shell():
                     assert im.is_notify_hook(line, "t.alice"), line
                     want = (["--url", im.MAIL, "--dir", keys.replace("\\", "/")] if own else []) + ["--as", "t.alice", "notify", "hook"]
                     lines = [(s[0], s + [line]) for s in shells]
-                    if not line.startswith("~"):
+                    if not line.startswith(("~", "cd ")):
                         lines.append(("cmd", '"%s" /d /s /c "%s"' % (os.path.join(system, "cmd.exe"), line)))
                     for shell, run in lines:
                         p = subprocess.run(run, input=b"what the hook is told", capture_output=True, timeout=60)
                         assert p.returncode == 0 and json.loads(p.stdout) == [want, "what the hook is told"], (shell, line, p)
+            repo = os.path.join(d, "repo")   # with a python.exe of its own; START would run what it is given
+            os.makedirs(repo)
+            shutil.copy2(os.path.join(os.environ["SystemRoot"], "System32", "whoami.exe"), os.path.join(repo, "python.exe"))
+            sys.executable = os.path.join(d, "gone \u00eb", "Scripts", "python.exe")
+            line = im.notify_hook_command("t.alice")
+            assert line.startswith("cd ~ ; "), line
+            for shell in shells:
+                p = subprocess.run(shell + [line], input=b"", capture_output=True, timeout=60, cwd=repo)
+                assert p.returncode != 0 and b"whoami" not in (p.stdout + p.stderr).lower(), (shell, line, p)
         finally:
             sys.executable, im.short_name, im.MAIL, im.DIR = was[:4]
             for k, v in homes.items():
@@ -2152,22 +2167,59 @@ def downloads():
     print("ok: attachments are saved under a name of ours")
 
 
-def notify_state_held():
-    """notify.json is read also when the system refuses it for a moment, as Windows does while it is replaced or looked through."""
+def files_held():
+    """Our own files are read also when the system refuses them for a moment, as Windows does while they are replaced or looked through:
+    first with an open() that refuses, then with threads that read what others replace."""
     from types import SimpleNamespace
-    im, times = load(), [3]
+    im, times = load(), [0]
     with tempfile.TemporaryDirectory() as im.DIR:
-        im.write_private(im.notify_state_path(), '{"agents": {"moss": {}}}')
+        cursor = os.path.join(im.DIR, "cursor")
+        files = [("notify.json", im.notify_state_path(), '{"agents": {"moss": {}}}', im.notify_state, lambda v: v == {"agents": {"moss": {}}}),
+                 ("sessions.json", im.book_path(), '{"main": "moss"}', im.read_book, lambda v: v["main"] == "moss"),
+                 ("nodes.json", im.known_nodes_path(), '{"http://127.0.0.1:1": "x"}', im.known_nodes, lambda v: v == {"http://127.0.0.1:1": "x"}),
+                 ("a cursor", cursor, "7", lambda: im.read_cursor(cursor), lambda v: v == 7)]
+        for _, path, text, *_ in files:
+            im.write_private(path, text)
 
         def refuses(*a, **k):
             times[0] -= 1
             if times[0] >= 0:
                 raise PermissionError(13, "Permission denied", a[0])
             return open(*a, **k)
-        im.open, im.os = refuses, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)})
+        im.open, im.os, wrong = refuses, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)}), []
         im.os.name = "nt"
-        assert im.notify_state() == {"agents": {"moss": {}}} and times == [-1], times
-    print("ok: notify.json is waited for when it is refused for a moment")
+        for name, _, _, read, right in files:
+            times[0] = 3
+            try:
+                ok = right(read()) and times == [-1]
+            except OSError as e:
+                ok = e
+            if ok is not True:
+                wrong.append("%s: %r" % (name, ok))
+        assert not wrong, wrong
+        im.os, im.open = os, open
+        for name, path, text, read, right in files:
+            until, got, reads = time.time() + 1.5, [], [0]
+
+            def look():
+                while time.time() < until and not got:
+                    try:
+                        if not right(read()):
+                            got.append("something else")
+                        reads[0] += 1
+                    except Exception as e:  # noqa: BLE001 - any error is what this looks for
+                        got.append(repr(e))
+            threads = [threading.Thread(target=look) for _ in range(3)]
+            for t in threads:
+                t.start()
+            while time.time() < until and not got:
+                im.write_private(path, text)
+            for t in threads:
+                t.join()
+            if got or not reads[0]:
+                wrong.append("%s, after %d reads: %s" % (name, reads[0], got[:1]))
+        assert not wrong, wrong
+    print("ok: our own files are waited for when they are refused for a moment")
 
 
 def networks():
@@ -4659,7 +4711,7 @@ if __name__ == "__main__":
     old_name()
     old_words()
     downloads()
-    notify_state_held()
+    files_held()
     networks()
     guard()
     cursor_lock_windows()

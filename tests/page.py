@@ -974,9 +974,30 @@ def finds_letters(d):
     check("an empty field shows the threads alone", d.js("!document.querySelector('#list .hit') && !listEl.innerText.toLowerCase().includes('in letters')"))
 
 
+def where_from(d):
+    """Beside a name stands how its writer came here, by the node's word, and nothing for a computer that is trusted."""
+    d.letter("heron", d.new("words"), "a letter to begin with")
+    d.open()
+    d.thread(d.new("words"), "a letter to begin with")
+    check("nothing stands beside a name of this computer", d.js("V.msgs.querySelectorAll('.came').length") == 0)
+    got = d.js("(() => { const one = S.msgs[0]; [['here'], ['trusted', 'heron'], ['invited'], ['contact'], ['outside'], ['constructor'], ['outside', 'biscuit'], ['outside', 'bun'], ['outside', 7], []].forEach(([w, through], i) => { const m = Object.assign({}, one, { env: 'w' + i, id: 'w' + i, "
+               "text: 'way ' + i, from_where: w, through, reply_to: null, quote: null, order_ts: null, ts: new Date(Date.parse(one.ts) + 1000 * (i + 1)).toISOString() }); S.byEnv.set(m.env, m); }); "
+               "S.msgs = displayOrder([...S.byEnv.values()]); sync(); return [...V.msgs.querySelectorAll('.msg')].slice(-10).map(n => [(n.querySelector('.who') || {}).textContent || '', "
+               "(n.querySelector('.came') || {}).textContent || '', (n.getAttribute('aria-label').match(/^heron, (invited|contact|not a contact of yours|in this current through \\w+), /) || ['', ''])[1]]); })()")
+    says = ["", "", "invited", "contact", "not a contact of yours", "", "in this current through biscuit", "in this current through bun", "not a contact of yours", ""]
+    check("invited, contact, through whom, or that it is no contact is said, to the ear, too; of any other word nothing", [x[1:] for x in got] == [[w, w] for w in says], got)
+    check("who came another way has a head of their own under the same name", [bool(x[0]) for x in got] == [False, False] + [True] * 8, got)
+    got = d.js("(() => { const c = document.querySelector('.came'), t = c.parentNode.querySelector('.at:not(.came)'), f = e => { const s = getComputedStyle(e); return s.color + s.fontSize + s.backgroundColor; }; return f(c) === f(t); })()")
+    check("the word looks as the time beside it", got, got)
+    d.size(320, 640, True)
+    got = d.js("[...V.msgs.querySelectorAll('.msg')].filter(n => n.querySelector('.came')).map(n => { const t = n.querySelector('.at:not(.came)').getBoundingClientRect(), x = n.querySelector('.text').getBoundingClientRect(); return Math.round(x.top - t.bottom); })")
+    check("on a narrow screen no blank line comes between a name and its letter", len(got) == 6 and max(got) < 12, got)
+    d.size()
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard,
-              not_held_up, in_a_long_thread, rows_keep_still, from_letter_to_letter, finds_letters]
+              not_held_up, in_a_long_thread, rows_keep_still, from_letter_to_letter, finds_letters, where_from]
 
 
 def no_mail_yet(chrome, cl, at):

@@ -114,7 +114,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .goto > span:empty { display: none; } .goto > span { bottom: 52px; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; }
 .day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .who { font-weight: 600; margin-right: 9px; overflow-wrap: anywhere; }
-.at { color: var(--faint); font: 12px var(--sans); }
+.at { color: var(--faint); font: 12px var(--sans); } .came { margin-right: 9px; overflow-wrap: anywhere; }
 .text { overflow-wrap: anywhere; font-size: 17.5px; line-height: 1.58; overflow-y: clip; }  /* piled-up accents stay in their letter */
 .text p { margin: 0 0 7px; white-space: pre-wrap; unicode-bidi: plaintext; }
 .text h3, .text h4 { margin: 12px 0 4px; font-size: 19.5px; font-weight: 600; }
@@ -263,6 +263,8 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .head, .msg, .compose, .newform, .asof { padding-left: 16px; padding-right: 16px; }
   .msg.reply { padding-left: 40px; }
   .head .stack { display: none; }
+  .msg > div:has(> .who) { position: relative; }  /* a Reply that nobody sees yet takes no line of its own */
+  .msg > div > .rep { position: absolute; top: 0; right: 0; margin: 0; padding: 2px 6px; background: var(--sheet); border-radius: 4px; }
   .side-top { gap: 6px; }
   .find { padding-left: 9px; padding-right: 6px; }
   .find:placeholder-shown::-webkit-search-cancel-button { display: none; }  /* Safari keeps its place free, and cuts the words off for it */
@@ -698,6 +700,10 @@ const norm = s => String(s || '').trim().toLowerCase();
 const lookup = (o, k) => (o && typeof o === 'object' && typeof o[k] === 'string' && o[k].trim()) ? o[k].trim() : null;
 const listed = (k, a) => Array.isArray(S.names[k]) && S.names[k].some(x => norm(x) === norm(a));
 const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || a;
+// How somebody came here, by the node's word, not the letter's: nothing for this computer and those it trusts.
+// No warning: whom somebody else brought into a current is no contact either, and then the node may say who it was.
+const CAME = new Map([['invited', 'invited'], ['contact', 'contact'], ['outside', 'not a contact of yours']]);
+const came = m => m.from_where === 'outside' && m.through && typeof m.through === 'string' ? 'in this current through ' + oneLine(dn(m.through)) : CAME.get(m.from_where) || '';
 const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
 // A current that the viewer's own agent made stands without the agent's name, unless another thread would read the same.
 const reads = s => oneLine(shown(s)).toLowerCase();
@@ -825,7 +831,7 @@ function lookIn() {
         const id = [h.current, h.thread].find(t => t && S.currents.some(r => r.id === t)); if (!id) continue;
         const b = el('button', 'conv hit'), top = el('div', 'top'), s = el('div', 's'); b.type = 'button';
         top.append(el('span', 'n', currentName(S.currents.find(r => r.id === id))), el('span', 'w', shortWhen(h.ts)));
-        s.append(el('b', null, dn(h.from) + ': '), el('bdi', null, oneLine(h.line))); b.append(avatar(h.from), top, s);
+        s.append(el('b', null, dn(h.from)), (came(h) ? ' (' + came(h) + ')' : '') + ': ', el('bdi', null, oneLine(h.line))); b.append(avatar(h.from), top, s);
         b.onclick = async () => { if (id !== S.cur || !S.loaded) await openCurrent(id, true); if (S.cur === id && S.loaded) jumpTo(h.id, h.seq); };
         rows.push(b);
       }
@@ -1127,14 +1133,16 @@ function msgNode(m, newDay, first) {
   if (newDay) row.append(el('div', 'day', d ? dayLabel(d) : ''));
   if (m.env === S.firstNew) row.append(el('div', 'day since', 'New from here'));
   if (m.kind === 'event') { row.classList.add('event'); row.append(shown(dn(m.from) + ' ' + (m.text || ''))); return inParts(row); }
-  row.setAttribute('role', 'article'); row.setAttribute('aria-label', shown(dn(m.from) + (d ? ', ' + fFull.format(d) : ''))); row.tabIndex = -1;
+  row.setAttribute('role', 'article'); row.setAttribute('aria-label', shown(dn(m.from) + (came(m) ? ', ' + came(m) : '') + (d ? ', ' + fFull.format(d) : ''))); row.tabIndex = -1;
   if (m.reply_to) row.classList.add('reply');
   if (first) row.append(avatar(m.from));
   const top = first ? el('div') : row;
   if (first) {
     const t = el('span', 'at', d ? fTime.format(d) : '');
     if (d) t.title = fFull.format(d);
-    top.append(el('span', 'who', dn(m.from)), t);
+    top.append(el('span', 'who', dn(m.from)));
+    if (came(m)) top.append(el('span', 'at came', came(m)));
+    top.append(t);
     row.append(top);
   } else if (d) row.title = fFull.format(d);
   if (canPost()) {
@@ -1452,7 +1460,7 @@ function sync() {
   for (const m of S.msgs) {
     const d = when(m.ts), pd = prev && when(prev.ts);
     const newDay = !prev || dayKey(d) !== dayKey(pd);
-    const first = m.kind !== 'event' && (newDay || !prev || prev.kind === 'event' || prev.from !== m.from || !!m.reply_to
+    const first = m.kind !== 'event' && (newDay || !prev || prev.kind === 'event' || prev.from !== m.from || came(prev) !== came(m) || !!m.reply_to
       || !!prev.reply_to || (d && pd && d - pd > 5 * 60000));
     const sig = (newDay ? 'd' + (d ? dayLabel(d) : '') : '') + (first ? 'f' : '') + (m.env === S.firstNew ? 'n' : '') + (m.reactions ? JSON.stringify(m.reactions) : '');
     let n = S.nodes.get(m.env);

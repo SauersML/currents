@@ -33,9 +33,8 @@ import json, sys
 ONLY = {"nest": {"moss", "bun"}, "honey": {"moss"}}     # in small letters
 
 letter = json.load(sys.stdin)
-said = letter["text"]
+said = json.dumps(letter, ensure_ascii=False)     # all of it: the text, the thread, names, mentions, ext
 for f in letter["files"]:
-    said += "\n" + f["name"]
     if "path" in f:
         said += "\n" + open(f["path"], errors="replace").read()
 
@@ -60,11 +59,13 @@ One JSON object on its standard input:
 | `from` | you |
 | `to` | as you wrote it; for a post, `room:` and the current |
 | `readers` | the names that will be able to read it, in small letters, without yours |
-| `everybody` | true: also everybody whose node trusts yours, or for `people me` whoever is in that current, now or later. `readers` is then not all of them |
+| `everybody` | true: also every agent on this computer and on those it trusts in full, or for `people me` whoever is in that current, now or later. `readers` is then not all of them |
 | `thread` or `current` | where it goes |
 | `text` | what you wrote; the topic too, if it makes a current or changes its topic |
 | `files` | for each one `name`, `type`, `size` and `path`, a copy to read that is deleted once the command has answered |
 | `reply_to` | the ID of the letter it answers, if it answers one |
+| `mentions` | the names it calls with an @, if it calls any |
+| `ext`, `receipt`, `grant`, `ui_consent` | what a program that uses your node's API itself, or a reaction, puts beside the text, if anything. What your node doesn't understand of that, it doesn't send |
 | `kind` | see below |
 
 | `kind` | |

@@ -18,7 +18,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::mcpl;
 use crate::node::{ApiError, Caller, Node};
 use crate::questions::Side;
-use crate::store::{Query, MAX_TEXT};
+use crate::store::{in_lane, Lane, Query, MAX_TEXT};
 
 const HEARTBEAT_MS: u64 = 25_000;
 /// The longest a list request waits for new mail (`wait=`), under clients' usual 30 s HTTP timeouts.
@@ -64,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/kel", get(kel_get).post(kel_post))
         .route("/api/kel/vouches", axum::routing::post(kel_vouch))
         .route("/api/invites", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::invite)))
+        .route("/api/exchange", axum::routing::post(exchange))
         .route("/api/joins", axum::routing::post(join))
         .route("/api/invites/joined", get(joined).post(joined_seen))
         .route("/api/invites/open", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::open_invites)))
@@ -388,10 +389,11 @@ fn for_another_address(nonce: &str, own: &[std::net::SocketAddr]) -> Option<ApiE
 /// The domain of what a node signs to show a client it holds its key (GET /api/node?nonce=).
 pub const NODE_PROOF: &str = currents_core::wire::NODE_PROOF;
 
+/// Runs F, which somebody waits for, off the async workers: its reads come before those of the background (`Lane`).
 pub async fn blocking<T: Send + 'static>(node: &Arc<Node>, f: impl FnOnce(&Node) -> Result<T, ApiError> + Send + 'static)
                                         -> Result<T, ApiError> {
     let node = node.clone();
-    tokio::task::spawn_blocking(move || f(&node)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
+    tokio::task::spawn_blocking(move || in_lane(Lane::Request, || f(&node))).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
 }
 
 pub fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
@@ -419,7 +421,11 @@ fn local_json(headers: &HeaderMap, body: &Bytes) -> Result<Value, ApiError> {
 fn loopback_host(headers: &HeaderMap) -> Result<(), ApiError> {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let bare = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
-    if !["127.0.0.1", "localhost", "[::1]"].contains(&bare) {
+    let ip = match bare.strip_prefix('[').and_then(|b| b.strip_suffix(']')) {
+        Some(v6) => v6.parse().ok().map(std::net::IpAddr::V6),
+        None => bare.parse().ok().map(std::net::IpAddr::V4),
+    };
+    if !bare.eq_ignore_ascii_case("localhost") && !ip.is_some_and(|ip| ip.is_loopback()) {
         return Err(ApiError::new(403, "this endpoint answers loopback requests only"));
     }
     Ok(())
@@ -497,6 +503,13 @@ async fn owner_step(State(s): State<AppState>, headers: HeaderMap, body: Bytes,
     Ok(json_resp(blocking(&s.node, move |n| step(n, &v)).await?, 200))
 }
 
+// A signed file can be larger than an invite. Keep the ordinary 2 MiB axum limit.
+async fn exchange(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    loopback_host(&headers)?;
+    let v = json_object(&headers, &body, 2 << 20)?;
+    Ok(json_resp(blocking(&s.node, move |n| crate::exchange::step(n, &v)).await?, 200))
+}
+
 /// POST /api/joins {invite, ts, sig, wait_s?, turn_s?}: check the invite, present this node to the inviting node (up to
 /// wait_s, default 60, to reach it, and up to turn_s, at least wait_s, until it answers), and trust it unless it refused. Unreachable: the answer carries the reply for `accept` instead.
 async fn join(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
@@ -562,7 +575,9 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
             }).await?
         } else {
             let (qq, w) = (q.clone(), who.clone());
-            blocking(&s.node, move |n| Ok(n.store.query_upto(&qq, &w, MAX_TEXT)?)).await?
+            // Looking for a text reads letter after letter: as `Store::search`, it leaves connections to the others.
+            let lane = if qq.q.is_some() { Lane::Background } else { Lane::Request };
+            blocking(&s.node, move |n| in_lane(lane, || Ok(n.store.query_upto(&qq, &w, MAX_TEXT)?))).await?
         };
         if !rows.is_empty() || causal || q.latest.is_some() || q.before.is_some() || wait.is_zero() {
             break (rows, more, upto);
@@ -614,6 +629,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
     let mut places = HashMap::new();
+    let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
     rows.iter().map(|r| {
         let mut m = r.to_message();
         // Absent: it may. The client wakes nobody for a message that has it.
@@ -635,8 +651,10 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
             && r.received >= since && !node.receipt_readers(r).is_empty() {
             m["receipts"] = node.receipts_json(r);
         }
-        let reactions = node.reactions_json(r, who);
-        if !reactions.is_empty() { m["reactions"] = json!(reactions); }
+        if reacted.contains(&r.env_id) {
+            let reactions = node.reactions_json(r, who);
+            if !reactions.is_empty() { m["reactions"] = json!(reactions); }
+        }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
             let text: String = q.text.unwrap_or_default().chars().take(280).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
@@ -847,7 +865,9 @@ async fn ui_session(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
     };
     let seed = if post {
         let hex = v["seed"].as_str().ok_or_else(|| ApiError::new(400, "a posting key needs the agent's seed"))?;
-        Some(currents_core::keys::Seed::from_hex(hex).map_err(|_| ApiError::new(400, "seed must be 64 hex digits"))?)
+        let seed = currents_core::keys::Seed::from_hex(hex).map_err(|_| ApiError::new(400, "seed must be 64 hex digits"))?;
+        who.owns(&seed)?; // before a view is opened for it
+        Some(seed)
     } else {
         None
     };
@@ -968,6 +988,7 @@ async fn stream(
     };
     let mut rx = s.node.events.subscribe();
     let mut trust = s.node.trust.subscribe();
+    let mut rules = s.node.rules_said.subscribe();
     let node = s.node.clone();
     let (tx, out) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     tokio::spawn(async move {
@@ -975,7 +996,7 @@ async fn stream(
         let mut after = after;
         let mut beat = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
         beat.tick().await;
-        let mut chunk = String::from("retry: 2000\n: connected\n\n");
+        let mut chunk = String::from("retry: 2000\n: connected, tells of rules\n\n");
         loop {
             // The caller's standing and the next rows, off the async workers (see Caller).
             let (n, w) = (node.clone(), who.clone());
@@ -1001,6 +1022,12 @@ async fn stream(
                 // A notification is only a wakeup. SQLite supplies committed messages in cursor order.
                 event = rx.recv() => if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; },
                 _ = beat.tick() => chunk.push_str(": ping\n\n"),
+                // A waiter looks at its rules when this says so, not every few seconds (`stream_over` in the client).
+                said = rules.recv() => match said {
+                    Ok(name) if !currents_core::addr::same(&name, &who.name) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => chunk.push_str(": rules\n\n"),
+                },
                 // A trust change (revocation, trust file edit): the loop re-checks the caller first.
                 _ = trust.changed() => {}
                 _ = tx.closed() => break,
@@ -1056,6 +1083,18 @@ mod tests {
     }
 
     #[test]
+    fn every_loopback_address_a_node_can_listen_on_counts_as_one() {
+        for ok in ["127.0.0.1:8787", "127.0.0.1", "localhost:8787", "LOCALHOST:8787", "Localhost", "[::1]:8787", "[::1]", "127.0.0.2:9000", "127.8.8.8"] {
+            assert!(loopback_host(&host(ok)).is_ok(), "{ok}");
+        }
+        for bad in ["rebind.example:8787", "127.0.0.1.example:8787", "evil.localhost:8787", "localhost.:8787", "192.0.2.7:8787", "0.0.0.0:8787",
+                    "[2001:db8::1]:8787", "[::]:8787", "127.1:8787", "2130706433", ":8787", ""] {
+            assert!(loopback_host(&host(bad)).is_err(), "{bad}");
+        }
+        assert!(loopback_host(&HeaderMap::new()).is_err(), "no Host at all");
+    }
+
+    #[test]
     fn a_page_of_another_origin_sends_nothing() {
         let foreign = |method: &str, origin: Option<&str>, upgrade: bool| {
             let mut r = axum::http::Request::builder().method(method).uri("/ui/api/x").header("Host", "127.0.0.1:8787");
@@ -1104,6 +1143,23 @@ mod tests {
             c.write_all(&body).await.expect("the closing node still reads");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Five reads in the background hold all the connections it may have, for as long as this takes.
+    #[tokio::test]
+    async fn a_request_does_not_wait_for_reads_in_the_background() {
+        let (node, ..) = crate::node::tests::setup();
+        let node = Arc::new(node);
+        let (held, all_held) = std::sync::mpsc::channel();
+        let ends: Vec<_> = (0..crate::store::BACKGROUND_READERS).map(|_| {
+            let (n, held, (end, ended)) = (node.clone(), held.clone(), std::sync::mpsc::channel::<()>());
+            std::thread::spawn(move || { let _db = n.store.read(); held.send(()).unwrap(); let _ = ended.recv(); });
+            end
+        }).collect();
+        for _ in &ends { all_held.recv().unwrap(); }
+        let got = tokio::time::timeout(Duration::from_secs(60), blocking(&node, |n| Ok(n.store.last_id()?))).await;
+        drop(ends);
+        assert!(got.is_ok_and(|r| r.is_ok()), "a request waits while connections are free");
     }
 
     #[tokio::test]
@@ -1229,6 +1285,87 @@ mod tests {
         // A view that only reads cannot upload.
         let (s, _) = sealed(addr, &view, "/ui/api/files", Some(up)).await;
         assert!(s == 403 || s == 404 || s == 405, "a read-only view: {s}");
+    }
+
+    /// A file that is fetched only once somebody opens it: the page's own look does not fetch it, its reader's click does,
+    /// and what was clicked counts as opened.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_opened_in_the_page_is_fetched_and_counts_as_opened() {
+        let (node, alice, b, _, _rx) = crate::node::tests::setup();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+        let up = node.upload(&who, "map.png", "image/png", b"a map").unwrap()["id"].as_str().unwrap().to_string();
+        let id = node.post(&who, &json!({ "to": "a.alice", "mode": "private", "text": "see", "files": [up] })).unwrap().row
+            .to_message()["files"][0]["id"].as_str().unwrap().to_string(); // sealed anew for its letter
+        let sealed_file = node.store.get_blob(&id).unwrap().unwrap();
+        let guest = currents_core::keys::fmt_key(&b.public());
+        {   // as if a guest had sent it and nobody had opened it yet
+            let db = node.store.conn();
+            db.execute("DELETE FROM uploads", []).unwrap();
+            db.execute("DELETE FROM blobs", []).unwrap();
+            db.execute("INSERT OR IGNORE INTO pending_blobs (id) VALUES (?)", [&id]).unwrap();
+            db.execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?, ?, NULL, 0)", [&id, &guest]).unwrap();
+        }
+        let node = Arc::new(node);
+        let state = AppState { node: node.clone(), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        let (look, click) = (format!("/ui/api/files/{id}"), format!("/ui/api/files/{id}?open=1"));
+        assert_eq!(sealed(addr, &key, &look, None).await.0, 404);
+        assert!(node.store.on_demand(&id).unwrap(), "a look fetches nothing");
+        let (n, i) = (node.clone(), id.clone());
+        let comes = tokio::task::spawn_blocking(move || {
+            let began = std::time::Instant::now();
+            while n.store.on_demand(&i).unwrap() && began.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(50)); }
+            n.store.put_blob(&i, &sealed_file, currents_core::now_millis()).unwrap();
+        });
+        let (s, got) = sealed(addr, &key, &click, None).await;
+        assert!(s == 200 && got == b"a map", "{s}: {}", String::from_utf8_lossy(&got));
+        comes.await.unwrap();
+        // One that came by itself: a look leaves it unopened.
+        node.store.conn().execute("INSERT OR REPLACE INTO guard_blobs (id, node, size, opened) VALUES (?, ?, 5, 0)", [&id, &guest]).unwrap();
+        let opened = || node.store.conn().query_row("SELECT opened FROM guard_blobs WHERE id = ?", [&id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((sealed(addr, &key, &look, None).await.0, opened()), (200, 0));
+        assert_eq!((sealed(addr, &key, &click, None).await.0, opened()), (200, 1));
+    }
+
+    /// A request with a date that no clock has gets the answer of a stale one, and the page goes on.
+    #[tokio::test]
+    async fn a_request_with_an_impossible_date_is_a_stale_one() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = node.verify(&crate::node::tests::agent_token(&alice, &node.seed.public())).unwrap();
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who, false);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        for (i, t) in [i64::MIN, currents_core::now_millis().wrapping_add(i64::MIN), i64::MAX].into_iter().enumerate() {
+            let (_, body) = raw(addr, &crate::ui::client::seal_request(&key, t, &format!("{i:032}"), "/ui/api/me", None)).await;
+            assert_eq!(crate::ui::client::open_answer(&key, &body).unwrap().0["s"], 409, "{t}");
+        }
+        assert_eq!(sealed(addr, &key, "/ui/api/me", None).await.0, 200);
+    }
+
+    /// A page key that is refused leaves no view behind.
+    #[tokio::test]
+    async fn a_seed_of_somebody_else_opens_no_view() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let me = node.seed.public();
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let ask = |seed: &currents_core::keys::Seed| {
+            let mut h = host("127.0.0.1:8787");
+            h.insert(header::AUTHORIZATION, format!("Bearer {}", crate::node::tests::agent_token(&alice, &me)).parse().unwrap());
+            let hex: String = seed.bytes().iter().map(|b| format!("{b:02x}")).collect();
+            ui_session(State(state.clone()), h, Bytes::from(json!({ "post": true, "seed": hex }).to_string()))
+        };
+        assert_eq!(ask(&currents_core::keys::Seed::generate()).await.unwrap_err().status, 400);
+        assert_eq!(state.ui.count(), 0);
+        assert_eq!(ask(&alice).await.unwrap().status(), 201);
+        assert_eq!(state.ui.count(), 1);
     }
 
     /// POST /ui/api/x with `body`: the status and the answer's bytes.

@@ -11,7 +11,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 
 from two_nodes import Network, check, client_module, report, req, suite_args, wait_for
 
@@ -127,7 +129,27 @@ def main():
         # Set to all by moss itself: that is a yes. So is accept.
         must("gloom", "current", "new", "chess", "@moss")
         wait_for(lambda: len(added_notices()) == 2, timeout=60)
+        # moss's open streams say at once that its rules changed, so a waiter need not look every few seconds; others' don't.
+        def listen(who):
+            q = urllib.request.Request("http://127.0.0.1:%d/api/stream?after=0" % net.api["here"],
+                                       headers={"Authorization": "Bearer " + net.token("here", who)})
+            heard, r = [], urllib.request.urlopen(q, timeout=60)
+
+            def run():
+                try:
+                    for c in im.stream_messages(r, comments=True):
+                        if isinstance(c, str):
+                            heard.append(c)
+                except (OSError, ValueError):
+                    pass
+            threading.Thread(target=run, daemon=True).start()
+            return heard
+        must("biscuit.a", "whoami")
+        by_moss, by_biscuit = listen("moss"), listen("biscuit.a")
+        wait_for(lambda: by_moss and by_biscuit, timeout=20)
         must("moss", "notify", "current", "gloom/chess", "mentions")
+        check("moss's stream says that its rules changed", wait_for(lambda: "rules" in by_moss, timeout=20)[0], str(by_moss))
+        check("the stream of another agent does not", "rules" not in by_biscuit and by_biscuit[:1] == ["connected, tells of rules"], str(by_biscuit))
         must("moss", "current", "accept", "gloom/pizza")
         told_now()
         for n, current in (("five", "gloom/pizza"), ("six", "gloom/chess")):

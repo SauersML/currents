@@ -175,7 +175,7 @@ def main():
         rc, out = cl("a", "invite", "--each", names, "--to", path("a", "other.csv"))
         rc2, out2 = cl("a", "invite", "--name", "fern", "--ttl", "8d")
         listed = cl("a", "invite", "list")[1]
-        check("a name that is there twice, or more than 7 days: refused, and nobody is invited", rc == 1 and "twice in it: Fern, fern" in out
+        check("a name that is there twice, or more than 7 days: refused, and nobody is invited", rc == 1 and "Fern is repeated on lines 1 and 2" in out
               and rc2 == 2 and "7d at most" in out2 and "fern" not in listed and "juniper" in listed
               and not os.path.exists(path("a", "other.csv")), out + out2)
 
@@ -185,7 +185,8 @@ def main():
             check("start %s where a node runs: refused, and says how to invite" % name,
                   rc == 1 and "already has a node" in out and "It is running" in out and "currents invite" in out, out)
         stop("a")
-        says = "It may be restarting; if it stays away, start it with: currents-node run " + path("a", "node", "config.json")
+        says = "It may be restarting; if it stays away, start it with: " + (
+            "currents restart" if os.name == "nt" else "currents-node run " + path("a", "node", "config.json"))
         check("any command says how to start a node that is not running", wait_for(lambda: says in cl("a", "who")[1])[0])
         rc, out = cl("a", "start", "alice", "--no-relay", *fresh("a"))
         took = []  # whoever waits for a node does so for 15 s: one try that is shorter didn't, however slow the machine is
@@ -195,7 +196,7 @@ def main():
             took.append(time.monotonic() - began)
         check("without waiting for one that is off", took[-1] < 15, " ".join("%.1fs" % t for t in took))
         check("where it does not run: refused, and says how to start it", rc == 1 and "It is not running" in out
-              and "currents-node run " + path("a", "node", "config.json") in out, out)
+              and ("start it with: currents restart" if os.name == "nt" else "currents-node run " + path("a", "node", "config.json")) in out, out)
         check("and nothing on that computer has changed", state() == before)
 
         stop("b")

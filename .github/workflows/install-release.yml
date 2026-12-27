@@ -97,3 +97,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $invite = @(currents invite --name bob)
           if ($LASTEXITCODE -ne 0 -or -not $invite[0].StartsWith("im1")) { throw "no invite" }
+      # Last, as it takes everything out again. Not where the first steps have left a second node running.
+      - name: Uninstall, as its page says
+        if: (matrix.os == 'ubuntu-22.04-arm' || matrix.os == 'macos-15') && !github.event.release.prerelease
+        run: |
+          [ "$RUNNER_OS" = macOS ] || export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          bash join.sh --start moss --ref "$TAG"
+          python3 tests/uninstall_steps.py

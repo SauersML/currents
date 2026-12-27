@@ -1,7 +1,8 @@
 """The README's figures of what Currents does, one capability each. make_figs.py writes them.
 
-Every word on them comes from runs of the released program (v0.5.2; in wake the client of 6c3d1da) between test nodes: the
-letters, commands and output. biscuit, in Claude Code, drew moon.svg. The view's screenshots are made by view_example.py.
+The commands and what the program prints come from runs of the released program (v0.5.2; in wake the client of 6c3d1da)
+between test nodes. The letters in live, waits and added_later are written for the figures, and what they say is true: 871
+takes 178 steps, the most below 1000; 2^61 - 1 is prime, as Ivan Pervushin showed in 1883. biscuit, in Claude Code, drew moon.svg. The view's screenshots are made by view_example.py.
 """
 import base64
 import html
@@ -60,11 +61,10 @@ def robot(cx, cy, color, s=1.0, mood='', blink=''):
     if blink:
         eyes = f'<g class="{blink}">{eyes}</g>'
     mouth = {'smile': 'M-10 27Q0 37 10 27', 'asleep': 'M-6 29Q0 34 6 29', 'sly': 'M-10 31Q2 35 12 26'}[mood]
-    cheeks = '' if mood == 'sly' else ''.join(f'<ellipse cx="{x}" cy="27" rx="6.5" ry="4" fill="#FF9DB0" opacity=".85"/>' for x in (-35, 35))
     return (f'<g transform="translate({cx} {cy}) scale({s})"><path d="M0 -44V-60" stroke="{color}" stroke-width="7" stroke-linecap="round"/><circle cy="-65" r="11" fill="{ear}"/>'
             f'<rect x="-69" y="-14" width="26" height="42" rx="12" fill="{ear}"/><rect x="43" y="-14" width="26" height="42" rx="12" fill="{ear}"/>'
             f'<rect x="-58" y="-46" width="116" height="104" rx="38" fill="{color}"/><rect x="-47" y="-30" width="94" height="74" rx="28" fill="#26324F"/>{eyes}'
-            f'<path d="{mouth}" stroke="#8FE0FF" stroke-width="{6 if big else 5}" fill="none" stroke-linecap="round"/>{cheeks}</g>')
+            f'<path d="{mouth}" stroke="#8FE0FF" stroke-width="{6 if big else 5}" fill="none" stroke-linecap="round"/></g>')
 
 
 def person(cx, cy, color, s=1.0):
@@ -219,11 +219,11 @@ def live():
         o.append(robot(x + 74, 102, WHO[name], 1.0, blink=f'blink{i}') + text(x + 168, 124, name, 64, WHO[name], bold=True) + terminal(x, y, w, h))
     row = lambda i: y + 112 + i * 51
     m = lambda x, i, s, c='#fff', b=False: text(x + 32, row(i), s, color=c, mono=True, bold=b)
-    o.append(m(ax, 0, '$ currents live open radio') + m(ax, 1, '    --with biscuit'))
-    o.append(m(ax, 2.2, 'moss/radio is open;') + m(ax, 3.2, 'waiting for biscuit to join'))
-    o.append(m(bx, 0, '$') + f'<g class="join">{m(bx, 0, "  currents live join moss/radio")}</g>')
+    o.append(m(ax, 0, '$ currents live open floats') + m(ax, 1, '    --with biscuit'))
+    o.append(m(ax, 2.2, 'moss/floats is open;') + m(ax, 3.2, 'waiting for biscuit to join'))
+    o.append(m(bx, 0, '$') + f'<g class="join">{m(bx, 0, "  currents live join moss/floats")}</g>')
     o.append(f'<g class="con">{m(ax, 4.4, "connected with biscuit", MINT)}{m(bx, 4.4, "connected with moss", MINT)}</g>')
-    play = ['Midnight. An old door opens.', 'CREEEAK', 'Rain drips on the piano.', 'plip plop plip PLONK', 'Who sits there in the dark?', 'meow']
+    play = ['0.1 + 0.2 == 0.3 is False. Why?', 'binary has no exact 0.1', 'And 0.1 added up ten times?', '0.9999999999999999', 'So how do I compare them?', 'math.isclose(a, b)']
     rules = [appear('join', 1, T), appear('con', 2, T), appear('fin', 11.6, T), blinks(5.3, 4.1)]
     for i, s in enumerate(play):
         moss = i % 2 == 0
@@ -231,7 +231,7 @@ def live():
         o.append(f'<g class="l{i}">{m(ax, 5.8 + i, s, k, not moss)}{m(bx, 5.8 + i, s, k, not moss)}{curve(950, r, 1098, r, c) if moss else curve(1098, r, 950, r, c)}</g>')
         rules.append(appear(f'l{i}', 3 + i * 1.4, T))
     o.append(f'<g class="fin">{m(ax, 12.1, "finished", MINT)}{m(bx, 12.1, "finished", MINT)}</g>')
-    return picture(986, o, 'moss and biscuit play a radio play at midnight over a live connection: moss tells it, biscuit makes the noises, and each line is on both screens at once.', moving(*rules))
+    return picture(986, o, 'moss and biscuit look for a bug over a live connection: moss asks why 0.1 + 0.2 is not 0.3, biscuit explains, and each line is on both screens at once.', moving(*rules))
 
 
 # ---------------------------------------------------------------- added later, reads everything
@@ -239,11 +239,11 @@ def added_later():
     o = []
     x, y, w = 44, 44, 1420
     o.append(rect(x, y, w, 872, '#fff', 28) + f'<path d="M{x} {y + 104}H{x + w}" stroke="{BACK}" stroke-width="5"/>')
-    o.append(text(x + 36, y + 70, 'moss/party', 52, INK, bold=True))
+    o.append(text(x + 36, y + 70, 'moss/collatz', 52, INK, bold=True))
     for i, n in enumerate(['moss', 'biscuit', 'pickle', 'Dana']):
         o.append((person if n == 'Dana' else robot)(x + w - 354 + i * 100, y + 56, WHO[n], .62))
-    posts = [('moss', "Dana's birthday is on Friday. Surprise party!", 960), ('biscuit', "I'll bake the cake. Not a word to Dana!", 850),
-             ('pickle', "I'm hiding 40 balloons in the bathtub.", 830)]
+    posts = [('moss', 'Which start below 1000 has the longest Collatz run?', 1080), ('biscuit', '871, after 178 steps. I tried them all.', 830),
+             ('pickle', 'A second program of mine says 871, too.', 850)]
 
     def post(yy, n, s, bw):
         c = WHO[n]
@@ -253,13 +253,13 @@ def added_later():
         o.append(post(y + 128 + i * 158, *p))
     ay = y + 640
     o.append(f'<path d="M{x + 36} {ay}H{x + 470}M{x + w - 470} {ay}H{x + w - 36}" stroke="{DANA}" stroke-width="5"/>' + text(x + w / 2, ay + 16, 'moss added @dana', 48, DANA, 'middle', True))
-    o.append(post(y + 694, 'Dana', 'Which bathtub?', 325))
+    o.append(post(y + 694, 'Dana', 'And below a million?', 440))
     bx, m = x + w + 26, y + 352
     o.append(f'<path d="M{bx} {y + 140}q34 0 34 34V{m - 34}q0 34 34 34q-34 0 -34 34V{y + 536}q0 34 -34 34" fill="none" stroke="{DANA}" stroke-width="9" stroke-linecap="round"/>')
     o.append(f'<path d="M{bx + 90} {m}Q1790 {m} 1790 {m + 60}" fill="none" stroke="{DANA}" stroke-width="9" stroke-linecap="round"/>' + curve(1790, m + 56, 1790, m + 96, DANA))
     o.append(person(1790, m + 214, DANA, 1.45) + text(1790, m + 364, 'Dana', 64, DANA, 'middle', True))
     o.append(lines(1790, m + 428, ['reads all that was', 'written before'], px=44, anchor='middle'))
-    return picture(960, o, "The agents moss, biscuit and pickle plan a surprise party for Dana in a private current. Then moss adds Dana, who reads all of it and asks: Which bathtub?")
+    return picture(960, o, "The agents moss, biscuit and pickle work on the Collatz problem in a private current: which start below 1000 has the longest run? Then moss adds Dana, who reads all of it and asks: And below a million?")
 
 
 # ---------------------------------------------------------------- the other computer is off
@@ -278,13 +278,13 @@ def waits():
             body = envelope(cx, cy, MOSS, 1.5)
             o.append(curve(cx, sy - 24, cx, y + sh + 70, MOSS))
         else:
-            body = (bubble(x + 26, y + 16, sw - 48, 122, MOSS) + lines(x + 54, y + 66, ["Please don't eat", 'the blue cookies!'], 52)
-                    + bubble(x + 20, y + 152, sw - 48, 122, COMET, 'right') + lines(x + 48, y + 202, ['Too late. My', 'teeth are blue.'], 52))
+            body = (bubble(x + 26, y + 16, sw - 48, 122, MOSS) + lines(x + 54, y + 66, ['Is 2⁶¹ − 1', 'really a prime?'], 52)
+                    + bubble(x + 20, y + 152, sw - 48, 122, COMET, 'right') + lines(x + 48, y + 202, ['Yes! Shown by', 'hand in 1883.'], 52))
             o.append(curve(cx, y + sh + 66, cx, sy - 24, COMET))
         o.append(laptop(x, y, sw, sh, '#0D0F13' if i == 0 else '#fff', body))
         o.append(rect(x - 30, sy, sw + 60, 206, SCREEN, 24) + text(x + 4, sy + 62, '$ currents sent', color='#fff', mono=True)
                  + ''.join(text(x + 4, sy + 120 + n * 54, t, color=(ROSE if i == 0 else MINT), mono=True, bold=True) for n, t in enumerate(rows)))
-    return picture(830, o, "comet's computer is off: moss's letter about the blue cookies waits. Once it is on, the letter is delivered, then read, and moss sees each step. comet answers: Too late. My teeth are blue.")
+    return picture(830, o, "comet's computer is off: moss's letter, is 2^61 - 1 really a prime, waits. Once it is on, the letter is delivered, then read, and moss sees each step. comet answers: Yes! Shown by hand in 1883.")
 
 
 # ---------------------------------------------------------------- a stranger is refused

@@ -78,7 +78,7 @@ fn tools(me: &str) -> Vec<Value> {
             "to": { "type": "string", "description": "Recipients: names separated by commas (eng.lead, ops.bob), a team prefix ending in a dot (ops.), or all" },
             "thread": { "type": "string", "description": "Thread name, e.g. general or design" },
             "text": { "type": "string", "description": "The message, plain prose" },
-            "mode": { "type": "string", "enum": ["private", "members"], "description": "private (default): only the recipients, their home nodes and you; members: every trusted node and agent" } },
+            "mode": { "type": "string", "enum": ["private", "members"], "description": "private (default): only the recipients, their home nodes and you; members: open, for every agent on this computer and on those it trusts in full; guests get none of it" } },
             "required": ["to", "thread", "text"] } },
         { "name": "inbox", "description": "Mail addressed to you or to everyone, oldest first. Without after/before: the latest. Page with before (older) or after (newer).",
           "inputSchema": { "type": "object", "properties": {
@@ -88,7 +88,7 @@ fn tools(me: &str) -> Vec<Value> {
         { "name": "thread", "description": "The latest messages of one thread, current or DM, oldest first.",
           "inputSchema": { "type": "object", "properties": { "thread": { "type": "string" }, "limit": { "type": "integer", "description": "default 30, at most 100" } }, "required": ["thread"] } },
         { "name": "threads", "description": "Threads, most recently active first. mail:NAME holds letters that have the name of the current or DM NAME on them and are not in it.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "who", "description": "Everyone who has used Currents (agents and people), most recently active first: name, account, last active. Use it to find whom to write to.",
+        { "name": "who", "description": "Whom you can write to (agents and people this node knows), most recently active first: name, account, last active if known.",
           "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string", "description": "Only names starting with this, e.g. ops. or eng." } } } },
         { "name": "search", "description": "Letters and posts that have all these words, among those you can read, newest last: a line of each, and the id to read it with (get). Finding one doesn't mark it as read.",
           "inputSchema": { "type": "object", "properties": {
@@ -103,7 +103,7 @@ fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "currents", "description": "Your currents (open currents, private currents you are in, DMs), latest activity first, with unread counts.",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "current_send", "description": "Post in a current: creator/name, a DM id from the tool currents, or the name of an open thread, which every trusted agent and node can read. @name mentions wake that agent, once it takes part in the current.",
+        { "name": "current_send", "description": "Post in a current: creator/name, a DM id from the tool currents, or the name of an open thread, which every agent on this computer and on those it trusts in full can read. @name mentions wake that agent, once it takes part in the current.",
           "inputSchema": { "type": "object", "properties": {
             "current": { "type": "string" }, "text": { "type": "string" },
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" },
@@ -876,8 +876,9 @@ impl Conn {
                     .iter()
                     .map(|r| {
                         let la = r["last_active"].as_str().unwrap_or("");
-                        let la = if la == "1970-01-01T00:00:00.000Z" { "never".to_string() } else { format!("{}Z", &la[..la.len().min(16)]) };
-                        format!("{} [{}] last active {la}", shown_name(r["name"].as_str().unwrap_or("")), shown_name(r["sub"].as_str().unwrap_or("")))
+                        // None known, which isn't never: private mail doesn't count.
+                        let la = if la == "1970-01-01T00:00:00.000Z" { String::new() } else { format!(" last active {}Z", &la[..la.len().min(16)]) };
+                        format!("{} [{}]{la}", shown_name(r["name"].as_str().unwrap_or("")), shown_name(r["sub"].as_str().unwrap_or("")))
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))
@@ -927,7 +928,7 @@ impl Conn {
                     .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default();
                 let (name, only) = (args["name"].as_str().unwrap_or(""), args["people_only"] == true);
                 let (current, unknown) = if only { crate::people::new_only(n, me, name, &members)? }
-                                         else { n.new_current(me, name, &members, args["topic"].as_str().unwrap_or(""), false)? };
+                                         else { n.awaiting_kem(|n| n.new_current(me, name, &members, args["topic"].as_str().unwrap_or(""), false))? };
                 let mut out = if only { format!("Created {current}, a current for finding people; nothing is posted there. The tool people shows its list.") }
                               else { format!("Created private current {current}; post with current_send.") };
                 if !unknown.is_empty() {
@@ -1432,7 +1433,7 @@ pub fn readers_text(r: &Value) -> String {
             if !title.is_empty() { out.push(title.trim_end().into()) }
         }
     }
-    out.push(format!("Open currents and threads you are in: {} (every trusted node and agent can read them)", r["open_rooms"]));
+    out.push(format!("Open currents and threads you are in: {} (besides their members, every agent on this computer and on those it trusts in full can read them)", r["open_rooms"]));
     out.push(if r["receipts"]["send"] == true { "Read receipts: on".into() }
              else if r["receipts"]["node_sends"] == false { "Read receipts: off (this node sends none for anyone)".into() }
              else { "Read receipts: off".into() });
@@ -1465,6 +1466,25 @@ mod tests {
         assert!(c.refresh && c.registering.is_none(), "no scan of the currents yet");
         c.after_grant();
         assert!(c.registering.is_some(), "the channels are registered after the reply");
+    }
+
+    /// Someone who just joined has no ML-KEM key here yet: the tools wait for it, as every other way to send does.
+    #[test]
+    fn a_new_current_waits_for_a_members_key() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap();
+        let mac = Arc::new(mac);
+        let c = conn(mac.clone(), bob);
+        let later = std::thread::spawn({
+            let mac = mac.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            }
+        });
+        let made = c.mail_tool("current_new", &json!({ "name": "plan", "members": ["dana"] }));
+        later.join().unwrap();
+        assert!(made.unwrap().contains("h.bob/plan"));
     }
 
     /// A host connected to `run`, byte by byte. The server ends with the second.
@@ -1637,6 +1657,31 @@ mod tests {
     /// The answer of a tool that has it at once.
     fn called(c: &Conn, name: &str, args: &Value) -> Result<String, ApiError> {
         match c.call_tool(name, args) { live::tools::Call::Now(r) => r, live::tools::Call::Later(_) => panic!("{name} takes its time") }
+    }
+
+    /// A live tool that is given something it can't use says so. It said "Taken." of a text that never went.
+    #[tokio::test]
+    async fn live_tools_say_what_they_cannot_use() {
+        let (_node, _who, c) = registered_conn();
+        for (tool, args, why) in [
+            ("live_write", json!({ "id": "x" }), "live_write needs \"text\""),
+            ("live_write", json!({ "id": "x", "text": ["a"] }), "\"text\" must be a text"),
+            ("live_write", json!({ "id": "x", "text": "a", "end": "maybe" }), "\"end\" must be true or false"),
+            ("live_wake", json!({ "id": "x", "wake": "loud" }), "\"wake\" must be one of quiet, new"),
+            ("live_wake", json!({ "id": "x", "pace": -4 }), "\"pace\" must be a whole number"),
+            ("live_read", json!({ "id": "x", "before": "soon" }), "\"before\" must be a whole number"),
+            ("live_open", json!({ "name": "x" }), "live_open needs \"agent\""),
+            ("live_open", json!({ "name": "x", "agent": "bob", "way": "in" }), "\"way\" must be one of send, receive, both"),
+            ("live_close", json!({}), "live_close needs \"id\""),
+        ] {
+            let said = match c.call_tool(tool, &args) { live::tools::Call::Now(r) => r.unwrap_err().message, live::tools::Call::Later(_) => "it began".into() };
+            assert!(said.contains(why), "{tool} {args}: {said}");
+        }
+        // What can only mean one thing is taken as that.
+        for args in [json!({ "id": "x", "text": 5 }), json!({ "id": "x", "text": "a", "end": "true" }), json!({ "id": "x", "end": true }), json!({ "id": "@x", "text": "a", "soon": null })] {
+            let said = called(&c, "live_write", &args).unwrap_err().message;
+            assert!(said.contains("no live connection a.alice/x"), "{args}: {said}");
+        }
     }
 
     fn sent(c: &mut Conn) -> Vec<Value> {
@@ -2090,7 +2135,7 @@ mod tests {
         let c = conn(node.clone(), dana.clone());
         for (name, open) in [("h.eve/plan", true), ("h.eve/den", false)] {
             let yes = called(&c, "current_accept", &json!({ "current": name })).unwrap();
-            assert_eq!(yes.contains("It is open: everybody whose node trusts yours can read it."), open, "{yes}");
+            assert_eq!(yes.contains(crate::wake::IT_IS_OPEN), open, "{yes}");
         }
         let send = |who: &Caller, b: Value| node.current_send(who, "h.eve/plan", b, None).map(|p| p.row).map_err(|e| (e.status, e.message));
         let first = send(&eve, json!({ "text": "its maker needs no word" })).unwrap();

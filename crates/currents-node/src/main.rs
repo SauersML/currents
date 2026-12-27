@@ -236,6 +236,7 @@ async fn run(path: &Path) -> Result<()> {
                 let due = n.kel_view().states.values().any(|s| s.pending_recovery.is_some_and(|t| t as i64 <= currents_core::now_millis()));
                 if due { n.refresh(); }
                 n.kel_duties();
+                if let Err(e) = n.retake_waiting() { tracing::error!("taking key grants again: {e:#}"); }
             }).await;
         }
     });
@@ -270,12 +271,24 @@ async fn run(path: &Path) -> Result<()> {
     let hosts: Vec<String> = addresses.into_iter().flat_map(api::allowed_hosts).collect();
     tracing::info!("API: at most {cap} connections at once ({open_files} open files allowed); Host {}", hosts.join(", "));
     let listener = port::open(reserved, listen)?;
+    note_pid(path);
     tracing::info!("HTTP API on http://{} ({stored} envelopes stored)", cfg.api_listen);
     api::serve(listener, api::guarded(api::router(state), hosts), cap, asked_to_stop()).await;
     // The other nodes hear it at once, so that live connections wait for this one instead of for its silence. Whatever
     // is still at work cannot hold this up: the store is whole at any moment.
     let _ = tokio::time::timeout(STOP_WAIT, net.shutdown()).await;
     std::process::exit(0)
+}
+
+/// The client that set this node up keeps the number of its process in node.pid beside the config. Started by hand or by a
+/// service, the node has another one. Where there is no such file, nobody reads one.
+fn note_pid(config: &Path) {
+    let file = config.with_file_name("node.pid");
+    let pid = std::process::id().to_string();
+    if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) || std::fs::read_to_string(&file).is_ok_and(|was| was.trim() == pid) { return }
+    if let Err(e) = std::fs::write(&file, pid + "\n") {
+        tracing::warn!("{} still has another process: {e}", file.display());
+    }
 }
 
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);

@@ -2145,6 +2145,24 @@ def downloads():
     print("ok: attachments are saved under a name of ours")
 
 
+def notify_state_held():
+    """notify.json is read also when the system refuses it for a moment, as Windows does while it is replaced or looked through."""
+    from types import SimpleNamespace
+    im, times = load(), [3]
+    with tempfile.TemporaryDirectory() as im.DIR:
+        im.write_private(im.notify_state_path(), '{"agents": {"moss": {}}}')
+
+        def refuses(*a, **k):
+            times[0] -= 1
+            if times[0] >= 0:
+                raise PermissionError(13, "Permission denied", a[0])
+            return open(*a, **k)
+        im.open, im.os = refuses, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)})
+        im.os.name = "nt"
+        assert im.notify_state() == {"agents": {"moss": {}}} and times == [-1], times
+    print("ok: notify.json is waited for when it is refused for a moment")
+
+
 def networks():
     """An identity is for one network: new ones name it, and using it on another network fails until reuse is asked."""
     im = load()
@@ -4634,6 +4652,7 @@ if __name__ == "__main__":
     old_name()
     old_words()
     downloads()
+    notify_state_held()
     networks()
     guard()
     cursor_lock_windows()

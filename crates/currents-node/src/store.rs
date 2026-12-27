@@ -3825,6 +3825,9 @@ impl Store {
         Ok(self.read().prepare_cached("SELECT 1 FROM messages m, json_each(m.audience) a WHERE m.env_id = ? AND reads_as(a.value, ?)")?.exists([env_id, key])?)
     }
 
+    /// Whether `viewer` is the same key as `key`, or one that a key event log replaced it with.
+    pub fn reads_as(&self, key: &str, viewer: &str) -> bool { reads_as(&self.aliases, key, viewer) }
+
     /// What `who` wrote in the private current `thread` at this node `node` after the row, or since the date, of `add`, not dated
     /// before `since`, that is neither sealed nor granted to `key` and hasn't reached `name` with another key: (row, date, envelope,
     /// content key). Also what waits for its time, which has a later date than now. Only rows after `has`.
@@ -3868,7 +3871,7 @@ impl Store {
         rows.into_iter().map(|(id, ts, sealed, granted)| {
             let mut keys: HashSet<String> = serde_json::from_str(&sealed)?;
             keys.extend(serde_json::from_str::<Vec<String>>(&granted)?);
-            Ok((id, ts, keys.into_iter().map(|k| k.trim_end_matches('=').to_string()).collect()))
+            Ok((id, ts, keys))
         }).collect()
     }
 

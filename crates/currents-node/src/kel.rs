@@ -590,6 +590,18 @@ impl Node {
         Ok(())
     }
 
+    /// When each witness of `s` had last told this node all it says of recoveries (milliseconds); null where it has not since
+    /// this node started, or doesn't tell it.
+    fn witnesses_heard(&self, s: &State) -> Value {
+        let (synced, tells) = (self.synced.lock().unwrap().clone(), self.tells_vouches.lock().unwrap().clone());
+        let list = self.members.read().unwrap();
+        s.witnesses.nodes.iter().map(|w| {
+            let at = if *w == self.me() { Some(currents_core::now_millis()) }
+                else { synced.get(w).filter(|_| tells.contains(w) && list.is_node(w)).copied() };
+            (fmt_key(w), json!(at))
+        }).collect::<serde_json::Map<_, _>>().into()
+    }
+
     /// This node's receipts for the logs of the names in `own`, a guest's, from where each log stands: all that a guest is
     /// told of key events. It has the rotations themselves, and without the receipts of its witnesses they never stand.
     pub fn receipts_for_guest(&self, own: &[String]) -> Result<Vec<String>> {
@@ -688,6 +700,7 @@ impl Node {
             "signing": s.signing_key().map(|k| k.to_text()), "id": fmt_key(&s.key.id()),
             "signing_id": s.signing_key().map(|k| fmt_key(&k.id())),
             "witnesses": s.witnesses.nodes.iter().map(fmt_key).collect::<Vec<_>>(), "tr": s.witnesses.tr, "tv": s.witnesses.tv,
+            "heard": self.witnesses_heard(s),
             "pending_recovery": s.pending_recovery.map(|t| currents_core::ts_from_millis(t as i64)),
             "eras": s.eras.iter().map(|e| json!({
                 "sn": e.sn, "key": e.key.to_text(), "from": currents_core::ts_from_millis(e.from_ms as i64),
@@ -704,6 +717,7 @@ impl Node {
     pub fn kel_submit(&self, v: &Value) -> Result<Value> {
         let objs = v["objects"].as_array().ok_or_else(|| anyhow!("expected {{\"objects\": [base64url, ...]}}"))?;
         ensure!(objs.len() <= 64, "at most 64 objects per request");
+        if v["ask"] == true { self.resync.notify_one(); } // the peers, for what they have (`witnesses_heard`)
         let mut out = Vec::new();
         for o in objs {
             let raw = o.as_str().and_then(currents_core::b64u_decode).ok_or_else(|| anyhow!("objects are base64url"))?;

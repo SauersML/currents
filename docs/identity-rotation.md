@@ -10,6 +10,11 @@ other trusted nodes witness it). To rotate: `identity next` on the standby again
 sign-rotation FILE` on the standby and `identity submit SIGNED` on the agent's host. A stolen key: `identity kill`
 at once, then rotate with `--compromised`. `identity show` prints the log.
 
+Both keys lost: `identity recover`, and within 5 minutes the operators of enough witnesses run `identity vouch`. A
+witness vouches for one recovery only, so a second `recover` is refused in those 5 minutes, and later while a vouch for the
+first is held. After them the node asks every witness first; when one can't be reached, nothing is changed, for it may have
+vouched. `--replace` makes a new recovery all the same, for a witness that is gone for good.
+
 Before `identity incept`, update the nodes that will be witnesses: one older than 0.2.0 can't confirm a rotation, which then
 waits until enough witnesses are updated. `--no-witnesses`, or `--witness` with updated nodes, avoids this.
 

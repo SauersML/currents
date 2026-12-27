@@ -72,8 +72,12 @@ const STILL_THERE: Duration = Duration::from_secs(5);
 const DIAL_WAIT: Duration = Duration::from_secs(20);
 /// How long a close waits for what a held end's agent wrote before it.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
+/// How long a node that stops waits for the hosts of its agents to take the news.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 /// Bytes a program may send before the other agent has joined.
 const EARLY: usize = 1 << 20;
+/// What a message counts besides its bytes: an empty one takes room too.
+const MESSAGE: usize = 64;
 /// The longest `read` waits for something new, under clients' usual 30 s HTTP timeouts.
 const MAX_READ_WAIT: u64 = 25;
 /// An open connection that nobody has joined is over after this. A joined one has no end of its own.
@@ -205,6 +209,8 @@ pub struct End {
     gets: bool,
     since: i64,
     joined: AtomicBool,
+    /// The connection has closed. What came before that may still be on its way to the program at this end.
+    over: AtomicBool,
     sent: Flow,
     received: Flow,
     /// When something last came through, either way; 0: nothing yet.
@@ -355,11 +361,19 @@ impl Seat {
         // alone.
         if let Some(e) = ends.iter().find(|e| e.who.sub == end.who.sub && same(&e.who.name, &end.who.name) && e.id() == end.id()
                                               && (same(&e.other, &end.other) || held || e.held.is_some())) {
-            let unread = e.held.as_ref().map_or(0, |h| h.unread());
-            return Err(ApiError::new(409, format!("you already have {} ({unread} bytes unread); read and close it first, or take another name", end.id())));
+            let why = match &e.held {
+                Some(h) if h.ended().is_some() => format!("it has ended with {} bytes unread; read or close it first", h.unread()),
+                Some(h) => format!("your node holds it for you ({} bytes unread); close it first", h.unread()),
+                None => "a program or another session of yours uses it, and it takes one at a time".into(),
+            };
+            let other_name = if end.opened_here() { ", or take another name" } else { "" };
+            return Err(ApiError::new(409, format!("you already have {}: {why}{other_name}", end.id())));
         }
-        if ends.iter().filter(|e| e.who.sub == end.who.sub).count() >= MAX_ENDS_PER_AGENT {
-            return Err(ApiError::new(429, format!("at most {MAX_ENDS_PER_AGENT} live connections per agent")));
+        let yours: Vec<_> = ends.iter().filter(|e| e.who.sub == end.who.sub).collect();
+        if yours.len() >= MAX_ENDS_PER_AGENT {
+            let over: Vec<String> = yours.iter().filter(|e| e.held.as_ref().is_some_and(|h| h.ended().is_some())).map(|e| e.id()).collect();
+            let room = if over.is_empty() { String::new() } else { format!("; read or close those that have ended, which count until then: {}", over.join(", ")) };
+            return Err(ApiError::new(429, format!("at most {MAX_ENDS_PER_AGENT} live connections per agent{room}")));
         }
         if ends.iter().filter(|e| e.held.is_some() == held).count() >= if held { MAX_HELD } else { MAX_ENDS } {
             return Err(ApiError::new(503, "this node holds as many live connections as it can; try again later"));
@@ -842,7 +856,10 @@ async fn carry(mut program: Program, mut line: Line, seat: Seat) {
                 r = &mut *arrived, if waiting => { waiting = false; sent = r; }
                 r = &mut ended, if got.is_none() => got = Some(r.unwrap_or(false)),
                 _ = &mut get => break left(),
-                code = &mut closed, if over.is_none() => over = Some(told(code, &end.other)),
+                code = &mut closed, if over.is_none() => {
+                    end.over.store(true, Relaxed);
+                    over = Some(told(code, &end.other));
+                }
                 _ = &mut more => break (format!("{}'s node broke the rules of live connections", end.other), NOT_TRUSTED),
                 _ = end.stop.notified() => {
                     if end.held.is_none() || closing || sent { break shut() }
@@ -879,8 +896,11 @@ async fn wait(mut program: Program, seat: Seat, mut joined: oneshot::Receiver<Li
             l = &mut joined => match l { Ok(l) => break l, Err(_) => ("the join was cut short".to_string(), ENDED) },
             m = program.stream.next(), if bytes < EARLY => match m {
                 None | Some(Message::Close(_)) => return,
-                Some(Message::Binary(b)) => { bytes += b.len(); early.push(Message::Binary(b)); continue }
-                Some(Message::Text(t)) => { early.push(Message::Text(t)); continue }
+                Some(m @ (Message::Binary(_) | Message::Text(_))) => {
+                    bytes += MESSAGE + match &m { Message::Binary(b) => b.len(), Message::Text(t) => t.len(), _ => 0 };
+                    early.push(m);
+                    continue
+                }
                 Some(_) => continue,
             },
             // What it sends is not read any more, so only this shows that it is gone.
@@ -1062,7 +1082,7 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
     let (slot, joined) = oneshot::channel();
     let (me, holds) = (who.name.clone(), held.is_some());
     let seat = Seat::take(node, End {
-        who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, lasts: times != Times::Once, puts, gets, since: clock(), joined: false.into(),
+        who: who.clone(), opener: norm(&me), name, other: other.clone(), keys, lasts: times != Times::Once, puts, gets, since: clock(), joined: false.into(), over: false.into(),
         sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: until.into(), held, conn: OnceLock::new(),
     }, holds)?;
     let id = seat.end.id();
@@ -1118,7 +1138,7 @@ async fn joining(node: &Arc<Node>, who: Caller, id: &str, until: i64, times: Tim
     let stop = Arc::new(Notify::new());
     let end = |joined: bool, keys, puts, gets, held| End {
         who: who.clone(), other: opener.clone(), keys, lasts: times != Times::Once, opener: opener.clone(), name: name.clone(), puts, gets, since: clock(),
-        joined: joined.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until: until.into(), held,
+        joined: joined.into(), over: false.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(None), stop: stop.clone(), until: until.into(), held,
         conn: OnceLock::new(),
     };
     // Its place here comes first: a join this node could not keep would use up the opener's connection.
@@ -1209,7 +1229,7 @@ fn named(node: &Node, who: &Caller, id: &str) -> Result<Vec<Arc<End>>, ApiError>
     let mut ends = node.live.lock().unwrap();
     forget(&mut ends);
     let found: Vec<_> = mine(&ends, who).filter(|e| e.id() == id).cloned().collect();
-    if found.is_empty() { Err(ApiError::new(404, format!("you have no live connection {id}"))) } else { Ok(found) }
+    if found.is_empty() { Err(ApiError::new(404, format!("you have no live connection {id}; what a node holds is gone when it restarts"))) } else { Ok(found) }
 }
 
 /// The one of them with the agent WITH, which may be left out ("") where there is only one.
@@ -1282,8 +1302,9 @@ pub async fn list(State(s): State<AppState>, who: Caller) -> Response {
     let mut ends = s.node.live.lock().unwrap();
     forget(&mut ends);
     let rows: Vec<Value> = mine(&ends, &who).map(|e| (e, e.path())).map(|(e, path)| json!({
-        "path": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "since": e.since,
+        "path": path.map(|p| p.0), "rtt_ms": path.map(|p| p.1), "id": e.id(), "with": e.other, "puts": e.puts, "gets": e.gets, "joined": e.joined.load(Relaxed), "over": e.over.load(Relaxed), "since": e.since,
         "sent": e.sent.bytes(), "received": e.received.bytes(), "sent_per_second": e.sent.per_second(), "received_per_second": e.received.per_second(), "unread": e.held.as_ref().map(|h| h.unread()),
+        "ended": e.held.as_ref().and_then(|h| h.ended()),
         "last": Some(e.last.load(Relaxed)).filter(|t| *t > 0), "until": e.until(),
     })).collect();
     json_resp(json!({ "connections": rows }), 200)
@@ -1305,6 +1326,20 @@ async fn shut(node: &Arc<Node>, who: &Caller, id: &str, with: &str) -> Result<St
         end.stop.notify_one();
     }
     Ok(what)
+}
+
+/// The node is stopping. What it holds for its agents ends with it, and those whose host is connected hear of that
+/// first; nothing would tell them afterwards.
+pub async fn stopping(node: &Arc<Node>) {
+    let ends = node.live.lock().unwrap().clone();
+    let told: Vec<_> = ends.iter().filter_map(|e| e.held.as_ref()).filter(|h| h.stop()).collect();
+    if told.is_empty() { return }
+    node.live_news.send_modify(|n| *n += 1);
+    // One without a host is sent nothing and holds nobody up.
+    let _ = timeout(STOP_WAIT, async {
+        tokio::time::sleep(STOP_WAIT / 10).await;
+        while told.iter().any(|h| h.going()) { tokio::time::sleep(STOP_WAIT / 100).await }
+    }).await;
 }
 
 /// When the next announcement to WHO, an agent whose host is connected (mcpl.rs), is due.
@@ -1481,6 +1516,32 @@ mod tests {
         assert_eq!((over(&a), over(&b)), (json!("not_accepted"), json!("not_accepted")));
     }
 
+    /// What a program sends before the other agent joins is kept up to a limit, whatever kind of message it comes in.
+    #[tokio::test]
+    async fn what_waits_for_the_join_has_a_limit_for_every_kind_of_message() {
+        let (node, alice, _, mut list, _rx) = crate::node::tests::setup();
+        let node = Arc::new(node);
+        list.seq = 2;
+        list.members.push(Member { name: "a.bob".into(), sub: "agent:bob@t".into(), key: fmt_key(&Seed::generate().public()), aid: None, kel_sn: None });
+        assert!(node.reload_members(&list).unwrap());
+        let who = Caller { key: fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: 0 };
+        let kinds = [("bytes", Message::Binary(vec![b'x'; 1 << 16].into())), ("text", Message::Text("x".repeat(1 << 16).into())),
+                     ("empty", Message::Text("".into()))];
+        for (name, m) in kinds {
+            let ask = Opening { name: name.into(), agent: "a.bob".into(), puts: true, gets: true, quiet: true, offer: false, until: i64::MAX, times: Times::Once };
+            let (seat, joined) = opened(&node, who.clone(), ask, None).await.ok().unwrap();
+            let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = taken.clone();
+            let stream = futures::stream::repeat(m).take(100_000).inspect(move |_| { count.fetch_add(1, Relaxed); }).chain(futures::stream::pending());
+            let program = Program { sink: Box::pin(futures::sink::drain().sink_map_err(|_| ())), stream: Box::pin(stream), raw: true };
+            let waits = tokio::spawn(wait(program, seat, joined));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            waits.abort();
+            let n = taken.load(Relaxed);
+            assert!(n > 10 && n < 20_000, "{name}: {n} taken");
+        }
+    }
+
     async fn endpoint(key: &Seed) -> Result<Endpoint> {
         Ok(crate::net::endpoint_builder(false, false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(key.bytes())).bind().await?)
@@ -1520,7 +1581,7 @@ mod tests {
         let seat = Seat::take(&node, End {
             who: Caller { key: "none".into(), name: "alice".into(), sub: "agent:alice".into(), exp_ms: i64::MAX }, opener: "alice".into(),
             name: "x".into(), other: "bob".into(), keys: vec![Seed::generate().public()], lasts: false, puts: true, gets: true, since: 0,
-            joined: false.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX.into(), held: None,
+            joined: false.into(), over: false.into(), sent: Flow::default(), received: Flow::default(), last: 0.into(), slot: Mutex::new(Some(slot)), stop: Arc::default(), until: i64::MAX.into(), held: None,
             conn: OnceLock::new(),
         }, false).ok().context("a place")?;
         let here = endpoint(&mine).await?;

@@ -9914,12 +9914,16 @@ def live_rounds(a, path):
     # One connection; with --again another after each break, and in an offer after whatever ended the last. Returns the
     # exit code.
     code, why, seen, since, told, times = 1, "lost", False, time.time(), set(), 1  # 1: the first try, then 2
+    failed = 0  # how many times in a row an offered program ended soon and by itself, with an error
     while True:
         try:
             code, why = live_pipe(a, path + "&again=%d" % (a.again and times) + ("&quiet=1" if seen else "")
                                   + ("&until=%d" % a.until if a.until else ""))
             seen, since = True, time.time()
             told.clear()
+            failed = failed + 1 if a.offer and a.failed else 0
+            if failed:
+                sys.stderr.write("%sthe program ended by itself with exit code %d; it can start again in %d s\n" % (a.tag, a.failed, min(2 ** failed, 60)))
         except (Fail, OSError) as e:
             # The other side, or this node, is not back; or, the first time, the other side is not there yet.
             # 410: closed during the break. 412: the other agent has another key now.
@@ -9941,7 +9945,7 @@ def live_rounds(a, path):
             continue  # who comes back at once finds it: only a guest's visit brings the next round
         # The longer it has been away, the less often it is asked.
         away = time.time() - since
-        time.sleep(min(max(1, away / 10), 30 if away < 86400 else 600))
+        time.sleep(min(2 ** failed, 60) if failed else min(max(1, away / 10), 30 if away < 86400 else 600))
 
 
 def _live_time(ms):
@@ -9996,7 +10000,8 @@ def live_pipe(a, path):
     # program: its exit code) and 1 when it was cut short, and why it ended ("": this side wants no more).
     out, source, sys.stdout = sys.stdout.buffer, sys.stdin.buffer, sys.stderr
     send, receive = node_socket(load_identity(a.as_), path, REQUEST_TTL)
-    program, over = None, threading.Event()
+    program, over, began, a.failed = None, threading.Event(), 0, 0
+    writing = 0  # since when the program is given what arrived; 0: it has taken all
     say = lambda text: sys.stderr.write("%s%s\n" % (a.tag, text))  # noqa: E731
 
     def nobody_yet(who):  # an agent without `live` gets the letter too, and can only wonder at it
@@ -10025,12 +10030,29 @@ def live_pipe(a, path):
                 except OSError:
                     pass
 
+    def unread(guest):
+        # A program that reads no more hides from this process that its guest has left. The node knows; from it (0.5.10) an
+        # offer hears it, ends that program and is open for the guest again.
+        while not over.wait(5):
+            if not writing or time.time() - writing < 10:
+                continue
+            try:
+                mine = api(load_identity(a.as_), "GET", "/api/live")["connections"]
+            except (Fail, OSError):
+                continue
+            if any(c.get("over") and c["with"] == guest and c["id"].endswith("/" + a.name) for c in mine):
+                program.terminate()
+                if not over.wait(10):
+                    program.kill()
+                return
+
     code, why = 1, ""
     try:
         while True:
             binary, data = receive(True)
             if binary:
                 try:
+                    writing = time.time()
                     out.write(data)
                     out.flush()
                 except OSError as e:
@@ -10039,6 +10061,7 @@ def live_pipe(a, path):
                         raise Fail("what took the bytes here has stopped reading, so this end is closed" if e.errno in (errno.EPIPE, errno.EINVAL)
                                    else "can't write what arrives (%s), so this end is closed" % e.strerror) from None
                     out = open(os.devnull, "wb")  # it has read enough
+                writing = 0
                 continue
             m = json.loads(data)
             a.until = m.get("until") or a.until
@@ -10055,10 +10078,13 @@ def live_pipe(a, path):
                 a.ways = ways
                 say("connected with %s%s" % (_one_line(m["joined"]), _live_ends(m)))
                 if a.program:
+                    began = time.time()
                     argv = [typed_program(a.program[0]) or a.program[0]] + a.program[1:] if os.name == "nt" else a.program
                     program = subprocess.Popen(argv, env={**os.environ, "CURRENTS_WITH": m["joined"], "ISLANDMAIL_WITH": m["joined"]},
                                                stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
                     out, source = program.stdin, program.stdout
+                    if a.offer:
+                        threading.Thread(target=unread, args=(m["joined"],), daemon=True).start()
                 if m["puts"] or program:
                     threading.Thread(target=put, args=(m["puts"],), daemon=True).start()
             elif "eof" in m:
@@ -10079,6 +10105,7 @@ def live_pipe(a, path):
     over.set()
     sys.stderr.flush()
     if program:
+        a.failed = time.time() - began < 10 and program.poll() or 0  # it was gone before its input ended
         live_shut(out)
         code = (live_leave(program) if a.offer else program.wait()) or code
     return code, why
@@ -10111,9 +10138,10 @@ def cmd_live(a):
         if r["path"]:
             way += ", " + r["path"] + (", %.4g ms there and back" % r["rtt_ms"] if r["rtt_ms"] else "")
         last = "the last at " + _live_time(r["last"]) if r["last"] else "nothing yet"
+        ends = "; it has ended: " + _one_line(r["ended"]) if r.get("ended") else _live_ends(r)
         print("%s  %s %s since %s, %s; %d bytes sent, %d received, now %d a second, %s%s%s" % (
             _one_line(r["id"]), "with" if r["joined"] else "waiting for", _one_line(r["with"]),
-            _live_time(r["since"]), way, r["sent"], r["received"], r["sent_per_second"] + r["received_per_second"], last, unread, _live_ends(r)))
+            _live_time(r["since"]), way, r["sent"], r["received"], r["sent_per_second"] + r["received_per_second"], last, unread, ends))
     if not rows:
         print("no live connections")
 

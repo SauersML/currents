@@ -243,13 +243,33 @@ pub struct Sockets {
 }
 
 impl Sockets {
+    /// `register` where a new one takes nothing from those that are open: past the limit it is refused.
+    pub fn one_more(&self, sub: &str, what: &str) -> Result<oneshot::Receiver<()>, ApiError> {
+        // Counted and entered under one lock: of several that come at once none is let in on another's place.
+        let mut open = self.open.lock().unwrap();
+        Self::clear(&mut open);
+        let n = open.get(sub).map_or(0, Vec::len);
+        if n >= MAX_SOCKETS_PER_SUB {
+            return Err(ApiError::new(429, format!("{n} sessions of yours have {what} open or wait for it already")));
+        }
+        Self::enter(&mut open, sub)
+    }
+
     pub fn register(&self, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         let mut open = self.open.lock().unwrap();
-        // The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.
+        Self::clear(&mut open);
+        Self::enter(&mut open, sub)
+    }
+
+    /// The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.
+    fn clear(open: &mut HashMap<String, Vec<oneshot::Sender<()>>>) {
         open.retain(|_, slots| {
             slots.retain(|s| !s.is_closed());
             !slots.is_empty()
         });
+    }
+
+    fn enter(open: &mut HashMap<String, Vec<oneshot::Sender<()>>>, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         if let Some(slots) = open.get_mut(sub).filter(|s| s.len() >= MAX_SOCKETS_PER_SUB) {
             let _ = slots.remove(0).send(());
         } else if open.values().map(Vec::len).sum::<usize>() >= MAX_SOCKETS {
@@ -383,6 +403,8 @@ struct Conn {
 /// At most one read of the list of currents per connection in this long from new rows; the ones in between are folded
 /// into one at the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
+/// Tool calls that take a while (they ask other nodes, or a guard) an agent may have going at once.
+const AT_WORK: usize = 32;
 
 /// How long the backlog waits for the host to accept channels/register before it goes on without the currents. Long: a
 /// host that is starting may answer only once it has tried all its servers, at 30 s for each that is down.
@@ -775,9 +797,21 @@ impl Conn {
                 let answer = match self.call_tool(&name, &args) {
                     live::tools::Call::Now(r) => r,
                     live::tools::Call::Later(work) => {
-                        let (id, later) = (id.clone().unwrap_or_default(), self.later.clone());
-                        tokio::spawn(async move { later.send(tool_answer(id, work.await)) });
-                        return;
+                        // It goes on when the host leaves, as what a host sent before it closed is carried out. So the
+                        // room is the agent's: a new connection has no more of it.
+                        let room = self.node.at_work.lock().unwrap().entry(self.who.sub.clone())
+                            .or_insert_with(|| Arc::new(Semaphore::new(AT_WORK))).clone();
+                        match room.try_acquire_owned() {
+                            Ok(room) => {
+                                let (id, later) = (id.clone().unwrap_or_default(), self.later.clone());
+                                tokio::spawn(async move {
+                                    let _room = room;
+                                    later.send(tool_answer(id, work.await))
+                                });
+                                return;
+                            }
+                            Err(_) => Err(ApiError::new(429, format!("{AT_WORK} calls of yours are still at work; try again when one has answered"))),
+                        }
                     }
                 };
                 if let Some(id) = id { self.send(tool_answer(id, answer)); }
@@ -809,7 +843,7 @@ impl Conn {
         }
         let names = match odd_names(&args) { Ok(names) => names, Err(e) => return Call::Now(Err(e)) };
         let call = if name == "people" { self.people_tool(&args) } else {
-            live::tools::call(&self.node, &self.who, name, &args).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
+            live::tools::call(&self.node, &self.who, name, &args, self.host.takes_pushes()).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
         };
         match call {
             Call::Now(r) => Call::Now(in_our_words(&names, r)),
@@ -1080,7 +1114,9 @@ impl Conn {
             return true;
         }
         match r.kind.as_str() {
-            "receipt" => false,
+            "receipt" | "consent" => false,
+            // Its members and topic are the same for whoever has the current; to the others it is nothing.
+            "event" => self.channels.contains_key(&r.thread) || self.node.store.visible(r, &self.who),
             "mail" | "post" => {
                 let Some(current) = r.current() else { return false };
                 if !self.node.store.visible(r, &self.who) {
@@ -1509,6 +1545,37 @@ mod tests {
         assert!(made.unwrap().contains("h.bob/plan"));
     }
 
+    /// Calls that take a while have a limit for each agent, over all its connections, those that are gone too. One that
+    /// finds no room is told so, and there is room again when the others have answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_that_take_a_while_have_a_limit_for_each_agent() {
+        let (node, who, mut c) = registered_conn();
+        let (later, mut done) = mpsc::unbounded_channel();
+        let busy: Vec<_> = block_in_place(|| (0..crate::store::READERS).map(|_| node.store.read()).collect());
+        let ask = |c: &mut Conn, n: usize| {
+            for id in 0..n {
+                c.frame(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "people", "arguments": {} } }).to_string());
+            }
+            sent(c)
+        };
+        c.later = later.clone();
+        let first = ask(&mut c, 20);
+        drop(c);
+        let mut c = conn(node.clone(), who);
+        c.later = later;
+        let second = ask(&mut c, 20);
+        drop(busy); // before the assertions, or a failure would wait for the calls for good
+        assert_eq!((first.len(), second.len()), (0, 8), "{second:?}");
+        assert!(second.iter().all(|m| m["result"]["isError"] == true && m.to_string().contains("still at work")), "{second:?}");
+        for _ in 0..32 { tokio::time::timeout(Duration::from_secs(20), done.recv()).await.unwrap().unwrap(); }
+        for _ in 0..100 { // an answer is there a moment before its room
+            if c.node.at_work.lock().unwrap().values().all(|r| r.available_permits() == 32) { break }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ask(&mut c, 1).is_empty(), "there is room again");
+        assert!(tokio::time::timeout(Duration::from_secs(20), done.recv()).await.unwrap().is_some());
+    }
+
     /// A host connected to `run`, byte by byte. The server ends with the second.
     async fn raw_host(n: Arc<Node>, who: Caller) -> (tokio::net::TcpStream, JoinSet<std::io::Result<()>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1635,6 +1702,16 @@ mod tests {
         let mut event = again.row.clone();
         event.kind = "event".into();
         assert!(c.changes_channels(&event), "a membership event can change a current's members or topic");
+        // Of a current the agent has, also one it can't read itself; of others only what it can.
+        event.wrapped_to = String::new();
+        assert!(c.changes_channels(&event), "an event of a current it has");
+        event.thread = "a.carol/elsewhere".into();
+        assert!(!c.changes_channels(&event), "an event of a current it has nothing of");
+        event.wrapped_to = again.row.wrapped_to.clone();
+        assert!(c.changes_channels(&event), "an event that shows it a new current");
+        let mut consent = again.row.clone();
+        consent.kind = "consent".into();
+        assert!(!c.changes_channels(&consent), "who may be shown in the browser view changes no current");
         let mut stranger = again.row.clone();
         stranger.sender = "a.carol".into();
         assert!(c.changes_channels(&stranger), "a new sender joins a current's members");
@@ -2515,6 +2592,21 @@ mod tests {
         let post = node.current_send(&who, &current, json!({ "text": "hello lab" }), None).unwrap();
         let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
         assert!(!text.contains(" to room:"), "{text}");
+    }
+
+    /// Sessions that come at the same moment: as many as there is room for get in, and none of those is ended for a later one.
+    #[test]
+    fn of_many_sessions_at_once_none_takes_the_place_of_another() {
+        for round in 0..200 {
+            let (sockets, start) = (Sockets::default(), std::sync::Barrier::new(16));
+            let got: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..16).map(|_| s.spawn(|| { start.wait(); sockets.one_more("same", "a server") })).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let mut open: Vec<_> = got.into_iter().flatten().collect();
+            assert_eq!(open.len(), MAX_SOCKETS_PER_SUB, "round {round}");
+            assert!(open.iter_mut().all(|r| matches!(r.try_recv(), Err(oneshot::error::TryRecvError::Empty))), "round {round}: one was ended");
+        }
     }
 
     #[test]

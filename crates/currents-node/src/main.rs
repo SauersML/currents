@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use currents_core::keys::fmt_key;
-use currents_node::{api, config, invite, net, node, port, private_fs, restart, store};
+use currents_node::{api, config, invite, live, net, node, port, private_fs, restart, store};
 
 const IDENTITIES_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -274,7 +274,9 @@ async fn run(path: &Path) -> Result<()> {
     let listener = port::open(reserved, listen)?;
     note_pid(path);
     tracing::info!("HTTP API on http://{} ({stored} envelopes stored)", cfg.api_listen);
-    api::serve(listener, api::guarded(api::router(state), hosts), cap, asked_to_stop()).await;
+    // The hosts' connections end with the API, so what the node still has to tell them comes first.
+    let stop = async { asked_to_stop().await; live::stopping(&node).await };
+    api::serve(listener, api::guarded(api::router(state), hosts), cap, stop).await;
     // The other nodes hear it at once, so that live connections wait for this one instead of for its silence. Whatever
     // is still at work cannot hold this up: the store is whole at any moment.
     let _ = tokio::time::timeout(STOP_WAIT, net.shutdown()).await;

@@ -1983,7 +1983,7 @@ impl Node {
         let means: serde_json::Map<String, Value> = meta.event.iter().flat_map(|e| e.added()).filter_map(|name| {
             let mut its = members::named(&agents, name);
             let (Some(a), None) = (its.next(), its.next()) else { return None };
-            if !(1..=MAX_VOUCH_NODES).contains(&a.homes.len()) || agents.iter().any(|o| o.key == a.key && !currents_core::addr::same(&o.name, name)) { return None }
+            if !(1..=MAX_VOUCH_NODES).contains(&a.homes.len()) || crate::late::two_names(a, &agents) { return None }
             Some((norm(name), json!(std::iter::once(&a.key).chain(&a.homes).map(fmt_key).collect::<Vec<_>>())))
         }).collect();
         if means.is_empty() { return Ok(raw) }

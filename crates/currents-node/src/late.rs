@@ -92,6 +92,12 @@ struct Owed {
     held: Vec<i64>,
 }
 
+/// Whether the key of `agent` goes by another name as well, so that it isn't clear who is meant. Only what the trust file says counts,
+/// or a computer of the agent's own: any other one, a guest's say, can certify whatever key it likes for a name of its own.
+pub(crate) fn two_names(agent: &Agent, known: &[Agent]) -> bool {
+    known.iter().any(|o| o.key == agent.key && !same(&o.name, &agent.name) && (o.pinned || o.homes.iter().any(|h| agent.homes.contains(h))))
+}
+
 impl Node {
     /// Members of a private current whom this computer knows no key for, neither its own nor by the creator's vouch.
     pub fn without_key(&self, current: &str, state: &State) -> Result<Vec<String>, ApiError> {
@@ -204,10 +210,11 @@ impl Node {
         }))
     }
 
-    /// Whether `add` means this very `agent`: its key and each computer that certifies it, and `known` has the key under no other name.
+    /// Whether `add` means this very `agent`: its key and each computer that certifies it, and no other name in `known` counts for the
+    /// key (`two_names`).
     pub(crate) fn meant(&self, add: &Added, agent: &Agent, known: &[Agent]) -> Result<(), Why> {
         let means = add.means.as_ref().ok_or(Why::Unsaid)?;
-        if known.iter().any(|a| a.key == agent.key && !same(&a.name, &agent.name)) { return Err(Why::Other) }
+        if two_names(agent, known) { return Err(Why::Other) }
         let (key, homes) = means.split_first().ok_or(Why::Unsaid)?;
         let same_key = self.store.reads_as(key, &fmt_key(&agent.key));
         if same_key && agent.homes.iter().all(|h| homes.contains(&fmt_key(h))) { Ok(()) } else { Err(Why::Other) }
@@ -374,11 +381,7 @@ impl Node {
             items.push(GrantItem { env: env.clone(), ck: ck.clone() });
         }
         let keys = || self.keys_of_late(current, who, (agent, by_vouch), add, &items);
-        // Before the guard is asked, and as `post_by` sees it: a grant of v2 letters that can't be sealed to every reader, another
-        // computer of the writer say, isn't sent. One of v1 letters goes out all the same.
-        if (self.v2_only() || self.grants_v2(&items)) && !items.is_empty() && !self.kemless_keys(&members, &agents, &keys()?)?.is_empty() {
-            return Err(ApiError::new(503, format!("{NO_KEM}a reader of the grant to {name} yet")));
-        }
+        self.can_be_sealed(name, &items, &keys)?;
         // Asked again only by an add. What waits for its time was not asked about.
         let key = fmt_key(&agent.key);
         let no = || {
@@ -404,6 +407,15 @@ impl Node {
         self.gone(leaves);
         tracing::info!("{current}: {name} got the keys of {} letters of {}, as its own key came later", items.len(), who.name);
         Ok(())
+    }
+
+    /// Before the guard is asked, and as `post_by` sees it: a grant of v2 letters that can't be sealed to every reader, another
+    /// computer of the writer say, isn't sent. One of v1 letters goes out all the same.
+    fn can_be_sealed(&self, name: &str, items: &[GrantItem], keys: &dyn Fn() -> Result<Vec<PublicKey>, ApiError>) -> Result<(), ApiError> {
+        if items.is_empty() || !(self.v2_only() || self.grants_v2(items)) { return Ok(()) }
+        let members = self.members.read().unwrap().clone();
+        if self.kemless_keys(&members, &self.agents(), &keys()?)?.is_empty() { return Ok(()) }
+        Err(ApiError::new(503, format!("{NO_KEM}a reader of the grant to {name} yet")))
     }
 
     /// Whom a grant of `items` to `agent` is sealed to. Asked right before the sealing, and the guard may have taken its time: what
@@ -521,8 +533,9 @@ impl Node {
     /// Grants `items`, posts of `who` in the open `current`, to `agent` alone, if it is still whom `add` means and in there.
     fn give_in_open(&self, current: &str, who: &Caller, (agent, by_vouch): (&Agent, bool), add: &Added, items: &[GrantItem]) -> Result<(), ApiError> {
         let name = agent.name.as_str();
-        let leaves = self.history_may_go(who, current, &[name.to_string()], items)?;
         let keys = || self.keys_of_late(current, who, (agent, by_vouch), add, items);
+        self.can_be_sealed(name, items, &keys)?;
+        let leaves = self.history_may_go(who, current, &[name.to_string()], items)?;
         let (to, meta) = if by_vouch { (current_to(current), Some(current)) } else { (name.to_string(), None) };
         self.post_grants_to(who, json!({ "to": to, "thread": current, "mode": "private" }), meta, items, None, Some(&keys))?;
         self.gone(leaves);
@@ -1251,6 +1264,83 @@ mod tests {
         trusted(&mac, &pod);
         look(&mac);
         assert!(grants(&mac, &id) > 0);
+    }
+
+    /// A guest's computer certifies the key of dana.lab for a name of its own. Whether the computer that adds dana.lab hears of that
+    /// or the one that wrote, dana.lab gets what it lacks, and the guest nothing.
+    #[test]
+    fn a_guest_that_certifies_the_key_of_a_member_keeps_nothing_from_it() {
+        let mut got = Vec::new();
+        for at_the_adder in [true, false] {
+            let (mac, pod, bob, dana) = two();
+            let evil = Seed::generate();
+            hold(&pod, "dana.lab", &Seed::generate());
+            pod.certify_identities();
+            let lab = pod.agents().into_iter().find(|a| a.name == "dana.lab").unwrap();
+            let decoy = currents_core::cert::Cert::issue(&evil, None, "evil.decoy", &lab.key, &now_ts());
+            for n in [&mac, &pod] {
+                let mut list = n.members.write().unwrap();
+                list.nodes.push(currents_core::NodeEntry { name: "evil".into(), key: fmt_key(&evil.public()), names: vec!["evil.".into()], addrs: vec![] });
+                list.scoped.push(currents_core::ScopedNode { key: fmt_key(&evil.public()), share: vec!["h.bob".into(), "dana".into()] });
+            }
+            let hears = if at_the_adder { &pod } else { &mac };
+            hears.take_cert(&decoy).unwrap();
+            assert!(hears.agents().iter().any(|a| a.name == "evil.decoy" && a.key == lab.key));
+            pod.current_add(&dana, PLAN, &["dana.lab".into()]).unwrap();
+            hand_on(&pod, &mac);
+            let id = post(&mac, &bob, "after the add");
+            assert_eq!(grants(&mac, &id), 0);
+            mac.members.write().unwrap().nodes[1].names.push("dana.".into());
+            for c in lab.certs.iter() { mac.take_cert(c).unwrap(); }
+            for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+            look(&mac);
+            let to = |key: &PublicKey| mac.store.read().query_row("SELECT count(*) FROM grants WHERE env_id = ? AND key = ?", [&id, &fmt_key(key)], |r| r.get::<_, i64>(0)).unwrap();
+            got.push(to(&lab.key) > 0);
+            assert_eq!(to(&evil.public()), 0);
+        }
+        assert_eq!(got, [true, true], "heard of by who added, by who wrote");
+    }
+
+    /// Two names for one key count where the trust file says so, or one computer.
+    #[test]
+    fn two_names_count_only_by_the_trust_file_or_by_one_computer() {
+        let (key, home, lap, evil) = (Seed::generate().public(), Seed::generate().public(), Seed::generate().public(), Seed::generate().public());
+        let agent = |name: &str, homes: &[PublicKey], pinned| Agent { name: name.into(), sub: format!("agent:{name}"), key, homes: homes.to_vec(), certs: vec![], pinned, hybrid: None };
+        let lab = agent("dana.lab", &[home, lap], false);
+        for (other, counts) in [(agent("evil.decoy", &[evil], false), false), (agent("dana.old", &[lap], false), true), (agent("dana.old", &[lap, evil], false), true),
+                                (agent("dana.old", &[], true), true), (agent("DANA.lab", &[lap], false), false)] {
+            assert_eq!(two_names(&lab, &[lab.clone(), other.clone()]), counts, "{} {:?}", other.name, other.homes.len());
+        }
+    }
+
+    /// In an open current, too, the guard is asked only once the key of every reader is here.
+    #[test]
+    fn the_guard_of_an_open_post_is_asked_only_once_every_key_is_here() {
+        let (mut mac, pod, bob, dana, _) = town();
+        let id = open_post(&mac, &bob, "crossed with the add");
+        added_with_date(&mac, &pod, &dana, 1);
+        let late = mac.agents().into_iter().find(|a| a.name == "dana.lab").expect("known here");
+        let db = |sql: &str, k: &str| mac.store.conn().execute(sql, [k]).unwrap();
+        let mut kept: Vec<(PublicKey, currents_core::kem::IdentityKem)> = Vec::new();
+        for k in std::iter::once(late.key).chain(late.homes.iter().copied()) {
+            for r in mac.store.identity_kem_records(&[fmt_key(&k)]).unwrap() { kept.push((k, r)); }
+            db("DELETE FROM identity_kems WHERE key = ?", &fmt_key(&k));
+        }
+        assert!(!kept.is_empty());
+        let dir = std::env::temp_dir().join(format!("currents-late-guard-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        crate::private_fs::create_dir(&dir.join("guard")).unwrap();
+        mac.opts.identities_dir = vec![dir.join("identities")];
+        mac.opts.data_dir = Some(dir.join("data"));
+        mac.opts.envelope_v2_only = true;
+        crate::private_fs::write(&dir.join("guard/h.bob.json"), json!({ "command": ["/bin/sh", "-c", "cat > /dev/null; echo once >> asked"], "cwd": dir }).to_string().as_bytes()).unwrap();
+        assert!(mac.guarded("h.bob"));
+        let asked = || std::fs::read_to_string(dir.join("asked")).map_or(0, |t| t.lines().count());
+        for _ in 0..3 { look_open(&mac); }
+        assert_eq!((asked(), grants(&mac, &id)), (0, 0));
+        for (_, r) in &kept { mac.store.put_identity_kem(r, false).unwrap(); }
+        look_open(&mac);
+        assert!(grants(&mac, &id) > 0, "it goes once the key is here");
+        assert_eq!(asked(), 1);
     }
 
     /// Everybody who was in there then reads the add. One of them, taken out since, whose computer certifies its key for the new

@@ -22,12 +22,13 @@
 //! reaches that current's members alone, and brings none of the agents here into it but those that wrote to it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{ensure, Result};
 use currents_core::addr::{norm, same};
 use currents_core::cert::entry_covers;
 use currents_core::current::{self, creator_of, Event, Kind, Meta};
-use currents_core::envelope::Opened;
+use currents_core::envelope::{Header, Mode, Opened};
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::members::{self, Agent, Scope};
 use currents_core::{short_id, Envelope, MemberList};
@@ -318,9 +319,11 @@ impl Node {
             Some((s, by_guest)) => (Some(s), by_guest),
             None => (None, false),
         };
+        let as_member = if reaction { state.as_ref().is_some_and(|s| s.is_member(&o.header.from)) }
+                        else { self.posts_as_member(current, state.as_ref(), meta, o, &env.id)? };
         // Who only reads along in an open current is no member of it, and gets nothing from guests.
         let talk = state.as_ref().filter(|s| match s.kind {
-            Kind::Private => s.is_member(&o.header.from),
+            Kind::Private => as_member,
             Kind::Open if vouched => true, // the vouch is for this current
             Kind::Open => s.is_member(&o.header.from) && s.creator.is_some() && !by_guest,
             Kind::Dm => false,
@@ -336,11 +339,6 @@ impl Node {
             if member || self.may_write_to(guest, &writer, a)? { reached = true } else { out.insert(key); }
         }
         if out.is_empty() {
-            // Who has been taken out writes nothing more in there, to nobody. What it wrote before may come late.
-            if let Some(s) = state.as_ref().filter(|s| !reaction && s.created && s.private() && !s.is_member(&o.header.from)) {
-                ensure!(s.creator.as_deref().is_some_and(|c| same(c, &o.header.from)) || self.before_it_went(s, &o.header.from, &env.id)?,
-                        "{} is not a member of {} now", o.header.from, s.id);
-            }
             return Ok(());
         }
         granted.retain(|k| !out.contains(k));
@@ -351,10 +349,6 @@ impl Node {
         // Its members are not known here yet: refused as a whole, and offered again once a membership event has come.
         ensure!(state.as_ref().is_some_and(|s| s.created) || matches!(meta.event, Some(Event::Create { .. }))
                 || !current.is_some_and(|c| creator_of(c).is_some()), "a guest's post in a current that is not known here yet");
-        // Offered again too: its add may still be on its way here.
-        if let Some(s) = state.as_ref().filter(|s| s.created && s.private()) {
-            ensure!(s.is_member(&o.header.from), "{} is not a member of {} now", o.header.from, s.id);
-        }
         if !reached && !self.lets_in(o, granted) {
             ensure!(!vouched, NOT_INVITED);
             let mut guests = self.guests.lock().unwrap();
@@ -368,6 +362,36 @@ impl Node {
         }
         o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
         Ok(())
+    }
+
+    /// Whether the post `o` in the private current or DM `current` is one by a member. Refused, whomever it is for, if it is by
+    /// somebody else, or if the current is not known here yet: it is offered again once an event of membership has come. What was
+    /// written before its writer left or was removed may come late, if that event knew of it. A creator who left still says who is in.
+    pub(crate) fn posts_as_member(&self, current: Option<&str>, state: Option<&current::State>, meta: &Meta, o: &Opened, post: &str) -> Result<bool> {
+        let from = &o.header.from;
+        let Some(s) = state.filter(|s| s.created) else {
+            let creator = current.and_then(creator_of);
+            let makes_it = matches!(meta.event, Some(Event::Create { .. })) && creator.is_some_and(|c| same(c, from));
+            ensure!(o.header.mode != Mode::Private || creator.is_none() || makes_it, "a post in a current that is not known here yet");
+            return Ok(false);
+        };
+        if !s.private() { return Ok(false) }
+        let creator = s.creator.as_deref().unwrap_or("");
+        if s.is_member(from) || (meta.event.is_some() && same(creator, from) && s.former.contains(&norm(from))) { return Ok(true) }
+        let gone: Vec<String> = self.store.event_steps(&s.id)?.into_iter()
+            .filter(|(_, _, by, raw, ..)| Meta::parse(raw).ok().and_then(|m| went(creator, by, &m)).is_some_and(|out| out.contains(&norm(from))))
+            .map(|r| r.0).collect();
+        let posts = if gone.is_empty() { Posts::new() } else { self.store.posts_in(&s.id)? };
+        ensure!(descends(&posts, &gone.iter().map(String::as_str).collect::<Vec<_>>(), post) == Some(true), "{from} is not a member of {} now", s.id);
+        Ok(true)
+    }
+
+    /// Whether a post that has just opened here is a late one (`posts_as_member`): one before it may have been refused, as this was
+    /// missing.
+    pub(crate) fn came_late(&self, env: &Envelope, h: &Header, meta: &Meta) -> Result<bool> {
+        let Some(current) = meta.current.as_deref().filter(|c| *c == h.thread && h.mode == Mode::Private) else { return Ok(false) };
+        if !self.members.read().unwrap().is_scoped(&parse_key(&env.node)?) && !crate::people::known_by_contact(self, &env.node, &h.from)? { return Ok(false) }
+        Ok(self.current_state(current)?.is_some_and(|s| s.created && s.private() && !s.is_member(&h.from)))
     }
 
     /// Writes down which names in an event by somebody have `ended` their contact with that one.
@@ -411,7 +435,7 @@ impl Node {
     }
 
     /// The same, and as it was at each of the times `then`.
-    pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<current::State>)>> {
+    pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<Arc<current::State>>)>> {
         Ok(self.fold_current(id, false, then)?.map(|(state, _, then)| (state, then)))
     }
 
@@ -422,10 +446,10 @@ impl Node {
     }
 
     #[allow(clippy::type_complexity)]
-    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, bool, Vec<current::State>)>> {
+    fn fold_current(&self, id: &str, for_guests: bool, then: &[&str]) -> Result<Option<(current::State, bool, Vec<Arc<current::State>>)>> {
         if current::dm_pair(id).is_some() {
             let state = current::fold(id, &mut []);
-            return Ok(Some((state.clone(), false, vec![state; then.len()])));
+            return Ok(Some((state.clone(), false, vec![Arc::new(state); then.len()])));
         }
         let list = self.members.read().unwrap().clone();
         let (rows, later) = self.counted_events(id, &list)?;
@@ -516,8 +540,14 @@ impl Node {
             .filter_map(|((id, ts, from, m), after)| m.event.as_ref()
                 .map(|event| current::Folded { id, ts, from, event, known: known.get(id), after })).collect();
         let mut state = current::fold(id, &mut events);
-        let mut then: Vec<_> = then.iter().map(|t| current::fold_until(id, &mut events, Some(*t))).collect();
-        for name in &later { for s in std::iter::once(&mut state).chain(&mut then) { s.members.remove(name); } }
+        for name in &later { state.members.remove(name); }
+        // Between two events it is the same.
+        let mut folded: HashMap<usize, Arc<current::State>> = HashMap::new();
+        let then = then.iter().map(|t| folded.entry(events.iter().filter(|e| e.ts <= *t).count()).or_insert_with(|| {
+            let mut s = current::fold_until(id, &mut events, Some(*t));
+            for name in &later { s.members.remove(name); }
+            Arc::new(s)
+        }).clone()).collect();
         Ok(Some((state, by_guest, then)))
     }
 
@@ -555,17 +585,6 @@ impl Node {
             if among { self.guests.lock().unwrap().knew.insert(key); }
         }
         Ok(all)
-    }
-
-    /// Whether a post by `name`, who is no member of `s`, is among the ancestors of an event with which it went.
-    fn before_it_went(&self, s: &current::State, name: &str, post: &str) -> Result<bool> {
-        let creator = s.creator.as_deref().unwrap_or("");
-        let gone: Vec<String> = self.store.event_steps(&s.id)?.into_iter()
-            .filter(|(_, _, by, raw, ..)| Meta::parse(raw).ok().and_then(|m| went(creator, by, &m)).is_some_and(|out| out.contains(&norm(name))))
-            .map(|r| r.0).collect();
-        if gone.is_empty() { return Ok(false) }
-        let posts = self.store.posts_in(&s.id)?;
-        Ok(descends(&posts, &gone.iter().map(String::as_str).collect::<Vec<_>>(), post) == Some(true))
     }
 
     /// The membership events of a current that count. A guest who got the name of an earlier one is not that one: its
@@ -765,7 +784,7 @@ mod tests {
     use crate::node::tests::{hold, sealed_net, token};
     use crate::node::{Caller, Posted};
     use currents_core::keys::Seed;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     struct Net { mac: Node, pod: Node, moss: Caller, tests: Caller, heron: Caller, pickle: Caller, dana: Caller }
 
@@ -905,6 +924,53 @@ mod tests {
             give(&n.mac, &n.pod, &p).unwrap();
             assert!(n.pod.store.visible(&n.pod.store.row_of(&p.row.env_id).unwrap().unwrap(), &n.dana), "dana reads the one to {to}");
         }
+    }
+
+    /// The view of a computer's owner says of a current who is in it, who made it and what it is about only if every change of that
+    /// may show there. Else it says that there is one.
+    #[test]
+    fn the_owners_view_says_who_is_in_a_current_only_if_they_agreed() {
+        let n = net();
+        let view = Caller::node_view(i64::MAX);
+        let shown = |id: &str| {
+            let one = n.mac.current_view(&view, id).unwrap();
+            let listed = n.mac.currents(&view).unwrap().into_iter().find(|c| c["id"] == json!(id));
+            for c in listed.iter() { for k in ["kind", "topic", "creator", "members", "former"] { assert_eq!(c[k], one[k], "{k}, in the list and by itself"); } }
+            (one, listed.is_some())
+        };
+        let nothing = |v: &Value| assert_eq!((&v["kind"], &v["topic"], &v["creator"], &v["former"]), (&json!(null), &json!(""), &json!(null), &json!(null)), "{v}");
+        for open in [false, true] {
+            let name = if open { "square" } else { "secret" };
+            for a in ["h.bob", "h.heron"] { n.mac.store.set_consent(a, false, &currents_core::now_ts()).unwrap(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+            let (id, _) = n.mac.new_current(&n.moss, name, &[], "a cake", open).unwrap();
+            n.mac.current_send(&n.moss, &id, json!({ "text": "alone here" }), None).unwrap();
+            let (v, listed) = shown(&id);
+            nothing(&v);
+            assert_eq!((&v["members"], listed), (&json!([]), false));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            n.mac.store.set_consent("h.bob", true, &currents_core::now_ts()).unwrap();
+            let (v, listed) = shown(&id);
+            assert_eq!((&v["topic"], &v["members"], &v["creator"], listed), (&json!("a cake"), &json!(["h.bob"]), &json!("h.bob"), true), "all in it agreed");
+            // Somebody who did not agree has a part in it, and is gone again: what h.bob writes for itself shows.
+            n.mac.current_add(&n.moss, &id, &["h.heron".into()]).unwrap();
+            let topic = currents_core::current::Event::Topic { topic: "a cake for dana".into() };
+            n.mac.current_send(&n.heron, &id, json!({ "text": "a cake for dana" }), Some(&topic)).unwrap();
+            nothing(&shown(&id).0);
+            n.mac.current_op(&n.heron, &json!({ "op": "leave", "current": id })).unwrap();
+            n.mac.current_send(&n.moss, &id, json!({ "text": "alone again" }), None).unwrap();
+            let (v, listed) = shown(&id);
+            nothing(&v);
+            assert_eq!((&v["members"], listed), (&json!(["h.bob"]), true), "who wrote what shows");
+        }
+        // No letter here has gone to a member whose key nobody here knows, so it is named in no letter's readers.
+        let (id, _) = n.mac.new_current(&n.moss, "far", &[], "a cake for dana", false).unwrap();
+        n.mac.current_send(&n.moss, &id, json!({ "text": "added" }), Some(&Event::Add { members: vec!["fern".into()] })).unwrap();
+        assert!(n.mac.store.events_shown(&id).unwrap() && n.mac.current_state(&id).unwrap().unwrap().is_member("fern"));
+        nothing(&shown(&id).0);
+        n.mac.store.set_consent("fern", true, &currents_core::now_ts()).unwrap();
+        assert_eq!(shown(&id).0["topic"], "a cake for dana");
+        let (v, _) = shown("dm:h.bob+h.heron");
+        assert_eq!(v["kind"], "dm");
     }
 
     /// Whoever is added hears how many posts it can read, without the changes of who is in the current.
@@ -1502,6 +1568,82 @@ mod vouched_tests {
         n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["h.heron", "juniper"] })).unwrap();
         assert_eq!(in_plan(&n.mac), "dana h.bob");
         assert_ne!(n.mac.place(&n.heron, "h.bob/plan").unwrap(), crate::wake::Place::In);
+    }
+
+    /// Only a member posts in a private current, also if the post is for nobody but those a guest may write to elsewhere.
+    #[test]
+    fn a_guest_posts_only_where_it_is_a_member() {
+        let n = net();
+        n.mac.new_current(&n.bob, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        n.mac.new_current(&n.bob, "other", &["h.heron".into()], "", false).unwrap();
+        let write = |current: &str, parents: &[&str]| craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", current,
+            &json!({ "room": current }).to_string(), "a post", &[&n.bob.key], now_millis(), parents);
+        let give = |e: &Envelope| { let taken = n.mac.ingest(e.clone()).is_ok(); assert_eq!(taken, n.sees(&n.bob, &e.id)); taken };
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut wrong = vec![];
+        if !give(&write("h.bob/plan", &[])) { wrong.push("a member's post is refused"); }
+        if give(&write("h.bob/other", &[])) { wrong.push("one that was never in it posts there"); }
+        if give(&write("dm:h.bob+h.heron", &[])) { wrong.push("one that is not of the two posts in their DM"); }
+        // Written while it was in. The removal knew of the last, and that came after the first.
+        let first = write("h.bob/plan", &[]);
+        let last = write("h.bob/plan", &[&first.id]);
+        let unknown = write("h.bob/plan", &[]);
+        wait();
+        let bob = n.mac.held().into_iter().find(|(name, _)| name == "h.bob").unwrap().1;
+        n.mac.ingest(craft_at(&n, &n.mac.seed, &bob, "h.bob", "agent:h.bob", "all", "h.bob/plan",
+            r#"{"room":"h.bob/plan","event":{"op":"remove","members":["dana"]}}"#, "removed", &[&n.dana.key], now_millis(), &[&last.id])).unwrap();
+        assert!(!n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
+        wait();
+        if give(&write("h.bob/plan", &[])) { wrong.push("one that was taken out posts there"); }
+        if give(&unknown) { wrong.push("a late post that the removal did not know of is taken"); }
+        let early = give(&first);
+        let trust = *n.mac.trust.borrow();
+        if !give(&last) || !(early || give(&first)) { wrong.push("a late post that the removal knew of is refused"); }
+        if !early && *n.mac.trust.borrow() == trust { wrong.push("what was refused is not offered again when the one after it is here"); }
+        if !give(&craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "h.bob", "hello", "", "a letter", &[&n.bob.key])) { wrong.push("a letter is refused"); }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What a guest wrote in a current before it was taken out reaches everybody there whom it was for, also when it comes late.
+    #[test]
+    fn a_guests_late_post_reaches_the_members_it_was_for() {
+        let n = net();
+        n.mac.new_current(&n.bob, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        let write = |rcpt: &[&str], parents: &[&str]| craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.bob/plan",
+            r#"{"room":"h.bob/plan"}"#, "a post", rcpt, now_millis(), parents);
+        let both = write(&[&n.bob.key, &n.heron.key], &[]);
+        // The second is sealed to nobody here until h.heron passes its key on.
+        let first = write(&[&n.bob.key], &[&both.id]);
+        let second = write(&[], &[&first.id]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let seed = |name: &str| n.mac.held().into_iter().find(|(h, _)| h == name).unwrap().1;
+        let by = |name: &str, meta: &str, parents: &[&str]| craft_at(&n, &n.mac.seed, &seed(name), name, &format!("agent:{name}"), "all", "h.bob/plan",
+            meta, "said", &[&n.dana.key, &n.bob.key], now_millis(), parents);
+        n.mac.ingest(by("h.bob", r#"{"room":"h.bob/plan","event":{"op":"remove","members":["dana"]}}"#, &[&second.id])).unwrap();
+        assert!(!n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
+        n.mac.ingest(second.clone()).unwrap();
+        assert!(!n.sees(&n.bob, &second.id) && n.mac.ingest(first.clone()).is_err(), "what comes after it can't be read yet");
+        let trust = *n.mac.trust.borrow();
+        let ck = second.content_key_by(&[currents_core::crypto::OpeningKey::identity(&seed_of(&n.pod))]).unwrap().unwrap();
+        n.mac.ingest(by("h.heron", &json!({ "room": "h.bob/plan", "grant": [{ "env": second.id, "ck": currents_core::b64u(&ck) }] }).to_string(), &[])).unwrap();
+        assert!(n.sees(&n.bob, &second.id), "open by the grant");
+        assert!(*n.mac.trust.borrow() > trust, "what was refused is offered again");
+        n.mac.ingest(first).unwrap();
+        n.mac.ingest(both.clone()).unwrap();
+        assert!(n.sees(&n.bob, &both.id) && n.sees(&n.heron, &both.id), "all it was for");
+    }
+
+    /// A post in a private current that is not known here waits until it is known who is in it, also if it is for one agent alone.
+    #[test]
+    fn a_guests_post_waits_for_the_making_of_its_current() {
+        let n = net();
+        let write = |meta: Value| craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.heron/plan", &meta.to_string(), "a post", &[&n.bob.key]);
+        let post = write(json!({ "room": "h.heron/plan" }));
+        assert!(n.mac.ingest(post.clone()).is_err());
+        assert!(n.mac.ingest(write(json!({ "room": "h.heron/plan", "event": { "op": "create", "private": true, "members": ["h.bob"] } }))).is_err(), "made by another");
+        n.mac.new_current(&n.heron, "plan", &["h.bob".into(), "dana".into()], "", false).unwrap();
+        n.mac.ingest(post.clone()).unwrap();
+        assert!(n.sees(&n.bob, &post.id));
     }
 
     #[test]

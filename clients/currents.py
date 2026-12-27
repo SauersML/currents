@@ -1026,7 +1026,8 @@ def change_trust(path, change):
             except PermissionError:
                 if os.name != "nt":
                     raise
-                raise Busy("the trust file %s is busy: another program has it open, so it was left as it is; try again" % path) from None
+                raise Busy("the trust file %s is busy: another program has it open, so it was left as it is; try again. If it "
+                           "stays so, look whether this user may write that file" % path) from None
         time.sleep(0.1)
     else:
         raise Fail("the trust file %s keeps changing, so it was left as it is; try again" % path)
@@ -4946,6 +4947,33 @@ def cmd_join(a):
         if not out:
             raise
         inv = {"names": out["names"], "network": out["network"]}
+    with joining(config):
+        join_network(a, config, inv)
+
+
+@contextlib.contextmanager
+def joining(config):
+    # One join at a time on this computer, from its first look until whoever invited has answered: before that a network that somebody here is
+    # just joining looks like one that nobody uses, and a second join would put it aside. So the second waits, and then sees what is so.
+    folder = os.path.dirname(config)
+    setting_up(config)  # makes the folder
+    lock = _CursorLock(os.path.join(folder, "joining"), time.time())
+    try:
+        lock.__enter__()
+    except TimeoutError:
+        sys.stderr.write("currents: another command on this computer is just joining a network; waiting until it is done\n")
+        lock = _CursorLock(os.path.join(folder, "joining"), time.time() + JOIN_TURN + 120)
+        try:
+            lock.__enter__()
+        except TimeoutError:
+            raise Fail("another command on this computer is still joining a network, so nothing was changed. Run this again when it is done") from None
+    try:
+        yield
+    finally:
+        lock.__exit__()
+
+
+def join_network(a, config, inv):
     if has_config(config) and network_at(config) not in (None, inv["network"]) and "relay" in inv and not never_joined(config) and left_alone(config):
         with setting_up(config):
             change_network(config, inv, a)

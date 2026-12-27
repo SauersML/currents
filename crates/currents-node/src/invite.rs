@@ -546,8 +546,13 @@ pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &
             Edit::Held(e) => {
                 if held.get_or_insert_with(std::time::Instant::now).elapsed() >= HELD {
                     tracing::warn!("the trust file is held by another program: {e}");
-                    return Err(ApiError { retry_after: Some(1), ..ApiError::new(503,
-                        "the trust file of this node is busy: another program has it open. Nothing was changed; run the same command again") });
+                    // Windows says "access denied" (5) of a file that is being replaced, and of one that this user may not have.
+                    return Err(ApiError { retry_after: Some(1), ..ApiError::new(503, if e.raw_os_error() == Some(5) {
+                        "the trust file of this node is busy: another program has it open, or the user this node runs as may not write it. Nothing was \
+                         changed; run the same command again, and if it stays so, look at the rights of that file"
+                    } else {
+                        "the trust file of this node is busy: another program has it open. Nothing was changed; run the same command again"
+                    }) });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }

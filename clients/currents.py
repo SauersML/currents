@@ -8514,11 +8514,18 @@ def pace_path(name):
     return os.path.join(DIR, "notify", "pace-%s.json" % safe_name(name))
 
 
-def pace_state(name):
+def pace_state(name, sure=False):
+    # SURE: for whoever writes it back or shows it. A file that is refused for good is then an error, and not an empty one. A waiter
+    # rather wakes too early than never.
     try:
-        with open(pace_path(name), encoding="utf-8") as f:
+        with open_held(pace_path(name), encoding="utf-8") as f:
             state = json.load(f)
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
+        state = {}
+    except OSError:
+        if sure:
+            raise Busy("the file %s can't be read now, so nothing was changed in it. Try again; if it stays so, look whether this user "
+                       "may read that file" % pace_path(name)) from None
         state = {}
     return state if isinstance(state, dict) else {}
 
@@ -8526,7 +8533,7 @@ def pace_state(name):
 def pace_change(name, change):
     os.makedirs(os.path.dirname(pace_path(name)), mode=0o700, exist_ok=True)
     with _CursorLock(pace_path(name)):
-        state = pace_state(name)
+        state = pace_state(name, sure=True)
         change(state)
         write_private(pace_path(name), json.dumps(state))
 
@@ -8552,8 +8559,11 @@ def by_a_person(prompt):
 
 def pace_typed(name):
     # A person typed in NAME's session: whatever the agents did among themselves, somebody looks at it now.
-    if pace_state(name).get("wakes"):
-        pace_change(name, lambda state: pace_again(state, time.time()))
+    try:
+        if pace_state(name).get("wakes"):
+            pace_change(name, lambda state: pace_again(state, time.time()))
+    except (Fail, OSError) as e:
+        notify_log("%s: pace: %s" % (name, e))  # the letters that this prompt brings count for more
 
 
 def pace_counts(state, m):
@@ -8675,7 +8685,7 @@ def cmd_notify_pace(a):
                 choice[x] = a.pace
             pace_again(state, time.time())
         pace_change(name, change)
-    state = pace_state(name)
+    state = pace_state(name, sure=True)
     choice, wakes = state.get("choice", {}), state.get("wakes") or []
     print("everybody: %s" % choice.get("all", "normal"))
     for x in sorted(set(choice) - {"all"}):

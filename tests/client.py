@@ -2328,6 +2328,39 @@ def settings_held():
     print("ok: a settings file that its program has open is waited for")
 
 
+def pace_held_file():
+    """What somebody chose with `notify pace` outlasts a moment in which Windows lets nobody read the file, and no letter is lost to it."""
+    choice, wrong = {"choice": {"all": "gather"}, "since": 1, "wakes": [[1, ["fern"]]], "time": time.time(), "seq": 3}, []
+    letter = {"seq": 4, "from": "fern"}
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        for times in (3, 10 ** 6):
+            for name, run in (("pace_woke", lambda im: im.pace_woke({"name": "moss"}, [letter])), ("pace_typed", lambda im: im.pace_typed("moss")),
+                              ("notify pace", lambda im: im.cmd_notify_pace(im.argparse.Namespace(as_=None, who="fern", pace="fast"))),
+                              ("notify pace, shown", lambda im: im.cmd_notify_pace(im.argparse.Namespace(as_=None, who=None, pace=None)))):
+                im = load()
+                im.DIR, im.load_identity = os.path.join(d, "%s%d" % (name, times)), lambda *x: {"name": "moss"}
+                path, out, said = im.pace_path("moss"), io.StringIO(), ""
+                im.write_private(path, json.dumps(choice))
+                slept = refused(im, path, times)
+                try:
+                    with contextlib.redirect_stdout(out):
+                        run(im)
+                except im.Fail as e:
+                    said = str(e)
+                with open(path, encoding="utf-8") as f:
+                    now = json.load(f)
+                shown = name.startswith("notify")
+                if now.get("choice", {}).get("all") != "gather" or times > 3 and now != choice:
+                    wrong.append("%s, %d times: the file is now %s" % (name, times, now))
+                if (times > 3 and shown) != ("can't be read now" in said) or shown and times == 3 and "everybody: gather" not in out.getvalue():
+                    wrong.append("%s, %d times: it said %r" % (name, times, said + out.getvalue()))
+                if not 0 < sum(slept) < 1.1:
+                    wrong.append("%s, %d times: waited %.1f s" % (name, times, sum(slept)))
+    assert not wrong, "\n".join(wrong)
+    print("ok: what notify pace was told outlasts a moment in which the file can't be read")
+
+
 def trust_file_held():
     """A trust file that Windows lets nobody read is not taken for an empty one: whoever needs it waits a second at most, says that
     it is busy, and changes nothing. First with an open() that refuses; then, on Windows, with a file that another handle holds."""
@@ -5077,6 +5110,7 @@ if __name__ == "__main__":
     trust_file_held()
     trust_file_changed_meanwhile()
     settings_held()
+    pace_held_file()
     networks()
     guard()
     cursor_lock_windows()

@@ -1847,6 +1847,22 @@ pub(crate) fn take_kems(node: &Node, kems: &[currents_core::kem::IdentityKem], f
     (failed, unknown)
 }
 
+/// Those of `kems` that `take_kems` left out because they are of nobody known here.
+fn of_nobody_yet(node: &Node, mut kems: Vec<currents_core::kem::IdentityKem>) -> Vec<currents_core::kem::IdentityKem> {
+    kems.truncate(MAX_KEMS);
+    if kems.is_empty() { return kems; }
+    let known = node.known_identities();
+    kems.retain(|r| parse_key(&r.key).is_ok_and(|k| !known.contains(&k)));
+    kems
+}
+
+/// Takes those of `early` whose identity has become known since, by the same checks, and leaves the others in it.
+fn take_early(node: &Node, early: &mut Vec<currents_core::kem::IdentityKem>, peer: &EndpointId) {
+    if early.is_empty() { return; }
+    take_kems(node, early, &peer.fmt_short().to_string());
+    *early = of_nobody_yet(node, std::mem::take(early));
+}
+
 /// Whose key records this node takes.
 fn whom(mut known: std::collections::HashSet<[u8; 32]>, nodes: &std::collections::HashSet<[u8; 32]>) -> std::collections::HashSet<[u8; 32]> {
     known.extend(nodes);
@@ -2199,8 +2215,12 @@ impl Ctx {
             if let Err(e) = block_in_place(|| note_relays(node, &key, &theirs)) { tracing::warn!("keeping which relays a peer uses: {e:#}"); }
         }
         let (kel_first, kel_more) = (std::mem::take(&mut trust.kel), trust.kel_more);
+        // Whose the others are may come with the certificates and the letters of this same sync. A peer that is gone after it
+        // isn't asked again, and then nobody could seal for whom it brought.
+        let mut early = Vec::new();
         block_in_place(|| {
             kept.keys = take_keys(node, peer, &network, &trust, now, had);
+            early = of_nobody_yet(node, std::mem::take(&mut trust.kems));
             if let Err(e) = node.note_turned_away(&trust.turned_away, peer.as_bytes()) {
                 tracing::warn!("telling of letters that were not taken: {e:#}");
             }
@@ -2222,6 +2242,7 @@ impl Ctx {
         } else {
             self.apply_trust(trust, crate::store::MAX_SYNC_CERTS).await?;
         }
+        block_in_place(|| take_early(node, &mut early, &peer));
         let began = currents_core::now_millis();
         // Key event logs before envelopes (mail from a rotated key needs the rotation), paged.
         let mut kel_complete = true;
@@ -2390,6 +2411,7 @@ impl Ctx {
             Ok(())
         }.await;
         added += store(held).await?; // also when the peer stopped answering halfway
+        block_in_place(|| take_early(node, &mut early, &peer));
         fetched?;
         // Receipts last, once this exchange brought the certificates and mail they refer to. One fetch per sync,
         // whether or not anything is held, acknowledging the last: the exchange looks the same.
@@ -4292,6 +4314,29 @@ mod tests {
             let r = Resp { keys_mark: Some("m".into()), hybrid_keys: vec![NodeHybridKey::issue(&ops.seed, &list.network, epoch, &Seed::generate())], ..Default::default() };
             assert!(take_keys(&pod, peer, &list.network, &r, currents_core::now_millis(), None).is_some());
         }
+    }
+
+    /// Somebody new brings its certificate and its keys in one answer, and may be gone after it. The keys come first in it,
+    /// when nobody here knows whose they are.
+    #[test]
+    fn keys_that_come_before_their_owner_are_taken_in_the_same_sync() {
+        let (mac, pod, ..) = crate::node::tests::sealed_net();
+        let peer = EndpointId::from_bytes(&mac.me()).unwrap();
+        let (new, stranger) = (Seed::generate(), Seed::generate());
+        let mut forged = new.kem_record(None);
+        forged.sig = stranger.kem_record(None).sig;
+        let mut early = of_nobody_yet(&pod, vec![new.kem_record(None), stranger.kem_record(None), mac.seed.kem_record(None)]);
+        assert_eq!(early.len(), 2, "the node's own is of somebody known");
+        let has = |s: &Seed| !pod.store.identity_kem_records(&[fmt_key(&s.public())]).unwrap().is_empty();
+        take_early(&pod, &mut early, &peer);
+        assert!(!has(&new) && early.len() == 2, "not before it is known whose it is");
+        pod.members.write().unwrap().members.push(currents_core::Member {
+            name: "new".into(), sub: "agent:new".into(), key: fmt_key(&new.public()), aid: None, kel_sn: None });
+        take_early(&pod, &mut vec![forged], &peer);
+        assert!(!has(&new), "signed by somebody else");
+        take_early(&pod, &mut early, &peer);
+        assert!(has(&new) && !has(&stranger));
+        assert_eq!(early.iter().map(|r| r.key.clone()).collect::<Vec<_>>(), [fmt_key(&stranger.public())]);
     }
 
     /// A session that panics (or is stopped) leaves its peer free for the next one.

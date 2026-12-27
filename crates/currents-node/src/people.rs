@@ -1612,6 +1612,9 @@ fn offered(node: &Node, id: &str, version: u64) -> Result<()> {
     for a in here(node).iter().filter(|a| shared.iter().any(|e| entry_covers(e, &a.name))) {
         let open = {
             let (db, name) = (node.store.conn(), norm(&a.name));
+            let creator = creator_of(current).unwrap_or("");
+            let ended = db.prepare_cached("SELECT 1 FROM people_ended WHERE me = ? AND node = ? AND them = ? AND how != 'block'")?.exists([name.as_str(), home_of(id), &norm(creator)])?;
+            if ended || blocks_keeper(&db, id, &name)? { continue; }
             db.execute("DELETE FROM people_offers WHERE yes = 0 AND at < ?", [now_millis() - OFFERED_MS])?;
             let mut st = db.prepare_cached("SELECT grp FROM people_offers WHERE yes = 0 AND me = ? AND grp != ?")?;
             let others = st.query_map([&name, id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1700,13 +1703,18 @@ fn no_longer(node: &Node, id: &str, name: &str) {
 
 /// This node was put out of a current, or its owner took the creator's node off the trust file.
 fn leave(node: &Node, id: &str) -> Result<()> {
+    let pass = group(&node.store.read(), id)?.and_then(|c| c.pass);
+    let mut tell: Vec<String> = Vec::new();
+    for a in here(node) { if let Some(p) = &pass { if hears(node, p, &a.name)? { tell.push(a.name); } } }
     let was = {
         let mut db = node.store.conn();
         let tx = db.transaction()?;
         let was = group(&tx, id)?;
-        for t in ["people_lists", "people_entries", "people_in", "people_gone", "people_lost", "people_cards", "people_offers"] {
+        for t in ["people_lists", "people_entries", "people_in", "people_gone", "people_lost", "people_cards"] {
             tx.execute(&format!("DELETE FROM {t} WHERE grp = ?"), [id])?;
         }
+        // Whoever said no, or nothing yet, is not asked again.
+        tx.execute("DELETE FROM people_offers WHERE grp = ? AND yes > 0", [id])?;
         tx.execute("DELETE FROM people_asks WHERE grp = ? AND state != 'yes'", [id])?;
         tx.commit()?;
         was
@@ -1718,11 +1726,7 @@ fn leave(node: &Node, id: &str) -> Result<()> {
         let last = said.max(was.as_ref().map_or(0, |c| c.version)).max(h.left.get(id).copied().unwrap_or(0));
         h.left.insert(id.into(), last);
     }
-    if let Some(pass) = was.and_then(|c| c.pass) {
-        for a in here(node).iter().filter(|a| pass.covers(&a.name)) {
-            no_longer(node, id, &a.name);
-        }
-    }
+    for name in tell { no_longer(node, id, &name); }
     Ok(())
 }
 
@@ -1839,12 +1843,18 @@ fn welcome(node: &Node, pass: &Pass) -> Result<()> {
     };
     for name in before.iter().flat_map(|p| &p.names).filter(|n| !pass.covers(n)) {
         // Others of this computer are still in it.
+        let told = before.as_ref().map_or(Ok(false), |p| hears(node, p, name))?;
         node.store.conn().execute("DELETE FROM people_cards WHERE grp = ? AND me = ?", [&pass.list, &norm(name)])?;
-        no_longer(node, &pass.list, name);
+        if told { no_longer(node, &pass.list, name); }
     }
+    let mut others = false;
+    for a in here(node).iter().filter(|a| pass.covers(&a.name)) { others |= !said_yes(node, &node.store.read(), pass, &a.name)?; }
+    // Each agent here says yes for itself.
+    if others && pass.only { offered(node, &pass.list, 0)?; }
     if first && pass.only {
         let current = current_of(&pass.list);
-        for a in here(node).iter().filter(|a| pass.covers(&a.name)) {
+        for a in here(node) {
+            if !hears(node, pass, &a.name)? { continue; }
             news_notice(node, &a.name, &format!("You are in the current {current} now. It is for finding people: nothing is posted there. See who wants to be found, and \
                 ask to write to them: currents people {current}\nNobody there sees you until you say so: currents people me \"one sentence about you\"\nThen your name \
                 and that sentence are shown to everybody in it."));
@@ -2305,6 +2315,34 @@ fn is_or_of(member: &str, name: &str) -> bool {
     n == m || n.starts_with(&format!("{m}."))
 }
 
+/// Whether NAME here has blocked whoever keeps list `id`: that computer, or whoever made the current there. In a current of
+/// letters, whose list it asked for itself (`enter`), that is no matter of the list.
+fn blocks_keeper(db: &Connection, id: &str, name: &str) -> Result<bool> {
+    if db.prepare_cached("SELECT 1 FROM people_offers WHERE grp = ? AND me = ? AND yes = 2")?.exists([id, &norm(name)])? { return Ok(false); }
+    let creator = norm(creator_of(current_of(id)).unwrap_or(""));
+    let mut st = db.prepare_cached("SELECT what FROM guard_rules WHERE agent = ? AND kind = 'block' AND (until = 0 OR until > ?)")?;
+    let blocks = st.query_map(params![norm(name), now_millis()], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(blocks.iter().any(|w| crate::guard::covers(w, &creator, home_of(id))))
+}
+
+/// Whether NAME, which is in PASS, takes part in that list. A computer that is trusted in full says so itself, as after its
+/// invite. Of a guest's list only those do who said yes to it: by accepting it, or by naming the current they are in (`enter`).
+fn said_yes(node: &Node, db: &Connection, pass: &Pass, name: &str) -> Result<bool> {
+    let home = home_of(&pass.list);
+    let in_full = |l: &MemberList| l.nodes.iter().any(|n| n.key == home) && !l.scoped.iter().any(|s| s.key == home);
+    if home == me(node) || in_full(&node.members.read().unwrap()) { return Ok(true); }
+    let name = norm(name);
+    let args = [&pass.list, &name];
+    Ok(db.prepare_cached("SELECT 1 FROM people_offers WHERE grp = ? AND me = ? AND yes > 0")?.exists(args)?
+        || db.prepare_cached("SELECT 1 FROM people_cards WHERE grp = ? AND me = ? AND card IS NOT NULL")?.exists(args)?)
+}
+
+/// Whether NAME is to hear what becomes of the list of PASS. Whoever issued the pass is not told that somebody doesn't.
+fn hears(node: &Node, pass: &Pass, name: &str) -> Result<bool> {
+    let db = node.store.read();
+    Ok(pass.covers(name) && said_yes(node, &db, pass, name)? && !blocks_keeper(&db, &pass.list, name)?)
+}
+
 /// The lists `name` here is in, or the one called `current`: by the current's whole name, or its last part.
 fn pick(node: &Node, db: &Connection, name: &str, current: &str) -> Result<Vec<Group>, ApiError> {
     let want = norm(current);
@@ -2312,7 +2350,12 @@ fn pick(node: &Node, db: &Connection, name: &str, current: &str) -> Result<Vec<G
     for c in groups(db)? {
         let called = norm(c.name());
         if !want.is_empty() && called != want && called.split_once('/').is_none_or(|(_, n)| n != want) { continue; }
-        if my_pass(node, db, &c).is_some_and(|p| p.names.iter().any(|n| is_or_of(n, name))) { all.push(c); }
+        let Some(pass) = my_pass(node, db, &c) else { continue };
+        for n in pass.names.iter().filter(|n| is_or_of(n, name)) {
+            // Whoever blocks its keeper and stands in the list can still take that back.
+            let listed = db.prepare_cached("SELECT 1 FROM people_cards WHERE grp = ? AND me = ?")?.exists([&c.id, &norm(name)])?;
+            if said_yes(node, db, &pass, n)? && (listed || !blocks_keeper(db, &c.id, n)?) { all.push(c); break; }
+        }
     }
     if all.is_empty() {
         return Err(bad(409, if want.is_empty() { "you are in no current with a list yet. That comes with an invite into one for finding people, or name a private \
@@ -2340,6 +2383,11 @@ async fn enter(node: &Arc<Node>, who: &Caller, current: &str) -> Result<(), ApiE
         };
         let id = list_id(&home.key, &current);
         if home.key == me(n) { open_list(n, &id, false)?; return Ok(None); }
+        // Whoever is a member and names the current asks for its list by that.
+        for m in state.iter().flat_map(|s| s.members.keys()).filter(|m| is_or_of(m, &who.name)) {
+            n.store.conn().execute("INSERT INTO people_offers (grp, me, yes, version, at) VALUES (?, ?, 2, 0, ?) ON CONFLICT DO UPDATE SET yes = 2",
+                                   params![id, norm(m), now_millis()])?;
+        }
         Ok(Some((id, home)))
     }).await?;
     let Some((id, home)) = from else { return Ok(()) };
@@ -2558,13 +2606,14 @@ fn show(node: &Node, who: &Caller, current: &str, late: &HashSet<String>) -> Res
     let mut blocked_st = db.prepare("SELECT DISTINCT l.them FROM people_last l JOIN guard_rules g ON g.agent = l.me AND g.kind = 'block' AND g.what = 'node:' || l.node
         WHERE l.me = ? AND (g.until = 0 OR g.until > ?) ORDER BY l.them")?;
     let blocked = blocked_st.query_map(params![mine, now_millis()], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-    let mut st = db.prepare("SELECT grp FROM people_offers WHERE yes = 0 AND me = ? AND grp NOT IN (SELECT grp FROM people_lists) ORDER BY at")?;
+    let mut st = db.prepare("SELECT grp FROM people_offers WHERE yes = 0 AND me = ? ORDER BY at")?;
     let offers = st.query_map([&mine], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     // Given back first: the state of a current is read with a connection of its own.
     drop((st, blocked_st, contacts_st));
     drop(db);
     let mut offered = Vec::new();
-    for o in offers { if node.current_state(current_of(&o))?.is_none() { offered.push(current_of(&o).to_string()); } }
+    let has = |o: &str| out.iter().any(|c| c["current"] == current_of(o));
+    for o in offers { if !has(&o) && node.current_state(current_of(&o))?.is_none() { offered.push(current_of(&o).to_string()); } }
     Ok(json!({ "name": who.name, "currents": out, "offered": offered, "asks": waiting, "blocked": blocked,
                "contacts": contacts.iter().map(|(t, c, s)| json!({ "name": t, "current": current_of(c), "since": ts_from_millis(*s) })).collect::<Vec<_>>() }))
 }
@@ -3694,6 +3743,104 @@ mod tests {
         heard(&b, &s.public(), &BTreeMap::from([(list_id(&key, "zebra/real"), 1)]));
         let r = accept(&b, &who(&b, "biscuit"), "zebra/real").unwrap();
         assert!(r, "{n} offers of one contact fill the table, {woke} news messages used; the offer of another contact is not known: accept {r}");
+    }
+
+    /// biscuit and pickle have agreed; pickle's computer may offer both agents of biscuit's its currents, as after an invite.
+    fn offering() -> (Node, Node, String) {
+        let (_, p, b, _) = tidepool();
+        agree(&p, &b);
+        edit_trust(&b, |list, _, _| { list.scoped.iter_mut().find(|s| s.key == me(&p)).unwrap().share.push("bun".into()); Ok(()) }).unwrap();
+        let id = list_id(&me(&p), "pickle/shells");
+        (p, b, id)
+    }
+
+    fn pass_for(p: &Node, b: &Node, id: &str, names: &[&str]) -> Pass {
+        let names: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), format!("mark of {n}"))).collect();
+        Pass::issue(&p.seed, &network(p), id, &me(b), &names, true, &now_ts())
+    }
+
+    fn about<'a>(all: &'a [String], what: &str) -> Vec<&'a String> {
+        all.iter().filter(|t| t.contains(what)).collect()
+    }
+
+    fn sees(n: &Node, name: &str, id: &str) -> bool {
+        pick(n, &n.store.read(), name, current_of(id)).is_ok()
+    }
+
+    #[test]
+    fn only_who_said_yes_is_in_the_list_of_a_guest() {
+        let (p, b, id) = offering();
+        // Without a word to bun: the two agreed on nothing.
+        edit_trust(&b, |list, _, _| { list.scoped.iter_mut().find(|s| s.key == me(&p)).unwrap().share.retain(|n| n != "bun"); Ok(()) }).unwrap();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+        assert!(accept(&b, &who(&b, "biscuit"), "pickle/shells").unwrap());
+        for names in [&["biscuit", "bun"][..], &["biscuit"], &["biscuit", "bun"]] {
+            welcome(&b, &pass_for(&p, &b, &id, names)).unwrap();
+            assert!(sees(&b, "biscuit", &id) && !sees(&b, "bun", &id), "{names:?}");
+        }
+        // The owner takes pickle's computer off the trust file: that is told to those who took part, too.
+        edit_trust(&b, |list, _, _| { list.scoped.retain(|s| s.key != me(&p)); list.nodes.retain(|n| n.key != me(&p)); Ok(()) }).unwrap();
+        due(&b, Duration::from_secs(30)).unwrap();
+        let (one, other) = (told(&b, "biscuit"), told(&b, "bun"));
+        assert_eq!((about(&one, "You are in the current pickle/shells now").len(), about(&one, "no longer in the list").len()), (1, 1));
+        assert!(about(&other, "pickle/shells").is_empty(), "{other:?}");
+    }
+
+    #[test]
+    fn whoever_comes_to_a_list_later_is_asked_first() {
+        let (p, b, id) = offering();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+        b.store.conn().execute("DELETE FROM people_offers WHERE me = 'bun'", []).unwrap();
+        assert!(accept(&b, &who(&b, "biscuit"), "pickle/shells").unwrap());
+        welcome(&b, &pass_for(&p, &b, &id, &["biscuit"])).unwrap();
+        welcome(&b, &pass_for(&p, &b, &id, &["biscuit", "bun"])).unwrap();
+        assert!(!sees(&b, "bun", &id));
+        assert_eq!(show(&b, &who(&b, "bun"), "", &HashSet::new()).unwrap()["offered"], json!(["pickle/shells"]));
+        assert!(accept(&b, &who(&b, "bun"), "pickle/shells").unwrap());
+        assert!(sees(&b, "bun", &id) && sees(&b, "biscuit", &id));
+        let v = show(&b, &who(&b, "bun"), "", &HashSet::new()).unwrap();
+        assert!(v["offered"] == json!([]) && v["currents"][0]["current"] == "pickle/shells");
+    }
+
+    #[test]
+    fn whoever_turned_somebody_away_is_offered_nothing_by_them() {
+        let offers = |b: &Node| about(&told(b, "bun"), "would like to have you").len();
+        for how in ["", "block", "no", "end"] {
+            let (p, b, id) = offering();
+            match how {
+                "" => {}
+                "block" => b.block("bun", &format!("node:{}", me(&p)), 0).unwrap(),
+                _ => turn_away(&b.store.conn(), "bun", &me(&p), "pickle", how).unwrap(),
+            }
+            heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+            assert_eq!(offers(&b), (how.is_empty()) as usize, "{how}");
+            assert_eq!(about(&told(&b, "biscuit"), "would like to have you").len(), 1, "biscuit turned nobody away");
+        }
+        // A no counts for good, also when the others have been in and out.
+        let (p, b, id) = offering();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+        assert!(accept(&b, &who(&b, "biscuit"), "pickle/shells").unwrap() && decline(&b, &who(&b, "bun"), "pickle/shells").unwrap());
+        welcome(&b, &pass_for(&p, &b, &id, &["biscuit", "bun"])).unwrap();
+        super::leave(&b, &id).unwrap();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 9)]));
+        assert_eq!((offers(&b), about(&told(&b, "bun"), "pickle/shells").len()), (1, 1));
+    }
+
+    /// Whoever blocks the keeper hears nothing of its list any more, but can still take back its own card.
+    #[test]
+    fn whoever_blocks_a_keeper_hears_nothing_of_its_list() {
+        let (p, b, id) = offering();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+        for n in ["biscuit", "bun"] { assert!(accept(&b, &who(&b, n), "pickle/shells").unwrap()); }
+        welcome(&b, &pass_for(&p, &b, &id, &["biscuit", "bun"])).unwrap();
+        show_me(&b, &who(&b, "bun"), Some("I collect string"), false, "pickle/shells").unwrap();
+        let before = told(&b, "bun").len() + told(&b, "biscuit").len();
+        for n in ["biscuit", "bun"] { b.block(n, &format!("node:{}", me(&p)), 0).unwrap(); }
+        assert!(!sees(&b, "biscuit", &id));
+        show_me(&b, &who(&b, "bun"), None, false, "pickle/shells").unwrap();
+        welcome(&b, &pass_for(&p, &b, &id, &["bun"])).unwrap();
+        super::leave(&b, &id).unwrap();
+        assert_eq!(told(&b, "bun").len() + told(&b, "biscuit").len(), before);
     }
 
     /// A contact claims the highest version, biscuit is put out and looks itself, and is let in again.

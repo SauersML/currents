@@ -566,6 +566,16 @@ mod tests {
         assert!(!note.contains("they can read") && note.contains("h.bob invites them (currents invite --name dana.lab)"), "{note}");
     }
 
+    #[test]
+    fn each_of_many_added_at_once_is_told_with_its_own_invite() {
+        let (_mac, pod, _bob, dana) = two();
+        let names = ["dana.a", "dana.b", "dana.c", "dana.d", "dana.e"].map(String::from);
+        for n in &names { hold(&pod, n, &Seed::generate()); }
+        pod.certify_identities();
+        let note = pod.current_add(&dana, PLAN, &names).unwrap();
+        for n in &names { assert!(note.contains(&format!("currents invite --name {n}")), "{n}: {note}"); }
+    }
+
     /// The key is the right one, but a computer that the add didn't mean certifies it, too: a grant would be sealed to that one.
     #[test]
     fn a_computer_that_the_add_did_not_mean_gets_nothing() {

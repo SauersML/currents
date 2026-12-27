@@ -156,9 +156,10 @@ def works(what, new, extra=(), programs=None):
     # PROGRAMS: whether hooks and entries lead to the new program, where that isn't the same as the folder's name.
     programs = new if programs is None else programs
     ok = waited(lambda: cl("--as", "moss", "whoami")[0] == 0, 90)
-    said = cl("--as", "moss.tea", "read", "--latest", "50")[1]
+    said, tea = [cl("--as", who, "read", "--latest", "50")[1] for who in ("moss", "moss.tea")]
+    once = lambda text, where: len(re.findall(r"(?m)> %s\s*$" % re.escape(text), where)) == 1  # noqa: E731
     ok = check("%s: all mail is there once, and one node runs" % what, ok and len(running(NODES)[0]) == 1
-               and all(len(re.findall(r"(?m)> %s\s*$" % re.escape(t), said)) == 1 for t in list(LETTERS) + list(extra)), (running(NODES), said[-1500:])) and ok
+               and all(once(t, said) for t in LETTERS) and all(once(t, tea) for t in extra), (running(NODES), said[-1500:], tea[-600:])) and ok
     here, there = (NEW, OLD) if new else (OLD, NEW)
     ok = check("%s: one folder, where it belongs" % what, os.path.isdir(here) and not link(here) and (link(OLD) and os.path.samefile(OLD, NEW) if new else not os.path.lexists(there))
                and not [f for f in os.listdir(HOME) if f.startswith(".currents-moving")], os.listdir(HOME)) and ok
@@ -180,9 +181,9 @@ def works(what, new, extra=(), programs=None):
 
 def old_commands(what):
     old = os.path.join(SHARE, "islandmail")
-    said = [cl("--as", "moss.tea", "read", "--latest", "50", by="islandmail"),
-            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "islandmail.py"), "--as", "moss.tea", "read", "--latest", "50"),
-            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "currents.py"), "--as", "moss.tea", "read", "--latest", "50")]
+    said = [cl("--as", "moss", "read", "--latest", "50", by="islandmail"),
+            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "islandmail.py"), "--as", "moss", "read", "--latest", "50"),
+            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "currents.py"), "--as", "moss", "read", "--latest", "50")]
     check("%s: the old command and the old paths read the mail" % what, all(rc == 0 and LETTERS[0] in s for rc, s in said), said)
     rc, said = out(os.path.join(BIN, "islandmail-node.exe"), "--version")
     check("%s: the old node command is there" % what, rc == 0 and said.startswith("currents-node "), said)
@@ -212,10 +213,8 @@ def main():
         if v == "v0.4.4":
             rc, said = cl("start", "moss", "--no-relay", "--listen", "127.0.0.1:18701", "--no-notify", by="islandmail")
             check("v0.4.4 starts a node", rc == 0, said[-1500:])
-            cl("--as", "moss.tea", "whoami", by="islandmail")
-            waited(lambda: "moss.tea" in cl("--as", "moss", "who", by="islandmail")[1], 30)
             for t in LETTERS:
-                rc, said = cl("--as", "moss", "send", "--to", "moss.tea", t, by="islandmail")
+                rc, said = cl("--as", "moss", "send", "--to", "moss", t, by="islandmail")
                 check("a letter", rc == 0, said)
     os.makedirs(CLAUDE, exist_ok=True)
     with open(os.path.join(CLAUDE, "settings.json"), "w") as f:
@@ -223,6 +222,8 @@ def main():
     for args in (("restart",), ("autostart",), ("--as", "moss", "notify", "install"), ("--as", "moss", "notify", "attach", "--queue", "--codex", codex, "codex", THREAD)):
         rc, said = cl(*args)
         check("v0.5.8: currents %s" % " ".join(args[:4]), rc == 0, said[-1500:])
+    rc, said = cl("--as", "moss.tea", "whoami")
+    check("a second session has a name", rc == 0, said)
     waited(lambda: os.path.isdir(os.path.join(OLD, "notify")), 20)
     stop()
     copy(OLD, os.path.join(KEPT, "folder"))

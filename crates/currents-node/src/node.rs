@@ -6772,7 +6772,9 @@ pub(crate) mod tests {
         let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
         // The look.
         let (a, b) = (node_on([6u8; 32], &["alice"]), node_on([6u8; 32], &[]));
-        let reply = reply_of(&b, &make(&a, "bob", "alice/plan"), "bob");
+        // Both given out before Bob has joined: for a name that a computer here has there is no other invite.
+        let (plan, den) = (make(&a, "bob", "alice/plan"), make(&a, "bob", "alice/den"));
+        let reply = reply_of(&b, &plan, "bob");
         std::thread::scope(|s| {
             let not_yet = a.issuance.lock().unwrap();
             let join = s.spawn(|| answer(&a, &b, &reply));
@@ -6785,7 +6787,7 @@ pub(crate) mod tests {
         });
         assert_eq!(open(&a), ["alice/plan"], "after a look");
         // Bob's computer is put out by a hand in the file, and comes back with another invite while that list is taken in.
-        let reply = reply_of(&b, &make(&a, "bob", "alice/den"), "bob");
+        let reply = reply_of(&b, &den, "bob");
         let path = a.opts.members_file.clone().unwrap();
         let mut list = a.members.read().unwrap().clone();
         let key = fmt_key(&b.seed.public());

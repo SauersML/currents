@@ -4660,6 +4660,22 @@ def install_sh_says_a_broken_download():
     print("ok: install.sh says that a download broke off")
 
 
+def the_word_ID():
+    # `currents reply ID 'text'`, typed as the pages print it, answers nobody, also where a letter's ID begins with "id".
+    im, asked = load(), []
+    im.api = lambda ident, method, path, *a, **k: asked.append(path) or {"message": {"id": "iddphcfy"}}
+    for word in ("ID", " ID "):
+        try:
+            im.message({"name": "biscuit"}, word)
+            raise AssertionError("a letter was found for %r" % word)
+        except im.Fail as e:
+            assert str(e).startswith("a message id "), e  # which_letter goes by these words
+    assert not asked, asked
+    assert im.message({"name": "biscuit"}, "id")["id"] == "iddphcfy" and im.message({"name": "biscuit"}, "IDDP")["id"] == "iddphcfy"
+    assert asked == ["/api/messages/id", "/api/messages/iddp"], asked
+    print("PASS the word ID in a command is no letter's ID")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -4722,3 +4738,4 @@ if __name__ == "__main__":
     socket_timeout_handled()
     join_sh_sets_up_again()
     install_sh_says_a_broken_download()
+    the_word_ID()

@@ -754,6 +754,8 @@ def not_held_up(d):
             ("the same in bold", "'**' + " + both + " + '**'", "asLetter"), ("the same in a cell", "'| a |\\n|---|\\n| ' + " + both + " + ' |'", "asLetter"),
             ("all of it in turns", "('**a** `b` http://c.example \\u05d0 a \\u05d1\\n| x | y |\\n|--|--|\\n| 1 | \\u05d0 |\\n1. a\\n- b\\n> c\\n\\n').repeat(N / 77)", "asLetter"),
             ("Chinese characters with blanks", "'\\u6f22 '.repeat(N / 2)", "asLetter"), ("Japanese", "'\\u6f22\\u5b57\\u306e\\u6587\\u7ae0\\u3067\\u3059\\u3002'.repeat(N / 8)", "asLetter"),
+            ("mathematical signs with blanks", "'\\u2200 '.repeat(N / 2)", "asLetter"), ("emoji with blanks", "'\\u{1f600} '.repeat(N / 3)", "asLetter"),
+            ("letters no font of the page has", "'\\u014b \\u0180 \\u0080 '.repeat(N / 6)", "asLetter"), ("emoji in a cell", "'a\\n' + '\\u{1f600} '.repeat(N / 3)", "asTable"),
             ("Thai", "'\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27'.repeat(N / 7)", "asLetter"), ("Chinese characters in a cell", "'\\u6f22 '.repeat(N / 2)", "asTable"),
             ("a table file's row", "','.repeat(N)", "asTable"), ("a table file's cell in turns", both, "asTable"), ("a text file's line in turns", both, "sourceView"),
             ("an HTML file's row", "'<table><tr>' + '<td>a</td>'.repeat(N / 10)", "htmlView"), ("an HTML file's paragraph in turns", "'<p>' + " + both, "htmlView"),
@@ -785,9 +787,14 @@ def not_held_up(d):
     check("long Japanese is laid out in parts, each to the end of a sentence, and whole", got == [4, True, True], got)
     # The whole length of a file, 500 marks in one another round it.
     file = "'<b><i>'.repeat(250) + '%s '.repeat(%d)"
-    some = best(file % ("\\u6f22", 25000), "htmlView")
-    all_, plain_ = (best(file % (c, 245000), "htmlView") if some < 20 * ordinary + 500 else None for c in ("\\u6f22", "a"))
-    check("an HTML file of 490,000 characters in 500 marks does not hold the page up", all_ is not None and all_ < 20 * plain_ + 1500, "%s ms, in English %s ms, a tenth of it %d ms" % (all_ and round(all_), plain_ and round(plain_), some))
+    for what, sign, times in (("Chinese", "\\u6f22", 245000), ("emoji", "\\u{1f600}", 163000)):
+        some = best(file % (sign, times // 10), "htmlView")
+        all_, plain_ = (best(file % (c, times), "htmlView") if some < 20 * ordinary + 500 else None for c in (sign, "a"))
+        check("an HTML file of 490,000 characters, %s in 500 marks, does not hold the page up" % what, all_ is not None and all_ < 20 * plain_ + 1500,
+              "%s ms, in English %s ms, a tenth of it %d ms" % (all_ and round(all_), plain_ and round(plain_), some))
+    got = d.js("(() => { const ten = ('The beans are up, all of them. '.repeat(64) + '\\u{1f331} ').repeat(10), parts = s => asLetter(s).querySelectorAll('.part').length; "
+               "return [ten.length, parts(ten), parts('w\\u0119\\u017cszy, \\u201e\\u017c\\u00f3\\u0142ty\\u201d \\u2013 ko\\u0144. '.repeat(1000)), parts('The beans \\u2192 up. '.repeat(499)), parts('The beans \\u2192 up. '.repeat(501))]; })()")
+    check("a long English letter with ten emoji is one block, and Polish, too", got[0] > 19000 and got[1:4] == [0, 0, 0] and got[4] > 1, got)
     # Where no sentence, blank or line ends, a cut is still between two whole characters, and nothing is copied that was not there.
     got = d.js("(() => { const signs = new Intl.Segmenter(undefined, { granularity: 'grapheme' }), out = []; "
                "for (const [what, one] of Object.entries({ thai: '\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27', hindi: '\\u0915\\u094d\\u0937\\u093f\\u0928\\u0940', tamil: '\\u0ba8\\u0bbf\\u0b95\\u0bcd', family: '\\u05d0\\u{1f469}\\u200d\\u{1f33e}', "
@@ -795,6 +802,14 @@ def not_held_up(d):
                "for (const before of ['', 'x', 'xy', 'xyz']) { const s = before + one.repeat(9000 / one.length), x = asLetter(s), p = [...x.querySelectorAll('.part')], ends = new Set([...signs.segment(s)].map(c => c.index)); let at = 0; "
                "const whole = p.every(e => { const ok = !at || ends.has(at); at += e.textContent.length; return ok; }); if (p.length < 3 || at !== s.length || x.textContent !== s || !whole) out.push(what + ' after ' + before.length); } return out; })()")
     check("a cut leaves each character whole, with its signs", got == [], got)
+    # And each of these at every place of the first cut: nothing is cut between its first sign and its last.
+    got = d.js("(() => { const out = []; for (const one of ['\\u0e04\\u0e33', '\\u0e40\\u0e01', '\\u0ec0\\u0e81', '\\u0915\\u094d\\u0937', '\\u0938\\u094d\\u0924\\u094d\\u0930\\u0940', '\\u1780\\u17d2\\u1781', "
+               "'\\u{1f468}\\u200d\\u{1f469}\\u200d\\u{1f467}\\u200d\\u{1f466}', '\\u{1f44b}\\u{1f3fd}', '\\u{1f1fa}\\u{1f1f8}', '\\u1112\\u1161\\u11ab', '\\u06001', '\\u6f22\\u{e0100}', '\\u2764\\ufe0f']) "
+               "for (let k = 0; k <= one.length; k++) { const s = '\\u05d0'.repeat(4000 - k) + one + '\\u05d0'.repeat(3000); let at = 0; "
+               "for (const e of asLetter(s).querySelectorAll('.part')) { if (at > 4000 - k && at < 4000 - k + one.length) out.push([one, k]); at += e.textContent.length; } if (at !== s.length) out.push([one, 'lost', at, s.length]); } return out; })()")
+    check("also a vowel before its letter, joined letters, families and flags, at every place of a cut", got == [], got)
+    got = d.js("(() => { const s = '\\u0915\\u094d\\u0937 \\u0928\\u0964 '.repeat(2000), p = [...asLetter(s).querySelectorAll('.part')]; return [p.length > 2, p.every(e => e.textContent.endsWith('\\u0964 '))]; })()")
+    check("Hindi is cut at the end of a sentence", got == [True, True], got)
     got = d.js("(() => { const he = '\\u05d0\\u05d1\\u05d2 one two. ', copy = x => { const r = getSelection(); r.selectAllChildren(x); const s = r.toString(); r.removeAllRanges(); return s; }, "
                "ways = { paragraph: s => asLetter(s), code: s => asLetter('```\\n' + s + '\\n```'), item: s => asLetter('- ' + s), cell: s => asTable('a\\n' + s), html: s => htmlView('<p>' + s), source: s => sourceView(s) }, out = []; "
                "for (const k in ways) for (const [n, s] of ['x' + he.repeat(900) + 'end', '\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27'.repeat(1500)].entries()) { const x = lay(s, ways[k])[1], p = [...x.querySelectorAll('.part')].map(e => e.getBoundingClientRect()); "

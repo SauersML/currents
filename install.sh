@@ -32,8 +32,9 @@ while [ $# -gt 0 ]; do
 done
 
 command -v curl >/dev/null || die "curl is required"
-# After 30 seconds without a byte it begins anew: on a slow line that is full a connection can end without a word.
-CURL=(curl -fsSL --retry 3 --retry-delay 1 --connect-timeout 10 --speed-limit 1 --speed-time 30)
+# After 30 seconds without a byte it begins anew: on a slow line that is full a connection can end without a word. With HTTP/2 each
+# new try would go out over the same dead connection; at 1 Mbit a third of the installations failed by that.
+CURL=(curl -fsSL --http1.1 --retry 3 --retry-delay 1 --connect-timeout 10 --speed-limit 1 --speed-time 30)
 
 # Platform -> release asset.
 os=$(uname -s)

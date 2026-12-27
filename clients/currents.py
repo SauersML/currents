@@ -4468,8 +4468,9 @@ def check_joined(info, net, ident, book):
             "but only that computer knows whether it still counts. When it is on", JOIN_AGAIN)
 
 
-def check_reach(info, net, web, newest=True):
-    # WEB: something answered as github.com; NEWEST: and it was GitHub, as it knew the newest release.
+def check_reach(info, net, web, newest=True, asked=True):
+    # WEB: something answered as github.com; NEWEST: and it was GitHub, as it knew the newest release. ASKED: False where the
+    # settings name no relay, so nothing outside was asked.
     if info.get("this_computer_only"):
         return "note", "there is no other computer yet", None
     if net is None:
@@ -4486,6 +4487,9 @@ def check_reach(info, net, web, newest=True):
     if net["refused"]:
         return "good", "%s answer%s" % (who, "s" if tried == 1 or net["invited"] else ""), None
     if net["relay"] == "unreachable":
+        if not asked:
+            return "wrong", ("the relay that this node uses can't be reached, and the settings name no relay any more. The node goes by them once "
+                             "it is started again"), "currents restart"
         if ephemeral():
             return "wrong", ("nothing on the internet can be reached from here" if not web else "web pages can be reached, but no relay" if newest
                              else "something answers here, but no relay can be reached") + ". Exchange keys and private text by file", "currents exchange NAME"
@@ -4594,7 +4598,7 @@ CODES = {
                ("J6", "the trouble is on this side"), ("J7", "has never let this one in"), ("J8", "no other computer is in your network")),
     "others": (("W4", "This network opens"), ("W3", "web proxy"), ("W2", "through a relay"), ("W1", "directly"),
                ("O1", "older than this command"), ("O2", "has no network"), ("O3", "nothing on the internet"), ("O4", "answers in place of the web page"),
-               ("O5", "but no relay"), ("O6", "your network is fine"), ("O7", "blocks the way")),
+               ("O5", "but no relay"), ("O6", "your network is fine"), ("O7", "blocks the way"), ("O8", "the settings name no relay")),
     "clock": (("C1", "ahead, and others refuse"), ("C2", "behind, and others refuse"), ("C3", "nothing to compare")),
     "disk": (("D1", "too little"), ("D2", "With less than")),
     "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken")),
@@ -4650,7 +4654,7 @@ def cmd_check(a):
     row("program", lambda: check_program(newest, version_of((info or {}).get("build")), ask))
     off = "unknown", "can't be seen until the node works", None
     row("joined", lambda: off if closed else check_joined(info, net, ident, book))
-    row("others", lambda: off if closed else check_reach(info, net, reached, bool(newest)))
+    row("others", lambda: off if closed else check_reach(info, net, reached, bool(newest), ask))
     row("clock", lambda: check_clock(ahead, ask))
     row("disk", check_disk)
     row("waking", lambda: check_waking(book, key))

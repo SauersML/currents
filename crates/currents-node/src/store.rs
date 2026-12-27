@@ -900,12 +900,14 @@ pub struct Served {
 /// to a scoped node, `Node::recipients`), nor rows this node cannot open (their audience is unknown here).
 ///
 /// It is asked for one letter after the other (`served_envelopes`, `any_served`). So it looks up the grants of that letter, by their
-/// primary key, and never all grants of a person: nothing finds those without reading the whole table. `granted` is there because
-/// `env_id` has to be the row's own.
+/// primary key, and never all grants of a person: nothing finds those without reading the whole table. `env_id` stands outside the
+/// SELECT on `grants` because it has to be the row's own: inside, it would mean the grant's, and whoever has any grant would be
+/// served every letter. `grants_count()` has a SELECT of its own so that it is asked once for a statement: if it turned while one
+/// runs, the rest would go by the grants as that statement still sees them.
 const SCOPE_SQL: &str = "(?5 IS NULL OR node = json_extract(?5, '$.node')
     OR EXISTS (SELECT 1 FROM json_each(audience) a, json_each(?5, '$.keys') k WHERE a.value = k.value)
-    OR EXISTS (SELECT 1 FROM json_each(?5, '$.keys') k, (SELECT env_id AS granted, key AS its FROM grants) g
-               WHERE g.granted = env_id AND g.its = k.value AND grants_count()))";
+    OR EXISTS (SELECT 1 FROM json_each(?5, '$.keys') k WHERE (SELECT grants_count())
+               AND (env_id, k.value) IN (SELECT g.env_id, g.key FROM grants g)))";
 
 impl Served {
     /// Whether a `replicated` row is served; ?1 to ?5 are `params`' own, a query's start at ?6.

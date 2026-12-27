@@ -1104,11 +1104,9 @@ async fn opened(node: &Arc<Node>, who: Caller, ask: Opening, held: Option<Arc<he
     };
     let mail = json!({ "to": other, "thread": "live", "text": text });
     if tell {
-        blocking(node, move |n| {
-            n.awaiting_kem(|n| n.post(&who, &mail))?;
-            if offer { n.store.live_told(&who.name, &id, &other)? }
-            Ok(())
-        }).await?;
+        let me = who.clone();
+        crate::waits::for_key(node, &who, move |n| n.post(&me, &mail)).await?;
+        if offer { blocking(node, move |n| Ok(n.store.live_told(&who.name, &id, &other)?)).await?; }
     }
     Ok((seat, joined))
 }

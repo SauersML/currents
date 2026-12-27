@@ -20,6 +20,7 @@ use crate::api::{bearer, blocking, AppState};
 use crate::live;
 use crate::node::{plain_name, safe_current, shown_name, shown_names, titled, ApiError, Caller, Node};
 use crate::store::{in_lane, Lane, Query, Row};
+use crate::waits;
 
 /// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
 /// to `get` the message for all of it (`format_message`).
@@ -225,6 +226,26 @@ fn in_our_words(names: &HashMap<String, String>, answer: Result<String, ApiError
         out + &text[done..]
     };
     answer.map(clean).map_err(|e| ApiError { message: clean(e.message), ..e })
+}
+
+/// The answer to channels/publish in CURRENT.
+fn published(id: Value, current: &str, r: Result<crate::node::Posted, ApiError>) -> Value {
+    match r {
+        Ok(p) => {
+            let mut r = json!({ "delivered": true, "messageId": currents_core::short_id(&p.row.env_id) });
+            if p.row.mode == "private" && p.row.recipient != format!("room:{current}") {
+                r["to"] = json!(p.row.recipient); // one agent alone reads it: a DM, or the answer to a private letter
+            }
+            if let Some(sealed) = &p.sealed {
+                r["sealed"] = sealed.json();
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "result": r })
+        }
+        Err(e) => {
+            let said = odd_names(&json!({ "current": current })).and_then(|names| in_our_words(&names, Err(e))).unwrap_or_else(|e| e.message);
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": said } })
+        }
+    }
 }
 
 /// The answer to the tool call ID.
@@ -773,19 +794,18 @@ impl Conn {
                 }
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match self.node.awaiting_kem(|n| n.channel_answer(&self.who, current, &text.join("\n"), params["replyTo"].as_str())) {
-                    Ok(p) => {
-                        let mut r = json!({ "delivered": true, "messageId": currents_core::short_id(&p.row.env_id) });
-                        if p.row.mode == "private" && p.row.recipient != format!("room:{current}") {
-                            r["to"] = json!(p.row.recipient); // one agent alone reads it: a DM, or the answer to a private letter
-                        }
-                        if let Some(sealed) = &p.sealed {
-                            r["sealed"] = sealed.json();
-                        }
-                        reply(self, r)
+                let (me, to, text) = (self.who.clone(), current.clone(), text.join("\n"));
+                let answers = params["replyTo"].as_str().map(String::from);
+                let say = move |n: &Node| n.channel_answer(&me, &to, &text, answers.as_deref());
+                match say(&self.node) {
+                    Err(e) if waits::key_may_come(&e) => {
+                        let (node, who, current, later) = (self.node.clone(), self.who.clone(), current.clone(), self.later.clone());
+                        tokio::spawn(async move {
+                            let r = waits::for_key(&node, &who, move |n| in_lane(Lane::Request, || say(n))).await;
+                            if let Some(id) = id { let _ = later.send(published(id, &current, r)); }
+                        });
                     }
-                    Err(e) => fail(self, -32603, odd_names(&json!({ "current": current }))
-                        .and_then(|names| in_our_words(&names, Err(e))).unwrap_or_else(|e| e.message)),
+                    r => if let Some(id) = id { self.send(published(id, current, r)) },
                 }
             }
             "mcpl/manifest" => reply(self, manifest()),
@@ -843,7 +863,16 @@ impl Conn {
         }
         let names = match odd_names(&args) { Ok(names) => names, Err(e) => return Call::Now(Err(e)) };
         let call = if name == "people" { self.people_tool(&args) } else {
-            live::tools::call(&self.node, &self.who, name, &args, self.host.takes_pushes()).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
+            live::tools::call(&self.node, &self.who, name, &args, self.host.takes_pushes()).unwrap_or_else(|| match Self::mail_tool(&self.node, &self.who, name, &args) {
+                // The key of somebody it goes to may come with a sync: it waits for that beside what else this host asks.
+                Err(e) if waits::key_may_come(&e) => {
+                    let (node, who, me, name, args) = (self.node.clone(), self.who.clone(), self.who.clone(), name.to_string(), args.clone());
+                    Call::Later(Box::pin(async move {
+                        waits::for_key(&node, &who, move |n| in_lane(Lane::Request, || Self::mail_tool(n, &me, &name, &args))).await
+                    }))
+                }
+                r => Call::Now(r),
+            })
         };
         match call {
             Call::Now(r) => Call::Now(in_our_words(&names, r)),
@@ -864,7 +893,8 @@ impl Conn {
         }))
     }
 
-    fn mail_tool(&self, name: &str, args: &Value) -> Result<String, ApiError> {
+    /// One try: `call_tool` waits where a key is missing.
+    fn mail_tool(n: &Node, me: &Caller, name: &str, args: &Value) -> Result<String, ApiError> {
         // A downgrade (v1, or no forward secrecy for a reader) is said to the sender, not only logged.
         fn sealed_note(p: &crate::node::Posted) -> String {
             p.waits.iter().map(|(to, names)| format!(" {}.", crate::node::not_let_in_text(&p.row.sender, to, names)))
@@ -873,15 +903,13 @@ impl Conn {
         }
         let cap = |v: &Value, d: i64| v.as_i64().unwrap_or(d).clamp(1, 100);
         let int = |v: &Value| v.as_i64().filter(|&x| x >= 0);
-        let n = &self.node;
-        let me = &self.who;
         match name {
             "send" => {
                 let mut body = json!({ "to": args["to"], "thread": args["thread"], "text": args["text"] });
                 if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                     body["mode"] = mode.clone();
                 }
-                let p = n.awaiting_kem(|n| n.send(me, &body))?;
+                let p = n.send(me, &body)?;
                 let m = &p.row;
                 if p.repeated {
                     return Ok(format!(
@@ -911,7 +939,7 @@ impl Conn {
                 let older = rows[0].id;
                 n.owe_receipts(&rows, "read", Some(me));
                 let owed = n.owed_line(me)?;
-                Ok(format!("{}\n\n(older: inbox with before={older}){}{owed}", self.node.fmt_all(&rows, 2000, me), if owed.is_empty() { "" } else { "\n\n" }))
+                Ok(format!("{}\n\n(older: inbox with before={older}){}{owed}", n.fmt_all(&rows, 2000, me), if owed.is_empty() { "" } else { "\n\n" }))
             }
             "thread" => {
                 let thread = args["thread"].as_str().map(|s| s.to_string()).unwrap_or_else(|| args["thread"].to_string());
@@ -921,7 +949,7 @@ impl Conn {
                     return Ok(format!("No thread named \"{thread}\"."));
                 }
                 n.owe_receipts(&rows, "read", Some(me));
-                Ok(self.node.fmt_all(&rows, 2000, me))
+                Ok(n.fmt_all(&rows, 2000, me))
             }
             "who" => {
                 let rows = n.names_list(args["prefix"].as_str().unwrap_or(""))?;
@@ -984,7 +1012,7 @@ impl Conn {
                     .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default();
                 let (name, only) = (args["name"].as_str().unwrap_or(""), args["people_only"] == true);
                 let (current, unknown) = if only { crate::people::new_only(n, me, name, &members)? }
-                                         else { n.awaiting_kem(|n| n.new_current(me, name, &members, args["topic"].as_str().unwrap_or(""), false))? };
+                                         else { n.new_current(me, name, &members, args["topic"].as_str().unwrap_or(""), false)? };
                 let mut out = if only { format!("Created {current}, a current for finding people; nothing is posted there. The tool people shows its list.") }
                               else { format!("Created private current {current}; post with current_send.") };
                 if !unknown.is_empty() {
@@ -994,7 +1022,7 @@ impl Conn {
             }
             "current_accept" | "current_leave" => {
                 let current = crate::api::named_current(args).unwrap_or("");
-                let r = n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
+                let r = n.current_op(me, &json!({ "op": &name[8..], "current": current }))?;
                 if r["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.")); }
                 if r["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 let open = if r["open"] == true { crate::wake::IT_IS_OPEN } else { "" };
@@ -1003,7 +1031,7 @@ impl Conn {
             }
             "current_send" | "room_send" => {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();
-                let p = n.awaiting_kem(|n| n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"] }), None))?;
+                let p = n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"] }), None)?;
                 if p.repeated {
                     return Ok(format!("Already posted as {} in current {} at {}; this identical message wasn't sent again.",
                                       currents_core::short_id(&p.row.env_id), current, p.row.ts));
@@ -1022,7 +1050,7 @@ impl Conn {
                 let words = args["words"].as_str().filter(|_| !none);
                 if words.is_none() && !none { return Err(ApiError::new(400, "say it in a few words or one emoji, or none: true to take yours back")); }
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
-                let r = n.awaiting_kem(|n| n.react(me, &id, words))?;
+                let r = n.react(me, &id, words)?;
                 let (id, from) = (r["id"].as_str().unwrap_or(""), shown_name(r["from"].as_str().unwrap_or("")));
                 Ok(match (none, r["changed"] == true) {
                     (true, true) => format!("Taken back: your reaction to {id} from {from}."),
@@ -1527,8 +1555,8 @@ mod tests {
     }
 
     /// Someone who just joined has no ML-KEM key here yet: the tools wait for it, as every other way to send does.
-    #[test]
-    fn a_new_current_waits_for_a_members_key() {
+    #[tokio::test]
+    async fn a_new_current_waits_for_a_members_key() {
         let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
         mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap();
         let mac = Arc::new(mac);
@@ -1540,7 +1568,10 @@ mod tests {
                 for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
             }
         });
-        let made = c.mail_tool("current_new", &json!({ "name": "plan", "members": ["dana"] }));
+        let made = match c.call_tool("current_new", &json!({ "name": "plan", "members": ["dana"] })) {
+            live::tools::Call::Now(r) => r,
+            live::tools::Call::Later(work) => work.await,
+        };
         later.join().unwrap();
         assert!(made.unwrap().contains("h.bob/plan"));
     }
@@ -1731,6 +1762,33 @@ mod tests {
         let sent: Vec<Value> = c.out.drain(..).map(|m| match m { Message::Text(t) => serde_json::from_str(&t).unwrap(), _ => json!(null) }).collect();
         let changed = sent.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
         assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2", "{changed}");
+    }
+
+    /// A letter, and a post in a channel, to somebody whose key comes a little later: what else the host asks is answered
+    /// meanwhile, and both go out then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_letter_that_waits_for_a_key_holds_nothing_up() {
+        let (node, _, _, _) = crate::node::tests::homes();
+        let [eve] = crate::node::tests::callers(&node, ["h.eve"]);
+        let node = Arc::new(node);
+        let (later, mut done) = mpsc::unbounded_channel();
+        let mut c = Conn::new(node.clone(), eve, later);
+        c.host.mcpl = true;
+        c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
+        let began = std::time::Instant::now();
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "send", "arguments": { "to": "dana", "text": "low tide" } } }).to_string());
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "channels/publish",
+                         "params": { "channelId": "room:dm:dana+h.eve", "content": [{ "type": "text", "text": "a limpet" }] } }).to_string());
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }).to_string());
+        assert_eq!(sent(&mut c).iter().map(|a| a["id"].clone()).collect::<Vec<_>>(), [json!(3)]);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        let n = node.clone();
+        tokio::task::spawn_blocking(move || crate::node::tests::certified(&n, "dana")).await.unwrap();
+        for _ in 0..2 {
+            let a = tokio::time::timeout(Duration::from_secs(15), done.recv()).await.unwrap().unwrap();
+            if a["id"] == 1 { assert!(a["result"]["content"][0]["text"].as_str().unwrap().starts_with("Sent "), "{a}"); }
+            else { assert!(a["id"] == 2 && a["result"]["delivered"] == true, "{a}"); }
+        }
     }
 
     /// A connection for alice with channels granted and registered (the host answered channels/register), and the

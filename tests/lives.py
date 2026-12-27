@@ -257,7 +257,6 @@ def in_words(s, story):
            "live": lambda: "%s opens %s a live connection (%s), %s%s%s%s%s" % (s["who"], s["to"], s["way"], s["flow"], " of %d kB" % (s["size"] // 10) if s["flow"] == "burst" else ", long" if s["long"] else "",
                                                      "; %s tries to join" % s["stranger"] if s["stranger"] else "", "; joined twice at once" if s["twice"] else "", "; in the middle: " + s["midst"] if s["midst"] else ""), "put out": lambda: "%s is put out by whoever invited it" % host(s["guest"]),
            "invite": lambda: "%s is invited again" % host(s["guest"]), "allow": lambda: "%s may write to %s" % (host(s["guest"]), s["to"]),
-           "meet": lambda: "%s invites %s, whose computer is in the network already" % (s["who"], s["name"]),
            "cut": lambda: "nothing gets from %s to %s or back%s" % (host(s["host"]), host(s["other"]), last), "slow": lambda: "between %s and %s a third is lost%s" % (host(s["host"]), host(s["other"]), last),
            "double": lambda: "between %s and %s everything comes twice%s" % (host(s["host"]), host(s["other"]), last), "calm": lambda: "all is well for a while, and everything arrives",
            "members": lambda: "who is in #%d, for %s" % (s["current"], ", ".join(s["names"])),
@@ -780,7 +779,6 @@ class World:
     def op(self, s, who, op, **body):
         st, r = self.api(who, "POST", "/api/current-ops", dict(op=op, **body), timeout=60)
         self.say("  %s %s: %s %s" % (who, op, st, json.dumps(r)[:200]))
-        s["said"] = json.dumps(r)
         return "yes" if st in (200, 201) else "no" if st == 0 or st and (st < 500 or st == 503) else "unknown"
 
     def do_new(self, s):
@@ -813,11 +811,11 @@ class World:
         mine = self.member[c["id"]][-len(names):]
         if s["via"] == "command":
             rc, out = self.command(who, "current", op, c["id"], *(["@" + n for n in names] if op in ("add", "remove") else []))
-            ok, s["said"] = "yes" if rc == 0 else "unknown", out
+            ok = "yes" if rc == 0 else "unknown"
         else:
             ok = self.op(s, who, op, current=c["id"], members=names)
         for e in mine:
-            e.update(out=ok, t=time.time(), said="" if self.plant == "adder" else s.get("said", ""))
+            e.update(out=ok, t=time.time())
         if self.plant == "removed" and op == "remove" and ok == "yes":
             self.op(s, who, "add", current=c["id"], members=names)
 
@@ -932,18 +930,6 @@ class World:
         mine.update(out="yes" if ok else "no" if ok is None else "unknown", t=time.time())
         if not ok:
             self.say("  it did not join" if ok is False else "  the invite was refused")
-
-    def do_meet(self, s):
-        # The step that is offered: WHO invites NAME, whose computer is in the network already, and NAME joins with that.
-        h, by = self.home[s["name"]], self.home[s["who"]]
-        self.links.append({"meet": s["name"], "host": h.i, "by": by.i, "out": "unknown", "round": self.round, "t": time.time()})
-        mine = self.links[-1]
-        rc, out = self.command(s["who"], "invite", "--name", s["name"])
-        word = next((w for line in out.splitlines() for w in line.split() if w.startswith("im1")), "")
-        ok = rc == 0 and word and self.set_up(h, "join", word)
-        mine.update(out="yes" if ok else "unknown", t=time.time())
-        if not ok:
-            self.fall("the step that is offered doesn't work", "currents invite --name %s by %s: %s" % (s["name"], s["who"], out[-300:]))
 
     def do_allow(self, s):
         h = self.hosts[s["guest"]]
@@ -1139,43 +1125,15 @@ class World:
             if len({json.dumps(v) for v in views.values()}) > 1:
                 return "%s: %s" % (c["id"], views)
 
-    def strangers(self, a, b):
-        """Whether the computers of A and B were never told of each other: neither invited the other, and nobody let one use the other."""
-        a, b = self.home[a], self.home[b]
-        return a is not b and a.by != b.i and b.by != a.i and not any(
-            {k["host"], k.get("by")} == {a.i, b.i} or "allow" in k and k["host"] in (a.i, b.i) for k in self.links)
-
-    def met(self, a, b):
-        """When the computers of A and B surely got to know each other in the middle of the story, or None."""
-        return min((k["t"] for k in self.links if "meet" in k and k["out"] == "yes" and {k["host"], k["by"]} == {self.home[a].i, self.home[b].i}), default=None)
-
-    def adders_know(self, c, n, views):
-        """Whether each who added N to the current C heard, in the answer or now in the list of members, that N doesn't have it yet, by
-        name and with the one step that helps."""
-        step = "currents invite --name %s" % n
-        for e in self.member.get(c["id"], []):
-            if e["kind"] == "add" and e["name"] == n and e["out"] == "yes" and e["by"] not in (c["who"], n) and step not in e.get("said", ""):
-                now = "" if self.plant == "adder" else next((x["why"] for x in views.get(e["by"]) or [] if self.im._addr(x["name"]) == n), "")
-                if step not in now:
-                    return False
-        return True
-
     def members_differ(self):
         """What is wrong with the members of the currents when all are connected: every node of a member names the same, and
         whoever was surely added or removed last is in or out."""
         out = []
         for c in self.currents_made.values():
             events = self.member.get(c["id"], [])
-            views, helped, lists = {}, set(), {}
+            views = {}
             for n in {e["name"] for e in events if self.usable(e["name"])}:
                 st, r = self.api(n, "GET", "/api/current?" + urllib.parse.urlencode({"id": c["id"]}))
-                if self.plant == "linked" and self.met(c["who"], n):
-                    st, r = 404, {"error": "%s was added to %s, but this computer doesn't know that of %s. What helps: currents invite --name %s" % (n, c["id"], c["who"], n)}
-                # Two computers that never knew each other stay strangers. Then N hears that, and the one step that helps, and so
-                # does whoever added N. One who believes that N can read it is the old fault.
-                if st == 404 and self.strangers(c["who"], n) and "currents invite --name %s" % n in str(r.get("error")):
-                    helped.add(n)
-                lists[n] = r["current"].get("not_reached") if st == 200 else None
                 m = sorted(self.im._addr(x) for x in r["current"].get("members") or []) if st == 200 else []
                 views[n] = m if n in m and (st != 200 or r["current"].get("kind") != "open" or c["open"]) else None
             if self.plant == "members" and c["who"] in views and views[c["who"]]:
@@ -1187,10 +1145,9 @@ class World:
                 continue
             if not self.circle or not said:
                 continue
-            helped = {n for n in helped if self.adders_know(c, n, lists)}
             listed = next(iter(said.values()))
             for n in listed:
-                if n in views and views[n] is None and n not in helped and (self.home[n].full_peer or self.home[n].by is None):
+                if n in views and views[n] is None and (self.home[n].full_peer or self.home[n].by is None):
                     out.append(("a member doesn't know it", "%s: %s is one for %s" % (c["id"], n, ", ".join(sorted(said)))))
             for n in sorted(views):
                 last = events and max((e for e in events if e["name"] == n), key=lambda e: e["t"])
@@ -1299,7 +1256,7 @@ class World:
                 return "not"
         if not l["current"] and (self.shut(l, n) or self.apart(l, n)):
             return "not"
-        if l["out"] != "yes" or (l["waits"] or n not in (l["reaches"] or ())) and not self.comes_late(l, n):
+        if l["out"] != "yes" or l["waits"] or n not in (l["reaches"] or ()):
             return "may"
         if l["current"] and "/" in l["current"] and me is not writer and next(c for c in self.currents_made.values() if c["id"] == l["current"])["open"]:
             return "may"  # who only reads along in an open current gets nothing from guests, and a guest's node can't know who does
@@ -1318,18 +1275,9 @@ class World:
             return "may"
         if l["current"] and any(e["name"] == n and e["kind"] == "out" and e["round"] >= l["round"] for e in self.member.get(l["current"], [])):
             return "may"
-        if me is not writer and not self.met(w, n) and not self.comes_late(l, n) and not self.may_write(writer, n, l):
+        if me is not writer and not self.may_write(writer, n, l):
             return "may"
         return "must"
-
-    def comes_late(self, l, n):
-        """Whether L, a post in a private current, was for a member whose computer didn't know the maker's, and the two got to
-        know each other later: then all posts since the add come by themselves, whoever of the members wrote them."""
-        c = next((c for c in self.currents_made.values() if c["id"] == l["current"]), None)
-        if not c or c["open"] or not self.met(c["who"], n):
-            return False
-        was = [e for e in self.member.get(c["id"], []) if e["name"] == n and e["out"] != "no"]
-        return not any(e["kind"] == "out" for e in was) and any(self.surely_before(e, l) for e in was)
 
     def may_write(self, writer, n, l):
         # Whether a letter from that computer surely opens for N: a guest reaches whoever invited it, and nobody else by itself.
@@ -1364,8 +1312,6 @@ class World:
             want = [l for l in self.letters.values() if self.usable(n) and self.rights(l, n) == "must"]
             if want:
                 have = {m["text"] for m in self.mailbox(n) or []}
-                if self.plant == "in between":
-                    have -= {l["text"] for l in want if l["current"] and self.comes_late(l, n)}
                 out += [(l["id"], n) for l in want if l["text"] not in have]
         return out
 
@@ -2257,8 +2203,7 @@ PLANTS = {"lost": "a letter is lost", "double": "a letter came twice", "reader":
           "said no": "said no, and it went out", "blocked": "one too many reads it", "put out": "one too many reads it", "receipt": "a writer is told wrong", "reaction": "a reaction is wrong",
           "order": "out of order", "members": "the members differ", "live lost": "a live line is wrong", "live twice": "a live line is wrong",
           "live whole": "a live end is told wrong", "live stuck": "a live end waits for ever", "live seen": "a stranger is let in", "live left": "a live connection stays", "file": "a file is wrong", "guard": "past the guard", "wake lost": "a wake stays out", "wake again": "a wake comes again",
-          "traceback": "a traceback", "data": "a node starts without its data", "start": "a node doesn't start", "memory": "memory grows",
-          "adder": "a member doesn't know it", "linked": "a member doesn't know it", "in between": "a letter is lost"}
+          "traceback": "a traceback", "data": "a node starts without its data", "start": "a node doesn't start", "memory": "memory grows"}
 
 
 def example():
@@ -2288,25 +2233,6 @@ def put_out(again):
     steps = [dict(s, round=i) for i, r in enumerate(rounds, 1) for s in r]
     return {"seed": 0, "hosts": [{"name": n, "agents": [n], "sessions": [], "by": None if n == "moss" else 0, "full": True, "version": None} for n in ("moss", "pickle")],
             "steps": [dict(s, id=i) for i, s in enumerate(steps, 1)], "wakers": []}
-
-
-def two_apart(meet, heron=False):
-    """fig is added to dana's current by moss, who invited both, and the computers of dana and fig don't know each other. MEET: later
-    dana takes the step that is offered, and what she wrote in between must come to fig, too. HERON: another
-    member, whose computer knows dana's and never fig's, writes in between, too."""
-    post, calm = dict(do="post", who="dana", current=2, via="api", call=None, file=False), dict(do="calm")
-    steps = [calm, dict(do="new", who="dana", name="pond", members=["moss"], via="api", open=False), calm, post, calm, dict(do="add", who="moss", current=2, names=["fig"], via="api"), calm, post, calm, post, calm]
-    names = ["moss", "dana", "fig"] + ["heron"] * heron
-    if heron:
-        steps[1]["members"] = ["moss", "heron"]
-        steps = steps[:7] + [post, dict(post, who="heron"), dict(post, who="moss"), calm, dict(post, who="heron"), calm]
-        # dana's and heron's computers know each other from the start; heron's and fig's never do.
-        steps = [dict(do="meet", who="dana", name="heron"), calm] + [dict(s, current=4) if "current" in s else s for s in steps]
-        post = dict(post, current=4)
-    if meet:
-        steps += [dict(do="meet", who="dana", name="fig"), calm, post, dict(post, who="moss")] + [dict(post, who="heron")] * heron + [calm]
-    return {"seed": 0, "circle": True, "hosts": [{"name": n, "agents": [n], "sessions": [], "by": None if n == "moss" else 0, "full": True, "version": None} for n in names],
-            "steps": [dict(s, id=i, round=i) for i, s in enumerate(steps, 1)], "wakers": []}
 
 
 # The first 20 worlds in four parts that take equally long (tests/run.py, "lives:1" to "lives:4").
@@ -2363,8 +2289,7 @@ def main():
             say("\n" + tell(story) + "\n\n" + "\n".join(rs[0]["told"]) + "\n\n" + json.dumps(story))
             return
         if a.prove:
-            stories = [dict(s, clocks=clocks) for s in (example(), put_out(False), put_out(True), two_apart(False), two_apart(True), two_apart(True, True))]
-            stories += [dict(put_out(False) if p == "put out" else two_apart(p != "adder") if p in ("adder", "linked", "in between") else example(), clocks=clocks, plant=p) for p in PLANTS]
+            stories = [dict(s, clocks=clocks) for s in (example(), put_out(False), put_out(True))] + [dict(put_out(False) if p == "put out" else example(), clocks=clocks, plant=p) for p in PLANTS]
             a.patience = min(a.patience, 25)
             weather = one(dict(example(), clocks=clocks, weather=True), a, root)
             failed += bool(weather["falls"])

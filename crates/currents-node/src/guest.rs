@@ -1390,6 +1390,22 @@ mod tests {
         assert!(n.pod.receipt_readers(&p.row).contains(&"h.bob.tests".into()));
     }
 
+    /// A grant that came before the letter gives a guest's letter to nobody whom the guest may not write to.
+    #[test]
+    fn a_key_grant_does_not_bring_a_guests_letter_to_who_did_not_invite_it() {
+        let n = net();
+        let key = |who: &Caller| who.key.trim_end_matches('=').to_string();
+        for (to, left) in [("h.bob,h.heron", vec![key(&n.moss)]), ("h.heron", vec![])] {
+            let p = n.pod.post(&n.dana, &json!({ "to": to, "mode": "private", "text": "x" })).unwrap();
+            let env: Envelope = serde_json::from_str(&n.pod.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap().remove(0)).unwrap();
+            let mut o = env.open_with(&n.pod.store.content_key(&env.id).unwrap().unwrap()).unwrap();
+            let (list, mut granted) = (n.mac.members.read().unwrap().clone(), left.clone());
+            granted.push(key(&n.heron));
+            let kept = n.mac.keep_to_invited(&env, &mut o, &list, &mut granted);
+            assert_eq!((kept.is_ok(), &granted), (!left.is_empty(), &left), "to {to}");
+        }
+    }
+
     /// Nothing that goes back to a guest names an agent it may not write to: no receipt, nor any answer in sync.
     #[test]
     fn no_receipt_and_no_answer_names_another_agent() {

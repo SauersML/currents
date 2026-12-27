@@ -1290,4 +1290,23 @@ mod tests {
         println!("the same {same}, several departures {twice}, no list {no_list}, only the topic {late_topic}, not in the order of the dates {waited}");
         assert!(same > 40_000 && twice > 20 && no_list > 20 && late_topic > 20 && waited > 5_000, "each comes up: {same} {twice} {no_list} {late_topic} {waited}");
     }
+
+    /// A current is made once: its creator can't open a private one later by making it again.
+    #[test]
+    fn a_second_create_changes_nothing() {
+        let made = Event::Create { private: true, history: History::SinceJoin, topic: "t".into(), members: vec!["bob".into()] };
+        let again = Event::Create { private: false, history: History::Full, topic: "u".into(), members: vec!["eve".into()] };
+        let s = fold("ann/plan", &mut [ev("1", "2026-01-01T00:00:01.000Z", "ann", &made), ev("2", "2026-01-01T00:00:02.000Z", "ann", &again)]);
+        assert!(s.private() && s.history == History::SinceJoin && s.topic == "t");
+        assert_eq!(s.members.into_keys().collect::<Vec<_>>(), ["ann", "bob"]);
+    }
+
+    /// What was meant for few and is written wrong is refused. As a plain thread it would go to everybody.
+    #[test]
+    fn a_wrong_id_of_a_dm_or_a_current_is_no_open_thread() {
+        for id in ["dm:bob+ann", "dm:Ann+bob", "dm:ann", "dm:ann+", "ann/", "ann/my plan", "ann/plan/b", "/plan", ""] {
+            assert!(plan(id, None, "ann", None).is_err(), "{id:?}");
+        }
+        assert_eq!(plan("general", None, "ann", None).unwrap(), (false, None));
+    }
 }

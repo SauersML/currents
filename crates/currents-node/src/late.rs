@@ -1246,4 +1246,200 @@ mod tests {
         assert!(looked.has.values().all(|r| *r == mac.store.last_in(PLAN).unwrap()));
         assert_eq!(count(&mac, "kind = 'grant' AND recipient LIKE 'dana.m%'"), 0, "they had it all");
     }
+
+    /// h.finn, another agent at the mac and in PLAN.
+    fn finn_too(mac: &Node, pod: &Node, bob: &Caller) -> Caller {
+        let seed = Seed::generate();
+        hold(mac, "h.finn", &seed);
+        mac.certify_identities();
+        mac.current_add(bob, PLAN, &["h.finn".into()]).unwrap();
+        hand_on(mac, pod);
+        mac.verify(&crate::node::tests::token(&seed, "h.finn", mac)).unwrap()
+    }
+
+    /// The writer's guard may take its time between the look and the sealing. What holds at the sealing counts.
+    #[test]
+    fn nothing_is_sealed_for_a_late_one_once_it_is_not_who_was_added() {
+        for change in ["nothing", "removed", "the writer is out", "added once more", "another key", "another computer"] {
+            let (mac, pod, ops, bob, dana) = three();
+            let finn = finn_too(&mac, &pod, &bob);
+            dana_adds(&mac, &pod, &dana, "dana.lab");
+            let env = post(&mac, &finn, "a pebble");
+            trusted(&mac, &pod);
+            let agent = mac.agents().into_iter().find(|a| a.name == "dana.lab").unwrap();
+            let add = mac.added(PLAN, &["dana.lab".into()]).unwrap().remove("dana.lab").unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            let remove = |name: &str| mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": [name] })).unwrap();
+            match change {
+                "removed" => { remove("dana.lab"); }
+                "the writer is out" => { remove("h.finn"); }
+                "added once more" => {
+                    remove("dana.lab");
+                    mac.current_add(&bob, PLAN, &["dana.lab".into()]).unwrap();
+                }
+                "another key" => {
+                    mac.take_revocation(&currents_core::cert::Revocation::sign(&pod.seed, None, "dana.lab", &agent.key, &now_ts())).unwrap();
+                    certified(&mac, 1, &pod, "dana.lab", &Seed::generate());
+                }
+                "another computer" => certified(&mac, 2, &ops, "dana.lab", &seed_at(&pod, "dana.lab")),
+                _ => {}
+            }
+            let keys = mac.keys_of_late(PLAN, &finn, (&agent, false), &add, &[GrantItem { env, ck: String::new() }]);
+            if change == "nothing" {
+                let mut whom = vec![agent.key, pod.me(), mac.me(), parse_key(&finn.key).unwrap()];
+                whom.sort();
+                assert_eq!(keys.unwrap(), whom);
+            } else {
+                assert_eq!(keys.err().map(|e| e.status), Some(409), "{change}");
+            }
+        }
+    }
+
+    /// Whom the creator's vouch alone lets in is reached by way of the creator's computer. That one gets the keys of letters it has.
+    #[test]
+    fn the_creators_computer_gets_no_key_of_a_letter_that_was_not_sealed_to_it() {
+        let (mac, pod, bob, dana) = two();
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        let (has, lacks) = (post(&pod, &dana, "for all"), post(&pod, &dana, "not for the mac"));
+        let its = [fmt_key(&mac.me()), bob.key.clone()];
+        let sealed: String = pod.store.conn().query_row("SELECT audience FROM messages WHERE env_id = ?", [&lacks], |r| r.get(0)).unwrap();
+        let mut keys: Vec<String> = serde_json::from_str(&sealed).unwrap();
+        keys.retain(|k| !its.iter().any(|i| i.trim_end_matches('=') == k.trim_end_matches('=')));
+        pod.store.conn().execute("UPDATE messages SET audience = ? WHERE env_id = ?", [&json!(keys).to_string(), &lacks]).unwrap();
+        let agent = pod.agents().into_iter().find(|a| a.name == "dana.lab").unwrap();
+        let add = pod.added(PLAN, &["dana.lab".into()]).unwrap().remove("dana.lab").unwrap();
+        let to_mac = |by_vouch: bool, of: &[&String]| {
+            let items: Vec<GrantItem> = of.iter().map(|e| GrantItem { env: e.to_string(), ck: String::new() }).collect();
+            let keys = pod.keys_of_late(PLAN, &dana, (&agent, by_vouch), &add, &items).unwrap();
+            [mac.me(), parse_key(&bob.key).unwrap()].map(|k| keys.contains(&k))
+        };
+        assert_eq!(to_mac(true, &[&has]), [true, true]);
+        assert_eq!(to_mac(true, &[&lacks]), [false, false]);
+        assert_eq!(to_mac(true, &[&has, &lacks]), [false, false]);
+        assert_eq!(to_mac(true, &[&lacks, &has]), [false, false]);
+        assert_eq!(to_mac(false, &[&has]), [false, false]);
+    }
+
+    /// Any of the peers may know that the member was removed. One that doesn't answer is not waited for, but one has to.
+    #[test]
+    fn a_late_one_gets_nothing_before_every_peer_that_answers_was_heard() {
+        let (mac, pod, ops, bob, dana) = three();
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        let id = post(&mac, &bob, "a pebble");
+        trusted(&mac, &pod);
+        let long_ago = Instant::now();
+        let gives = || { mac.late_keys().unwrap(); grants(&mac, &id) > 0 };
+        assert!(!gives());
+        for n in [&pod, &ops] { mac.note_heard(&n.me(), long_ago); }
+        assert!(!gives(), "what they said before the key came says nothing");
+        mac.note_heard(&pod.me(), Instant::now());
+        assert!(!gives(), "the third computer was not heard");
+        mac.heard_at.lock().unwrap().clear();
+        for n in [&pod, &ops] { mac.lost.lock().unwrap().insert(n.me(), crate::net::Lost::just_now()); }
+        assert!(!gives(), "nobody was heard");
+        mac.note_heard(&pod.me(), Instant::now());
+        assert!(gives(), "the one that can't be reached holds it up");
+    }
+
+    /// The vouch that a late key brings names the others only as the last one did.
+    #[test]
+    fn a_vouch_for_a_late_one_says_nothing_new_of_the_others() {
+        for other_key in [true, false] {
+            let (mac, pod, ops, bob, dana) = three();
+            dana_adds(&mac, &pod, &dana, "dana.lab");
+            post(&mac, &bob, "a pebble");
+            let last = || mac.latest_vouch(PLAN, &mac.members.read().unwrap().clone()).unwrap();
+            let of_dana = || last().into_iter().find(|v| v.name == "dana").map(|v| (v.key, v.nodes)).unwrap();
+            let (before, seed) = (of_dana(), seed_at(&pod, "dana"));
+            assert_eq!(before, (fmt_key(&seed.public()), vec![fmt_key(&pod.me())]));
+            std::thread::sleep(Duration::from_millis(5));
+            if other_key {
+                mac.take_revocation(&currents_core::cert::Revocation::sign(&pod.seed, None, "dana", &seed.public(), &now_ts())).unwrap();
+                certified(&mac, 1, &pod, "dana", &Seed::generate());
+            } else {
+                mac.members.write().unwrap().nodes[2].names.push("dana".into());
+                certified(&mac, 2, &ops, "dana", &seed);
+            }
+            let now = mac.agents().into_iter().find(|a| a.name == "dana").unwrap();
+            assert_eq!((now.key != seed.public(), now.homes.len()), (other_key, if other_key { 1 } else { 2 }));
+            certified(&mac, 1, &pod, "dana.lab", &seed_at(&pod, "dana.lab"));
+            look(&mac);
+            assert_eq!(of_dana(), before);
+            assert_eq!(last().iter().any(|v| v.name == "dana.lab"), !other_key, "it would leave dana out");
+        }
+    }
+
+    /// A name whose key goes by another name as well: the add doesn't say that it means this key.
+    #[test]
+    fn an_add_does_not_name_a_key_that_has_two_names() {
+        let (_mac, pod, ops, _bob, dana) = three();
+        let seed = Seed::generate();
+        hold(&pod, "dana.lab", &seed);
+        pod.certify_identities();
+        pod.members.write().unwrap().nodes[2].names.push("fig.".into());
+        pod.take_cert(&currents_core::cert::Cert::issue(&ops.seed, None, "fig.lab", &seed.public(), &now_ts())).unwrap();
+        assert_eq!(pod.agents().iter().filter(|a| a.key == seed.public()).count(), 2);
+        pod.current_add(&dana, PLAN, &["dana.lab".into()]).unwrap();
+        assert_eq!(pod.added(PLAN, &["dana.lab".into()]).unwrap()["dana.lab"].means, None);
+    }
+
+    /// NAME's guard is SCRIPT for sh, with what it is asked in $L, in a folder of its own.
+    #[cfg(unix)]
+    fn guard(mac: &mut Node, name: &str, script: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("currents-late-guard-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        crate::private_fs::create_dir(&dir.join("guard")).unwrap();
+        let command = ["/bin/sh", "-c", &format!("L=$(cat); {script}")];
+        crate::private_fs::write(&dir.join("guard").join(format!("{name}.json")), json!({ "command": command, "cwd": dir }).to_string().as_bytes()).unwrap();
+        mac.opts.identities_dir = vec![dir.join("identities")];
+        dir
+    }
+
+    /// h.finn's guard says no to what a late one lacks: it is asked once, h.finn is told once, and h.bob's letters go without
+    /// h.finn's. What waited for its time then is asked about when that has come.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_guard_keeps_from_a_late_one_goes_by_nobody() {
+        let (mut mac, pod, bob, dana) = two();
+        let finn = finn_too(&mac, &pod, &bob);
+        dana_adds(&mac, &pod, &dana, "dana.lab");
+        let [held, no, yes] = [(&finn, "a shell for noon"), (&finn, "a pearl"), (&bob, "a pebble")].map(|(who, text)| post(&mac, who, text));
+        let dated = |ts: &str| mac.store.conn().execute("UPDATE messages SET ts = ?1, day = substr(?1, 1, 10) WHERE env_id = ?2", [ts, &held]).unwrap();
+        dated(&ts_from_millis(currents_core::now_millis() + 200_000));
+        trusted(&mac, &pod);
+        let dir = guard(&mut mac, "h.finn", r#"echo asked >> asked; case "$L" in *pearl*) exit 3;; esac"#);
+        let asked = || std::fs::read_to_string(dir.join("asked")).unwrap_or_default().lines().count();
+        let again = || { *mac.looked.lock().unwrap() = Looked::default(); look(&mac); };
+        for _ in 0..2 {
+            again();
+            assert_eq!([&held, &no].map(|id| grants(&mac, id)), [0, 0]);
+            assert!(grants(&mac, &yes) > 0);
+            assert_eq!((asked(), count(&mac, "text LIKE 'dana.lab''s key has come%'")), (1, 1));
+        }
+        let dated = |ts: &str| mac.store.conn().execute("UPDATE messages SET ts = ?1, day = substr(?1, 1, 10) WHERE env_id = ?2", [ts, &held]).unwrap();
+        dated(&now_ts());
+        std::thread::sleep(Duration::from_millis(5));
+        again();
+        assert!(grants(&mac, &held) > 0 && grants(&mac, &no) == 0);
+        assert_eq!(asked(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A letter whose attachment is not here can't be shown to a guard: it stays, and the others go. Without a guard all go.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_guard_cannot_be_shown_does_not_go_to_a_late_one() {
+        for guarded in [true, false] {
+            let (mut mac, pod, bob, dana) = two();
+            dana_adds(&mac, &pod, &dana, "dana.lab");
+            let [lost, whole] = ["with a file", "without"].map(|text| post(&mac, &bob, text));
+            let file = json!([{ "id": "none", "name": "a.txt", "type": "text/plain", "size": 1 }]).to_string();
+            mac.store.conn().execute("UPDATE messages SET files = ? WHERE env_id = ?", [&file, &lost]).unwrap();
+            trusted(&mac, &pod);
+            let dir = if guarded { Some(guard(&mut mac, "h.bob", "exit 0")) } else { None };
+            look(&mac);
+            assert!(grants(&mac, &whole) > 0);
+            assert_eq!(grants(&mac, &lost) == 0, guarded);
+            if let Some(d) = dir { std::fs::remove_dir_all(d).unwrap(); }
+        }
+    }
 }

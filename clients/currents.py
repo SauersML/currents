@@ -11808,7 +11808,8 @@ def settle_rotation(ident):
     state = state.get("past") or state
     if state["sn"] < p["sn"] or state.get("id") != p["id"]:
         return False
-    ident["previous"] = [{"seed": ident["seed"], "id": ident["id"]}]
+    if ident["id"] != p["id"]:  # a recovery where the file was lost has no other key
+        ident["previous"] = [{"seed": ident["seed"], "id": ident["id"]}]
     ident.update(seed=p["seed"], id=p["id"], suite=p.get("suite", "ed25519"))
     del ident["pending"]
     remember_log(ident, state)
@@ -11828,25 +11829,46 @@ def other_networks(ident, moves_key=False):
                          "there too)\n" % (ident["name"], ", ".join(n[:12] for n in others), network_of()[:12]))
 
 
-def proposed_witnesses():
-    # Up to 5 trusted nodes other than this one (it holds the agent's key), from this host's trust file.
+def other_nodes(ident):
+    # The other nodes in this host's trust file: a list of the keys that can be witnesses, and {key: why not} for the rest.
     _, trust = _node_dirs()
     if not trust:
-        return []
+        return [], {}
     with open(trust, encoding="utf-8") as f:
-        nodes = json.load(f).get("nodes", [])
-    return sorted(n["key"] for n in nodes if n.get("key") and n["key"] != node_key())[:5]
+        t = json.load(f)
+    apart = {s["key"]: "a guest here, and a guest is told nothing of key events" for s in t.get("scoped") or []}
+    try:
+        there = api(ident, "GET", "/api/readers")["nodes"]
+    except Fail:  # a key that was killed can't ask
+        there = []
+    for n in there:
+        if "witness" in n and not n["witness"] and n["key"] not in apart:  # a node before 0.5.10 doesn't say
+            apart[n["key"]] = ("a computer that this node hasn't reached since it started, so it isn't known whether its receipts would come"
+                               if n["witness"] is None else "a computer where this one is a guest, and its version of Currents gives a guest no receipts")
+    keys = sorted(n["key"] for n in t.get("nodes", []) if n.get("key") and n["key"] != node_key())
+    return [k for k in keys if k not in apart], apart
 
 
-def witness_keys(a, default):
+def proposed_witnesses(ident):
+    # Up to 5. Who can't be one yet is named, as a later rotation can name it.
+    keys, apart = other_nodes(ident)
+    for k, why in sorted(apart.items()):
+        if len(keys) < 5 and "a guest here" not in why:
+            sys.stderr.write("currents: can't be a witness yet: %s, %s\n" % (k, why))
+    return keys[:5]
+
+
+def witness_keys(a, ident, default):
     if a.no_witnesses:
         return []
     if not a.witness:
-        return default
-    keys = []
+        return default(ident)
+    keys, apart = [], other_nodes(ident)[1]
     for w in a.witness:
         if not re.fullmatch(r"ed25519:[A-Za-z0-9_-]{43}", w):
             raise Fail("a witness is a node key (ed25519:...), not %r" % w)
+        if w in apart:
+            raise Fail("%s can't be a witness: it is %s. A rotation would wait for its receipt" % (w, apart[w]))
         keys.append(w)
     return keys
 
@@ -11877,7 +11899,7 @@ def cmd_identity_incept(a):
         commitment = b64u(os.urandom(32))  # commits to nothing anyone holds: the log can only be killed or recovered
     else:
         path, commitment = new_rotation_key(a, ident["name"], a.next_out)
-    witnesses = witness_keys(a, proposed_witnesses())
+    witnesses = witness_keys(a, ident, proposed_witnesses)
     if len(witnesses) == 1:
         witnesses = []  # one witness gives no recovery and lets one node hold rotations up
     ev = kel_tool(a, {"op": "incept", "seed": ident["seed"], "network": network_of(), "name": ident["name"],
@@ -11933,7 +11955,7 @@ def cmd_identity_rotate(a):
     suite = "hyb65" if a.hybrid or state["key"].startswith("hyb65:") else "ed25519"
     new_id = kel_tool(a, {"op": "key", "seed": new_seed, "suite": suite})["id"]
     req = {"op": "rotate", "head": state["head"], "seed": new_seed, "suite": suite, "reveal": reveal, "next": commitment,
-           "witnesses": witness_keys(a, state["witnesses"])}
+           "witnesses": witness_keys(a, ident, lambda i: state["witnesses"])}
     if not a.compromised:
         req["prior_seed"] = ident["seed"]  # co-signed: mail the old key signed before now still lands, for relay_days
     try:
@@ -12034,11 +12056,24 @@ def cmd_identity_recover(a):
         ident = load_identity(a.as_, create=False)
     else:  # both keys lost with the host: a new identity file for the name, holding the recovery's key
         ident = {"name": safe_name(a.as_), "sub": "agent:" + a.as_, "networks": [network_of()]}
+    if "seed" in ident:
+        settle_rotation(ident)
     state = kel_state(ident["name"])
     if state is None:
         raise Fail("%s has no key event log here: nothing to recover" % ident["name"])
     other_networks(ident, moves_key=True)
     check_log(ident, state)
+    p = ident.get("pending") or {}
+    if p.get("recovery") and p.get("digest") in state.get("events", []) and state["sn"] < p["sn"]:
+        # The key of that one is in this file only, and who vouched for it vouches for no other.
+        said = [kel_tool(a, {"op": "show", "object": o}) for o in state.get("objects", [])]
+        by = {o["witness"] for o in said if o["type"] == "vouch" and o["digest"] == p["digest"]}
+        raise Fail("a recovery of %s to %s is under way: %d of the %d witnesses it needs have vouched for it%s. A second one would lose "
+                   "its key and gets no vouch from them" % (ident["name"], p["id"], len(by), state["tv"], ", and it takes effect at %s"
+                                                            % state["pending_recovery"] if state.get("pending_recovery") else ""))
+    if state.get("pending_recovery"):
+        raise Fail("a recovery of %s that was not made with this file takes effect at %s. A second one could end the identity for good. "
+                   "If that one is not yours, stop it with your rotation key: identity rotate" % (ident["name"], state["pending_recovery"]))
     if state["status"] == "dead":
         raise Fail("%s's log is dead (two recoveries were vouched); enroll a new identity" % ident["name"])
     if not state["tv"]:
@@ -12052,12 +12087,12 @@ def cmd_identity_recover(a):
     suite = "hyb65" if a.hybrid or state["key"].startswith("hyb65:") else "ed25519"
     new_id = kel_tool(a, {"op": "key", "seed": new_seed, "suite": suite})["id"]
     ev = kel_tool(a, {"op": "recover", "head": state["head"], "seed": new_seed, "suite": suite, "next": commitment,
-                      "witnesses": state["witnesses"]})["event"]
-    if "seed" in ident:
-        ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True,
-                            "suite": suite}
-    else:
+                      "witnesses": state["witnesses"]})
+    ev, digest = ev["event"], ev["digest"]
+    if "seed" not in ident or ident["id"] == p.get("id"):  # no key but that of a recovery
         ident.update(seed=new_seed, id=new_id, suite=suite)
+    ident["pending"] = {"seed": new_seed, "id": new_id, "sn": state["sn"] + 1, "network": network_of(), "recovery": True,
+                        "suite": suite, "digest": digest}
     save_identity(ident)
     if a.out:
         write_private(os.path.abspath(a.out), ev + "\n")

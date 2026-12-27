@@ -590,6 +590,19 @@ impl Node {
         Ok(())
     }
 
+    /// This node's receipts for the logs of the names in `own`, a guest's, from where each log stands: all that a guest is
+    /// told of key events. It has the rotations themselves, and without the receipts of its witnesses they never stand.
+    pub fn receipts_for_guest(&self, own: &[String]) -> Result<Vec<String>> {
+        let (view, me, mut out) = (self.kel_view(), self.me(), Vec::new());
+        for s in view.states.values().filter(|s| own.iter().any(|e| currents_core::cert::entry_covers(e, &s.name))) {
+            let log = self.store.kel_log(&s.aid)?;
+            out.extend(log.receipts.iter().filter(|r| r.witness == me && r.kind == kel::RECEIPT && r.sn >= s.sn).map(|r| b64u(&r.encode())));
+        }
+        out.sort(); // `net::seen_by` digests them
+        out.truncate(SYNC_PAGE);
+        Ok(out)
+    }
+
     /// A home node revokes its certificate for each key a log replaced or killed, so pre-KEL nodes follow too: from
     /// the event or kill for a key presumed stolen, and relay_days after a co-signed rotation (mail arriving before
     /// then still counts, as here). For a void key from now on: the times in the events of a fork are its maker's word.
@@ -869,7 +882,7 @@ pub fn command(input: &str) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::node::tests::{agent_token, envelope_at, homes, hold, revoke_request, setup, token};
     use currents_core::kel::{commitment, Kill, Witnesses, ROLE_KEY, ROLE_PRIOR, ROLE_REVEAL};
@@ -879,7 +892,7 @@ mod tests {
         currents_core::now_millis() as u64
     }
 
-    fn incept(at: &Node, name: &str, sub: &str, cur: &Seed, next: &Seed, w: Witnesses) -> Event {
+    pub(crate) fn incept(at: &Node, name: &str, sub: &str, cur: &Seed, next: &Seed, w: Witnesses) -> Event {
         let mut e = Event::inception(at.network_id().unwrap(), name, sub, &KeyPair::ed25519(cur.clone()).spec(),
                                      commitment(&KeyPair::ed25519(next.clone()).spec()), w, now()).unwrap();
         e.sign(ROLE_KEY, &KeyPair::ed25519(cur.clone()));
@@ -888,7 +901,7 @@ mod tests {
 
     /// A rotation after `head` from `cur` to `key`, revealing `reveal`, committing to `next`; co-signed by `cur` if
     /// given.
-    fn rotate(head: &Event, cur: Option<&Seed>, reveal: &Seed, key: &Seed, next: &Seed, w: Witnesses, ts: u64) -> Event {
+    pub(crate) fn rotate(head: &Event, cur: Option<&Seed>, reveal: &Seed, key: &Seed, next: &Seed, w: Witnesses, ts: u64) -> Event {
         let kp = |s: &Seed| KeyPair::ed25519(s.clone());
         let mut e = Event { net: head.net, aid: head.aid, sn: head.sn + 1, prev: head.digest(), ts,
                             payload: Payload::Rotation { reveal: kp(reveal).spec(), key: kp(key).spec(),
@@ -1112,6 +1125,80 @@ mod tests {
         rec2.sign(ROLE_KEY, &KeyPair::ed25519(k3));
         let err = other.kel_vouch(&rec2.encode()).unwrap_err();
         assert!(format!("{err:#}").contains("not one of"), "{err:#}");
+    }
+
+    #[test]
+    fn a_log_behind_the_trust_files_kel_sn_signs_nothing() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let me = node.seed.public();
+        let (r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate());
+        let icp = incept(&node, "a.alice", "agent:alice@t", &alice, &r1, Witnesses::default());
+        node.take_kel(&icp.encode(), true).unwrap();
+        let floor = |aid: &kel::Digest, sn| {
+            let m = &mut node.members.write().unwrap().members[0];
+            (m.aid, m.kel_sn) = (Some(kel::fmt_aid(aid)), Some(sn));
+        };
+        floor(&icp.aid, 0);
+        node.refresh();
+        node.verify(&agent_token(&alice, &me)).unwrap();
+        // The owner knows of the rotation, this host's copy of the log does not: the old key may be the thief's.
+        floor(&icp.aid, 1);
+        node.refresh();
+        assert!(node.verify(&agent_token(&alice, &me)).is_err(), "the key the log has moved on from");
+        hold(&node, "a.alice", &k1);
+        node.take_kel(&rotate(&icp, Some(&alice), &r1, &k1, &r2, Witnesses::default(), now()).encode(), true).unwrap();
+        node.verify(&agent_token(&k1, &me)).unwrap();
+    }
+
+    /// A log speaks for a name, so only the key that the name has here can begin one: anybody can send an inception.
+    #[test]
+    fn a_log_for_a_name_begins_with_the_names_own_key() {
+        let begin = |at: &Node, name: &str, sub: &str, key: &Seed| {
+            at.take_kel(&incept(at, name, sub, key, &Seed::generate(), Witnesses::default()).encode(), true)
+        };
+        let (node, alice, ..) = setup();
+        assert!(begin(&node, "a.alice", "agent:alice@t", &Seed::generate()).is_err(), "a stranger's key for a pinned name");
+        assert!(begin(&node, "a.alice", "agent:other", &alice).is_err(), "not the pin's sub");
+        let mut forged = incept(&node, "a.alice", "agent:alice@t", &alice, &Seed::generate(), Witnesses::default());
+        forged.sigs[0].1 = vec![7; 64];
+        assert!(node.take_kel(&forged.encode(), true).is_err(), "not signed by the key it names");
+        assert!(node.kel_view().of("a.alice").is_none());
+        assert!(begin(&node, "a.alice", "agent:alice@t", &alice).unwrap());
+
+        let (mac, pod, ops, _list) = homes();
+        let (dana, thief) = (Seed::generate(), Seed::generate());
+        assert!(begin(&pod, "dana", "agent:dana", &dana).is_err(), "nobody has certified a key for the name");
+        // A trusted node certifies the thief's key, but the name is not one of its own.
+        let _ = pod.take_cert(&Cert::issue(&ops, None, "dana", &thief.public(), &currents_core::now_ts()));
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap()).unwrap();
+        assert!(begin(&pod, "dana", "agent:dana", &thief).is_err(), "a key that no node of the name's certified");
+        assert!(begin(&pod, "dana", "agent:erin", &dana).is_err(), "not the sub of the name");
+        assert!(pod.kel_view().of("dana").is_none());
+        assert!(begin(&pod, "dana", "agent:dana", &dana).unwrap());
+        assert!(begin(&pod, "dana", "agent:dana", &dana).is_err(), "the name has its log");
+    }
+
+    #[test]
+    fn a_logs_key_is_certified_only_by_a_node_whose_names_cover_it() {
+        let (mac, pod, ops, _list) = homes();
+        let (dana, r1, k1, r2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        hold(&mac, "dana", &dana);
+        mac.certify_identities();
+        pod.take_cert(&mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&dana.public())).unwrap().unwrap()).unwrap();
+        let icp = incept(&mac, "dana", "agent:dana", &dana, &r1, Witnesses::default());
+        pod.take_kel(&icp.encode(), true).unwrap();
+        pod.take_kel(&rotate(&icp, Some(&dana), &r1, &k1, &r2, Witnesses::default(), now()).encode(), true).unwrap();
+        let list = pod.members.read().unwrap().clone();
+        let by = |node: &Seed, name: &str, key: &Seed| Cert::issue(node, None, name, &key.public(), &currents_core::now_ts());
+        assert!(pod.kel_accepts_cert(&list, &by(&mac.seed, "dana", &k1)));
+        assert!(!pod.kel_accepts_cert(&list, &by(&ops, "dana", &k1)), "a trusted node, but the name is not one of its own");
+        assert!(!pod.kel_accepts_cert(&list, &by(&Seed::generate(), "dana", &k1)), "a node nobody trusts");
+        assert!(!pod.kel_accepts_cert(&list, &by(&mac.seed, "dana", &Seed::generate())), "a key the log never had");
+        let mut forged = by(&mac.seed, "dana", &k1);
+        forged.sig = by(&mac.seed, "dana", &dana).sig;
+        assert!(!pod.kel_accepts_cert(&list, &forged), "a signature over another key");
     }
 
     #[test]

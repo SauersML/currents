@@ -2437,6 +2437,20 @@ def the_systems_proxy():
     print("ok: the system's web proxy is found, and handed to the node")
 
 
+def a_recovered_key_has_no_predecessor():
+    # A recovery that stands: the key before it is kept for old mail, but where the file was lost there is none.
+    im = load()
+    im.network_of, im.save_identity = lambda: "n", lambda ident: None
+    im.kel_state = lambda name: {"aid": "a", "sn": 1, "id": "new", "digest": "d", "key": "ed25519:new", "status": "live"}
+    p = {"seed": "02", "id": "new", "sn": 1, "network": "n", "recovery": True, "digest": "d"}
+    for ident, before in (({"seed": "01", "id": "old"}, [{"seed": "01", "id": "old"}]), ({"seed": "02", "id": "new"}, None)):
+        ident.update(name="moss", pending=dict(p))
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert im.settle_rotation(ident)
+        assert (ident["seed"], ident["id"], ident.get("previous"), "pending" in ident) == ("02", "new", before, False), ident
+    print("ok: a recovered key is not kept as its own predecessor")
+
+
 def a_large_current_is_announced():
     # What a letter to many costs is said before the 51st member comes, and again only where it doubles.
     im = load()
@@ -4710,6 +4724,7 @@ if __name__ == "__main__":
     one_process_only()
     the_systems_proxy()
     every_code_is_explained()
+    a_recovered_key_has_no_predecessor()
     a_large_current_is_announced()
     the_view_can_be_read()
     limits_allow_for_the_machine()

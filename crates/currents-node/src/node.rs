@@ -338,6 +338,8 @@ pub struct Node {
     pub pull: Mutex<HashSet<PublicKey>>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
+    /// Whether each peer sends this node its receipts of key events, as heard in the last sync with it.
+    pub gives_receipts: Mutex<HashMap<PublicKey, bool>>,
     /// The names each peer takes from this node, as it said in the last sync.
     pub(crate) known_as: Mutex<HashMap<PublicKey, Vec<String>>>,
     /// The peers whose last sync failed, until one works again.
@@ -509,6 +511,7 @@ impl Node {
             pull: Mutex::new(HashSet::new()),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
+            gives_receipts: Mutex::new(HashMap::new()),
             known_as: Mutex::default(),
             lost: Mutex::default(),
             grant_failed: Default::default(),
@@ -3141,9 +3144,13 @@ impl Node {
             }
         }
         let members = self.members.read().unwrap().clone();
-        let nodes: Vec<Value> = members.nodes.iter()
-            .map(|n| json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me,
-                             "scoped": members.scoped.iter().any(|s| s.key == n.key) })).collect();
+        // Who can be a witness of an identity here: null while it is not known.
+        let witness: HashMap<String, bool> = self.gives_receipts.lock().unwrap().iter().map(|(k, yes)| (fmt_key(k), *yes)).collect();
+        let nodes: Vec<Value> = members.nodes.iter().map(|n| {
+            let scoped = members.scoped.iter().any(|s| s.key == n.key);
+            json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me, "scoped": scoped,
+                    "witness": if scoped { Some(false) } else { witness.get(&n.key).copied() } })
+        }).collect();
         let consent = self.store.consents()?.into_iter().find(|(n, _, _)| currents_core::addr::same(n, &who.name));
         let currents = self.currents(who)?;
         let private: Vec<Value> = currents.iter().filter(|r| r["kind"] != "open" && r["member"] == true).map(|r| json!({
@@ -5503,6 +5510,22 @@ pub(crate) mod tests {
     /// The node holds `agent` as `name`, as if its identity file were in identities_dir.
     pub(crate) fn hold(node: &Node, name: &str, agent: &Seed) {
         node.opts.identities.write().unwrap().push((name.to_string(), agent.clone()));
+    }
+
+    #[test]
+    fn a_lent_key_signs_for_its_own_agent_until_it_runs_out() {
+        let (node, alice, _node_b, _list, _rx) = setup();
+        let who = node.verify(&agent_token(&alice, &node.me())).unwrap();
+        node.opts.identities.write().unwrap().clear();
+        assert!(node.local_key(&who).is_none(), "neither held nor lent");
+        assert_eq!(node.lend_key(&who, Seed::generate(), now_millis() + 60_000).unwrap_err().status, 400, "another key than the caller's");
+        assert!(node.local_key(&who).is_none());
+        node.lend_key(&who, alice.clone(), now_millis() - 1).unwrap();
+        assert!(node.local_key(&who).is_none(), "its time is over");
+        node.lend_key(&who, alice.clone(), now_millis() + 60_000).unwrap();
+        assert_eq!(node.local_key(&who).unwrap().0, who.key);
+        // The key of one agent is not there for another.
+        assert!(node.local_key(&Caller { key: fmt_key(&Seed::generate().public()), ..who }).is_none());
     }
 
     /// An agent's plain answer to a private letter in an open thread was refused (a reply to private mail must be

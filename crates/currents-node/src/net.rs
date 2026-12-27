@@ -1317,23 +1317,119 @@ fn max_resp(req: &Req) -> usize {
         Req::Certs | Req::CertsSince { .. } => 64 << 20,
         Req::Get { .. } => (GET_BUDGET * 2).max(64 << 20),
         // An older peer lists all its days, whatever dates others gave their letters: up to 70 MB for every day there is.
+        // Of these no more is held than `DaysAnswer` does.
         Req::Days | Req::Blob { .. } => MAX_RESP,
     }
 }
 
-/// The newest MAX_SYNC_DAYS of `days` at `now`, and how many were left out: what is no day, and of too many first those to
-/// come, then the oldest.
-fn newest_days(mut days: BTreeMap<String, String>, now: i64) -> (BTreeMap<String, String>, usize) {
-    use currents_core::anchor::{day_end_ms, day_of};
-    let all = days.len();
-    days.retain(|d, _| day_end_ms(d).is_ok_and(|end| day_of(end - 1) == *d));
-    if days.len() > MAX_SYNC_DAYS {
-        let last = day_of(now + currents_core::envelope::FUTURE_SKEW_MS);
-        days.retain(|d, _| *d <= last);
-        while days.len() > MAX_SYNC_DAYS { days.pop_first(); }
+/// The newest MAX_SYNC_DAYS of the days it is given, and how many were left out: what is no day or has no hash, and of too
+/// many first those to come, then the oldest.
+struct Newest {
+    days: BTreeMap<String, String>,
+    left_out: usize,
+    /// The day of the latest letter that is taken in now.
+    last: String,
+}
+
+/// More than any `DayHasher::finish` is long.
+const MAX_DAY_HASH: usize = 90;
+
+impl Newest {
+    fn new(now: i64) -> Self {
+        Newest { days: BTreeMap::new(), left_out: 0, last: currents_core::anchor::day_of(now + currents_core::envelope::FUTURE_SKEW_MS) }
     }
-    let left_out = all - days.len();
-    (days, left_out)
+
+    fn push(&mut self, day: String, hash: String) {
+        use currents_core::anchor::{day_end_ms, day_of};
+        let full = self.days.len() == MAX_SYNC_DAYS;
+        if day.len() != 10 || hash.len() > MAX_DAY_HASH || full && self.days.first_key_value().is_some_and(|(first, _)| day < *first)
+            && self.days.last_key_value().is_some_and(|(d, _)| *d <= self.last) || !day_end_ms(&day).is_ok_and(|end| day_of(end - 1) == day) {
+            self.left_out += 1;
+            return;
+        }
+        self.days.insert(day, hash);
+        if self.days.len() > MAX_SYNC_DAYS {
+            if self.days.last_key_value().is_some_and(|(d, _)| *d > self.last) { self.days.pop_last(); } else { self.days.pop_first(); }
+            self.left_out += 1;
+        }
+    }
+}
+
+fn newest_days(days: BTreeMap<String, String>, now: i64) -> (BTreeMap<String, String>, usize) {
+    let mut newest = Newest::new(now);
+    days.into_iter().for_each(|(d, h)| newest.push(d, h));
+    (newest.days, newest.left_out)
+}
+
+/// Reads `Resp::days` out of an answer as it comes, and keeps no more of it than `Newest` does: an older peer lists all its
+/// days, and an answer can hold anything.
+struct DaysAnswer {
+    newest: Newest,
+    depth: usize,
+    /// The string it is in, or the last one; None: none of a day or a hash (too long, or with an escape).
+    text: Option<String>,
+    inside: bool,
+    escaped: bool,
+    /// Whether it is in the outermost `days`, and there the day whose hash comes next.
+    in_days: bool,
+    day: Option<String>,
+    begun: bool,
+}
+
+impl DaysAnswer {
+    fn new(now: i64) -> Self {
+        DaysAnswer { newest: Newest::new(now), depth: 0, text: None, inside: false, escaped: false, in_days: false, day: None, begun: false }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        for &b in bytes {
+            if self.inside {
+                match b {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => (self.escaped, self.text) = (true, None),
+                    b'"' => {
+                        self.inside = false;
+                        if self.depth == 2 && self.in_days {
+                            if let Some(day) = self.day.take() {
+                                match self.text.take() { Some(hash) => self.newest.push(day, hash), None => self.newest.left_out += 1 }
+                            }
+                        }
+                    }
+                    _ => match &mut self.text {
+                        Some(t) if t.len() < MAX_DAY_HASH && b.is_ascii() => t.push(b as char),
+                        t => *t = None,
+                    },
+                }
+                continue;
+            }
+            match b {
+                b'"' => (self.inside, self.text) = (true, Some(String::new())),
+                b'{' | b'[' => (self.depth, self.begun) = (self.depth + 1, true),
+                b'}' | b']' => self.depth = self.depth.checked_sub(1).context("bad answer about days")?,
+                b':' if self.depth == 1 => self.in_days = self.text.take().is_some_and(|t| t == "days"),
+                b':' if self.depth == 2 && self.in_days => self.day = Some(self.text.take().unwrap_or_default()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(BTreeMap<String, String>, usize)> {
+        anyhow::ensure!(self.begun && self.depth == 0 && !self.inside, "bad answer about days");
+        Ok((self.newest.days, self.newest.left_out))
+    }
+
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.newest.days.iter().map(|(d, h)| d.capacity() + h.capacity()).sum::<usize>() + self.text.as_ref().map_or(0, String::capacity)
+    }
+}
+
+/// The days that a peer lists (`Newest`).
+async fn call_days(conn: &Connection, network: &str, now: i64) -> Result<(BTreeMap<String, String>, usize)> {
+    let mut days = DaysAnswer::new(now);
+    ask(conn, network, &Req::Days, max_resp(&Req::Days), |bytes| days.feed(bytes)).await?;
+    days.finish()
 }
 
 async fn call(conn: &Connection, network: &str, req: &Req) -> Result<Resp> {
@@ -1342,16 +1438,24 @@ async fn call(conn: &Connection, network: &str, req: &Req) -> Result<Resp> {
 
 /// `call`, for an answer of at most `most` bytes: the rest of a longer one is not read.
 async fn call_within(conn: &Connection, network: &str, req: &Req, most: usize) -> Result<Resp> {
+    let mut bytes = Vec::new();
+    ask(conn, network, req, most, |chunk| { bytes.extend_from_slice(chunk); Ok(()) }).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Asks, and gives `take` the answer as it comes, at most `most` bytes.
+async fn ask(conn: &Connection, network: &str, req: &Req, most: usize, mut take: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
     let (mut send, mut recv) = tokio::time::timeout(IDLE_TIMEOUT, conn.open_bi()).await??;
     let request = serde_json::to_vec(&(network, req))?;
     tokio::time::timeout(IDLE_TIMEOUT, send.write_all(&request)).await??;
     send.finish()?;
-    let mut bytes = Vec::new();
+    let mut read = 0;
     while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, recv.read_chunk(1 << 20)).await?? {
-        anyhow::ensure!(bytes.len() + chunk.len() <= most, "sync response over {most} bytes");
-        bytes.extend_from_slice(&chunk);
+        read += chunk.len();
+        anyhow::ensure!(read <= most, "sync response over {most} bytes");
+        take(&chunk)?;
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(())
 }
 
 /// The network of a node: its endpoint, what answers there, and the background tasks. `Keeper` watches it.
@@ -2308,8 +2412,7 @@ impl Ctx {
         }
         // Before the days are compared: each of these is among this node's then.
         let unlisted = block_in_place(|| node.unlisted(peer.as_bytes()))?;
-        let theirs = call(&conn, &network, &Req::Days).await?.days;
-        let (theirs, left_out) = newest_days(theirs, now);
+        let (theirs, left_out) = call_days(&conn, &network, now).await?;
         if left_out > 0 && !std::mem::replace(&mut kept.days_told, true) {
             tracing::warn!("{} lists {left_out} days that are none or are over the newest {MAX_SYNC_DAYS}: they are left out", node.host_name(&key));
         }
@@ -5923,6 +6026,22 @@ mod tests {
         for d in ["not-a-day", "2026-02-30", "~", ""] { days.insert(d.into(), "1:abc".into()); }
         assert_eq!(newest_days(days, now), (all(0..MAX_SYNC_DAYS as i64), 4004));
 
+        // Out of an answer, however it is cut into pieces and whatever else stands in it.
+        let answer = |r: &Resp| -> (BTreeMap<String, String>, usize) {
+            let mut d = DaysAnswer::new(now);
+            serde_json::to_vec(r).unwrap().chunks(7).for_each(|c| d.feed(c).unwrap());
+            d.finish().unwrap()
+        };
+        let mut resp = Resp { days: all(0..50), ids: vec!["days".into(), "2023-01-01".into()], blob: Some("\"}: {\"days\": \\".into()), ..Default::default() };
+        assert_eq!(answer(&resp), (all(0..50), 0));
+        resp.days.insert("2020-02-02".into(), "a\"b".into());
+        assert_eq!(answer(&resp), (all(0..50), 1));
+        assert_eq!(answer(&Resp::default()), (BTreeMap::new(), 0));
+        for broken in ["", "{\"days\":{\"2023-01-01\":\"1:a", "{\"days\":{}", "}"] {
+            let mut d = DaysAnswer::new(now);
+            assert!(d.feed(broken.as_bytes()).and_then(|_| d.finish()).is_err(), "{broken}");
+        }
+
         // Pull hints: bursts up to MAX_PULL_HINTS wake at once; floods within PULL_WINDOW are ignored per peer.
         let (node, _, peer, list, _rx) = crate::node::tests::setup();
         let req = serde_json::to_vec(&(&list.network, Req::Pull)).unwrap();
@@ -5942,6 +6061,36 @@ mod tests {
         assert!(!budget.allow(p1, start + Duration::from_secs(1)));
         assert!(budget.allow(p2, start + Duration::from_secs(1)));
         assert!(budget.allow(p1, start + PULL_WINDOW + Duration::from_secs(1)));
+    }
+
+    /// However much a peer answers about its days, only what a sync goes by is held of it, at every moment.
+    #[test]
+    fn of_a_long_answer_about_days_little_is_held() {
+        let (now, most) = (1_700_000_000_000, 600 << 10);
+        let hash = format!("1:{}", "a".repeat(64));
+        // 6 MB: many days, one after the other from the oldest, and many that are none.
+        let mut d = DaysAnswer::new(now);
+        d.feed(b"{\"days\":{").unwrap();
+        for i in (0..30_000).rev() {
+            d.feed(format!("\"{}\":\"{hash}\",\"x{i}\":\"{hash}\",", currents_core::anchor::day_of(now - i * 86_400_000)).as_bytes()).unwrap();
+            assert!(d.held() < most, "{} bytes are held", d.held());
+        }
+        d.feed(b"\"y\":\"\"}}").unwrap();
+        let (days, left_out) = d.finish().unwrap();
+        assert_eq!((days.len(), left_out, days.last_key_value().unwrap().0.as_str()), (MAX_SYNC_DAYS, 60_001 - MAX_SYNC_DAYS, "2023-11-14"));
+    }
+
+    /// What stands for a day's hash and is longer than any is not kept, and the day is left out.
+    #[test]
+    fn a_day_with_an_endless_hash_is_left_out() {
+        let mut d = DaysAnswer::new(1_700_000_000_000);
+        d.feed(b"{\"days\":{\"2023-11-13\":\"1:abc\",\"2023-11-14\":\"1:").unwrap();
+        for _ in 0..500 {
+            d.feed(&[b'a'; 4096]).unwrap();
+            assert!(d.held() < 64 << 10, "{} bytes are held", d.held());
+        }
+        d.feed(b"\"}}").unwrap();
+        assert_eq!(d.finish().unwrap(), ([("2023-11-13".to_string(), "1:abc".to_string())].into(), 1));
     }
 
     /// What a peer answers in the tests below: for each day its hash and its ids, and the letters it has. It tells with

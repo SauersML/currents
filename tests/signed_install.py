@@ -200,8 +200,6 @@ args=("$@"); out="" rest=() left=0 rc=0 codes=""
 for ((i = 0; i < ${#args[@]}; i++)); do
     case "${args[i]}" in
         -o) out="${args[i+1]}"; i=$((i + 1)) ;;
-        https://*/releases/latest) if [ -n "$NO_LATEST" ]; then echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; fi
-            rest+=(-o "$out" "${args[i]}"); left=1 ;;
         https://*/releases/download/*)
             if [ -f "$SERVED/${args[i]##*/}" ]; then cp "$SERVED/${args[i]##*/}" "$out"; codes="$codes 200"; else rc=22; codes="$codes 404"; fi ;;
         https://github.com/*/releases/latest)

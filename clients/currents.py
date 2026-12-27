@@ -3976,7 +3976,7 @@ def cmd_invite(a):
         out = make_invite(ident, a.name, into and into["id"], a.config, a.ttl, a.key or "", a.full, a.exact)
     except Fail as e:
         said = str(e).removeprefix("409 /api/invites: ")
-        held = re.search(r"(\S+) is already held here by node ", said)
+        held = re.search(r"(\S+) is (?:already held here by|taken:) node ", said)
         if not held:
             raise Fail(said) from None
         raise Fail("%s. Is that computer gone for good, as an emptied sandbox is? Then put it out, and invite again: currents remove %s"

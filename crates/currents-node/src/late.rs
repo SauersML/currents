@@ -1209,8 +1209,13 @@ mod tests {
         mac.take_cert(&currents_core::cert::Cert::issue(&ops, None, "old.owl", &key.public(), &now_ts())).unwrap();
         mac.opts.envelope_v2_only = true; // letters to all go without that one
         mac.current_add(&bob, TOWN, &["old.owl".into()]).unwrap();
+        let without = open_post(&mac, &bob, "sealed without the one that has no key");
         look_open(&mac);
         assert!(grants(&mac, &crossed) > 0);
+        // It is looked at again every half minute: as long as the key isn't here, that posts nothing.
+        let last = mac.store.last_id().unwrap();
+        for _ in 0..3 { look_open(&mac); }
+        assert_eq!((mac.store.last_id().unwrap(), grants(&mac, &without)), (last, 0));
     }
 
     /// A member that takes a new key is not somebody who lacks the posts of the last days.

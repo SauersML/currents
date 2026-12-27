@@ -4170,6 +4170,24 @@ impl Store {
         Ok(db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE kind = 'event'", [], |r| r.get(0))?)
     }
 
+    /// Whether those who made open currents were told of the guests in them (`Node::tell_makers`).
+    pub fn makers_told(&self) -> Result<bool> {
+        Ok(self.read().prepare("SELECT 1 FROM settings WHERE k = 'makers_told'")?.exists([])?)
+    }
+
+    /// Tells them, (name, key, text, currents) each, and writes down that it is done, in one step.
+    pub fn tell_makers(&self, node_key: &str, notices: &[(&str, &str, &str, Vec<&str>)]) -> Result<()> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        for (to, key, text, about) in notices {
+            let row = Self::notice_in(&tx, node_key, to, key, crate::guest::GUESTS_THREAD, text)?.context("the notice was not stored")?;
+            crate::wake::note_about(&tx, row.id, about)?;
+        }
+        tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('makers_told', '1')", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn insert_notice(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
         self.insert_notice_about(node_key, to, to_key, thread, text, None)
     }

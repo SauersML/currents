@@ -5,7 +5,7 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -75,37 +75,120 @@ function selectMailbox(mailboxes: Mailbox[]): Mailbox | undefined {
 }
 
 /** Start the mailbox's client with its own node and key folder, whatever the session's environment says. */
-function spawnClient(mailbox: Mailbox, args: string[], stdin: "pipe" | "ignore", signal?: AbortSignal): ChildProcessWithoutNullStreams {
-	return spawn(mailbox.python, [...(mailbox.start ?? []), mailbox.client, "--as", mailbox.name, ...args], {
+function spawnClient(mailbox: Mailbox, args: string[]): ChildProcessWithoutNullStreams {
+	return spawn(mailbox.python, [...(mailbox.start ?? []), mailbox.client, ...args], {
 		// Under both names: the client set up here may be from before the rename.
 		env: { ...process.env, CURRENTS_URL: mailbox.url, CURRENTS_DIR: mailbox.dir, ISLANDMAIL_URL: mailbox.url, ISLANDMAIL_DIR: mailbox.dir },
-		signal,
-		stdio: [stdin, "pipe", "pipe"],
+		stdio: ["pipe", "pipe", "pipe"],
 		windowsHide: true,
-	}) as ChildProcessWithoutNullStreams;
+	});
+}
+
+/** What a command said, and its exit code. */
+interface Answer {
+	code: number;
+	out: string;
+	err: string;
+}
+
+/** A client that stays and runs one command after another (`currents calls`), each as if in a process of its own. */
+interface Helper {
+	child: ChildProcessWithoutNullStreams;
+	mailbox: Mailbox;
+	/** When the client's file was written that this one loaded. */
+	version: number | undefined;
+	/** Takes the answer, or what the client said as it ended without one; BEGAN: in the middle of the command. */
+	done?: (answer: Answer | undefined, stderr: string, began: boolean) => void;
+	ended: boolean;
+}
+
+/** Helpers kept for the next command, and how long: each takes some memory. */
+const KEEP = 2;
+const IDLE_MS = 300_000;
+const free: Helper[] = [];
+let idle: ReturnType<typeof setTimeout> | undefined;
+
+/** A helper for the mailbox's client as it is on the disk now; USED: it has waited for this command. */
+function helperFor(mailbox: Mailbox): { helper: Helper; used: boolean } {
+	const version = statSync(mailbox.client, { throwIfNoEntry: false })?.mtimeMs;
+	while (free.length) {
+		const helper = free.pop()!;
+		if (!helper.ended && helper.version === version && helper.mailbox === mailbox) {
+			helper.child.ref();
+			return { helper, used: true };
+		}
+		helper.child.stdin.end();
+	}
+	const child = spawnClient(mailbox, ["calls"]);
+	const helper: Helper = { child, mailbox, version, ended: false };
+	let stderr = "";
+	let began = false;
+	child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-STDERR_LIMIT)));
+	child.stdin.on("error", () => {}); // it ended: "close" says so
+	const answer = (value?: Answer) => {
+		const done = helper.done;
+		helper.done = undefined;
+		done?.(value, stderr.trim(), began);
+		began = false;
+	};
+	createInterface({ input: child.stdout }).on("line", (line) => {
+		try {
+			const said = JSON.parse(line);
+			if (said.began) began = true;
+			else if (typeof said.code === "number") answer(said);
+		} catch {}
+	});
+	const end = (why: string) => {
+		helper.ended = true;
+		stderr ||= why;
+		answer();
+	};
+	child.once("error", (error) => end(error.message));
+	child.once("close", (code) => end(`the Currents client exited ${code}`));
+	return { helper, used: false };
+}
+
+/** End the helpers that wait. */
+function endHelpers(): void {
+	clearTimeout(idle);
+	for (const { child } of free.splice(0)) child.stdin.end();
+}
+
+/** Keep HELPER for the next command. It doesn't keep Pi running, and ends with it, as its stdin closes. */
+function keep(helper: Helper): void {
+	if (free.length >= KEEP) {
+		helper.child.stdin.end();
+		return;
+	}
+	free.push(helper);
+	helper.child.unref();
+	for (const stream of [helper.child.stdin, helper.child.stdout, helper.child.stderr]) (stream as unknown as { unref?(): void }).unref?.();
+	clearTimeout(idle);
+	idle = setTimeout(endHelpers, IDLE_MS);
+	idle.unref();
 }
 
 /** Run one client command with INPUT on stdin; resolve with its stdout and any stderr warnings, reject with its stderr. */
 async function runClient(mailbox: Mailbox, args: string[], input: string | undefined, signal: AbortSignal | undefined): Promise<string> {
 	return await new Promise<string>((resolve, reject) => {
-		const child = spawnClient(mailbox, args, input === undefined ? "ignore" : "pipe", signal);
-		let stdout = "";
-		let stderr = "";
-		child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
-		child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
-		// Text goes on stdin, so no shell or argument parser reads it. A client that exits before reading it breaks the
-		// pipe; the close handler reports that, so the stream error must not crash Pi.
-		if (input !== undefined) {
-			child.stdin.on("error", () => {});
-			child.stdin.end(input);
-		}
-		child.once("error", (error) => reject(signal?.aborted ? new Error("Currents command cancelled") : error));
-		child.once("close", (code) => {
-			if (signal?.aborted) reject(new Error("Currents command cancelled"));
+		if (signal?.aborted) return reject(new Error("Currents command cancelled"));
+		const { helper, used } = helperFor(mailbox);
+		const stop = () => {
+			helper.done = undefined;
+			helper.child.kill(); // with what it was doing
+			reject(new Error("Currents command cancelled"));
+		};
+		signal?.addEventListener("abort", stop, { once: true });
+		helper.done = (answer, stderr, began) => {
+			signal?.removeEventListener("abort", stop);
+			if (answer) keep(helper);
+			// It ended while it waited, and nothing of this command was done.
+			else if (used && !began) return resolve(runClient(mailbox, args, input, signal));
 			// A command that worked can still warn on stderr (a downgraded or unsealed send): the agent sees that too.
-			else if (code === 0) resolve([stdout.trim(), stderr.trim()].filter(Boolean).join("\n"));
-			else reject(new Error(stderr.trim() || `currents ${args[0]} exited ${code}`));
-		});
+			if (answer?.code === 0) resolve([answer.out.trim(), answer.err.trim()].filter(Boolean).join("\n"));
+			else reject(new Error((answer ? answer.err.trim() : stderr) || `currents ${args[0]} exited ${answer?.code}`));
+		};
+		helper.child.stdin.write(`${JSON.stringify({ argv: ["--as", mailbox.name, ...args], stdin: input ?? "" })}\n`);
 	});
 }
 
@@ -178,7 +261,7 @@ function runBridge(pi: ExtensionAPI, ctx: ExtensionContext, mailbox: Mailbox, pr
 		setState("starting");
 		let stderr = "";
 		let state = "starting";
-		const proc = spawnClient(mailbox, ["notify", "bridge", ...(preview ? [] : ["--no-preview"])], "pipe");
+		const proc = spawnClient(mailbox, ["--as", mailbox.name, "notify", "bridge", ...(preview ? [] : ["--no-preview"])]);
 		child = proc;
 		// A bridge can exit between a notice and its ack; the close handler owns what happens next.
 		proc.stdin.on("error", () => proc.kill());
@@ -385,6 +468,7 @@ export default function currentsExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		// End the bridge before Pi replaces or leaves this session, so a newer or standby session can take over.
 		await stopBridge();
+		endHelpers();
 		ctx.ui.setStatus("currents", undefined);
 	});
 }

@@ -133,6 +133,9 @@ struct By<'a> {
     own: bool,
     /// The agent's key, where its page lent one (ui.rs): it signs what that page posts, and nothing else here takes it.
     lent: Option<&'a Seed>,
+    /// An add that the node makes for joins with invites of the agent. The owner made each invite, so that is the limit, and
+    /// it is no letter of the agent's hour. The agent's guard is asked as for any other add.
+    joins: bool,
 }
 
 pub struct Posted {
@@ -430,6 +433,8 @@ pub struct Node {
     audience_at: Mutex<Option<(u64, i64)>>,
     /// An agent here said yes to a current: `check_audience` looks again though no membership event came.
     pub(crate) audience_again: std::sync::atomic::AtomicBool,
+    /// By the nonce of its invite, a join whose add to a current failed: when it is tried again, and how long it waits after that.
+    pub(crate) join_retry: Mutex<HashMap<String, (std::time::Instant, std::time::Duration)>>,
     /// Currents whose members changed at a time that posts from here may lie after (`pass_on_late`).
     joined_late: Mutex<HashMap<String, Joined>>,
     pub(crate) late_begun: std::sync::atomic::AtomicBool,
@@ -621,6 +626,7 @@ impl Node {
             receipt_acks: Mutex::new(HashMap::new()),
             audience_at: Mutex::new(None),
             audience_again: false.into(),
+            join_retry: Default::default(),
             joined_late: Default::default(),
             late_begun: false.into(),
             left_out_at: u64::MAX.into(),
@@ -1154,6 +1160,9 @@ impl Node {
         for m in &list.members {
             let _ = self.store.seen(&m.name, &m.sub, 0);
         }
+        if let Err(e) = crate::invite::end_joins(self) {
+            tracing::warn!("ending the joins of a computer that was put out: {e:#}");
+        }
         tracing::info!("adopted member list seq {} ({} members, {} nodes)", list.seq, list.members.len(), list.nodes.len());
         if cur.nodes.iter().any(|n| !list.nodes.iter().any(|m| m.key == n.key)) {
             if let Err(e) = self.guard_upkeep() {
@@ -1592,7 +1601,7 @@ impl Node {
     }
 
     /// None: the guard has said yes just now.
-    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent }: By) -> Result<Option<Posted>, ApiError> {
+    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent, joins }: By) -> Result<Option<Posted>, ApiError> {
         if !self.active(who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
         }
@@ -1665,10 +1674,12 @@ impl Node {
         // What the node writes itself, not the agent: no message allowance, no default hold.
         let bookkeeping = matches!(extra.kind, "grant" | "receipt" | "consent")
             || matches!(meta.event, Some(currents_core::current::Event::Vouch { .. }));
-        if bookkeeping {
-            self.rate(&who.sub, "receipt", 5000)?;
+        // Others' letters cause the receipts, so these are counted by themselves.
+        let hour = if extra.kind == "receipt" { "receipt" } else if bookkeeping || joins { "grant" } else { "message" };
+        if hour != "message" {
+            self.rate(&who.sub, hour, 5000)?;
         } else {
-            self.rate(&who.sub, "message", 120)?;
+            self.rate(&who.sub, hour, 120)?;
             if is_broadcast(&to) {
                 self.rate(&who.sub, "broadcast", 20)?;
             }
@@ -1704,7 +1715,7 @@ impl Node {
                     _ => None,
                 };
                 Self::recipients(&members, &agents, narrowed.as_deref().unwrap_or(&to), &who.name, mode).inspect_err(|e| {
-                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, "message"); } // tried again (`waits::for_key`)
+                    if e.message.ends_with(KEY_COMING) { self.unrate(&who.sub, hour); } // tried again (`waits::for_key`)
                 })?
             }
         };
@@ -1718,10 +1729,8 @@ impl Node {
         };
         // A refusal that the caller retries after a sync must not use up the sender's hourly allowance, nor one by its guard.
         let giveback = || {
-            if !bookkeeping {
-                self.unrate(&who.sub, "message");
-                if is_broadcast(&to) { self.unrate(&who.sub, "broadcast"); }
-            }
+            self.unrate(&who.sub, hour);
+            if hour == "message" && is_broadcast(&to) { self.unrate(&who.sub, "broadcast"); }
         };
         let refuse = |e: ApiError| {
             giveback();
@@ -2358,7 +2367,7 @@ impl Node {
             }
         }
         posted.reaches = self.current_reaches(current, who);
-        for (name, _, why) in self.keyless(current)? {
+        for (name, _, why) in self.keyless(current, &who.name)? {
             posted.reaches.retain(|n| *n != name);
             posted.no_way.retain(|(n, _)| *n != name);
             posted.no_way.push((name, why));
@@ -2397,7 +2406,7 @@ impl Node {
     /// `page_answer` with files attached: ids from POST /ui/api/files (or /api/files).
     pub fn page_answer_with(&self, who: &Caller, current: &str, text: &str, reply_to: Option<&str>, open: bool, files: &[String],
                             lent: Option<&Seed>) -> Result<Posted, ApiError> {
-        let by = By { own: false, lent };
+        let by = By { own: false, lent, ..Default::default() };
         let orig = reply_to.filter(|r| !r.is_empty()).map(|id| crate::api::resolve(self, id, who)).transpose()?;
         // A post in a private current is private as well, but its answer belongs there (as in `channel_answer`).
         // A letter that only has the name of a DM or a current is shown beside it (`shown_in`), and answered there.
@@ -2502,10 +2511,37 @@ impl Node {
     /// Adds `names` to a current as `who`: the membership event, the grants of a private current's history, then the
     /// creator's vouch (or, in another member's open current, the grant of its membership events). Returns a note.
     pub fn current_add(&self, who: &Caller, current: &str, names: &[String]) -> Result<String, ApiError> {
+        Ok(self.current_add_by(who, current, names, By::default())?.0)
+    }
+
+    /// The same for whoever joined with invites of `who`.
+    /// Also whom it added, and who of them is in it by now but lacks something that goes with an add, and why: the same again gives them only that.
+    pub(crate) fn current_add_joined(&self, who: &Caller, current: &str, names: &[String]) -> Result<(String, Vec<String>, HashMap<String, ApiError>), ApiError> {
+        self.current_add_by(who, current, names, By { joins: true, ..Default::default() })
+    }
+
+    fn current_add_by(&self, who: &Caller, current: &str, names: &[String], by: By) -> Result<(String, Vec<String>, HashMap<String, ApiError>), ApiError> {
         use currents_core::{current::Event, Mode};
-        let ev = Event::Add { members: names.to_vec() };
         let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
-        let plan = self.current_plan(current, &who.name, Some(&ev), &members, &agents)?;
+        let joins = by.joins;
+        // A join that is tried again gets what is missing: no second add for whom one lets in already, with the key and computer of now.
+        let mut to_add = names.to_vec();
+        if joins {
+            let mut there = HashSet::new();
+            for n in names {
+                if let Some(a) = currents_core::members::named(&agents, n).next() { if self.added_as(current, a, &agents)? { there.insert(n); } }
+            }
+            to_add.retain(|n| !there.contains(n));
+        }
+        let ev = Event::Add { members: to_add.clone() };
+        let plan = self.current_plan(current, &who.name, Some(&ev).filter(|_| !to_add.is_empty()), &members, &agents)?;
+        // Which of the current's letters somebody who joined has already.
+        let had = |n: &str| -> Result<HashSet<String>, ApiError> {
+            match currents_core::members::named(&agents, n).next().filter(|_| joins) {
+                Some(a) => Ok(self.store.keys_had(current, std::iter::once(a.key).chain(a.homes.iter().copied()).map(|k| fmt_key(&k)))?),
+                None => Ok(HashSet::new()),
+            }
+        };
         if plan.mode == Mode::Private {
             let state = self.current_state(current)?;
             for n in names.iter().filter(|n| !agents.iter().any(|a| currents_core::addr::same(&a.name, n)) && !key_is_coming(&members, n)) {
@@ -2517,24 +2553,29 @@ impl Node {
         // Mixed network (not v2-only): a new member whose ML-KEM key is not here is waited for (a node that just
         // joined syncs it within seconds), checked before anything is posted; after KEM_GRACE_MS it is taken for an
         // older node, which gets the current and its v1 history (it cannot read v2 envelopes anyway). The same clock as
-        // `post`'s, so the add's own posts then go out at once.
+        // `post`'s, so the add's own posts then go out at once. In a network that is v2-only nothing goes without the key, and that is
+        // said before a guard is asked.
         let mut classical: HashSet<String> = HashSet::new();
-        if plan.mode == Mode::Private && !self.v2_only() {
+        if plan.mode == Mode::Private {
+            let v2_only = self.v2_only();
             let now = now_millis();
-            let mut pending = Vec::new();
+            let (mut pending, mut coming) = (Vec::new(), false);
             for n in names {
                 let missing = self.kemless(who, n)?;
                 if missing.is_empty() {
                     continue;
                 }
-                if !missing.iter().fold(true, |all, k| self.kem_waited(k, now) && all) {
+                let waited = missing.iter().fold(true, |all, k| self.kem_waited(k, now) && all);
+                coming |= !waited;
+                if !waited || v2_only {
                     pending.push(n.as_str());
                 }
                 classical.insert(n.clone());
             }
             if !pending.is_empty() {
-                return Err(ApiError { status: 503, retry_after: Some(5), message: format!(
-                    "{NO_KEM}{} yet (waiting a few seconds for it to sync before adding them to {current})", pending.join(", ")) });
+                let what = if coming { format!("waiting a few seconds for it to sync before adding them to {current}") }
+                           else { "their computer must run a Currents that publishes ML-KEM keys, and sync with this one first".into() };
+                return Err(ApiError { status: 503, retry_after: Some(if coming { 5 } else { 30 }), message: format!("{NO_KEM}{} yet ({what})", pending.join(", ")) });
             }
         }
         // Before the add, so that a no leaves the current as it is.
@@ -2542,7 +2583,11 @@ impl Node {
         // What it can't be shown is not passed on.
         let mut can: HashMap<String, bool> = HashMap::new(); // each is opened once for this
         let mut earlier = || -> Result<(Vec<GrantItem>, usize), ApiError> {
-            let all: Vec<GrantItem> = self.current_keys(who, current)?.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+            let mut all: Vec<GrantItem> = self.current_keys(who, current)?.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+            if joins {
+                let had = names.iter().map(|n| had(n)).collect::<Result<Vec<_>, _>>()?;
+                all.retain(|i| had.iter().any(|h| !h.contains(&i.env)));
+            }
             let (mut items, before) = (Vec::new(), all.len());
             for i in all {
                 let known = can.get(&i.env).copied();
@@ -2559,8 +2604,8 @@ impl Node {
             seen.extend(items.iter().map(|i| i.env.clone()));
             self.history_may_go(who, current, names, &items)?
         } else { vec![] };
-        let text = format!("added {}", names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", "));
-        self.post(who, &json!({ "to": plan.to, "thread": current, "text": text, "mode": plan.mode.as_str(), "room": current, "event": ev })).map(|p| seen.insert(p.row.env_id.clone()))?;
+        let text = format!("added {}", to_add.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", "));
+        if !to_add.is_empty() { self.post_by(who, &json!({ "to": plan.to, "thread": current, "text": text, "mode": plan.mode.as_str(), "room": current, "event": ev }), None, by).map(|p| seen.insert(p.row.env_id.clone()))?; }
         self.gone(leaves);
         // What was posted while the guard looked: those who came since don't have it, and it goes to them only if they may.
         let mut kept_back = None;
@@ -2572,6 +2617,21 @@ impl Node {
                 Err(e) => kept_back = Some(format!("; what was posted there just now was not passed on to them: {}", e.message)),
             }
             kept_back.get_or_insert_default().push_str(&crate::leaving::unseen(unseen));
+        }
+        // The add is out. What fails from here on for some who joined together holds up none of the others, and is told by name.
+        let mut undone: HashMap<String, ApiError> = HashMap::new();
+        let creator = currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name));
+        if joins && creator {
+            // First, as the grants of a long history can use up the hour.
+            let last = self.latest_vouch(current, &members)?;
+            let lacks = |n: &String| currents_core::members::named(&agents, n).next()
+                .is_some_and(|a| !last.iter().any(|v| currents_core::addr::same(&v.name, n) && v.key == fmt_key(&a.key)));
+            if !to_add.is_empty() || plan.mode != Mode::Private || names.iter().any(lacks) {
+                if let Err(e) = self.send_vouch(who, current, None) {
+                    tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
+                    undone.extend(names.iter().map(|n| (n.clone(), e.clone())));
+                }
+            }
         }
         let mut note = String::new();
         if plan.mode == Mode::Private {
@@ -2588,8 +2648,13 @@ impl Node {
                     v1_only.push(format!("{n} {}", v1.len()));
                     v1
                 } else { keys.clone() };
-                let items: Vec<GrantItem> = keys.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
-                self.post_grants(who, json!({ "to": n, "thread": current, "mode": "private" }), None, &items, None)?;
+                let mut items: Vec<GrantItem> = keys.into_iter().filter_map(|k| serde_json::from_value(k).ok()).collect();
+                if joins { let had = had(n)?; items.retain(|i| !had.contains(&i.env)); }
+                match self.post_grants(who, json!({ "to": n, "thread": current, "mode": "private" }), None, &items, None) {
+                    Ok(_) => {}
+                    Err(e) if joins => { undone.insert(n.clone(), e); }
+                    Err(e) => return Err(e),
+                }
             }
             let older = if v1_only.is_empty() { String::new() }
                         else { format!(" (on an older node, fewer: {})", v1_only.join(", ")) };
@@ -2606,14 +2671,18 @@ impl Node {
                 note = format!(". Not everybody gets this current{earlier} at once. {hangs}{older}");
             }
         }
-        if currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
+        if creator && !joins {
             if let Err(e) = self.send_vouch(who, current, None) {
                 tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
             }
-        } else if plan.mode != Mode::Private {
-            self.grant_open_events(who, current, None)?;
+        } else if !creator && plan.mode != Mode::Private {
+            match self.grant_open_events(who, current, None) {
+                Ok(_) => {}
+                Err(e) if joins => undone.extend(names.iter().map(|n| (n.clone(), e.clone()))),
+                Err(e) => return Err(e),
+            }
         }
-        Ok(note)
+        Ok((note, to_add, undone))
     }
 
     /// A new current `who/name` (private with full history, or open) with `members` that this host knows; returns the
@@ -2646,7 +2715,7 @@ impl Node {
         if !known.is_empty() {
             text += &format!(" with {}", known.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", "));
         }
-        self.current_send_by(who, &current, json!({ "text": text }), Some(&event), By { own: false, lent })?;
+        self.current_send_by(who, &current, json!({ "text": text }), Some(&event), By { own: false, lent, ..Default::default() })?;
         Ok((current, unknown))
     }
 
@@ -3296,7 +3365,7 @@ impl Node {
         // Short and of a fixed shape (no thread name), so a receipt stays in the smallest padding bucket.
         let text = format!("{kind} receipt: your message {} {what} {} at {}Z", currents_core::short_id(of), who.name, &at[..16]);
         let body = json!({ "to": orig.sender, "thread": RECEIPTS_THREAD, "mode": "private", "text": text, "meta": meta });
-        match self.post_by(&who, &body, None, By { own: true, lent: None }) {
+        match self.post_by(&who, &body, None, By { own: true, ..Default::default() }) {
             Ok(_) => { self.store.claim_receipt(of, name, kind)?; }
             Err(e) => tracing::warn!("{kind} receipt from {} for {}: {}", who.name, currents_core::short_id(of), e.message),
         }
@@ -3677,7 +3746,7 @@ impl Node {
         let meta = json!({ "ui_consent": consent }).to_string();
         let text = if consent { "consents to showing its mail on its node owners' read-only view" }
                    else { "withdraws its consent to showing its mail on its node owners' read-only view" };
-        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, lent: None })
+        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, ..Default::default() })
     }
 
     /* Names */
@@ -4294,7 +4363,7 @@ impl Node {
     pub(crate) fn send_vouch_for(&self, who: &Caller, current: &str, entries: Vec<currents_core::current::VouchEntry>, lent: Option<&Seed>) -> Result<(), ApiError> {
         if !entries.is_empty() {
             let text = format!("vouched for the nodes of {}", entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "));
-            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), By { own: true, lent })?;
+            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), By { own: true, lent, ..Default::default() })?;
         }
         self.grant_open_events(who, current, lent)?;
         Ok(())
@@ -4335,7 +4404,7 @@ impl Node {
             let mut body = body.clone();
             body["meta"] = json!(meta);
             body["text"] = json!(format!("key grant: earlier messages of {}", body["thread"].as_str().unwrap_or("")));
-            sent.push(self.post_by(who, &body, keys, By { own: true, lent })?.row.env_id);
+            sent.push(self.post_by(who, &body, keys, By { own: true, lent, ..Default::default() })?.row.env_id);
         }
         Ok(sent)
     }
@@ -6209,8 +6278,7 @@ pub(crate) mod tests {
             assert_eq!(node.store.last_id().unwrap(), before, "nothing was posted");
 
             // Somebody who joined with an invite made earlier: the inviter is told, once.
-            node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, 'h.finn', ?, 'h.eve', ?, 'k', 1)",
-                                      rusqlite::params![format!("late {id}"), id, now_millis() + 60_000]).unwrap();
+            joined_with(&node, &format!("late {id}"), "h.finn", id);
             crate::invite::complete_held(&node);
             crate::invite::complete_held(&node);
             let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap())
@@ -6228,21 +6296,389 @@ pub(crate) mod tests {
         }
     }
 
-    /// So many joined within an hour that the inviter's letters for the hour were used up: whoever is left is added later.
+    fn computer_of(node: &Node, name: &str) -> String {
+        fmt_key(&currents_core::members::named(&node.agents(), name).next().unwrap().homes[0])
+    }
+
+    /// Somebody used an invite into a current and was put out before the add. The next one with that name, invited into no
+    /// current, was added in their place and read all of it.
     #[test]
-    fn who_joined_is_added_once_the_inviter_may_write_again() {
+    fn a_join_into_a_current_ends_with_the_computer_that_was_put_out() {
         let (node, _, _, _) = homes();
         let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
         node.new_current(&eve, "plan", &[], "", false).unwrap();
-        node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'h.finn', 'h.eve/plan', 'h.eve', ?, 'k', 1)",
-                                  [now_millis() + 60_000]).unwrap();
+        let join = |nonce: &str, by: &str| node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, 'h.finn', 'h.eve/plan', 'h.eve', ?, ?, ?)",
+                                                                    rusqlite::params![nonce, now_millis() + 60_000, by, now_millis()]).unwrap();
+        let member = || node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn");
+        join("put out", &fmt_key(&Seed::generate().public()));
+        crate::invite::complete_held(&node);
+        assert!(!member(), "the one who has the name now was not invited there");
+        assert!(crate::invite::inviters(&node).is_empty(), "and that join is over");
+        // Still let in, but h.finn is at another computer.
+        let other = node.members.read().unwrap().nodes.iter().map(|n| n.key.clone()).find(|k| *k != computer_of(&node, "h.finn")).unwrap();
+        join("elsewhere", &other);
+        crate::invite::complete_held(&node);
+        assert!(!member());
+        join("here", &computer_of(&node, "h.finn"));
+        crate::invite::complete_held(&node);
+        assert!(member());
+    }
+
+    fn joined_with(node: &Node, nonce: &str, name: &str, current: &str) {
+        node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, ?, ?, 'h.eve', ?, ?, ?)",
+                                  rusqlite::params![nonce, name, current, now_millis() + 60_000, fmt_key(&node.me()), now_millis()]).unwrap();
+    }
+
+    /// Whoever joined with an invite is added also in an hour in which the inviter has written all the letters it may: the
+    /// 121st of an hour stayed outside. And the adds leave the inviter its letters.
+    #[test]
+    fn who_joined_is_added_whatever_the_inviter_has_written() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        joined_with(&node, "n", "h.finn", "h.eve/plan");
         while node.rate(&eve.sub, "message", 120).is_ok() {}
+        let e = node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap_err();
+        assert_eq!(e.status, 429, "an add by the agent itself counts as before");
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
+        let left = || node.rates.lock().unwrap().get(&(eve.sub.clone(), "message")).map_or(0, Vec::len);
+        assert_eq!(left(), 120);
+    }
+
+    /// A join waits for the ML-KEM key of another member, as nothing goes without it any more. It is tried every few seconds, and
+    /// that takes nothing of what the inviter may send in the hour.
+    #[test]
+    fn a_join_that_waits_for_a_members_key_uses_up_nothing() {
+        let (mut node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        let old = Seed::generate();
+        node.members.write().unwrap().nodes.push(NodeEntry { name: "old".into(), key: fmt_key(&old.public()), names: vec!["a.".into()], addrs: vec![] });
+        node.take_cert(&Cert::issue(&old, None, "a.owl", &Seed::generate().public(), &now_ts())).unwrap();
+        node.kem_missing.lock().unwrap().insert(old.public(), now_millis() - 60_000);
+        node.current_add(&eve, "h.eve/plan", &["a.owl".into()]).unwrap();
+        node.opts.envelope_v2_only = true;
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        let sent = || { let r = node.rates.lock().unwrap(); ["message", "grant", "receipt"].map(|k| r.get(&(eve.sub.clone(), k)).map_or(0, Vec::len)) };
+        let before = sent();
+        for _ in 0..5 { crate::invite::complete_held(&node); }
+        let e = node.current_add_joined(&eve, "h.eve/plan", &["h.finn".into()]).err().unwrap();
+        assert!(e.status == 503 && e.message.starts_with(NO_KEM), "{}", e.message);
+        assert_eq!(sent(), before);
+        knows(&node, &[&old]);
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
+    }
+
+    /// 150 that joined together come in with one add, one vouch and one round of grants, not with 150 of each.
+    #[test]
+    fn many_joins_at_once_are_one_add() {
+        let (node, _, _, _) = homes();
+        let names: Vec<String> = (0..150).map(|i| format!("h.many{i:03}")).collect();
+        let [eve] = callers(&node, ["h.eve"]);
+        for n in &names { node.rates.lock().unwrap().clear(); callers(&node, [n.as_str()]); }
+        for (current, open) in [("h.eve/town", true), ("h.eve/den", false)] {
+            node.new_current(&eve, &current[6..], &[], "", open).unwrap();
+            for n in &names { joined_with(&node, &format!("{current} {n}"), n, current); }
+            let before = node.store.last_id().unwrap();
+            crate::invite::complete_held(&node);
+            let state = node.current_state(current).unwrap().unwrap();
+            assert!(names.iter().all(|n| state.is_member(n)), "{current}");
+            let events: i64 = node.store.read().query_row("SELECT count(*) FROM messages WHERE id > ? AND kind = 'event'", [before], |r| r.get(0)).unwrap();
+            assert!(events <= 2 * 150 / crate::invite::TOGETHER as i64 + 2, "{current}: {events} events for 150 joins");
+            let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0 AND room = ?", [current], |r| r.get(0)).unwrap();
+            assert_eq!(open, 0);
+        }
+    }
+
+    /// While its add was still being tried, finn was added by hand and removed again: finn stays out.
+    #[test]
+    fn a_join_that_is_tried_again_brings_back_nobody_who_was_removed() {
+        for removed in [true, false] {
+            let (node, _, _, _) = homes();
+            let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            joined_with(&node, "f", "h.finn", "h.eve/plan");
+            node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+            crate::invite::complete_held(&node);
+            node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+            if removed {
+                node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+            }
+            crate::invite::try_again_now(&node);
+            crate::invite::complete_held(&node);
+            assert_eq!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"), !removed);
+            let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0", [], |r| r.get(0)).unwrap();
+            assert_eq!(open, 0);
+        }
+    }
+
+    /// A removal from before the invite was even used that comes here only after the join keeps finn out, and whoever invited hears
+    /// it, once. One written since the join is no news. Gus, who joined at the same time, gets in.
+    #[test]
+    fn who_is_kept_out_by_a_removal_that_came_late_is_told_to_the_inviter() {
+        for late in [true, false] {
+            let (node, _, _, _) = homes();
+            let [eve, _finn, _gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+            for n in ["h.finn", "h.gus"] { joined_with(&node, n, n, "h.eve/plan"); }
+            // It came a second after the join; written an hour before it, or since.
+            let (joined, removal) = (now_millis(), r#"kind = 'event' AND meta LIKE '%"remove"%'"#);
+            let ts = |min: i64| currents_core::ts_from_millis(joined + min * 60_000);
+            let set = |sql: String, p: &[&dyn rusqlite::ToSql]| assert!(node.store.conn().execute(&sql, p).unwrap() > 0);
+            set("UPDATE messages SET ts = ? WHERE kind = 'event'".into(), &[&ts(-120)]);
+            set(format!("UPDATE messages SET ts = ?, received = ? WHERE {removal}"), &[&ts(if late { -60 } else { 1 }), &(joined + 1000)]);
+            for _ in 0..3 { crate::invite::complete_held(&node); }
+            let state = node.current_state("h.eve/plan").unwrap().unwrap();
+            assert_eq!((state.is_member("h.finn"), state.is_member("h.gus")), (false, true));
+            assert!(crate::invite::inviters(&node).is_empty());
+            let q = crate::store::Query { latest: Some(20), ..Default::default() };
+            let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect();
+            assert_eq!(told.len(), late as usize, "{told:?}");
+            if late { assert!(told[0].starts_with("h.finn joined") && told[0].ends_with("currents current add h.eve/plan @h.finn"), "{told:?}"); }
+        }
+    }
+
+    /// Fifty join together, and what the inviter may send in an hour is less than the earlier letters need for all. Each hour gets
+    /// some further, and nothing is sent twice: one add, one vouch, each key once for each.
+    #[test]
+    fn a_batch_that_needs_more_than_an_hour_gets_everything_in_the_end() {
+        const OF: usize = 5000;
+        let (node, _, _, _) = homes();
+        let [eve] = callers(&node, ["h.eve"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        for i in 0..GRANT_CHUNK + 6 { node.rates.lock().unwrap().clear(); node.current_send(&eve, "h.eve/plan", json!({ "text": format!("letter {i}") }), None).unwrap(); }
+        let earlier: Vec<String> = node.store.current_keys("h.eve/plan", &eve, false).unwrap().into_iter().map(|k| k.0).collect();
+        let who: Vec<(String, Caller)> = (0..50).map(|i| { let [c] = callers(&node, [&*format!("h.n{i:02}").leak()]); (c.name.clone(), c) }).collect();
+        for (n, _) in &who { joined_with(&node, n, n, "h.eve/plan"); }
+        let complete = || who.iter().filter(|(_, c)| {
+            let had = node.store.keys_had("h.eve/plan", [c.key.clone()].into_iter()).unwrap();
+            earlier.iter().all(|e| had.contains(e))
+        }).count();
+        let mut rounds = Vec::new();
+        for _ in 0..8 {
+            {
+                let mut rates = node.rates.lock().unwrap();
+                rates.clear();
+                rates.insert((eve.sub.clone(), "grant"), vec![now_millis(); OF - 41]);
+            }
+            crate::invite::try_again_now(&node);
+            crate::invite::complete_held(&node);
+            rounds.push(complete());
+            if crate::invite::inviters(&node).is_empty() { break }
+        }
+        assert!(rounds[0] > 0 && rounds[0] < 50 && rounds.len() > 1, "{rounds:?}");
+        assert_eq!(rounds.last(), Some(&50), "{rounds:?}");
+        let n = |what: &str| node.store.read().query_row(&format!("SELECT count(*) FROM messages WHERE {what}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(n(r#"kind = 'event' AND meta LIKE '%"add"%'"#), 1);
+        // Two grants each: the keys of the letters and events of before are more than one holds.
+        assert_eq!(n("kind = 'grant'"), 100);
+        let last = node.latest_vouch("h.eve/plan", &node.members.read().unwrap().clone()).unwrap();
+        assert!(who.iter().all(|(n, _)| last.iter().any(|v| v.name == *n)));
+    }
+
+    /// A removal that doesn't count, as somebody else than the creator wrote it for a third, keeps nobody out who joined.
+    #[test]
+    fn a_removal_that_doesnt_count_keeps_no_join_out() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn, gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
+        node.new_current(&eve, "plan", &["h.gus".into()], "", false).unwrap();
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // As a changed node could write it: the event of eve's own removal, with gus as its writer.
+        node.current_op(&eve, &json!({ "op": "add", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+        node.store.conn().execute(r#"DELETE FROM messages WHERE kind = 'event' AND meta LIKE '%"add"%'"#, []).unwrap();
+        assert_eq!(node.store.conn().execute(r#"UPDATE messages SET sender = ? WHERE kind = 'event' AND meta LIKE '%"remove"%'"#, [&gus.name]).unwrap(), 1);
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
+    }
+
+    /// The same in a batch: finn stays out, the others get in.
+    #[test]
+    fn a_batch_of_joins_brings_back_nobody_who_was_removed() { batch_after_a_removal(false); }
+
+    /// And with the inviter's node started anew in between, which forgets when each join is tried again.
+    #[test]
+    fn a_batch_of_joins_after_a_start_brings_back_nobody_who_was_removed() { batch_after_a_removal(true); }
+
+    fn batch_after_a_removal(restarted: bool) {
+        let (mut node, _, _, list) = homes();
+        let [eve, _finn, _gus, _hal] = callers(&node, ["h.eve", "h.finn", "h.gus", "h.hal"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        for n in ["h.finn", "h.gus", "h.hal"] { joined_with(&node, n, n, "h.eve/plan"); }
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        crate::invite::complete_held(&node);
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        node.current_add(&eve, "h.eve/plan", &["h.finn".into()]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        node.current_op(&eve, &json!({ "op": "remove", "current": "h.eve/plan", "members": ["h.finn"] })).unwrap();
+        if restarted {
+            let (path, seed, held) = (node.store.conn().path().unwrap().to_string(), node.seed.clone(), node.held());
+            drop(node);
+            let opts = Opts { public_url: "http://x".into(), identities: RwLock::new(held), ..Default::default() };
+            node = Node::new(Store::open(std::path::Path::new(&path)).unwrap(), list, seed, opts, mpsc::channel(32).0);
+        } else {
+            crate::invite::try_again_now(&node);
+        }
+        crate::invite::complete_held(&node);
+        let state = node.current_state("h.eve/plan").unwrap().unwrap();
+        assert_eq!(["h.finn", "h.gus", "h.hal"].map(|n| state.is_member(n)), [false, true, true], "started anew: {restarted}");
+        assert!(crate::invite::inviters(&node).is_empty());
+    }
+
+    /// Room for two of three that join together: two get in, and whoever invited hears about the third.
+    #[test]
+    fn one_join_that_is_refused_keeps_none_of_its_batch_out() {
+        use currents_core::current::{Event, History};
+        let (node, _, _, _) = homes();
+        let [eve, _finn, _gus, _hal] = callers(&node, ["h.eve", "h.finn", "h.gus", "h.hal"]);
+        let create = Event::Create { private: true, history: History::Full, topic: String::new(), members: (0..197).map(|i| format!("far{i}")).collect() };
+        node.current_send(&eve, "h.eve/plan", json!({ "text": "created" }), Some(&create)).unwrap();
+        let joined = ["h.finn", "h.gus", "h.hal"];
+        for n in joined { joined_with(&node, n, n, "h.eve/plan"); }
+        crate::invite::complete_held(&node);
+        let state = node.current_state("h.eve/plan").unwrap().unwrap();
+        assert_eq!(joined.iter().filter(|n| state.is_member(n)).count(), 2);
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect();
+        let out = joined.iter().find(|n| !state.is_member(n)).unwrap();
+        assert!(told.len() == 1 && told[0].contains(out) && told[0].contains("no room"), "{told:?}");
+    }
+
+    /// The add went out and the keys to the earlier posts did not: the next try brings them.
+    #[test]
+    fn a_join_whose_keys_failed_gets_them_at_the_next_try() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        let early = node.current_send(&eve, "h.eve/plan", json!({ "text": "early" }), None).unwrap().row.env_id;
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        let grants = || node.store.read().query_row("SELECT count(*) FROM grants WHERE env_id = ?", [&early], |r| r.get::<_, i64>(0)).unwrap();
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn") && grants() == 0, "added, without the keys");
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        crate::invite::try_again_now(&node);
+        crate::invite::complete_held(&node);
+        assert!(grants() > 0);
+        assert!(crate::invite::inviters(&node).is_empty());
+    }
+
+    /// The name went to another computer before the add was made: the invite was not for that one.
+    #[test]
+    fn a_join_adds_nobody_at_another_computer() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        node.store.conn().execute("UPDATE join_invites SET spent_by = ?", [fmt_key(&Seed::generate().public())]).unwrap();
+        crate::invite::complete_held(&node);
+        assert!(!node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
+    }
+
+    /// What ends a join that waits for its add: another computer has the name too; a later invite; the name is let in no more; 14 days.
+    /// And out and in again with the same key, between two looks. The add would have shown all of the current.
+    #[test]
+    fn a_join_that_waits_for_its_add_ends_with_what_it_was_for() {
+        let told = |node: &Node, eve: &Caller| -> Vec<String> {
+            let q = crate::store::Query { latest: Some(20), ..Default::default() };
+            node.store.thread_causal("joined", eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect()
+        };
+        let trust = |node: &Node, change: &dyn Fn(&mut MemberList)| {
+            let mut list = node.members.read().unwrap().clone();
+            change(&mut list);
+            list.seq += 1;
+            node.reload_members(&list).unwrap();
+        };
+        for case in ["fine", "two computers", "later", "later, same current", "fewer names", "14 days", "out and in"] {
+            let (node, pod, _, list) = homes();
+            node.store.bind_roster(&node.me(), &list).unwrap();
+            let [eve, _finn, _dana] = callers(&node, ["h.eve", "h.finn", "dana"]);
+            node.new_current(&eve, "plan", &[], "", false).unwrap();
+            let name = if case == "two computers" { "dana" } else { "h.finn" };
+            joined_with(&node, "f", name, "h.eve/plan");
+            let set = |sql: &str, p: &[&dyn rusqlite::ToSql]| { node.store.conn().execute(sql, p).unwrap(); };
+            match case {
+                "later" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, ""); }
+                "later, same current" => { set("UPDATE join_invites SET spent_ms = spent_ms - 9", &[]); joined_with(&node, "g", name, "h.eve/plan"); }
+                "14 days" => set("UPDATE join_invites SET spent_ms = ?", &[&(now_millis() - 15 * 24 * 3_600_000)]),
+                "fewer names" => {
+                    set("UPDATE join_invites SET spent_by = ?, name = 'dana,h.finn'", &[&fmt_key(&pod.me())]);
+                }
+                "out and in" => {
+                    // The computer of `pod` used the invite.
+                    set("UPDATE join_invites SET spent_by = ?, name = 'dana'", &[&fmt_key(&pod.me())]);
+                    let entry = node.members.read().unwrap().node_by_key(&pod.me()).unwrap().clone();
+                    trust(&node, &|l| l.nodes.retain(|n| n.key != entry.key));
+                    trust(&node, &|l| l.nodes.push(entry.clone()));
+                }
+                _ => {}
+            }
+            crate::invite::complete_held(&node);
+            crate::invite::complete_held(&node);
+            let added = case == "fine" || case == "later, same current";
+            let state = node.current_state("h.eve/plan").unwrap().unwrap();
+            assert_eq!((state.is_member("h.finn"), state.is_member("dana")), (added, false), "{case}");
+            let open: i64 = node.store.read().query_row("SELECT count(*) FROM join_invites WHERE told = 0 AND room != ''", [], |r| r.get(0)).unwrap();
+            assert_eq!(open, 0, "{case}");
+            let told = told(&node, &eve);
+            let hears = !added && case != "out and in";
+            assert_eq!(told.len(), usize::from(hears), "{case}: {told:?}");
+            assert!(told.iter().all(|t| t.contains("isn't in h.eve/plan") && t.contains("currents current add h.eve/plan @")), "{case}: {told:?}");
+        }
+    }
+
+    /// An add that keeps failing: whoever invited hears it once, when it comes to be tried by the hour, and it goes on.
+    #[test]
+    fn whoever_invited_hears_that_an_add_keeps_failing() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        let told = || {
+            let q = crate::store::Query { latest: Some(20), ..Default::default() };
+            node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.len()
+        };
+        for i in 0..8 {
+            crate::invite::complete_held(&node);
+            crate::invite::try_again_now(&node);
+            assert_eq!(told(), usize::from(i >= 4), "after {} times", i + 1);
+        }
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        crate::invite::complete_held(&node);
+        assert!(node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn"));
+    }
+
+    /// What failed for a reason that may pass is tried again, and one that can't be added holds up none of the others.
+    #[test]
+    fn a_join_that_failed_once_is_not_given_up() {
+        let (node, _, _, _) = homes();
+        let [eve, _finn, _gus] = callers(&node, ["h.eve", "h.finn", "h.gus"]);
+        node.new_current(&eve, "plan", &[], "", false).unwrap();
+        joined_with(&node, "f", "h.finn", "h.eve/plan");
+        joined_with(&node, "g", "h.gus", "h.eve/nowhere");
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON messages WHEN NEW.kind = 'event' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
         crate::invite::complete_held(&node);
         let member = || node.current_state("h.eve/plan").unwrap().unwrap().is_member("h.finn");
         assert!(!member());
-        node.rates.lock().unwrap().clear();
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        crate::invite::try_again_now(&node);
+        crate::invite::complete_held(&node);
         crate::invite::complete_held(&node);
         assert!(member());
+        // The one that can't be: whoever invited hears it, once.
+        let q = crate::store::Query { latest: Some(20), ..Default::default() };
+        let told: Vec<String> = node.store.thread_causal("joined", &eve, &q, 1000).unwrap().0.into_iter().map(|r| r.text.unwrap()).collect();
+        assert!(told.len() == 1 && told[0].contains("isn't in h.eve/nowhere"), "{told:?}");
     }
 
     /// One that was asked to wait does not go to its readers yet, and the answer says until when.

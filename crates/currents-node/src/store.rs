@@ -2994,6 +2994,19 @@ impl Store {
         self.content_keys(&filter, params![thread, format!(",{},", norm(&viewer.name)), viewer.key, viewer.key])
     }
 
+    /// Which envelopes of `thread` are sealed or granted to every one of `keys`.
+    pub fn keys_had(&self, thread: &str, keys: impl Iterator<Item = String>) -> Result<HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT env_id FROM messages WHERE thread = ?1 AND (EXISTS (SELECT 1 FROM json_each(audience) a WHERE reads_as(a.value, ?2)) \
+                                        OR EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND reads_as(g.key, ?2)))")?;
+        let mut out: Option<HashSet<String>> = None;
+        for k in keys {
+            let has = st.query_map([thread, &k], |r| r.get(0))?.collect::<rusqlite::Result<HashSet<String>>>()?;
+            out = Some(match out { Some(o) => &o & &has, None => has });
+        }
+        Ok(out.unwrap_or_default())
+    }
+
     /// Content keys of an open current's membership events, oldest first: what a host trusted after they were sent
     /// needs to know the current (its create event above all). Members-mode rows only, so nothing private is here; the
     /// key this node opened the row with, or one it holds from a grant (so a host that got them by grant passes them

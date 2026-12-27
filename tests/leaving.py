@@ -34,8 +34,8 @@ with open(os.path.join(here, "asked.jsonl"), "a") as f:
 mode = open(os.path.join(here, "mode")).read()
 if mode == "slow":
     time.sleep(60)
-if mode == "nine":
-    time.sleep(9)
+if mode == "seven":
+    time.sleep(7)
 if mode == "crash":
     os.kill(os.getpid(), signal.SIGTERM) if os.name == "nt" else os.abort()
 if "pearl" in json.dumps(v) and (v["everybody"] or set(v["readers"]) - {"bun"}):
@@ -295,9 +295,9 @@ def main():
         cl("moss", "guard", "set", "--", sys.executable, script)
 
         # It takes its time over one letter; nobody else waits for that.
-        put("mode", "nine")
+        put("mode", "seven")
         n = len(asked())
-        # Straight to the node: ten starts of the client alone can take longer than the nine seconds on a slow computer.
+        # Straight to the node: ten starts of the client alone can take longer than the seven seconds on a slow computer.
         tokens = [net.token("m", "bun") for _ in range(10)]
         slow = subprocess.Popen(
             [sys.executable, a.currents, "--take", "--as", "moss", "send", "--to", "fern", "shell at leisure"], env=net.env("m"), cwd=work,
@@ -308,7 +308,8 @@ def main():
         with ThreadPoolExecutor(10) as pool:
             sent = list(pool.map(lambda i: req("POST", net.api["m"], "/api/messages", tokens[i], {"to": "fern", "text": "lantern %d" % i}, timeout=60)[0], range(10)))
         check("ten letters of bun go out meanwhile", sent == [201] * 10 and slow.poll() is None, "%.1f s %s" % (time.time() - t, sent))
-        check("and the letter follows", slow.wait(60) == 0 and arrives("fern", "shell at leisure") and arrives("fern", "lantern 9"))
+        said = slow.communicate(timeout=60)[0].decode("utf-8", "replace")
+        check("and the letter follows", slow.returncode == 0 and arrives("fern", "shell at leisure") and arrives("fern", "lantern 9"), said[-600:])
         check("asked about once", sum("shell at leisure" in v["text"] for v in asked()) == 1)
         put("mode", "")
         for method in ("POST", "PUT", "DELETE", "PATCH"):

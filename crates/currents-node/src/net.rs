@@ -1127,7 +1127,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::Certs | Req::CertsSince { .. } => {
             let at;
-            (r, at) = trust_part(node, peer, scope.as_ref())?;
+            (r, at) = trust_part(node, peer, scope.as_ref(), true)?;
             if scope.is_some() || node.accepts_pull.lock().unwrap().contains(peer) {
                 r.seen = seen_by(node, &r, &at, &served)?;
             }
@@ -1157,7 +1157,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::Receipts { mut ack, since } => {
             if let Some(since) = since {
-                let (trust, at) = trust_part(node, peer, scope.as_ref())?;
+                let (trust, at) = trust_part(node, peer, scope.as_ref(), false)?;
                 r.same = Some(seen_by(node, &trust, &at, &served)?.is_some_and(|now| now == since));
             }
             // A peer that fetches reads and sends them (a node with receipts off fetches none), even if this node
@@ -1197,7 +1197,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The answer to `certs`, and for a scoped peer, whose key records are not in it yet, a digest of which those are.
-fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::members::Scope>) -> Result<(Resp, key_records::Id)> {
+/// `give`: the peer gets it, so what it is given is written down.
+fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::members::Scope>, give: bool) -> Result<(Resp, key_records::Id)> {
     let (mut r, mut at) = (Resp::default(), Default::default());
     // A node with receipts off counts as one that sends, reads and fetches none.
     r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied(), currents_core::now_millis());
@@ -1215,9 +1216,21 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
         r.turned_away = node.turned_away(peer);
         // Of the public keys, those it has use for.
         at = node.records_at(&node.keys_for(peer, scope)?, epoch);
-        // Only the certificates of its own and its shared names, and their revocations; of key event
-        // logs only what this node said of its own.
-        (r.certs, r.revocations) = node.store.trust_of(|name| scope.may_know(name))?;
+        // Only the certificates of its own and its shared names, and of this node's agents that it knows by name anyway: without
+        // the certificate of a member that never wrote, what the guest posts in a current doesn't reach that member.
+        let (me, itself, named) = (currents_core::keys::fmt_key(&node.me()), currents_core::keys::fmt_key(peer), node.named_for(peer, scope)?);
+        r.certs = node.store.certs_of(|name, key, at| scope.may_know(name)
+            || (at == me && named.contains(&(currents_core::addr::norm(name), key.to_string()))))?;
+        // The revocations of those names, and of every certificate by this node that it was ever given: a revoked agent is in no
+        // current any more, and the guest may have left it, too. Read after the certificates, so none is missed in between.
+        let mut given = node.store.given_certs(&itself)?;
+        if give {
+            let new: Vec<&str> = r.certs.iter().filter(|c| c.node == me && !given.contains(&c.key)).map(|c| c.key.as_str()).collect();
+            if !new.is_empty() { node.store.note_given_certs(&itself, &new)?; }
+            given.extend(new.into_iter().map(String::from));
+        }
+        r.revocations = node.store.revocations_of(|name, key, at| scope.may_know(name) || (at == me && given.contains(key)))?;
+        // Of key event logs only what this node said of its own.
         r.kel = node.said_to_guest(peer, &scope.names)?;
     } else {
         r.kems = node.kem_records(None);
@@ -5401,7 +5414,7 @@ mod tests {
         // A certificate is revoked.
         let gone = currents_core::Revocation::sign(&a, na.bound_network(&na.members.read().unwrap()).as_deref(), "dana", &parse_key(&dana.key)?, &currents_core::now_ts());
         assert!(na.take_revocation(&gone)?);
-        until("the revocation came", || nc.store.trust_of(|_| true).unwrap().1.iter().any(|r| r.key == gone.key)).await;
+        until("the revocation came", || nc.store.revocations_of(|_, _, _| true).unwrap().iter().any(|r| r.key == gone.key)).await;
         until("quiet after it", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         // The connection breaks: another one takes its place, and first everything is asked.
         let line = net_a.sync.lines.get(&net_c.endpoint.id()).unwrap();

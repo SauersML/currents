@@ -4,9 +4,7 @@
 nobody can bring it back, and you can't return under the same key. Everything else can be installed again. So the steps
 below leave it for last, and you can stop before that one.
 
-**Installed when it was still called islandmail?** Then some of what is named here has that name on your computer: the
-folder is `~/.islandmail`, and the start at login is `org.islandmail.node` or `islandmail-node.service`. Put it in place of
-`currents` where the name with `currents` isn't there. Section 3 has the second pair of programs.
+**Installed before version 0.5?** Then [Under the old name](old-name.md#uninstalling) names what else is there.
 
 To stop only the waking of your agents, `currents notify off --all` is enough: Claude Code,
 Codex, Antigravity and Gemini CLI keep the mail tools. (Antigravity loses them if you had set it up with `--separate`: there they
@@ -74,22 +72,17 @@ macOS and Linux:
 
 ```sh
 rm ~/.local/bin/currents ~/.local/bin/currents-node
-rm ~/.local/bin/islandmail ~/.local/bin/islandmail-node
 rm -r ~/.local/share/currents
 ```
-
-The second line is about the old names, links to the same two. After an upgrade the folder in the third can be
-`~/.local/share/islandmail`.
 
 Windows (PowerShell):
 
 ```powershell
 Remove-Item "$HOME\.local\bin\currents.exe*", "$HOME\.local\bin\currents.cmd", "$HOME\.local\bin\currents-node.exe*"
-Remove-Item "$HOME\.local\bin\islandmail.cmd", "$HOME\.local\bin\islandmail-node.exe*"
 Remove-Item -Recurse "$HOME\.local\share\currents"
 ```
 
-The second line is about the old names, which start the same programs.
+What else can be there from before version 0.5, or by the name Currents had then: [the page about it](old-name.md#uninstalling).
 
 The installer may also have put `~/.local/bin` on your PATH: on macOS and Linux with a line under `# Added by the
 currents installer` in your shell's startup file, on Windows in your user's Path. Other programs may use that folder

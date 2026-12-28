@@ -80,8 +80,7 @@ function selectMailbox(mailboxes: Mailbox[]): Mailbox | undefined {
  */
 function spawnClient(mailbox: Mailbox, args: string[]): ChildProcessWithoutNullStreams {
 	return spawn(mailbox.python, [...(mailbox.start ?? []), mailbox.client, ...args], {
-		// Under both names: the client set up here may be from before the rename.
-		env: { ...process.env, CURRENTS_URL: mailbox.url, CURRENTS_DIR: mailbox.dir, ISLANDMAIL_URL: mailbox.url, ISLANDMAIL_DIR: mailbox.dir },
+		env: { ...process.env, CURRENTS_URL: mailbox.url, CURRENTS_DIR: mailbox.dir },
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsHide: true,
 	});

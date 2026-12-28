@@ -6,7 +6,7 @@ use currents_core::addr::norm;
 use currents_core::{now_millis, parse_ts, short_id, ts_from_millis};
 use serde_json::{json, Value};
 
-use crate::node::{is_line_break, one_line, shown_name, shown_names, where_of, ApiError, Caller, Came, Node, UNTRUSTED};
+use crate::node::{is_line_break, one_line, shown_name, shown_names, where_of, ApiError, Caller, Came, Node};
 use crate::store::{small, Query, Row};
 
 /// Of the line a word is in, at most this much is shown.
@@ -56,6 +56,7 @@ impl Found {
             for k in ["id", "env", "seq", "ts", "from", "sub", "to", "thread", "current", "mode", "late"] {
                 if !m[k].is_null() { hit[k] = m[k].take(); }
             }
+            if r.notice() { hit["notice"] = json!(true); }
             hit
         }).collect();
         json!({ "hits": hits, "more": self.more })
@@ -65,12 +66,12 @@ impl Found {
         if self.hits.is_empty() {
             return "Nothing that you can read has these words.".into();
         }
-        let (mut out, mut how) = (vec![UNTRUSTED.to_string()], Came::to(node, who));
+        let (mut out, mut how) = (vec![crate::node::framed(self.hits.iter().map(|(r, _)| r)).to_string()], Came::to(node, who));
         out.extend(self.hits.iter().map(|(r, line)| {
             let (place, title) = where_of(r);
-            format!("{} {}Z untrusted mail from {} [{}] via {}{} to {}, {place}:\n{title}> {line}", short_id(&r.env_id),
-                shown_name(&r.ts).chars().take(16).collect::<String>(), shown_name(&r.sender), shown_name(&r.sender_sub),
-                shown_name(&node.host_name(&r.writer)), how.words(r), shown_names(&r.recipient))
+            format!("{} {}Z {} to {}, {place}:\n{title}> {line}", short_id(&r.env_id),
+                shown_name(&r.ts).chars().take(16).collect::<String>(), crate::node::from_line(r, &node.host_name(&r.writer), &how.words(r)),
+                shown_names(&r.recipient))
         }));
         out.push(format!("One line of each; the whole letter: get with its id.{}", if self.more { " There are older ones too: a higher limit shows more." } else { "" }));
         out.join("\n\n")

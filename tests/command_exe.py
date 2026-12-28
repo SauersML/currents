@@ -184,6 +184,8 @@ def main():
 
     with open(os.path.join(REPO, "docs", "uninstall.md"), encoding="utf-8") as f:
         lines = [x for x in f.read().split("## 3.")[1].split("```powershell")[1].split("```")[0].splitlines() if x.strip()]
+    with open(os.path.join(REPO, "docs", "old-name.md"), encoding="utf-8") as f:  # v0.5.9 put the old command there, too
+        lines.insert(0, f.read().split("## Uninstalling")[1].split("```powershell")[1].strip().splitlines()[0])
     code, said = run(shell("-Command", "$ErrorActionPreference = 'Stop'; " + "; ".join(lines)))
     check("the page's lines for taking it off run", code == 0, said)
     check("and leave nothing of it", not os.listdir(bins) and not os.path.exists(share), (os.listdir(bins), os.path.exists(share)))

@@ -8,8 +8,8 @@
 #   -From DIR  install from a directory holding the release files (CI's own build); no GitHub lookups. Its signature is
 #              checked if it has one (release.sigstore.json); with -Tag it must be that release's
 # Before anything is installed, the files' signature is checked: built by this repository's build.yml from that release's tag.
-# Re-running upgrades in place, also what was installed when Currents was called islandmail: that name's commands go on
-# working, and its folder is used where it is. macOS and Linux: install.sh.
+# Re-running upgrades in place. The commands and paths of an install under the old name, islandmail, lead to this one, and
+# `currents restart` brings its folder over. macOS and Linux: install.sh.
 param([string]$Tag = "", [string]$From = "")
 
 $ErrorActionPreference = "Stop"
@@ -20,9 +20,7 @@ $ProgressPreference = "SilentlyContinue"  # Windows PowerShell's progress bar sl
 $Release = ""
 $Repo = $(if ($env:CURRENTS_REPO) { $env:CURRENTS_REPO } else { "SauersML/currents" })
 $BinDir = Join-Path $HOME ".local\bin"
-$ShareName = "currents"
-if (-not (Test-Path (Join-Path $HOME ".local\share\currents")) -and (Test-Path (Join-Path $HOME ".local\share\islandmail"))) { $ShareName = "islandmail" }
-$Share = Join-Path $HOME ".local\share\$ShareName"
+$Share = Join-Path $HOME ".local\share\currents"
 
 function Die([string]$msg) { Write-Host "currents install: $msg" -ForegroundColor Red; throw "currents install: $msg" }
 # A native command's exit code; the last line it wrote is kept in $LastLine. Windows PowerShell turns native stderr into errors, which
@@ -990,7 +988,8 @@ try {
         Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
     } }
     $before = $was -eq "islandmail"
-    foreach ($f in $oldNode, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
+    $oldCmd = Join-Path $BinDir "islandmail.cmd"
+    foreach ($f in $oldNode, $oldCmd, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
     & $clear
     foreach ($exe in $node, $oldNode) {
         $aside = "$exe.old"
@@ -1010,9 +1009,6 @@ try {
         New-Item -ItemType Directory -Force -Path $folder | Out-Null
         Again { Copy-Item (Join-Path $tmp $opencode) (Join-Path $folder "index.js") -Force }
     }
-    # Hooks and scripts of an install under the old name run this path.
-    $oldClient = Join-Path $Share "islandmail.py"
-    if (Test-Path $oldClient) { Again { Copy-Item (Join-Path $tmp "$was.py") $oldClient -Force } }
 
     # The client's private Python environment. The packages' own files need no pip in it, which takes several seconds.
     $same = [IO.File]::ReadAllText((Join-Path $tmp "requirements.txt")).Replace("`r", "").Trim() -eq $Requirements.Replace("`r", "").Trim()
@@ -1032,6 +1028,12 @@ try {
     }
     if ($same -and $how -eq "venv") { $done = (Move-Venv (Join-Path $tmp "venv") $venv) -and (& $there) }
     if (-not $done) { New-Venv $venv @("-r", (Join-Path $Share "requirements.txt")) }
+    # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
+    if ((Test-Path (Join-Path $HOME ".local\share\islandmail")) -and (Select-String -Quiet -SimpleMatch '"old-paths"' (Join-Path $Share "currents.py"))) {
+        if ((Quiet (Join-Path $Share "venv\Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "old-paths")) -ne 0) {
+            Write-Host "note: the old folder ~\.local\share\islandmail stays as it is"
+        }
+    }
 
     # The command: currents.exe is the node's program under that name, which starts the client (client.rs). The program of an older
     # release (-Tag) can't: there currents.cmd does it, as that release has it. Other installers use this folder, too: a program
@@ -1068,14 +1070,14 @@ try {
     } else {
         # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
         $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
-            "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\$ShareName`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
+            "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\currents`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
             "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
     }
     Again { [IO.File]::WriteAllText($cmd, $wrapper) }
     if ($ours -and -not $starts) { . $away; & $gone }   # it would go before the .cmd
-    # On every computer: whoever is invited from a version before 0.5 is told to type `islandmail join im1...` after this installer.
-    $oldCmd = Join-Path $BinDir "islandmail.cmd"
-    if ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
+    # The old name, only on a computer that had it.
+    if (-not $before) {
+    } elseif ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
         Write-Host "note: $oldCmd is not the installer's, so it stays as it is"
     } else {
         Again { [IO.File]::WriteAllText($oldCmd, "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0$(if ($starts -and $ours) { "currents.exe" } else { "currents.cmd" })`" %*`r`n") }
@@ -1109,8 +1111,10 @@ try {
         $line = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue |
             Select-Object -ExpandProperty CommandLine
         # The one of join and start: `currents restart` finds it, however it was started, and refuses one from v0.1.
-        $folder = if ($env:CURRENTS_DIR) { $env:CURRENTS_DIR } else { Join-Path $HOME ".currents" }
-        $usual = $nodes.Count -eq 1 -and "$line".TrimEnd().TrimEnd('"').EndsWith((Join-Path $folder "node\config.json"), [StringComparison]::OrdinalIgnoreCase)
+        # Not where an older version, by -Tag, doesn't have that command.
+        $folders = if ($env:CURRENTS_DIR) { @($env:CURRENTS_DIR) } else { @((Join-Path $HOME ".currents"), (Join-Path $HOME ".islandmail")) }
+        $usual = $nodes.Count -eq 1 -and (Select-String -Quiet -SimpleMatch 'add_parser("restart"' (Join-Path $Share "currents.py")) -and
+            @($folders | Where-Object { "$line".TrimEnd().TrimEnd('"').EndsWith((Join-Path $_ "node\config.json"), [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
         if (-not $usual) {
             Write-Host "Coming from v0.1? Don't restart yet, read this first:"
             Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"

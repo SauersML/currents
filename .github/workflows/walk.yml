@@ -46,7 +46,6 @@ jobs:
           cp "target/${{ matrix.target }}/release/currents-node${{ matrix.exe }}" "dist/currents-node-${{ matrix.asset }}"
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt install.sh join.sh dist/
           cp clients/opencode-currents/index.js dist/opencode-currents.js
-          bash .github/old-names.sh dist
           (cd dist && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: "dist-${{ matrix.os }}", path: dist, retention-days: 3}

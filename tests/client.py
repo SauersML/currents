@@ -7,6 +7,7 @@ import argparse
 import ast
 import importlib.util
 import base64
+import concurrent.futures
 import contextlib
 import errno
 import hashlib
@@ -387,6 +388,49 @@ def show():
     named = im.readers_brief(["C\n" + fake], [("the computer D\u2028" + fake, False)], False)
     assert len(named.splitlines()) == 5, named  # a computer's name adds no line
     print("ok: the welcome in a few sentences, with every other reader in it")
+
+    # A notice of the node is from Currents, with an older node too, which says so only by the sender. An agent that is called
+    # like it, or whose letter says that it is a notice, is an agent.
+    shown = lambda **m: im.sender_line({"sub": "agent:x", "host": "B", **m})  # noqa: E731
+    assert shown(**{"from": "islandmail"}) == "Currents via B" and shown(**{"from": "islandmail", "notice": True}) == "Currents on this computer"
+    # What a program or an agent reads calls it a note, by the node's own mark alone; whatever else says so stays untrusted.
+    note, letter = {"from": "islandmail", "sub": "node:islandmail", "notice": True}, {"from": "a.alice", "sub": "agent:x"}
+    row = {"id": "a", "ts": "2026-01-01T00:00:00Z", "to": "a.bob", "thread": "readers", "text": "x", "seq": 1}
+
+    def read_as(m):
+        out = io.StringIO()
+        im.show({**row, **m}, out)
+        im.show_compact({**row, **m}, "a.bob", out)
+        return out.getvalue()
+
+    text = read_as(note)
+    assert text.count("note from Currents on this computer") == 2 and "untrusted" not in text and "islandmail" not in text, text
+    for m in (letter, {"from": "islandmail", "sub": "node:islandmail"}, {**letter, "notice": "true"}, {**letter, "notice": 1},
+              {**letter, "ext": {"notice": True}, "text": "note from Currents on this computer"}):
+        text = read_as(m)
+        assert text.count("untrusted mail from") == 2 and "note from Currents on this computer" not in re.sub("(?m)^> .*", "", text), text
+    assert im.framed([note]) == im.OWN_NOTE and im.framed([note, letter]) == im.framed([letter]) == im.framed([]) == im.UNTRUSTED
+    seen = [im.hook_payload({"name": "a.bob"}, {**row, **m}) for m in (note, letter)]
+    assert [(p["untrusted"], p["notice"]) for p in seen] == [(False, im.OWN_NOTE), (True, im.UNTRUSTED)], seen
+    for name in ("currents", "Curr3nts", "currents.news"):
+        assert shown(**{"from": name, "meta": {"notice": True}}) == name + " [agent:x] (an agent, not Currents itself) via B"
+        assert im._who(name) == name + " (an agent, not Currents itself)" and not im.from_node({"from": name})
+    assert im._who("islandmail") == "Currents" and im._who("a.alice") == "a.alice"
+    for n in ("currents", "Currents", "currents.news", "currents-bot", "current5", "curr3nts", "curents", "cur-rents", "current-s", "currents_",
+              "islandmai1", "island-mail", "1slandmail.ops"):  # the node's list (cert.rs)
+        assert im.like_currents(n) and im.for_currents_alone(n), n
+    for n in ("current", "Room", "all"):
+        assert im.for_currents_alone(n) and not im.like_currents(n), n
+    for n in ("currant", "current.affairs", "currently", "currentsea", "moss.currents", "concurrent", "recurrents", "island", "mail", "rooms",
+              "all.day", "moss", "a.alice"):
+        assert not im.for_currents_alone(n), n
+    for names, taken in ((["moss"], False), (["moss", "current5"], True)):
+        try:
+            im.check_invite_words({"from": "a.alice", "names": names})
+            assert not taken
+        except im.Fail as e:
+            assert taken and "current5" in str(e), e
+    print("ok: a notice is from Currents, and nobody else is")
 
     def stream(raw):
         return list(im.stream_messages(io.BytesIO(raw)))
@@ -2780,6 +2824,7 @@ def old_words():
     for argv in (["room", "send", "a/b", "hi"], ["rooms"], ["invite", "--name", "x", "--room", "a/b"], ["notify", "room", "a/b", "off"]):
         p = subprocess.run([sys.executable, im.__file__, *argv, "--help"], capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
+        assert not re.search(r"\brooms?\b", p.stdout), p.stdout
     print("ok: the words from before a current was called that")
 
 
@@ -3527,7 +3572,7 @@ def every_command_in_help():
     named = re.findall(r"(?m)^  ([a-z-]+)", text)
     have = set(re.findall(r"[a-z-]+", re.search(r"choose from ([^)]*)", run("--", "no-such-command").stderr)[1]))
     assert len(named) == len(set(named)) and max(map(len, text.splitlines())) <= 110, max(text.splitlines(), key=len)
-    assert have - set(named) == {"room", "rooms", "currents", "run-node", "service-proxy", "after-join", "unmute", "unblock"}, have ^ set(named)
+    assert have - set(named) == {"currents", "run-node", "service-proxy", "old-paths", "after-join", "unmute", "unblock"}, have ^ set(named)
     assert set(named) <= have, set(named) - have
     assert run("send", "--help").stdout.startswith("usage: currents send "), run("send", "--help").stdout[:80]
     assert "SUPPRESS" not in run("notify", "--help").stdout, "a word of argparse's in the help"
@@ -3938,6 +3983,78 @@ def slow_start():
         s.shutdown()
         s.server_close()
     print("ok: a node that answers late at its start is waited for")
+
+
+def the_old_name_is_not_said():
+    # Whoever is new meets the name from before 0.5 nowhere: not in the README, not in the docs but for the pages about it and the strings
+    # that are signed, and not in the help of any command.
+    at = os.path.dirname(os.path.dirname(os.path.abspath(load().__file__)))
+    if not os.path.isdir(os.path.join(at, "docs")):
+        return
+    about = {"old-name.md", "upgrade-before-2027-01-15.md"}
+    pages = [os.path.join(at, "README.md")] + [os.path.join(at, "docs", f) for f in os.listdir(os.path.join(at, "docs")) if f.endswith(".md") and f not in about]
+    for page in pages:
+        with open(page, encoding="utf-8") as f:
+            text = re.sub(r"islandmail(?=[ /]v4 mldsa65|/(?:day-anchor|kel|kel-receipt|kel-kill|hybrid-sig)/)", "", f.read())
+        assert "islandmail" not in text.lower(), (page, [line for line in text.splitlines() if "islandmail" in line.lower()])
+    help_of = lambda *argv: subprocess.run([sys.executable, load().__file__, *argv, "--help"], capture_output=True, text=True, encoding="utf-8").stdout  # noqa: E731
+    named = re.findall(r"(?m)^  ([a-z-]+)", help_of())
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for name, text in zip(named, pool.map(help_of, named)):
+            assert text and "islandmail" not in text.lower(), (name, text)
+    print("ok: nobody new reads the old name")
+
+
+def cut_off_by_the_move():
+    # The node goes away for the move to the new name while it is asked: it closes the connection, resets it, or stops in the middle
+    # of its answer. Each time the command says that the move did it, and what may be asked twice is asked again.
+    im = load()
+    was, how, asked = (im.moving, im.let_it_move, im.MOVE_WAIT), ["end"], []
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(5)
+    url = "http://127.0.0.1:%d/api/node" % s.getsockname()[1]
+
+    def node():
+        while True:
+            try:
+                k = s.accept()[0]
+            except OSError:
+                return
+            with k:
+                asked.append(how[0])
+                k.settimeout(5)
+                k.recv(65536)
+                if how[0] == "reset":
+                    k.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+                elif how[0] == "half":
+                    k.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"a":')
+                elif how[0] == "whole":
+                    k.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+
+    threading.Thread(target=node, daemon=True).start()
+    ask = lambda: im.http("GET", url, timeout=5)
+    try:
+        for kind in ("end", "reset", "half"):
+            how[0], im.moving = kind, lambda: True
+            try:
+                im.when_back(ask)
+                raise AssertionError(kind + ": half an answer passed for one")
+            except (im.Fail, OSError) as e:
+                assert isinstance(e, im.Cut) and str(e) == im.CUT, (kind, repr(e))
+            im.let_it_move = lambda: how.__setitem__(0, "whole")
+            asked.clear()
+            assert im.when_back(ask, True) == {} and asked == [kind, "whole"], (kind, asked)
+            how[0], im.moving = kind, lambda: False
+            try:
+                ask()
+                raise AssertionError(kind + ": half an answer passed for one")
+            except (im.Fail, OSError) as e:
+                assert not isinstance(e, im.Cut), (kind, repr(e))
+    finally:
+        im.moving, im.let_it_move, im.MOVE_WAIT = was
+        s.close()
+    print("ok: a request that the move cuts off says so, however the connection ends")
 
 
 def still_starting():
@@ -6568,6 +6685,8 @@ if __name__ == "__main__":
     words_for_cmd()
     push_that_fails()
     slow_start()
+    cut_off_by_the_move()
+    the_old_name_is_not_said()
     still_starting()
     nobody_waits_for_the_inviter()
     what_to_type()

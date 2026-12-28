@@ -98,7 +98,7 @@ def main():
             ms = req("GET", pa, "/api/messages?to_me=1&thread=undelivered", token("A", "alice"))[1]["messages"]
             return [m for m in ms if lost in m["text"]]
         got, dt = wait_for(notice, timeout=120, every=2)
-        check("undelivered notice to alice from her own node", got and got[0]["from"] == "islandmail" and "t.bob (node B)" in got[0]["text"],
+        check("undelivered notice to alice from her own node", got and got[0]["from"] == "islandmail" and got[0]["notice"] is True and "t.bob (node B)" in got[0]["text"],
               (got[0]["text"] if got else "none") + " after %.0fs" % dt)
         rc, out = im("A", "alice", "read", "--to-me", "--thread", "undelivered")
         check("currents read --to-me shows the notice", rc == 0 and lost in out, out)

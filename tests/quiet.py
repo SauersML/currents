@@ -120,9 +120,9 @@ def main():
         told = lambda: cl("moss", "read", "--thread", "readers", "--peek")[1]
         check("moss is told who reads its posts there", wait_for(lambda: "bun/nest" in told() and "bun/roof" in told(), timeout=30, every=1)[0], told()[-600:])
         check("which wakes nobody by itself", "bun reads your posts in" not in woken())
-        check("but is counted", "from islandmail" in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
+        check("but is counted", "1 from Currents" in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
         cl("moss", "read", "--thread", "readers")
-        check("until it is read", "islandmail" not in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
+        check("until it is read", "from Currents" not in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
         cl("bun", "current", "send", "bun/nest", "@moss off lets this through")
         check("off: an @ to moss still wakes", "off lets this through" in woken())
         cl("moss", "current", "read", "bun/nest")
@@ -146,12 +146,12 @@ def main():
             text = woken()
             check(first + ": it wakes nobody", came and text == "", (bool(came), text))
         out = cl("moss", "notify", "limits")[1]
-        check("limits says that both wait", "2 from islandmail" in out, out)
+        check("limits says that both wait", "2 from Currents" in out, out)
         cl("bun", "send", "--to", "moss", "the kettle is on")
         text = woken()
         check("the next notice says so too", "the kettle is on" in text and "2 more letters are waiting unread" in text and "fern reads" not in text, text)
         cl("moss", "read", "--thread", "readers")
-        check("read, they wait no more", "islandmail" not in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
+        check("read, they wait no more", "from Currents" not in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
         cl("moss", "notify", "current", "bun/roof", "default")
         cl("moss", "notify", "current", "bun/nest", "default")
 

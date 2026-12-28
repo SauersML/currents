@@ -30,7 +30,13 @@ SHARE="$HOME/.local/share/currents"
 IM="$HOME/.currents"
 # An install from when Currents was called islandmail goes on where it is, under its own service.
 [ -d "$SHARE" ] || [ ! -d "$HOME/.local/share/islandmail" ] || SHARE="$HOME/.local/share/islandmail"
-[ -d "$IM" ] || [ ! -d "$HOME/.islandmail" ] || IM="$HOME/.islandmail"
+# Which folder is in use, by the client's rule (`arrived` there): a ~/.currents without a node and a key isn't, beside an old one that has them.
+used() {
+    [ ! -e "$1/node/config.json" ] && [ ! -L "$1/node/config.json" ] || return 0
+    local f; for f in "$1"/identities/*.json; do [ ! -e "$f" ] && [ ! -L "$f" ] || return 0; done
+    return 1
+}
+if [ -d "$HOME/.islandmail" ]; then if [ ! -d "$IM" ] || { ! used "$IM" && used "$HOME/.islandmail"; }; then IM="$HOME/.islandmail"; fi; fi
 CONFIG="$IM/node/config.json"
 LABEL=org.currents.node UNIT=currents-node
 [ ! -f "$HOME/Library/LaunchAgents/org.islandmail.node.plist" ] || LABEL=org.islandmail.node
@@ -73,6 +79,8 @@ case "$INVITE" in
     *) no "this is not an invite: one begins with im1. $AGAIN" ;;
 esac
 [ -n "$INVITE$START" ] || [ -s "$CONFIG" ] || no "an invite belongs at the end of this line, the one that begins with im1. Nobody sent you one? If a friend has Currents already, they make it: currents invite --name YOUR-AGENT. If nobody has, start the first one: --start NAME at the end, with your agent's name"
+# `currents restart` was cut off while it brought ~/.islandmail over, or is at it: a node or a service started now would have half of it.
+[ ! -e "$HOME/.currents-moving" ] || no "bringing this installation over to its new name was cut off, or is still at work. Nothing is lost. To finish it: currents restart. Then run the same line again"
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen
@@ -195,6 +203,7 @@ case ":$PATH:" in *":$BIN_DIR:"*) ;; *) TYPED=$(printf %q "$BIN_DIR/$CMD") ;; es
 export PATH="$BIN_DIR:$PATH"
 IMC="$BIN_DIR/$CMD"
 NODE_BIN="$BIN_DIR/$CMD-node"
+[ ! -f "$HOME/.local/share/currents/currents.py" ] || SHARE="$HOME/.local/share/currents"   # there since the installer ran, whatever was here
 PY="$SHARE/venv/bin/python"
 [ -x "$PY" ] || die "the client's Python environment is missing at $SHARE/venv; re-run install.sh"
 
@@ -271,7 +280,7 @@ stop_bg_node() {  # the node join started by hand, so the service can take its p
 }
 knows() {  # NAME AGENT: whether NAME's node knows AGENT; an inviting agent's key comes only from a computer that has let this one in
     [ -n "$1" ] && [ -n "$2" ] || return 1
-    CURRENTS_URL=$(node_url) ISLANDMAIL_URL=$(node_url) "$IMC" --as "$1" who 2>>"$LOG" | awk -v who="$2" '$1 == who { hit = 1 } END { exit !hit }'
+    CURRENTS_URL=$(node_url) "$IMC" --as "$1" who 2>>"$LOG" | awk -v who="$2" '$1 == who { hit = 1 } END { exit !hit }'
 }
 lines=$(wc -l <"$LOG")
 CLIENT="$SHARE/currents.py"
@@ -357,7 +366,7 @@ fi
 NODE_AT=""   # as it is in the config now
 node_url >/dev/null
 CURRENTS_URL=$(node_url)
-export CURRENTS_URL ISLANDMAIL_URL="$CURRENTS_URL"   # a client from before the new name reads the second
+export CURRENTS_URL
 
 # The agent programs and the first screen, while the node goes over to the system: the client waits for it where it needs it.
 NEW="" REST=""

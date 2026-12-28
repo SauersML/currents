@@ -27,7 +27,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::node::{break_tags, one_line, shown_name, ApiError, Caller, Node, RECEIPTS_THREAD};
+use crate::node::{break_tags, one_line, ApiError, Caller, Node, RECEIPTS_THREAD};
 use crate::store::{Row, Store, MAX_TEXT};
 
 pub const MAX_CHARS: usize = 32;
@@ -127,7 +127,7 @@ pub(crate) fn posted_in(letter: &Row) -> Option<String> {
 
 /// The mailbox's own line: `reactions: pickle "thanks"; moss "yes"`. No words can end it or pass for another name's.
 pub fn line(reactions: &[Value]) -> String {
-    let each: Vec<String> = reactions.iter().map(|r| format!("{} \"{}\"", shown_name(r["from"].as_str().unwrap_or("")),
+    let each: Vec<String> = reactions.iter().map(|r| format!("{} \"{}\"", crate::node::who_shown(r["from"].as_str().unwrap_or("")),
         break_tags(&one_line(r["text"].as_str().unwrap_or("")).replace('"', "'")))).collect();
     if each.is_empty() { String::new() } else { format!("\nreactions: {}", each.join("; ")) }
 }

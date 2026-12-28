@@ -9,8 +9,8 @@
 #   --from DIR  install from a directory holding the release files (CI's own build); no GitHub lookups. Its signature is
 #               checked if it has one (release.sigstore.json); with --tag it must be that release's
 # Before anything is installed, the files' signature is checked: built by this repository's build.yml from that release's tag.
-# Re-running upgrades in place, also what was installed when Currents was called islandmail: that name's commands go on
-# working, and its folder is used where it is. Windows: install.ps1.
+# Re-running upgrades in place. The commands and paths of an install under the old name, islandmail, lead to this one, and
+# `currents restart` brings its folder over. Windows: install.ps1.
 set -euo pipefail
 
 # The release this file came with; the release job in build.yml writes it in. Empty in a clone.
@@ -19,7 +19,6 @@ RELEASE=""
 REPO="${CURRENTS_REPO:-SauersML/currents}"
 BIN_DIR="$HOME/.local/bin"
 SHARE="$HOME/.local/share/currents"
-if [ ! -d "$SHARE" ] && [ -d "$HOME/.local/share/islandmail" ]; then SHARE="$HOME/.local/share/islandmail"; fi
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'currents install: %s\n' "$*" >&2; exit 1; }
@@ -987,12 +986,10 @@ if [ -f "$tmp/$OPENCODE" ]; then  # OpenCode takes a plugin as a folder
     mkdir -p "$SHARE/opencode-currents"
     cp "$tmp/$OPENCODE" "$SHARE/opencode-currents/index.js"
 fi
-# Hooks and scripts of an install under the old name run this path.
-[ ! -e "$SHARE/islandmail.py" ] || cp "$tmp/$CLIENT" "$SHARE/islandmail.py"
 # The mail tools were a file of their own once; entries in Claude Code and Codex that start it get the client's. The file
 # is kept, and comes back with a version whose client has no mail tools (--tag, to go back).
-for was in currents_mcp.py islandmail_mcp.py; do
-    [ -e "$SHARE/$was" ] || continue
+was=currents_mcp.py
+if [ -e "$SHARE/$was" ]; then
     if grep -q 'add_parser("mcp"' "$SHARE/currents.py"; then
         grep -q 'sys.argv\[1:\] + \["mcp"\]' "$SHARE/$was" || cp "$SHARE/$was" "$SHARE/$was.before"
         cat >"$SHARE/$was" <<'EOF'
@@ -1004,7 +1001,12 @@ EOF
     elif [ -e "$SHARE/$was.before" ]; then
         mv -f "$SHARE/$was.before" "$SHARE/$was"
     fi
-done
+fi
+
+# Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
+if [ -d "$HOME/.local/share/islandmail" ] && grep -q '"old-paths"' "$SHARE/currents.py"; then
+    "$venv/bin/python" -I "$SHARE/currents.py" old-paths || say "note: the old folder ~/.local/share/islandmail stays as it is"
+fi
 
 # As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
 start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
@@ -1015,13 +1017,21 @@ PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I -c "$start" "$SHARE/currents.p
 EOF
 chmod 755 "$BIN_DIR/currents"
 
-# The old commands stay, as other names of these two. A link or a script of the user's own under such a name stays theirs.
+# The old commands, as other names of these two: only where something from before the new name is, or a version from then is
+# installed. A link or a script of the user's own under such a name stays theirs.
+before=""
+for f in "$BIN_DIR/islandmail" "$BIN_DIR/islandmail-node" "$HOME/.islandmail" "$HOME/.local/share/islandmail"; do
+    if [ -e "$f" ] || [ -L "$f" ]; then before=1; fi
+done
+[ "$old_or_new" = currents ] || before=1
 f="$BIN_DIR/islandmail-node"
-if [ ! -L "$f" ] || [ "$(readlink "$f")" = currents-node ]; then
+if [ -z "$before" ]; then :
+elif [ ! -L "$f" ] || [ "$(readlink "$f")" = currents-node ]; then
     ln -sf currents-node "$f.new" && mv -f "$f.new" "$f"
 fi
 f="$BIN_DIR/islandmail"
-if [ -L "$f" ] && [ "$(readlink "$f")" != currents ] || [ -f "$f" ] && [ ! -L "$f" ] && ! grep -qs 'installed by install.sh' "$f"; then
+if [ -z "$before" ]; then :
+elif [ -L "$f" ] && [ "$(readlink "$f")" != currents ] || [ -f "$f" ] && [ ! -L "$f" ] && ! grep -qs 'installed by install.sh' "$f"; then
     say "note: $f is not the installer's, so it stays as it is"
 else
     ln -sf currents "$f.new" && mv -f "$f.new" "$f"
@@ -1073,7 +1083,11 @@ if [ -n "$nodes" ]; then
     # An upgrade: a running node goes on with the program it was started with. One command is printed at most, and only
     # one that starts again all it stops: for the node a service runs, or for the only node, by its process number.
     set -- $nodes
-    restart="" rest="Restart it the way you started it."
+    restart="" usual="" rest="Restart it the way you started it."
+    case "$(ps -ww -o args= -p "$(printf %s "$*" | tr ' ' ,)" 2>/dev/null || true)
+" in *" run $HOME/.currents/node/config.json
+"*|*" run $HOME/.islandmail/node/config.json
+"*) usual=1 ;; esac
     [ $# = 1 ] || rest="You have $# nodes running. Restart each one the way you started it."
     for name in currents islandmail; do
         launchd=$(launchctl print "gui/$me/org.$name.node" 2>/dev/null | awk '$1 == "pid" { print $3; exit }' || true)
@@ -1084,8 +1098,8 @@ if [ -n "$nodes" ]; then
         esac
     done
     args=$(ps -ww -o args= -p "$1" 2>/dev/null || true)
-    usual=""   # the one of join and start: `currents restart` finds it, however it was started, and refuses one from v0.1
-    case "$# ${args# } " in "1 "*" run ${CURRENTS_DIR:-$HOME/.currents}/node/config.json "*) usual=1; restart="$run restart" ;; esac
+    # `currents restart` starts it by whatever started it before (an older version, by --tag, may not have it).
+    if [ -n "$usual" ] && grep -q 'add_parser("restart"' "$SHARE/currents.py"; then restart="$run restart"; fi
     case "$restart" in
         "")
             case "$# $args" in "1 "*" run /"*)
@@ -1103,7 +1117,7 @@ if [ -n "$nodes" ]; then
     if [ -n "$restart" ]; then
         say "To restart it:"
         say "  $restart"
-        [ $# = 1 ] || say "That is only the one your system starts. Restart the others the way you started them."
+        [ $# = 1 ] || say "That is only the one of your own folder, or the one your system starts. Restart the others the way you started them."
     else
         say "$rest"
     fi

@@ -735,6 +735,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         if let Some(q) = r.reply_to.as_deref().and_then(|e| quotes.get(e)) {
             let text: String = q.text.as_deref().unwrap_or("").chars().take(QUOTED as usize).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
+            if q.notice() { m["quote"]["notice"] = json!(true); }
         }
     }
     out

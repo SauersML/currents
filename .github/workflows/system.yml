@@ -254,7 +254,6 @@ jobs:
           cp "$NODE_DIR/currents-node" "dist/currents-node-${{ inputs.asset }}"
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
           cp clients/opencode-currents/index.js dist/opencode-currents.js
-          bash .github/old-names.sh dist
           python3 -c 'import glob, lzma; [lzma.open(f + ".xz", "wb", preset=1).write(open(f, "rb").read()) for f in glob.glob("dist/currents-node-*")]'
           (cd dist && shasum -a 256 -- * > SHA256SUMS)
           bash install.sh --from dist
@@ -267,6 +266,20 @@ jobs:
         name: Upgrade an install under the old name (install.sh)
         if: runner.os != 'Windows'
         run: bash tests/old_install.sh dist
+      # Homes that real releases made, with a peer, moved, killed at every step, taken back and moved again; and a new computer.
+      - name: Homes of real releases get this build
+        if: inputs.asset == 'x86_64-linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/moved" && "$RUNNER_TEMP/moved/bin/python" -m pip install -q -r clients/requirements.txt
+          for v in new installers 0.5.4 0.5.9 0.5.10 0.5.11; do
+            "$RUNNER_TEMP/moved/bin/python" -u tests/move_released.py --half $v --bin "$NODE_DIR/currents-node" --currents clients/currents.py
+          done
+      # The same as v0.4.4's join.sh sets it up in this very home, with the system's own launchd, systemd and cron.
+      - name: Bring an old installation over with the system's own start at login
+        if: runner.os != 'Windows'
+        run: |
+          python3 -u tests/real_login.py dist
+          [ "$RUNNER_OS" = macOS ] || python3 -u tests/real_login.py dist --cron
       - name: Install from this build (install.ps1)
         if: runner.os == 'Windows'
         shell: powershell
@@ -281,8 +294,6 @@ jobs:
           Copy-Item "$env:NODE_DIR\currents-node.exe" "dist\currents-node-${{ inputs.asset }}"
           Copy-Item clients\currents.py, clients\pi-currents.ts, clients\requirements.txt dist\
           Copy-Item clients\opencode-currents\index.js dist\opencode-currents.js
-          & "C:\Program Files\Git\bin\bash.exe" .github/old-names.sh dist
-          if ($LASTEXITCODE -ne 0) { exit 1 }
           python -c "import glob, lzma; [lzma.open(f + '.xz', 'wb', preset=1).write(open(f, 'rb').read()) for f in glob.glob('dist/currents-node-*')]"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $sums = foreach ($f in Get-ChildItem dist -File) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower() + "  " + $f.Name }
@@ -304,8 +315,20 @@ jobs:
         shell: powershell
         run: |
           Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
+          # A computer that never had the old name doesn't get it.
+          .\install.ps1 -From dist
+          if (Get-ChildItem "$HOME\.local\bin\islandmail*") { throw "a new computer got the old name" }
+          Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
           Invoke-WebRequest -UseBasicParsing "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.4.4/install.ps1" -OutFile old-install.ps1
           .\old-install.ps1 -Tag v0.4.4
+          # Its first node, with a letter.
+          $islandmail = "$HOME\.local\bin\islandmail.cmd"
+          & $islandmail start moss --no-relay --listen 127.0.0.1:18701 --api 127.0.0.1:18702 --no-notify | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "the old release does not start" }
+          $env:ISLANDMAIL_URL = "http://127.0.0.1:18702"
+          & $islandmail --as moss send --to moss "the kettle sings" | Out-Null
+          Remove-Item Env:ISLANDMAIL_URL
+          .\install.ps1 -From dist
           .\install.ps1 -From dist
           $new = & "$HOME\.local\bin\currents-node.exe" --version
           $old = & "$HOME\.local\bin\islandmail-node.exe" --version
@@ -314,12 +337,24 @@ jobs:
             & "$HOME\.local\bin\$c" --help | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$c does not run" }
           }
-          if (Test-Path "$HOME\.local\share\currents") { throw "a second folder was made" }
-          if ((Get-FileHash "$HOME\.local\share\islandmail\islandmail.py").Hash -ne (Get-FileHash dist\currents.py).Hash) { throw "the old path runs another client" }
-          # Its own installer still finds its files in a release of this build.
-          .\old-install.ps1 -From dist
-          & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "islandmail does not run" }
+          # The path in old hooks runs the new client, before and after the folder has come over with the restart.
+          function OldPath($when) {
+            $said = & "$HOME\.local\share\islandmail\venv\Scripts\python.exe" "$HOME\.local\share\islandmail\islandmail.py" --as moss read --latest 9
+            if ("$said" -notlike "*the kettle sings*") { throw "the path in old hooks does not read the mail $when`: $said" }
+          }
+          if ((Get-FileHash "$HOME\.local\share\currents\currents.py").Hash -ne (Get-FileHash dist\currents.py).Hash) { throw "another client was installed" }
+          OldPath "before the restart"
+          & "$HOME\.local\bin\currents.cmd" restart
+          if ($LASTEXITCODE -ne 0) { throw "currents restart" }
+          if ((Get-Item "$HOME\.islandmail" -Force).LinkType -ne "Junction" -or (Get-Item "$HOME\.currents" -Force).LinkType) { throw "the folder did not come over" }
+          if (@(Get-Process currents-node, islandmail-node -ErrorAction SilentlyContinue).Count -ne 1) { throw "not one node" }
+          OldPath "after the restart"
+          # Back to the old release and forth again.
+          .\install.ps1 -Tag v0.4.4
+          OldPath "with v0.4.4"
+          .\install.ps1 -From dist
+          OldPath "with this one again"
+          Get-Process currents-node, islandmail-node -ErrorAction SilentlyContinue | Stop-Process
       # A new computer, and one set up by the last release that goes on with this build. Looked at by hand: red here stops nothing.
       - name: The files of a computer (Windows)
         if: runner.os == 'Windows'
@@ -341,6 +376,13 @@ jobs:
       - name: The command through updates and back (install.ps1)
         if: runner.os == 'Windows'
         run: python tests/command_exe.py dist
+      # The same as the installers of v0.4.4 and v0.5.8 set it up in this very home, with its entries in the Run key.
+      - name: Bring an old installation over with what Windows starts at login
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          for v in v0.5.8 v0.5.9; do python -u tests/real_login_windows.py dist --after $v || bad=1; done
+          exit ${bad:-0}
       # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
       - &signed
         name: Install only what is rightly signed

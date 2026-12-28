@@ -16532,7 +16532,7 @@ def main():
     MOVE_WAIT = 0 if a.cmd == "notify" else 20 if a.cmd == "mcp" else 120
     STARTS_NODE = a.cmd not in ("check", "restart", "stop", "update", "forget", "join", "start")
     try:
-        if a.cmd not in ("notify", "check", "restart", "update", "forget"):
+        if a.cmd not in ("notify", "check", "restart", "update", "forget", "run-node"):  # the last leaves it to the move to start the node
             let_it_move()
         MAIL = checked_node_url(MAIL)
         own_node()

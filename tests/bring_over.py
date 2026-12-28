@@ -870,17 +870,21 @@ def tools_by_hand(h):
 
 
 def login_meanwhile(h):
-    # Windows' start at login runs while the folder is on its way, as when somebody logs in just then: it starts no second node.
-    for i, step in enumerate(("stopped", "renamed", "moved")):
+    # Windows' start at login runs while the folder is on its way, as when somebody logs in just then: it starts no second node, and ends
+    # at once. Played on every system, as it ends before anything that only Windows has.
+    for i, step in enumerate(("stopped", "renamed" if WINDOWS else "linked", "moved")):
         what = "a start at login when %s" % step
         h.fresh()
         go = os.path.join(h.state, "go-login-%d" % i)
         kw = dict(env=h.env, cwd=h.work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         move = subprocess.Popen([sys.executable, "-c", SLOW, h.a.currents, step, go, "works", "restart"], **kw)
         there = wait_for(lambda: os.path.exists(go + ".there") or move.poll() is not None, timeout=90)[0]
+        began = time.monotonic()
         rc, out = h.cl("run-node")
+        took = time.monotonic() - began
         real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
-        check("%s: it does nothing" % what, there and rc == 0 and not h.running() and len(real) == 1, (rc, out[-300:], h.running(), real))
+        check("%s: it does nothing, at once" % what, there and move.poll() is None and rc == 0 and took < 60 and not h.running() and len(real) == 1,
+              (rc, took, move.poll(), out[-300:], h.running(), real))
         open(go, "w").close()
         out = move.communicate(timeout=300)[0]
         check("%s: the move ends well" % what, move.returncode == 0 and "under Currents" in out, out[-500:])
@@ -952,9 +956,8 @@ def main():
             ordinary(homes[-1], "v0.4.4, by cron")
             homes[-1].stop_all()
         nobody_starts_it(homes[1])
-        if WINDOWS:
-            login_meanwhile(homes[1])
-        else:
+        login_meanwhile(homes[1])
+        if not WINDOWS:
             os.makedirs(os.path.join(work, "linked"))
             homes.append(Home(a, os.path.join(work, "linked"), "v0.5.8", kinds[0], by_link=True))
             ordinary(homes[-1], "a home reached by a link")

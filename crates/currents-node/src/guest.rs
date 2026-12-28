@@ -2046,7 +2046,7 @@ mod vouched_tests {
             let added = n.pod.current_add(&n.dana, &id, &s);
             assert_eq!(added.is_ok(), both, "{what}");
             if let Err(e) = added {
-                assert!(e.status == 403 && e.message.contains("A member on another computer where") && !e.message.contains("synced"), "{}", e.message);
+                assert!(e.status == 403 && e.message.contains("A member on another computer where") && e.message.contains("an invite made with --full") && !e.message.contains("synced"), "{}", e.message);
                 n.pod.current_send(&n.dana, &id, json!({ "text": "added" }), Some(&Event::Add { members: s.clone() })).unwrap(); // an older node
             }
             sync(&n.pod, &n.mac);

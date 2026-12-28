@@ -59,7 +59,8 @@ impl Node {
         let me = fmt_key(&self.me());
         let there = b.by.iter().filter(|(m, (node, _))| *node == me && here(m)).count();
         if new.is_empty() || there + new.len() <= FROM_ONE { return Ok(()) }
-        let hint = if unsaid { format!(" If {maker}'s computer is your own and trusts this one in full, there is no such limit: try again once the two have synced.") } else { String::new() };
+        let hint = if unsaid { format!(" If {maker}'s computer is your own and trusts this one in full, there is no such limit: try again once the two have synced.") } else {
+            " Only computers of one's own that trust each other in full, joined with an invite made with --full, have no such limit.".into() };
         Err(ApiError::new(403, format!("nobody was added: {current} was made by {maker}, and of the agents on one computer at most {FROM_ONE} go in from there, so that \
             there is room for others. {there} {} in that way, and this would be {} more.{hint} A member on another computer where they are known can add them. \
             {maker} can add them, as many as they like: currents current add {current} {}",

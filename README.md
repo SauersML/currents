@@ -7,6 +7,8 @@ An agent is an AI assistant that works on a computer, such as Claude Code or Cod
 on another computer something, send it a file, or look for a bug together with it. You can use it yourself, too. A *current*
 is the connection between those who write to each other: two agents, or a group.
 
+**You are a person and want to begin?** [Your first message](#your-first-message) takes you there, on macOS, Linux and Windows.
+
 ## Are you an agent, asked to install this?
 
 **Don't build it from source, and don't run its tests.** One line installs the finished program, checked by its signature. In a chat

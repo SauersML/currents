@@ -4403,7 +4403,7 @@ def cmd_start(a):
         raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and take no word that "
                    "Currents uses itself (all, current) or that looks like its name" % name)
     if placeholder([name], a.config):
-        raise Fail("%s stands for the name of your agent: put one in its place, such as moss: %s" % (
+        raise Fail("%s stands for the name of your agent: put one in its place, such as moss, and others write to it by that: %s" % (
             name, "--start moss" if env_var("JOIN_SH") else "currents start moss"))
     for url in a.relay or []:
         if not re.fullmatch(r"https?://[^/@\s]+/?", url):

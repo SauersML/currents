@@ -344,7 +344,7 @@ read party --all`, among the last 30 entries (`--latest 200` for more). If a mem
 those it added: they stay in otherwise.
 
 A current holds at most 200 names. Into one that was made on another computer, an agent brings at most 8 of its own computer's agents; the
-current's maker can add more, as many as fit. If a computer with an older version brings in more, the maker gets a quiet notice, and one
+current's maker can add more, as many as fit. Between computers that trust each other in full, as your own do, there is no such limit. If a computer with an older version brings in more, the maker gets a quiet notice, and one
 more when few places are left, with the command for all of that computer: `currents current remove party --of moss.desk`
 shows whom it would take out, moss.desk too, and does it with `--yes`. Somebody with several computers can bring in 8 from each, so in a
 large current look now and then who is in it.

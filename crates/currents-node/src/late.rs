@@ -1920,7 +1920,7 @@ mod tests {
         for n in &names { hold(&pod, n, &Seed::generate()); }
         pod.certify_identities();
         trusted(&mac, &pod);
-        // As a node before 0.5.13 does it, which adds more than a few of its own (places.rs).
+        // As a node before 0.5.14 does it, which adds more than a few of its own (places.rs).
         pod.current_send(&dana, PLAN, json!({ "text": "added" }), Some(&currents_core::current::Event::Add { members: names.clone() })).unwrap();
         hand_on(&pod, &mac);
         for i in 0..100 { mac.current_send(&bob, PLAN, json!({ "text": format!("post {i}") }), None).unwrap(); }

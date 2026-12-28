@@ -2568,16 +2568,20 @@ impl Node {
                 let of = v["of"].as_str().filter(|n| !n.is_empty());
                 if of.is_some() && !creator { return Err(ApiError::new(403, "only who made the current takes out all of a computer")); }
                 // With `of`: all names of that agent's computer (places.rs). An event holds as many names as a current.
-                let members = match of { Some(agent) => self.all_of(current, agent)?, None => members };
+                let out = of.map(|agent| self.all_of(current, agent)).transpose()?;
+                let members = out.as_ref().map_or(members, |o| o.names.clone());
                 // Whoever asks sees first whom that takes out.
-                if of.is_some() && v["yes"] != true { return Ok(json!({ "would": members })); }
+                if let Some(o) = out.as_ref().filter(|_| v["yes"] != true) { return Ok(json!({ "would": members, "unknown": o.unknown })); }
                 for some in members.chunks(currents_core::current::MAX_CURRENT_MEMBERS) {
                     let text = of.map_or_else(|| format!("removed {at}"), |a| format!("removed {} of the computer of @{}", some.len(), a.trim_start_matches('@')));
                     self.current_send(who, current, json!({ "text": text }), Some(&Event::Remove { members: some.to_vec() }))?;
                 }
                 self.are_out(current, &members)?;
                 let mut done = self.fell_out(current, before, &members, self.stay_by_date(current, &members)?)?;
-                if of.is_some() { done["removed"] = json!(members); }
+                if let Some(o) = &out {
+                    self.places_again(current, o)?;
+                    done["removed"] = json!(members);
+                }
                 Ok(done)
             }
             "leave" if crate::people::decline(self, who, current)? => Ok(json!({ "people_only": true })),
@@ -8848,6 +8852,25 @@ pub(crate) mod tests {
         // News of the agent itself is a notice of its own, which wakes.
         assert!(look(&["fig", "olive", "moss", "cert"]).is_some());
         assert_eq!(texts().len(), 5);
+    }
+
+    /// Between two starts of this version an older one ran, as after going back: its notices have no mark of what they tell. What its unread notice
+    /// says must not be lost when this version has news of the same current.
+    #[test]
+    fn an_unread_notice_of_an_older_version_loses_nothing() {
+        let (node, alice, ..) = setup();
+        let key = fmt_key(&alice.public());
+        let look = |names: &[&str]| {
+            let items: Vec<_> = names.iter().map(|n| (format!("room:elm:{n}"), format!("{n} reads your posts"), "elm".to_string())).collect();
+            node.store.audience_notice("a.alice", &key, &fmt_key(&node.me()), &items, "all of them").unwrap()
+        };
+        look(&[]).unwrap();
+        look(&["heron"]).unwrap();
+        // So an older version writes its own.
+        assert_eq!(node.store.conn().execute("UPDATE messages SET meta = json_remove(meta, '$.ext.tells') WHERE thread = 'readers' AND meta IS NOT NULL", []).unwrap(), 1);
+        look(&["heron", "fig"]);
+        let now: Vec<_> = node.store.notices("readers").unwrap().into_iter().map(|n| n.1).collect();
+        assert!(now.iter().any(|t| t.contains("- heron reads")) && now.iter().any(|t| t.contains("- fig reads")), "{now:?}");
     }
 
     /// dana blocks the writer of a letter that a grant opens: its words are kept for nobody, until somebody here may read them.

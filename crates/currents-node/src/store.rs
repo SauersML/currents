@@ -821,10 +821,11 @@ fn grew(lines: &[String]) -> String {
     format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", lines.join("\n"))
 }
 
-/// Writes down that notice `id` tells AGENT of these items (`Store::audience_notice`).
-fn note_in(db: &Connection, agent: &str, id: i64, items: &[&str]) -> Result<()> {
-    db.execute("UPDATE audience SET notice = ? WHERE agent = ? AND item IN (SELECT value FROM json_each(?))", params![id, agent, serde_json::to_string(items)?])?;
-    Ok(())
+/// The mark of a quiet notice that tells of these items, by their ids (`Store::audience_notice`). Only a notice with it is ever written
+/// anew: an older version writes none, so what its notices say stays. None: too many for one notice. A mark must stay well below MAX_META,
+/// or it couldn't be read, and the notice would wake somebody.
+fn tells_of(items: &[&str]) -> Option<String> {
+    Some(json!({ "ext": { "quiet": true, "tells": items } }).to_string()).filter(|m| m.len() <= 64 * 1024)
 }
 
 const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode, substr(text, 1, ?) AS text, \
@@ -1288,10 +1289,6 @@ impl Store {
         crate::invite::init(&db)?;
         crate::people::init(&db)?;
         crate::wake::init(&db)?;
-        // The notice that tells of the item (`audience_notice`); those from before that was written down are never changed.
-        if db.execute("ALTER TABLE audience ADD COLUMN notice INTEGER NOT NULL DEFAULT 0", []).is_ok() {
-            db.execute("INSERT OR IGNORE INTO settings (k, v) SELECT 'audience_noted_from', COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0)", [])?;
-        }
         crate::guard::init(&db)?;
         crate::reactions::init(&db)?;
         db.execute_batch(crate::held::TABLE)?;
@@ -4259,6 +4256,22 @@ impl Store {
         Ok(())
     }
 
+    /// Whether this computer is only a guest at the peer, as it said in the last sync (`scoped`). None: there was none yet since 0.5.14.
+    pub fn guest_there(&self, node: &str) -> Result<Option<bool>> {
+        Ok(self.read().query_row("SELECT v = '1' FROM settings WHERE k = ?", [format!("guest_there:{node}")], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_guest_there(&self, node: &str, guest: bool) -> Result<()> {
+        if self.guest_there(node)? == Some(guest) { return Ok(()); } // each sync says it again
+        self.note_if_room(|db| Ok(db.execute("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT DO UPDATE SET v = excluded.v",
+                                             params![format!("guest_there:{node}"), if guest { "1" } else { "0" }])?)).map(|_| ())
+    }
+
+    pub fn forget_settings(&self, keys: &[String]) -> Result<()> {
+        for k in keys { self.conn().execute("DELETE FROM settings WHERE k = ?", [k])?; }
+        Ok(())
+    }
+
     /// A notice that wakes nobody, and in the same step the settings `keys`, by which it is known to be told.
     pub fn notice_once(&self, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str, keys: &[String]) -> Result<Option<Row>> {
         let mut db = self.conn();
@@ -4521,21 +4534,22 @@ impl Store {
                 let mut into: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
                 {
                     let mut last = tx.prepare("SELECT max(a.id) FROM notice_about a JOIN messages m ON m.id = a.id WHERE a.thread = ?1 AND a.told = 0 AND m.thread = 'readers'
-                        AND m.sender_sub = ?2 AND m.readers = ',' || ?3 || ',' AND m.meta IS NOT NULL
-                        AND a.id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'audience_noted_from')")?;
+                        AND m.sender_sub = ?2 AND m.readers = ',' || ?3 || ',' AND json_type(m.meta, '$.ext.tells') = 'array'")?;
                     for (i, current) in about.iter().enumerate() {
                         let id: Option<i64> = last.query_row(params![current, currents_core::wire::NOTICE_SUB, name], |r| r.get(0)).optional()?.flatten();
                         if let Some(id) = id { into.entry(id).or_default().push(i); }
                     }
                 }
-                for (id, some) in &into {
-                    note_in(&tx, &name, *id, &some.iter().map(|i| news[*i]).collect::<Vec<_>>())?;
-                    let mut of = tx.prepare("SELECT 1 FROM audience WHERE agent = ? AND item = ? AND notice = ?")?;
-                    let mut lines = Vec::new();
-                    for (item, line, _) in items { if of.exists(params![name, item, id])? { lines.push(format!("- {line}")); } }
-                    tx.execute("UPDATE messages SET text = ? WHERE id = ?", params![grew(&lines), id])?;
+                let mut told = std::collections::HashSet::new();
+                for (id, some) in into {
+                    let before: String = tx.query_row("SELECT json_extract(meta, '$.ext.tells') FROM messages WHERE id = ?", [id], |r| r.get(0))?;
+                    let mut tells: std::collections::HashSet<String> = serde_json::from_str(&before)?;
+                    tells.extend(some.iter().map(|i| news[*i].to_string()));
+                    let (now, lines): (Vec<&str>, Vec<String>) = items.iter().filter(|i| tells.contains(&i.0)).map(|(id, line, _)| (id.as_str(), format!("- {line}"))).unzip();
+                    let Some(mark) = tells_of(&now) else { continue }; // full: a new one begins
+                    tx.execute("UPDATE messages SET text = ?, meta = ? WHERE id = ?", params![grew(&lines), mark, id])?;
+                    told.extend(some);
                 }
-                let told: std::collections::HashSet<usize> = into.into_values().flatten().collect();
                 let rest = |i: &usize| !told.contains(i);
                 (new, news, about) = (0..new.len()).filter(rest).map(|i| (std::mem::take(&mut new[i]), news[i], about[i])).collect();
                 if new.is_empty() {
@@ -4550,8 +4564,8 @@ impl Store {
         // member of a current can bring in others and take them out as often as it likes. It waits unread (`Node::readers_held`).
         if let Some(row) = row.as_ref().filter(|_| !first && !about.contains(&"")) {
             crate::wake::note_about(&tx, row.id, &about)?;
-            tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
-            note_in(&tx, &name, row.id, &news)?;
+            let mark = tells_of(&news).unwrap_or_else(|| r#"{"ext":{"quiet":true}}"#.into());
+            tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![mark, row.id])?;
         }
         tx.commit()?;
         Ok(row)

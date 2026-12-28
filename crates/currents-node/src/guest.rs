@@ -2003,6 +2003,7 @@ mod vouched_tests {
             let out = remove(&n.bob, "@dana").unwrap();
             assert_eq!(out["removed"].as_array().unwrap().len(), FROM_ONE + 2 + 1 + 160);
             assert_eq!(out["removed"], would["would"]);
+            assert_eq!(would["unknown"].as_array().unwrap().len(), 160, "names that nobody here knows");
             to_pod();
             let stay: Vec<String> = others.iter().cloned().chain(["h.bob".to_string(), "h.heron".into()]).collect();
             for x in [&n.mac, &n.pod] {
@@ -2013,6 +2014,51 @@ mod vouched_tests {
             let again = n.pod.current_add(&n.dana, &id, &s[..1]);
             sync(&n.pod, &n.mac);
             assert_eq!((again.is_ok(), members_of(&n.mac, &id)), (open, stay), "open: {open}");
+            // Let in once more, and it goes on as before: the maker hears of it again.
+            n.mac.current_add(&n.bob, &id, &["dana".into()]).unwrap();
+            to_pod();
+            older(200, 200 + FROM_ONE + 1);
+            assert_eq!(told().len(), 3, "open: {open}");
+        }
+    }
+
+    /// Somebody's own computers trust each other in full, and there is no such limit between them. Where only one of the two trusts the
+    /// other so, as between an inviting computer and its guest's, it holds, whichever of them the maker is on.
+    #[test]
+    fn computers_that_trust_each_other_in_full_have_no_limit_of_places() {
+        use crate::places::FROM_ONE;
+        for (pod_in_full, mac_in_full) in [(true, true), (true, false), (false, true), (false, false)] {
+            let n = net();
+            let s = with_sessions(&n, FROM_ONE + 4);
+            let (mac, pod) = (fmt_key(&n.mac.me()), fmt_key(&n.pod.me()));
+            let guest = |key: &str, share: &str| vec![currents_core::ScopedNode { key: key.into(), share: vec![share.into()] }];
+            n.mac.members.write().unwrap().scoped = if pod_in_full { vec![] } else { guest(&pod, "h.bob") };
+            n.pod.members.write().unwrap().scoped = if mac_in_full { vec![] } else { guest(&mac, "dana") };
+            let (both, what) = (pod_in_full && mac_in_full, format!("the pod in full: {pod_in_full}, the mac in full: {mac_in_full}"));
+            let (id, _) = n.mac.new_current(&n.bob, "tea", &["dana".into()], "", false).unwrap();
+            sync(&n.mac, &n.pod);
+            // Before the first sync it isn't known how the other computer trusts this one.
+            let e = n.pod.current_add(&n.dana, &id, &s).unwrap_err();
+            assert_eq!((e.status, e.message.contains("try again once the two have synced")), (403, mac_in_full), "{what}: {}", e.message);
+            // What each hears in a sync.
+            n.pod.store.set_guest_there(&mac, !pod_in_full).unwrap();
+            n.mac.store.set_guest_there(&pod, !mac_in_full).unwrap();
+            let added = n.pod.current_add(&n.dana, &id, &s);
+            assert_eq!(added.is_ok(), both, "{what}");
+            if let Err(e) = added {
+                assert!(e.status == 403 && e.message.contains("So can a member on another computer") && !e.message.contains("synced"), "{}", e.message);
+                n.pod.current_send(&n.dana, &id, json!({ "text": "added" }), Some(&Event::Add { members: s.clone() })).unwrap(); // an older node
+            }
+            sync(&n.pod, &n.mac);
+            n.mac.check_audience();
+            assert_eq!(members_of(&n.mac, &id).len(), 2 + s.len(), "{what}");
+            let told = n.mac.store.notices(GUESTS_THREAD).unwrap().into_iter().filter(|t| t.1.contains("computer has brought")).count();
+            assert_eq!(told, !both as usize, "{what}");
+            let of = n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "of": "dana" }));
+            match of {
+                Err(e) => assert!(both && e.status == 400, "{what}: {}", e.message),
+                Ok(v) => assert!(!both && v["would"].as_array().unwrap().len() == 1 + s.len() && v["unknown"] == json!([]), "{what}: {v}"),
+            }
         }
     }
 

@@ -3725,15 +3725,23 @@ def cmd_current_members(a):
         if a.names:
             raise Fail("either names or --of AGENT, so nobody was removed")
         of = a.of.lstrip("@")
-        r = current_op(ident, "remove", current=current, of=of, **({"yes": True} if a.yes else {}))
+        older = "the node here is older and can't do that; nobody was removed. First: currents restart"
+        try:
+            r = current_op(ident, "remove", current=current, of=of, **({"yes": True} if a.yes else {}))
+        except Fail as e:
+            if "name at least one member" not in str(e):  # a node from before 0.5.14 sees no name
+                raise
+            raise Fail(older) from None
         if not a.yes and r.get("would"):
-            who = r["would"]
-            print("this would remove %d from %s, everybody of %s's computer in there%s: %s\nNobody was removed yet. To do it: currents current remove %s --of %s --yes" % (
-                len(who), current, of, ", %s too" % of if _addr(of) in map(_addr, who) else "", ", ".join(map(_name, who)), shlex.quote(a.name), shlex.quote(of)))
+            who, n = r["would"], len(r.get("unknown") or [])
+            print("this would remove %d from %s, everybody of %s's computer in there%s: %s\n%sNobody was removed yet. To do it: currents current remove %s --of %s --yes" % (
+                len(who), current, of, ", %s too" % of if _addr(of) in map(_addr, who) else "", ", ".join(map(_name, who)),
+                "%d of them %s not known here; somebody on that computer brought them in, and they may be at home elsewhere: %s\n" % (
+                    n, "is" if n == 1 else "are", ", ".join(map(_name, r["unknown"]))) if n else "", shlex.quote(a.name), shlex.quote(of)))
             return
         out = r.get("removed")
-        if out is None:  # a node from before 0.5.13 removed nobody
-            raise Fail("the node here is older and can't do that; nobody was removed. First: currents restart")
+        if out is None:
+            raise Fail(older)
         print("removed %s from %s%s" % (", ".join(map(_name, out)), current, "; but " + _one_line(r["note"]) if r.get("note") else ""))
     elif a.current_cmd == "remove":
         if not a.names:

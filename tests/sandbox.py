@@ -351,7 +351,8 @@ def main():
             there_now = inviter_runs(me + "read --to-me --peek --latest 60")[1]
             check("ten turns: each letter is there in its own turn, both ways", not wrong and all(there_now.count("to %s, number %d." % (inviter, n)) == 1
                   for n in range(10)), "\n".join(wrong)[-3000:] + there_now[-1500:])
-            check("  whoever invited was told, once", there_now.count("joined with your invite") == 1, there_now[-3000:])
+            told = re.findall(r"mail from (\S+) \[agent:[^\n]*\n> joined with your invite", there_now)   # others may have joined just before
+            check("  whoever invited was told, once", told.count(name) == 1, there_now[-3000:])
             got = go(me + "check")
             check("  check finds all well", got[0] == 0 and in_time(got) and "it runs and answers" in got[1] and "currents restart" not in got[1], got[1])
 

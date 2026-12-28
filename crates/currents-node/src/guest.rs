@@ -1673,10 +1673,10 @@ mod tests {
         assert!(!has(&n), "it waits");
         n.mac.release_due(currents_core::now_millis() + 301_000);
         assert!(has(&n), "it has gone out");
-        // Another one waits, and one that goes out at once.
+        // One went out at once, and another waits.
         let n = net();
-        n.mac.post(&n.tests, &json!({ "to": "dana", "mode": "private", "text": "later", "delay_s": 300 })).unwrap();
         n.mac.post(&n.tests, &json!({ "to": "dana", "mode": "private", "text": "now" })).unwrap();
+        n.mac.post(&n.tests, &json!({ "to": "dana", "mode": "private", "text": "later", "delay_s": 300 })).unwrap();
         assert!(has(&n), "it wrote");
         let n = net();
         n.mac.new_current(&n.moss, "plan", &["dana".into()], "", false).unwrap();

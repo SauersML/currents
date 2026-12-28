@@ -274,6 +274,11 @@ def no_room_for_the_node(net):
         check("a letter isn't sent, and it says why and what then", rc == 1 and "disk is full" in out and "was not sent" in out and "server error" not in out, out[-600:])
         rc, out = net.client("a", "check")
         check("check names it, though the disk has room", rc == 1 and "can write nothing" in out and "D3" in out, out[-1500:])
+        rc, out = net.client("b", "send", "--to", "moss", "from elsewhere while it was full")
+        check("another computer can send to it meanwhile", rc == 0, out)
+        time.sleep(5)  # long enough for the letter to be offered to the node that can't keep it
+        rc, out = net.client("a", "read", "--peek", "--latest", "20")
+        check("that letter isn't shown before it can be kept", rc == 0 and "from elsewhere" not in out, out[-600:])
         write = net.token("a")
         st, r = req("POST", net.api["a"], "/api/messages", write, {"to": "fern", "text": "with one token"})
         check("what writes is refused before its token counts", st == 507 and "was not sent" in str(r), (st, r))
@@ -283,6 +288,8 @@ def no_room_for_the_node(net):
     rc, out = wait_for(lambda: (lambda r: r if r[0] == 0 else None)(net.client("a", "send", "--to", "fern", "with room again")), timeout=30, every=1)[0] or (1, "")
     check("with room again a letter goes out, without a restart", rc == 0, out)
     check("and arrives", wait_for(lambda: "with room again" in net.client("b", "read", "--peek", "--latest", "5")[1], timeout=60, every=1)[0])
+    came = wait_for(lambda: net.client("a", "read", "--peek", "--latest", "20")[1].count("from elsewhere while it was full"), timeout=120, every=1)[0]
+    check("the letter that came from another computer while it was full arrives by itself, once", came == 1, came)
     check("check has nothing to say of it any more", wait_for(lambda: "can write nothing" not in net.client("a", "check")[1], timeout=30, every=3)[0])
     st, r = req("POST", net.api["a"], "/api/messages", write, {"to": "fern", "text": "with one token"})
     check("so the very same request goes through now", st == 201, (st, r))

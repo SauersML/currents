@@ -456,12 +456,12 @@ for (const [stderr, shown] of [
 	process.kill(killed, "SIGKILL");
 	check("a process that is killed while it waits is not noticed", (await run("abcdefgh")) === "ok get" && pids().at(-1) !== killed);
 	const old = new Set(pids());
-	utimesSync(client, new Date(), new Date(Date.now() - 60_000));
+	utimesSync(launcher, new Date(), new Date(Date.now() - 60_000));
 	check("after an update of the client the next call is the new one's", (await run("abcdefgh")) === "ok get" && !old.has(pids().at(-1)));
 	check("and the old ones end", await until(() => [...old].every(gone)));
 	// Back to a client from before the helpers, which has no `calls`.
 	process.env.FAKE_OLDER = "1";
-	utimesSync(client, new Date(), new Date(Date.now() - 120_000));
+	utimesSync(launcher, new Date(), new Date(Date.now() - 120_000));
 	const count = entries().length;
 	check("after going back to a client without `calls` a call works, and is done once", (await run("abcdefgh")) === "ok older get" && entries().length === count + 1);
 	const sent = await pi.tools.get("currents_send").execute("call", { to: "carol", text: "a letter" });

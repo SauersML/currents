@@ -95,7 +95,7 @@ pub fn owed(node: &Node, age: i64) -> Result<Vec<Load>> {
     node.store.conn().execute("DELETE FROM people_carried WHERE next < ?", [now - TRIED_FOR_MS])?;
     let db = node.store.read();
     let mut st = db.prepare_cached("SELECT DISTINCT p.node, m.env_id, m.id FROM people_nodes p JOIN row_keys k ON k.key = p.node JOIN messages m ON m.id = k.id
-        WHERE m.node = ?1 AND m.day != 'local' AND m.ts > ?2 AND m.ts <= ?3 AND m.received < ?4
+        WHERE (grants_count() OR EXISTS (SELECT 1 FROM json_each(m.audience) a WHERE a.value = p.node)) AND m.node = ?1 AND m.day != 'local' AND m.ts > ?2 AND m.ts <= ?3 AND m.received < ?4
           AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.of = m.env_id AND r.node = p.node)
           AND NOT EXISTS (SELECT 1 FROM people_carried c WHERE c.node = p.node AND c.what = m.env_id AND c.next > ?5) ORDER BY m.id")?;
     let rows = st.query_map(params![mine, ts_from_millis(now - TRIED_FOR_MS), ts_from_millis(now), now - age, now],
@@ -304,12 +304,16 @@ pub fn take(node: &Node, from: &str, ts: i64, c: Carried) -> Result<(), ApiError
             return Err(bad(if later { 503 } else { 403 }, "the letter was not taken"));
         }
     }
-    for (id, data) in &c.blobs {
+    for (id, data) in c.blobs.iter().take(crate::node::MAX_FILES) {
         // Only what a letter here names, and lacks.
         if !node.store.read().prepare_cached("SELECT 1 FROM pending_blobs WHERE id = ?")?.exists([id])? { continue; }
         let Some(data) = currents_core::b64u_decode(data).filter(|d| (40..=SMALL_BLOB).contains(&d.len()) && blake3::hash(d).to_hex().as_str() == id) else { continue };
+        // As in a sync: not over the size its letter says, nor the room there is, nor one that waits until somebody opens it.
+        if data.len() > node.store.blob_cap(id)? || !node.fetch_now(id, data.len())? { continue; }
         // Over the writer's share: a sync brings it later.
-        if node.charge_blob(id, data.len() as f64).is_ok() { node.store.put_blob(id, &data, now_millis())?; }
+        let Ok(charged) = node.charge_blob(id, data.len() as f64) else { continue };
+        node.store.put_blob(id, &data, now_millis())?;
+        charged.came(data.len());
     }
     if !c.receipts.is_empty() && !node.opts.no_receipts {
         let ack = node.take_receipts(from, &c.receipts[..c.receipts.len().min(RECEIPTS)]);

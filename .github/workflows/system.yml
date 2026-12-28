@@ -172,6 +172,10 @@ jobs:
           "$py" -m pip install -r clients/requirements.txt
           "$py" -m pip install 'websockets>=12,<17'
           "$py" tests/release_signature.py
+          # Nobody can move the clock of what we publish (tests/lives.py moves that of debug builds).
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$RUNNER_OS" != Windows ]; then
+            "$py" tests/lives.py --release --bin "$PWD/$NODE_DIR/currents-node" --currents clients/currents.py
+          fi
           mkdir -p "$RUNNER_TEMP/mail-tests"
           TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || startsWith(inputs.os, 'macos') && 4 || 8 }} \
             --part ${{ matrix.part || 1 }}/${{ strategy.job-total || 1 }} --bin "$NODE_DIR/currents-node$EXE" \
@@ -297,6 +301,24 @@ jobs:
           .\old-install.ps1 -From dist
           & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "islandmail does not run" }
+      # A new computer, and one set up by the last release that goes on with this build. Looked at by hand: red here stops nothing.
+      - name: The files of a computer (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        env:
+          OLD: https://github.com/${{ github.repository }}/releases/download/v0.5.9
+        run: |
+          mkdir "$RUNNER_TEMP/old"
+          for f in currents-node-x86_64-windows.exe currents.py; do curl -fsSL -o "$RUNNER_TEMP/old/$f" "$OLD/$f"; done
+          (cd "$RUNNER_TEMP/old" && printf '%s  %s\n' 70280c61b5fcff253b790f9a829fe6586dbf459f681fdb94be13fd3629f0d69a currents-node-x86_64-windows.exe \
+            32dcf92a84e052ac7581b5a081d70fe952ae3a7c660b67bb39cb57b212441058 currents.py | sha256sum -c -)
+          python -m venv "$RUNNER_TEMP/files-test"
+          py="$RUNNER_TEMP/files-test/Scripts/python" bad=0
+          "$py" -m pip install -q -r clients/requirements.txt
+          play() { "$py" tests/private_files.py --numbers --bin "$NODE_DIR/currents-node.exe" --currents clients/currents.py "$@" || bad=1; }
+          echo "a new computer:"; play
+          echo "one of v0.5.9:"; play --old-bin "$RUNNER_TEMP/old/currents-node-x86_64-windows.exe" --old-client "$RUNNER_TEMP/old/currents.py"
+          exit $bad
       # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
       - &signed
         name: Install only what is rightly signed
@@ -311,6 +333,12 @@ jobs:
           echo "==== with PowerShell 7"
           cat "$RUNNER_TEMP/pwsh.log"
           exit "$rc"
+      # With the real 0.5.9: Claude Code's settings have one line of ours whichever version wrote it, as the notes for upgrading say.
+      - &back
+        name: From 0.5.9 to this build and back
+        run: |
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" tests/back_and_forth.py dist
       # The line that people paste, from nothing to "done", with this build's files. It prints how long each step took, and fails only
       # when three tries in a row take several times as long as they should on a computer of this speed.
       - &time
@@ -361,6 +389,7 @@ jobs:
       - *install_sh
       - *upgrade_sh
       - *signed
+      - *back
       - *time
       - *broken_off
       - *pi

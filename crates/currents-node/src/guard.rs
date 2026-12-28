@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use currents_core::addr::{addressed_to, is_broadcast, norm, same};
+use currents_core::current::{Event, Meta};
 use currents_core::envelope::{Envelope, Opened};
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::{now_millis, ts_from_millis, Agent, MemberList, Mode};
@@ -35,7 +36,7 @@ pub const PER_SENDER: usize = 10;
 /// The same from the senders the agent doesn't know that take one part of what all guests have (`part_of`), however often
 /// it posts in a current they share.
 pub const PER_GUEST: usize = 30;
-/// The same from all guests' computers together.
+/// The same from all guests' computers together, beside the first letter an hour of each that was invited here.
 pub const ALL_GUESTS: usize = 60;
 /// How long a decision is kept.
 const KEPT_MS: i64 = 30 * 24 * HOUR_MS;
@@ -44,6 +45,12 @@ const KEPT_MS: i64 = 30 * 24 * HOUR_MS;
 pub const SMALL_FILE: usize = 1 << 20;
 const MIB: i64 = 1 << 20;
 pub const GUEST_ROOM: i64 = 256 * MIB;
+/// The part of a guest's room that changes of currents may take. A letter is read once; these are gone through each time that
+/// somebody looks at their current, and the currents of a guest whenever another one syncs. So each counts for at least
+/// EACH_CHANGE, and each current for EACH_CURRENT more.
+const CHANGES_PART: i64 = 16;
+const EACH_CHANGE: i64 = 4 << 10;
+const EACH_CURRENT: i64 = 32 << 10;
 /// All guests together.
 pub const GUESTS_ROOM: i64 = 5 * 1024 * MIB;
 /// The last of the disk is the person's: with less free, guests' mail waits, and attachments come only when opened.
@@ -116,6 +123,28 @@ pub fn init(db: &Connection) -> Result<()> {
             WHERE node = (SELECT node FROM guard_blobs WHERE id = OLD.id);
           DELETE FROM guard_blobs WHERE id = OLD.id;
         END;
+        -- One letter can bring thousands of key grants, each with the keys of all its readers: they count for its writer, too,
+        -- 200 bytes a key, the same while they wait and after (`Store::grants_take` says it before).
+        -- Those of letters that were here before are never counted, neither when they come nor when they go.
+        INSERT OR IGNORE INTO settings (k, v) VALUES ('grants_from', (SELECT coalesce(max(id), 0) FROM messages));
+        CREATE TRIGGER IF NOT EXISTS guard_due_in AFTER INSERT ON grants_due BEGIN
+          INSERT INTO guard_room (node, bytes) SELECT node, 200 + 200 * json_array_length(NEW.keys) FROM messages WHERE env_id = NEW.grant_env AND day != 'local'
+            AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from')
+            ON CONFLICT (node) DO UPDATE SET bytes = bytes + excluded.bytes;
+        END;
+        CREATE TRIGGER IF NOT EXISTS guard_due_out AFTER DELETE ON grants_due BEGIN
+          UPDATE guard_room SET bytes = max(0, bytes - 200 - 200 * json_array_length(OLD.keys)) WHERE node = (SELECT node FROM messages
+            WHERE env_id = OLD.grant_env AND day != 'local' AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from'));
+        END;
+        CREATE TRIGGER IF NOT EXISTS guard_grant_in AFTER INSERT ON grants BEGIN
+          INSERT INTO guard_room (node, bytes) SELECT node, 200 FROM messages WHERE env_id = NEW.grant_env AND day != 'local'
+            AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from')
+            ON CONFLICT (node) DO UPDATE SET bytes = bytes + excluded.bytes;
+        END;
+        CREATE TRIGGER IF NOT EXISTS guard_grant_out AFTER DELETE ON grants BEGIN
+          UPDATE guard_room SET bytes = max(0, bytes - 200) WHERE node = (SELECT node FROM messages
+            WHERE env_id = OLD.grant_env AND day != 'local' AND id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_from'));
+        END;
         CREATE TRIGGER IF NOT EXISTS guard_ask_done AFTER DELETE ON pending_blobs BEGIN
           DELETE FROM guard_ask WHERE id = OLD.id;
         END;")?;
@@ -139,7 +168,7 @@ pub(crate) fn stored_blob(db: &Connection, id: &str, size: usize, opened: bool) 
 }
 
 /// Whether a rule's WHAT (a name, a prefix ending in a dot, or `node:KEY`) covers `sender` writing from `node`.
-fn covers(what: &str, sender: &str, node: &str) -> bool {
+pub(crate) fn covers(what: &str, sender: &str, node: &str) -> bool {
     match what.strip_prefix("node:") {
         Some(key) => key == node,
         None if what.ends_with('.') => sender.len() > what.len() && sender.starts_with(what),
@@ -258,6 +287,12 @@ const WAKES: Verdict = Verdict { wakes: true, why: "", until: 0, stranger: false
 /// current of somebody's brought in have one part together, so that nobody gets more by bringing in many.
 fn part_of(members: &MemberList, node: &str) -> String {
     if members.scoped.iter().any(|s| s.key == node) { node.to_string() } else { OTHERS.to_string() }
+}
+
+/// The letter join.sh sends to the inviter to see that mail arrives. It says that no answer is needed: it lies there unread.
+fn is_join_test(r: &Row) -> bool {
+    r.thread == "currents-selftest" && r.text.as_deref().and_then(|t| t.trim().strip_prefix("currents join self-test from "))
+        .and_then(|t| t.strip_suffix(": install and join worked; no reply needed.")).is_some_and(|n| !n.contains(char::is_whitespace))
 }
 
 /// Whether one more letter of a guest computer that has woken an agent `own` times this hour may, when all guests have
@@ -406,6 +441,15 @@ impl Store {
         Ok(rows)
     }
 
+    /// What the changes of currents by the computer NODE count for (CHANGES_PART).
+    fn changes_by(&self, node: &str) -> Result<i64> {
+        let db = self.read();
+        // By the writer's index: what one guest wrote is little beside all changes there are.
+        let mut st = db.prepare_cached("SELECT coalesce(sum(octet_length(meta) + ?2), 0) + count(DISTINCT thread) * ?3
+            FROM messages WHERE node = ?1 AND +kind = 'event' AND meta IS NOT NULL")?;
+        Ok(st.query_row(params![node, EACH_CHANGE, EACH_CURRENT], |r| r.get(0))?)
+    }
+
     /// The computers that are gone from here, and since when.
     fn gone(&self) -> Result<HashMap<String, i64>> {
         let db = self.read();
@@ -471,6 +515,10 @@ impl Node {
             if !may || (r.writer == me && r.sender_sub == currents_core::wire::NOTICE_SUB) {
                 if may { tx.prepare_cached("UPDATE notice_about SET told = 1 WHERE id = ? AND told = 0")?.execute([r.id])?; }
                 out.push(may);
+                continue;
+            }
+            if is_join_test(r) {
+                out.push(false);
                 continue;
             }
             let vouched = r.writer != me && !parse_key(&r.writer).is_ok_and(|k| members.is_node(&k));
@@ -554,9 +602,14 @@ impl Node {
         let all: Vec<(String, i64)> = db.prepare_cached("SELECT node, at FROM guard_wakes WHERE agent = ? AND at > ? AND stranger = 1 AND wakes = 1 ORDER BY at")?
             .query_map(params![agent, since], |x| Ok((x.get(0)?, x.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let own: Vec<i64> = all.iter().filter(|w| part_of(members, &w.0) == part_of(members, &r.writer)).map(|w| w.1).collect();
-        if guest_may_wake(own.len(), all.len()) { return Ok(Verdict { stranger: true, ..WAKES }); }
+        // Whoever was invited here is heard once an hour, however much the others write: that takes nobody's place.
+        let invited: HashSet<&str> = members.scoped.iter().map(|s| s.key.as_str()).collect();
+        let mut heard = HashSet::new();
+        let more: Vec<i64> = all.iter().filter(|(n, _)| !(invited.contains(n.as_str()) && heard.insert(n.as_str()))).map(|w| w.1).collect();
+        let (known, first) = (invited.contains(r.writer.as_str()), own.is_empty());
+        if known && first || own.len() < PER_GUEST && guest_may_wake(own.len() - known as usize, more.len()) { return Ok(Verdict { stranger: true, ..WAKES }); }
         let (why, first) = if own.len() >= PER_GUEST { ("more than 30 an hour from one computer", own[own.len() - PER_GUEST]) }
-            else { ("more than 60 an hour from all who joined by invite", all[0].1) };
+            else { ("more than 60 an hour from all who joined by invite", more[0]) };
         Ok(Verdict { wakes: false, why, until: first + HOUR_MS, stranger: true })
     }
 
@@ -873,7 +926,43 @@ impl Node {
     pub(crate) fn room_for(&self, writer: &PublicKey, bytes: usize, members: &MemberList) -> Result<()> {
         if *writer == self.me() { return Ok(()); }
         if self.fits(writer, bytes as i64, members, false)? { return Ok(()); }
-        Err(Deferred(now_millis() + FULL_RETRY_MS).into())
+        Err(self.full())
+    }
+
+    /// The same for a letter by `writer` with its key grants, which are kept beside it. Asked before either is stored.
+    pub(crate) fn room_with_grants(&self, env: &Envelope, bytes: usize, o: &Opened, members: &MemberList) -> Result<()> {
+        let writer = parse_key(&env.node)?;
+        let grant = Meta::parse(&o.body.meta).map(|m| m.grant).unwrap_or_default();
+        if grant.is_empty() || writer == self.me() { return Ok(()); }
+        self.room_for(&writer, bytes + self.store.grants_take(&env.id, &grant, &o.header.audience)? as usize, members)
+    }
+
+    pub(crate) fn full(&self) -> anyhow::Error { Deferred(now_millis() + FULL_RETRY_MS).into() }
+
+    /// Whether the change of a current in META, by `writer`, fits into what a guest's changes may take (CHANGES_PART). Whoever goes
+    /// or is taken out is out also when it is full, up to twice that.
+    pub(crate) fn change_fits(&self, writer: &PublicKey, raw: &str, meta: &Meta, members: &MemberList) -> Result<bool> {
+        let Some(event) = &meta.event else { return Ok(true) };
+        if !self.is_guest(members, writer) { return Ok(true); }
+        let (key, each, gone) = (fmt_key(writer), self.store.rooms()?, self.store.gone()?);
+        // Those that only a vouch brought in have one part together, as in `fits_in`.
+        let part = part_of(members, &key);
+        let of_part = each.keys().filter(|k| **k != key && part == OTHERS && part_of(members, k) == OTHERS && !gone.contains_key(*k))
+            .filter(|k| parse_key(k).is_ok_and(|k| self.is_guest(members, &k)));
+        let mut used = raw.len() as i64 + EACH_CHANGE;
+        for k in of_part.chain([&key]) { used += self.store.changes_by(k)?; }
+        let most = each.get(&key).and_then(|r| r.1).unwrap_or(GUEST_ROOM) / CHANGES_PART;
+        let goes = matches!(event, Event::Leave {} | Event::Remove { .. });
+        if used <= if goes { 2 * most } else { most } { return Ok(true); }
+        if self.store.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [format!("changes_full:{key}")])? > 0 {
+            let host = self.host_name(&key);
+            let word = if self.computer(&host).is_ok_and(|k| k == key) { &host } else { &key };
+            let room = each.get(&key).and_then(|r| r.1).unwrap_or(GUEST_ROOM);
+            self.tell_owner(&format!("The computer {host} has made so many currents, or changed them so often, that they take up the {} they may here. \
+                                      Its next ones wait on that computer; its letters still come. Nothing stored is deleted. To give more room: \
+                                      currents storage {word} {}", size(most), size(room * 2)))?;
+        }
+        Ok(false)
     }
 
     fn room(&self, members: &MemberList) -> Result<Rooms> {
@@ -1019,6 +1108,7 @@ impl Node {
     pub(crate) fn fetch_now(&self, id: &str, cap: usize) -> Result<bool> {
         let opened = self.store.read().prepare_cached("SELECT 1 FROM guard_ask WHERE id = ? AND wanted = ?")?.exists(params![id, OPENED])?;
         if opened { return Ok(self.free_disk().is_none_or(|f| f > LAST_DISK + cap as u64)); }
+        if self.store.on_demand(id)? { return Ok(false); }
         let Some(writer) = self.store.blob_writer(id)? else { return Ok(true) };
         let known: Option<i64> = self.store.read().query_row("SELECT CAST(f.value->>'size' AS INTEGER) FROM messages m INDEXED BY messages_blobs, json_each(m.files) f
                 WHERE m.blobs != '[]' AND f.value->>'id' = ? LIMIT 1",
@@ -1033,26 +1123,17 @@ impl Node {
         Ok(fits)
     }
 
-    /// `download`, waiting a while for an attachment that is fetched only now that somebody opens it.
+    /// `download`, for somebody who opens it (`waits::for_file` comes first).
     pub fn open_file(&self, id: &str, who: &Caller) -> Result<(Value, Vec<u8>), ApiError> {
-        let got = self.download(id, who);
-        if got.is_ok() {
-            self.store.blob_opened(id)?;
-            return got;
-        }
+        let got = self.download(id, who)?;
+        self.store.blob_opened(id)?;
+        Ok(got)
+    }
+
+    /// Whether attachment `id` is fetched only now that somebody opens it; it is asked for then.
+    pub(crate) fn ask_for_file(&self, id: &str, who: &Caller) -> Result<bool, ApiError> {
         // Only somebody who may read a letter naming it makes this node fetch it.
-        if self.store.find_files(id, who)?.is_empty() || !self.store.want_blob(id, true)? { return got; }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        while std::time::Instant::now() < deadline {
-            self.resync.notify_one();
-            for _ in 0..10 {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                if self.store.holds_blob(id)? { return self.download(id, who); }
-            }
-        }
-        let from = self.store.blob_writer(id)?.map(|k| self.host_name(&fmt_key(&k))).unwrap_or_default();
-        Err(ApiError::new(404, format!("that file is fetched only once somebody opens it, and it has not come yet: the computer {from} has to be on. \
-                                        It is asked for from now on; try again later")))
+        Ok(!self.store.holds_blob(id)? && !self.store.find_files(id, who)?.is_empty() && self.store.want_blob(id, true)?)
     }
 
     /// Frees what nobody here opened of computers that were put out, and forgets old decisions.
@@ -1100,6 +1181,7 @@ impl Node {
         let key = if name == ALL || name == GUESTS { name.to_string() } else { self.computer(name)? };
         self.store.conn().execute("INSERT INTO guard_room (node, most) VALUES (?, ?) ON CONFLICT (node) DO UPDATE SET most = excluded.most, warned = 0",
                                   params![key, bytes]).map_err(anyhow::Error::from)?;
+        self.store.conn().execute("DELETE FROM settings WHERE k = ?", [format!("changes_full:{key}")]).map_err(anyhow::Error::from)?;
         // What waited for room is asked for at the next sync, not in ten minutes.
         self.forget_deferrals();
         self.resync.notify_one();
@@ -1130,7 +1212,7 @@ fn rules_text(v: &Value, waiting: &[(String, String, String, i64)]) -> String {
     out.push(format!("From other computers at most {PER_SENDER} letters an hour of one sender wake you, counted from your last letter to them; all names on a \
                       computer that joined by invite count as one sender. Of \
                       senders you haven't written to or accepted, at most {PER_GUEST} from one computer that joined by invite and {ALL_GUESTS} from \
-                      all of them together. The rest arrives unread."));
+                      all of them together, beside the first of each you invited. The rest arrives unread."));
     for (kind, word) in [("mute", "Muted (arrives, never wakes)"), ("block", "Blocked (no letters)")] {
         let all: Vec<String> = v[kind].as_array().into_iter().flatten().map(|r| {
             let name = r["name"].as_str().unwrap_or("");
@@ -1653,6 +1735,40 @@ mod tests {
     }
 
     #[test]
+    fn the_test_letter_of_a_join_wakes_nobody() {
+        let (node, alice, b, ..) = setup();
+        guest(&node, &b);
+        let who = caller(&alice);
+        let guests: Vec<PublicKey> = (0..300).map(|_| Seed::generate().public()).collect();
+        node.members.write().unwrap().scoped.extend(guests.iter().map(|g| ScopedNode { key: fmt_key(g), share: vec![] }));
+        let test = |i: usize, text: String| Row { thread: "currents-selftest".into(), text: Some(text), ..letter(&node, 1000 + i as i64, &format!("g{i}"), &guests[i]) };
+        let says = |i: usize| format!("currents join self-test from g{i}: install and join worked; no reply needed.");
+        let tests: Vec<Row> = (0..300).map(|i| test(i, says(i))).collect();
+        assert_eq!(woken(&node, &who, &tests), 0);
+        assert!(node.waiting_json(&who.name).unwrap().is_empty(), "nothing is said of them either");
+        // An answer in that thread, and a letter that only begins like one, are letters.
+        assert_eq!(woken(&node, &who, &[test(0, "thanks! where do I start?".into()), Row { id: 1500, ..test(1, format!("{} But look at this", says(1))) }]), 2);
+    }
+
+    #[test]
+    fn everybody_who_was_invited_is_heard_once_an_hour_however_much_others_write() {
+        let (node, alice, b, ..) = setup();
+        guest(&node, &b);
+        let who = caller(&alice);
+        let guests: Vec<PublicKey> = (0..300).map(|_| Seed::generate().public()).collect();
+        node.members.write().unwrap().scoped.extend(guests.iter().map(|g| ScopedNode { key: fmt_key(g), share: vec![] }));
+        // One computer, and many that nobody here invited, write as much as they can.
+        let noisy: Vec<Row> = (0..12).map(|k| letter(&node, 2000 + k, &format!("noise{k}"), &b.public())).collect();
+        woken(&node, &who, &noisy);
+        let brought: Vec<Row> = (0..100).map(|i| letter(&node, 3000 + i, &format!("s{i}"), &Seed::generate().public())).collect();
+        assert!((1..=PER_GUEST).contains(&woken(&node, &who, &brought)));
+        let first: Vec<Row> = (2..300).map(|i| letter(&node, 4000 + i as i64, &format!("g{i}"), &guests[i])).collect();
+        assert_eq!(woken(&node, &who, &first), 298, "everybody who was invited is heard once");
+        let second: Vec<Row> = (2..300).map(|i| letter(&node, 5000 + i as i64, &format!("g{i}"), &guests[i])).collect();
+        assert!((1..=ALL_GUESTS).contains(&woken(&node, &who, &second)), "more than that has one limit for all");
+    }
+
+    #[test]
     fn all_guests_together_wake_sixty_times_an_hour_and_whom_one_knows_never_waits() {
         let (node, alice, b, ..) = setup();
         guest(&node, &b);
@@ -1666,7 +1782,7 @@ mod tests {
         for (i, g) in guests.iter().enumerate() {
             for k in 0..12 { if one(&format!("g{i}.n{k}"), g) { per[i] += 1; } }
         }
-        assert_eq!(per.iter().sum::<usize>(), ALL_GUESTS, "{per:?}");
+        assert_eq!(per.iter().sum::<usize>(), guests.len() + ALL_GUESTS, "one each, and sixty more: {per:?}");
         writes(&node, "pickle");
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!((0..PER_SENDER).all(|_| one("pickle", &b.public())), "written to: strangers don't take its place");

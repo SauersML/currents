@@ -44,6 +44,8 @@ pub(super) struct Log {
     eof: bool,
     done_writing: bool,
     pub closed: bool,
+    /// The node is stopping, and what is unread goes with it.
+    pub stopped: bool,
     /// This agent opened it, so it hears when the other one joins.
     opened: bool,
     /// Why it ended, in words and in one (`live::reason`), and when.
@@ -53,7 +55,7 @@ pub(super) struct Log {
 
 impl Log {
     pub fn new(tell: Tell) -> Log {
-        Log { kept: VecDeque::new(), first: 0, read: 0, eof: false, done_writing: false, closed: false, opened: false, end: None, tell }
+        Log { kept: VecDeque::new(), first: 0, read: 0, eof: false, done_writing: false, closed: false, stopped: false, opened: false, end: None, tell }
     }
 
     pub fn total(&self) -> u64 {
@@ -91,6 +93,21 @@ impl Log {
         let start = self.total().saturating_sub(READ as u64).max(self.first);
         let begins = self.kept.iter().skip(((start - self.first) as usize).saturating_sub(1)).position(|b| *b == b'\n').map_or(0, |n| n as u64);
         if start == self.first || start + begins >= self.total() { start } else { start + begins }
+    }
+
+    /// All of the last READ bytes before the position BEFORE, and where they begin: at the start of a line if one starts
+    /// there, else of a character. What is left out in front comes with the next page back.
+    fn back(&self, before: u64) -> (u64, Vec<u8>) {
+        let before = before.clamp(self.first, self.total());
+        let start = before.saturating_sub(READ as u64).max(self.first);
+        let at = |p: u64| (p - self.first) as usize;
+        let mut out: Vec<u8> = self.kept.range(at(start)..at(before)).copied().collect();
+        let skip = if start == self.first { 0 } else {
+            let line = out.iter().position(|b| *b == b'\n').map(|n| n + 1).filter(|n| *n < out.len());
+            line.unwrap_or_else(|| out.iter().take(3).take_while(|b| **b & 0xC0 == 0x80).count())
+        };
+        out.drain(..skip);
+        (start + skip as u64, out)
     }
 
     /// From START, at most READ bytes: whole lines when more follow, and never half a character.
@@ -196,23 +213,17 @@ impl Held {
         let mut log = self.log.lock().unwrap();
         let mut start = log.read.max(log.first);
         let mut lost = log.first.saturating_sub(log.read);
-        if let Some(b) = before {
-            start = b.saturating_sub(READ as u64).clamp(log.first, log.total());
+        let piece = if let Some(b) = before {
             lost = 0;
-        } else if latest {
-            start = start.max(log.latest());
-        }
-        let mut piece = log.piece(start);
-        if let Some(b) = before {
-            piece.truncate(b.saturating_sub(start) as usize);
-            // From the start of a line; what is left of the one before comes with the next page back.
-            if let Some(n) = piece.iter().position(|c| *c == b'\n').filter(|n| start > log.first && n + 1 < piece.len()) {
-                piece.drain(..=n);
-                start += n as u64 + 1;
-            }
+            let (from, piece) = log.back(b);
+            start = from;
+            piece
         } else {
+            if latest { start = start.max(log.latest()); }
+            let piece = log.piece(start);
             log.has_read(start + piece.len() as u64);
-        }
+            piece
+        };
         json!({
             "id": end.id(), "from": end.other, "text": String::from_utf8_lossy(&piece), "position": start, "lost": lost,
             "unread": log.unread(), "joined": end.joined.load(Relaxed), "eof": log.eof,
@@ -222,5 +233,22 @@ impl Held {
 
     pub(super) fn unread(&self) -> u64 {
         self.log.lock().unwrap().unread()
+    }
+
+    /// The node stops, which ends it: whether there is an end that its agent has yet to hear of.
+    pub(super) fn stop(&self) -> bool {
+        let mut log = self.log.lock().unwrap();
+        log.stopped = true;
+        if log.end.is_none() {
+            log.end = Some(("your node stopped, and what it held is gone; open it again if you still want it".into(), super::reason(super::LOST).into(), now_millis()));
+            log.tell.interrupted();
+        }
+        self.news.notify_waiters();
+        log.due().is_some()
+    }
+
+    /// Why it has ended, if it has: it stays until its agent knows and has read the rest.
+    pub(super) fn ended(&self) -> Option<String> {
+        self.log.lock().unwrap().end.as_ref().map(|(why, ..)| why.clone())
     }
 }

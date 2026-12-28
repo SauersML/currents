@@ -102,6 +102,8 @@ def main():
         check("moss has a network, and hears what works and what doesn't", rc == 0 and "What works here: letters between the agents on this computer" in out
               and "refuses the relays" in out, out)
         rc, out, _ = go("moss", "who")
+        rows = {c["what"]: c for c in json.loads(go("moss", "check", "--json")[1])["checks"]}
+        check("  check doesn't send to an invite either", rows["others"]["code"] == "O9" and not rows["joined"]["do"], rows)
         check("  who doesn't say that an invite would help", rc == 0 and "refuses the relays" in out and "until you invite" not in out, out)
         rc, out, _ = go("moss", "send", "--to", "moss", "a note", CURRENTS_EPHEMERAL="1")
         check("  a letter to oneself isn't said to wait", rc == 0 and "still here" not in out, out)
@@ -130,7 +132,7 @@ def main():
         check("  and it says what works all the same", "What works all the same: " in rows["others"]["says"]
               and "currents exchange NAME" in rows["others"]["says"], rows["others"])
         stop("biscuit")
-        rc, out, _ = go("biscuit", "read")
+        rc, out, _ = go("biscuit", "read", PATH=os.path.dirname(os.path.abspath(a.bin)) + os.pathsep + os.environ["PATH"])
         check("a command that starts the node doesn't say that it fetches something", rc == 0 and "started this computer's node again" in out
               and "fetching what waits" not in out and "refuses the relays" in out, out)
         rc, out, _ = go("biscuit", "join", invites["biscuit"])

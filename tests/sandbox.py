@@ -44,8 +44,12 @@ def check(what, ok, more=""):
 
 
 # What a sandbox doesn't have: systemd and cron. Each turn has a view of the files of its own.
-BARE = ("mount -t tmpfs none /run/systemd; for f in /usr/bin/crontab /usr/bin/systemctl; do [ ! -e $f ] || mount --bind /dev/null $f; done; "
-        'exec timeout "$0" bash -c "$1"')
+# (Overlaid with a device 0/0 a file isn't there.) The name server that systemd runs is still asked.
+BARE = ("set -e; names=$(cat /etc/resolv.conf); mount -t tmpfs none /mnt; mkdir /mnt/without /mnt/work; "
+        "for f in crontab systemctl; do mknod /mnt/without/$f c 0 0; done; "
+        "mount -t overlay none -o lowerdir=/usr/bin,upperdir=/mnt/without,workdir=/mnt/work /usr/bin; "
+        "mount -t tmpfs none /run/systemd; mkdir /run/systemd/resolve; echo \"$names\" > /run/systemd/resolve/stub-resolv.conf; "
+        '[ ! -d /run/systemd/system ] && ! type crontab systemctl 2>/dev/null; exec timeout "$0" bash -c "$1"')
 
 
 def in_place(before, home, line, stay, secs, more):
@@ -236,7 +240,7 @@ def main():
             check("  nothing is said to be fetched where nobody can be reached", not any("fetching what waits" in t for t in told), told)
             check("  reading ends with how the next turn begins", "begin each turn with ~/.local/bin/currents read" in told[3], told[3])
             check("  the letter to moss is said not to have gone", "nothing was sent" in told[4], told[4])
-            check("  check says that the network refuses the relays", all(RELAYS[0] in told[n] for n in (1, 9)), told[1])
+            check("  check says that the network refuses the relays, and sends nobody to an invite", all("currents invite" not in told[n] and RELAYS[0] in told[n] for n in (1, 9)), told[1])
             check("  what is said to oneself is kept from turn to turn", "a note to myself" in told[7] or "a note to myself" in turn(of, me + "search note")[1], told[7])
 
         print("\n==== letters as files", flush=True)
@@ -376,7 +380,7 @@ def main():
         dotted = sorted({w for w, _ in box.proxy.asked if ".:" in w})
         check("no name was asked for with a dot at its end", not dotted, dotted)
         if bad:
-            for of in (moss, fern, by_file, alone, unused, opened):
+            for of in (moss, fern, by_file, alone, unused, opened, os.path.join(work, "onego"), os.path.join(work, "free"), os.path.join(work, "reed")):
                 log = os.path.join(of, ".currents/node/node.log")
                 if os.path.exists(log):
                     print("\n-- the node's log, %s\n%s" % (os.path.basename(of), open(log, errors="replace").read()[-5000:]))

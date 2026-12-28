@@ -83,12 +83,17 @@ const COMPARED_IDS: usize = 100_000;
 const MAX_SYNC_DAYS: usize = 4000;
 /// Most `Ids` pages fetched from a peer in one sync session (512 * 200 = 102,400 ids; the next one goes on there, `Look`).
 const MAX_ID_PAGES: usize = 512;
-/// Most `Req::Pull` hints accepted from one peer per `PULL_WINDOW`: bursts wake at once, floods fall back to periodic sync.
+/// Most `Req::Pull` hints from one peer that are followed at once per `PULL_WINDOW`. Of those beyond that, one is followed each
+/// `PULL_LATE`: a flood costs no more than this, and a letter needn't wait for the next periodic sync.
 const MAX_PULL_HINTS: usize = 12;
 const PULL_WINDOW: Duration = Duration::from_secs(60);
+const PULL_LATE: Duration = Duration::from_secs(5);
+/// How long after a peer took a hint of this node it gets another one for the same, in `sync_now`.
+const PULL_AGAIN: Duration = Duration::from_secs(6);
 
+/// By peer: when hints were followed at once, and when the one that waits is due.
 #[derive(Debug, Default)]
-pub(crate) struct PullBudget(HashMap<[u8; 32], Vec<std::time::Instant>>);
+pub(crate) struct PullBudget(HashMap<[u8; 32], Vec<std::time::Instant>>, HashMap<[u8; 32], std::time::Instant>);
 
 impl PullBudget {
     pub(crate) fn allow(&mut self, peer: [u8; 32], now: std::time::Instant) -> bool {
@@ -96,11 +101,27 @@ impl PullBudget {
         seen.retain(|t| now.saturating_duration_since(*t) < PULL_WINDOW);
         if seen.len() >= MAX_PULL_HINTS { return false; }
         seen.push(now);
+        self.1.remove(&peer);
         true
+    }
+
+    /// A hint that came too soon waits. False: one waits already, and this one with it.
+    fn wait(&mut self, peer: [u8; 32], now: std::time::Instant) -> bool {
+        if self.1.contains_key(&peer) { return false; }
+        self.1.insert(peer, now + PULL_LATE);
+        true
+    }
+
+    /// Those whose hint has waited long enough; and when the next one has.
+    fn due(&mut self, now: std::time::Instant) -> (Vec<[u8; 32]>, Option<std::time::Instant>) {
+        let due: Vec<_> = self.1.iter().filter(|(_, at)| **at <= now).map(|(k, _)| *k).collect();
+        self.1.retain(|_, at| *at > now);
+        (due, self.1.values().min().copied())
     }
 
     pub(crate) fn retain(&mut self, keep: impl Fn(&[u8; 32]) -> bool) {
         self.0.retain(|k, _| keep(k));
+        self.1.retain(|k, _| keep(k));
     }
 }
 /// Most KEL pages fetched in one sync session; larger logs resume from the saved rowid watermark on the next sync.
@@ -794,8 +815,9 @@ pub async fn check(node: &Node) -> serde_json::Value {
 }
 
 /// POST /api/sync: fetches now what waits at other computers, and has them fetch what waits here. Answers when that is done, or after
-/// WAIT; where one was reached and others are off, soon after the first. Numbers only.
-pub async fn sync_now(node: &Node, wait: Duration) -> serde_json::Value {
+/// WAIT; where one was reached and others are off, soon after the first. Numbers only. TELL: the others hear at once that something
+/// waits here; else only if none of them has heard so lately, as after a letter was written, which says it by itself.
+pub async fn sync_now(node: &Node, wait: Duration, mut tell: bool) -> serde_json::Value {
     let (began, until) = (currents_core::now_millis(), std::time::Instant::now() + wait);
     // Whoever invited this computer, if somebody did; else those it has invited.
     let all: Vec<PublicKey> = {
@@ -826,7 +848,10 @@ pub async fn sync_now(node: &Node, wait: Duration) -> serde_json::Value {
                 node.pull.lock().unwrap().extend(all.iter().filter(|k| node.synced.lock().unwrap().get(*k).is_none_or(|t| *t < began)));
                 node.pull_due.notify_one();
             }
-            if gave < told { node.nudge.notify_one(); }
+            let lately = currents_core::now_millis() - PULL_AGAIN.as_millis() as i64;
+            let heard = || { let (accepts, heard) = (node.accepts_pull.lock().unwrap(), node.pull_heard.lock().unwrap());
+                             all.iter().filter(|k| accepts.contains(*k)).all(|k| heard.get(k).is_some_and(|t| *t > lately)) };
+            if gave < told && (std::mem::take(&mut tell) || !heard()) { node.nudge.notify_one(); }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1149,11 +1174,12 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     let since = if let Req::CertsSince { mark } = &req { Some(mark.clone()) } else { None };
     match req {
         Req::Pull => {
-            let mut pull = node.pull.lock().unwrap();
-            if !pull.contains(peer) && node.pull_budget.lock().unwrap().allow(*peer, std::time::Instant::now()) {
-                pull.insert(*peer);
-                drop(pull);
-                node.pull_due.notify_one();
+            let (mut pull, now) = (node.pull.lock().unwrap(), std::time::Instant::now());
+            if !pull.contains(peer) {
+                let mut budget = node.pull_budget.lock().unwrap();
+                let news = if budget.allow(*peer, now) { pull.insert(*peer) } else { budget.wait(*peer, now) };
+                drop((budget, pull));
+                if news { node.pull_due.notify_one(); }
             }
         }
         Req::Days => r.days = newest_days(node.store.served_day_hashes(&served)?, currents_core::now_millis()).0,
@@ -3281,18 +3307,19 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 let Ok(peer) = EndpointId::from_bytes(&key) else { return false };
                 if !c.node.members.read().unwrap().is_node(&key) { return false; }
                 let (endpoint, line) = (c.endpoint.clone(), c.sync.lines.get(&peer));
-                let network = c.node.members.read().unwrap().network.clone();
+                let (network, node) = (c.node.members.read().unwrap().network.clone(), c.node.clone());
+                let heard = move || { node.pull_heard.lock().unwrap().insert(key, currents_core::now_millis()); };
                 active.insert(key);
                 drop(active);
                 let guard = BusyGuard(busy.clone(), key);
                 sends.spawn(async move {
                     let _guard = guard;
                     if let Some(conn) = line {
-                        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), call(&conn, &network, &Req::Pull)).await { return; }
+                        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), call(&conn, &network, &Req::Pull)).await { return heard(); }
                     }
                     let _ = tokio::time::timeout(Duration::from_secs(3), async {
                         let conn = endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN).await?;
-                        let _ = call(&conn, &network, &Req::Pull).await;
+                        if call(&conn, &network, &Req::Pull).await.is_ok() { heard(); }
                         conn.close(0u32.into(), b"done");
                         anyhow::Ok(())
                     }).await;
@@ -3382,6 +3409,8 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 next = tokio::time::Instant::now() + every;
             }
             hints.extend(c.node.pull.lock().unwrap().drain());
+            let (due, late) = c.node.pull_budget.lock().unwrap().due(std::time::Instant::now());
+            hints.extend(due);
             // A peer that says it has something is there. A dial from before that may wait half a minute for one that was off.
             for (peer, since) in c.dialling.lock().unwrap().iter() {
                 if hints.contains(peer.as_bytes()) && since.elapsed() > Duration::from_secs(1) { sessions.give_up(peer); }
@@ -3393,6 +3422,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             c.node.lost.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
             c.node.accepts_pull.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
             c.node.pull_budget.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
+            c.node.pull_heard.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
             if periodic { round.begin(&peers, every); }
             let now = tokio::time::Instant::now();
             let due = if periodic || now >= step { step = now + Round::STEP; round.next() } else { vec![] };
@@ -3440,6 +3470,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 }
                 _ = tokio::time::sleep(Duration::from_millis(350)), if !hints.is_empty() => false,
                 _ = tokio::time::sleep_until(step), if !round.left.is_empty() => false,
+                _ = tokio::time::sleep_until(late.unwrap_or_else(std::time::Instant::now).into()), if late.is_some() => false,
             };
         }
     }));
@@ -5828,7 +5859,7 @@ mod tests {
             }
         };
         let within = Duration::from_secs(60);
-        let done = sync_now(&nc, Duration::from_secs(60)).await;
+        let done = sync_now(&nc, Duration::from_secs(60), true).await;
         assert_eq!((&done["peers"], &done["fetched"], &done["gave"]), (&1.into(), &1.into(), &1.into()), "{done}");
         let mut ended = Vec::new();
         for n in 0..3 {
@@ -5838,7 +5869,7 @@ mod tests {
             ended.extend([there, old]);
             let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("x{n}") })).unwrap().row.env_id.clone();
             let began = std::time::Instant::now();
-            let done = sync_now(&nc, Duration::from_secs(60)).await;
+            let done = sync_now(&nc, Duration::from_secs(60), true).await;
             assert!(na.store.has(&letter).unwrap(), "{n}: {done}");
             assert!(began.elapsed() < Duration::from_secs(8), "{n}: {:?}, {done}", began.elapsed());
         }
@@ -5851,7 +5882,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": "in between" })).unwrap().row.env_id.clone();
         let began = std::time::Instant::now();
-        let done = sync_now(&nc, Duration::from_secs(60)).await;
+        let done = sync_now(&nc, Duration::from_secs(60), true).await;
         until("the letter is there", || na.store.has(&letter).unwrap()).await;
         assert!(began.elapsed() < Duration::from_secs(8), "{:?}, {done}", began.elapsed());
         // The computer stood still: the node says so to the next command, and connects anew.
@@ -5863,6 +5894,33 @@ mod tests {
         until("the old connection is closed", || before.close_reason().is_some()).await;
         ended.extend([there, before]);
         tokio::time::timeout(within, kept(&ended)).await.expect("there is another one");
+        net_c.shutdown().await?;
+        net_a.shutdown().await
+    }
+
+    /// More letters in a minute than hints that are followed at once: each is there soon all the same, not with the next periodic sync.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_letters_of_a_guest_in_a_minute_arrive_soon() -> Result<()> {
+        let (_, mut nodes) = inviter_and_guest()?;
+        let ([_dana], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
+        for n in &mut nodes { n.2.sync_secs = 600; }
+        let mut nodes = running(nodes).await?;
+        let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+        let done = sync_now(&nc, Duration::from_secs(60), true).await;
+        assert_eq!(done["gave"], 1, "{done}");
+        for n in 0..MAX_PULL_HINTS + 3 {
+            let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("x{n}") })).unwrap().row.env_id.clone();
+            let began = std::time::Instant::now();
+            while !na.store.has(&letter).unwrap() {
+                assert!(began.elapsed() < PULL_LATE * 3, "number {n} is not there after {:?}", began.elapsed());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        // Whoever only waits for a letter to arrive, asking every second, doesn't use up the hints.
+        net_a.sync.asked.lock().unwrap().clear();
+        for _ in 0..4 { sync_now(&nc, Duration::from_secs(1), false).await; }
+        let hints = net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
+        assert!(hints <= 1, "{hints} hints in about 4 s");
         net_c.shutdown().await?;
         net_a.shutdown().await
     }
@@ -6657,6 +6715,11 @@ mod tests {
         }
         answer(&node, &peer.public(), &req).unwrap();
         assert!(!node.pull.lock().unwrap().contains(&peer.public()), "excess pull hint should be rate-limited");
+        answer(&node, &peer.public(), &req).unwrap();
+        let soon = std::time::Instant::now();
+        assert_eq!(node.pull_budget.lock().unwrap().due(soon).0, Vec::<[u8; 32]>::new(), "it waits");
+        assert_eq!(node.pull_budget.lock().unwrap().due(soon + PULL_LATE), (vec![peer.public()], None), "and both are followed once");
+        assert_eq!(node.pull_budget.lock().unwrap().due(soon + PULL_WINDOW), (vec![], None));
 
         // Another peer's budget is independent, and advancing past PULL_WINDOW refills the first peer's budget.
         let mut budget = PullBudget::default();

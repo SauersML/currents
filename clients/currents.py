@@ -2282,11 +2282,12 @@ FETCH_WAIT = 20  # seconds after a start of the node, for what waits at other co
 _behind = ""  # why mail may be missing here although the node runs
 
 
-def sync_now(ident, secs):
+def sync_now(ident, secs, tell=True):
     # The node fetches what waits at other computers and lets them fetch what waits here, for SECS at most: how many there are, how many it
-    # reached. None: it is older than 0.5.10 and can't.
+    # reached. None: it is older than 0.5.10 and can't. TELL: they hear at once that something waits here; a letter that was just written has
+    # told them, and each follows only some such hints a minute.
     try:
-        return http("POST", MAIL + "/api/sync", {"secs": secs}, {"Authorization": "Bearer " + token_for(ident)}, timeout=secs + 15)
+        return http("POST", MAIL + "/api/sync", {"secs": secs, "tell": tell}, {"Authorization": "Bearer " + token_for(ident)}, timeout=secs + 15)
     except Fail as e:
         if str(e).startswith(("404 ", "405 ")):
             return None
@@ -3128,7 +3129,7 @@ def until_there(ident, m):
     began, left, told = time.monotonic(), None, False
     try:
         while time.monotonic() - began < (25 if _woke else 10):
-            got = sync_now(ident, 1)
+            got = sync_now(ident, 1, tell=False)
             rs = message(ident, m["id"]).get("receipts") or []
             if not rs:  # to oneself, or open to everybody: nobody's word is awaited
                 return
@@ -5558,6 +5559,8 @@ def look(ident, path):
 def check_joined(info, net, ident, book):
     if info.get("this_computer_only"):
         if ident and book["main"]:
+            if check_refused():
+                return "note", "no other computer is in your network yet, and none can be reached from here: see the next line", None
             return "note", "no other computer is in your network yet. To let the first one in", "currents invite --name NAME"
         return "wrong", "no: this computer is set up, but nobody let it in. Take the invite you were sent; if it was refused, ask whoever sent it for a new one", JOIN_AGAIN
     if net and net["refused"] and not net["directly"] + net["relayed"] and not net["invited"]:
@@ -5597,7 +5600,7 @@ def check_reach(info, net, web, newest=True, asked=True):
     # WEB: something answered as github.com; NEWEST: and it was GitHub, as it knew the newest release. ASKED: False where the
     # settings name no relay, so nothing outside was asked.
     if info.get("this_computer_only"):
-        return "note", "there is no other computer yet", None
+        return check_refused() or ("note", "there is no other computer yet", None)
     if net is None:
         return "unknown", "this node can't tell; it's older than this command", None
     if net["network"] == "down":
@@ -5668,7 +5671,11 @@ NO_WAKING = "Nothing wakes you here between turns. What comes meanwhile waits: b
 def not_on_path():
     # What to type in place of `currents` in a shell that doesn't know it, as one that reads no .bashrc: its path, "" where it is known.
     typed = "~/.local/bin/currents"
-    return "" if os.name == "nt" or shutil.which("currents") or not os.access(os.path.expanduser(typed), os.X_OK) else typed
+    real, folders = os.path.expanduser(typed), os.environ.get("PATH", os.defpath).split(os.pathsep)
+    for _ in range(2 if env_var("JOIN_SH") else 1):  # what the installed command puts there itself, and join.sh before it
+        if folders and folders[0] == os.path.dirname(real):
+            del folders[0]
+    return "" if os.name == "nt" or shutil.which("currents", path=os.pathsep.join(folders)) or not os.access(real, os.X_OK) else typed
 
 
 def no_waking():
@@ -6517,9 +6524,11 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
             if str(e).startswith("404 "):
                 raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
             if "no trusted node for that name" in str(e):
-                raise Fail("no other computer has the name %s here, and letters as files, too, go only between two computers of one network. If "
-                           "they gave you an answer to your invite: currents accept REPLY. If they have Currents already, they invite you: %s.%s"
-                           % (_name(peer), JOIN_AGAIN, to_let_in(_addr(peer)))) from None
+                raise Fail("no other computer has the name %s here, and letters as files, too, go only between two computers of one network. %s "
+                           "If they have Currents already, they invite you: %s.%s" % (
+                               _name(peer), "Is this file the first one from them, with their answer to your invite? Then: currents accept --file %s."
+                               % shlex.quote(str(incoming)) if incoming else "If they gave you an answer to your invite: currents accept REPLY.",
+                               JOIN_AGAIN, to_let_in(_addr(peer)))) from None
             raise
 
     # Serialize the snapshot and replacement together. Otherwise a slower, older

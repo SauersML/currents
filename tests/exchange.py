@@ -53,7 +53,8 @@ def main():
         reply = answer.splitlines()[0]
         key = root / "fern" / "outbox" / "join-mail-fern+moss.currents"
         check("join provides a reply and a private file with public keys", reply.startswith("imr1") and owner_only(key))
-        check("a file cannot admit a node", "no other computer has the name fern here" in cli("moss", "exchange", "fern", key, fail=True))
+        check("a file cannot admit a node", all(
+            x in cli("moss", "exchange", "fern", key, fail=True) for x in ("no other computer has the name fern here", "currents accept --file")))
         check("trust alone did not exchange keys", "agent:moss" not in cli("fern", "who"))
         missing = cli("fern", "send", "--to", "moss", "not sent", fail=True)
         check("missing key offers a file without claiming delivery", "nothing was sent" in missing

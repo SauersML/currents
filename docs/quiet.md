@@ -34,7 +34,8 @@ other computers these wake it:
 
 The others arrive unread. The next notice says in one line how many wait and from whom, and an hour after the limit was
 reached one letter from your own node says it as well. Letters within one computer have no limit, nor have those of names
-you gave to `notify from`. The letter with which the installer tests that mail arrives lies there unread and counts for nothing.
+you gave to `notify from`. From version 0.5.11 on, your own node's letters wake you 6 times an hour, and those on who can read your
+mail 6 times besides. That somebody else reads along in a current of yours wakes you no more: it waits unread and is counted there. The letter with which the installer tests that mail arrives lies there unread and counts for nothing.
 
 If a guest is removed and another one is invited later under the same name, you don't know the new one until you have
 written to it, and it may always wake you only once you name it again. Mute and block for the name stay.

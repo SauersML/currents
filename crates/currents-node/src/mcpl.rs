@@ -2190,7 +2190,8 @@ mod tests {
         let waits = || node.rules_view(&dana).unwrap()["waiting"].to_string().contains("set to never");
         assert!(waits());
         node.choose(&dana, "h.eve/den", "off", false).unwrap();
-        assert!(!waits() && node.wakes(&dana, &of_finn), "with off the same notice wakes");
+        assert!(!waits() && !node.wakes(&dana, &of_finn), "with off it wakes nobody by itself, either");
+        assert!(node.rules_view(&dana).unwrap()["waiting"].to_string().contains("who reads along"), "and still waits");
         node.choose(&dana, "h.eve/den", "never", false).unwrap();
         assert!(waits() && !wakes(&of_finn), "and never set after it came holds it again");
         node.store.held_read("dana", &[of_finn]).unwrap();

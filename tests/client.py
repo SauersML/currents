@@ -2964,6 +2964,30 @@ def pages_agree():
     size = re.search(r"Together that is \d+ to (\d+) MB", page["join"])[1]
     assert "(up to %s MB, needs Python)" % size in page["invite"], size
     print("ok: the pages say the same of who decides what wakes, and of the size")
+def a_person_only_looks():
+    # `read` at a terminal under a name that a running session holds shows the letters and takes none; a script is refused as before.
+    im = load()
+    held = ["codex:0199-aa"]
+    im.this_session, im.read_book, im.load_identity = lambda: (None, None), lambda: {"sessions": {}}, lambda *a, **k: {"name": "biscuit"}
+    im.held_by_other, im.session_words = lambda *a: held[0], lambda *a: "a Codex session in ~/work"
+
+    def look(person=True, **more):
+        im.for_a_person = lambda: person
+        a = argparse.Namespace(**dict(dict.fromkeys(("as_", "thread", "from_", "to", "q", "after", "before", "latest", "limit", "batch")),
+                                      peek=False, json=False, to_me=False, all=False, **more))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            im.only_looks(a)
+        return a.peek, a.to_me, a.latest, out.getvalue()
+    peek, to_me, latest, said = look()
+    assert (peek, to_me, latest) == (True, True, 20) and "every letter stays new for it" in said and "currents --take --as biscuit read" in said, said
+    assert look(person=False) == (False, False, None, "")
+    held[0] = "mcpl:host"
+    assert look()[0] is False
+    held[0] = None
+    assert look() == (False, False, None, "")
+    print("ok: read at a terminal under a session's name only looks")
+
+
 def codex_thread_by_itself():
     # `notify on codex` in a terminal: with one thread known, that one; with several, a whole line for each.
     im = load()
@@ -5011,6 +5035,27 @@ def number_goes_to_another_node():
     print("ok: a node that got the number of another one that has ended isn't taken for it")
 
 
+def helper_that_reads_nothing():
+    """A helper of the mail tools that hangs before it has read a long letter: the call is given up in time, and the helper ends."""
+    im, started = load(), []
+    im.START = "import time; time.sleep(30)"
+
+    class Seen(im.Caller):
+        def __init__(self, env):
+            super().__init__(env)
+            started.append(self.p)
+    im.Caller = Seen
+    t = time.monotonic()
+    try:
+        im.Calls(dict(os.environ)).run(["send"], "x" * 300000, {}, 2)
+        raise AssertionError("an answer from nobody")
+    except queue.Empty:
+        pass
+    assert time.monotonic() - t < 15, "given up only after %.0f s" % (time.monotonic() - t)
+    assert len(started) == 1 and started[0].poll() is not None, started
+    print("ok: a helper that hangs before it has read a long letter is given up in time")
+
+
 def forget_ipv6_loopback():
     # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
     im = load()
@@ -5983,6 +6028,7 @@ if __name__ == "__main__":
     wake_short_pages()
     remove_with_config_port()
     number_goes_to_another_node()
+    helper_that_reads_nothing()
     forget_ipv6_loopback()
     socket_timeout_handled()
     join_sh_sets_up_again()
@@ -5996,3 +6042,4 @@ if __name__ == "__main__":
     leaves_and_blocks()
     called_by_everybodys_name()
     codex_thread_by_itself()
+    a_person_only_looks()

@@ -7260,7 +7260,23 @@ def none_here(ident, a):
             "currents send --to NAME 'hello', and currents who lists the names")
 
 
+def only_looks(a):
+    # A person at a terminal reads under a name that a running session holds, as its first session has the computer's own: they see the
+    # letters, and none is taken from the session. A script is refused, as it may take what it reads for its own.
+    if a.peek or a.json or _take or this_session()[0] or getattr(a, "batch", None) or not for_a_person():
+        return
+    book, name = read_book(), load_identity(a.as_)["name"]
+    other = held_by_other(book, name, None)
+    if other and not other.startswith("mcpl:"):
+        print("%s is the name of %s that is running, so this only looks: every letter stays new for it. To take them from it: "
+              "currents --take --as %s read" % (name, session_words(book, other), name))
+        if not (a.to_me or a.all or any(getattr(a, k) is not None for k in ("thread", "from_", "to", "q", "after", "before", "latest", "limit"))):
+            a.to_me, a.latest = True, 20
+        a.peek = True
+
+
 def cmd_read(a):
+    only_looks(a)
     ident = load_identity(a.as_, using=None if a.peek or getattr(a, "batch", None) else "read")  # a batch is named only to the thread it woke
     page = []
     if getattr(a, "batch", None) is not None:
@@ -9606,7 +9622,7 @@ def cmd_notify_off(a):
         if left and name and name not in names:  # its config didn't say whose it was: a later join leaves it off, too
             notify_off(name, everybody=True)
         if not names and not left:
-            print("notifications are on for no name here")
+            print("no name here has waking on, so there was nothing to turn off")
         return
     name = load_identity(a.as_, create=False)["name"]
     notify_off(name)
@@ -11824,7 +11840,7 @@ class Caller:
     def __init__(self, env):
         self.p = subprocess.Popen([sys.executable, *isolation(), "-X", "utf8", "-c", START, os.path.abspath(__file__), "calls"], env=env,
                                   encoding="utf-8", errors="replace", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.said, self.errors, self.mark = queue.Queue(), [], None
+        self.said, self.errors, self.mark, self.writer = queue.Queue(), [], None, None
         self.threads = [threading.Thread(target=self.listen, daemon=True), threading.Thread(target=self.complaints, daemon=True)]
         for t in self.threads:
             t.start()
@@ -11838,13 +11854,17 @@ class Caller:
         for line in self.p.stderr:
             self.errors = self.errors[-20:] + [line]
 
-    def run(self, req, until):
-        began = False
+    def ask(self, req):
         try:
             self.p.stdin.write(json.dumps(req) + "\n")
             self.p.stdin.flush()
         except (OSError, ValueError):
             pass  # it has ended: what it said before comes now
+
+    def run(self, req, until):
+        # Written beside the waiting: a helper that hangs reads nothing, and a long letter doesn't fit into the pipe.
+        began, self.writer = False, threading.Thread(target=self.ask, args=(req,), daemon=True)
+        self.writer.start()
         while True:
             line = self.said.get(timeout=max(0, until - time.monotonic()))
             if line is None:
@@ -11860,6 +11880,8 @@ class Caller:
         try:
             if kill:
                 self.p.kill()
+            if self.writer:
+                self.writer.join(5)  # it holds the pipe; without a reader it ends
             self.p.stdin.close()
         except OSError:
             pass

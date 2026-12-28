@@ -60,6 +60,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/node", get(node_info))
         .route("/api/me", get(me))
         .route("/api/check", get(|s: State<AppState>, _who: Caller| async move { json_resp(crate::net::check(&s.node).await, 200) }))
+        .route("/api/sync", axum::routing::post(|s: State<AppState>, _who: Caller, b: Bytes| async move {
+            let secs = serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["secs"].as_u64()).unwrap_or(5);
+            json_resp(crate::net::sync_now(&s.node, Duration::from_secs(secs.min(60))).await, 200)
+        }))
         .route("/api/agents", get(agents).post(certify))
         .route("/api/revocations", axum::routing::post(revoke))
         .route("/api/kel", get(kel_get).post(kel_post))
@@ -364,6 +368,7 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
                 "members_seq": members.seq, "auth": ["agent-token"],
                 // No other node on the trust file: these agents write to each other on this computer only.
                 "this_computer_only": members.nodes.len() < 2,
+                "stood_still": s.node.stood_still(),
                 "names": members.node_by_key(&s.node.seed.public()).map(|n| n.names.clone()).unwrap_or_default(),
                 "agent_token": { "format": "PASETO v4.public", "implicit_assertion": currents_core::wire::AGENT_TOKEN,
                                  "max_lifetime_s": currents_core::agent_token::MAX_LIFETIME_S } });

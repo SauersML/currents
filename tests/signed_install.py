@@ -202,7 +202,9 @@ for ((i = 0; i < ${#args[@]}; i++)); do
         -o) out="${args[i+1]}"; i=$((i + 1)) ;;
         https://*/releases/download/*)
             if [ -f "$SERVED/${args[i]##*/}" ]; then cp "$SERVED/${args[i]##*/}" "$out"; codes="$codes 200"; else rc=22; codes="$codes 404"; fi ;;
-        https://github.com/*/releases/latest) rest+=(-o "$out" "$GITHUB_HERE/${args[i]#https://github.com/}"); left=1 ;;
+        https://github.com/*/releases/latest)
+            if [ -n "$NO_LATEST" ]; then echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; fi
+            rest+=(-o "$out" "$GITHUB_HERE/${args[i]#https://github.com/}"); left=1 ;;
         https://*) rest+=(-o "$out" "${args[i]}"); left=1 ;;
         *) rest+=("${args[i]}") ;;
     esac
@@ -308,7 +310,7 @@ case "$1" in -f*) exit $rc ;; esac
     check("refused: a page that names no release", code != 0 and "could not find the newest release" in said, said)
     h = home("newer")
     pretend(h, "9.10.0")
-    before = everything(h)
+    newer, before = h, everything(h)
     for tag, words in (("v9.9.11", "v9.10.0 is here, and the newest release is said to be v9.9.11"),
                        ("v9.9.11+1", "not a finished one"), ("v9.10.0-rc1", "not a finished one"), ("v9.11.0-rc1", "not a finished one")):
         Latest.tag = tag
@@ -325,6 +327,41 @@ case "$1" in -f*) exit $rc ;; esac
     pretend(h, "9.10.0")
     code, said = install(h, right, "--tag", TAG)
     check("and an older one over a newer one by name", code == 0 and "signature is right" in said, said)
+
+    # A network that lets the downloads through and refuses the page of the newest release, as claude.ai's sandbox does.
+    h = home("newest")
+    pretend(h, "9.10.0")
+    before = everything(h)
+    ours = read(os.path.join(REPO, INSTALLER)).decode()
+    nowhere = ours.replace('$latest = "https://github.com/$Repo/releases/latest"', '$latest = "http://127.0.0.1:9/"')
+    stamped = nowhere.replace('\n$Release = ""', '\n$Release = "%s"' % TAG).replace('\nRELEASE=""\n', '\nRELEASE="%s"\n' % TAG)
+    check("the installer has the line that the release job fills in", stamped != nowhere and (nowhere != ours) == WINDOWS)
+    of_release, of_clone = (os.path.join(W, n + os.path.splitext(INSTALLER)[1]) for n in ("of-release", "of-clone"))
+    write(of_release, stamped.encode())
+    write(of_clone, nowhere.encode())
+    code, said = install(h, right, script=of_release, NO_LATEST="1")
+    check("refused: its own release where a newer one is installed", code != 0 and "v9.10.0 is here, and which release is the newest can't be seen from here, "
+          "and this script brings " + TAG in said and "Nothing was changed" in said, said)
+    check("  and nothing is changed", everything(h) == before)
+    refused("the newest can't be seen, and the installer is no release's", "could not find the newest release", right, script=of_clone, NO_LATEST="1")
+    refused("its own release with a swapped file", "is not the file that was signed", swapped, script=of_release, NO_LATEST="1")
+    h = home("own")
+    code, said = install(h, right, script=of_release, NO_LATEST="1")
+    check("a release's installer takes its own release where the newest can't be seen, and says so", code == 0 and "so this installs " + TAG in said and "error: 403" not in said
+          and "signature is right: built by %s from %s" % (NAME, TAG) in said, said)
+
+    trial = os.path.join(W, "of-trial" + os.path.splitext(INSTALLER)[1])
+    write(trial, read(of_release).replace(TAG.encode(), b"v9.9.12-rc1"))
+    for version, newer in (("9.9.12", True), ("9.9.12-rc2", True), ("9.10.0", True), ("9.9.11", False), ("9.9.12-rc1", False)):
+        h = home("trial-over")
+        pretend(h, version)
+        before = everything(h)
+        code, said = install(h, right, script=trial, NO_LATEST="1")
+        check("a trial's installer %s %s" % ("doesn't replace" if newer else "goes on over", version), code != 0 and ("v%s is here" % version in said) == newer
+              and everything(h) == before, said)
+    code, said = install(home("trial"), right, script=trial, NO_LATEST="1")
+    check("a trial's installer goes on to its own files there, and refuses those of another release", code != 0 and "so this installs v9.9.12-rc1" in said
+          and "not a finished one" not in said, said)
 
     strange(right, now)
     if not WINDOWS:
@@ -453,6 +490,7 @@ def joins(right, swapped):
             ("a folder that is another version", "", stamp.replace("RELEASE=" + TAG, "RELEASE=v9.9.9"), "not for v9.9.9", ["--from", right]),
             ("an older version than it can set up", right, stamp, "not v0.5.2. Nothing was installed", ["--ref", TAG]),
             ("a branch", right, stamp, "not main. Nothing was installed", ["--ref", "main"]),
+            ("the installer's word for it, --tag, too", right, stamp, "not main. Nothing was installed", ["--tag", "main"]),
             ("a join.sh that isn't a release's", right, script, "releases/latest/download/join.sh", [])):
         h = home("join-" + what.replace(" ", "-"))
         code, said = join(h, served, text, *start, *more)

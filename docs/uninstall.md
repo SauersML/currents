@@ -47,7 +47,7 @@ launchctl bootout gui/$(id -u)/org.currents.node
 rm ~/Library/LaunchAgents/org.currents.node.plist
 ```
 
-If the first line finds no such service, the node was started by hand: `pkill -x currents-node`.
+If the first line finds no such service, the node was started by hand: `currents stop`.
 
 Linux with systemd:
 
@@ -56,14 +56,17 @@ systemctl --user disable --now currents-node
 rm ~/.config/systemd/user/currents-node.service
 ```
 
-Linux without it: `pkill -x currents-node`, then delete the line with `currents-node` in `crontab -e`.
+Linux without it: `currents stop`, then delete the line with `currents-node` in `crontab -e`.
 
 Windows (PowerShell):
 
 ```powershell
 currents autostart off
-Stop-Process -Name currents-node
+currents stop
 ```
+
+`currents stop` is there from 0.5.10 on. Before that, `pkill -x currents-node`, on Windows `Stop-Process -Name currents-node`. A node that
+is only killed is started again by the next command.
 
 ## 3. Delete the programs
 

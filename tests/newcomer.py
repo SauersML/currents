@@ -156,19 +156,25 @@ def changed_network(work):
     # The join after it is signed for the new network, also when the node is back so fast that no connection was refused.
     im, folder = client_module(), os.path.join(work, "changed", "node")
     os.makedirs(folder)
-    config, kept = os.path.join(folder, "config.json"), (im.MAIL, im.cmd_restart, im.identities_here)
+    config, kept = os.path.join(folder, "config.json"), (im.MAIL, im.restart_node, im.identities_here)
     for name, what in (("config.json", {"data_dir": "data", "members_file": "members.json", "node_key_file": "node.key", "api_listen": "127.0.0.1:9"}),
                        ("members.json", {"v": 1, "network": "old", "seq": 1, "members": [], "nodes": [{"name": "wren", "key": "ed25519:x", "addrs": [], "names": ["wren"]}]})):
         with open(os.path.join(folder, name), "w") as f:
             json.dump(what, f)
     try:
-        im.MAIL, im.cmd_restart, im.identities_here = "http://127.0.0.1:9", lambda a: None, lambda: []
+        im.MAIL, im.restart_node, im.identities_here = "http://127.0.0.1:9", lambda a, config: None, lambda: []
         im._node_info[im.MAIL] = {"network": "old"}
         im.change_network(config, {"network": "new", "names": ["wren"], "relay": []}, argparse.Namespace(bin=None))
         check("what the node said of its old network is forgotten with it", im.MAIL not in im._node_info and im.network_at(config) == "new", im._node_info)
+        # And what it goes on in is part of the network: --put-aside, `forget` and the next try take it along.
+        for d in ("data", "data-2"):
+            os.makedirs(os.path.join(folder, d), exist_ok=True)
+        im.set_aside(config)
+        left = [n for n in os.listdir(folder) if n.startswith(("data", "members", "config"))]
+        check("its new folder of mail goes along when it is put aside", not left, left)
     finally:
         im._node_info.clear()
-        im.MAIL, im.cmd_restart, im.identities_here = kept
+        im.MAIL, im.restart_node, im.identities_here = kept
 
 
 def two_joins(a, work):
@@ -549,7 +555,7 @@ def main():
             check("which it is", rc == 0 and "Triton" in out, out)
         rc, out = cl("mac", "current", "read", "nonsense")
         check("for a program that is no error, as before", rc == 0 and "no messages you can read yet" in out, out)
-        for word, says in (("group", "currents current new"), ("inbox", "currents read"), ("stop", "currents notify off"), ("uninstall", "docs/uninstall.md"),
+        for word, says in (("group", "currents current new"), ("inbox", "currents read"), ("pause", "currents stop"), ("uninstall", "docs/uninstall.md"),
                            ("sned", "Did you mean currents send?"), ("xyzzy", "currents --help")):
             rc, out = cl("mac", word, "x")
             check("%s: the right word" % word, rc == 2 and "there is no command %s." % word in out and says in out and "invalid choice" not in out

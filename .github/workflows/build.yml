@@ -331,8 +331,13 @@ jobs:
         run: |
           mkdir dist
           cp install.sh install.ps1 join.sh dist/
-          # join.sh takes only the install.sh it comes with, and carries it.
-          python3 .github/stamp_join.py "${GITHUB_REF_NAME//\//-}" dist   # a trial by hand may be from a branch
+          # Each installer knows the release it came with; join.sh takes only the install.sh it comes with, and carries it.
+          tag="${GITHUB_REF_NAME//\//-}"   # a trial by hand may be from a branch
+          sed -i "s|^RELEASE=\"\"$|RELEASE=\"$tag\"|" dist/install.sh
+          sed -i "s|^\$Release = \"\"|\$Release = \"$tag\"|" dist/install.ps1
+          grep -qFx "RELEASE=\"$tag\"" dist/install.sh
+          tr -d '\r' < dist/install.ps1 | grep -qFx "\$Release = \"$tag\""
+          python3 .github/stamp_join.py "$tag" dist
           grep -E '^RELEASE="[^"]+" INSTALL_SHA256="[0-9a-f]{64}"$' dist/join.sh
           bash -n dist/join.sh
           cp artifacts/currents-node-x86_64-unknown-linux-gnu/currents-node dist/currents-node-x86_64-linux

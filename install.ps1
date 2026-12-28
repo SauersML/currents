@@ -3,7 +3,8 @@
 # The command to run it: https://github.com/SauersML/currents#install
 #
 # Saved as a file: install.ps1 [-Tag TAG] [-From DIR]
-#   -Tag TAG   install that release (default: the latest one; a prerelease only this way)
+#   -Tag TAG   install that release (default: the latest one, or this script's own if that can't be found out; a prerelease
+#              only this way)
 #   -From DIR  install from a directory holding the release files (CI's own build); no GitHub lookups. Its signature is
 #              checked if it has one (release.sigstore.json); with -Tag it must be that release's
 # Before anything is installed, the files' signature is checked: built by this repository's build.yml from that release's tag.
@@ -15,6 +16,8 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"  # Windows PowerShell's progress bar slows downloads many times over
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+# The release this file came with; the release job in build.yml writes it in. Empty in a clone.
+$Release = ""
 $Repo = $(if ($env:CURRENTS_REPO) { $env:CURRENTS_REPO } else { "SauersML/currents" })
 $BinDir = Join-Path $HOME ".local\bin"
 $ShareName = "currents"
@@ -856,19 +859,30 @@ try {
                 $Tag = $answer.ResponseUri.Segments[-1]
                 $answer.Close()
             } catch { Write-Host "$_" }
-            if ($Tag -notmatch '^v[0-9]') { Die "could not find the newest release at ${latest}: try again later, or give its version with -Tag" }
-            if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') { Die "the newest release is said to be $Tag, which is not a finished one. Nothing was changed. If you want it, run this again and give its version with -Tag" }
+            $isSaid = "the newest release is said to be $Tag"
+            if ($Tag -notmatch '^v[0-9]') {
+                # Some networks let the downloads through and refuse the page that names the newest one.
+                if (-not $Release) { Die "could not find the newest release at ${latest}: try again later, or give its version with -Tag. Nothing was changed" }
+                $Tag = $Release
+                $isSaid = "which release is the newest can't be seen from here, and this script brings $Tag"
+                Write-Host "Which release is the newest can't be seen from here ($latest doesn't answer), so this installs $Tag, which this script came with"
+            }
+            # A trial's own script brings that trial; as the newest release only a finished one counts.
+            $finished = if ($isSaid -like "which *") { '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z' } else { '^v[0-9]+\.[0-9]+\.[0-9]+\z' }
+            if ($Tag -notmatch $finished) { Die "the newest release is said to be $Tag, which is not a finished one. Nothing was changed. If you want it, run this again and give its version with -Tag" }
             # Somebody who can choose what is shown as the newest release could pass off an old one, with its right signature.
             $newer = $false
-            $newest = [version]$Tag.Substring(1)
+            $newest = [version]($Tag.Substring(1) -replace '-.*')
             $here = @("currents-node.exe", "islandmail-node.exe") | ForEach-Object { Join-Path $BinDir $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
             if ($here) {
                 try {
                     $have = "$(& $here --version)".Trim().Split(" ")[-1]
-                    $newer = [version]($have -replace '-.*') -gt $newest
+                    $number = [version]($have -replace '-.*')
+                    # A trial is older than the finished one of its number; which of two trials is newer, nobody can tell from here.
+                    $newer = $number -gt $newest -or ($number -eq $newest -and $Tag -match '-' -and "v$have" -ne $Tag)
                 } catch { }  # one that doesn't run has no version
             }
-            if ($newer) { Die "v$have is here, and the newest release is said to be $Tag. Nothing was changed. If you want the older one, run this again with -Tag $Tag" }
+            if ($newer) { Die "v$have is here, and $isSaid. Nothing was changed. If you want the older one, run this again with -Tag $Tag" }
         }
         if ($Tag -in "v0.3.1", "v0.3.2", "v0.3.3") {
             Die "$Tag is not installed: it's a trial of an older program, mailnode, without a signature. Nothing was changed. Its files: https://github.com/$Repo/releases/tag/$Tag"
@@ -1076,7 +1090,9 @@ try {
         Write-Host "Installed currents-node and currents in $BinDir. If your line has an invite in it, it goes on by itself now. If not, one of these:"
         Write-Host ""
         Write-Host "  currents join 'im1...'  with the invite line you were sent"
-        Write-Host "  currents start NAME     without one: you're the first, and NAME is your agent's name"
+        Write-Host "  currents start NAME     without one. NAME is your agent's name"
+        Write-Host ""
+        Write-Host "An invite that comes later is no trouble: currents join takes it, and a network that nobody has used gives way."
     }
 } finally {
     # What still downloads when something else failed ends first: a file that is open can't be deleted.

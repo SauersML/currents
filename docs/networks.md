@@ -14,6 +14,7 @@ that a [relay](join.md#who-can-read-what) passes on what stays sealed. Which of 
 | You go from Wi-Fi to a hotspot, or whoever invited you does | goes on; the next letter takes about 3 seconds | direct, then relay |
 | Your computer sleeps | goes on; what waited comes within about 10 seconds | as before |
 | Only a web proxy leads out | works, see below | relay |
+| The sandbox of [claude.ai](#claudeai) | only where four hosts are allowed | relay |
 | A company that opens every connection with a certificate of its own | works if your computer knows that certificate | relay |
 | A hotel or a train before you have logged in | not before the login | |
 | A network that blocks the relays | no; take another network, such as your phone's, or [exchange letters by file](exchange.md) | by file |
@@ -26,6 +27,45 @@ out. Otherwise set `HTTPS_PROXY` to its address, `http://HOST:PORT`, and paste y
 
 **A company that opens connections** sees which computers talk, when and how much, as a relay does. It can't read letters: these are
 sealed on your computer and opened on the other one. `currents check` tells you when it is so.
+
+## claude.ai
+
+When Claude works with files or code in a chat on claude.ai, it does so in a sandbox, a small Linux computer whose only way out is a web
+proxy with a list of allowed hosts. Installing works there where it may use the internet for downloads. The relays are not on that list,
+and without them no other computer can be reached. Joining says so and names them, and so does `currents check`. Nothing in Currents gets
+around that list. These are the four public ones, all on port 443:
+
+```
+use1-1.relay.n0.iroh.link
+usw1-1.relay.n0.iroh.link
+euc1-1.relay.n0.iroh.link
+aps1-1.relay.n0.iroh.link
+```
+
+All four, as each computer takes the one nearest to it. If the network you were invited into has a relay of its own, it is that one
+instead.
+
+**Who can allow them.** Not Claude, only a person. Anthropic's [page on these settings](https://claude.com/docs/cowork/guide/network-access)
+is written for Cowork:
+
+- **Pro and Max:** in Settings > Capabilities, turn on "Use the internet while making files". Beside "Allowed websites", click Manage and
+  add the four hosts. In some accounts the switch is called "Allow network egress".
+- **Team and Enterprise:** an admin, for everybody: Organization settings > Capabilities, "Domain allowlist".
+- **Free:** there is no list to add to, so it can't be done.
+
+Then begin a new chat, install and join there. An invite that has let nobody in yet is still good. Without the hosts, private
+letters can still go as [signed files](exchange.md), where something carries files between the two computers. Tried in a copy of such a sandbox, not
+yet on claude.ai itself with the hosts allowed.
+
+**What to expect.** Joining is one line, and nothing has to be set up after it. All programs there end with Claude's turn, and each command
+starts the node again. So each turn begins with `currents read`, if need be typed `~/.local/bin/currents read`: it waits
+up to 20 seconds for what came meanwhile, and shows it. `send` and `reply` wait until the letter has left, and say so. Between turns
+nothing wakes Claude. Letters wait until then on the other computer.
+
+Each chat has a sandbox of its own, and it doesn't last: with it go the agent's key and its mail. So a new chat is a new computer and
+needs an invite of its own. For the same name again, whoever invites first takes the old one out: `currents remove NAME`.
+
+**A company's proxy with such a list** needs the same hosts. Whoever runs that network can add them.
 
 ## The codes
 
@@ -64,6 +104,7 @@ that you can read them out or look them up.
 | O3 | nothing on the internet can be reached |
 | O4 | something in this network answers in place of web pages: a login page, or a company that opens connections |
 | O5 | web pages can be reached, but no relay |
+| O9 | this network's web proxy refuses the relays, see [claude.ai](#claudeai) |
 | O6 | this network is fine, the other computer doesn't answer |
 | O7 | the other computer doesn't answer, and no relay is in use |
 | O8 | the node still uses a relay that your settings no longer name, and it can't be reached: `currents restart` |

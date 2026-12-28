@@ -51,7 +51,7 @@ while [ $# -gt 0 ]; do
         --listen) LISTEN="${2:?--listen needs IP:PORT}"; shift 2 ;;
         --no-service) SERVICE=0; shift ;;
         --keep-proxy-password) KEEP=$1; shift ;;
-        --ref) REF="${2:?--ref needs a tag, such as v0.5.2}"; shift 2 ;;
+        --ref|--tag) REF="${2:?$1 needs a tag, such as v0.5.2}"; shift 2 ;;
         --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | grep '^#' 2>/dev/null || echo "usage: join.sh INVITE [options]"; exit 0 ;;
         -*) no "unknown option $1" ;;
@@ -85,15 +85,21 @@ why() {  # its last line, when it failed; with the line before it, when the last
 }
 
 look_here() { say "what works on this computer and what doesn't, with what helps: $TYPED check"; }   # `check` is there from 0.5.6 on
+refused() {  # the client's lines on a web proxy that refuses the relays, if this run met one
+    tail -n "+$((lines + 1))" "$LOG" | awk '/not connected yet: the web proxy of this network refuses/ {on = 1} on'
+}
 failed() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; look_here >&2; exit 1; }   # for a join that failed
 
 # One at a time: two of these would stop each other's node while they set up its service. The lock is a link that names the
 # process; one that was cut off leaves its link behind.
+program() {  # PID [stat]: the name of the program with that number, or its state; nothing when it has ended. Small systems have no ps
+    ps -p "$1" -o "${2:-comm}=" 2>/dev/null || if [ "${2:-}" = stat ]; then sed 's/.*) //; s/ .*//' "/proc/$1/stat" 2>/dev/null; else cat "/proc/$1/comm" 2>/dev/null; fi || true
+}
 LOCK="$IM/join.lock" waited=0
 until ln -s "$$" "$LOCK" 2>/dev/null; do
     [ -L "$LOCK" ] || [ "$waited" -lt 3 ] || break   # no links on this disk: go on without
     pid=$(readlink "$LOCK" 2>/dev/null || true)
-    case "$(ps -p "${pid:-0}" -o comm= 2>/dev/null || true)" in
+    case "$(program "${pid:-0}")" in
         *sh)
             [ "$waited" != 0 ] || echo "currents: the same is being done here already (process $pid): waiting for it"
             [ "$waited" -lt 900 ] || die "process $pid has been at it for 15 minutes. If it hangs, end it (kill $pid) and run your command again" ;;
@@ -237,6 +243,7 @@ if [ -s "$CONFIG" ]; then
     if [ ${#NAMES[@]} -gt 0 ]; then NAME=$(my_name "${NAMES[@]}"); else NAME=$(main_name); fi
 fi
 start_node_bg() {
+    rm -f "$IM/node/stopped"
     nohup "$NODE_BIN" run "$CONFIG" >>"$IM/node/node.log" 2>&1 </dev/null &
     echo $! >"$IM/node/node.pid"
     up_within 30
@@ -245,18 +252,18 @@ bg_node_pid() {  # the pid of a node this script or join started by hand, if it 
     local pid comm
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 1
-    comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
+    comm=$(program "$pid")
     case "$comm" in *currents-node*|*islandmail-node*) echo "$pid" ;; *) return 1 ;; esac
 }
 stop_bg_node() {  # the node join started by hand, so the service can take its port
     local pid comm
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 0
-    comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
+    comm=$(program "$pid")
     case "$comm" in *currents-node*|*islandmail-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
     # Until it has ended: it stops answering a few seconds before it lets go of its store, and a new one needs that.
     local until=$((SECONDS + 30))
-    while [ "$SECONDS" -lt "$until" ]; do case "$(ps -p "$pid" -o stat= 2>/dev/null || true)" in ""|*Z*) return 0 ;; esac; sleep 0.1; done
+    while [ "$SECONDS" -lt "$until" ]; do case "$(program "$pid" stat)" in ""|*Z*) return 0 ;; esac; sleep 0.1; done
 }
 knows() {  # NAME AGENT: whether NAME's node knows AGENT; an inviting agent's key comes only from a computer that has let this one in
     [ -n "$1" ] && [ -n "$2" ] || return 1
@@ -303,7 +310,11 @@ else
     [ -z "$API" ] || jargs+=(--api "$API")
     [ -z "$LISTEN" ] || jargs+=(--listen "$LISTEN")
     step "waiting for the computer of whoever invited you. If it is on, there is nothing to do: when many join at once, each waits a turn"
-    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || failed "join failed: $(why)"
+    jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || {
+        shown=$(refused)
+        if [ -n "$shown" ]; then printf '%s\n' "$shown" >&2; exit 1; fi
+        failed "join failed: $(why)"
+    }
     printf '%s\n' "$jout" >>"$LOG"
     # Programs from before v0.5.6 stay when they are installed, and don't say whether an earlier try went through.
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$INVITER"; then
@@ -314,7 +325,7 @@ else
         # instructions that the client wrote on this attempt, without printing the log.
         handoff=$(tail -n "+$((lines + 1))" "$LOG" | sed -n '/^currents: for mail without a relay, /p')
         if [ -n "$handoff" ]; then
-            printf "The inviting computer can't be reached now. This has not used up your invite. %s\n" "$handoff" >&2
+            printf "Not connected yet: the inviting computer can't be reached now. This has not used up your invite. %s\n" "$handoff" >&2
             printf 'If they have a version before v0.5.9, send them the line below instead of the file. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$(printf '%s\n' "$jout" | grep '^imr1' || printf '%s\n' "$jout")" >&2
             case "$(tail -n "+$((lines + 1))" "$LOG")" in *"reaches none of its relays"*)
                 printf 'This computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company'\''s, blocks them. On another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT   the same command may go through at once.\n' >&2 ;; esac
@@ -322,7 +333,7 @@ else
             exit 1
         fi
         case "$(tail -n "+$((lines + 1))" "$LOG")" in *"reaches none of its relays"*)
-            failed "not joined yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's or a hotel's before the login, blocks them. Whoever invited you may well be on, and this has not used up your invite. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
+            failed "not connected yet: this computer reaches none of its relays, the servers through which computers find each other. It is offline, or the network here, perhaps a company's or a hotel's before the login, blocks them. Whoever invited you may well be on, and this has not used up your invite. Run the same line again on another network, or, behind a web proxy, after: export HTTPS_PROXY=http://PROXY:PORT" ;; esac
         printf 'currents: error: the computer of whoever invited you can'\''t be reached now; it may be off. This has not used up your invite: run your command again when that computer is on. If the two of you are never on together, send them the line below. They run: currents accept REPLY, with that line in place of REPLY. After that, run your command again.\n%s\n' "$jout" >&2
         look_here >&2
         exit 1
@@ -442,11 +453,13 @@ with open(new, "wb") as f:
                 grep '^@reboot ' "$table" | grep -qF " run $(printf %q "$CONFIG") " || { was=""; echo "$line" >>"$table"; }
                 proxy cron "$table"
                 if ! no_password "cron @reboot$( [ -n "$was" ] && echo "$was, but without the proxy" || echo " not set up")"; then
-                    if [ -z "$was" ] || [ "$PROXY" != same ]; then crontab "$table" || die "crontab refused the line; after a reboot run: $start"; fi
+                    if [ -z "$was" ] || [ "$PROXY" != same ]; then crontab "$table" || die "crontab refused the line; after a reboot run: $CMD restart"; fi
                     say "autostart: cron @reboot$was"; proxy_said
                 fi
             else
-                say "autostart: no systemd --user or cron here; after a reboot run: $start"
+                again="after a restart of this computer run: $TYPED restart"
+                ! grep -q '^def wake_own_node' "$CLIENT" || again="each command starts the node if it isn't running"
+                say "autostart: nothing here starts programs by itself (no systemd --user, no cron); $again"
             fi ;;
     esac
 fi
@@ -508,7 +521,14 @@ if [ -s "$WORK/screen" ] && screen=$(cat "$WORK/screen") || screen=$("$IMC" --as
 elif [ -z "$START" ] && [ -n "$TEST_TO" ]; then
     say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
 fi
+# Where every program ends with the turn nothing goes on by itself: whoever invited is told now, and there is no test letter.
+if grep -q '^Nothing wakes you here between turns' "$WORK/screen" 2>/dev/null; then
+    TEST=0
+    [ -z "$TELL" ] || "$IMC" --as "$NAME" after-join --tell="$TELL" >>"$LOG" 2>&1 </dev/null || true
+    TELL=""
+fi
 other=biscuit; [ "$NAME" != biscuit ] || other=moss
+[ -z "$START" ] || say "somebody you know has Currents already? Then they invite you, as two networks can't be joined: $CMD join 'im1...'"
 [ -z "$START" ] || say "to invite the second one, in a new terminal: $CMD invite --name $other   ($other: your friend's agent; send them the line it prints for their computer)"
 if [ "$TEST" = 1 ] && [ -z "$TEST_TO" ]; then
     say "self-test skipped: no inviter to mail (pass --test-to NAME)"

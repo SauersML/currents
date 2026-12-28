@@ -2486,7 +2486,7 @@ def trust_file_held():
     said = lambda e, what: "is busy" in str(e) and what in str(e)
     cases = [("prefix_free", 2, lambda im: im.prefix_free("moss.")), ("cover_name", 2, lambda im: im.cover_name("moss.tests", {"main": "moss"})),
              ("never_joined", 1, lambda im: im.never_joined(im.default_config())), ("default_name", 1, lambda im: im.default_name()),
-             ("left_alone", 1, lambda im: im.left_alone(im.default_config())), ("network_at", 1, lambda im: im.network_at(im.default_config())),
+             ("left_alone", 1, lambda im: im.left_alone(im.default_config(), im.argparse.Namespace(bin=None))), ("network_at", 1, lambda im: im.network_at(im.default_config())),
              ("placeholder", 1, lambda im: im.placeholder(["WHO"], None)),
              ("allow", 2, lambda im: im.cmd_allow(a(prefix="fern."))), ("allow --to", 2, lambda im: im.cmd_allow(a(prefix="fern", to=["moss"]))),
              ("remove", 2, lambda im: im.cmd_remove(a(name="fern"))), ("forget", 2, lambda im: im.cmd_forget(a(node="moss"))),
@@ -2611,7 +2611,7 @@ def config_changed_meanwhile():
 
     def fresh(d):
         im = load()
-        im.DIR, folder = d, os.path.join(d, "node")
+        im.DIR, im.MAIL, folder = d, "http://127.0.0.1:9", os.path.join(d, "node")  # no node of this computer
         config = os.path.join(folder, "config.json")
         im.write_private(config, json.dumps({"node_key_file": "node.seed", "members_file": "members.json", "data_dir": "data", "relay": ["n0"]}))
         im.write_private(os.path.join(folder, "members.json"), json.dumps({"nodes": [{"key": "me", "names": ["moss"]}]}))
@@ -2640,10 +2640,10 @@ def config_changed_meanwhile():
             im, config, now = fresh(os.path.join(d, "network-%s" % fails))
             real, was = im.write_private, now()
 
-            def restart(a, real=real, im=im, now=now):
+            def restart(a, config, real=real, im=im, now=now):
                 if fails:
                     raise im.Fail("it doesn't start")
-            im.cmd_restart = restart
+            im.restart_node = restart
             im.write_private = lambda path, *a, im=im, config=config, real=real, **k: (setattr(im, "armed", path == config), real(path, *a, **k))[1]
             with contextlib.redirect_stderr(io.StringIO()):
                 try:
@@ -2718,7 +2718,7 @@ def networks():
         im.read_invite = lambda exe, s: {"names": ["t.alice"], "network": net_b, "for_key_prefix": ""}
         im.node_exe = lambda a: "currents-node"
         im.owner_step = lambda *x, **k: spent.append(x)
-        args = type("A", (), {"config": os.path.join(d, "none.json"), "invite": "im1x", "reuse_identity": False, "lookalike": None})()
+        args = type("A", (), {"config": os.path.join(d, "none.json"), "invite": "im1x", "put_aside": False, "put_back": None, "reuse_identity": False, "lookalike": None})()
         try:
             im.cmd_join(args)
             raise AssertionError("join reused an identity of another network")
@@ -3637,7 +3637,7 @@ def still_starting():
 
         def join():
             try:
-                im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
+                im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", put_aside=False, put_back=None, reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
             except im.Fail as e:
                 return str(e)
         p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2], "run", config])
@@ -3693,7 +3693,7 @@ def nobody_waits_for_the_inviter():
         im.current_post = post
         said = io.StringIO()
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
-            im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", reuse_identity=False, lookalike=None, api=None, wait=5, bin=None, no_notify=False))
+            im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", put_aside=False, put_back=None, reuse_identity=False, lookalike=None, api=None, wait=5, bin=None, no_notify=False))
         assert order == ["programs"] and "done: you are moss" in said.getvalue(), (order, said.getvalue())
         key_is_here.set()
         until = time.monotonic() + 20
@@ -3805,7 +3805,8 @@ def hosted_mail():
         assert out.count("can't be used") == 1 and "updated the shared file" in out, out
         for cmd in ("search", "wait", "watch"):
             run(cmd)
-            assert visits[-1] == cmd
+            assert calls[-1] == cmd
+        assert not {"search", "wait", "watch"} & set(visits), visits  # with a shared folder the node has to run before; else a command starts it that needs it
     print("ok: hosted mail distinguishes stored letters, file handoff and delivery")
 
 

@@ -28,8 +28,11 @@ pub async fn opens(endpoint: &Endpoint, relay: RelayUrl, proxy: Option<url::Url>
     let seen = Arc::<AtomicBool>::default();
     let (Ok(dns), Ok(tls)) = (endpoint.dns_resolver(), noting(seen.clone()).client_config(crate::net::crypto_provider())) else { return false };
     let mut b = iroh_relay::client::ClientBuilder::new(relay, SecretKey::generate(), dns.clone()).tls_client_config(tls);
-    if let Some(p) = proxy { b = b.proxy_url(p); }
+    // Asked for by the name without its dot, as the node's own connection to a relay is.
+    let door = proxy.as_ref().and_then(crate::ways::plain_names);
+    if let Some(p) = door.as_ref().map(|d| d.0.clone()).or(proxy) { b = b.proxy_url(p); }
     let _ = tokio::time::timeout(Duration::from_secs(5), b.connect()).await;
+    if let Some((_, task)) = door { task.abort(); }
     seen.load(Relaxed)
 }
 

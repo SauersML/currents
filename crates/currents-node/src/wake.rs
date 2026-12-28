@@ -281,6 +281,19 @@ impl Node {
         Ok(out)
     }
 
+    /// (`choices` as JSON, the local id of the newest post that the caller may see in each current set to all; 0: none).
+    pub fn chosen_json(&self, who: &Caller) -> Result<(Value, Value), ApiError> {
+        let (mut currents, mut newest) = (json!({}), json!({}));
+        for (current, choice) in self.choices(&who.name)? {
+            currents[&current] = json!(choice.word());
+            if choice == Choice::All {
+                let q = crate::store::Query { thread: Some(current.clone()), latest: Some(1), ..Default::default() };
+                newest[&current] = json!(self.store.query_upto(&q, who, 0)?.0.last().map_or(0, |r| r.id));
+            }
+        }
+        Ok((currents, newest))
+    }
+
     /// The same for one current.
     pub fn choice(&self, name: &str, current: &str) -> Result<Choice> {
         let set: Option<(String, String)> = self.store.read().prepare_cached("SELECT choice, at FROM wake_choice WHERE agent = ? AND thread = ?")?
@@ -315,6 +328,22 @@ impl Node {
         };
         let mut n = 0;
         for id in ids { n += self.about_never(name, id)? as i64; }
+        Ok(n)
+    }
+
+    /// How many of the node's notices about who reads along in its currents `name` has not read, without those of `notices_held`.
+    pub(crate) fn readers_held(&self, name: &str) -> Result<i64> {
+        let ids: Vec<(i64, bool)> = {
+            let db = self.store.read();
+            let mut st = db.prepare_cached("SELECT a.id, max(NOT EXISTS (SELECT 1 FROM wake_choice c WHERE c.agent = ?1 AND c.thread = a.thread AND c.choice = 'never'))
+                FROM notice_about a JOIN messages m ON m.id = a.id WHERE a.told = 0 AND m.thread = 'readers' AND m.sender_sub = ?2
+                AND m.readers = ',' || ?1 || ',' AND m.meta IS NOT NULL GROUP BY a.id")?;
+            let rows = st.query_map(params![norm(name), currents_core::wire::NOTICE_SUB], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        let mut n = 0;
+        // One set to never may count no more, once the agent has left and come back.
+        for (id, other) in ids { n += (other || !self.about_never(name, id)?) as i64; }
         Ok(n)
     }
 

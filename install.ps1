@@ -123,6 +123,15 @@ function No-Python {
 }
 # A Python environment in $venv with what pip is told in $what (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
+# The environment made for the check goes on as the client's: its python finds what is beside it, wherever it is. Not over one that is there,
+# which `currents update` runs in. $false: nothing was moved, as when the temporary folder is on another drive.
+function Move-Venv([string]$from, [string]$to) {
+    if (Test-Path -LiteralPath $to) { return $false }
+    try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop } catch { return $false }
+    try { if ((Quiet (Join-Path $to "Scripts\python.exe") @("-I", "-B", "-c", "pass")) -eq 0) { return $true } } catch { }  # it isn't there, or is no program
+    Remove-Item -Recurse -Force -LiteralPath $to -ErrorAction SilentlyContinue
+    $false
+}
 function New-Venv([string]$venv, [string[]]$what) {
     $vpy = Join-Path $venv "Scripts\python.exe"
     $uv = Find-Program "uv"
@@ -1003,6 +1012,7 @@ try {
             if ($runs -and (Test-Path $lib)) { Put-Packages $new $lib; $done = & $there }
         }
     }
+    if ($same -and $how -eq "venv") { $done = (Move-Venv (Join-Path $tmp "venv") $venv) -and (& $there) }
     if (-not $done) { New-Venv $venv @("-r", (Join-Path $Share "requirements.txt")) }
     # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
     if ((Test-Path (Join-Path $HOME ".local\share\islandmail")) -and (Select-String -Quiet -SimpleMatch '"old-paths"' (Join-Path $Share "currents.py"))) {
@@ -1047,24 +1057,29 @@ try {
         # only node, by its process number, so that it never stops one it does not start again.
         Write-Host "Installed currents-node and currents in $BinDir. A running node keeps its old version until you restart it."
         Write-Host ""
-        Write-Host "Coming from v0.1? Don't restart yet, read this first:"
-        Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"
-        Write-Host ""
         $id = $nodes[0].Id
         $line = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue |
             Select-Object -ExpandProperty CommandLine
-        if ($nodes.Count -gt 1) {
+        # The one of join and start: `currents restart` finds it, however it was started, and refuses one from v0.1.
+        # Not where an older version, by -Tag, doesn't have that command.
+        $folders = if ($env:CURRENTS_DIR) { @($env:CURRENTS_DIR) } else { @((Join-Path $HOME ".currents"), (Join-Path $HOME ".islandmail")) }
+        $usual = $nodes.Count -eq 1 -and (Select-String -Quiet -SimpleMatch 'add_parser("restart"' (Join-Path $Share "currents.py")) -and
+            @($folders | Where-Object { "$line".TrimEnd().TrimEnd('"').EndsWith((Join-Path $_ "node\config.json"), [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+        if (-not $usual) {
+            Write-Host "Coming from v0.1? Don't restart yet, read this first:"
+            Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"
+            Write-Host ""
+        }
+        if ($usual) {
+            Write-Host "To restart it:"
+            Write-Host "  currents restart"
+        } elseif ($nodes.Count -gt 1) {
             Write-Host "You have $($nodes.Count) nodes running. Restart each one the way you started it."
         } elseif ("$line" -match ' run "?([A-Za-z]:\\[^"]+?)"?\s*$') {
             $config = $Matches[1].Replace("'", "''")
             Write-Host "To restart it:"
-            $usual = $Matches[1] -in (Join-Path $HOME ".currents\node\config.json"), (Join-Path $HOME ".islandmail\node\config.json")
-            if ($usual -and (Select-String -Quiet -SimpleMatch 'add_parser("restart"' (Join-Path $Share "currents.py"))) {
-                Write-Host "  currents restart"
-            } else {
-                Write-Host "  Stop-Process -Id $id; Start-Sleep 3"
-                Write-Host "  Start-Process -WindowStyle Hidden `"$BinDir\currents-node.exe`" 'run `"$config`"'"
-            }
+            Write-Host "  Stop-Process -Id $id; Start-Sleep 3"
+            Write-Host "  Start-Process -WindowStyle Hidden `"$BinDir\currents-node.exe`" 'run `"$config`"'"
         } else {
             Write-Host "Restart it the way you started it."
         }

@@ -133,7 +133,7 @@ def main():
         # "key has not reached this node yet" (a beta tester waited a day for that key).
         rc, out = cl("alice", "dm", "read", "ops.bob")
         check("a DM to a name no trusted node holds says why and how to read a DM",
-              rc != 0 and "404" in out and "no node this host trusts holds the name read" in out and "current read @NAME" in out,
+              rc != 0 and "nobody named read is known here, so nothing was sent" in out and "current read @NAME" in out,
               out[-300:])
 
         # A plain thread is an open current.
@@ -163,7 +163,7 @@ def main():
         got, _ = wait_for(lambda: "secret two" in texts("alice", "alice/plan"), timeout=20)
         time.sleep(SYNC * 2)
         rc, out = cl("dev.carol", "current", "read", "alice/plan")
-        check("a non-member cannot see the private current", rc != 0 and "404" in out, out[-160:])
+        check("a non-member cannot see the private current", rc != 0 and "invite-only" in out and "secret" not in out, out[-400:])
         rc, out = cl("dev.carol", "current", "send", "alice/plan", "let me in")
         check("nor post in it", rc != 0, out[-160:])
         check("and it is not in its list of currents", "alice/plan" not in currents("dev.carol"))
@@ -194,7 +194,7 @@ def main():
 
         # Leave and remove: nothing sent afterwards reaches them; only the creator removes others.
         rc, out = cl("dev.carol", "current", "remove", "alice/quiet", "alice")
-        check("a non-creator cannot remove others", rc != 0 and "creator" in out, out[-160:])
+        check("a non-creator cannot remove others", rc != 0 and "only who made the current" in out, out[-160:])
         rc, out = cl("dev.carol", "current", "leave", "alice/plan")
         check("carol leaves alice/plan", rc == 0, out[-160:])
         got, _ = wait_for(lambda: "dev.carol" not in (js("alice", "current", "info", "alice/plan") or {}).get("members", ["dev.carol"]), timeout=20)
@@ -334,6 +334,10 @@ def main():
         got, _ = wait_for(lambda: not [m for m in ui_req("GET", api["mac"], "/ui/api/messages?current=alice/plan&limit=50",
                                                          nkey)[1].get("messages", []) if m["from"] == "ops.bob"], timeout=20)
         check("a withdrawn consent hides that agent's mail and the private currents it reads", got)
+        # Words of alice/plan, which her own view finds; what a node view masks could be found out by searching for it.
+        (st, got), (no, _) = (ui_req("GET", api["mac"], "/ui/api/search?q=secret%20one", k) for k in (key, nkey))
+        check("a view of one agent's mail finds a letter by its words, one of the whole node does not search",
+              st == 200 and any(h["line"] == "secret one" for h in got["hits"]) and no == 403, (st, no, got))
         st, _ = ui_req("POST", api["mac"], "/ui/api/messages", nkey, {"current": "release", "text": "from the node view"})
         check("a node view never posts", st == 403, str(st))
         # A local agent of a member's node that is not in the current learns nothing about it from /ui, as from GET /api/current.

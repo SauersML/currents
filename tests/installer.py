@@ -107,7 +107,7 @@ def shell(base, work):
     rc, out, there = run("h", "get_if_there still-1 fine\nget still-2")
     check("a connection on which nothing comes any more is made again", rc == 0 and time.monotonic() - began < 45
           and all(whole(there, n) for n in ("still-1", "still-2", "fine")), (time.monotonic() - began, out))
-    # The client's environment is there and right for the check, only older, and there is neither uv nor python3: it goes on with that one.
+    # The client's environment is there and right for the check, only older, and there is neither uv nor python3 to exchange its packages.
     own = os.path.join(work, "own", "venv", "bin")
     os.makedirs(own)
     with open(os.path.join(own, "python"), "w") as f:
@@ -119,7 +119,10 @@ def shell(base, work):
         os.symlink(shutil.which(name), os.path.join(bare, name))
     rc, out, there = run("i", "WHAT_FOR='' os=Linux SHARE='%s'\n%s%s%sget_python" % (
         os.path.dirname(os.path.dirname(own)), part(r"need_python\(\)", r"\}"), part(r"find_python\(\)", r"\}"), part(r"get_python\(\)", r"\}")), PATH=bare)
-    check("without uv and python3 the older environment does for the check", rc == 0 and open(os.path.join(there, "how")).read() == "old\n", (rc, out))
+    check("an older environment without uv and python3: said why, before anything is changed", rc != 0 and "needs Python" in out
+          and not os.path.exists(os.path.join(there, "how")), (rc, out))
+    compiled_once(work, script)
+    one_environment(work, script)
     # The signature has no connection of its own: made while the program comes over a slow line, that one is refused.
     check("the signature comes with the other small files", re.search(r"(?m)^begin files get_if_there .*\brelease\.sigstore\.json\b", script)
           and "get_signature" not in script)
@@ -142,6 +145,83 @@ def shell(base, work):
     rc, out, _ = run("e", fetch + fake + "own_index() { return 1; }\nunpack_packages && echo unpacked || echo none\nsleep 0.5\n"
                      "ps -axww -o args= | grep -c '^curl .*%s-b' || true" % mark)
     check("a package's file that can't be had ends the others", rc == 0 and [line for line in out.splitlines() if line in ("unpacked", "none") or line.isdigit()] == ["none", "0"], out)   # bash may say "Terminated" in between
+
+
+def compiled_once(work, script):
+    """The command `currents` runs the client compiled, and never a compiled form of another one than the one that is there."""
+    share, bins = os.path.join(work, "a home", "share"), os.path.join(work, "a home", "bin")
+    os.makedirs(share)
+    os.mkdir(bins)
+    client, kept = os.path.join(share, "currents.py"), os.path.join(share, "__pycache__")
+    os.makedirs(os.path.join(share, "venv", "bin"))
+    with open(os.path.join(share, "venv", "bin", "python"), "w") as f:
+        f.write("#!/bin/sh\nexec '%s' \"$@\"\n" % sys.executable)
+    os.chmod(f.name, 0o755)
+    part = re.search(r'(?ms)^start=.*?^EOF\nchmod 755 "\$BIN_DIR/currents"\n', script)
+    keep = re.search(r"(?ms)^compile_client\(\) \{.*?^\}\n", script)
+    if not (part and keep):
+        return check("the command `currents` runs a client that is compiled once", False, "install.sh compiles nothing")
+    text_ = "set -euo pipefail\nSHARE='%s' BIN_DIR='%s' venv='%s'\n" % (share, bins, os.path.join(share, "venv")) + keep[0] + part[0] + "compile_client\n"
+
+    def write(what):
+        with open(client, "w") as f:
+            f.write("import sys\nprint(%r, sys.argv[1:], sys.flags.isolated, __file__)\n" % what)
+        os.utime(client, (1700000000, 1700000000))   # each time the same time and size: only what is in it differs
+
+    def install():
+        return subprocess.run(["bash", "-c", "umask 000\n" + text_], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+
+    def says(*args):
+        return subprocess.run([os.path.join(bins, "currents"), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60).stdout
+    write("one")
+    p = install()
+    there = os.listdir(kept) if os.path.isdir(kept) else []
+    check("the client is compiled at the installation, into a folder that is only the user's",
+          p.returncode == 0 and len(there) == 1 and os.stat(kept).st_mode & 0o777 == 0o700, (p.stdout, there))
+    check("and runs with -I and what it is given", says("a b", "$c", "") == "one ['a b', '$c', ''] 1 %s\n" % client, says("a b", "$c", ""))
+    before = os.stat(os.path.join(kept, there[0])).st_mtime_ns
+    says()
+    check("it isn't compiled again", os.stat(os.path.join(kept, there[0])).st_mtime_ns == before)
+    write("two")   # as after an update or going back, by an installer that knows nothing of this
+    check("another client of the same size and time is never run in the old one's form", says().startswith("two "), says())
+    write("six")
+    install()
+    check("nor after an installation", says().startswith("six "), says())
+    os.chmod(kept, 0o500)
+    write("ten")
+    check("a folder that can't be written to stops nothing", says().startswith("ten "), says())
+    os.chmod(kept, 0o700)
+    line = re.search(r'(?m)^start="(.*)"$', script)[1]
+    with open(os.path.join(REPO, "clients", "currents.py"), encoding="utf-8") as f:
+        check("it is started as the hooks start it", line == "".join(re.findall(r'"(.*?)"', re.search(r"(?ms)^START = \((.*?)\)\n", f.read())[1])), line)
+
+
+def one_environment(work, script):
+    """#270: the environment that was made for the check becomes the client's own. If it isn't right, or the release has other packages,
+    one is made as before."""
+    fn = "".join(m[0] for m in re.finditer(r"(?ms)^(own|new)_python\(\) \{.*?^\}\n", script))
+    for name, same, right, earlier, want in (("a new computer", True, True, False, "checked "), ("an update", True, True, True, "checked "),
+                                             ("one that is not right", True, False, True, "earlier made "), ("a release with other packages", False, True, False, "made "),
+                                             ("such a release over an earlier one", False, True, True, "earlier made ")):
+        base = os.path.join(work, "env " + name)
+        os.makedirs(os.path.join(base, "tmp", "venv", "bin"))
+        with open(os.path.join(base, "tmp", "venv", "bin", "python"), "w") as f:
+            f.write("#!/bin/sh\nexit %d\n" % (0 if right else 1))
+        os.chmod(f.name, 0o755)
+        for file, text in (("requirements.txt", "a"), ("requirements-check.txt", "a" if same else "b"), ("venv/mark", "checked ")):
+            with open(os.path.join(base, "tmp", file), "w") as f:
+                f.write(text)
+        venv = os.path.join(base, "venv")
+        if earlier:
+            os.mkdir(venv)
+            with open(os.path.join(venv, "mark"), "w") as f:
+                f.write("earlier ")
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\ntmp='%s' venv='%s' how=venv py=''\nmake_venv() { mkdir -p \"$1\"; printf 'made ' >>\"$1/mark\"; }\n%sown_python"
+                            % (os.path.join(base, "tmp"), venv, fn)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        with open(os.path.join(venv, "mark")) as f:
+            got = f.read()
+        left = [n for n in os.listdir(base) if n.startswith("venv.")]
+        check("one Python environment, %s" % name, p.returncode == 0 and got == want and not left, (p.stdout, got, left))
 
 
 def windows(base, work, exe):
@@ -172,6 +252,26 @@ def windows(base, work, exe):
     began = time.monotonic()
     rc, out = run("s", "$r = Wait-Download (Start-Download '%s/still-%s' '%s') 'it'; Write-Host \"got $r\"" % (base, exe, at("still")))
     check("a download on which nothing comes any more is made again", rc == 0 and "got True" in out and whole(work, "still") and time.monotonic() - began < 45, out)
+
+    # #270: the environment that was made for the check becomes the client's own, but not over one that is there.
+    move = re.search(r"(?ms)^function Quiet.*?^\}\n", script)[0] + re.search(r"(?ms)^function Move-Venv.*?^\}\n", script)[0]
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", at("checked venv")], check=True, timeout=120)
+    ask = "$r = Move-Venv '%s' '%s'; Write-Host \"got $r\""
+    rc, out = run("v", move + ask % (at("checked venv"), at("own venv")))
+    said = subprocess.run([os.path.join(work, "own venv", "Scripts", "python.exe"), "-I", "-c", "import sys; print(sys.prefix)"], stdout=subprocess.PIPE, text=True, timeout=60).stdout.strip() if "got True" in out else ""
+    check("one Python environment: the one for the check goes on as the client's", rc == 0 and os.path.normcase(os.path.realpath(said)) == os.path.normcase(os.path.realpath(at("own venv")))
+          and not os.path.exists(at("checked venv")), (rc, out, said))
+    os.makedirs(at("another"))
+    rc, out = run("w1", move + ask % (at("another"), at("own venv")))
+    check("one that is there stays", rc == 0 and "got False" in out and os.path.exists(at("another")) and os.path.exists(os.path.join(work, "own venv", "Scripts", "python.exe")), out)
+    os.rename(at("own venv"), at("kept venv"))
+    rc, out = run("w2", move + ask % (at("another"), at("own venv")))
+    check("one that doesn't run is not taken", rc == 0 and "got False" in out and not os.path.exists(at("own venv")), out)
+    os.makedirs(os.path.join(work, "third", "Scripts"))
+    with open(os.path.join(work, "third", "Scripts", "python.exe"), "w") as f:
+        f.write("cut off")
+    rc, out = run("w3", move + ask % (at("third"), at("own venv")))
+    check("nor one whose python is no program", rc == 0 and "got False" in out and not os.path.exists(at("own venv")), out)
 
     # The installer waits for the program twice: it comes once.
     for name, times in (("twice", 1), ("late-twice", 2)):

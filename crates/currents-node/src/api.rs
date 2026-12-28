@@ -1,6 +1,6 @@
 //! Loopback HTTP API for Currents and streams.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,6 +72,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/invites/widen", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::widen)))
         .route("/api/invites/revoke", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::revoke)))
         .route("/api/accepts", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::accept)))
+        .route("/api/stop", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::stop)))
         .route("/api/people", get(people).post(people_act))
         .route("/api/messages", get(list).post(post))
         .route("/api/messages/{id}", get(one))
@@ -487,13 +488,19 @@ async fn kel_vouch(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -
     Ok(json_resp(out, 200))
 }
 
-/// GET /api/kel?name=NAME: the key event log this node accepts for NAME (its state and objects); 404 if none.
+/// GET /api/kel?name=NAME: the key event log this node accepts for NAME (its state and objects); 404 if none. `joins`: whether NAME has
+/// joins to look at (GET /api/invites/joined). Its client asks for its log with every command, and for those only then.
 async fn kel_get(State(s): State<AppState>, headers: HeaderMap, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     loopback_host(&headers)?;
     let q = raw.unwrap_or_default();
     let name = url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "name").map(|(_, v)| v.into_owned())
         .ok_or_else(|| ApiError::new(400, "GET /api/kel?name=NAME"))?;
-    match blocking(&s.node, move |n| Ok(n.kel_info(&name)?)).await? {
+    let info = move |n: &Node| -> Result<Option<Value>, ApiError> {
+        let Some(mut v) = n.kel_info(&name)? else { return Ok(None) };
+        v["joins"] = json!(crate::invite::has_joined(n, &name)?);
+        Ok(Some(v))
+    };
+    match blocking(&s.node, info).await? {
         Some(v) => Ok(json_resp(v, 200)),
         None => Err(ApiError::new(404, "no key event log for that name here")),
     }
@@ -560,6 +567,9 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
     // the caller polling again.
     let wait = Duration::from_secs(int_param(&p, "wait")?.unwrap_or(0).clamp(0, MAX_LIST_WAIT_S) as u64);
     let causal = p.get("order").map(|s| s.as_str()) == Some("causal");
+    // rules=1: with them which currents wake the caller, as GET /api/rules says it, and the newest post of each that wakes with
+    // every post. So a hook that a prompt waits for learns from one answer that there is nothing.
+    let rules = p.get("rules").map(String::as_str) == Some("1");
     let deadline = tokio::time::Instant::now() + wait;
     // Subscribed before the first read, so a row stored between that read and the wait still wakes it.
     let mut events = s.node.events.subscribe();
@@ -589,15 +599,21 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
         q.after = Some(upto);
         if !matches!(tokio::time::timeout_at(deadline, new_rows(&mut events)).await, Ok(true)) { break (rows, more, upto) }
     };
-    let (msgs, last) = blocking(&s.node, move |n| {
+    let (msgs, last, chosen) = blocking(&s.node, move |n| {
         if seen {
             n.owe_receipts(&rows, "read", Some(&who));
         }
-        Ok((messages_json(n, &rows, &who), n.store.last_id()?))
+        let chosen = if rules { Some(n.chosen_json(&who)?) } else { None };
+        Ok((messages_json(n, &rows, &who), n.store.last_id()?, chosen))
     }).await?;
     // upto: every row up to this local id was considered. A poller resumes after it (not after its last message), so
     // it does not read again the rows it may not see.
-    Ok(json_resp(json!({ "messages": msgs, "more": more, "upto": upto, "last_seq": last }), 200))
+    let mut out = json!({ "messages": msgs, "more": more, "upto": upto, "last_seq": last });
+    if let Some((currents, newest)) = chosen {
+        out["currents"] = currents;
+        out["newest"] = newest;
+    }
+    Ok(json_resp(out, 200))
 }
 
 /// Waits for new rows in the store; false when there will be none. One read of the store finds all that came until then,
@@ -638,14 +654,31 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     Ok(json_resp(out, if p.repeated { 200 } else { 201 }))
 }
 
+/// Characters of a letter that stand above an answer to it.
+const QUOTED: i64 = 280;
+
 /// Messages as clients see them; a reply carries a short quote of the message it answers, when the viewer can see it.
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
-    let (mut places, mut missing) = (HashMap::new(), HashMap::<String, Vec<(String, i64, String)>>::new());
+    let mut places = HashMap::new();
+    // By current: who of it has no key here, and who doesn't get by itself what the viewer wrote there.
+    let mut missing: HashMap<&str, (Vec<(String, i64, String)>, HashMap<String, HashSet<i64>>)> = HashMap::new();
+    let mut how = crate::node::Came::to(node, who);
     let not_out = node.store.not_out(rows.iter().map(|r| &r.env_id)).unwrap_or_else(|e| { tracing::warn!("letters that have not gone out: {e:#}"); Default::default() });
-    let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
-    rows.iter().map(|r| {
-        let mut m = r.to_message();
+    // What stands beside the letters is asked for once for all of them.
+    let mut out: Vec<Value> = rows.iter().map(|r| r.to_message()).collect();
+    let files: Vec<&str> = out.iter().flat_map(|m| m["files"].as_array()).flatten().filter_map(|f| f["id"].as_str()).collect();
+    let not_here = node.store.not_here(&files).unwrap_or_default();
+    // The sender's own mail: who has it (delivered) and who has seen it (read), per reader. Mail this node stored
+    // before it sent receipts has none (not "not delivered yet"), and of one that stays here (`held`) it says why.
+    let own = |r: &crate::store::Row| r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name);
+    let sent: Vec<&crate::store::Row> = rows.iter()
+        .filter(|r| !who.is_node_view() && own(r) && r.received >= since && !not_out.contains_key(&r.env_id)).collect();
+    let mut receipts = node.receipts_beside(&sent);
+    let mut reactions = node.reactions_beside(&rows.iter().collect::<Vec<_>>(), who);
+    let answered: Vec<&str> = rows.iter().filter_map(|r| r.reply_to.as_deref()).collect();
+    let quotes = node.store.by_envs(&answered, who, QUOTED).unwrap_or_default();
+    for (m, r) in out.iter_mut().zip(rows) {
         // Absent: it may. The client wakes nobody for a message that has it.
         if !node.wakes_by(who, r, &mut places) {
             m["wakes"] = json!(false);
@@ -653,39 +686,34 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         // The node that wrote and signed the envelope, by this host's name for it.
         m["host"] = json!(node.host_name(&r.writer));
         m["node"] = json!(r.writer);
+        m["from_where"] = json!(how.from_where(r)); // this node's word; nothing in a letter gets here
+        if let Some(name) = how.through(r) { m["through"] = json!(name); }
         for f in m["files"].as_array_mut().into_iter().flatten() {
-            if f["id"].as_str().is_some_and(|id| !node.store.holds_blob(id).unwrap_or(true)) {
+            if let Some(on_demand) = f["id"].as_str().and_then(|id| not_here.get(id)) {
                 f["missing"] = json!(true); // not fetched from another node yet
-                if f["id"].as_str().is_some_and(|id| node.store.on_demand(id).unwrap_or(false)) { f["on_demand"] = json!(true); } // nor before somebody opens it
+                if *on_demand { f["on_demand"] = json!(true); } // nor before somebody opens it
             }
         }
-        // The sender's own mail: who has it (delivered) and who has seen it (read), per reader. Mail this node stored
-        // before it sent receipts has none (not "not delivered yet"), and of one that stays here (`held`) it says why.
-        let own = !who.is_node_view() && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name);
-        if let Some(why) = not_out.get(&r.env_id).filter(|_| own) {
+        if let Some(why) = not_out.get(&r.env_id).filter(|_| !who.is_node_view() && own(r)) {
             if why.is_empty() { m["waits_until"] = json!(r.ts); } else { m["not_sent"] = json!(why); }
-        } else if own
-            && r.received >= since && !node.receipt_readers(r).is_empty() {
-            m["receipts"] = node.receipts_json(r);
         }
+        if let Some(receipts) = receipts.remove(&r.env_id) { m["receipts"] = receipts; }
         // Members of its current who had no key here, and don't have it yet.
-        if let Some(current) = r.current().filter(|_| not_out.get(&r.env_id).is_none_or(|why| why.is_empty()) && r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)) {
-            let without = missing.entry(current.to_string()).or_insert_with(|| node.keyless(current, &who.name).unwrap_or_default());
-            let mut its: Vec<String> = without.iter().filter(|(_, add, _)| r.id > *add).map(|(n, ..)| n.clone()).collect();
-            its.extend(node.unmeant_in(current, &who.name).into_iter().filter(|(_, rows)| rows.contains(&r.id)).map(|(n, _)| n));
+        if let Some(current) = r.current().filter(|_| not_out.get(&r.env_id).is_none_or(|why| why.is_empty()) && own(r)) {
+            let (without, unmeant) = missing.entry(current)
+                .or_insert_with(|| (node.keyless(current, &who.name).unwrap_or_default(), node.unmeant_in(current, &who.name)));
+            let mut its: Vec<&String> = without.iter().filter(|(_, add, _)| r.id > *add).map(|(n, ..)| n).collect();
+            its.extend(unmeant.iter().filter(|(_, rows)| rows.contains(&r.id)).map(|(n, _)| n));
             if !its.is_empty() { m["not_reached"] = json!(its); }
         }
-        if reacted.contains(&r.env_id) {
-            let reactions = node.reactions_json(r, who);
-            if !reactions.is_empty() { m["reactions"] = json!(reactions); }
-        }
-        if let Some(q) = r.reply_to.as_deref().and_then(|e| node.store.by_env(e, who).ok().flatten()) {
-            let text: String = q.text.as_deref().unwrap_or_default().chars().take(280).collect();
+        if let Some(reactions) = reactions.remove(&r.env_id) { m["reactions"] = json!(reactions); }
+        if let Some(q) = r.reply_to.as_deref().and_then(|e| quotes.get(e)) {
+            let text: String = q.text.as_deref().unwrap_or("").chars().take(QUOTED as usize).collect();
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
             if q.notice() { m["quote"]["notice"] = json!(true); }
         }
-        m
-    }).collect()
+    }
+    out
 }
 
 /// GET /api/search?q=WORDS[&from=NAME&current=NAME&since=TIME&limit=N]: `Node::search`, a line of each letter.
@@ -695,7 +723,7 @@ async fn search(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery)
     for k in ["q", "from", "current", "since"] {
         ask[k] = json!(p.get(k));
     }
-    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n))).await?, 200))
+    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n, &who))).await?, 200))
 }
 
 /// GET /api/questions?from=me or ?to=me [&since=TIME]: questions without an answer (`Node::questions`).
@@ -1539,5 +1567,96 @@ mod tests {
         assert_eq!(max_connections(256), 128);
         assert_eq!(max_connections(100), 16);
         assert_eq!(max_connections(65536), 1024);
+    }
+
+    /// A current of MEMBERS, and LETTERS in it by h.eve, one of them. Each answers the one before and has an attachment, that is
+    /// here, on its way, or waits to be opened. Dana has read some, reacted to some, and was let in after half of them. Finn
+    /// reacted to the same ones, left, and did so once more, which doesn't count.
+    fn letters_with_all_beside_them(members: usize, letters: i64) -> (Node, [Caller; 3], Vec<crate::store::Row>) {
+        use currents_core::current::{Event, History};
+        let (node, ..) = crate::node::tests::homes();
+        let [dana, eve, finn] = crate::node::tests::callers(&node, ["dana", "h.eve", "h.finn"]);
+        let mut names: Vec<String> = (3..members).map(|i| format!("far{i}")).collect();
+        names.extend(["dana".to_string(), "h.finn".into()]);
+        let create = Event::Create { private: true, history: History::Full, topic: String::new(), members: names };
+        node.current_send(&eve, "h.eve/tea", json!({ "text": "created" }), Some(&create)).unwrap();
+        let first = node.current_send(&eve, "h.eve/tea", json!({ "text": "When does the ferry go?" }), None).unwrap().row;
+        node.react(&dana, &first.env_id, Some("at nine")).unwrap();
+        node.react(&finn, &first.env_id, Some("soon")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        node.current_send(&finn, "h.eve/tea", json!({ "text": "left" }), Some(&Event::Leave {})).unwrap();
+        let at = currents_core::now_millis();
+        let env = |kind: &str, i: i64| format!("{kind}{i:063x}");
+        let db = node.store.conn();
+        db.execute_batch("BEGIN").unwrap();
+        for i in 1..=letters {
+            let (id, file, ts) = (env("a", i), env("f", i), currents_core::ts_from_millis(at + if i % 2 == 0 { -3_600_000 } else { 1000 } + i));
+            let files = json!([{ "id": file, "name": "tea.txt", "size": 3, "key": "k" }]).to_string();
+            let copy = "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, files, readers, parents, received, kind, \
+                        meta, mentions, reply_to, audience, agent_key, ck, node) SELECT ?1, day, ?2, sender, sender_sub, recipient, thread, mode, ?3, ?4, readers, \
+                        '[]', received, kind, meta, mentions, ?5, ?6, agent_key, ck, node FROM messages WHERE env_id = ?7";
+            db.execute(copy, rusqlite::params![id, ts, format!("letter {i}"), files, env("a", i - 1), json!([eve.key]).to_string(), first.env_id]).unwrap();
+            match i % 3 {
+                0 => { db.execute("INSERT INTO blobs (id, data, size, created) VALUES (?, x'00', 1, 0)", [&file]).unwrap(); }
+                1 => { db.execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?, 'n', NULL, 0)", [&file]).unwrap(); }
+                _ => {}
+            }
+            if i % 4 == 0 {
+                db.execute("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, 'dana', ?, ?, ?)", [&id, &first.writer, &ts, &ts]).unwrap();
+            }
+            if i % 5 == 0 {
+                for (kind, by, table) in [("b", "dana", "reactions"), ("c", "h.finn", "reactions_earlier")] {
+                    let said = env(kind, i);
+                    db.execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, received, kind, meta, \
+                                audience, agent_key, ck, node) SELECT ?1, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, '[]', received, kind, \
+                                replace(meta, ?2, ?3), audience, agent_key, ck, node FROM messages WHERE env_id = (SELECT env FROM reactions WHERE of = ?2 AND agent = ?4)",
+                               [said.as_str(), &first.env_id, &id, by]).unwrap();
+                    db.execute(&format!("INSERT INTO {table} (of, agent, ts, env, seq, received) SELECT ?1, agent, ts, ?2, ?3, received FROM reactions WHERE of = ?4 AND agent = ?5"),
+                               rusqlite::params![id, said, db.last_insert_rowid(), first.env_id, by]).unwrap();
+                }
+                db.execute("INSERT INTO reactions (of, agent, ts, env, seq, received) VALUES (?, 'h.finn', ?, ?, 0, 0)",
+                           [&id, &currents_core::ts_from_millis(at + 60_000), &env("d", i)]).unwrap();
+            }
+        }
+        db.execute_batch("COMMIT").unwrap();
+        drop(db);
+        let rows = (1..=letters).map(|i| node.store.row_of(&env("a", i)).unwrap().unwrap()).collect();
+        (node, [eve, dana, finn], rows)
+    }
+
+    /// What stands beside a page's letters costs as many queries whether they are ten or two hundred: the letters they answer,
+    /// their attachments, their receipts and the reactions to them.
+    #[test]
+    fn what_stands_beside_the_letters_is_asked_for_once() {
+        let work = |letters: i64| {
+            let (node, [eve, dana, finn], rows) = letters_with_all_beside_them(200, letters);
+            let mut said = vec![];
+            for rule in [None, Some("letter 7")] {
+                node.store.set_withhold(&rule.iter().map(|r| ("h.eve".to_string(), r.to_string())).collect()).unwrap();
+                messages_json(&node, &rows, &eve);
+                let (work, page) = node.store.counts.of(|| messages_json(&node, &rows, &eve));
+                said.push(work.statements);
+                for who in [&eve, &dana, &finn, &Caller::node_view(i64::MAX)] {
+                    let page = messages_json(&node, &rows, who);
+                    for (i, m) in page.iter().enumerate().take(12) {
+                        assert_eq!(*m, messages_json(&node, &rows[i..i + 1], who).pop().unwrap(), "{} sees the same as alone", who.name);
+                    }
+                    assert_eq!(page.iter().filter(|m| m.get("receipts").is_some()).count(), if who.sub == eve.sub { rows.len() } else { 0 }, "{}", who.name);
+                }
+                assert!(page[0].get("quote").is_none(), "the letter it answers isn't here");
+                let quoted = page[7]["quote"]["text"].as_str().unwrap();
+                assert!(if rule.is_some() { quoted.contains("withheld") } else { quoted == "letter 7" }, "{quoted}");
+                let files = |i: usize| (&page[i]["files"][0]["missing"], &page[i]["files"][0]["on_demand"]);
+                assert_eq!((files(0), files(1), files(2)), ((&json!(true), &json!(true)), (&json!(true), &json!(null)), (&json!(null), &json!(null))));
+                let danas = |i: usize| page[i]["receipts"].as_array().unwrap().iter().find(|r| r["to"] == "dana").unwrap().clone();
+                assert!(danas(3)["read"].is_string() && danas(2)["read"].is_null() && danas(2).get("added_later").is_none(), "{} {}", danas(3), danas(2));
+                assert_eq!(danas(1)["added_later"], true, "written before the current was made");
+                let said: Vec<_> = page[4]["reactions"].as_array().unwrap().iter().map(|r| (r["from"].as_str().unwrap(), r["text"].as_str().unwrap())).collect();
+                assert_eq!((said, page[5].get("reactions")), (vec![("dana", "at nine"), ("h.finn", "soon")], None), "the latest that counts");
+            }
+            said
+        };
+        let (few, many) = (work(12), work(200));
+        assert_eq!(few, many, "queries for a page of 12 letters, and for one of 200");
     }
 }

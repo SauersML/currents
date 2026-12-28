@@ -291,7 +291,7 @@ async fn run(path: &Path) -> Result<()> {
     note_pid(path);
     tracing::info!("HTTP API on http://{} ({stored} envelopes stored)", cfg.api_listen);
     // The hosts' connections end with the API, so what the node still has to tell them comes first.
-    let stop = async { asked_to_stop().await; live::stopping(&node).await };
+    let stop = async { tokio::select! { _ = asked_to_stop() => {}, _ = node.stop.notified() => {} }; live::stopping(&node).await };
     api::serve(listener, api::guarded(api::router(state), hosts), cap, stop).await;
     // The other nodes hear it at once, so that live connections wait for this one instead of for its silence. Whatever
     // is still at work cannot hold this up: the store is whole at any moment.

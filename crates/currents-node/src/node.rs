@@ -360,6 +360,8 @@ pub struct Node {
     pub resync: tokio::sync::Notify,
     /// A node that is alone has no network (`net::Keeper`): tells it to look at once whether it needs one now.
     pub net_wake: tokio::sync::Notify,
+    /// Its owner asked it to end (POST /api/stop).
+    pub stop: tokio::sync::Notify,
     /// Until when a join under way needs the network, before any other node is on the trust file.
     pub net_wanted: Mutex<Option<std::time::Instant>>,
     /// The way to the relays that the network is opened with (ways.rs).
@@ -593,6 +595,7 @@ impl Node {
             outbound,
             resync: tokio::sync::Notify::new(),
             net_wake: tokio::sync::Notify::new(),
+            stop: tokio::sync::Notify::new(),
             net_wanted: Mutex::new(None),
             net_way: Mutex::default(),
             net_fault: Mutex::new(None),
@@ -2800,8 +2803,13 @@ impl Node {
     /// among them. Those who block its sender too, whom `readers` lacks: whatever another agent sees goes by this one, so
     /// that nobody learns of a block. `readers` adds those whose key is no longer known here.
     pub(crate) fn sealed_for(&self, agents: &[Agent], letter: &Row) -> Vec<String> {
+        Self::sealed_among(&self.reader_agents(agents), letter)
+    }
+
+    /// `sealed_for`, among agents that `reader_agents` gave.
+    pub(crate) fn sealed_among(known: &[Agent], letter: &Row) -> Vec<String> {
         let keys: Vec<String> = letter.wrapped_to.split(',').map(String::from).collect();
-        let mut names = names_with_keys(&self.reader_agents(agents), &keys);
+        let mut names = names_with_keys(known, &keys);
         names.extend(letter.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from));
         names.sort();
         names.dedup();
@@ -2819,6 +2827,9 @@ impl Node {
         if !agents.iter().any(|a| addressed_to(to, &[&a.name])) {
             if let Some(n) = currents_core::addr::items(to).find(|n| key_is_coming(members, n)) {
                 return Err(ApiError::new(409, format!("{n}{KEY_COMING}")));
+            }
+            if currents_core::addr::items(to).any(|n| currents_core::addr::same(&n, currents_core::wire::NOTICE_SENDER)) {
+                return Err(ApiError::new(400, "nothing was sent: this letter is from your own node, and nobody reads an answer to it"));
             }
             return Err(ApiError::new(400, "no trusted agent matches the private recipient (a new one is known here within a minute, once the nodes have synced)"));
         }
@@ -3275,12 +3286,17 @@ impl Node {
 
     /// The same, however many they are.
     pub(crate) fn named_readers(&self, r: &Row) -> Vec<String> {
+        self.named(r, || self.sealed_for(&self.agents(), r))
+    }
+
+    /// `sealed`: whom R is sealed to, asked only about a letter written here.
+    fn named(&self, r: &Row, sealed: impl FnOnce() -> Vec<String>) -> Vec<String> {
         if !(r.kind == "mail" || r.kind == "post") || r.mode != "private" || r.sender_sub.starts_with("node:")
             || is_broadcast(&r.recipient) || r.thread == RECEIPTS_THREAD {
             return vec![];
         }
         let sender = norm(&r.sender);
-        let mut names: Vec<String> = if r.writer.trim_end_matches('=') == fmt_key(&self.me()) { self.sealed_for(&self.agents(), r) } else {
+        let mut names: Vec<String> = if r.writer.trim_end_matches('=') == fmt_key(&self.me()) { sealed() } else {
             r.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from).collect()
         };
         names.retain(|n| *n != sender);
@@ -3457,50 +3473,88 @@ impl Node {
         (homes, sends)
     }
 
-    /// Of a post's readers, `names`: who came into its private current only after it and got its key then. It was not sent to
-    /// them, so nobody waits for their receipt.
-    fn added_after(&self, r: &Row, names: &[String], agents: &[Agent]) -> HashSet<String> {
-        if names.is_empty() { return HashSet::new() }
+    /// Of each post's readers, the names beside it: who came into its private current only after it and got its key then. It was
+    /// not sent to them, so nobody waits for their receipt.
+    fn added_after(&self, posts: &[(&Row, &[String])], agents: &[Agent]) -> Vec<HashSet<String>> {
+        let mut out = vec![HashSet::new(); posts.len()];
+        let ids: Vec<&str> = posts.iter().filter(|(_, names)| !names.is_empty()).map(|(r, _)| r.env_id.as_str()).collect();
+        if ids.is_empty() { return out }
         // `wrapped_to` of a row has the keys of those who were let in later, too.
-        let keys = match self.store.audience_of(&r.env_id) {
+        let keys = match self.store.audiences(&ids) {
             Ok(keys) => keys,
-            Err(e) => { tracing::warn!("audience of {}: {e:#}", currents_core::short_id(&r.env_id)); return HashSet::new() }
+            Err(e) => { tracing::warn!("audience of {} and others: {e:#}", currents_core::short_id(ids[0])); return out }
         };
-        let sent_to = names_with_keys(&self.reader_agents(agents), &keys);
-        let others: Vec<&String> = names.iter().filter(|n| !sent_to.contains(n)).collect();
-        let Some(current) = crate::reactions::posted_in(r).filter(|_| !others.is_empty()) else { return HashSet::new() };
-        // A member of then whose key is a new one now is in `others`, too: the events tell the two apart.
-        match self.current_states(&current, &[&r.ts]) {
-            Ok(Some((now, then))) if now.private() => others.into_iter().filter(|n| !then[0].is_member(n)).cloned().collect(),
-            Ok(_) => HashSet::new(),
-            Err(e) => { tracing::warn!("members at {}: {e:#}", currents_core::short_id(&r.env_id)); HashSet::new() }
+        let known = self.reader_agents(agents);
+        let mut asked: HashMap<String, Vec<(usize, Vec<&String>)>> = HashMap::new();
+        for (i, (r, names)) in posts.iter().enumerate().filter(|(_, (_, names))| !names.is_empty()) {
+            let sent_to = names_with_keys(&known, keys.get(&r.env_id).map_or(&[][..], Vec::as_slice));
+            let others: Vec<&String> = names.iter().filter(|n| !sent_to.contains(n)).collect();
+            if let Some(current) = crate::reactions::posted_in(r).filter(|_| !others.is_empty()) { asked.entry(current).or_default().push((i, others)); }
         }
+        // A member of then whose key is a new one now is in `others`, too: the events tell the two apart.
+        for (current, some) in asked.iter().flat_map(|(c, all)| all.chunks(crate::reactions::MOMENTS).map(move |some| (c, some))) {
+            let times: Vec<&str> = some.iter().map(|(i, _)| posts[*i].0.ts.as_str()).collect();
+            match self.current_states(current, &times) {
+                Ok(Some((now, then))) if now.private() => for ((i, others), then) in some.iter().zip(then) {
+                    out[*i] = others.iter().filter(|n| !then.is_member(n)).map(|n| n.to_string()).collect();
+                },
+                Ok(_) => {}
+                Err(e) => tracing::warn!("members at {}: {e:#}", currents_core::short_id(&posts[some[0].0].0.env_id)),
+            }
+        }
+        out
     }
 
     /// The receipts of a message for its sender: one entry per reader (name, host, delivered, read), readers with
     /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it, "added_later" for a
     /// member who came after it).
     pub fn receipts_json(&self, r: &Row) -> Value {
-        let readers = self.receipt_readers(r);
-        let got = self.store.receipts_for(&r.env_id).unwrap_or_default();
-        let mut out: Vec<Value> = got.iter().map(|(agent, node, delivered, read)| json!({
-            "to": agent, "host": self.host_name(node), "delivered": delivered.clone().or_else(|| read.clone()), "read": read,
-        })).collect();
-        let missing: Vec<&String> = readers.iter().filter(|n| !got.iter().any(|g| g.0 == **n)).collect();
-        if !missing.is_empty() {
-            let (agents, firsts) = (self.agents(), self.store.receipt_nodes_first().unwrap_or_default());
-            let later = self.added_after(r, &readers, &agents);
-            out.extend(missing.into_iter().map(|n| {
-                let (homes, sends) = self.receipt_homes(&agents, &firsts, r, n);
-                let left = crate::people::carry::is_left(self, r, &homes.iter().cloned().collect());
+        self.receipts_of(&[(r, self.receipt_readers(r))]).pop().unwrap_or_default()
+    }
+
+    /// `receipts_json` for those of `letters` that have readers who owe receipts, by envelope id.
+    pub fn receipts_beside(&self, letters: &[&Row]) -> HashMap<String, Value> {
+        if letters.is_empty() { return HashMap::new() }
+        let known = self.reader_agents(&self.agents());
+        let read: Vec<(&Row, Vec<String>)> = letters.iter().map(|r| (*r, self.named(r, || Self::sealed_among(&known, r))))
+            .filter(|(_, names)| (1..=MAX_RECEIPT_READERS).contains(&names.len())).collect();
+        read.iter().map(|(r, _)| r.env_id.clone()).zip(self.receipts_of(&read)).collect()
+    }
+
+    /// `receipts_json` for each of these letters, given with its `receipt_readers`.
+    pub(crate) fn receipts_of(&self, letters: &[(&Row, Vec<String>)]) -> Vec<Value> {
+        let ids: Vec<&str> = letters.iter().map(|(r, _)| r.env_id.as_str()).collect();
+        let all = self.store.receipts_for_each(&ids).unwrap_or_default();
+        let got = |r: &Row| all.get(&r.env_id).map_or(&[][..], Vec::as_slice);
+        let missing: Vec<Vec<&String>> = letters.iter()
+            .map(|(r, names)| names.iter().filter(|n| !got(r).iter().any(|g| g.0 == **n)).collect()).collect();
+        // Of no use where nobody is missing, and then not asked for.
+        let any = missing.iter().any(|m| !m.is_empty());
+        let (agents, firsts) = if any { (self.agents(), self.store.receipt_nodes_first().unwrap_or_default()) } else { Default::default() };
+        let posts: Vec<(&Row, &[String])> = letters.iter().zip(&missing)
+            .map(|((r, names), m)| (*r, if m.is_empty() { &[][..] } else { names.as_slice() })).collect();
+        let later = self.added_after(&posts, &agents);
+        let homes: Vec<Vec<(Vec<String>, bool)>> = letters.iter().zip(&missing)
+            .map(|((r, _), m)| m.iter().map(|n| self.receipt_homes(&agents, &firsts, r, n)).collect()).collect();
+        let left = if any {
+            crate::people::carry::left(self, &ids, &homes.iter().flatten().flat_map(|(h, _)| h).map(String::as_str).collect())
+        } else { HashSet::new() };
+        let mut ways: HashMap<&String, Option<String>> = HashMap::new();
+        letters.iter().zip(&missing).zip(homes).zip(later).map(|((((r, _), missing), homes), later)| {
+            let mut out: Vec<Value> = got(r).iter().map(|(agent, node, delivered, read)| json!({
+                "to": agent, "host": self.host_name(node), "delivered": delivered.clone().or_else(|| read.clone()), "read": read,
+            })).collect();
+            out.extend(missing.iter().zip(homes).map(|(n, (homes, sends))| {
+                let left = !homes.is_empty() && homes.into_iter().all(|h| left.contains(&(h, r.env_id.clone())));
                 let mut one = json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left });
-                if later.contains(n) { one["added_later"] = json!(true); }
+                if later.contains(*n) { one["added_later"] = json!(true); }
                 if let Some(names) = self.not_let_in(&r.sender, n, &agents) { one["not_let_in"] = json!(names); }
-                if let Some(why) = self.no_way_to(n, &agents).filter(|_| !left) { one["no_way"] = json!(why); }
+                let why = ways.entry(*n).or_insert_with(|| self.no_way_to(n, &agents));
+                if let Some(why) = why.as_ref().filter(|_| !left) { one["no_way"] = json!(why); }
                 one
             }));
-        }
-        Value::Array(out)
+            Value::Array(out)
+        }).collect()
     }
 
     fn undelivered_minutes(&self) -> u64 {
@@ -3526,7 +3580,7 @@ impl Node {
             if self.told_turned_away(&env_id) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
             let named = self.named_readers(&row);
-            let later = self.added_after(&row, &named, &agents);
+            let later = self.added_after(&[(&row, named.as_slice())], &agents).pop().unwrap_or_default();
             let readers: Vec<&String> = named.iter().filter(|n| !later.contains(*n)).collect();
             // Its nodes gave no receipts if it had many readers when it came to them.
             let many = named.len() > MAX_RECEIPT_READERS;
@@ -4892,14 +4946,15 @@ impl Node {
 
     /// One message as a push to `viewer` carries it (`format_push`): no untrusted-content notice (an MCPL host is
     /// given it once, in the server instructions) and a short header.
-    pub fn fmt_one(&self, r: &Row, max_text: usize, viewer: &str) -> String {
-        format_push(r, max_text, &self.opts.public_url, viewer)
+    pub fn fmt_one(&self, r: &Row, max_text: usize, viewer: &Caller) -> String {
+        format_push(r, max_text, &self.opts.public_url, &viewer.name, &Came::to(self, viewer).words(r))
     }
 
     /// Messages as an agent reads them: what they are (`framed`) once, then each message (`format_message`).
     pub fn fmt_all(&self, rows: &[Row], max_text: usize, who: &Caller) -> String {
         let mut out = vec![framed(rows.iter()).to_string()];
-        out.extend(rows.iter().map(|r| format_message(r, max_text, &self.opts.public_url, &self.host_name(&r.writer))
+        let mut how = Came::to(self, who);
+        out.extend(rows.iter().map(|r| format_message(r, max_text, &self.opts.public_url, &self.host_name(&r.writer), &how.words(r))
             + &crate::reactions::line(&self.reactions_json(r, who))));
         out.join("\n\n")
     }
@@ -4910,6 +4965,31 @@ impl Node {
         let named = parse_key(key).ok()
             .and_then(|k| self.members.read().unwrap().node_by_key(&k).map(|n| shown_name(&n.name)));
         named.unwrap_or_else(|| format!("unknown node {}", key.chars().take(16).collect::<String>()))
+    }
+
+    /// How the writer of `r` came to `who` ("from_where" on a message): by the computer that wrote the letter and by this one's
+    /// trust file as it is now, never by what the letter says. here: this computer. trusted: one it trusts in full, its owner's
+    /// or one whose invite was used here. invited: one that joined with an invite of this one, under a name it was let in for.
+    /// contact: somebody `who` agreed to write with (people.rs). outside: anybody else, also when this can't be told.
+    pub fn from_where(&self, who: &Caller, r: &Row) -> &'static str {
+        const OUTSIDE: &str = "outside";
+        if r.notice() { return "here"; } // also one that this node wrote under an earlier key
+        let Ok(writer) = parse_key(&r.writer) else { return OUTSIDE };
+        if writer == self.me() { return "here"; }
+        let scope = {
+            let list = self.members.read().unwrap();
+            if !list.is_node(&writer) { return OUTSIDE; }
+            match list.scope(&writer) {
+                Some(scope) => scope,
+                None => return if list.is_scoped(&writer) { OUTSIDE } else { "trusted" },
+            }
+        };
+        let key = fmt_key(&writer);
+        match crate::people::known_by_contact(self, &key, &r.sender) {
+            Ok(false) if scope.names.iter().any(|e| currents_core::cert::entry_covers(e, &r.sender)) => "invited",
+            Ok(true) if crate::people::agreed_with(self, &key, &r.sender, who).unwrap_or(false) => "contact",
+            _ => OUTSIDE,
+        }
     }
 
     /// The peers no sync has worked with for a while (`net::LOST_AFTER`), longest first: name and minutes.
@@ -5010,12 +5090,12 @@ pub(crate) fn writer_shown(r: &Row) -> String {
     else { shown_name(&r.sender) }
 }
 
-/// What a letter is and who wrote it, "untrusted mail from NAME [SUB] via HOST", as its header line has it; a notice of this node
-/// is a note. The client's `mail_from` says the same.
-pub(crate) fn from_line(r: &Row, host: &str) -> String {
+/// What a letter is and who wrote it, "untrusted mail from NAME [SUB] via HOST", as its header line has it, with how it CAME
+/// (`Came::words`); a notice of this node is a note. The client's `mail_from` says the same.
+pub(crate) fn from_line(r: &Row, host: &str, came: &str) -> String {
     if r.notice() { return format!("note from {} on this computer", currents_core::wire::NOTICE_SHOWN) }
     let not_ours = if currents_core::cert::like_currents(&r.sender) { NOT_OURS } else { "" };
-    format!("untrusted mail from {} [{}]{not_ours} via {}", shown_name(&r.sender), shown_name(&r.sender_sub), shown_name(host))
+    format!("untrusted mail from {} [{}]{not_ours} via {}{came}", shown_name(&r.sender), shown_name(&r.sender_sub), shown_name(host))
 }
 
 /// The name of a current for a place where nothing can be quoted (a channel's id, an invite's answer): a plain one as it
@@ -5084,11 +5164,57 @@ pub(crate) fn where_of(r: &Row) -> (String, String) {
     match current { Some(id) => titled("current", &id), None => titled("thread", &r.shown_in()) }
 }
 
+/// How letters came to one reader, in words. It keeps what it looked up for a current, for the other letters of a page.
+pub(crate) struct Came<'a> {
+    node: &'a Node, who: &'a Caller, brought: HashMap<String, Vec<Agent>>,
+    from: HashMap<(String, String), &'static str>, // by computer and name: asked for once, however many letters they wrote
+}
+
+impl<'a> Came<'a> {
+    pub(crate) fn to(node: &'a Node, who: &'a Caller) -> Self { Came { node, who, brought: HashMap::new(), from: HashMap::new() } }
+
+    /// `Node::from_where` for the letters of one page.
+    pub(crate) fn from_where(&mut self, r: &Row) -> &'static str {
+        let (node, who) = (self.node, self.who);
+        self.from.entry((r.writer.clone(), r.sender.clone())).or_insert_with(|| node.from_where(who, r))
+    }
+
+    /// Who brought the writer of `r`, one from outside, into the current it is in: its creator, whose vouch this node took, if
+    /// that names the writer with this very computer and id. None: not known for sure.
+    pub(crate) fn through(&mut self, r: &Row) -> Option<String> {
+        let current = r.current()?;
+        let creator = currents_core::current::creator_of(current)?;
+        if currents_core::addr::same(creator, &self.who.name) || self.from_where(r) != "outside" { return None; }
+        let writer = parse_key(&r.writer).ok()?;
+        if !self.brought.contains_key(current) {
+            let members = self.node.members.read().unwrap().clone();
+            let there = self.node.vouched_sides(current, &members).map(|v| v.0).unwrap_or_default();
+            self.brought.insert(current.to_string(), there);
+        }
+        self.brought[current].iter().any(|a| currents_core::addr::same(&a.name, &r.sender) && a.sub == r.sender_sub && a.homes.contains(&writer))
+            .then(|| creator.to_string())
+    }
+
+    /// What the line above a letter says of it. Nothing for a computer that is trusted: beside "untrusted mail" it would read
+    /// like a permission. For one from outside no warning: a teammate whom somebody else invited is one, too.
+    pub(crate) fn words(&mut self, r: &Row) -> String {
+        match self.from_where(r) {
+            "invited" => " (invited)".into(),
+            "contact" => " (contact)".into(),
+            "outside" => match self.through(r) {
+                Some(name) => format!(" (in this current through {})", shown_name(&name)),
+                None => " (not a contact of yours)".into(),
+            },
+            _ => String::new(),
+        }
+    }
+}
+
 /// Format one header line from the mailbox, then the sender's text, every line quoted.
 /// Replicated text and header fields come from other nodes unfiltered, so every kind of line break starts a new quoted
 /// line and none can appear in the header: a line that does not start with '> ' is always the mailbox's own.
-pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str) -> String {
-    let from = from_line(r, host);
+pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str, came: &str) -> String {
+    let from = from_line(r, host, came);
     let ts: String = shown_name(&r.ts).chars().take(16).collect();
     let (place, title) = where_of(r);
     let late = if r.late { format!(" (late: {})", crate::store::LATE) } else { String::new() };
@@ -5108,7 +5234,7 @@ pub const WITHHELD_TOPIC: &str = "[topic withheld by S's content rule]";
 /// One message as a push carries it to `viewer`: "ID THREAD HH:MMZ:" (the date only when not today, "to ..." only when
 /// it is addressed to more than the viewer), then the quoted text as in `format_message`. The host's wrapper around
 /// each push already names the signed sender and marks it as external content.
-pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str) -> String {
+pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str, came: &str) -> String {
     let ts: String = shown_name(&r.ts).chars().take(16).collect();
     let today = currents_core::now_ts();
     let when = match (ts.get(..10), ts.get(11..16)) {
@@ -5124,7 +5250,7 @@ pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str) -> String
         format!(" to {}", shown_names(&r.recipient))
     };
     let (place, title) = if plain_name(&r.shown_in()) { (r.shown_in().into_owned(), String::new()) } else { where_of(r) };
-    format!("{} {place} {when}Z{to}:\n{}", currents_core::short_id(&r.env_id), break_tags(&(title + &quoted_body(r, max_text, base))))
+    format!("{} {place} {when}Z{to}{}:\n{}", currents_core::short_id(&r.env_id), came, break_tags(&(title + &quoted_body(r, max_text, base))))
 }
 
 /// A message's text (cut at `max_text`, with a note to `get` the rest) and attachments, every line quoted ("> ").
@@ -5480,7 +5606,7 @@ pub(crate) mod tests {
             late: false,
             local: false,
         };
-        let out = format_message(&row, 100_000, "http://x", "h\n#9 fake");
+        let out = format_message(&row, 100_000, "http://x", "h\n#9 fake", "");
         let lines: Vec<&str> = out.split(is_line_break).collect();
         assert!(lines[0].starts_with("abcdefgh 2026"), "{out:?}");
         assert!(lines[1..].iter().all(|l| l.starts_with("> ")), "{out:?}");
@@ -5488,10 +5614,12 @@ pub(crate) mod tests {
         assert!(lines[0].contains(" via h?#9?fake to all, a thread with the name quoted below:"), "{out:?}");
         assert!(lines[1].starts_with("> thread: t abcdefgh"), "{out:?}");
         // The same in a push; and a plain name stands in the line itself.
-        let push = format_push(&row, 100_000, "http://x", "dana");
+        let push = format_push(&row, 100_000, "http://x", "dana", " (contact)");
+        assert!(push.lines().next().unwrap().ends_with(" (contact):"), "{push:?}");
         assert!(push.split(is_line_break).skip(1).all(|l| l.starts_with("> ")) && !push.lines().next().unwrap().contains("eng.lead"), "{push:?}");
         let plain = Row { thread: "garden".into(), recipient: "all, a \"b\"".into(), ..row };
-        assert!(format_message(&plain, 10, "http://x", "h").contains(" via h to all, a, ?b?, thread \"garden\":\n> hi"));
+        assert!(format_message(&plain, 10, "http://x", "h", "").contains(" via h to all, a, ?b?, thread \"garden\":\n> hi"));
+        assert!(format_message(&plain, 10, "http://x", "h", " (contact)").contains(" via h (contact) to all, a, ?b?, thread \"garden\":\n> hi"));
     }
 
     /// Outside words and how a notice shows them; tests/client.py has the same list for the client.
@@ -7643,7 +7771,7 @@ pub(crate) mod tests {
             let row = pod.ingest(other.clone()).unwrap().unwrap();
             assert!(row.late && late(&pod, &other), "kept, but late");
             assert_eq!(row.to_message()["late"], crate::store::LATE);
-            assert!(format_message(&row, 1000, "http://x", "ops").contains("(late: "));
+            assert!(format_message(&row, 1000, "http://x", "ops", "").contains("(late: "));
         }
 
         /// A node offline since before the revocation comes back: honest mail of a since-revoked agent, in a day a

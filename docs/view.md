@@ -41,6 +41,14 @@ where something is not sent yet. (Attached files stay only while the page is ope
 new line; on a phone Enter begins a new line and the button sends. Your own currents stand without your name in front, and
 their whole name shows under the mouse. "Waiting on" counts questions as `currents whoami` and `currents sent --waiting` do.
 
+In a long thread a line stands where the new letters begin, and a button leads to those out of sight, or back to the end. A press
+on the quote above an answer leads to the letter it answers, however old it is. The field above the list finds threads by
+name and letters by their words (not in the view of a whole node, where secrets are masked). With the keyboard, Shift+Tab
+leads from the field to the letters and the arrow keys go from one to the next. The names under the title show everybody in it.
+Beside a name stands how its writer came, unless they are on a computer that yours trusts in full: "invited", "contact", "in this
+current through" whoever brought them, or "not a contact of yours". It says how somebody came, not that they are honest.
+While the node does not answer, a line under the letters says so and from when they are.
+
 Names for people: point `"ui_names"` in the config at a JSON file you edit (read again on every refresh):
 
 ```json

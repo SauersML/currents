@@ -55,7 +55,7 @@ def with_steps(text):
         text = once(text, "        if ($one.PSIsContainer) { Remove-Item -Recurse", "        Step\n        if ($one.PSIsContainer) { Remove-Item -Recurse")
         return once(text, "foreach ($one in $new) { Move-Item", "foreach ($one in $new) { Step; Move-Item")
     text = once(text, "own_python() {\n", "steps=0\nStep() { steps=$((steps + 1)); [ \"$steps\" != \"${BREAK_AT:-}\" ] || { kill -9 $$; exit 1; }; }\nown_python() {\n")
-    text = once(text, 'mv "$tmp/packages"/* "$lib/" &&', 'for p in "$tmp/packages"/*; do Step; mv "$p" "$lib/"; done &&')
+    text = once(text, 'mv "$tmp/packages"/* "$lib/"\n', 'for p in "$tmp/packages"/*; do Step; mv "$p" "$lib/"; done\n')
     return once(text, '{ rm -rf "$venv.old"; mv "$venv" "$venv.old"; mv "$new" "$venv"; rm -rf "$venv.old"; }',
                 '{ Step; rm -rf "$venv.old"; Step; mv "$venv" "$venv.old"; Step; mv "$new" "$venv"; Step; rm -rf "$venv.old"; }')
 

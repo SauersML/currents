@@ -210,8 +210,8 @@ def hooks(c):
     except OSError: return {}
     return {k: sum("notify hook" in json.dumps(g) for g in v) for k, v in h.items()}
 def restart(c, line):
-    """Runs the installer's line for the restart."""
-    return c.ps(line) if WIN else c.run("bash", "-c", line)
+    """Runs the installer's line for the restart, as in the window it ran in."""
+    return c.ps("$env:Path = '%s;' + $env:Path; " % c.bin + line) if WIN else c.run("bash", "-c", line)
 def update(c, other, old):
     """Steps 1 and 3 of the notes. The other node rests, so that the installer sees one node and says how to restart it."""
     other.stop(); before = c.keys()

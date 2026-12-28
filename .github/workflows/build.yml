@@ -122,7 +122,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0  # with the tags, for tests/pi_releases.py
       - run: python3 .github/embed_check.py --check
+      - run: python3 tests/pi_releases.py
       - run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install -q sigstore==4.6.0

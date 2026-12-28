@@ -40,19 +40,15 @@ if __name__ == "__main__":
 import argparse
 import base64
 import contextlib
-import csv
 import datetime
 import errno
 import gc
 import hashlib
-import html
 import importlib.machinery
 import io
 from http.client import HTTPConnection, HTTPException, HTTPResponse
 import ipaddress
 import json
-import mimetypes
-import queue
 import re
 import shlex
 import shutil
@@ -63,13 +59,24 @@ import subprocess
 import tempfile
 import threading
 import time
-import traceback
 import types
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
+
+
+class _Later:
+    # A module that few commands need: it is loaded when something in it is asked for, and stands under its name from then on. A hook runs at
+    # each prompt, and loading is most of what it does.
+    def __init__(self, name):
+        self._name = name
+
+    def __getattr__(self, what):
+        globals()[self._name] = module = importlib.import_module(self._name)
+        return getattr(module, what)
+
+
+csv, html, mimetypes, queue, traceback, unicodedata, uuid = map(_Later, ("csv", "html", "mimetypes", "queue", "traceback", "unicodedata", "uuid"))
 
 
 def env_var(name, default=None):
@@ -105,7 +112,6 @@ NO_PACKAGE = "the installer brings Currents its own Python environment: " + (
     "curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh | bash")
 
 try:
-    from cryptography.hazmat.primitives import serialization
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 except ImportError:
@@ -144,8 +150,11 @@ def say_isolation():
 
 
 def ed25519_public(seed):
-    return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    key = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+    if hasattr(key, "public_bytes_raw"):
+        return key.public_bytes_raw()
+    from cryptography.hazmat.primitives import serialization  # before version 40; it loads all formats of keys
+    return key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 
 
 def ed25519_sign(seed, msg):
@@ -13550,6 +13559,14 @@ class _Unasked:
         return lambda *a, **k: self
 
 
+class _Arguments(argparse.ArgumentParser):
+    @property
+    def _get_validation_formatter(self):
+        # Python 3.14 looks through each help text for a writing error as it is added, and loads its colours for that. tests/client.py asks
+        # every command for its help, which does the same.
+        raise AttributeError
+
+
 class _Commands(argparse._SubParsersAction):
     # Makes the parser of the command ASKED alone ("": all): those of all the others take most of the time of a short command.
     asked, names = "", ()
@@ -13569,13 +13586,13 @@ def main():
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):  # a file's or folder's name may hold bytes that are no text: shown as \xff, no error
             stream.reconfigure(encoding="utf-8", errors="strict" if stream is sys.stdin else "backslashreplace")
-    class Parser(argparse.ArgumentParser):
+    class Parser(_Arguments):
         def format_help(self):
             return help_text() if self.prog == "currents" else super().format_help()
     ap = Parser(prog="currents", usage="currents [--as NAME] COMMAND ...    (every command: currents --help)")
     ap.add_argument("--as", dest="as_", help="which identity to use (default: the only one; on first use, a name in this host's names)")
     ap.add_argument("--take", action="store_true", help="use the name although a running session here has it; that session is told")
-    sub = ap.add_subparsers(dest="cmd", required=True, prog="currents", parser_class=argparse.ArgumentParser, action=_Commands)
+    sub = ap.add_subparsers(dest="cmd", required=True, prog="currents", parser_class=_Arguments, action=_Commands)
     sub.asked = asked_command(sys.argv[1:])
     sub.add_parser("whoami", help="the name you write as, and your node").set_defaults(fn=cmd_whoami)
     p = sub.add_parser("check", help="something doesn't work? a line for each thing: good, or what is wrong and the command that helps. "

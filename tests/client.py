@@ -4765,6 +4765,31 @@ def only_the_asked_command_is_built():
     print("ok: a command builds its own parser only, and reads no certificates")
 
 
+def little_is_loaded():
+    """A command loads no module that only few need: a hook runs at each prompt, and loading is most of its time. Older versions of the
+    package cryptography, which don't give the bytes of a key without more, still work."""
+    client = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "clients", "currents.py")
+    code = "import sys;before=set(sys.modules);import runpy;sys.argv=['currents','version'];runpy.run_path(%r,run_name='__main__');print(sorted(set(sys.modules)-before))"
+    p = subprocess.run([sys.executable, "-I", "-c", code % client], capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    loaded = ast.literal_eval(p.stdout.splitlines()[-1])
+    few = {"csv", "html", "mimetypes", "queue", "traceback", "unicodedata", "uuid", "_colorize", "cryptography.hazmat.primitives.serialization"} & set(loaded)
+    p = subprocess.run([sys.executable, "-I", "-c", "import sys, urllib.request, http.client, argparse, subprocess, tempfile, importlib.machinery, runpy;"
+                        "import cryptography.hazmat.primitives.asymmetric.ed25519; print(sorted(sys.modules))"], capture_output=True, text=True, timeout=60)
+    others = set(ast.literal_eval(p.stdout))  # what this Python loads itself with those that nearly every command needs
+    assert not few - others, few - others
+    im = load()
+    assert isinstance(im.uuid, im._Later) and len(im.uuid.uuid4().hex) == 32 and im.uuid is sys.modules["uuid"]
+    real = im.Ed25519PrivateKey
+
+    class Older:  # as version 39
+        def __init__(self, key):
+            self.public_bytes = key.public_bytes
+    im.Ed25519PrivateKey = types.SimpleNamespace(from_private_bytes=lambda b: types.SimpleNamespace(public_key=lambda: Older(real.from_private_bytes(b).public_key())))
+    assert im.ed25519_public(SEED) == PUBLIC
+    print("ok: a command loads only what it needs")
+
+
 def forget_ipv6_loopback():
     # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
     im = load()
@@ -5735,6 +5760,7 @@ if __name__ == "__main__":
     number_goes_to_another_node()
     helper_that_reads_nothing()
     only_the_asked_command_is_built()
+    little_is_loaded()
     forget_ipv6_loopback()
     socket_timeout_handled()
     join_sh_sets_up_again()

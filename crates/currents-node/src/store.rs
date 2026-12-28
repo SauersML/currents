@@ -779,6 +779,16 @@ fn due(tx: &rusqlite::Transaction, env_id: &str, g: &Grant) -> Result<bool> {
 /// The mark in `receipts_sent` of a letter its reader was shown (`Store::note_shown`).
 const SHOWN: &str = "shown";
 
+fn grew(lines: &[String]) -> String {
+    format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", lines.join("\n"))
+}
+
+/// Writes down that notice `id` tells AGENT of these items (`Store::audience_notice`).
+fn note_in(db: &Connection, agent: &str, id: i64, items: &[&str]) -> Result<()> {
+    db.execute("UPDATE audience SET notice = ? WHERE agent = ? AND item IN (SELECT value FROM json_each(?))", params![id, agent, serde_json::to_string(items)?])?;
+    Ok(())
+}
+
 const COLS: &str = "id, env_id, ts, sender, sender_sub, recipient, thread, mode, substr(text, 1, ?) AS text, \
                     length(text) AS len, files, readers, \
                     (SELECT group_concat(k) FROM (SELECT value AS k FROM json_each(messages.audience) \
@@ -1231,6 +1241,8 @@ impl Store {
         crate::invite::init(&db)?;
         crate::people::init(&db)?;
         crate::wake::init(&db)?;
+        // The notice that tells of the item (`audience_notice`). Adding it again fails harmlessly.
+        let _ = db.execute("ALTER TABLE audience ADD COLUMN notice INTEGER NOT NULL DEFAULT 0", []);
         crate::guard::init(&db)?;
         crate::reactions::init(&db)?;
         db.execute_batch(crate::held::TABLE)?;
@@ -4298,11 +4310,12 @@ impl Store {
         let name = norm(agent);
         let first = tx.execute("INSERT OR IGNORE INTO audience_since (agent, since) VALUES (?, ?)",
                                params![name, currents_core::now_millis()])? > 0;
-        let (mut new, mut about) = (Vec::new(), Vec::new());
+        let (mut new, mut about, mut news) = (Vec::new(), Vec::new(), Vec::new());
         for (id, line, current) in items {
             if tx.execute("INSERT OR IGNORE INTO audience (agent, item) VALUES (?, ?)", params![name, id])? > 0 {
                 about.push(current.as_str());
                 new.push(format!("- {line}"));
+                news.push(id.as_str());
             }
         }
         let ids: Vec<&String> = items.iter().map(|i| &i.0).collect();
@@ -4318,7 +4331,22 @@ impl Store {
             tx.commit()?; // what is gone is forgotten
             return Ok(None);
         } else {
-            format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", new.join("\n"))
+            // The last one, if it is about currents alone and unread: this takes its place, with what is still so of it. Else each round of
+            // joining and leaving would leave one more.
+            let last: Option<i64> = tx.query_row("SELECT CAST(s.v AS INTEGER) FROM settings s WHERE s.k = 'audience_last:' || ?1 AND EXISTS (SELECT 1 FROM notice_about a
+                WHERE a.id = CAST(s.v AS INTEGER)) AND NOT EXISTS (SELECT 1 FROM notice_about a WHERE a.id = CAST(s.v AS INTEGER) AND a.told != 0)", [&name], |r| r.get(0)).optional()?;
+            if let Some(last) = last.filter(|_| !about.contains(&"")) {
+                let mut of = tx.prepare("SELECT 1 FROM audience WHERE agent = ? AND item = ? AND notice = ?")?;
+                let mut lines = Vec::new();
+                for (id, line, _) in items { if news.contains(&id.as_str()) || of.exists(params![name, id, last])? { lines.push(format!("- {line}")); } }
+                drop(of);
+                tx.execute("UPDATE messages SET text = ? WHERE id = ?", params![grew(&lines), last])?;
+                crate::wake::note_about(&tx, last, &about)?;
+                note_in(&tx, &name, last, &news)?;
+                tx.commit()?;
+                return Ok(None);
+            }
+            grew(&new)
         };
         let row = Self::notice_in(&tx, node_key, agent, to_key, "readers", &text)?;
         // One with news of the agent itself (a key, a computer) is not about currents alone. One that is wakes nobody by itself: any
@@ -4326,6 +4354,8 @@ impl Store {
         if let Some(row) = row.as_ref().filter(|_| !first && !about.contains(&"")) {
             crate::wake::note_about(&tx, row.id, &about)?;
             tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
+            tx.execute("INSERT INTO settings (k, v) VALUES ('audience_last:' || ?, ?) ON CONFLICT DO UPDATE SET v = excluded.v", params![name, row.id.to_string()])?;
+            note_in(&tx, &name, row.id, &news)?;
         }
         tx.commit()?;
         Ok(row)

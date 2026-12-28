@@ -3620,7 +3620,17 @@ def cmd_current_members(a):
                 raise
             raise nobody_named(ident, want, "nobody was added", " Somebody on another computer needs an invite first: currents invite --name NAME.") or e from None
         print("added %s to %s%s%s" % (", ".join(a.names), current, note, "" if "/" in current else IT_IS_OPEN))
+    elif a.current_cmd == "remove" and a.of:
+        if a.names:
+            raise Fail("either names or --of AGENT, so nobody was removed")
+        r = current_op(ident, "remove", current=current, of=a.of.lstrip("@"))
+        out = r.get("removed")
+        if out is None:  # a node from before 0.5.13 removed nobody
+            raise Fail("the node here is older and can't do that; nobody was removed. First: currents restart")
+        print("removed %s from %s%s" % (", ".join(map(_name, out)), current, "; but " + _one_line(r["note"]) if r.get("note") else ""))
     elif a.current_cmd == "remove":
+        if not a.names:
+            raise Fail("whom? currents current remove %s @NAME, or all of a computer: --of AGENT" % shlex.quote(current))
         want, there = [n.lstrip("@") for n in a.names if n.lstrip("@")], None
         try:
             there = set(map(_addr, current_info(ident, current).get("members") or []))
@@ -15018,7 +15028,8 @@ def main():
     p.add_argument("agent", metavar="AGENT")
     p.add_argument("key", nargs="?", metavar="ed25519:KEY", help="their key, as the notice says it")
     p = command(rsub, "remove", cmd_current_members, "name", help="remove members (the creator only)")
-    p.add_argument("names", nargs="+")
+    p.add_argument("names", nargs="*")
+    p.add_argument("--of", metavar="AGENT", help="all names of AGENT's computer in there, AGENT too")
     command(rsub, "vouch", cmd_current_members, "name",
             help="vouch for the members' nodes again (the creator only; new, add and remove do it)")
     p = command(rsub, "send", cmd_current_send, "name", help="write in a current you are in")

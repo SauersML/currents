@@ -3065,6 +3065,31 @@ def a_yes_without_an_answer():
     print("ok: a yes that has no answer yet isn't said to have arrived")
 
 
+def current_remove_of():
+    """currents current remove NAME --of AGENT asks the node for all names of that computer; an older node, which knows nothing of it, removed nobody."""
+    from types import SimpleNamespace
+    im = load()
+    im.load_identity, im.current_id = lambda *a, **k: {"name": "moss"}, lambda ident, name: "moss/" + name
+    asked = []
+
+    def run(answer, names=(), of="@fern"):
+        im.current_op = lambda ident, op, **body: asked.append((op, body)) or answer
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            im.cmd_current_members(SimpleNamespace(as_=None, current_cmd="remove", name="tea", names=list(names), of=of, block=None))
+        return out.getvalue()
+    assert run({"removed": ["fern", "fern.s1"]}) == "removed fern, fern.s1 from moss/tea\n" and asked == [("remove", {"current": "moss/tea", "of": "fern"})]
+    for args, says in ((({},), "is older"), (({}, ["pickle"]), "either names or"), (({}, [], None), "whom?")):
+        try:
+            run(*args)
+        except im.Fail as e:
+            assert says in str(e), e
+        else:
+            raise AssertionError(says)
+    assert len(asked) == 2, asked
+    print("ok: current remove --of takes out all names of a computer")
+
+
 def leaves_and_blocks():
     # `current leave NAME --block WHO`: the block first; if either fails, it is said what was done and what wasn't.
     im = load()
@@ -6304,6 +6329,7 @@ if __name__ == "__main__":
     python_without_a_cryptography_of_its_own()
     the_word_ID()
     leaves_and_blocks()
+    current_remove_of()
     a_yes_without_an_answer()
     called_by_everybodys_name()
     codex_thread_by_itself()

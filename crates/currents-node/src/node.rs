@@ -2547,6 +2547,8 @@ impl Node {
                 if of.is_some() && !creator { return Err(ApiError::new(403, "only who made the current takes out all of a computer")); }
                 // With `of`: all names of that agent's computer (places.rs). An event holds as many names as a current.
                 let members = match of { Some(agent) => self.all_of(current, agent)?, None => members };
+                // Whoever asks sees first whom that takes out.
+                if of.is_some() && v["yes"] != true { return Ok(json!({ "would": members })); }
                 for some in members.chunks(currents_core::current::MAX_CURRENT_MEMBERS) {
                     let text = of.map_or_else(|| format!("removed {at}"), |a| format!("removed {} of the computer of @{}", some.len(), a.trim_start_matches('@')));
                     self.current_send(who, current, json!({ "text": text }), Some(&Event::Remove { members: some.to_vec() }))?;

@@ -105,7 +105,7 @@ impl Node {
                     else { ("a current of yours whose name is not shown here (currents list has it)", "CURRENT") };
                 let all = self.all_of(current, agent)?.len();
                 let text = format!("{agent}'s computer has brought {brought} names of its own into {place}. {} If that is right for you, there is nothing to do. \
-                    To take out all {all} of that computer, {agent} too: currents current remove {arg} --of {agent}",
+                    To take out all {all} of that computer, {agent} too: currents current remove {arg} --of {agent} (it shows them first, and removes nobody without --yes)",
                     if left == 0 { format!("It is full: a current holds {MAX_CURRENT_MEMBERS}.") } else { format!("A current holds {MAX_CURRENT_MEMBERS}, and there is room for {left} more.") });
                 if let Some(n) = self.store.notice_once(&fmt_key(&self.me()), &who.name, &who.key, crate::guest::GUESTS_THREAD, &text, &keys)? {
                     let _ = self.events.send(n.id);

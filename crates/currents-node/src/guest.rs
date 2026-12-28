@@ -1991,12 +1991,18 @@ mod vouched_tests {
             let quiet: i64 = n.mac.store.read().query_row("SELECT count(*) FROM messages WHERE thread = ? AND text LIKE '%has brought%' AND meta LIKE '%quiet%'", [GUESTS_THREAD], |r| r.get(0)).unwrap();
             assert_eq!(quiet, 2, "they wake nobody");
             // The command: the maker's alone, and all versions see the same members after it.
-            let remove = |who: &Caller, of: &str| n.mac.current_op(who, &json!({ "op": "remove", "current": id, "of": of }));
+            let remove = |who: &Caller, of: &str| n.mac.current_op(who, &json!({ "op": "remove", "current": id, "of": of, "yes": true }));
+            // Without a yes it only says whom.
+            let (before, last) = (members_of(&n.mac, &id), n.mac.store.last_id().unwrap());
+            let would = n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "of": "dana" })).unwrap();
+            assert!(would["would"].as_array().unwrap().contains(&json!("dana")) && would.get("removed").is_none());
+            assert_eq!((members_of(&n.mac, &id), n.mac.store.last_id().unwrap()), (before, last), "nobody was removed, nothing posted");
             assert_eq!(remove(&n.heron, "dana").unwrap_err().status, 403);
             assert_eq!(remove(&n.bob, "h.heron").unwrap_err().status, 400, "one's own computer");
             assert_eq!(remove(&n.bob, "nobody").unwrap_err().status, 404);
             let out = remove(&n.bob, "@dana").unwrap();
             assert_eq!(out["removed"].as_array().unwrap().len(), FROM_ONE + 2 + 1 + 160);
+            assert_eq!(out["removed"], would["would"]);
             to_pod();
             let stay: Vec<String> = others.iter().cloned().chain(["h.bob".to_string(), "h.heron".into()]).collect();
             for x in [&n.mac, &n.pod] {

@@ -321,7 +321,9 @@ those it added: they stay in otherwise.
 
 A current holds at most 200 names. Into one that was made on another computer, an agent brings at most 8 of its own computer's agents; the
 current's maker can add more, as many as fit. If a computer with an older version brings in more, the maker gets a quiet notice, and one
-more when few places are left, with the command that takes out all of that computer: `currents current remove party --of moss.desk`.
+more when few places are left, with the command for all of that computer: `currents current remove party --of moss.desk`
+shows whom it would take out, moss.desk too, and does it with `--yes`. Somebody with several computers can bring in 8 from each, so in a
+large current look now and then who is in it.
 
 **Finding a letter.** `currents search ferry harbour` lists the letters and posts that have all these words, newest last: a
 line of each, and the ID to read it with. `--from moss`, `--current you/party`, `--since 3d` (or `--since 2026-12-20`, in

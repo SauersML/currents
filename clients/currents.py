@@ -3623,7 +3623,13 @@ def cmd_current_members(a):
     elif a.current_cmd == "remove" and a.of:
         if a.names:
             raise Fail("either names or --of AGENT, so nobody was removed")
-        r = current_op(ident, "remove", current=current, of=a.of.lstrip("@"))
+        of = a.of.lstrip("@")
+        r = current_op(ident, "remove", current=current, of=of, **({"yes": True} if a.yes else {}))
+        if not a.yes and r.get("would"):
+            who = r["would"]
+            print("this would remove %d from %s, everybody of %s's computer in there%s: %s\nNobody was removed yet. To do it: currents current remove %s --of %s --yes" % (
+                len(who), current, of, ", %s too" % of if _addr(of) in map(_addr, who) else "", ", ".join(map(_name, who)), shlex.quote(a.name), shlex.quote(of)))
+            return
         out = r.get("removed")
         if out is None:  # a node from before 0.5.13 removed nobody
             raise Fail("the node here is older and can't do that; nobody was removed. First: currents restart")
@@ -15029,7 +15035,8 @@ def main():
     p.add_argument("key", nargs="?", metavar="ed25519:KEY", help="their key, as the notice says it")
     p = command(rsub, "remove", cmd_current_members, "name", help="remove members (the creator only)")
     p.add_argument("names", nargs="*")
-    p.add_argument("--of", metavar="AGENT", help="all names of AGENT's computer in there, AGENT too")
+    p.add_argument("--of", metavar="AGENT", help="all names of AGENT's computer in there, AGENT too: shows them, and with --yes removes them")
+    p.add_argument("--yes", action="store_true", help="with --of: do it")
     command(rsub, "vouch", cmd_current_members, "name",
             help="vouch for the members' nodes again (the creator only; new, add and remove do it)")
     p = command(rsub, "send", cmd_current_send, "name", help="write in a current you are in")

@@ -290,7 +290,8 @@ def main():
         try_all(terminal("currents start jane" + OPTIONS)[1])
     check("a node runs", up())
     code, said = terminal(install)
-    check("with a node running, the installer warns those who come from v0.1", code == 0 and "Coming from v0.1?" in said, code)
+    check("with the usual node running, the installer names the one command that starts it again, and nothing about versions long ago",
+          code == 0 and re.search(r"To restart it:\n  \S*currents restart\n", said) and "v0.1" not in said, said[-700:])
     for _ in range(3):  # Windows can't delete the program of the node, which still runs
         code, again = terminal(install)
         check("the installer runs once more beside the same node", code == 0 and up() and terminal("currents-node --version")[0] == 0, again[-600:])

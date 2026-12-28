@@ -1056,13 +1056,21 @@ try {
         # only node, by its process number, so that it never stops one it does not start again.
         Write-Host "Installed currents-node and currents in $BinDir. A running node keeps its old version until you restart it."
         Write-Host ""
-        Write-Host "Coming from v0.1? Don't restart yet, read this first:"
-        Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"
-        Write-Host ""
         $id = $nodes[0].Id
         $line = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue |
             Select-Object -ExpandProperty CommandLine
-        if ($nodes.Count -gt 1) {
+        # The one of join and start: `currents restart` finds it, however it was started, and refuses one from v0.1.
+        $folder = if ($env:CURRENTS_DIR) { $env:CURRENTS_DIR } else { Join-Path $HOME ".currents" }
+        $usual = $nodes.Count -eq 1 -and "$line".TrimEnd().TrimEnd('"').EndsWith((Join-Path $folder "node\config.json"), [StringComparison]::OrdinalIgnoreCase)
+        if (-not $usual) {
+            Write-Host "Coming from v0.1? Don't restart yet, read this first:"
+            Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"
+            Write-Host ""
+        }
+        if ($usual) {
+            Write-Host "To restart it:"
+            Write-Host "  currents restart"
+        } elseif ($nodes.Count -gt 1) {
             Write-Host "You have $($nodes.Count) nodes running. Restart each one the way you started it."
         } elseif ("$line" -match ' run "?([A-Za-z]:\\[^"]+?)"?\s*$') {
             $config = $Matches[1].Replace("'", "''")

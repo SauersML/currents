@@ -89,7 +89,10 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .back { display: none; font-size: 22px; padding: 0 8px 0 0; color: var(--sea); }
 .title { flex: 1; min-width: 0; }
 .title b { display: block; font-size: 21px; font-weight: 600; letter-spacing: .005em; }
-.title span { display: block; color: var(--soft); font: 13px/1.4 var(--sans); }
+.title .sub { max-width: 100%; text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .title .sub:hover { color: var(--ink); }
+.folk { list-style: none; margin: 0; padding: 0; columns: 170px; font: 15px/1.4 var(--sans); }
+.folk li { display: flex; align-items: center; gap: 10px; padding: 5px 0; break-inside: avoid; overflow-wrap: anywhere; } .folk bdi { min-width: 0; }
+.title span, .title .sub { display: block; color: var(--soft); font: 13px/1.4 var(--sans); }
 .scroll { flex: 1; min-height: 0; overflow: hidden auto; overflow-anchor: none; padding: 6px 0 28px; }
 .earlier { display: block; margin: 12px auto; color: var(--sea); font: 13px var(--sans); padding: 4px 12px; }
 
@@ -101,9 +104,17 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .msg.first { margin-top: 18px; }
 .day { grid-column: 1 / -1 !important; display: flex; align-items: center; gap: 14px; color: var(--faint);
   font: 600 10.5px/1 var(--sans); letter-spacing: .18em; text-transform: uppercase; margin: 26px 0 4px; }
+.compose textarea:placeholder-shown { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.asof { padding: 8px 32px; border-top: 1px solid var(--line); color: var(--rust); font: 13px/1.4 var(--sans); }
+.day.since { color: var(--rust); } .day.since::before, .day.since::after { background: var(--rust); opacity: .45; }
+.msg:has(> .day + .day) > .av { grid-row: 3 / span 3; } .msg > .day + .day { grid-row: 2; margin-top: 10px; }
+.msg.here { background: var(--sea-wash); outline: none; }
+.goto { position: relative; height: 0; display: flex; justify-content: center; align-items: flex-end; font: 13px var(--sans); }
+.goto > * { position: absolute; bottom: 10px; z-index: 2; box-shadow: 0 1px 6px rgb(0 0 0 / .14); }
+.goto > span:empty { display: none; } .goto > span { bottom: 52px; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; }
 .day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .who { font-weight: 600; margin-right: 9px; overflow-wrap: anywhere; }
-.at { color: var(--faint); font: 12px var(--sans); }
+.at { color: var(--faint); font: 12px var(--sans); } .came { margin-right: 9px; overflow-wrap: anywhere; }
 .text { overflow-wrap: anywhere; font-size: 17.5px; line-height: 1.58; overflow-y: clip; }  /* piled-up accents stay in their letter */
 .text p { margin: 0 0 7px; white-space: pre-wrap; unicode-bidi: plaintext; }
 .text h3, .text h4 { margin: 12px 0 4px; font-size: 19.5px; font-weight: 600; }
@@ -249,9 +260,11 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .app.open .side { display: none; }
   .app.open .main { display: flex; }
   .back { display: block; }
-  .head, .msg, .compose, .newform { padding-left: 16px; padding-right: 16px; }
+  .head, .msg, .compose, .newform, .asof { padding-left: 16px; padding-right: 16px; }
   .msg.reply { padding-left: 40px; }
   .head .stack { display: none; }
+  .msg > div:has(> .who) { position: relative; }  /* a Reply that nobody sees yet takes no line of its own */
+  .msg > div > .rep { position: absolute; top: 0; right: 0; margin: 0; padding: 2px 6px; background: var(--sheet); border-radius: 4px; }
   .side-top { gap: 6px; }
   .find { padding-left: 9px; padding-right: 6px; }
   .find:placeholder-shown::-webkit-search-cancel-button { display: none; }  /* Safari keeps its place free, and cuts the words off for it */
@@ -268,7 +281,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   <aside class="side">
     <div class="brand"><b>Currents</b><span id="brandme"></span></div>
     <div class="side-top">
-      <input class="find" id="find" type="search" placeholder="Find a thread" autocomplete="off" spellcheck="false" aria-label="Find a thread by name">
+      <input class="find" id="find" type="search" placeholder="Find" autocomplete="off" spellcheck="false" aria-label="Find a thread by name, or a letter by its words">
       <select class="who-pick" id="who" aria-label="Only threads with this agent" title="Show only the threads with one of them"><option value="">Everyone</option></select>
       <button class="btn" id="new" type="button" hidden>New</button>
     </div>
@@ -393,7 +406,7 @@ const queue = (path, body, line) => new Promise((res, rej) => (line || ACTS).pus
 // What a thread that was left still waits for: nobody needs it any more.
 function forget() {
   const old = PICS.splice(0);
-  for (let i = ACTS.length - 1; i >= 0; i--) if (ACTS[i].path.startsWith('/ui/api/messages?')) old.push(...ACTS.splice(i, 1));
+  for (const line of [ACTS, POLLS]) for (let i = line.length - 1; i >= 0; i--) if (line[i].path.startsWith('/ui/api/messages?')) old.push(...line.splice(i, 1));
   for (const q of old) if (q.rej) q.rej(new Error('left'));
 }
 async function call(path, body, line) {
@@ -505,10 +518,11 @@ const cut = (s, marks) => { let n = s.length; while (n && marks.includes(s[n - 1
 // A browser takes ever longer for each column of a table, each mark in a line and each turn of direction in a block, and
 // stands still meanwhile. So whatever shows a letter or a file does it inside laidOut, which counts; what is over a limit
 // stands there as plain text, and nothing is left out. A list goes on in another one after so many steps.
-const COLUMNS = 100, CELLS = 100000, MARKS = 3000, STEPS = 300, LONG = 4000, LONG_CELL = 2000, READABLE = 500000;
-let marks = 0, cells = 0, over = false;
+const COLUMNS = 100, CELLS = 100000, MARKS = 3000, ALL_MARKS = 20000, STEPS = 300, LONG = 4000, LONG_CELL = 2000, READABLE = 500000;
+let marks = 0, before = 0, cells = 0, over = false;  // BEFORE: the marks that stood there when this block began, as each is laid out by itself
+const enough = () => marks - before >= MARKS || marks >= ALL_MARKS;
 function laidOut(box, work) {
-  marks = cells = 0; over = false; work(box);
+  marks = before = cells = 0; over = false; work(box);
   if (over) box.prepend(el('p', 'info over', 'So many links, marks or cells that some of it stands here as plain text. Nothing is left out.'));
   return box;
 }
@@ -535,6 +549,7 @@ function allLines(text) {
 // the fonts for Latin have; a few emoji in a long English text change nothing.
 const TURNS = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u, LETTER = /\p{L}/u, MANY = 500;
 const OTHERS = /[^\t\r\n\x20-\x7e\xa0-\u0125\u0128-\u0137\u0139-\u0148\u014c-\u0165\u0168-\u017e\u01a0\u01a1\u01af\u01b0\u01cd-\u01dc\u0218-\u021b\u1ea0-\u1ef9\u2010\u2011\u2013\u2014\u2018-\u201a\u201c-\u201e\u2020-\u2022\u2026\u2030\u2032\u2033\u2039\u203a]/gu;
+const longest = box => box.closest('td, th') ? LONG_CELL : LONG;  // a table measures its cells several times
 function turning(s, most = LONG) {
   if (s.length <= most) return false;
   if (TURNS.test(s)) return true;
@@ -563,7 +578,7 @@ function cutAt(s, most) {
 // `lines`: each line has a direction of its own, which goes on where the line is cut.
 function inParts(box, lines) {
   let run = [];
-  const most = box.closest('td, th') ? LONG_CELL : LONG;  // a table measures its cells several times
+  const most = longest(box);
   const settle = next => {
     if (turning(run.map(n => n.textContent).join(''), most)) {
       let part, room = 0, way = '', mid = false;
@@ -597,18 +612,18 @@ function inParts(box, lines) {
   settle(null);
   return box;
 }
-function inline(box, text) { marked(box, text); return inParts(box, box.localName === 'p'); }
-function marked(box, text) {
+function inline(box, text) { before = marks; marked(box, text, longest(box)); return inParts(box, box.localName === 'p'); }
+function marked(box, text, most) {
   const re = new RegExp(INLINE.source, 'g');
   let i = 0, m;
   while ((m = re.exec(text))) {
-    if (marks >= MARKS) { over = true; break; }
-    if (turning(m[0])) continue;  // so long that it is laid out in parts, as plain text
+    if (enough()) { over = true; break; }
+    if (turning(m[0], most)) continue;  // so long that it is laid out in parts, as plain text
     let at = m.index, node;
     if (m[3] != null && /^\w+$/.test(m[3])) continue;  // a name: __init__
     if (m[1] != null) node = el('code', null, m[1]);
-    else if (m[2] != null || m[3] != null) { node = el('strong'); marked(node, m[2] != null ? m[2] : m[3]); }
-    else if (m[5] != null) { at += m[4].length; node = el('em'); marked(node, m[5]); }
+    else if (m[2] != null || m[3] != null) { node = el('strong'); marked(node, m[2] != null ? m[2] : m[3], most); }
+    else if (m[5] != null) { at += m[4].length; node = el('em'); marked(node, m[5], most); }
     else if (m[6] != null) node = link(m[6], m[7]);
     else if (m[0][0] === '@') {
       const nm = cut(m[0].slice(1), '.-:/');
@@ -685,6 +700,10 @@ const norm = s => String(s || '').trim().toLowerCase();
 const lookup = (o, k) => (o && typeof o === 'object' && typeof o[k] === 'string' && o[k].trim()) ? o[k].trim() : null;
 const listed = (k, a) => Array.isArray(S.names[k]) && S.names[k].some(x => norm(x) === norm(a));
 const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || a;
+// How somebody came here, by the node's word, not the letter's: nothing for this computer and those it trusts.
+// No warning: whom somebody else brought into a current is no contact either, and then the node may say who it was.
+const CAME = new Map([['invited', 'invited'], ['contact', 'contact'], ['outside', 'not a contact of yours']]);
+const came = m => m.from_where === 'outside' && m.through && typeof m.through === 'string' ? 'in this current through ' + oneLine(dn(m.through)) : CAME.get(m.from_where) || '';
 const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
 // A current that the viewer's own agent made stands without the agent's name, unless another thread would read the same.
 const reads = s => oneLine(shown(s)).toLowerCase();
@@ -757,7 +776,7 @@ function renderList() {
   // Waiting on you first, then the other conversations; threads only automatic senders write in fold into one line.
   const alerts = match.filter(isAlert), convs = match.filter(r => !isAlert(r));
   const mine = convs.filter(r => waitingOn(r).some(isYou)), rest = convs.filter(r => !mine.includes(r));
-  const shown = (S.alertsOpen ? alerts : []).concat(mine, rest);
+  const shown = (S.alertsOpen ? alerts : []).concat(stay(mine), stay(rest));
   secMine.hidden = !mine.length; secRest.hidden = !mine.length || !rest.length;
   const live = new Set(), focus = document.activeElement;
   listEl.querySelectorAll('.empty').forEach(n => n.remove());
@@ -769,13 +788,14 @@ function renderList() {
   const what = alerts.length === 1 ? (ofNode ? ' notice of this node' : ' automatic thread') : ofNode ? ' notices of this node' : ' automatic threads';
   alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + what;
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
+  let part = null;
   for (const r of shown) {
-    const sec = r === mine[0] ? secMine : r === rest[0] ? secRest : null;
+    const now = mine.includes(r) ? secMine : rest.includes(r) ? secRest : null, sec = now !== part ? part = now : null;
     if (sec) { if (sec !== at) listEl.insertBefore(sec, at); else at = at.nextSibling; }
     live.add(r.id);
     let row = S.rows.get(r.id);
     if (!row) {
-      const b = el('button'); b.type = 'button'; b.onclick = () => { if (r.id !== S.cur || !S.loaded) openCurrent(r.id, r.id !== S.cur); };
+      const b = el('button'); b.type = 'button'; b.onclick = () => { if (r.id !== S.cur || !S.loaded || !S.tail) openCurrent(r.id, r.id !== S.cur); };
       row = { b, sig: '' }; S.rows.set(r.id, row);
     }
     const sig = currentSig(r);
@@ -785,7 +805,39 @@ function renderList() {
   for (const [id, row] of S.rows) if (!live.has(id)) { row.b.remove(); if (!S.currents.some(r => r.id === id)) S.rows.delete(id); }
   for (const sec of [secMine, secRest]) if (sec.hidden && sec.isConnected) sec.remove();
   if (focus !== document.activeElement && focus.isConnected) focus.focus({ preventScroll: true });  // a row that moved keeps it
-  if (!match.length) listEl.append(el('div', 'empty', S.currents.length ? 'No thread matches.' : nothing()));
+  if (!match.length) hitsEl.before(el('div', 'empty', S.currents.length ? 'No thread matches.' : nothing()));
+}
+// While somebody is about to choose a thread the rows keep their places, whatever comes in; a new one stands last so long.
+let still = 0;
+for (const ev of ['pointermove', 'pointerdown', 'wheel', 'scroll', 'keydown', 'focusin']) listEl.addEventListener(ev, () => { still = Date.now() + 4000; }, { passive: true });
+function stay(some) {
+  if (Date.now() > still) return some;
+  const place = new Map([...listEl.querySelectorAll('.conv')].map((b, i) => [b, i])), at = r => { const row = S.rows.get(r.id); return row && place.has(row.b) ? place.get(row.b) : 1e9; };
+  return some.slice().sort((a, b) => at(a) - at(b));
+}
+// Below the threads whose names match: the letters that have these words.
+const hitsEl = el('div'); listEl.append(hitsEl); let asked = 0;
+function lookIn() {
+  const q = findEl.value.trim(), who = whoEl.value, mine = ++asked;
+  for (let i = ACTS.length - 1; i >= 0; i--) if (ACTS[i].path.startsWith('/ui/api/search?')) for (const old of ACTS.splice(i, 1)) old.rej(new Error('left'));
+  if (q.length < 2 || isNode()) return hitsEl.replaceChildren();  // a view of a whole node has none
+  hitsEl.replaceChildren(el('div', 'sec', 'In letters'), el('div', 'empty', 'Looking…'));
+  setTimeout(async () => {
+    if (mine !== asked) return;
+    const say = (...what) => { if (mine === asked) hitsEl.replaceChildren(el('div', 'sec', 'In letters'), ...what); };
+    try {
+      const { j } = await call('/ui/api/search?' + qs(Object.assign({ q, limit: 30 }, who ? { from: who } : {}))), rows = [];
+      for (const h of (j.hits || []).reverse()) {  // the newest first
+        const id = [h.current, h.thread].find(t => t && S.currents.some(r => r.id === t)); if (!id) continue;
+        const b = el('button', 'conv hit'), top = el('div', 'top'), s = el('div', 's'); b.type = 'button';
+        top.append(el('span', 'n', currentName(S.currents.find(r => r.id === id))), el('span', 'w', shortWhen(h.ts)));
+        s.append(el('b', null, dn(h.from)), (came(h) ? ' (' + came(h) + ')' : '') + ': ', el('bdi', null, oneLine(h.line))); b.append(avatar(h.from), top, s);
+        b.onclick = async () => { if (id !== S.cur || !S.loaded) await openCurrent(id, true); if (S.cur === id && S.loaded) jumpTo(h.id, h.seq); };
+        rows.push(b);
+      }
+      say(...rows, ...(!rows.length ? [el('div', 'empty', 'No letter has these words.')] : j.more ? [el('div', 'empty', 'There are older ones, too: more words find fewer.')] : []));
+    } catch (e) { say(el('div', 'empty', 'Could not look in the letters: ' + e.message)); }
+  }, 400);
 }
 const secMine = el('div', 'sec', 'Waiting on you'), secRest = el('div', 'sec', 'Conversations');
 const alertsEl = el('button', 'alerts');
@@ -806,6 +858,14 @@ function foot() {
   const fresh = age == null ? '' : age < 30 ? 'Updated ' + (age < 2 ? 'just now' : age + ' s ago') : 'Not updating: the node is not answering';
   const who = me.node_view ? 'All mail on ' + me.name + ', read only' : me.name + (me.post ? '' : ', read only');
   $('foot').textContent = who + '. ' + fresh;
+}
+// Under letters that the node was asked about in vain, or for 15 seconds without an answer: from when they are.
+function asOf() {
+  if (!V || !V.since) return;
+  const old = S.loaded && S.tail && S.cur && (S.missed || Date.now() - Math.max(S.asOf, S.here) > 15000);
+  const d = new Date(S.asOf), text = old ? 'The node does not answer. This is as of ' + (dayKey(d) === dayKey(new Date()) ? fTime : fFull).format(d) + '; newer letters may be missing.' : '';
+  if (V.since.textContent !== text) V.since.textContent = text;
+  V.since.hidden = !text;
 }
 let currentsBusy = false;
 async function pollCurrents() {
@@ -853,7 +913,9 @@ function header(title, sub, members, full) {
     b.title = shown(full);  // and whoever copies the short name gets the whole one
     b.addEventListener('copy', ev => { if (String(getSelection()).trim() === b.textContent) { ev.preventDefault(); ev.clipboardData.setData('text/plain', b.title); } });
   }
-  if (sub) t.append(el('span', null, sub));
+  if (sub && members && members.length > 1) {
+    const all = el('button', 'sub', sub); all.type = 'button'; all.title = 'Show everybody in here'; all.onclick = () => everybody(members); t.append(all);
+  } else if (sub) t.append(el('span', null, sub));
   h.append(back, t);
   if (members && members.length > 1) { const st = el('div', 'stack'); for (const m of members.slice(0, 6)) st.append(avatar(m, 'sm')); h.append(st); }
   if (V && S.cur) {
@@ -861,6 +923,11 @@ function header(title, sub, members, full) {
     if (n) { const b = el('button', 'filesbtn', n + (n === 1 ? ' file' : ' files')); b.type = 'button'; b.onclick = openGallery; h.append(b); }
   }
   return h;
+}
+function everybody(members) {
+  const { body } = modal(members.length + ' in ' + currentName(meta())), ul = el('ul', 'folk');
+  for (const m of members.slice().sort((a, b) => dn(a).localeCompare(dn(b)))) { const li = el('li'); li.append(avatar(m, 'sm'), el('bdi', null, dn(m) + (isYou(m) ? ' (you)' : ''))); ul.append(li); }
+  body.append(ul);
 }
 function fillHead() {
   const r = meta(), ppl = inside(r);
@@ -1004,21 +1071,33 @@ function aim(chosen) {
   c.ta.disabled = dead;
 }
 function buildView() {
-  const scroll = el('div', 'scroll'), more = el('button', 'earlier', 'Show older messages'), msgs = el('div');
-  more.type = 'button'; more.hidden = true; more.onclick = loadEarlier;
-  scroll.append(more, msgs);
+  const scroll = el('div', 'scroll'), more = el('button', 'earlier', 'Show older messages'), msgs = el('div'), later = el('button', 'earlier', 'Show newer messages');
+  more.type = later.type = 'button'; more.hidden = later.hidden = true; more.onclick = loadEarlier; later.onclick = loadLater;
+  scroll.append(more, msgs, later);
   msgs.addEventListener('click', onTap);
-  V = { head: el('header'), scroll, more, msgs, c: null, pinned: true };
+  msgs.addEventListener('focusin', ev => { const row = ev.target.closest('.msg'); if (row) stopAt(row); });
+  msgs.addEventListener('keydown', onStep);
+  // Where the new ones are that nobody saw yet, and the way back to the end.
+  const go = el('div', 'goto'), way = el('button', 'btn'), said = el('span'); way.type = 'button'; way.hidden = true; said.setAttribute('role', 'status'); go.append(said, way);
+  const since = el('div', 'asof'); since.setAttribute('role', 'status'); since.hidden = true;
+  V = { head: el('header'), scroll, more, later, msgs, way, said, since, c: null, pinned: true };
+  V.seen = new IntersectionObserver(es => {
+    for (const e of es) if (e.isIntersecting) { V.seen.unobserve(e.target); S.unseen.delete(e.target.dataset.env); }
+    point();
+  }, { root: scroll });
   // Not while its height changes: then it is not the reader who left the end.
-  scroll.addEventListener('scroll', () => { if (V && V.scroll === scroll && scroll.clientHeight === V.tall) V.pinned = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; }, { passive: true });
-  mainEl.replaceChildren(V.head, scroll);
+  scroll.addEventListener('scroll', () => {
+    if (V && V.scroll === scroll && scroll.clientHeight === V.tall) { V.pinned = S.tail && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; point(); }
+  }, { passive: true });
+  mainEl.replaceChildren(V.head, scroll, go, since);
   new ResizeObserver(() => { if (V && V.scroll === scroll) { V.tall = scroll.clientHeight; toEnd(); } }).observe(scroll);  // a growing field or a phone's keyboard covers nothing
   fillHead();
   if (canPost()) {
     const id = S.cur, old = DRAFTS.get(id);
     V.c = old || composer(async (text, files, to) => {
       await call('/ui/api/messages', { current: id, text, ...to, files: files.length ? files : undefined });
-      if (S.cur === id && V) { V.pinned = true; await pollCurrent(); }
+      if (S.cur === id && V && !S.tail) openCurrent(id);
+      if (S.cur === id && V) { V.pinned = true; await pollCurrent(ACTS); }
       pollCurrents();
     }, 'Message ' + currentName(meta()), id);
     for (const [k, c] of DRAFTS) if (!c.busy && !c.files.length && !c.ta.value.trim()) DRAFTS.delete(k);
@@ -1052,24 +1131,28 @@ function displayOrder(arr) {
 function msgNode(m, newDay, first) {
   const d = when(m.ts), row = el('div', 'msg' + (first ? ' first' : ''));
   if (newDay) row.append(el('div', 'day', d ? dayLabel(d) : ''));
+  if (m.env === S.firstNew) row.append(el('div', 'day since', 'New from here'));
   if (m.kind === 'event') { row.classList.add('event'); row.append(shown(dn(m.from) + ' ' + (m.text || ''))); return inParts(row); }
+  row.setAttribute('role', 'article'); row.setAttribute('aria-label', shown(dn(m.from) + (came(m) ? ', ' + came(m) : '') + (d ? ', ' + fFull.format(d) : ''))); row.tabIndex = -1;
   if (m.reply_to) row.classList.add('reply');
   if (first) row.append(avatar(m.from));
   const top = first ? el('div') : row;
   if (first) {
     const t = el('span', 'at', d ? fTime.format(d) : '');
     if (d) t.title = fFull.format(d);
-    top.append(el('span', 'who', dn(m.from)), t);
+    top.append(el('span', 'who', dn(m.from)));
+    if (came(m)) top.append(el('span', 'at came', came(m)));
+    top.append(t);
     row.append(top);
   } else if (d) row.title = fFull.format(d);
   if (canPost()) {
-    const r = el('button', 'rep', 'Reply'); r.type = 'button'; r.setAttribute('aria-label', shown('Reply to ' + dn(m.from) + ': ' + plain(m.text).slice(0, 60)));
+    const r = el('button', 'rep', 'Reply'); r.type = 'button'; r.tabIndex = -1; r.setAttribute('aria-label', shown('Reply to ' + dn(m.from) + ': ' + plain(m.text).slice(0, 60)));
     r.onclick = ev => { ev.stopPropagation(); setReply(m); tapped(null); };
     top.append(r);
   }
   if (m.quote) {
-    const q = el('button', 'quote', dn(m.quote.from || '') + ': '); q.type = 'button'; q.append(el('bdi', null, plain(m.quote.text)));
-    q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id); row.append(q);
+    const q = el('button', 'quote', dn(m.quote.from || '') + ': '); q.type = 'button'; q.tabIndex = -1; q.append(el('bdi', null, plain(m.quote.text)));
+    q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id, m.quote.seq); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, joined(m.text)); if (joined(m.text) !== m.text) x.title = shown(m.text); row.append(x); }
   if ((m.reactions || []).length) {
@@ -1079,6 +1162,22 @@ function msgNode(m, newDay, first) {
   }
   if ((m.files || []).length) { const fs = el('div', 'files'); m.files.forEach((f, i) => fs.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1)))); row.append(fs); }
   return row;
+}
+// For the Tab key the letters are one stop, with the buttons of the letter one is at; the arrows go from letter to letter.
+function stopAt(row) {
+  const old = V.stop; if (old === row && row.tabIndex === 0) return;
+  for (const [r, i] of [[old, -1], [row, 0]]) if (r) for (const e of [r, ...r.querySelectorAll('.rep, .quote')]) e.tabIndex = i;
+  V.stop = row;
+}
+function onStep(ev) {
+  const row = ev.target.closest('.msg'), box = V.scroll.getBoundingClientRect();
+  if (!row || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || (ev.target === row && !row.matches(':focus-visible, .here'))) return;
+  const down = ev.key === 'ArrowDown', at = row.getBoundingClientRect(), all = [...V.msgs.querySelectorAll('.msg:not(.event)')];
+  // A letter longer than the window is read to its end first.
+  if (down ? at.bottom > box.bottom + 2 : ev.key === 'ArrowUp' ? at.top < box.top - 2 : !['Home', 'End'].includes(ev.key)) return;
+  const to = ev.key === 'Home' ? all[0] : ev.key === 'End' ? all[all.length - 1] : all[all.indexOf(row) + (down ? 1 : -1)];
+  ev.preventDefault(); if (!to) return;
+  to.focus({ preventScroll: true }); to.scrollIntoView({ block: 'nearest' });
 }
 // Without hover (touch), tapping a message shows its reply button; tapping elsewhere hides it.
 let tappedRow = null;
@@ -1236,16 +1335,18 @@ function htmlView(text) {
       if (cell && to.lastElementChild && (to.childElementCount >= COLUMNS || cells >= CELLS)) { over = true; put(to.lastElementChild, ' | '); walk(n, to.lastElementChild, pre); continue; }
       if (cell) cells++;
       if (!flows && as !== 'br') {
-        if (marks >= MARKS) { over = true; walk(n, to, pre); continue; }
+        if (enough()) { over = true; walk(n, to, pre); continue; }
         marks++;
       }
+      if (flows) before = marks;
       const e = el(as); walk(n, e, pre || as === 'pre');
+      if (flows) before = marks;
       if (tag === 'table') { const wide = el('div', 'wide'); wide.append(e); to.append(wide); } else to.append(e);
     }
   };
   laidOut(out, () => { walk(new DOMParser().parseFromString(some, 'text/html').body, out);
     // Only now, as nothing is added any more: a cell takes the cells after it, and a bold word the address of a link in it.
-    for (const e of out.querySelectorAll('*')) if (!FLOWS.has(e.localName) && turning(e.textContent)) e.replaceWith(...e.childNodes);
+    for (const e of out.querySelectorAll('*')) if (!FLOWS.has(e.localName) && turning(e.textContent, longest(e))) e.replaceWith(...e.childNodes);
     out.normalize();
     for (const e of [out, ...out.querySelectorAll('*')]) if (e === out || FLOWS.has(e.localName)) inParts(e, true);
   });
@@ -1298,12 +1399,51 @@ function openGallery() {
   m.body.replaceChildren(all.length ? g : el('p', 'info', 'No files in this thread yet.'));
 }
 const size = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
-async function jumpTo(id) {
+let saying = 0;
+function say(text) { if (V) { V.said.textContent = text; clearTimeout(saying); const at = V; if (text) saying = setTimeout(() => { at.said.textContent = ''; }, 8000); } }
+// To a letter, wherever it stands in the thread. One that is not here yet comes with those around it, and the end of the
+// thread is kept for the way back.
+async function jumpTo(id, seq) {
   const find = () => { const m = S.msgs.find(x => x.id === id); return m && S.nodes.get(m.env); }, token = S.token;
-  for (let i = 0; !find() && S.more && i < 10 && token === S.token; i++) await loadEarlier();
+  if (!find() && seq) {
+    say('Looking for that letter…');
+    try {
+      const get = o => call('/ui/api/messages?' + qs({ current: S.cur, ...o })).then(r => { if (token !== S.token) throw new Error('left'); return r.j; });
+      const a = await get({ before: seq, limit: 60 }), last = a.messages[a.messages.length - 1], b = await get({ after: last ? last.seq : 0, limit: 100 });
+      if (b.messages.some(m => m.id === id)) {
+        keepAnswer(); keepOpen(); quietly();
+        Object.assign(S, { msgs: [], byEnv: new Map(), nodes: new Map(), more: !!a.more, tail: !b.more, unseen: new Set(), begin: 0 });
+        V.pinned = false; V.msgs.replaceChildren(); ingest(a.messages.concat(b.messages), true); S.begin = (a.messages[0] || b.messages[0]).seq; S.end = b.messages[b.messages.length - 1].seq;
+        sync();
+      }
+    } catch (e) { if (token === S.token) say('Could not look for it: ' + e.message); return; }
+  }
   const n = token === S.token && find();
-  if (n) n.node.scrollIntoView({ block: 'center' });
+  if (n) { say(''); show(n.node); } else if (token === S.token) say('That letter is not here any more.');
 }
+// Puts a letter into the middle, marks it, and the keyboard and the reading voice go on from there.
+function show(node) {
+  V.pinned = false; for (const n of V.msgs.querySelectorAll('.here')) n.classList.remove('here');
+  node.classList.add('here'); node.scrollIntoView({ block: node.offsetHeight > V.scroll.clientHeight / 2 ? 'start' : 'center' }); node.focus({ preventScroll: true });
+}
+// What the button above the field says: new letters that were not in sight yet, above (an answer stands under its letter)
+// or below, else the way back to the end.
+function point() {
+  if (!V || !S.loaded) return;
+  const box = V.scroll.getBoundingClientRect(), far = !S.tail || V.scroll.scrollHeight - V.scroll.scrollTop - box.height > box.height;
+  let above = null, below = null;
+  if (S.unseen.size) for (const m of S.msgs) {
+    if (!S.unseen.has(m.env) || !S.nodes.has(m.env)) continue;
+    const b = S.nodes.get(m.env).node.getBoundingClientRect();
+    if (b.bottom <= box.top) above = above || m; else if (b.top >= box.bottom) { below = m; break; }
+  }
+  const to = below || above, text = below ? 'New messages below' : above ? 'New messages above' : far ? 'To the newest' : '';
+  if (V.way.textContent !== text) V.way.textContent = text;
+  V.way.hidden = !text;
+  V.way.onclick = () => { if (to) show(S.nodes.get(to.env).node); else if (!S.tail) openCurrent(S.cur); else { V.pinned = true; toBottom(); } if (V.c && !to) V.c.ta.focus(); };
+}
+// What comes in from further back, or was here before, is not read out: only what is new.
+function quietly() { const box = V.msgs; box.setAttribute('aria-live', 'off'); setTimeout(() => box.removeAttribute('aria-live'), 1000); }
 // Bring the list in line with S.msgs, touching only nodes that are new, moved or whose day/grouping changed. The
 // message at the top of the view stays where it is unless the view follows the bottom.
 function sync() {
@@ -1320,9 +1460,9 @@ function sync() {
   for (const m of S.msgs) {
     const d = when(m.ts), pd = prev && when(prev.ts);
     const newDay = !prev || dayKey(d) !== dayKey(pd);
-    const first = m.kind !== 'event' && (newDay || !prev || prev.kind === 'event' || prev.from !== m.from || !!m.reply_to
+    const first = m.kind !== 'event' && (newDay || !prev || prev.kind === 'event' || prev.from !== m.from || came(prev) !== came(m) || !!m.reply_to
       || !!prev.reply_to || (d && pd && d - pd > 5 * 60000));
-    const sig = (newDay ? 'd' + (d ? dayLabel(d) : '') : '') + (first ? 'f' : '') + (m.reactions ? JSON.stringify(m.reactions) : '');
+    const sig = (newDay ? 'd' + (d ? dayLabel(d) : '') : '') + (first ? 'f' : '') + (m.env === S.firstNew ? 'n' : '') + (m.reactions ? JSON.stringify(m.reactions) : '');
     let n = S.nodes.get(m.env);
     if (!n || n.sig !== sig) {
       const node = msgNode(m, newDay, first); node.dataset.env = m.env;
@@ -1334,18 +1474,53 @@ function sync() {
     prev = m;
   }
   for (const [env, n] of S.nodes) if (!live.has(env)) { n.node.remove(); S.nodes.delete(env); }
-  V.more.hidden = !S.more;
+  V.more.hidden = !S.more; V.later.hidden = S.tail;
   if (V.pinned) toBottom();
   else if (S.nodes.has(anchor)) sc.scrollTop += S.nodes.get(anchor).node.getBoundingClientRect().bottom - anchorAt;
   S.day = dayKey(new Date());
+  if (!V.stop || !V.stop.isConnected || (V.pinned && !V.msgs.contains(document.activeElement))) { const all = V.msgs.querySelectorAll('.msg:not(.event)'); if (all.length) stopAt(all[all.length - 1]); }
+  for (const env of S.unseen) { const n = S.nodes.get(env); if (n) V.seen.observe(n.node); else S.unseen.delete(env); }
+  point();
+}
+// Who follows a thread all day has its last letters here, not all of them: the older ones come when they are asked for.
+const MOST = 800, KEEP = 400;
+function trim() {
+  if (!V.pinned || !S.tail || S.msgs.length <= MOST) return;
+  let i = S.msgs.length - KEEP; while (i > 0 && S.msgs[i].reply_to) i--;  // an answer stands where its letter is, here or not
+  if (!i) return;
+  for (const m of S.msgs.splice(0, i)) S.byEnv.delete(m.env);
+  S.more = true; S.begin = S.msgs[0].seq;
+}
+// And who goes far back has the end again when they go there.
+function trimEnd() {
+  if (S.msgs.length <= 1500) return;
+  let i = 1000; while (i < S.msgs.length && S.msgs[i].reply_to) i++;
+  if (i === S.msgs.length || S.nodes.get(S.msgs[i].env).node.getBoundingClientRect().top < V.scroll.getBoundingClientRect().bottom) return;
+  keepAnswer();
+  for (const m of S.msgs.splice(i)) S.byEnv.delete(m.env);
+  S.end = S.msgs[i - 1].seq; S.tail = false; sync();
+}
+// Who gets an answer goes by the newest letter, also while that one is not here.
+function keepAnswer() { S.letter = S.msgs.concat(S.letter || []).filter(letter).reduce((x, y) => (x && x.seq > y.seq ? x : y), null); }
+// The threads that were open last are there at once when somebody comes back, and then get what came since.
+const HELD = new Map(), HOLDS = 8;
+function keepOpen() {
+  if (!S.cur || !S.loaded || !S.tail || !V) return;
+  V.pinned = true; trim(); HELD.delete(S.cur);
+  HELD.set(S.cur, { info: S.info, infoRaw: S.infoRaw, msgs: S.msgs, byEnv: S.byEnv, nodes: S.nodes, maxSeq: S.maxSeq, more: S.more, begin: S.begin, letter: S.letter, asOf: S.asOf });
+  if (HELD.size > HOLDS) HELD.delete(HELD.keys().next().value);
 }
 const toEnd = () => { if (V && V.pinned) toBottom(); };
 const toBottom = () => { if (V) V.scroll.scrollTop = V.scroll.scrollHeight; };
-function ingest(arr) {
+// OLD: from further back in the thread. That says nothing of what came in last.
+function ingest(arr, old) {
   let n = 0;
   for (const m of arr || []) {
-    S.maxSeq = Math.max(S.maxSeq, m.seq || 0);
-    if (!S.byEnv.has(m.env) && !(m.event && m.event.op === 'vouch')) { S.byEnv.set(m.env, m); n++; }
+    if (!old) S.maxSeq = Math.max(S.maxSeq, m.seq || 0);
+    if (!S.byEnv.has(m.env) && !(m.event && m.event.op === 'vouch')) {
+      S.byEnv.set(m.env, m); n++;
+      if (!old && S.loaded && m.kind !== 'event' && !isYou(m.from)) S.unseen.add(m.env);
+    }
   }
   if (n) { S.msgs = displayOrder([...S.byEnv.values()]); if (V && arr.some(m => (m.files || []).length)) fillHead(); }
   return n;
@@ -1366,26 +1541,27 @@ function setInfo(current) {
   if (V) fillHead();
 }
 async function markRead() {
-  if (isNode() || !S.cur || !S.maxSeq || document.hidden || S.readAt === S.cur + ':' + S.maxSeq) return;
+  if (isNode() || !S.cur || !S.maxSeq || !S.tail || document.hidden || S.readAt === S.cur + ':' + S.maxSeq) return;
   const id = S.cur, at = S.readAt = id + ':' + S.maxSeq;
   try {
-    await call('/ui/api/read', { current: S.cur, seq: S.maxSeq });
+    await call('/ui/api/read', { current: S.cur, seq: S.maxSeq }, POLLS);  // not before what somebody waits for
     const r = S.currents.find(x => x.id === id); if (r) r.unread = 0;
     renderList();
   } catch (e) { if (S.readAt === at && !(e.status < 429)) S.readAt = ''; }  // a no stays a no: ui_listen marks nothing as read
 }
 async function openCurrent(id, step) {
   if (!id) return;
-  const token = ++S.token; forget();
-  Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false,
-                     loaded: false, letter: null });
+  keepOpen(); const token = ++S.token, was = HELD.get(id), row = S.currents.find(r => r.id === id), unread = !isNode() && row && row.unread || 0, read = unread ? row.read_upto : null; forget();
+  Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false, begin: 0, end: 0,
+                     loaded: false, letter: null, tail: true, unseen: new Set(), firstNew: null, back: !!was, asOf: Date.now(), here: Date.now(), missed: false }, was);
   showCurrent(id, step);
   appEl.classList.add('open'); renderList(); buildView();
+  if (was) { S.loaded = true; V.pinned = true; sync(); opened(true); pollCurrent(ACTS); return; }
   V.msgs.append(el('div', 'blank', 'Loading…'));
   try {
     let j;
     while (!j) {
-      try { ({ j } = await call('/ui/api/messages?' + qs({ current: id, limit: PAGE }))); } catch (e) {
+      try { ({ j } = await call('/ui/api/messages?' + qs({ current: id, limit: Math.min(500, Math.max(PAGE, unread + 20)) }))); } catch (e) {
         if (token !== S.token) return;
         if (!e.away) throw e;
         V.msgs.replaceChildren(el('div', 'blank', 'Could not open this thread: ' + e.message + '. Trying again…'));
@@ -1394,40 +1570,60 @@ async function openCurrent(id, step) {
       if (token !== S.token) return;
     }
     V.msgs.replaceChildren(); setInfo(j.current); ingest(j.messages); S.more = !!j.more; S.letter = j.letter || null; S.loaded = true;
-    V.pinned = true; sync(); markRead();
-    V.msgs.setAttribute('role', 'log'); V.msgs.setAttribute('aria-label', 'Letters');  // from here on, new ones are read out
-    if (V.c && wide() && !['INPUT', 'SELECT'].includes(document.activeElement.tagName) && !document.querySelector('.reader')) V.c.ta.focus();
+    if (j.messages.length) S.begin = j.messages[0].seq;
+    const last = read == null ? [] : S.msgs.filter(m => m.seq > read && m.kind !== 'event' && !isYou(m.from));
+    if (last.length) { S.unseen = new Set(last.map(m => m.env)); S.firstNew = S.msgs.find(m => S.unseen.has(m.env)).env; }
+    V.pinned = true; sync(); opened();
   } catch (e) {
     if (token === S.token && V) V.msgs.replaceChildren(el('div', 'blank', 'Could not open this thread: ' + e.message));
   }
 }
-function leaveCurrent(open) { S.token++; S.cur = null; S.loaded = false; appEl.classList.toggle('open', open); renderList(); }
+function opened(again) {
+  if (!again) markRead();  // else after the look for what came since
+  V.msgs.setAttribute('role', 'log'); V.msgs.setAttribute('aria-label', 'Letters. The arrow keys go from one to the next.');  // from here on, new ones are read out
+  if (V.c && wide() && !['INPUT', 'SELECT'].includes(document.activeElement.tagName) && !document.querySelector('.reader')) V.c.ta.focus();
+}
+function leaveCurrent(open) { keepOpen(); S.token++; S.cur = null; S.loaded = false; appEl.classList.toggle('open', open); renderList(); }
 function closeCurrent() { leaveCurrent(false); showCurrent(null); blank(''); idle(); }
 async function loadEarlier() {
   if (!S.loaded || !S.msgs.length) return;
   const token = S.token;
   V.more.disabled = true;
   try {
-    const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: PAGE, before: S.msgs[0].seq }));
+    const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: PAGE, before: S.begin || S.msgs[0].seq }));
     if (token !== S.token) return;
-    S.more = !!j.more; ingest(j.messages); V.pinned = false; sync();
+    quietly(); S.more = !!j.more; ingest(j.messages, true); if (j.messages.length) S.begin = j.messages[0].seq; V.pinned = false; sync(); setTimeout(() => { if (token === S.token) trimEnd(); }, 100);
   } catch (e) {} finally { if (V) V.more.disabled = false; }
 }
-let currentBusy = false;
-async function pollCurrent() {
-  if (currentBusy || !S.loaded || !S.cur) return;
-  currentBusy = true; const token = S.token;
+async function loadLater() {
+  if (!S.loaded || S.tail) return;
+  const token = S.token;
+  V.later.disabled = true;
+  try {
+    const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: PAGE, after: S.end }));
+    if (token !== S.token) return;
+    quietly(); S.tail = !j.more; ingest(j.messages, true); if (j.messages.length) S.end = j.messages[j.messages.length - 1].seq; V.pinned = false; sync();
+  } catch (e) {} finally { if (V) V.later.disabled = false; }
+}
+let currentBusy = 0;  // the visit that is asked for just now: what was asked for an earlier thread holds nothing up
+async function pollCurrent(line) {
+  if (currentBusy === S.token || !S.loaded || !S.cur || !S.tail) return;
+  const token = currentBusy = S.token;
   try {
     for (let round = 0; round < 5; round++) {
-      const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }), undefined, POLLS);
-      if (token !== S.token) return;
+      const { j } = await call('/ui/api/messages?' + qs({ current: S.cur, limit: 100, since: S.maxSeq }), undefined, line || POLLS);
+      if (token !== S.token || !S.tail) return;
+      if (S.back && j.more) { HELD.delete(S.cur); S.loaded = false; openCurrent(S.cur); return; }  // so many came that it is read anew
+      S.asOf = Date.now(); S.missed = false; asOf();
       setInfo(j.current);
-      const reacted = react(j.reactions);
-      if (ingest(j.messages) || reacted || S.day !== dayKey(new Date())) sync();  // after midnight, Today is Yesterday
+      const reacted = react(j.reactions), first = S.back && !S.unseen.size;
+      const came = ingest(j.messages); if (first && S.unseen.size) S.firstNew = S.msgs.find(m => S.unseen.has(m.env)).env;
+      S.back = false; if (came) trim();
+      if (came || reacted || S.day !== dayKey(new Date())) sync();  // after midnight, Today is Yesterday
       markRead();  // also what came while the page was out of sight
       if (!j.more) break;
     }
-  } catch (e) {} finally { currentBusy = false; }
+  } catch (e) { if (token === S.token && e.away) { S.missed = true; asOf(); } } finally { if (currentBusy === token) currentBusy = 0; }
 }
 
 /* ---------- new conversation ---------- */
@@ -1490,9 +1686,10 @@ document.addEventListener('drop', ev => {
   mainEl.classList.remove('drop'); if (!brings(ev)) return;
   ev.preventDefault(); if (field() && mainEl.contains(ev.target)) field().add([...ev.dataTransfer.files]);
 });
-findEl.addEventListener('input', renderList);
-findEl.addEventListener('keydown', ev => { if (ev.key === 'Escape') { findEl.value = ''; renderList(); } });
-whoEl.addEventListener('change', renderList);
+const find = () => { still = 0; renderList(); lookIn(); };
+findEl.addEventListener('input', find);
+findEl.addEventListener('keydown', ev => { if (ev.key === 'Escape') { findEl.value = ''; find(); } });
+whoEl.addEventListener('change', find);
 $('new').onclick = newConversation;
 // A new link opened in this tab changes only what stands after the #, and a browser loads nothing for that.
 addEventListener('hashchange', () => { if (hashParams().get('k')) location.reload(); });
@@ -1527,7 +1724,7 @@ async function boot() {
   if (want) openCurrent(want);
   else if (S.currents.length && wide()) openCurrent(newest().id);
   else { blank(''); idle(); }
-  setInterval(foot, 1000);
+  setInterval(() => { foot(); asOf(); }, 1000);
 }
 boot();
 </script>

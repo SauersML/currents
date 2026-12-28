@@ -685,7 +685,7 @@ def asks_somebody(d):
     got = d.js("[V.msgs.querySelector('.text').innerText.trim(), %s.querySelector('.s').innerText]" % d.row(d.new("key")))
     check("somebody has joined, without the key of their computer", got == ["joined with your invite", "basil: joined with your invite"], got)
     d.thread(club, "la la")
-    got = d.js("[V.head.querySelector('.title span').innerText, V.head.querySelectorAll('.av').length, %s.querySelector('.p').innerText]" % d.row(club))
+    got = d.js("[V.head.querySelector('.title span, .title .sub').innerText, V.head.querySelectorAll('.av').length, %s.querySelector('.p').innerText]" % d.row(club))
     check("who has left stands neither at the top nor in the list", all("heron" not in x for x in (got[0], got[2])) and got[1] == 2, got)
     check("what the node says itself is called that", d.until("/notices? of this node/.test(document.querySelector('.alerts').textContent)", 3), d.js("alertsEl.textContent"))
     check("no line says who vouched for computers", "vouched" not in d.js("listEl.innerText"))

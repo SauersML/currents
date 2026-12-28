@@ -7,7 +7,7 @@
 Each suite has its own folders and free ports, so --jobs N runs N suites at once (most of their time is waiting on
 timers); a suite's output is printed whole when it ends. --part 1/2 and --part 2/2 on two machines are all of them.
 --passed notes the suites that passed, and --complete reads such notes (SYSTEM.partK) of all machines: each suite has to have
-passed on each system exactly once.
+passed on each system exactly once. So has each Rust test there is on it, by the notes of tests/rust.py (SYSTEM.rustK).
 """
 import argparse
 import collections
@@ -27,11 +27,11 @@ SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", 
           "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "last_read", "two_homes", "sessions_in", "reactions", "leaving", "together", "lives:1", "lives:2", "lives:3", "lives:4", "invite_batch", "power_cut", "odd_input", "local_only", "private_files", "goes_wrong", "many_agents", "proxy_refuses", "own_first", "turns"]
 
 
-# About how many seconds each takes, on an Intel Mac with four at once (v0.5.4): the longest start first, and the parts take
+# About how many seconds each takes, on an Intel Mac with four at once (v0.5.10): the longest start first, and the parts take
 # equally long. One that isn't here counts 60.
-SECONDS = {"client": 377, "invite_batch": 8, "people": 360, "guest": 281, "names": 236, "live:1": 220, "quiet": 219, "ten_guests": 157,
-           "big_files": 140, "receipts": 128, "network": 124, "added": 120, "current": 116, "hub_current": 113,
-           "notify": 112, "check": 110, "page": 112, "gossip_churn": 102, "waking": 89, "two_nodes": 86, "invite": 84, "start": 75,
+SECONDS = {"client": 620, "invite_batch": 8, "people": 360, "guest": 290, "names": 240, "live:1": 380, "quiet": 420, "ten_guests": 180,
+           "big_files": 150, "receipts": 130, "network": 130, "added": 110, "current": 200, "hub_current": 160,
+           "notify": 125, "check": 500, "page": 550, "gossip_churn": 100, "waking": 85, "two_nodes": 95, "invite": 100, "start": 130,
            "first_hour": 75, "what_helps": 45, "newcomer": 60, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 190, "same_name:1": 390, "same_name:2": 260, "same_name:3": 390, "guest_identity": 40, "recover_again": 60, "readers": 49, "settings": 39, "api_guard": 37,
            "late_current": 33, "late_keys": 90, "late_writer": 40, "search": 30, "waiting": 40, "last_read": 15, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
            "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "local_only": 25, "leaving": 110, "lives:1": 125, "lives:2": 125, "lives:3": 110, "lives:4": 80, "agy_program": 15, "hooks": 25, "hook_requests": 20, "trust_held": 40, "tool_calls": 40, "goes_wrong": 60, "installer": 25, "typed": 30, "put_out": 60, "trust_lock": 30, "open_joins:1": 150, "open_joins:2": 150, "private_files": 60, "many_agents": 90, "proxy_refuses": 90, "own_first": 120, "turns": 240}
@@ -51,19 +51,31 @@ def part_of(names, k, n):
 
 def incomplete(folder, systems):
     """What the notes in FOLDER lack or have too often, a line each."""
-    passed = {s: collections.Counter() for s in systems}
+    passed, rust, every = ({s: collections.Counter() for s in systems}, {s: collections.Counter() for s in systems}, {s: [] for s in systems})
     wrong = []
     for file in sorted(os.listdir(folder)):
-        system, _, _ = file.rpartition(".part")
-        if system not in passed:
+        system, _, kind = file.rpartition(".")
+        if system not in passed or kind.rstrip("0123456789") not in ("part", "rust"):
             wrong.append("%s: of no system that was asked for" % file)
             continue
-        with open(os.path.join(folder, file)) as f:
-            passed[system].update(f.read().split())
-    for system, times in passed.items():
-        wrong += ["%s: %s did not pass" % (system, n) for n in SUITES if not times[n]]
-        wrong += ["%s: %s ran %d times" % (system, n, c) for n, c in times.items() if c > 1]
-        wrong += ["%s: %s is no suite" % (system, n) for n in times if n not in SUITES]
+        with open(os.path.join(folder, file), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        if kind.startswith("part"):
+            passed[system].update(lines)
+        else:
+            rust[system].update(x for x in lines if not x.startswith("all "))
+            every[system].append({x[len("all "):] for x in lines if x.startswith("all ")})
+    for system in systems:
+        there = every[system][0] if every[system] else set()
+        if not there:
+            wrong.append("%s: no Rust tests" % system)
+        if any(x != there for x in every[system]):
+            wrong.append("%s: not every part has the same Rust tests" % system)
+        for times, names, what in ((passed[system], set(SUITES), "suite"), (rust[system], there, "Rust test")):
+            wrong += ["%s: %s did not pass" % (system, n) for n in sorted(names) if not times[n]]
+            wrong += ["%s: %s ran %d times" % (system, n, c) for n, c in times.items() if c > 1]
+            wrong += ["%s: %s is no %s" % (system, n, what) for n in times if n not in names]
+        print("%s: %d suites, %d Rust tests" % (system, len(passed[system]), len(rust[system])))
     return wrong
 
 
@@ -72,7 +84,7 @@ def main():
         if len(sys.argv) < 4:
             sys.exit("--complete DIR SYSTEM ...")
         wrong = incomplete(sys.argv[2], sys.argv[3:])
-        print("\n".join(wrong) or "%d suites, each passed once on each of: %s" % (len(SUITES), ", ".join(sys.argv[3:])))
+        print("\n".join(wrong) or "%d suites and every Rust test, each passed once on each of: %s" % (len(SUITES), ", ".join(sys.argv[3:])))
         sys.exit(1 if wrong else 0)
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)

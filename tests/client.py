@@ -3968,7 +3968,7 @@ def restarting():
             said, took = fails()
             assert "cannot reach" in said and "may be restarting" in said and in_time(took, 5, wrong=15), (said, took)
         # Silence as on macOS, on every system: a command waits and sends once, and a hook's requests in a row are soon over.
-        create, opens = socket.create_connection, time.monotonic() + 3
+        create, here, opens = socket.create_connection, im.connect_here, time.monotonic() + 3
 
         def silence(address, timeout, *more):
             if time.monotonic() < opens:
@@ -3979,7 +3979,7 @@ def restarting():
         up(impostor=False)
         n = len(posts)
         try:
-            socket.create_connection, im.REFUSED_WAIT = silence, 30
+            socket.create_connection, im.connect_here, im.REFUSED_WAIT = silence, silence, 30  # the second: on Windows
             assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == n + 1, posts
             assert in_time(time.monotonic() - opens, 3, wrong=20)
             end_lines()
@@ -3988,7 +3988,7 @@ def restarting():
                 assert "no answer to a connection" in fails()[0]
             assert time.monotonic() - t < 6 and len(posts) == n + 1, (time.monotonic() - t, posts)
         finally:
-            socket.create_connection, im.REFUSED_WAIT = create, 30
+            socket.create_connection, im.connect_here, im.REFUSED_WAIT = create, here, 30
         posts.pop()
         im._silent.clear()
         down()

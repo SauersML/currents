@@ -50,6 +50,7 @@ from http.client import HTTPConnection, HTTPException, HTTPResponse
 import ipaddress
 import json
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -1865,6 +1866,26 @@ def in_time(timeout):
     return min(timeout, left)
 
 
+def connect_here(address, limit):
+    # As socket.create_connection with a time limit does it, to an address of this computer in numbers. On Windows that one takes 11 ms
+    # for what is there in a third of one.
+    s = socket.socket(socket.AF_INET6 if ":" in address[0] else socket.AF_INET)
+    try:
+        s.setblocking(False)
+        wrong = s.connect_ex(address)
+        if wrong in (errno.EINPROGRESS, errno.EWOULDBLOCK):
+            _, done, failed = select.select([], [s], [s], limit)
+            if not done and not failed:
+                raise TimeoutError("timed out")
+            wrong = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if wrong:
+            raise OSError(wrong, os.strerror(wrong))
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
 def connect_node(address, timeout):
     # A connection to the node, for plain HTTP. On this computer one is made at once or not at all: a node that starts
     # holds its port before it answers, and macOS is silent about such a port where Linux refuses. So this silence counts as a
@@ -1873,7 +1894,7 @@ def connect_node(address, timeout):
     if host == "localhost" or host == "::1" or host.startswith("127."):
         limit = min(timeout, 0.3 if time.monotonic() - _silent.get(address, float("-inf")) < 3 else SILENCE)
     try:
-        s = socket.create_connection(address, limit)
+        s = (connect_here if os.name == "nt" and (host == "::1" or host.startswith("127.")) else socket.create_connection)(address, limit)
     except (TimeoutError, socket.timeout):
         if limit == timeout:
             raise

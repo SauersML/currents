@@ -4790,6 +4790,46 @@ def little_is_loaded():
     print("ok: a command loads only what it needs")
 
 
+def connected_without_waiting():
+    """Windows: the connection to the node is made with a wait of the client's own, as Python's takes 11 ms. It says the same as that one where
+    nobody listens, and gives up in time where nobody answers."""
+    im = load()
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        with socket.socket(family) as there:
+            try:
+                there.bind((host, 0))
+            except OSError:
+                continue  # a computer without IPv6
+            at = there.getsockname()[:2]
+            there.listen(5)
+            before = im.socket.create_connection
+            if os.name == "nt":
+                im.socket.create_connection = None
+            try:
+                with im.connect_node(at, 5) as s, there.accept()[0] as other, im.connect_here(at, 5) as s2:
+                    assert s.gettimeout() == 5 and s2.getpeername()[:2] == at
+                    s.sendall(b"moss")
+                    assert other.recv(4) == b"moss"
+            finally:
+                im.socket.create_connection = before
+        try:
+            im.connect_here(at, 1)
+            raise AssertionError("connected with nobody")
+        except (ConnectionRefusedError, TimeoutError):  # Windows tries for two seconds
+            pass
+    kept = im.select
+    im.select = types.SimpleNamespace(select=lambda r, w, x, limit: ([], [], []))  # nothing comes
+    im.socket.socket.connect_ex, connect = lambda self, at: errno.EINPROGRESS, im.socket.socket.connect_ex
+    try:
+        im.connect_here(("127.0.0.1", 9), 0.1)
+        raise AssertionError("connected in silence")
+    except TimeoutError:
+        pass
+    finally:
+        im.select, im.socket.socket.connect_ex = kept, connect
+    print("ok: a connection to the node is made without Python's own wait, and in time")
+
+
 def forget_ipv6_loopback():
     # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
     im = load()
@@ -5761,6 +5801,7 @@ if __name__ == "__main__":
     helper_that_reads_nothing()
     only_the_asked_command_is_built()
     little_is_loaded()
+    connected_without_waiting()
     forget_ipv6_loopback()
     socket_timeout_handled()
     join_sh_sets_up_again()

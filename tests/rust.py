@@ -102,7 +102,9 @@ def main():
     passed, wrong, times, printing = set(), [], {}, threading.Lock()
 
     def run(what, cmd, folder, names=None):
-        env = dict(os.environ, CARGO_MANIFEST_DIR=folder)
+        env = dict(os.environ)
+        if names:
+            env["CARGO_MANIFEST_DIR"] = folder   # as cargo does; given to cargo itself it would build everything anew
         if a.times and names:
             env["RUSTC_BOOTSTRAP"] = "1"
             cmd = cmd + ["-Z", "unstable-options", "--report-time"]

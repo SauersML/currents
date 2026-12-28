@@ -129,6 +129,11 @@ jobs:
       - &rust_test
         name: Test
         run: |
+          # On Windows the usual folder for this lies on the slower of the two disks, and the tests write much.
+          if [ "$RUNNER_OS" = Windows ]; then
+            mkdir "$RUNNER_TEMP/rust"
+            export TEMP="$RUNNER_TEMP\\rust" TMP="$RUNNER_TEMP\\rust"
+          fi
           host_python=$(command -v python3 || command -v python)
           "$host_python" tests/rust.py --target ${{ inputs.target }} --part ${{ matrix.part || 1 }}/${{ strategy.job-total || 1 }} \
             --passed "$RUNNER_TEMP/${{ inputs.asset }}.rust${{ matrix.part || 1 }}"

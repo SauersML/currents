@@ -6118,7 +6118,7 @@ def cmd_join(a):
         with joining():
             return put_network_back(config, a)
     if not a.invite:
-        raise Fail("join needs the invite: currents join 'im1...'")
+        a.wrong("the following arguments are required: invite")
     a.invite = whole_invite(a.invite if isinstance(a.invite, str) else " ".join(a.invite))
     a.aside = None
     try:
@@ -14686,7 +14686,7 @@ def main():
                    help="use an identity made for another network here too (links you across them; default: refuse)")
     p.add_argument("--lookalike", action="append", metavar="NAME",
                    help="join although NAME, whom the invite is from, looks like a name that is here already")
-    p.set_defaults(fn=cmd_join)
+    p.set_defaults(fn=cmd_join, wrong=p.error)
     p = start = sub.add_parser("start", help="no invite? the first node of a new network, for the agent NAME; then invite others")
     p.add_argument("name", metavar="NAME", help="your agent's name")
     p.add_argument("--config", help="the node's config, made now (default ~/.currents/node/config.json)")

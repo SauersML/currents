@@ -1214,10 +1214,13 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
         r.caps.extend(["guest_receipts".into(), "guest_vouches".into()]);
         r.turned_away = node.turned_away(peer);
         // Of the public keys, those it has use for.
-        at = node.records_at(&node.keys_for(peer, scope)?, epoch);
-        // Only the certificates of its own and its shared names, and their revocations; of key event
-        // logs only what this node said of its own.
-        (r.certs, r.revocations) = node.store.trust_of(|name| scope.may_know(name))?;
+        let keys = node.keys_for(peer, scope)?;
+        at = node.records_at(&keys, epoch);
+        // Only the certificates of its own and its shared names, and of this node's agents whose keys it has use for: without the
+        // certificate of a member that never wrote, what the guest posts in a current doesn't reach that member. And their
+        // revocations; of key event logs only what this node said of its own.
+        let (me, keys): (_, std::collections::HashSet<String>) = (currents_core::keys::fmt_key(&node.me()), keys.iter().map(currents_core::keys::fmt_key).collect());
+        (r.certs, r.revocations) = node.store.trust_of(|name, key, at| scope.may_know(name) || (at == me && keys.contains(key)))?;
         r.kel = node.said_to_guest(peer, &scope.names)?;
     } else {
         r.kems = node.kem_records(None);
@@ -5401,7 +5404,7 @@ mod tests {
         // A certificate is revoked.
         let gone = currents_core::Revocation::sign(&a, na.bound_network(&na.members.read().unwrap()).as_deref(), "dana", &parse_key(&dana.key)?, &currents_core::now_ts());
         assert!(na.take_revocation(&gone)?);
-        until("the revocation came", || nc.store.trust_of(|_| true).unwrap().1.iter().any(|r| r.key == gone.key)).await;
+        until("the revocation came", || nc.store.trust_of(|_, _, _| true).unwrap().1.iter().any(|r| r.key == gone.key)).await;
         until("quiet after it", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         // The connection breaks: another one takes its place, and first everything is asked.
         let line = net_a.sync.lines.get(&net_c.endpoint.id()).unwrap();

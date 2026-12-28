@@ -2429,14 +2429,14 @@ impl Store {
         Ok((certs, revocations, more))
     }
 
-    /// The certificates of names that `may_know` takes, at most MAX_SYNC_CERTS, and their revocations. Only those are
-    /// parsed: with hundreds of guests, each asks twice a minute.
-    pub fn trust_of(&self, may_know: impl Fn(&str) -> bool) -> Result<(Vec<currents_core::Cert>, Vec<currents_core::Revocation>)> {
-        fn rows<T: serde::de::DeserializeOwned>(db: &Connection, table: &str, may_know: &dyn Fn(&str) -> bool) -> Result<Vec<T>> {
-            let mut st = db.prepare(&format!("SELECT json->>'name', json FROM {table} ORDER BY node, key"))?;
+    /// The certificates that `may_know` takes by name, agent's key and node, at most MAX_SYNC_CERTS, and the revocations likewise.
+    /// Only those are parsed: with hundreds of guests, each asks twice a minute.
+    pub fn trust_of(&self, may_know: impl Fn(&str, &str, &str) -> bool) -> Result<(Vec<currents_core::Cert>, Vec<currents_core::Revocation>)> {
+        fn rows<T: serde::de::DeserializeOwned>(db: &Connection, table: &str, may_know: &dyn Fn(&str, &str, &str) -> bool) -> Result<Vec<T>> {
+            let mut st = db.prepare(&format!("SELECT json->>'name', key, node, json FROM {table} ORDER BY node, key"))?;
             let (mut rows, mut out) = (st.query([])?, Vec::new());
             while let Some(r) = rows.next()?.filter(|_| out.len() < MAX_SYNC_CERTS) {
-                if may_know(&r.get::<_, String>(0)?) { out.push(serde_json::from_str(&r.get::<_, String>(1)?)?); }
+                if may_know(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?) { out.push(serde_json::from_str(&r.get::<_, String>(3)?)?); }
             }
             Ok(out)
         }

@@ -1594,6 +1594,26 @@ mod tests {
         assert!(given(&n.heron) && given(&n.pickle), "a node trusted in full is given all");
     }
 
+    /// A member at this computer that has never written is known to a guest in the same current by its certificate, so that the
+    /// guest's posts reach it. Nobody else is.
+    #[test]
+    fn a_guest_gets_the_certificates_of_members_here_that_never_wrote() {
+        let n = net();
+        let given = |who: &str| {
+            let network = n.mac.members.read().unwrap().network.clone();
+            let raw = crate::net::answer(&n.mac, &n.pod.me(), &serde_json::to_vec(&(network, "certs")).unwrap()).unwrap();
+            let r: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            r["certs"].as_array().unwrap().iter().any(|c| c["name"] == who)
+        };
+        assert!(!given("h.heron") && !given("h.pickle"));
+        n.mac.new_current(&n.moss, "plan", &["h.heron".into(), "dana".into()], "", false).unwrap();
+        assert!(given("h.heron") && !given("h.pickle"), "in the current, and not in it");
+        n.mac.current_add(&n.moss, "h.bob/plan", &["h.pickle".into()]).unwrap();
+        assert!(given("h.pickle"), "added later");
+        n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+        assert!(!given("h.heron") && !given("h.pickle"), "the guest is out");
+    }
+
     /// What a guest was given is left out of the next answer (`key_records`), but not what changed meanwhile: a key that
     /// was revoked, a member that left and came back, a guest that was removed and invited again.
     #[test]

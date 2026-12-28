@@ -710,7 +710,7 @@ mod tests {
             "/", "/api/check", "/api/current", "/api/current-read", "/api/currents", "/api/files", "/api/files/{id}",
             "/api/guard", "/api/invites/joined", "/api/live", "/api/live/close", "/api/live/read", "/api/me",
             "/api/messages/{id}", "/api/names", "/api/node", "/api/questions", "/api/readers", "/api/receipts", "/api/room",
-            "/api/room-read", "/api/rooms", "/api/rules", "/api/search", "/api/storage", "/api/stream", "/api/ui-consent",
+            "/api/room-read", "/api/rooms", "/api/rules", "/api/search", "/api/storage", "/api/stream", "/api/sync", "/api/ui-consent",
             "/api/ui-sessions", "/api/wake", "/api/welcome", "/ui",
         ];
         let mut known: Vec<&str> = asked.iter().chain(&signed).map(|(r, _)| *r).chain(stay).collect();
@@ -743,6 +743,7 @@ mod tests {
         // days and keys to ask by, sealed letters, the calls of people.rs (its `What`: a card and an ask have words), the reply to
         // an invite, and gossip of sealed letters and certificates. relay_tls.rs: a look at a relay's certificate, with a key made for that
         // alone. port.rs: this node's own address on this computer, to see whether anybody listens there (one of the two writes nothing).
+        // ways.rs: what iroh asks of this network's web proxy, the same with a relay's name written as lists of hosts have it.
         // The others write here (invite.rs: the trust file, and how its lock is opened).
         let known = [
             ("config.rs", ".write(", 1),
@@ -773,6 +774,8 @@ mod tests {
             ("restart.rs", "Command::new(", 1),
             ("store.rs", ".write(", 3),
             ("store.rs", "Command::new(", 1),
+            ("ways.rs", "TcpStream::connect", 1),
+            ("ways.rs", "write_all(", 2),
         ];
         let (src, mut found, mut folders) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), Vec::new(), vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")]);
         let what: std::collections::BTreeSet<&str> = known.iter().map(|k| k.1).chain([".write_chunk", "open_uni()", "send_datagram"]).collect();

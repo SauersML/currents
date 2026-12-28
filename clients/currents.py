@@ -5456,9 +5456,8 @@ def restart_node(a, config):
                       or _quiet("launchctl", "bootstrap", "gui/%d" % os.getuid(), file).returncode == 0)
     elif service and shutil.which("systemctl"):
         held = re.search(r"(\d+)", _quiet("systemctl", "--user", "show", "-p", "MainPID", "--value", service).stdout)
-        by = lambda: _quiet("systemctl", "--user", "restart", service).returncode == 0
-        if not systemd_answers():  # it runs all the same, and starts its node again 10 s after we end that: a second one would fight with it
-            by = lambda: comes_again(25)
+        # Where it can't be asked it runs all the same, and starts its node again 10 s after that was ended: a second one would fight with it.
+        by = lambda: _quiet("systemctl", "--user", "restart", service).returncode == 0 or not systemd_answers() and comes_again(25)
 
     def comes_again(secs):
         until = time.monotonic() + secs

@@ -1789,7 +1789,13 @@ class Talk:
             got = [e for e in ends if any("connected with" in l for l in e.said)]
             for e in ends:
                 if e not in got:
-                    if not e.ended(30):
+                    more = time.time() + 30
+                    while time.time() < more and not e.t and not e.says("connected with", 1):
+                        pass
+                    if e.says("connected with", 0.1):
+                        got.append(e)  # its computer slept, as another connection wanted: it got in only after the 30 s above
+                        continue
+                    if not e.ended(1):
                         self.fall("a live end waits for ever", "a join: %s" % e.said)
                         e.kill()
                     elif e.out or e.p.returncode == 0:

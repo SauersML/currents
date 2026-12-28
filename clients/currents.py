@@ -92,7 +92,7 @@ if __name__ == "__main__":
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.10"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.11"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -10608,8 +10608,11 @@ def tools_as_ours(path, name):
     return True
 
 
-PI_EXTENSIONS = (  # the hash of the file of each release, for telling whether somebody changed it: 0.5.0 to 0.5.5, 0.5.6 to 0.5.8, and 0.5.9
-    "3947039bdbdbcc89bcd6589cfb2c1eaef4a52a1fb475232d3c1452b6b06a6428", "2c930344cd117529111b81963c4a5ecb0581463f1c8f8a8508ec36b9e0330f3a", "f2311f5da8be0aace47694761e8d3c5d9ae207492ff6948768b4028cc5ffa909")
+PI_EXTENSIONS = (  # the hash of the file of each release, for telling whether somebody changed it (tests/pi_releases.py looks at the tags)
+    "3947039bdbdbcc89bcd6589cfb2c1eaef4a52a1fb475232d3c1452b6b06a6428",  # 0.5.0 to 0.5.5
+    "2c930344cd117529111b81963c4a5ecb0581463f1c8f8a8508ec36b9e0330f3a",  # 0.5.6 to 0.5.8
+    "f2311f5da8be0aace47694761e8d3c5d9ae207492ff6948768b4028cc5ffa909",  # 0.5.9
+    "594470863508d6a490ff9f6d1976e3187e641e678a2f4062938c750216b37bfb")  # 0.5.10
 
 
 def pi_changed(ext, code):

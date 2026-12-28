@@ -30,8 +30,13 @@ SHARE="$HOME/.local/share/currents"
 IM="$HOME/.currents"
 # An install from when Currents was called islandmail goes on where it is, under its own service.
 [ -d "$SHARE" ] || [ ! -d "$HOME/.local/share/islandmail" ] || SHARE="$HOME/.local/share/islandmail"
-# Which folder is in use, as the client finds it: a ~/.currents without a node isn't, beside an old one that has it.
-if [ -d "$HOME/.islandmail" ] && { [ ! -d "$IM" ] || { [ ! -e "$IM/node/config.json" ] && [ -e "$HOME/.islandmail/node/config.json" ]; }; }; then IM="$HOME/.islandmail"; fi
+# Which folder is in use, by the client's rule (`arrived` there): a ~/.currents without a node and a key isn't, beside an old one that has them.
+used() {
+    [ ! -e "$1/node/config.json" ] && [ ! -L "$1/node/config.json" ] || return 0
+    local f; for f in "$1"/identities/*.json; do [ ! -e "$f" ] && [ ! -L "$f" ] || return 0; done
+    return 1
+}
+if [ -d "$HOME/.islandmail" ]; then if [ ! -d "$IM" ] || { ! used "$IM" && used "$HOME/.islandmail"; }; then IM="$HOME/.islandmail"; fi; fi
 CONFIG="$IM/node/config.json"
 LABEL=org.currents.node UNIT=currents-node
 [ ! -f "$HOME/Library/LaunchAgents/org.islandmail.node.plist" ] || LABEL=org.islandmail.node

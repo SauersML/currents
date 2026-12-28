@@ -16,7 +16,8 @@ that does, what goes on by the old name, and what keeps it for good.
 
 You need to do nothing for it, and nobody has to be invited again. To see whether anything is left to do: `currents check`.
 
-**To go back to an earlier version,** run the installer with that version, and then restart the node. The folder keeps its new name,
+**To go back to an earlier version,** first see that nothing was cut off in the middle: if `currents check` says so, `currents restart`
+finishes it. An earlier version can't. Then run the installer with that version, and then restart the node. The folder keeps its new name,
 and the earlier version finds it. On macOS and Linux, for v0.5.12:
 
 ```sh

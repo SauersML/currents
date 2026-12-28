@@ -2258,13 +2258,25 @@ class Cut(Unreached):
 MOVING = "not done: Currents is moving to its new name on this computer. Nothing was sent, and nothing is lost. Try again in a moment"
 CUT = ("Currents is moving to its new name on this computer, and the answer to this was cut off, so it may be done or not. Before you do it "
        "again, look in a moment: currents sent")
+CUT_OFF = "the node is off, as bringing this installation over to its new name was cut off. Nothing is lost. To finish it: currents restart"
 MOVE_WAIT = 0  # seconds; main sets it
 _mover = False  # this very program does the move
 
 
+def of_home(config=None):
+    # Whether the folder in use, or that of CONFIG, is the one the move is about, and not another one by CURRENTS_DIR or --config.
+    folder = os.path.dirname(os.path.dirname(os.path.abspath(config))) if config else DIR
+    return os.path.realpath(folder) in map(os.path.realpath, old_and_new())
+
+
+def half_moved(config=None):
+    # Whether a move of that folder has begun and not ended: it is at work, or was cut off.
+    return not _mover and os.path.exists(moving_path()) and of_home(config)
+
+
 def moving():
     # Whether a move is at work now: its journal is there, and somebody holds its lock. After a kill nobody does.
-    if _mover or not os.path.exists(moving_path()) or os.path.realpath(DIR) not in map(os.path.realpath, old_and_new()):
+    if not half_moved():
         return False
     try:
         with open(moving_path() + ".lock", "a+" if os.name == "nt" else "r") as f:
@@ -2334,7 +2346,7 @@ def wake_own_node():
     config = default_config()
     if not STARTS_NODE or _tried is not None and time.monotonic() - _tried < 30 or not has_config(config) or not started_pid(config) \
             or env_var("URL") is not None and not ((env_var("TOOLS") or ephemeral()) and at_own_address(config)) or os.path.exists(stopped_file(config)) \
-            or os.path.exists(moving_path()):  # a move, also one that was cut off: `restart` ends it, and a node with half of it would make a second folder
+            or half_moved(config):  # a move, also one that was cut off: `restart` ends it, and a node with half of it would make a second folder
         return False
     if runs_node(config) or service_file(config):
         return False
@@ -2348,7 +2360,7 @@ def wake_own_node():
         return False
     with setting_up(config):  # two commands at once start one node
         if not node_up(5):
-            if os.path.exists(stopped_file(config)) or os.path.exists(moving_path()) or not store_free(config, 5):
+            if os.path.exists(stopped_file(config)) or half_moved(config) or not store_free(config, 5):
                 return False
             try:
                 pid = start_node(exe, config)
@@ -2368,7 +2380,7 @@ def start_for_later(exe, config):
         return
     with contextlib.suppress(Fail, OSError):
         with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time() + 0.2):  # held: somebody is starting it
-            if not os.path.exists(stopped_file(config)) and not os.path.exists(moving_path()) and not runs_node(config) and store_free(config, 0):
+            if not os.path.exists(stopped_file(config)) and not half_moved(config) and not runs_node(config) and store_free(config, 0):
                 write_private(woken_file(config), "%d\n" % spawn_node(exe, config).pid)
 
 
@@ -2547,6 +2559,8 @@ def start_line(config, exe="currents-node"):
 
 
 def start_again(config):
+    if half_moved(config):
+        return "Bringing this installation over to its new name was cut off. Nothing is lost. To finish it: currents restart"
     if os.path.exists(stopped_file(config)):
         return "It was stopped with currents stop. To start it: " + start_line(config)
     return "It may be restarting; if it stays away, start it with: " + start_line(config)
@@ -4188,6 +4202,8 @@ def make_room(config):
 def start_node(exe, config):
     # Starts the node of CONFIG and waits until it answers. Fail: it stopped (then nothing is noted as running), or takes longer.
     folder = os.path.dirname(config)
+    if half_moved(config):  # with half of a move it would make a second folder
+        raise Fail(MOVING if moving() else CUT_OFF)
     proc = spawn_node(exe, config)
     just_starting()
     until = time.monotonic() + 60
@@ -5107,7 +5123,7 @@ def cmd_run_node(a):
     # What Windows starts at login, without a window: the node, if none answers yet. Then this ends, and the node goes on.
     if sys.stderr is None:  # pythonw has none, and what is said would end this
         sys.stderr = sys.stdout = open(os.devnull, "w")
-    if not a.config and os.path.exists(moving_path()):
+    if half_moved(a.config):
         # The computer went off while `restart` brought the folder over. A node with half of that would make a second folder.
         if moving():
             return
@@ -5235,13 +5251,16 @@ def cmd_restart(a):
     by_hand = getattr(a, "bring_over", False)
     if by_hand and a.config:
         raise Fail("--bring-over is for the folder of this user, not for a --config")
-    cut_off = finish_move() if not a.config else False
+    cut_off = finish_move() if of_home(a.config) else False
     if cut_off is not False:
         print("the node runs again" + (", in ~/.currents" if cut_off else ""))
         return renew_programs()
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
     old, alone = what_is_old() if not a.config else (None, False)
+    if old and (by_hand or not alone) and out_of_reach(old):
+        sys.stderr.write("currents: what is here under the old name stays for now: %s. The next `currents restart` where you are logged in brings it over\n" % NO_SYSTEMD)
+        old = None
     if old and (by_hand or not alone):  # not under that lock, which is a file in the folder that moves
         known_node(config)
         note_proxy(config)
@@ -5318,6 +5337,16 @@ def restart_node(a, config):
     elif service and shutil.which("systemctl"):
         held = re.search(r"(\d+)", _quiet("systemctl", "--user", "show", "-p", "MainPID", "--value", service).stdout)
         by = lambda: _quiet("systemctl", "--user", "restart", service).returncode == 0
+        if not systemd_answers():  # it runs all the same, and starts its node again 10 s after we end that: a second one would fight with it
+            by = lambda: comes_again(25)
+
+    def comes_again(secs):
+        until = time.monotonic() + secs
+        while pids and time.monotonic() < until:
+            if set(node_processes(config)) - set(pids):
+                return True
+            time.sleep(0.2)
+        return False
 
     kept = login_file(config)[1] if os.name == "nt" else {}
 
@@ -5450,6 +5479,27 @@ def unit_word(x):
     return x if re.fullmatch(r"[A-Za-z0-9_./-]*", x) else '"%s"' % re.sub(r'([\\"])', r"\\\1", x).replace("%", "%%")
 
 
+def systemd_answers():
+    # Without a session of its own, as after su, in cron or in an environment that was cleaned, `systemctl --user` reaches nothing.
+    return bool(shutil.which("systemctl")) and not _quiet("systemctl", "--user", "show-environment").returncode
+
+
+def of_others(folder):
+    # Whether FOLDER belongs to another user, as for root by a sudo that keeps HOME.
+    try:
+        return os.name != "nt" and os.stat(folder).st_uid != os.geteuid()
+    except FileNotFoundError:
+        return False
+
+
+def out_of_reach(m):
+    # Whether systemd starts the node of the move M and can't be asked from here.
+    return any(s["kind"] == "systemd" for s in m["starts"]) and bool(shutil.which("systemctl")) and not systemd_answers()
+
+
+NO_SYSTEMD = "systemd, which starts the node, can't be reached from this session (as after su, or in cron)"
+
+
 def starts_at_login(old, new):
     # What starts the node of this folder by itself, each {"kind", "from", "to", "was", "now"}: a file and the one that takes its
     # place, or cron's line. "now" is None for one that isn't as join.sh wrote it (but for the proxy and other variables).
@@ -5540,6 +5590,8 @@ def what_is_old():
     if any(s["kind"] != "systemd" and not serves_home(programs[s["kind"]]) for s in starts) \
             or shutil.which("systemctl") and any(s["kind"] == "systemd" for s in starts) and not serves_home("systemctl"):
         return None, False
+    if of_others(old if folder else new):
+        return None, False  # what is written anew would be theirs
     by_hand = bool(env_var("DIR")) or os.path.islink(old) and folder or len(starts) > 1 or any(s["now"] is None for s in starts)
     return {"old": old, "new": new, "folder": folder, "starts": starts}, by_hand
 
@@ -5812,6 +5864,8 @@ def stop_for_move(m):
                     time.sleep(0.2)
             elif s["kind"] == "systemd" and shutil.which("systemctl"):
                 _quiet("systemctl", "--user", "stop", service_name(path))
+                if not _quiet("systemctl", "--user", "is-active", service_name(path)).returncode:
+                    raise Fail("systemd did not let go of the node")
     pids = {p: proc_start(p) for p in node_processes(moving_config(m))}
 
     def gone(secs):
@@ -5864,6 +5918,34 @@ def change_cron(was, now):
             raise Fail("cron did not take the new line")
 
 
+def changed_since(m, s):
+    # The files of the start S that somebody has written since the plan was made: {path: whether it starts this node}. Ours have one of
+    # the two texts of the plan.
+    out, configs = {}, [os.path.join(m[f], "node", "config.json") for f in ("old", "new")]
+    for path in {s["from"], s["to"]}:
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            text = ""
+        if text not in (s["was"], s["now"]):
+            out[path] = any(c in html.unescape(text) for c in configs)
+    return out
+
+
+def start_file(m, s, back=False):
+    # (the file that is to start the node, what changed_since says). One that somebody has changed since goes before ours.
+    to, other = (s["from"], s["to"]) if back else (s["to"], s["from"])
+    if s["now"] is None:
+        return to, {}
+    changed = changed_since(m, s)
+    if changed.get(to) or to not in changed and not changed.get(other):
+        return to, changed
+    return other, changed
+
+
 def start_files_over(m, back=False):
     for s in m["starts"]:
         if s["now"] is None:
@@ -5872,15 +5954,24 @@ def start_files_over(m, back=False):
             change_cron(*((s["now"], s["was"]) if back else (s["was"], s["now"])))
             continue
         ctl = s["kind"] == "systemd" and shutil.which("systemctl")
-        source, to, leave = (s["from"] + ".currents-old", s["from"], s["to"]) if back else (s["to"] + ".currents-new", s["to"], s["from"])
-        if os.path.lexists(source):
-            put_file(source, to)
+        to, changed = start_file(m, s, back)
+        leave = s["to"] if to == s["from"] else s["from"]
+        source = s["from"] + ".currents-old" if to == s["from"] and (back or s["to"] != s["from"]) else s["to"] + ".currents-new"
+        for path in sorted(changed):
+            sys.stderr.write("currents: %s was changed meanwhile, so it stays as it is\n" % path)
+        if to in changed or os.path.lexists(source):
+            if to not in changed:
+                put_file(source, to)
             move_step("back-put" if back else "put")
             # Only now, with TO in its place: one of the two is there at any time.
-            if leave != to and os.path.lexists(leave) and os.path.isfile(to):
+            if leave != to and leave not in changed and os.path.lexists(leave) and os.path.isfile(to):
                 if ctl:  # and one of the two starts at the next login, also if the computer goes off here
                     _quiet("systemctl", "--user", "daemon-reload")
                     _quiet("systemctl", "--user", "enable", service_name(to))
+                    if _quiet("systemctl", "--user", "is-enabled", service_name(to)).returncode:
+                        if not back:
+                            raise Fail("systemd did not take the new start file")
+                        sys.stderr.write("currents: systemd may not start the node at your next login. This has it do so: systemctl --user enable %s\n" % service_name(to))
                     move_step("back-enabled" if back else "enabled")
                     _quiet("systemctl", "--user", "disable", service_name(leave))
                 os.unlink(leave)
@@ -5894,7 +5985,7 @@ def start_moved(m, exe, back=False):
     config, by_service, proc = moving_config(m), False, None
     use_node(node_config(config)[1])
     for s in m["starts"]:
-        path = s["from"] if back else s["to"]
+        path = start_file(m, s, back)[0] if s["from"] else None
         if s["kind"] == "launchd":
             until = time.monotonic() + 10
             while _quiet("launchctl", "bootstrap", "gui/%d" % os.getuid(), path).returncode:
@@ -6040,7 +6131,12 @@ def finish_move():
                 m = json.load(f)
         except FileNotFoundError:
             return False  # another one has just finished it
+        if of_others(m["new"] if arrived(m["old"], m["new"]) else m["old"]):
+            raise Fail("an earlier restart was cut off while it brought this folder over, and the folder belongs to another user. That one finishes it: currents restart")
         others_done(m)
+        if moved(m) and out_of_reach(m):
+            raise Fail("an earlier restart was cut off while it brought your folder over, and %s, so it can't be finished from here. Nothing is lost. "
+                       "Log in as this user, and there: currents restart" % NO_SYSTEMD)
         if not moved(m):
             go_back(m, None, start=False)
             return False
@@ -6362,10 +6458,10 @@ def renew_programs():
 def check_old_name():
     # None when nothing is from before the new name. Looks only.
     old, new = old_and_new()
+    if env_var("DIR") and not of_home():
+        return None
     if os.path.exists(moving_path()):
         return "wrong", "bringing this installation over to the new name was cut off. To finish", "currents restart"
-    if env_var("DIR") and os.path.realpath(DIR) not in (os.path.realpath(old), os.path.realpath(new)):
-        return None
     if os.path.isdir(old) and arrived(old, new) and not same_place(old, new):
         return ("note", "a second folder from before the new name, ~/%s, is still here, and nothing uses it. It may hold keys and mail, so nothing brings "
                 "it over by itself: look into it, and delete it when you need nothing in it" % OLD_FOLDER, None)
@@ -6373,6 +6469,8 @@ def check_old_name():
     if plan and by_hand:
         return ("note", "this installation is from before the new name and partly set up by hand, so an update leaves it as it is, and it goes on. "
                 "To bring it over", "currents restart --bring-over")
+    if plan and out_of_reach(plan):
+        return "note", "this installation is from before the new name. It goes on, and stays as it is for now: %s. To bring it over, where you are logged in" % NO_SYSTEMD, "currents restart"
     if plan or renewals():
         return "note", "something here still has the name from before 0.5. To bring it over", "currents restart"
     if os.path.isdir(old) and not arrived(old, new):

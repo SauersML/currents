@@ -2,7 +2,8 @@
 """An installation from when Currents was called islandmail, brought over by `currents restart`: pretend homes as v0.4.4, v0.5.0,
 v0.5.8 and v0.5.10 left them, with mail in the store and the node started by launchd (macOS), systemd or cron (Linux), or by hand. Killed at every
 step and run again, twice in a row, with a full disk, with a node that hangs, with its mail held by somebody else, with the start
-refused, with letters sent while the node is away, and set up by hand (own service file, a link for the folder, CURRENTS_DIR, two folders). After each all mail is there, the
+refused, with letters sent while the node is away, and set up by hand (own service file, a link for the folder, CURRENTS_DIR, two folders), cut off and then
+restarted for another folder, by another user, without a session bus, or with the start file changed. After each all mail is there, the
 key is the same, the old paths lead to the new folder, and exactly one node runs.
 
 launchctl, systemctl, crontab and claude are stand-ins on PATH: the system's own would act on the real user's home.
@@ -105,6 +106,7 @@ if name == "launchctl":
         if held(job["Label"]): sys.exit(37)
         keep(job["Label"], job["ProgramArguments"], job.get("EnvironmentVariables", {}))
 elif name == "systemctl":
+    if os.path.exists(os.path.join(state, "no-bus")): sys.exit("Failed to connect to bus: No medium found")
     args = [a for a in args if a not in ("--user", "-q", "--quiet")]
     label = args[-1].replace(".service", "")
     wanted = os.path.join(state, label + ".enabled")
@@ -891,6 +893,162 @@ def login_meanwhile(h):
         h.whole("%s: all of it is there" % what)
 
 
+def other_folder(h):
+    # A move of the home was cut off, and somebody restarts the node of another folder: that one, and nothing of the home's.
+    own = os.path.join(h.work, "own-%s" % h.by)
+    url = "http://127.0.0.1:%d" % free_port()
+    env = {"CURRENTS_DIR": own, "CURRENTS_URL": url}
+    h.fresh()
+    rc, out = h.cl("start", "fern", "--no-relay", "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM), "--api", url[7:], "--no-notify", **env)
+    check("another folder has a node of its own", rc == 0, out)
+    pid = os.path.join(own, "node", "node.pid")
+    try:
+        for step in ("stopped", "moved"):
+            what = "another folder's restart, with the home's move cut off when %s" % step
+            home = [p for p in h.running() if p != int(open(pid).read())]
+            rc, out = h.cl("restart", CURRENTS_TEST_KILL_AT=step)
+            check("%s: cut off" % what, rc == 9 and home, (rc, out[-300:]))
+            left, before = h.picture(), int(open(pid).read())
+            rc, out = h.cl("restart", **env)
+            now = int(open(pid).read())
+            check("%s: that node was started again" % what, rc == 0 and now != before and h.running() == [now], (rc, before, now, h.running(), out[-300:]))
+            check("%s: nothing of the home's was touched" % what, "~/.currents" not in out and os.path.exists(os.path.join(h.dir, ".currents-moving")) and h.picture() == left, out[-300:])
+            rc, out = h.cl("check", "--json", **env)
+            check("%s: check there says nothing of it" % what, "cut off" not in out, out[-500:])
+            rc, out = h.cl("restart")
+            check("%s: the home's own restart ends it" % what, rc == 0 and not os.path.exists(os.path.join(h.dir, ".currents-moving")), out[-300:])
+            os.kill(int(open(pid).read()), signal.SIGTERM)
+            h.whole("%s: all of it is there" % what)
+            if step == "stopped":
+                h.fresh()
+                rc, out = h.cl("restart", **env)
+                check("another folder's node runs again", rc == 0, out[-300:])
+    finally:
+        h.stop_all()
+
+
+def no_bus(h):
+    # `systemctl --user` reaches nothing, as after su: systemd goes on running the node, and nothing of it can be changed.
+    if h.by != "systemd":
+        return
+    mark = os.path.join(h.state, "no-bus")
+    h.fresh()
+    login, config = login_files(h), config_text(h, h.old)
+    open(mark, "w").close()
+    rc, out = h.cl("restart")
+    check("no session bus: restart says why it stays", rc == 0 and "can't be reached from this session" in out and "node runs again" in out, out[-500:])
+    check("no session bus: nothing is changed", login_files(h) == login and config_text(h, h.old) == config and not os.path.lexists(h.new), login_files(h))
+    with open(os.path.join(h.state, "islandmail-node.run")) as f:
+        check("no session bus: the node that runs is systemd's own", h.running() == [json.load(f)[1]], h.running())
+    line = h.old_line()
+    check("no session bus: check says so", line and "can't be reached" in line["says"], line)
+    h.whole("no session bus: all of it is there", folder=h.old)
+    os.unlink(mark)
+    for step in ("moved", "put"):
+        h.fresh()
+        h.cl("restart", CURRENTS_TEST_KILL_AT=step)
+        left = login_files(h)
+        open(mark, "w").close()
+        rc, out = h.cl("restart")
+        check("no session bus, cut off when %s: said, and nothing is changed" % step, rc == 1 and "can't be finished from here" in out and login_files(h) == left, (rc, out[-400:]))
+        os.unlink(mark)
+        rc, out = h.cl("restart")
+        check("no session bus, cut off when %s: the next restart does it" % step, rc == 0, out[-400:])
+        h.whole("no session bus, cut off when %s: all of it is there" % step)
+        h.renewed("no session bus, cut off when %s: login and programs have the new name" % step)
+    h.fresh()
+    refuse = os.path.join(h.state, "refuse")
+    open(refuse, "w").close()
+    rc, out = h.cl("restart")
+    check("systemd doesn't enable the new unit: said, and everything is as it was", rc == 0 and "did not take the new start file" in out and login_files(h) == login, out[-500:])
+    check("systemd doesn't enable the new unit: the old one starts at the next login", os.path.exists(os.path.join(h.state, "islandmail-node.enabled")))
+    h.whole("systemd doesn't enable the new unit: all of it is there", folder=h.old)
+    os.unlink(refuse)
+
+
+def start_changed(h):
+    # Between the kill and the next restart somebody writes the start file anew, as the join line does behind a web proxy.
+    if h.by not in ("launchd", "systemd"):
+        return
+    folder, name = os.path.dirname(h.file), {"launchd": "org.currents.node.plist", "systemd": "currents-node.service"}[h.by]
+    new = os.path.join(folder, name)
+    for step, at, broken in (("stopped", h.file, None), ("moved", h.file, None), ("put", new, None), ("put", h.file, None), ("login", new, None),
+                             ("back-login", h.file, ("start_moved", 1)), ("back-put", new, ("start_moved", 1))):
+        what = "start file %s changed when %s" % ("of the new name" if at == new else "of the old name", step)
+        h.fresh()
+        h.cl("restart", broken=broken, CURRENTS_TEST_KILL_AT=step)
+        with open(at, encoding="utf-8") as f:
+            text = f.read()
+        with open(at, "w", encoding="utf-8") as f:
+            f.write(text.replace("kettle.example", "kettle.example,fern.example"))
+        for n in (1, 2):
+            rc, out = h.cl("restart")
+            there = os.listdir(folder)
+            check("%s: restart %d keeps the change, in one file" % (what, n), rc == 0 and len(there) == 1
+                  and "kettle.example,fern.example" in open(os.path.join(folder, there[0]), encoding="utf-8").read(), (rc, there, out[-400:]))
+            check("%s: restart %d: one node, and it starts at the next login" % (what, n), h.at_login() and wait_for(lambda: len(h.running()) == 1, timeout=20)[0], h.running())
+        h.whole("%s: all of it is there" % what)
+        check("%s: it has the new name in the end" % what, there == [name], there)
+    # A file of that name that is about something else.
+    h.fresh()
+    h.cl("restart", CURRENTS_TEST_KILL_AT="moved")
+    with open(new, "w") as f:
+        f.write("the kettle")
+    rc, out = h.cl("restart")
+    check("another's file of the new name: it stays, and ours too", rc == 0 and open(new).read() == "the kettle" and os.path.exists(h.file) and h.at_login(), (rc, out[-400:]))
+    h.whole("another's file of the new name: all of it is there")
+
+
+OTHER_USER = r'''
+import importlib.util, os, sys
+s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
+del sys.argv[1]
+me = os.geteuid()
+os.geteuid = lambda: me + 1
+im.main()
+'''
+
+
+def other_user(h):
+    # Another user with this HOME, as root by a sudo that keeps it. A stand-in: the client takes itself for somebody else.
+    h.fresh()
+    before = config_text(h, h.old), h.picture()
+    restart = lambda: subprocess.run([sys.executable, "-c", OTHER_USER, h.a.currents, "restart"], env=h.env, cwd=h.work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, timeout=400)
+    p = restart()
+    check("another user's restart moves nothing", not os.path.lexists(h.new) and (config_text(h, h.old), login_files(h)) == (before[0], {k: before[1][k] for k in login_files(h)}), p.stdout[-400:])
+    h.fresh()
+    h.cl("restart", CURRENTS_TEST_KILL_AT="moved")
+    p = restart()
+    check("another user's restart after a cut: said, and nothing is done", p.returncode == 1 and "belongs to another user" in p.stdout and not h.running(), p.stdout[-400:])
+    rc, out = h.cl("restart")
+    check("the owner's restart ends it", rc == 0, out[-400:])
+    h.whole("another user's restart in between: all of it is there")
+
+
+def one_rule(h):
+    # join.sh and the client take the same folder, whatever the two hold.
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "join.sh"), encoding="utf-8") as f:
+        text = f.read()
+    rule = text[text.index("# Which folder is in use"):text.index('CONFIG="$IM/node/config.json"')]
+    ways, wrong = (None, "", "node/config.json", "identities/moss.json", "notify.log"), []
+    for i, (old, new) in enumerate((o, n) for o in ways for n in ways):
+        home = os.path.join(h.work, "rule-%d" % i)
+        for name, holds in ((".islandmail", old), (".currents", new)):
+            if holds is not None:
+                os.makedirs(os.path.dirname(os.path.join(home, name, holds)), exist_ok=True)
+                if holds:
+                    open(os.path.join(home, name, holds), "w").close()
+        os.makedirs(home, exist_ok=True)
+        env = dict(h.env, HOME=home)
+        sh = subprocess.run(["bash", "-c", 'set -euo pipefail\nIM="$HOME/.currents"\n%s\necho "$IM"' % rule], env=env, capture_output=True, text=True)
+        py = subprocess.run([sys.executable, "-c", "import importlib.util, sys\ns = importlib.util.spec_from_file_location('im', sys.argv[1]); im = importlib.util.module_from_spec(s); "
+                             "s.loader.exec_module(im)\nprint(im.home_folder())", h.a.currents], env=env, capture_output=True, text=True)
+        if sh.stdout != py.stdout or not sh.stdout.strip():
+            wrong.append((old, new, sh.stdout + sh.stderr, py.stdout + py.stderr[-200:]))
+    check("join.sh and the client take the same folder, whatever the two hold", not wrong, wrong)
+
+
 def nobody_starts_it(h):
     # A command, a mail tool or a hook starts a node whose program is gone. Not one in the middle of a move that was cut off: only
     # `restart` knows where its folder is. H is a home whose node nothing else starts again.
@@ -902,6 +1060,10 @@ def nobody_starts_it(h):
         rc, out = h.cl("--as", "moss", "whoami", CURRENTS_TOOLS="1")
         real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
         check("%s: a mail tool starts none, and makes no second folder" % what, rc != 0 and not h.running() and len(real) == 1, (rc, h.running(), real, out[-300:]))
+        check("%s: and it says what helps" % what, "was cut off" in out and "currents restart" in out, out[-300:])
+        rc, out = h.cl("start", "fern", "--no-notify")
+        real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
+        check("%s: start starts none either, and says why" % what, rc != 0 and not h.running() and len(real) == 1 and "was cut off" in out, (rc, h.running(), real, out[-300:]))
         rc, out = h.cl("restart")
         check("%s: restart does" % what, rc == 0, out[-500:])
         h.whole("%s: all of it is there" % what)
@@ -963,6 +1125,10 @@ def main():
             ordinary(homes[-1], "a home reached by a link")
             killed(homes[-1], ["linked", "renamed", "moved"])
             homes[-1].stop_all()
+        other_folder(homes[1])
+        if not WINDOWS:
+            other_user(homes[1])
+            one_rule(homes[1])
         homes[1].stop_all()
         h = homes[0]
         login = h.by in ("launchd", "systemd")
@@ -970,6 +1136,8 @@ def main():
                + ["enabled"] * (h.by == "systemd"))
         killed_back(h, [s for s in BACK if login or s != "back-put"])
         changed_meanwhile(h)
+        start_changed(h)
+        no_bus(h)
         made_meanwhile(h)
         undone_and_made(h)
         only_login(h)

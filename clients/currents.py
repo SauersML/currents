@@ -3194,9 +3194,9 @@ def sealing_time(files):
     return 60 + 4 * sum(f.get("size", 0) for f in files) // (1024 * 1024)
 
 
-def put_letter(ident, body, files):
+def put_letter(ident, body, files, anew=False):
     # A letter that got no answer, or an error of the node's own, may have gone out: whoever wrote it has to hear that before they send
-    # it again.
+    # it again. ANEW: each try is signed anew, so the same words again would be a second letter.
     try:
         return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
     except (Refused, Barred):
@@ -3205,7 +3205,7 @@ def put_letter(ident, body, files):
         if isinstance(e, Fail) and not isinstance(e, Unreached) and not str(e).startswith("500 "):
             raise
         raise Fail("%s. The letter may have gone out all the same. %s" % (
-            e, "Before you send it again, look with: currents sent" if files else "You can send the very same again: within 10 minutes it is one letter")) from None
+            e, "Before you send it again, look with: currents sent" if files or anew else "You can send the very same again: within 10 minutes it is one letter")) from None
 
 
 def post(ident, to, thread, text, files, mode, reply_to=None):
@@ -3534,7 +3534,7 @@ def legacy_post(ident, to, thread, text, files, mode, current=None, reply_to=Non
         to, thread = norm_field(to), norm_field(thread)
         body = {"to": to, "thread": thread, "text": text, "files": [f["id"] for f in files], "mode": mode,
                 "signed": signed_block(ident, to, thread, text, files, mode)}
-    return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+    return put_letter(ident, body, files, anew=True)
 
 
 def ago(ts):

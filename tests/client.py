@@ -3050,6 +3050,15 @@ def cut_off_while_reading():
             except im.Fail as e:
                 said = im.for_the_person(e)
                 assert said.startswith("server error") and words in said and asked == [method] and ("all the same" in said) == bool(words), (said, asked)
+        # For a node from before it signed letters itself, each try is another letter.
+        signs, im.signed_block = im.signed_block, lambda *a, **k: {}
+        asked.clear()
+        try:
+            im.legacy_post(ident, "fern", "", "hello", [], "private")
+            raise AssertionError("no failure")
+        except im.Fail as e:
+            assert "may have gone out all the same. Before you send it again, look with: currents sent" in str(e) and asked == ["POST"], (str(e), asked)
+        im.signed_block = signs
         status[0] = 400  # a refusal is one
         for ask in (lambda: im.put_letter(ident, {}, []), lambda: im.api(ident, "POST", "/api/current-ops", {})):
             try:

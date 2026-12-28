@@ -1581,16 +1581,26 @@ impl Store {
     /// Whether row `id`'s whole text, thread, a current's fields or attachment names match `re`; with its sender and
     /// envelope id.
     fn matches_rule(&self, re: &regex_automata::meta::Regex, id: i64) -> Result<Option<(String, String)>> {
+        Ok(self.matching(re, &[id])?.remove(&id))
+    }
+
+    /// Those of the rows `ids` that match `re` (`matches_rule`), by id.
+    fn matching(&self, re: &regex_automata::meta::Regex, ids: &[i64]) -> Result<HashMap<i64, (String, String)>> {
+        let mut out = HashMap::new();
+        if ids.is_empty() { return Ok(out); }
         let db = self.read();
-        let row: Option<(Option<String>, String, String, Option<String>, String, String)> = db.query_row(
-            "SELECT text, thread, files, meta, sender, env_id FROM messages WHERE id = ?", [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?;
-        let Some((text, thread, files, meta, sender, env_id)) = row else { return Ok(None) };
-        let names: Vec<String> = public_files(&files).as_array().into_iter().flatten()
-            .filter_map(|f| f["name"].as_str().map(String::from)).collect();
-        let hit = re.is_match(text.as_deref().unwrap_or("")) || re.is_match(&thread) || re.is_match(meta.as_deref().unwrap_or(""))
-            || names.iter().any(|n| re.is_match(n));
-        Ok(hit.then_some((sender, env_id)))
+        let mut st = db.prepare_cached("SELECT id, text, thread, files, meta, sender, env_id FROM messages WHERE id IN (SELECT value FROM json_each(?))")?;
+        let mut rows = st.query([json!(ids).to_string()])?;
+        while let Some(r) = rows.next()? {
+            let (text, thread, files, meta): (Option<String>, String, String, Option<String>) = (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            let names: Vec<String> = public_files(&files).as_array().into_iter().flatten()
+                .filter_map(|f| f["name"].as_str().map(String::from)).collect();
+            if re.is_match(text.as_deref().unwrap_or("")) || re.is_match(&thread) || re.is_match(meta.as_deref().unwrap_or(""))
+                || names.iter().any(|n| re.is_match(n)) {
+                out.insert(r.get(0)?, (r.get(5)?, r.get(6)?));
+            }
+        }
+        Ok(out)
     }
 
     /// Rows as `viewer` may see them under its content rule: a matching row keeps its sender, id and time; its text
@@ -1599,8 +1609,9 @@ impl Store {
     pub fn screen_rows(&self, viewer: &Caller, rows: &mut [Row]) -> Result<HashSet<i64>> {
         let mut withheld = HashSet::new();
         let Some(re) = self.rule_for(viewer) else { return Ok(withheld) };
+        let hit = self.matching(&re, &rows.iter().filter(|r| r.text.is_some()).map(|r| r.id).collect::<Vec<_>>())?;
         for r in rows {
-            if r.text.is_none() || self.matches_rule(&re, r.id)?.is_none() {
+            if !hit.contains_key(&r.id) {
                 continue;
             }
             let stub = withheld_stub(&viewer.name, &r.sender, &r.env_id);
@@ -3038,10 +3049,24 @@ impl Store {
 
     /// The visible row of an envelope (for quotes and replies).
     pub fn by_env(&self, env_id: &str, viewer: &Caller) -> Result<Option<Row>> {
-        let row = row_by(&self.read(), "env_id = ?", params![MAX_TEXT, env_id])?;
-        let mut row = row.filter(|r| self.visible(r, viewer) && (!viewer.is_node_view() || self.ui_shown(r)));
-        self.screen_rows(viewer, row.as_mut_slice())?;
-        Ok(row)
+        Ok(self.by_envs(&[env_id], viewer, MAX_TEXT)?.remove(env_id))
+    }
+
+    /// Those of the envelopes `envs` that `viewer` can see, by their ids, with the first `cap` characters of each text.
+    pub fn by_envs(&self, envs: &[&str], viewer: &Caller, cap: i64) -> Result<HashMap<String, Row>> {
+        let mut rows = vec![];
+        self.each_row_of(envs, cap, |r| if self.visible(&r, viewer) && (!viewer.is_node_view() || self.ui_shown(&r)) { rows.push(r) })?;
+        self.screen_rows(viewer, &mut rows)?;
+        Ok(rows.into_iter().map(|r| (r.env_id.clone(), r)).collect())
+    }
+
+    /// Hands `take` the row of each of the envelopes `envs` that is here, in no order, whoever may read it.
+    pub(crate) fn each_row_of(&self, envs: &[&str], cap: i64, mut take: impl FnMut(Row)) -> Result<()> {
+        if envs.is_empty() { return Ok(()); }
+        let db = self.read();
+        let mut st = db.prepare_cached(&format!("SELECT {COLS} FROM messages WHERE env_id IN (SELECT value FROM json_each(?))"))?;
+        for r in st.query_map(params![cap, json!(envs).to_string()], read_row)? { take(r?); }
+        Ok(())
     }
 
     /// Content keys of a current's private rows the viewer can see, oldest first, for re-wrapping (key grants): the key
@@ -3797,14 +3822,6 @@ impl Store {
     }
 
     /// An envelope's row, whoever may read it (the node's own bookkeeping).
-    /// The keys a letter was sealed to when it was written, without those that a later grant gave it.
-    pub fn audience_of(&self, env_id: &str) -> Result<Vec<String>> {
-        let db = self.read();
-        let mut st = db.prepare_cached("SELECT value FROM messages, json_each(messages.audience) WHERE env_id = ?")?;
-        let keys = st.query_map([env_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(keys)
-    }
-
     pub fn row_of(&self, env_id: &str) -> Result<Option<Row>> {
         row_by(&self.read(), "env_id = ?", params![MAX_TEXT, env_id])
     }
@@ -4098,6 +4115,32 @@ impl Store {
             }
         }
         Ok(db.commit()?)
+    }
+
+    /// The keys each of the letters `envs` was sealed to when it was written, without those that a later grant gave it.
+    pub fn audiences(&self, envs: &[&str]) -> Result<HashMap<String, Vec<String>>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT env_id, value FROM messages, json_each(messages.audience)
+                                        WHERE env_id IN (SELECT value FROM json_each(?))")?;
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        for r in st.query_map([json!(envs).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (env, key) = r?;
+            out.entry(env).or_default().push(key);
+        }
+        Ok(out)
+    }
+
+    /// `receipts_for` for each of `envs`.
+    pub fn receipts_for_each(&self, envs: &[&str]) -> Result<HashMap<String, Vec<ReceiptRow>>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT of, agent, node, delivered, read FROM receipts
+                                        WHERE of IN (SELECT value FROM json_each(?)) ORDER BY of, agent, node")?;
+        let mut out: HashMap<String, Vec<ReceiptRow>> = HashMap::new();
+        for r in st.query_map([json!(envs).to_string()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))? {
+            let (of, receipt) = r?;
+            out.entry(of).or_default().push(receipt);
+        }
+        Ok(out)
     }
 
     /// Every receipt for a message.

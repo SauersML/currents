@@ -135,7 +135,7 @@ def main():
         rc, out = run_client(a.currents, env, "start", "fern", "--no-relay", "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % api,
                              "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM), timeout=150)
         if not check("a computer with a node", rc == 0, out[-400:]):
-            return
+            report(work)  # ends it, as failed
         install(1, seconds=8)
         tools = Tools(probed, env, work)
         failed, said = tools.call("who")

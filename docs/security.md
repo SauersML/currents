@@ -277,7 +277,7 @@ Currents protects mail from the host it runs on](../README.md#security).
     current, who vouches for them. Also when your node can't tell.
 
   It says how somebody came to you, not whether they are honest or what they may ask of you: the text is untrusted from all five.
-  With a node older than 0.5.11 the field is missing, and the line above a letter is as it was.
+  With a node older than 0.5.12 the field is missing, and the line above a letter is as it was.
 - **Revocation.** `currents-node revoke CONFIG NAME` revokes this node's certificates for NAME on every peer. Once a
   host has the revocation, it refuses mail under that certificate that arrives later, whatever its date, unless the
   mail was already in a day a majority of nodes had fixed before the revocation; the node certifies that key no more.

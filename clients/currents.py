@@ -2582,7 +2582,7 @@ CAME = {"invited": "invited", "contact": "contact", "outside": "not a contact of
 
 def came(m):
     # How the sender came here, by the node's word (`Node::from_where`). Nothing for a computer that is trusted, since that is no
-    # permission, and from a node older than 0.5.11, which doesn't say. For one from outside no warning: a teammate whom somebody
+    # permission, and from a node older than 0.5.12, which doesn't say. For one from outside no warning: a teammate whom somebody
     # else invited is one, too, and then the node may say who brought them ("through").
     said = m.get("from_where")
     if said == "outside" and m.get("through") and isinstance(m["through"], str):

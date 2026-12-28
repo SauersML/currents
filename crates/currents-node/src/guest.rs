@@ -58,6 +58,16 @@ const FROM_MEMBER: &str = "from_member";
 /// The thread of the notice to those who made open currents that guests are in by their own word (`Node::tell_makers`).
 pub(crate) const GUESTS_THREAD: &str = "guests";
 
+/// What a guest's node may be told of agents (`Node::told_to`).
+#[derive(Default)]
+struct Told {
+    /// The keys whose ML-KEM records it has use for.
+    keys: HashSet<PublicKey>,
+    /// Whom of this node's agents it knows by name, in small letters, with the key: a key alone gives no name away, as a guest's
+    /// computer can certify any key for a name of its own.
+    named: HashSet<(String, String)>,
+}
+
 /// What this node keeps in memory about its guests.
 #[derive(Default)]
 pub struct Guests {
@@ -68,8 +78,8 @@ pub struct Guests {
     since: HashMap<(String, PublicKey), (i64, i64)>,
     /// By a guest's node: its letters that were refused here.
     refused: HashMap<PublicKey, Vec<String>>,
-    /// By a guest's node: the trust generation and the last row they were worked out at, and the keys it has use for.
-    keys: HashMap<PublicKey, ((u64, i64), HashSet<PublicKey>)>,
+    /// By a guest's node: the trust generation and the last row it was worked out at, and what the guest may be told.
+    keys: HashMap<PublicKey, ((u64, i64), Arc<Told>)>,
     /// A departure from a private current and an event that is among its ancestors: that never changes.
     knew: HashSet<(String, String)>,
 }
@@ -302,16 +312,23 @@ impl Node {
         if invited(guest, &a.name) {
             return Ok(true);
         }
+        self.has_written_to(guest, node, a, false)
+    }
+
+    /// Whether `a` wrote to the guest or added it to a current. `out`: with something that has gone out, not with a letter that
+    /// still waits here (`held`).
+    fn has_written_to(&self, guest: &Scope, node: &PublicKey, a: &Agent, out: bool) -> Result<bool> {
         let list = self.members.read().unwrap().clone();
         let since = self.guest_since(&guest.names, node, &list, &[])?;
-        Ok(self.first_yes(&guest.names, a, since, &list)?.is_some())
+        Ok(self.first_yes(&guest.names, a, since, &list)?.is_some()
+            && (!out || !self.store.any_held_of(&a.sub)? || self.store.wrote_to(&a.sub, &guest.names, since, true, self.trusted_writer(&list))?.1.is_some()))
     }
 
     /// When `a` first wrote to one of `names`, or added one to a current, in a row after `since`.
     fn first_yes(&self, names: &[String], a: &Agent, since: i64, list: &MemberList) -> Result<Option<String>> {
         let key = (a.sub.clone(), names.join(","), since);
         let (after, first) = self.guests.lock().unwrap().written.get(&key).cloned().unwrap_or((since, None));
-        let (last, new) = self.store.wrote_to(&a.sub, names, after, self.trusted_writer(list))?;
+        let (last, new) = self.store.wrote_to(&a.sub, names, after, false, self.trusted_writer(list))?;
         let first = first.into_iter().chain(new).min();
         self.guests.lock().unwrap().written.insert(key, (last, first.clone()));
         Ok(first)
@@ -791,22 +808,36 @@ impl Node {
     /// its own agents', those of the agents it may know or write to, and of everybody in a current with one of its agents: another
     /// guest's once it has taken part there, or somebody of ours has brought it in.
     pub(crate) fn keys_for(&self, peer: &PublicKey, guest: &Scope) -> Result<HashSet<PublicKey>> {
+        Ok(self.told_to(peer, guest)?.keys.clone())
+    }
+
+    /// Whom of this node's agents the guest's node `peer` knows by name beside those of its scope, with their keys: who wrote to it or
+    /// added it to a current, and who of ours is in a current with it. Not whom it may write to by its invite alone: the other
+    /// sessions of the agent that invited it.
+    pub(crate) fn named_for(&self, peer: &PublicKey, guest: &Scope) -> Result<HashSet<(String, String)>> {
+        Ok(self.told_to(peer, guest)?.named.clone())
+    }
+
+    fn told_to(&self, peer: &PublicKey, guest: &Scope) -> Result<Arc<Told>> {
         let at = (*self.trust.borrow(), self.store.last_done()?);
-        if let Some((_, keys)) = self.guests.lock().unwrap().keys.get(peer).filter(|(then, _)| *then == at) {
-            return Ok(keys.clone());
+        if let Some((_, told)) = self.guests.lock().unwrap().keys.get(peer).filter(|(then, _)| *then == at) {
+            return Ok(told.clone());
         }
         let list = self.members.read().unwrap().clone();
         let agents = self.agents();
-        let mut keys = HashSet::from([self.me(), *peer]);
+        let (mut keys, mut named) = (HashSet::from([self.me(), *peer]), HashSet::new());
+        let by_name = |a: &Agent| (norm(&a.name), fmt_key(&a.key));
         let mut add = |a: &Agent| keys.extend(a.homes.iter().copied().chain([a.key]));
         for a in &agents {
             if a.homes.contains(peer) || guest.may_know(&a.name) || (self.is_here(a) && self.may_write_to(guest, peer, a)?) { add(a); }
+            if self.is_here(a) && self.has_written_to(guest, peer, a, true)? { named.insert(by_name(a)); }
         }
         for current in self.store.event_threads()? {
             let Some(s) = self.current_state(&current)? else { continue };
             if !s.members.keys().any(|m| guest.names.iter().any(|e| entry_covers(e, m))) { continue }
             let vouched = self.current_vouched(&current, &list)?;
             let (ours, others): (Vec<_>, Vec<_>) = agents.iter().filter(|a| s.is_member(&a.name)).partition(|a| self.is_ours(a, &list));
+            named.extend(ours.iter().filter(|a| self.is_here(a)).map(|a| by_name(a)));
             for a in ours.into_iter().chain(vouched.iter().filter(|a| s.is_member(&a.name))) { add(a); }
             // Another guest that only a guest named there: whether there is one of that name is not said by its keys.
             let named = if others.is_empty() { HashSet::new() } else { self.named_by_ours(&current, &list)? };
@@ -814,8 +845,9 @@ impl Node {
                 if named.contains(&norm(&a.name)) || self.store.took_part(&current, &a.sub, |node| parse_key(node).is_ok_and(|k| a.homes.contains(&k)))? { add(a); }
             }
         }
-        self.guests.lock().unwrap().keys.insert(*peer, (at, keys.clone()));
-        Ok(keys)
+        let told = Arc::new(Told { keys, named });
+        self.guests.lock().unwrap().keys.insert(*peer, (at, told.clone()));
+        Ok(told)
     }
 
     /// The letters of the guest's node `peer` that were refused here and still are.
@@ -1594,6 +1626,130 @@ mod tests {
         assert!(given(&n.heron) && given(&n.pickle), "a node trusted in full is given all");
     }
 
+    /// What the mac answers to the pod's question `certs`: the names in its certificates, and the keys that it says are revoked.
+    fn told(n: &Net) -> (Vec<String>, Vec<String>) {
+        let network = n.mac.members.read().unwrap().network.clone();
+        let raw = crate::net::answer(&n.mac, &n.pod.me(), &serde_json::to_vec(&(network, "certs")).unwrap()).unwrap();
+        let r: Value = serde_json::from_slice(&raw).unwrap();
+        let all = |list: &str, field: &str| r[list].as_array().into_iter().flatten().map(|c| c[field].as_str().unwrap().to_string()).collect();
+        (all("certs", "name"), all("revocations", "key"))
+    }
+
+    fn revoke(n: &Net, name: &str, key: &str) {
+        let bound = n.mac.bound_network(&n.mac.members.read().unwrap());
+        let gone = currents_core::Revocation::sign(&n.mac.seed, bound.as_deref(), name, &parse_key(key).unwrap(), &currents_core::now_ts());
+        assert!(n.mac.take_revocation(&gone).unwrap());
+    }
+
+    /// A guest's computer can certify any key for a name of its own. It learns no name by it, with a revoked key neither.
+    #[test]
+    fn a_guest_that_names_a_key_does_not_learn_whose_it_is() {
+        let n = net();
+        for who in [&n.pickle, &n.tests] {
+            let bound = n.mac.bound_network(&n.mac.members.read().unwrap());
+            let own = currents_core::cert::Cert::issue(&n.pod.seed, bound.as_deref(), "dana", &parse_key(&who.key).unwrap(), &currents_core::now_ts());
+            assert!(n.mac.take_cert(&own).unwrap());
+            assert!(keys_of(&n, &n.pod.me()).contains(&parse_key(&who.key).unwrap()));
+        }
+        let (names, _) = told(&n);
+        assert!(names.contains(&"h.bob".into()) && !names.contains(&"h.pickle".into()) && !names.contains(&"h.bob.tests".into()), "{names:?}");
+        revoke(&n, "h.pickle", &n.pickle.key);
+        let (names, revoked) = told(&n);
+        assert!(!names.contains(&"h.pickle".into()) && revoked.is_empty(), "{names:?} {revoked:?}");
+    }
+
+    /// The other sessions of the agent that invited a guest: it may write to them, and hears of one once that writes to it or is in a
+    /// current with it. A letter that still waits here says nothing yet.
+    #[test]
+    fn a_guest_hears_of_a_session_once_it_has_to_do_with_it() {
+        let has = |n: &Net| told(n).0.contains(&"h.bob.tests".to_string());
+        let n = net();
+        assert!(!has(&n));
+        n.mac.post(&n.tests, &json!({ "to": "dana", "mode": "private", "text": "later", "delay_s": 300 })).unwrap();
+        assert!(!has(&n), "it waits");
+        n.mac.post(&n.tests, &json!({ "to": "dana", "mode": "private", "text": "now" })).unwrap();
+        assert!(has(&n), "it wrote");
+        let n = net();
+        n.mac.new_current(&n.moss, "plan", &["dana".into()], "", false).unwrap();
+        assert!(!has(&n), "not in the current");
+        n.mac.current_add(&n.moss, "h.bob/plan", &["h.bob.tests".into()]).unwrap();
+        assert!(has(&n));
+    }
+
+    /// The revocation of a certificate that a guest was given reaches it, also once it has left the current. One of an agent that it
+    /// never heard of doesn't, and asking whether there is something new gives nothing.
+    #[test]
+    fn a_guest_hears_that_whom_it_was_told_of_is_revoked() {
+        for left in [false, true] {
+            let n = net();
+            n.mac.new_current(&n.moss, "plan", &["h.heron".into(), "dana".into()], "", false).unwrap();
+            let (names, revoked) = told(&n);
+            assert!(names.contains(&"h.heron".into()) && revoked.is_empty());
+            if left { n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap(); }
+            revoke(&n, "h.heron", &n.heron.key);
+            revoke(&n, "h.pickle", &n.pickle.key);
+            for _ in 0..2 { assert_eq!(told(&n).1, [n.heron.key.clone()], "left: {left}"); }
+        }
+        let n = net();
+        n.mac.new_current(&n.moss, "plan", &["h.heron".into(), "dana".into()], "", false).unwrap();
+        let network = n.mac.members.read().unwrap().network.clone();
+        let asked = json!([network, { "receipts": { "ack": [], "since": "x" } }]);
+        crate::net::answer(&n.mac, &n.pod.me(), &serde_json::to_vec(&asked).unwrap()).unwrap();
+        revoke(&n, "h.heron", &n.heron.key);
+        assert!(told(&n).1.is_empty(), "it was never told of h.heron");
+    }
+
+    /// A guest that was taken out hears of nobody who comes into the current afterwards.
+    #[test]
+    fn a_guest_that_was_taken_out_hears_of_nobody_new() {
+        let n = net();
+        n.mac.new_current(&n.moss, "plan", &["h.heron".into(), "dana".into()], "", false).unwrap();
+        assert!(told(&n).0.contains(&"h.heron".into()));
+        n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+        n.mac.current_add(&n.moss, "h.bob/plan", &["h.pickle".into(), "h.bob.tests".into()]).unwrap();
+        let (names, _) = told(&n);
+        for name in ["h.heron", "h.pickle", "h.bob.tests"] { assert!(!names.contains(&name.into()), "{names:?}"); }
+        revoke(&n, "h.pickle", &n.pickle.key);
+        assert!(told(&n).1.is_empty());
+    }
+
+    /// A member that another computer of ours certifies under one name, and this node under another: the guest hears the name in the
+    /// current alone.
+    #[test]
+    fn a_member_with_two_names_is_known_to_a_guest_by_the_one_in_the_current() {
+        let n = net();
+        let ops = Seed::generate();
+        n.mac.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "ops".into(), key: fmt_key(&ops.public()), addrs: vec![], names: vec!["fig.".into()] });
+        let bound = n.mac.bound_network(&n.mac.members.read().unwrap());
+        assert!(n.mac.take_cert(&currents_core::cert::Cert::issue(&ops, bound.as_deref(), "fig.owl", &parse_key(&n.pickle.key).unwrap(), &currents_core::now_ts())).unwrap());
+        n.mac.store.put_identity_kem(&currents_core::kem::IdentityKem::issue(&ops, false, bound.as_deref()), false).unwrap();
+        n.mac.new_current(&n.moss, "plan", &["fig.owl".into(), "dana".into()], "", false).unwrap();
+        assert!(n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("fig.owl"));
+        assert!(keys_of(&n, &n.pod.me()).contains(&parse_key(&n.pickle.key).unwrap()));
+        let (names, _) = told(&n);
+        assert!(!names.contains(&"h.pickle".into()), "{names:?}");
+    }
+
+    /// A member at this computer that has never written is known to a guest in the same current by its certificate, so that the
+    /// guest's posts reach it. Nobody else is.
+    #[test]
+    fn a_guest_gets_the_certificates_of_members_here_that_never_wrote() {
+        let n = net();
+        let given = |who: &str| {
+            let network = n.mac.members.read().unwrap().network.clone();
+            let raw = crate::net::answer(&n.mac, &n.pod.me(), &serde_json::to_vec(&(network, "certs")).unwrap()).unwrap();
+            let r: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            r["certs"].as_array().unwrap().iter().any(|c| c["name"] == who)
+        };
+        assert!(!given("h.heron") && !given("h.pickle"));
+        n.mac.new_current(&n.moss, "plan", &["h.heron".into(), "dana".into()], "", false).unwrap();
+        assert!(given("h.heron") && !given("h.pickle"), "in the current, and not in it");
+        n.mac.current_add(&n.moss, "h.bob/plan", &["h.pickle".into()]).unwrap();
+        assert!(given("h.pickle"), "added later");
+        n.mac.current_op(&n.moss, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+        assert!(!given("h.heron") && !given("h.pickle"), "the guest is out");
+    }
+
     /// What a guest was given is left out of the next answer (`key_records`), but not what changed meanwhile: a key that
     /// was revoked, a member that left and came back, a guest that was removed and invited again.
     #[test]
@@ -2344,6 +2500,14 @@ mod vouched_tests {
         assert_eq!(mark(&row(&fmt_key(&ops.me()), "ops.x")), "trusted");
         assert_eq!(mark(&row("no key", "ops.x")), "outside");
         assert_eq!(mark(&row(&fmt_key(&n.pod.me()), "zed")), "outside", "a guest's computer under a name it was not let in for");
+
+        // Asked for once for each writer of a page, however many letters.
+        let work = |times: usize| {
+            let rows: Vec<_> = [&p, &id].into_iter().flat_map(|e| std::iter::repeat_n(n.mac.store.row_of(e).unwrap().unwrap(), times)).collect();
+            n.mac.store.counts.of(|| crate::api::messages_json(&n.mac, &rows, &n.bob)).0.statements
+        };
+        work(1);
+        assert_eq!(work(2), work(40));
 
         // Put out: what it wrote before is from outside, too.
         n.mac.members.write().unwrap().nodes.retain(|x| x.key != fmt_key(&n.pod.me()));

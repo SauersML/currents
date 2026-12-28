@@ -216,7 +216,11 @@ get_python() {
         if [ -n "$usable" ]; then py=$(find_python >/dev/null 2>&1; echo "$py") || true; else find_python; fi
         if [ -n "$py" ] && unpack_packages; then echo "packages $py" >"$tmp/how"; return; fi
     fi
-    if [ -n "$usable" ]; then echo old >"$tmp/how"; return; fi
+    if [ -n "$usable" ]; then
+        # Its packages are of another version and get exchanged later. Without a Python for that it is said now, while nothing is changed.
+        command -v uv >/dev/null || [ -n "$py" ] || find_python
+        echo old >"$tmp/how"; return
+    fi
     PYTHONPYCACHEPREFIX="$tmp/pyc" make_venv "$tmp/venv" -r "$tmp/requirements-check.txt"   # Apple's python3 would leave a cache in the home
     echo venv >"$tmp/how"
 }
@@ -926,18 +930,31 @@ own_python() {
     if ! cmp -s "$tmp/requirements.txt" "$tmp/requirements-check.txt"; then how=other; fi   # another release than this script's
     case "$how" in
         there) return ;;
-        packages)
-            # No pip in it, which nobody needs here and which takes several seconds. Beside one that is there already.
+        packages|venv)   # beside one that is there already
             [ ! -e "$venv" ] || { new="$venv.new"; rm -rf "$new"; }
-            if "$py" -I -B -m venv --without-pip "$new" >/dev/null 2>&1 \
-                && lib=$("$new/bin/python" -I -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
-                && mv "$tmp/packages"/* "$lib/" && "$new/bin/python" -I -B "$tmp/get_packages.py" there; then
+            if new_python "$new" && "$new/bin/python" -I -B "$tmp/get_packages.py" there; then
                 [ "$new" = "$venv" ] || { rm -rf "$venv.old"; mv "$venv" "$venv.old"; mv "$new" "$venv"; rm -rf "$venv.old"; }
                 return
             fi
             rm -rf "$new" ;;
     esac
     make_venv "$venv" -r "$tmp/requirements.txt"
+}
+new_python() {
+    # The one made for the check goes on as the client's: its python finds what is beside it, wherever it is.
+    if [ "$how" = venv ]; then mv "$tmp/venv" "$1"; return; fi
+    # No pip in it, which nobody needs here and which takes several seconds.
+    "$py" -I -B -m venv --without-pip "$1" >/dev/null 2>&1 \
+        && lib=$("$1/bin/python" -I -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
+        && mv "$tmp/packages"/* "$lib/"
+}
+compile_client() {
+    # Its compiled form, in a folder that only the user can write to, and with the hash of the client that it is of: Python looks at that
+    # at each start, so a client that has changed is never run in its old form. Without it Python makes one itself.
+    rm -rf "$SHARE/__pycache__"
+    (umask 077; mkdir -p "$SHARE/__pycache__") && chmod 700 "$SHARE/__pycache__" || return 0
+    "$venv/bin/python" -I -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)' \
+        "$SHARE/currents.py" >/dev/null 2>&1 || true
 }
 mkdir -p "$BIN_DIR" "$SHARE"
 begin own own_python
@@ -972,10 +989,12 @@ EOF
     fi
 done
 
+# As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
+start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
 cat > "$BIN_DIR/currents" <<EOF
 #!/bin/sh
 # Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
-PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I "$SHARE/currents.py" "\$@"
+PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I -c "$start" "$SHARE/currents.py" "\$@"
 EOF
 chmod 755 "$BIN_DIR/currents"
 
@@ -993,6 +1012,7 @@ fi
 
 "$BIN_DIR/currents-node" --version || die "the installed currents-node does not run on this system (the lines before this one say why). On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
 finish own "making the client's Python environment"
+compile_client
 # join.sh starts the client next, and sees whether it runs.
 [ -n "${CURRENTS_STEP:-}" ] || "$BIN_DIR/currents" --help >/dev/null || die "the installed currents client does not run"
 

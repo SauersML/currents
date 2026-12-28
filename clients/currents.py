@@ -43,8 +43,10 @@ import contextlib
 import csv
 import datetime
 import errno
+import gc
 import hashlib
 import html
+import importlib.machinery
 import io
 from http.client import HTTPConnection, HTTPException, HTTPResponse
 import ipaddress
@@ -61,6 +63,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
+import types
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -88,7 +92,7 @@ if __name__ == "__main__":
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.10"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.11"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -484,19 +488,26 @@ def load_identity(name, create=True, using=None):
         ident = _load_identity(name or own_name(read_book(), key), False)
     if not _joins_checked:
         _joins_checked = True
+        settled, state = True, None
         try:
             if ident.get("pending"):
                 settle_rotation(ident)  # the rotation stood: sign with the new key from now on
-            complete_joins(ident)
         except TimeoutError:
             raise  # a node that hangs: what was asked for would only wait as long once more
         except (Fail, OSError, ValueError, KeyError):
-            pass  # the next command tries again
+            settled = False  # the next command tries again
         if ident.get("kel") and _is_loopback(urllib.parse.urlparse(MAIL).hostname):
             state = kel_state(ident["name"])
             check_log(ident, state)  # a node behind what this identity saw (a rollback) is refused
             if state and state["status"] != "live":
                 sys.stderr.write("currents: %s's key event log is %s (identity show)\n" % (ident["name"], state["status"]))
+        if settled and not (state and state.get("joins") is False):  # a node before 0.5.11 doesn't say whether there are any
+            try:
+                complete_joins(ident)
+            except TimeoutError:
+                raise
+            except (Fail, OSError, ValueError, KeyError):
+                pass
     return ident
 
 
@@ -705,12 +716,20 @@ def claude_pid():
 _old_tools_seen = {}
 
 
+def old_tools_here():
+    # Whether this computer ever had them: the installer keeps their file, for the settings that name it.
+    home = os.path.join(os.path.expanduser("~"), ".local", "share")
+    return any(os.path.exists(os.path.join(folder, name))
+               for folder in {os.path.dirname(os.path.abspath(__file__)), os.path.join(home, "currents"), os.path.join(home, "islandmail")}
+               for name in ("currents_mcp.py", "islandmail_mcp.py"))
+
+
 def old_tools(name=None):
     # The mail tools were a program of their own up to 0.5.2 (currents_mcp.py, which join.sh wrote). One that a session
     # has open since before an update runs this client for each call, with the --as NAME it was started with: (its
     # process, the program it belongs to) when this command is such a call, else None. A command that an agent types has
     # a shell above it, and the tools of now, which run under the old file's name too, say that it is them.
-    if os.name == "nt" or env_var("TOOLS"):
+    if os.name == "nt" or env_var("TOOLS") or not old_tools_here():
         return None
     if "seen" not in _old_tools_seen:
         pid, up, args = os.getppid(), 0, ""
@@ -920,12 +939,12 @@ def own_name(book, key):
     return next((n for n, x in book["names"].items() if x.get("session") == key and x.get("own")), None)
 
 
-def seen_session(book, key, pid=None, goes_on=None):
+def seen_session(book, key, pid=None, goes_on=None, now=None):
     # Session KEY is here, in process PID. A Claude Code process has one session at a time: another one it had is no
     # longer running, and if this one goes on from it (GOES_ON: /clear, which empties a session and gives it a new ID;
-    # None: not known), it keeps the name.
+    # None: not known), it keeps the name. NOW: what proc_start just said of PID.
     s = book["sessions"].setdefault(key, {})
-    now = proc_start(pid) if pid else ""
+    now = (now or proc_start(pid)) if pid else ""
     if key.startswith("claude-code:") and pid:
         for other, o in list(book["sessions"].items()):
             if other != key and other.startswith("claude-code:") and same_start(o.get("pids", {}).pop(str(pid), None), now):
@@ -1907,10 +1926,60 @@ class _Proven(_ToNode):
         prove(self.sock)
 
 
+KEEP = 5  # seconds that a connection to the node may lie idle and be used again; the node closes one after 10
+_kept = threading.local()  # .line: this thread's connection to the node, proven, and the time of its last answer
+
+
+def keep_line(c, r):
+    # C answered with R: the next request may go out on it, too. Only after a whole answer that is none of a refusal: after one the
+    # node may still be reading, or closing. It stays the very connection that was proven, so no other program can be at its end.
+    if c and c.sock and 200 <= r.status < 300 and r.length == 0 and not r.will_close:
+        _kept.line = (c, time.monotonic(), MAIL)
+    elif c:
+        c.close()
+
+
+def kept_line(host):
+    # The connection kept for HOST, taken out, if it is still good: nothing came on it since, no end either. What goes out on one
+    # that has ended would be lost, and nobody could say whether the node still got it.
+    c, at, mail = _kept.__dict__.pop("line", (None, 0, None))
+    if c is None:
+        return None
+    try:
+        if mail == MAIL and "%s:%s" % (c.host, c.port) == host and time.monotonic() - at < KEEP:
+            c.sock.setblocking(False)
+            c.sock.recv(1, socket.MSG_PEEK)
+    except (BlockingIOError, InterruptedError):
+        return c
+    except OSError:
+        pass
+    c.close()
+    return None
+
+
 class _NodeHandler(urllib.request.HTTPHandler):
     def http_open(self, req):
         public = urllib.parse.urlsplit(req.full_url).path == "/api/node"  # the proof itself, or whether anybody answers
-        return self.do_open(_ToNode if public else _Proven, req)
+        if not getattr(req, "keep", False) or public and not req.proof:   # a stream has one of its own; without a proof none stays
+            return self.do_open(_ToNode if public else _Proven, req)
+        # As do_open, but the connection stays. The proof itself always gets a new one.
+        c = None if public else kept_line(req.host)
+        if c:
+            c.timeout = req.timeout
+            c.sock.settimeout(req.timeout)
+        else:
+            c = (_ToNode if public else _Proven)(req.host, timeout=req.timeout)
+        try:
+            try:
+                c.request(req.get_method(), req.selector, req.data, {**req.headers, **req.unredirected_hdrs})
+            except OSError as e:
+                raise urllib.error.URLError(e) from e
+            r = c.getresponse()
+        except BaseException:
+            c.close()
+            raise
+        r.url, r.msg, r.line = req.full_url, r.reason, c
+        return r
 
 
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _NodeHandler)
@@ -1989,7 +2058,8 @@ def http_error(e):
                 + "".join("\n> " + _one_line(l.removeprefix("> ")) for l in more if l.strip()))
 
 
-def http(method, url, body=None, headers=None, raw=False, timeout=60):
+def http(method, url, body=None, headers=None, raw=False, timeout=60, proof=False):
+    # PROOF: the answer, and how it came: its connection is kept only once the proof in it is found right (node_info).
     h = {"User-Agent": UA}
     h.update(headers or {})
     data = None
@@ -2009,6 +2079,7 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
                     raise Fail("this holds bytes that are not text in UTF-8, so nothing was sent. Is the terminal, or the program that wrote "
                                "it, set to another encoding?") from None
     req = urllib.request.Request(url, data=data, headers=h, method=method)
+    req.proof, req.keep = proof, url.startswith(MAIL + "/")
     timeout = in_time(timeout)
     try:
         with _opener.open(req, timeout=timeout) as r:
@@ -2021,15 +2092,17 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60):
                 raise Fail("response exceeds %d bytes" % limit)
             if expected is not None and len(out) != expected:
                 raise Unreached("incomplete response")
-            if raw:
-                return out
-            try:
-                said = json.loads(out or b"{}")
-            except ValueError:
-                said = None
-            if not isinstance(said, dict):
-                raise Fail("what answers at %s is not a node: another program has its port" % urllib.parse.urlsplit(url).netloc)
-            return said
+            if not raw:
+                try:
+                    said = json.loads(out or b"{}")
+                except ValueError:
+                    said = None
+                if not isinstance(said, dict):
+                    raise Fail("what answers at %s is not a node: another program has its port" % urllib.parse.urlsplit(url).netloc)
+                out = said
+            if not proof:   # else node_info keeps it, once it found the proof right
+                keep_line(getattr(r, "line", None), r)
+            return (out, r) if proof else out
     except urllib.error.HTTPError as e:
         raise http_error(e)
     except HTTPException as e:
@@ -2277,7 +2350,7 @@ def node_info():
         plain = url.scheme == "http"  # an HTTPS server is known by its certificate, and may be at another address than its node
         nonce = proof_nonce(("127.0.0.1" if url.hostname == "localhost" else url.hostname, url.port or 80) if plain else None)
         try:
-            info = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce))
+            info, came = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce, proof=True))
         except Fail as e:
             if plain and str(e).startswith("403 "):
                 raise not_its_address() from None
@@ -2287,6 +2360,7 @@ def node_info():
                        "tokens)" % url.netloc)
         known = known_nodes()
         check_proof(info, nonce, known.get(MAIL))
+        keep_line(getattr(came, "line", None), came)  # this connection is proven with it
         if MAIL not in known and not LOOK_ONLY:
             known[MAIL] = info["node"]
             write_private(known_nodes_path(), json.dumps(known, indent=1))
@@ -3908,6 +3982,18 @@ def cmd_start(a):
                    "nobody could join")
     config = os.path.abspath(a.config or default_config())
     invite = lambda who: as_typed("currents", "invite", "--name", who, *(["--config", config] if a.config else []))
+    with joining():  # until NAME has its key: before that a join takes the node here for one of a try that failed, and so do we the join's
+        start_network(a, config, name, invite)
+        ident = _load_identity(name)
+    join_notify(a, ident)
+    if not env_var("JOIN_SH"):
+        show_welcome(_load_identity(name))
+    other = "moss" if _addr(name) == "biscuit" else "biscuit"
+    print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
+    print("done: you are %s" % name)
+
+
+def start_network(a, config, name, invite):
     there = has_config(config) or not nothing_there(config, a)
     if there:
         use_node(node_config(config)[1])
@@ -3939,12 +4025,6 @@ def cmd_start(a):
         sys.stderr.write("currents: your node is not at the usual address: set CURRENTS_URL=%s for your commands\n" % MAIL)
     set_main_name(name)
     autostart_after(a, config)
-    join_notify(a, _load_identity(name))
-    if not env_var("JOIN_SH"):
-        show_welcome(_load_identity(name))
-    other = "moss" if _addr(name) == "biscuit" else "biscuit"
-    print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
-    print("done: you are %s" % name)
 
 
 def current_to_invite(ident, name):
@@ -4503,10 +4583,22 @@ def autostart_after(a, config):
         sys.stderr.write("currents: %s\n" % set_autostart(config, a.keep_proxy_password, a.bin))
 
 
+def began_after(pid, file):
+    # Windows: whether process PID began after its number was written into FILE, which happens right after a start. Then the one that was
+    # meant has ended, and the system gave its number to another. (Some file systems keep the time of a file to two seconds.)
+    began = proc_start(pid)
+    try:
+        return began.isdigit() and int(began) / 1e7 - 11644473600 > os.stat(file).st_mtime + 2  # 100 ns since 1601
+    except OSError:
+        return False
+
+
 def node_processes(config):
     # The processes of this user that run the node of CONFIG.
     if os.name == "nt":
         pid = started_pid(config)
+        if began_after(pid, os.path.join(os.path.dirname(config), "node.pid")):
+            return []  # maybe another node: its program has the same name
         try:
             # Bytes: what it says when there is none is in the system's language and code page.
             tasklist = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "tasklist.exe")
@@ -5340,7 +5432,7 @@ def cmd_join(a):
 
 @contextlib.contextmanager
 def joining():
-    # One join at a time on this computer, from its first look until whoever invited has answered: before that a network that somebody here is
+    # One join or start at a time on this computer, from its first look until whoever invited has answered: before that a network that somebody here is
     # just joining looks like one that nobody uses, and a second join would put it aside. So the second waits, and then sees what is so.
     # Its file is in our own folder and not in the node's: a join that is refused leaves no node folder behind.
     if not os.path.isdir(DIR):
@@ -5351,12 +5443,12 @@ def joining():
     try:
         lock.__enter__()
     except TimeoutError:
-        sys.stderr.write("currents: another command on this computer is just joining a network; waiting until it is done\n")
+        sys.stderr.write("currents: another command on this computer is just joining or starting a network; waiting until it is done\n")
         lock = _CursorLock(os.path.join(DIR, "joining"), time.time() + JOIN_TURN + 120)
         try:
             lock.__enter__()
         except TimeoutError:
-            raise Fail("another command on this computer is still joining a network, so nothing was changed. Run this again when it is done") from None
+            raise Fail("another command on this computer is still joining or starting a network, so nothing was changed. Run this again when it is done") from None
     try:
         yield
     finally:
@@ -5545,8 +5637,9 @@ def tell_inviter(ident, inviter):
     while True:
         try:
             return current_post(ident, dm_id(ident["name"], inviter), "joined with your invite (node %s)" % node_key(), quiet=True)
-        except (Fail, OSError):
-            if time.monotonic() > until:
+        except (Fail, OSError) as e:
+            # A key that is still coming is 409 or 503. These say no, and would say it each time.
+            if time.monotonic() > until or re.match(r"(400|403|404|413) ", str(e)):
                 return None
             time.sleep(0.2)
 
@@ -7084,10 +7177,20 @@ def saved_current_modes(name):
         if isinstance(currents, dict) else {}
 
 
-def notify_current_modes(ident):
+def first_page(ident, path):
+    # For a hook that a prompt waits for: (the cursor PATH, the node's answer on the mail after it), and in that answer which
+    # currents wake ("currents") and the newest post of each set to all ("newest"). A node before 0.5.11 leaves both out.
+    after = read_cursor(path)
+    return after, api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50&rules=1" % after, timeout=10)
+
+
+def notify_current_modes(ident, page=None):
+    # PAGE: what first_page got, which may say it already.
     saved = saved_current_modes(ident["name"])
     try:
-        modes = api(ident, "GET", "/api/rules", timeout=10).get("currents")
+        modes = page[1].get("currents") if page else None
+        if not isinstance(modes, dict):
+            modes = api(ident, "GET", "/api/rules", timeout=10).get("currents")
         if not isinstance(modes, dict):
             return saved
         if saved:
@@ -7180,13 +7283,21 @@ def notify_keeps(m, name, modes):
     return mode not in ("off", "never") or mode == "off" and for_me(m, name, direct=True)
 
 
-def that_wake(ident, msgs, until=None):
+def that_wake(ident, msgs, until=None, said=None):
+    # SAID (a dict) gets the node's last answer, which also says what else waits (waiting_line).
     # Those of MSGS that wake this agent. The node decides it, for every program alike (its guard.rs): who is muted, who
     # may, and how many an hour. What wakes is decided nowhere else. A node that can't say it holds nothing back.
     now = set()
     try:
         for i in range(0, len(msgs), 200):
-            now.update(api(ident, "POST", "/api/wake", {"ids": [m["seq"] for m in msgs[i:i + 200]]}, timeout=_left(until))["now"])
+            ask = {"ids": [m["seq"] for m in msgs[i:i + 200]]}
+            if said is not None:
+                ask["reactions"] = reactions_seen(ident)[1]
+            got = api(ident, "POST", "/api/wake", ask, timeout=_left(until))
+            now.update(got["now"])
+            if said is not None:
+                said.clear()
+                said.update(got)
     except (Fail, OSError, HTTPException, KeyError, TypeError, ValueError) as e:
         if not str(e).startswith("404 "):  # a node from before 0.5.3 has no such question
             notify_log("%s: which mail wakes: %s" % (ident["name"], e))
@@ -7198,14 +7309,14 @@ def current_cursor(ident, current):
     return start_cursor(ident, "notify-room-" + hashlib.sha256(current.encode()).hexdigest()[:16])
 
 
-def current_chatter(ident, current, limit, claims=None, have=(), until=None):
+def current_chatter(ident, current, limit, claims=None, have=(), until=None, said=None):
     # The first LIMIT posts of others after the current's cursor that wake, as notify_claim claims them. HAVE: the ids of
     # those the notice has already.
     path, _ = current_cursor(ident, current)
     return notify_claim(ident, path, claims=claims, query=urllib.parse.urlencode({"thread": current}), most=limit, until=until,
                         keep=lambda page: that_wake(ident, [
                             m for m in page if m["from"] != ident["name"] and m.get("kind") != "event"
-                            and m.get("wakes") is not False and m["id"] not in have], until))
+                            and m.get("wakes") is not False and m["id"] not in have], until, said))
 
 
 def currents_waiting(ident, modes, quiet, waking=None):
@@ -7234,14 +7345,16 @@ def currents_waiting(ident, modes, quiet, waking=None):
     return newest
 
 
-def notify_collect(ident, path, modes, seen=0, claims=None):
+def notify_collect(ident, path, modes, seen=0, claims=None, page=None, said=None):
     # This agent's mail its settings per current keep, then posts in currents set to all while the notice has room.
     # CLAIMS (a list) gets each cursor move, the notify cursor's and the currents', so a notice not taken can be put
     # back. What doesn't wake (that_wake) is passed over: it stays unread. However much of it there is, what wakes behind
     # it comes now, or, when that takes longer than NOTIFY_LOOKING, with the next notice: a hook has only seconds.
+    # PAGE: what first_page got, not asked for again. SAID: as that_wake fills it, for notify_text.
     until = time.time() + NOTIFY_LOOKING
-    msgs, more = notify_claim(ident, path, seen, claims, until=until, keep=lambda page: that_wake(
-        ident, [m for m in page if notify_keeps(m, ident["name"], modes)], until))
+    newest = page[1].get("newest") if page else None
+    msgs, more = notify_claim(ident, path, seen, claims, until=until, first=page, keep=lambda got: that_wake(
+        ident, [m for m in got if notify_keeps(m, ident["name"], modes)], until, said))
     for current in sorted(r for r, mode in modes.items() if mode == "all"):
         if len(msgs) >= NOTIFY_MAX:
             break
@@ -7249,7 +7362,10 @@ def notify_collect(ident, path, modes, seen=0, claims=None):
             more = True
             break
         try:
-            posts, rest = current_chatter(ident, current, NOTIFY_MAX - len(msgs), claims, {m["id"] for m in msgs}, until)
+            upto = newest.get(current) if isinstance(newest, dict) else None
+            if type(upto) is int and current_cursor(ident, current)[1] >= upto:
+                continue  # nothing there after the cursor
+            posts, rest = current_chatter(ident, current, NOTIFY_MAX - len(msgs), claims, {m["id"] for m in msgs}, until, said)
             msgs += posts
             more = more or rest and time.time() >= until
         except (Fail, OSError, HTTPException) as e:
@@ -8790,12 +8906,13 @@ def start_cursor(ident, name):
         return path, seq
 
 
-def notify_claim(ident, path, seen=0, claims=None, query="to_me=1", most=NOTIFY_MAX, keep=None, until=None):
+def notify_claim(ident, path, seen=0, claims=None, query="to_me=1", most=NOTIFY_MAX, keep=None, until=None, first=None):
     # Under the lock: the first MOST messages of QUERY after the cursor of which KEEP (all, without it) says that they
     # count, oldest first, and whether more may wait. The cursor moves past them and past what doesn't count before them
     # (and, once nothing waits, past SEEN, the newest message the caller's stream showed, so a message the query does not
     # return is not seen again). It looks at one page at least, and at no further one after UNTIL: the next claim goes on
-    # from there. CLAIMS (a list) gets (path, before, after) when the cursor moved, for notify_unclaim.
+    # from there. CLAIMS (a list) gets (path, before, after) when the cursor moved, for notify_unclaim. FIRST: (cursor, the
+    # first page after it), if the caller has it: used only while the cursor still stands there.
     try:
         lock = _CursorLock(path, until).__enter__()
     except TimeoutError:
@@ -8805,7 +8922,9 @@ def notify_claim(ident, path, seen=0, claims=None, query="to_me=1", most=NOTIFY_
         msgs, more = [], True
         while more and len(msgs) <= most:
             try:
-                page = api(ident, "GET", "/api/messages?%s&after=%d&limit=50" % (query, last), timeout=_left(until))
+                page = first[1] if first and first[0] == last else api(
+                    ident, "GET", "/api/messages?%s&after=%d&limit=50" % (query, last), timeout=_left(until))
+                first = None
                 got = page.get("messages") or []
                 new = sorted((m for m in got if m["seq"] > last), key=lambda m: m["seq"])
                 kept = keep(new) if keep else new
@@ -8866,7 +8985,8 @@ def called_from_outside(me, msgs):
             % ((c, shlex.quote(c)) if is_plain(c) else ("a current", "NAME")) for c in list(dict.fromkeys(named))[:3]]
 
 
-def notify_text(ident, msgs, more, preview=True):
+def notify_text(ident, msgs, more, preview=True, said=None):
+    # SAID: as that_wake fills it, not asked for again.
     # The text can be left out (Pi's preview: false). Keep command examples out of incoming messages. Every line of
     # the sender's text starts with "> ", so none can pass for a line of the notice itself.
     me = ident["name"]
@@ -8887,7 +9007,7 @@ def notify_text(ident, msgs, more, preview=True):
         blocks.append("\n".join(block))
     # The newest messages first, while the notice stays within NOTICE_MAX (room kept for the lines after them).
     news = []
-    tail = list(filter(None, [waiting_line(ident, news)])) + news + called_from_outside(me, msgs) + pace_notes(me, msgs)
+    tail = list(filter(None, [waiting_line(ident, news, said)])) + news + called_from_outside(me, msgs) + pace_notes(me, msgs)
     room, kept = NOTICE_MAX - len("\n".join(head + tail)) - 200, []
     for b in reversed(blocks):
         if kept and len(b) + 1 > room:
@@ -8914,18 +9034,23 @@ def reaction_news(ident, got, path):
     return ["- Reactions to your letters, nothing to answer: %s%s" % ("; ".join(said[-5:]), " and %d more" % (len(said) - 5) if len(said) > 5 else "")]
 
 
-def waiting_line(ident, news=None):
+def reactions_seen(ident):
+    # (the file, the last reaction that a notice told of)
+    path = os.path.join(DIR, "reactions-%s-%s.last" % (hashlib.sha256(node_key().encode()).hexdigest(), ident["name"]))
+    try:
+        return path, read_cursor(path)
+    except (Fail, OSError):
+        return path, 0  # the node tells of the last day only
+
+
+def waiting_line(ident, news=None, said=None):
     # One line on the letters that arrived without waking this agent and that it hasn't read, the muted ones left out.
     # NEWS (a list) gets the line on reactions, which the same question to the node brings.
     try:
         ask = {"ids": []}
         if news is not None:
-            path = os.path.join(DIR, "reactions-%s-%s.last" % (hashlib.sha256(node_key().encode()).hexdigest(), ident["name"]))
-            try:
-                ask["reactions"] = read_cursor(path)
-            except (Fail, OSError):
-                ask["reactions"] = 0  # the node tells of the last day only
-        said = api(ident, "POST", "/api/wake", ask, timeout=10)
+            path, ask["reactions"] = reactions_seen(ident)
+        said = said if said and "waiting" in said else api(ident, "POST", "/api/wake", ask, timeout=10)
         if news is not None:
             try:
                 news += reaction_news(ident, said.get("reactions"), path)
@@ -9546,17 +9671,18 @@ def antigravity_hook(a, event):
             and not event.get("continuationActive")
         if not notify_is_off(ident["name"]) and not name_elsewhere(ident["name"], "antigravity") and (kind in ("SessionStart", "PreInvocation") or stop_ok) and ask_in_time():
             path, _ = start_cursor(ident, "notify")
-            modes = notify_current_modes(ident)
+            page, said = None if kind == "Stop" else first_page(ident, path), {}
+            modes = notify_current_modes(ident, page)
             accept_saved(ident, modes)
-            msgs, more = ([], False) if kind == "Stop" and pace_held(ident, path, modes) else notify_collect(ident, path, modes)
+            msgs, more = ([], False) if kind == "Stop" and pace_held(ident, path, modes) else notify_collect(ident, path, modes, page=page, said=said)
             attached = bool(target and target["harness"] == "antigravity" and sid == target["id"])
             wake = wake_text(ident) if attached and not waiter_pid(ident["name"], "wake") else None
             if msgs and kind == "Stop":
                 write_private(guard, "1\n")
                 pace_woke(ident, msgs)
-                out = {"decision": "continue", "reason": notify_text(ident, msgs, more) + ("\n" + wake if wake else "")}
+                out = {"decision": "continue", "reason": notify_text(ident, msgs, more, said=said) + ("\n" + wake if wake else "")}
             elif msgs:
-                text = notify_text(ident, msgs, more) + ("\n" + wake if wake else "")
+                text = notify_text(ident, msgs, more, said=said) + ("\n" + wake if wake else "")
                 out = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
             elif wake and kind == "Stop":
                 # The turn ends with no waiter, and then nothing could wake the session: it goes on once to start one.
@@ -9582,14 +9708,15 @@ def gemini_hook(a, event):
                 and not (kind == "AfterAgent" and event.get("stop_hook_active")) \
                 and ask_in_time():
             path, _ = start_cursor(ident, "notify")
-            modes = notify_current_modes(ident)
+            page, said = None if kind == "AfterAgent" else first_page(ident, path), {}
+            modes = notify_current_modes(ident, page)
             accept_saved(ident, modes)
-            msgs, more = ([], False) if kind == "AfterAgent" and pace_held(ident, path, modes) else notify_collect(ident, path, modes)
+            msgs, more = ([], False) if kind == "AfterAgent" and pace_held(ident, path, modes) else notify_collect(ident, path, modes, page=page, said=said)
             if msgs and kind == "AfterAgent":  # the reason is the next prompt: the session goes on with it
                 pace_woke(ident, msgs)
-                out = {"decision": "deny", "reason": notify_text(ident, msgs, more)}
+                out = {"decision": "deny", "reason": notify_text(ident, msgs, more, said=said)}
             elif msgs:
-                out = {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": notify_text(ident, msgs, more)}}
+                out = {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": notify_text(ident, msgs, more, said=said)}}
     except Exception as e:  # noqa: BLE001 - a hook must not break the session
         notify_log("%s gemini hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
     print(json.dumps(out))
@@ -10141,6 +10268,8 @@ def tool_args(tool, a):
 
 def tool_command(tool, a):
     # The client's own command for a tool, and what goes to its stdin. No argument can pass for an option.
+    # Such a command runs in a process that others run in after it (run_calls): it must not end that with os._exit, and may change nothing of it
+    # but the environment, sys.path, sys.argv, the three streams and what Ctrl-C does, which run_calls puts back.
     a = given(tool, a)
     if tool == "send":
         return ["send", "--to=" + a["to"]] + (["--thread=" + a["thread"]] if a.get("thread") else []) + ["-"], a["text"]
@@ -10653,8 +10782,11 @@ def tools_as_ours(path, name):
     return True
 
 
-PI_EXTENSIONS = (  # the hash of the file of each release, for telling whether somebody changed it: 0.5.0 to 0.5.5, 0.5.6 to 0.5.8, and 0.5.9
-    "3947039bdbdbcc89bcd6589cfb2c1eaef4a52a1fb475232d3c1452b6b06a6428", "2c930344cd117529111b81963c4a5ecb0581463f1c8f8a8508ec36b9e0330f3a", "f2311f5da8be0aace47694761e8d3c5d9ae207492ff6948768b4028cc5ffa909")
+PI_EXTENSIONS = (  # the hash of the file of each release, for telling whether somebody changed it (tests/pi_releases.py looks at the tags)
+    "3947039bdbdbcc89bcd6589cfb2c1eaef4a52a1fb475232d3c1452b6b06a6428",  # 0.5.0 to 0.5.5
+    "2c930344cd117529111b81963c4a5ecb0581463f1c8f8a8508ec36b9e0330f3a",  # 0.5.6 to 0.5.8
+    "f2311f5da8be0aace47694761e8d3c5d9ae207492ff6948768b4028cc5ffa909",  # 0.5.9
+    "594470863508d6a490ff9f6d1976e3187e641e678a2f4062938c750216b37bfb")  # 0.5.10
 
 
 def pi_changed(ext, code):
@@ -10748,6 +10880,239 @@ def codex_turn(meta):
     return turn if isinstance(turn, dict) else {}
 
 
+# ---- commands one after another in a Python that stays: for the mail tools, which would start one for each call else. The tools' own
+# process keeps a helper, `currents calls`, and hands it one command at a time. The helper has Python's modules loaded, and runs each
+# command in a new module of this file, so nothing that a command keeps in memory is there for the next one. (Memory that was freed is not
+# written over: what a command read, a key too, can stay in the helper's memory until it ends.) Two at once have two
+# helpers. One that doesn't answer in time is killed, and one that loaded an older file than the one that is there now is not used again.
+
+
+def file_mark(path):
+    # What changes when the file at PATH is replaced or written.
+    s = os.stat(path)
+    return [s.st_mtime_ns, s.st_size, s.st_ino]
+
+
+def run_calls():
+    # `currents calls`: a line of JSON for each command on stdin, {"argv", "stdin", "env"}; on stdout first {"ready": the file's mark}, then
+    # for each command {"began"} and {"code", "out", "err"}. It ends with its stdin.
+    path = os.path.abspath(__file__)
+    mark = file_mark(path)  # before it is read: a file that is replaced right now counts as an older one
+    code = importlib.machinery.SourceFileLoader("__main__", path).get_code("__main__")
+    asked, said = os.fdopen(os.dup(0), encoding="utf-8"), os.fdopen(os.dup(1), "w", encoding="utf-8")
+    errors, nothing = os.dup(2), os.open(os.devnull, os.O_RDWR)
+    os.dup2(nothing, 0)  # what a command and the programs it starts read and write are pipes of its own, or nothing
+    os.dup2(nothing, 1)
+    env, folders, main_module, on_ctrl_c = dict(os.environ), list(sys.path), sys.modules["__main__"], signal.getsignal(signal.SIGINT)
+
+    def say(what):
+        said.write(json.dumps(what) + "\n")
+        said.flush()
+
+    try:
+        say({"ready": mark})
+        for line in asked:
+            req = json.loads(line)
+            say({"began": True})
+            for k in set(os.environ) - set(env):
+                del os.environ[k]
+            os.environ.update(env, **req.get("env") or {})
+            sys.path[:] = folders
+            done = run_call(code, path, req["argv"], req.get("stdin") or "")
+            for fd in (0, 1):
+                os.dup2(nothing, fd)
+            os.dup2(errors, 2)
+            sys.stdin, sys.stdout, sys.stderr = sys.__stdin__, sys.__stdout__, sys.__stderr__
+            sys.modules["__main__"] = main_module
+            signal.signal(signal.SIGINT, on_ctrl_c)
+            say(done())
+            if any(t is not threading.main_thread() for t in threading.enumerate()):
+                break  # something of that command still runs: none after it here
+            gc.collect()  # its keys and connections go now, and not in the middle of the next one
+    except (KeyboardInterrupt, OSError):  # whoever asks is gone
+        pass
+    os._exit(0)
+
+
+def run_call(code, path, argv, stdin):
+    # One command as a process of its own would run it. Returns what gives its exit code and output once descriptors 0 to 2 are put back.
+    (r0, w0), (r1, w1), (r2, w2) = os.pipe(), os.pipe(), os.pipe()
+    got = {}
+
+    def give():
+        try:
+            with os.fdopen(w0, "wb") as f:
+                f.write(stdin.encode("utf-8", "replace"))
+        except OSError:
+            pass  # it doesn't read all of it
+
+    def take(name, fd):
+        with os.fdopen(fd, "rb") as f:
+            got[name] = f.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    threads = [threading.Thread(target=give), threading.Thread(target=take, args=("out", r1)), threading.Thread(target=take, args=("err", r2))]
+    for fd, at in ((r0, 0), (w1, 1), (w2, 2)):
+        os.dup2(fd, at)
+        os.close(fd)
+    for t in threads:
+        t.start()
+    ours = [open(0, encoding="utf-8", closefd=False)] + [open(fd, "w", encoding="utf-8", errors="backslashreplace", closefd=False) for fd in (1, 2)]
+    sys.stdin, sys.stdout, sys.stderr = ours
+    sys.argv = [path] + argv
+    module = types.ModuleType("__main__")
+    module.__file__ = path
+    sys.modules["__main__"] = module
+    rc = 0
+    try:
+        exec(code, module.__dict__)
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 0 if e.code is None else 1
+        if rc and not isinstance(e.code, int):
+            sys.stderr.write("%s\n" % e.code)
+    except BaseException:  # noqa: BLE001 - Python would print it and end with 1
+        traceback.print_exc()
+        rc = 1
+    for t in threading.enumerate():
+        if t is not threading.main_thread() and t not in threads and not t.daemon:
+            t.join()
+    for f in ours[1:]:
+        try:
+            f.flush()
+        except (OSError, ValueError):
+            pass
+
+    def done():
+        for t in threads:
+            t.join()
+        return dict(got, code=rc)
+    return done
+
+
+class CallEnded(Exception):
+    """A helper ended without an answer. BEGAN: in the middle of the command."""
+    def __init__(self, began, why):
+        super().__init__(why or "it ended without a word")
+        self.began = began
+
+
+class Caller:
+    # One helper, as its owner sees it.
+    def __init__(self, env):
+        self.p = subprocess.Popen([sys.executable, *isolation(), "-X", "utf8", "-c", START, os.path.abspath(__file__), "calls"], env=env,
+                                  encoding="utf-8", errors="replace", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.said, self.errors, self.mark = queue.Queue(), [], None
+        self.threads = [threading.Thread(target=self.listen, daemon=True), threading.Thread(target=self.complaints, daemon=True)]
+        for t in self.threads:
+            t.start()
+
+    def listen(self):
+        for line in self.p.stdout:
+            self.said.put(line)
+        self.said.put(None)
+
+    def complaints(self):
+        for line in self.p.stderr:
+            self.errors = self.errors[-20:] + [line]
+
+    def run(self, req, until):
+        began = False
+        try:
+            self.p.stdin.write(json.dumps(req) + "\n")
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            pass  # it has ended: what it said before comes now
+        while True:
+            line = self.said.get(timeout=max(0, until - time.monotonic()))
+            if line is None:
+                self.threads[1].join(2)
+                raise CallEnded(began, "".join(self.errors).strip())
+            said = json.loads(line)
+            if "code" in said:
+                return said
+            self.mark, began = said.get("ready", self.mark), began or "began" in said
+
+    def end(self, kill=False):
+        # It ends with its stdin.
+        try:
+            if kill:
+                self.p.kill()
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(None if kill else 5)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+        for t in self.threads:
+            t.join(2)
+
+
+def run_alone(argv, stdin, env, until):
+    # A command in a process of its own.
+    try:
+        p = subprocess.run([sys.executable, *isolation(), "-X", "utf8", "-c", START, os.path.abspath(__file__)] + argv, input=stdin, env=env,
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=max(0, until - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise queue.Empty from None
+    return {"code": p.returncode, "out": p.stdout, "err": p.stderr}
+
+
+class Calls:
+    # The helpers of one process. KEEP of them wait for the next command, for IDLE seconds: each takes some 40 MB.
+    KEEP, IDLE = 2, 60
+
+    def __init__(self, env):
+        self.env, self.free, self.lock, self.timer = env, [], threading.Lock(), None
+
+    def run(self, argv, stdin, env, seconds):
+        # The answer of command ARGV; queue.Empty if there is none after SECONDS.
+        until, req = time.monotonic() + seconds, {"argv": argv, "stdin": stdin, "env": env}
+        while True:
+            with self.lock:
+                now, waiting, self.free = file_mark(os.path.abspath(__file__)), self.free, []
+                old = [c for c in waiting if c.mark != now or c.p.poll() is not None]
+                self.free = [c for c in waiting if c not in old]
+                caller = self.free.pop() if self.free else None
+            for c in old:
+                c.end()
+            used, caller = caller is not None, caller or Caller(self.env)
+            try:
+                said = caller.run(req, until)
+            except CallEnded as e:
+                caller.end(kill=True)
+                if used and not e.began:
+                    continue  # it ended while nobody asked it anything, and nothing of this command was done
+                if caller.mark is None:  # not even ready: somebody went back to a client from before 0.5.11, which has no `calls`
+                    return run_alone(argv, stdin, dict(self.env, **env), until)
+                raise
+            except BaseException:
+                caller.end(kill=True)
+                raise
+            self.give_back(caller)
+            return said
+
+    def give_back(self, caller):
+        with self.lock:
+            keep = len(self.free) < self.KEEP
+            if keep:
+                self.free.append(caller)
+            if self.timer:
+                self.timer.cancel()
+            self.timer = threading.Timer(self.IDLE, self.end)
+            self.timer.daemon = True
+            self.timer.start()
+        if not keep:
+            caller.end()
+
+    def end(self):
+        with self.lock:
+            free, self.free = self.free, []
+            if self.timer:
+                self.timer.cancel()
+        for c in free:
+            c.end()
+
+
 def cmd_mcp(a):
     if a.add:
         if not set_up_tools():
@@ -10771,6 +11136,7 @@ def cmd_mcp(a):
     prefer = a.as_ or env_var("AS")
     shared = "%s:%s" % (a.for_, safe_name(prefer)) if a.for_ and prefer else None  # one name for all sessions, as its hooks have one
     client, alone, lock, told, calls = {}, "mcp:" + os.urandom(8).hex(), threading.Lock(), set(), []
+    helpers = Calls(dict(os.environ, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2"))
 
     def answer(rid, result=None, error=None):
         msg = dict({"jsonrpc": "2.0", "id": rid}, **({"error": error} if error else {"result": result}))
@@ -10834,20 +11200,20 @@ def cmd_mcp(a):
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
         try:
-            p = subprocess.run([sys.executable, *isolation(), "-X", "utf8", "-c", START, os.path.abspath(__file__), "--as", name] + command, input=stdin,
-                               capture_output=True, encoding="utf-8", errors="replace", timeout=TOOL_TIME,
-                               env=dict(os.environ, CURRENTS_SESSION=key, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2"))
-        except subprocess.TimeoutExpired:
-            raise Fail("this computer's node did not answer within %d seconds%s" % (TOOL_TIME, ". The letter may have gone out all the same. You can "
-                       "send the very same again: within 10 minutes it is one letter" if tool in ("send", "reply") else "")) from None
-        text = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).strip() or "(nothing)"
-        if tool in ("send", "reply", "current_send") and not p.returncode and key not in told:
+            said = helpers.run(["--as", name] + command, stdin, {"CURRENTS_SESSION": key}, TOOL_TIME)
+        except (queue.Empty, CallEnded) as e:
+            again = ". The letter may have gone out all the same. You can send the very same again: within 10 minutes it is one letter"
+            raise Fail(("the mail program ended without an answer: %s" % e if isinstance(e, CallEnded) else
+                        "this computer's node did not answer within %d seconds" % TOOL_TIME) +
+                       (again if tool in ("send", "reply") and getattr(e, "began", True) else "")) from None
+        text = (said["out"] + ("\n" + said["err"] if said["err"].strip() else "")).strip() or "(nothing)"
+        if tool in ("send", "reply", "current_send") and not said["code"] and key not in told:
             told.add(key)
             text += "\nYou wrote as %s.%s" % (name, " That name was made from your session's ID; set_name picks a better one."
                                               if re.search(r"\.(claude|codex|opencode|antigravity|agent)-[a-z0-9]+$", name) else "")
         if waking:
             text += "\n" + wake_note(key, name)
-        return text, p.returncode != 0
+        return text, said["code"] != 0
 
     def call(rid, params):
         try:
@@ -10889,6 +11255,7 @@ def cmd_mcp(a):
             answer(rid, error={"code": -32601, "message": "no method or tool %s" % (params.get("name") or method)})
     for t in calls:
         t.join()  # here, not at Python's exit: this file's own name is gone by then
+    helpers.end()
 
 
 def cmd_live_open(a):
@@ -12325,7 +12692,7 @@ def cmd_notify_hook(a):
         # Looked up once, here: a window closed while this hook is still starting would else count as open for good.
         key, pid = "claude-code:" + (sid if _SESSION_ID.fullmatch(sid) else "unknown-session"), int(named) if started else claude_pid()
         with Book() as book:
-            seen_session(book, key, pid, goes_on=event.get("source") == "clear")
+            seen_session(book, key, pid, goes_on=event.get("source") == "clear", now=started)
         if kind in ("SessionStart", "Stop"):
             began = time.time()
             superseded, release = waiter_slot(a.as_ or "session", sid or "default")
@@ -12376,18 +12743,19 @@ def cmd_notify_hook(a):
             ident = _load_identity(name, create=False)
             if by_a_person(event.get("prompt")):
                 pace_typed(name)
-            msgs, more = [], False
+            msgs, more, said = [], False, {}
             if ask_in_time():
                 try:
                     path, _ = start_cursor(ident, "notify")
-                    modes = notify_current_modes(ident)
+                    page = first_page(ident, path)
+                    modes = notify_current_modes(ident, page)
                     accept_saved(ident, modes)
-                    msgs, more = notify_collect(ident, path, modes)
+                    msgs, more = notify_collect(ident, path, modes, page=page, said=said)
                 finally:
                     note_silence()
-            said = "\n".join(filter(None, [session_notes(key), notify_text(ident, msgs, more) if msgs else ""]))
-            if said:
-                print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": said}}))
+            text = "\n".join(filter(None, [session_notes(key), notify_text(ident, msgs, more, said=said) if msgs else ""]))
+            if text:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}))
     except Exception as e:  # noqa: BLE001 - a hook must not break the session
         notify_log("%s hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
 
@@ -13402,6 +13770,8 @@ def help_text():
 
 def main():
     global MAIL, _take, REFUSED_WAIT
+    if sys.argv[1:] == ["calls"]:
+        run_calls()
     # Pipes are UTF-8 everywhere (the views of currents use · and ↳; Pi's tools pipe text in); a Windows pipe would
     # otherwise be cp1252 and fail.
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -13982,7 +14352,22 @@ def reader_gone():
     return False
 
 
+def close_compiled():
+    # Python makes the folder of the compiled client with the umask of whoever calls. One that others can write to, in a folder where
+    # they can't, is closed at once, and what lay in it goes: nobody but this user may say what runs here.
+    here = os.path.dirname(os.path.realpath(__file__))
+    kept = os.path.join(here, "__pycache__")
+    try:
+        if os.name != "nt" and os.stat(kept).st_mode & 0o022 and not os.stat(here).st_mode & 0o022:
+            os.chmod(kept, 0o700)
+            for name in os.listdir(kept):
+                os.unlink(os.path.join(kept, name))
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
+    close_compiled()
     try:
         if _ours:
             signal.signal(signal.SIGINT, signal.default_int_handler)

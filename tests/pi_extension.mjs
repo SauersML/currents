@@ -5,7 +5,7 @@
 //
 // Prints one "ok"/"FAIL" line per check and exits 1 when any check fails. The bridge itself (claims, dedupe, current
 // settings, superseding, ending with stdin) is tested against a fake node in tests/client.py (pi).
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -52,7 +52,8 @@ copyFileSync(source, extension);
 
 // The fake client logs every invocation; as a bridge it plays FAKE_NOTICES (one mail line each, the next after the
 // previous one's answer), then FAKE_END (a last state line), and logs each answer. With FAKE_EXIT it fails at once
-// instead: FAKE_STDERR on stderr, exit code FAKE_EXIT. A command with "noted" in it warns on stderr and succeeds.
+// instead: FAKE_STDERR on stderr, exit code FAKE_EXIT. As `calls` it answers one command after another. A command with "noted" in it
+// warns on stderr and succeeds, "early" ends the client in the middle, "slow" answers after a while, and "never" not at all.
 const log = join(work, "client.log");
 const client = join(work, "fake-client.mjs");
 writeFileSync(client, `
@@ -80,17 +81,29 @@ if (args[2] === "notify" && args[3] === "bridge") {
 	};
 	lines.on("line", (line) => { record({ reply: JSON.parse(line) }); play(); });
 	play();
-} else if (args.includes("early")) {
-	process.stderr.write("currents: no message early\\n");
-	process.exit(1);
-} else {
+} else if (process.env.FAKE_OLDER && args.join() === "calls") {
+	process.stderr.write("currents: error: argument cmd: invalid choice: 'calls'\\n", () => process.exit(2));
+} else if (process.env.FAKE_OLDER) {
 	let stdin = "";
 	process.stdin.setEncoding("utf8").on("data", (c) => (stdin += c)).on("end", () => {
-		record({ args, stdin, start: process.execArgv });
+		record({ args, stdin, start: process.execArgv, pid: process.pid });
+		if (args.includes("never")) return setInterval(() => {}, 1000);
 		if (args.includes("missing")) { process.stderr.write("currents: no message missing\\n"); process.exit(1); }
-		if (args.includes("noted")) process.stderr.write("currents: note: sent unsealed\\n");
-		process.stdout.write("ok " + args[2] + "\\n");
+		process.stdout.write("ok older " + args[2] + "\\n");
 	});
+} else if (args.join() === "calls") {
+	const say = (what) => process.stdout.write(JSON.stringify(what) + "\\n");
+	say({ ready: 1 });
+	createInterface({ input: process.stdin }).on("line", async (line) => {
+		const { argv, stdin } = JSON.parse(line);
+		say({ began: true });
+		record({ args: argv, stdin, start: process.execArgv, pid: process.pid });
+		if (argv.includes("early")) { process.stderr.write("currents: no message early\\n", () => process.exit(1)); return; }
+		if (argv.includes("never")) return;
+		if (argv.includes("slow")) await new Promise((r) => setTimeout(r, 300));
+		if (argv.includes("missing")) say({ code: 1, out: "", err: "currents: no message missing\\n" });
+		else say({ code: 0, out: "ok " + argv[2] + (argv.includes("slow") ? " slow" : "") + "\\n", err: argv.includes("noted") ? "currents: note: sent unsealed\\n" : "" });
+	}).on("close", () => process.exit(0));
 }
 `);
 const entries = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
@@ -415,6 +428,53 @@ for (const [stderr, shown] of [
 	error = "";
 	try { await run("currents_reply", { id: "early", text: "x".repeat(1 << 20) }); } catch (e) { error = e.message; }
 	check("a client that exits before reading the text fails the call, not Pi", error === "currents: no message early", error);
+}
+
+// One client process answers many calls. Two at once have two; after an update of the client, or once a call is cancelled, there is a new one.
+{
+	const pi = load("bob");
+	const ctx = tui("print");
+	const before = entries().length;
+	const run = async (id, signal) => (await pi.tools.get("currents_read").execute("call", { id }, signal)).content[0].text;
+	const pids = () => entries().slice(before).map((e) => e.pid);
+	const gone = (pid) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+	for (let i = 0; i < 5; i++) await run("abcdefgh");
+	check("five calls, one process", pids().length === 5 && new Set(pids()).size === 1, pids().join());
+	const both = await Promise.all([run("slow"), run("abcdefgh")]);
+	check("two calls at once: each its own answer, from two processes", both.join() === "ok get slow,ok get" && new Set(pids().slice(-2)).size === 2, both.join() + " " + pids().join());
+	const stop = new AbortController();
+	let error = "";
+	const never = run("never", stop.signal).catch((e) => (error = e.message));
+	await until(() => entries().at(-1).args.includes("never"));
+	const hung = pids().at(-1);
+	check("another call works beside one that hangs", (await run("abcdefgh")) === "ok get");
+	stop.abort();
+	await never;
+	check("a cancelled call ends with its process", error === "Currents command cancelled" && (await until(() => gone(hung))), error);
+	check("and the next one works", (await run("abcdefgh")) === "ok get" && pids().at(-1) !== hung);
+	const killed = pids().at(-1);
+	process.kill(killed, "SIGKILL");
+	check("a process that is killed while it waits is not noticed", (await run("abcdefgh")) === "ok get" && pids().at(-1) !== killed);
+	const old = new Set(pids());
+	utimesSync(launcher, new Date(), new Date(Date.now() - 60_000));
+	check("after an update of the client the next call is the new one's", (await run("abcdefgh")) === "ok get" && !old.has(pids().at(-1)));
+	check("and the old ones end", await until(() => [...old].every(gone)));
+	// Back to a client from before the helpers, which has no `calls`.
+	process.env.FAKE_OLDER = "1";
+	utimesSync(launcher, new Date(), new Date(Date.now() - 120_000));
+	const count = entries().length;
+	check("after going back to a client without `calls` a call works, and is done once", (await run("abcdefgh")) === "ok older get" && entries().length === count + 1);
+	const sent = await pi.tools.get("currents_send").execute("call", { to: "carol", text: "a letter" });
+	check("also one with input", sent.content[0].text.startsWith("ok older send") && entries().at(-1).stdin === "a letter", JSON.stringify(entries().at(-1)));
+	check("one that fails there says why", (await run("missing").catch((e) => e.message)) === "currents: no message missing");
+	const stopOlder = new AbortController();
+	const neverOlder = run("never", stopOlder.signal).catch((e) => e.message);
+	await until(() => entries().at(-1).args.includes("never"));
+	stopOlder.abort();
+	check("one that is cancelled there ends with its process", (await neverOlder) === "Currents command cancelled" && (await until(() => gone(pids().at(-1)))));
+	delete process.env.FAKE_OLDER;
+	await pi.handlers.session_shutdown({}, ctx);
+	check("with the session they all end", await until(() => pids().every(gone)));
 }
 
 // Without a config, for example after the last notify off with an editable install, Pi still starts.

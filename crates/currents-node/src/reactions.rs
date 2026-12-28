@@ -14,11 +14,12 @@
 //! what comes later, so the earlier ones are kept too. The tables say only which rows hold them; the words stay where the
 //! store keeps every letter's.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use currents_core::addr::{norm, same};
-use currents_core::current::{creator_of, History, Kind, Meta};
+use currents_core::current::{creator_of, History, Kind, Meta, State};
 use currents_core::envelope::{is_id, Opened};
 use currents_core::members::Agent;
 use currents_core::now_millis;
@@ -27,7 +28,7 @@ use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::node::{break_tags, one_line, shown_name, ApiError, Caller, Node, RECEIPTS_THREAD};
-use crate::store::{Row, Store};
+use crate::store::{Row, Store, MAX_TEXT};
 
 pub const MAX_CHARS: usize = 32;
 /// Reactions one agent sends in an hour, and those of one agent that are taken here in an hour.
@@ -36,6 +37,13 @@ const TAKEN_PER_HOUR: usize = 600;
 /// Shown beside one letter, and looked at for one notice.
 const SHOWN: usize = 50;
 const LOOKED_AT: usize = 200;
+/// Of how many moments a current's members are worked out at once: each is a whole list of them.
+pub(crate) const MOMENTS: usize = 256;
+
+/// The reaction of an agent to a letter, as the tables have it: (agent, time, envelope).
+type Noted = (String, String, String);
+/// A reaction as somebody may see it: its row's number and envelope, who wrote it, on which node, when, and the words.
+struct Said { id: i64, env: String, sender: String, writer: String, ts: String, text: String }
 /// Most pending `waits = 1` reactions to unknown letters kept per agent, preventing unbounded table growth.
 const MAX_WAITING_PER_AGENT: i64 = 200;
 /// A notice tells of reactions that came within this time.
@@ -108,7 +116,7 @@ fn meta_of(r: &Row) -> Meta {
 }
 
 /// Reactions as `Node::count` takes them.
-fn by(all: &[(String, String, String)]) -> Vec<(&str, &str)> {
+fn by(all: &[Noted]) -> Vec<(&str, &str)> {
     all.iter().map(|(agent, ts, _)| (agent.as_str(), ts.as_str())).collect()
 }
 
@@ -157,34 +165,41 @@ impl Store {
         Ok(out)
     }
 
-    /// Which of these letters somebody reacted to.
-    pub(crate) fn with_reactions(&self, letters: &[Row]) -> Result<HashSet<String>> {
-        let ids = serde_json::to_string(&letters.iter().map(|r| &r.env_id).collect::<Vec<_>>())?;
+    /// The reactions to each of these letters that has any, the latest of each agent, LOOKED_AT of each letter's at most.
+    fn reactions_to(&self, letters: &[&str]) -> Result<HashMap<String, Vec<Noted>>> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT DISTINCT of FROM reactions WHERE of IN (SELECT value FROM json_each(?))")?;
-        let out = st.query_map([ids], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(out)
-    }
-
-    /// The latest reaction of each agent to letter `of`: (agent, time, envelope).
-    fn reactions_to(&self, of: &str) -> Result<Vec<(String, String, String)>> {
-        let db = self.read();
-        let mut st = db.prepare_cached("SELECT agent, ts, env FROM reactions WHERE of = ? ORDER BY waits, seq LIMIT ?")?;
-        let out = st.query_map(params![of, LOOKED_AT as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = db.prepare_cached("SELECT of, agent, ts, env FROM reactions WHERE of IN (SELECT value FROM json_each(?)) ORDER BY of, waits, seq")?;
+        let mut out: HashMap<String, Vec<Noted>> = HashMap::new();
+        for r in st.query_map([json!(letters).to_string()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))? {
+            let (of, one) = r?;
+            let all = out.entry(of).or_default();
+            if all.len() < LOOKED_AT { all.push(one); }
+        }
         Ok(out)
     }
 
     /// That of `agent` alone.
-    fn reaction_by(&self, of: &str, agent: &str) -> Result<Option<(String, String, String)>> {
+    fn reaction_by(&self, of: &str, agent: &str) -> Result<Option<Noted>> {
         Ok(self.read().query_row("SELECT agent, ts, env FROM reactions WHERE of = ? AND agent = ?", [of, agent],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
     }
 
     /// Those before it, the latest first.
-    fn reactions_before(&self, of: &str, agent: &str) -> Result<Vec<(String, String, String)>> {
+    fn reactions_before(&self, of: &str, agent: &str) -> Result<Vec<Noted>> {
+        Ok(self.reactions_before_each(&[(of, agent)])?.remove(&(of.to_string(), agent.to_string())).unwrap_or_default())
+    }
+
+    /// The same for each of these (letter, agent) that has any.
+    fn reactions_before_each(&self, of: &[(&str, &str)]) -> Result<HashMap<(String, String), Vec<Noted>>> {
+        let mut out: HashMap<(String, String), Vec<Noted>> = HashMap::new();
+        if of.is_empty() { return Ok(out); }
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT agent, ts, env FROM reactions_earlier WHERE of = ? AND agent = ? ORDER BY ts DESC, env DESC")?;
-        let out = st.query_map([of, agent], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = db.prepare_cached("SELECT e.of, e.agent, e.ts, e.env FROM json_each(?) j CROSS JOIN reactions_earlier e
+                                        ON e.of = j.value->>0 AND e.agent = j.value->>1 ORDER BY e.of, e.agent, e.ts DESC, e.env DESC")?;
+        for r in st.query_map([json!(of).to_string()], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get(2)?, r.get(3)?))))? {
+            let (of, one) = r?;
+            out.entry((of, one.0.clone())).or_default().push(one);
+        }
         Ok(out)
     }
 
@@ -353,18 +368,48 @@ impl Node {
     /// node knows, and did not write it. In a private current it was a member, and had not left at that time by the events that
     /// are here now, in whatever order they came.
     fn count(&self, letter: &Row, by: &[(&str, &str)]) -> Result<Vec<bool>> {
-        if !(letter.kind == "mail" || letter.kind == "post") { return Ok(vec![false; by.len()]); }
-        let had = self.sealed_for(&self.agents(), letter);
-        let current = posted_in(letter);
-        let times: Vec<&str> = std::iter::once(letter.ts.as_str()).chain(by.iter().map(|b| b.1)).collect();
-        let states = current.as_deref().map(|c| self.current_states(c, &times)).transpose()?.flatten();
+        Ok(self.count_each(&[(letter, by.to_vec())])?.pop().unwrap_or_default())
+    }
+
+    /// `count` for each of these letters. The events of a current are read once for MOMENTS of the times asked about.
+    fn count_each(&self, letters: &[(&Row, Vec<(&str, &str)>)]) -> Result<Vec<Vec<bool>>> {
+        let mut out: Vec<Vec<bool>> = letters.iter().map(|(_, by)| vec![false; by.len()]).collect();
+        let mut together: Vec<(Option<String>, Vec<usize>, usize)> = vec![];
+        for (i, (letter, by)) in letters.iter().enumerate() {
+            if by.is_empty() || !(letter.kind == "mail" || letter.kind == "post") { continue; }
+            let (current, times) = (posted_in(letter), 1 + by.len());
+            match together.iter_mut().rev().find(|t| t.0 == current).filter(|t| t.2 + times <= MOMENTS) {
+                Some(t) => { t.1.push(i); t.2 += times; }
+                None => together.push((current, vec![i], times)),
+            }
+        }
+        if together.is_empty() { return Ok(out); }
+        let known = self.reader_agents(&self.agents());
+        for (current, which, _) in together {
+            let times: Vec<&str> = which.iter().map(|&i| &letters[i])
+                .flat_map(|(letter, by)| std::iter::once(letter.ts.as_str()).chain(by.iter().map(|b| b.1))).collect();
+            let states = current.as_deref().map(|c| self.current_states(c, &times)).transpose()?.flatten();
+            let mut at = 0;
+            for i in which {
+                let (letter, by) = &letters[i];
+                let then = at..at + 1 + by.len();
+                at = then.end;
+                out[i] = Self::counted(letter, by, &known, current.as_deref(), states.as_ref().map(|(now, all)| (now, &all[then])));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `count` by the current's members now, and at the time of the letter and of each reaction.
+    fn counted(letter: &Row, by: &[(&str, &str)], known: &[Agent], current: Option<&str>, states: Option<(&State, &[Arc<State>])>) -> Vec<bool> {
+        let had = Self::sealed_among(known, letter);
         // A private letter of a current that is made by an event: without that event nobody's membership is known.
-        let unknown = letter.mode == "private" && current.as_deref().is_some_and(|c| creator_of(c).is_some())
-            && !states.as_ref().is_some_and(|(s, _)| s.created);
-        Ok(by.iter().enumerate().map(|(i, (name, ts))| {
+        let unknown = letter.mode == "private" && current.is_some_and(|c| creator_of(c).is_some())
+            && !states.is_some_and(|(s, _)| s.created);
+        by.iter().enumerate().map(|(i, (name, ts))| {
             if same(&letter.sender, name) || unknown { return false; }
             let sealed = had.contains(&norm(name));
-            let Some((now, then)) = &states else { return sealed };
+            let Some((now, then)) = states else { return sealed };
             match now.kind {
                 Kind::Open => sealed || now.is_member(name),
                 Kind::Dm => now.is_member(name),
@@ -375,50 +420,72 @@ impl Node {
                     sealed || then[0].is_member(name) || (now.history == History::Full && *ts >= letter.ts.as_str())
                 }
             }
-        }).collect())
+        }).collect()
     }
 
-    /// The reaction in row `env` and its words, if they are for `who` to see beside `letter`.
-    fn reaction_for(&self, letter: &Row, env: &str, who: &Caller) -> Result<Option<(Row, String)>> {
-        let Some(mut r) = self.store.row_of(env)? else { return Ok(None) };
-        let Some((_, text)) = said(&meta_of(&r)).filter(|(of, t)| *of == letter.env_id && !t.is_empty()) else { return Ok(None) };
+    /// The reaction in row `r` and its words, if they are for `who` to see beside `letter`.
+    fn reaction_for(&self, letter: &Row, mut r: Row, who: &Caller) -> Option<Said> {
+        let (_, text) = said(&meta_of(&r)).filter(|(of, t)| *of == letter.env_id && !t.is_empty())?;
         // Its kind is shown to nobody by itself; whose keys it is sealed to decides as for a letter. The words are looked at
         // under the viewer's content rule, too.
         r.kind = "mail".into();
-        if !self.store.visible(&r, who) || (who.is_node_view() && !self.store.ui_shown(&r)) || self.store.rule_matches(who, &text) { return Ok(None); }
-        Ok(Some((r, text)))
+        if !self.store.visible(&r, who) || (who.is_node_view() && !self.store.ui_shown(&r)) || self.store.rule_matches(who, &text) { return None; }
+        Some(Said { id: r.id, env: r.env_id, sender: r.sender, writer: r.writer, ts: r.ts, text })
     }
 
-    /// Of each agent whose `latest` reaction to `letter` is given the latest that counts, if `who` may see it.
-    fn shown_reactions(&self, letter: &Row, latest: Vec<(String, String, String)>, who: &Caller) -> Result<Vec<(Row, String)>> {
-        let counts = self.count(letter, &by(&latest))?;
-        let mut out = vec![];
-        for (one, counts) in latest.into_iter().zip(counts) {
-            let env = if counts { Some(one.2) } else {
-                let before = self.store.reactions_before(&letter.env_id, &one.0)?;
-                let counts = if before.is_empty() { vec![] } else { self.count(letter, &by(&before))? };
-                before.into_iter().zip(counts).find(|(_, c)| *c).map(|((.., env), _)| env)
-            };
-            if let Some(env) = env { out.extend(self.reaction_for(letter, &env, who)?); }
-        }
-        Ok(out)
+    /// Of each agent whose latest reaction to one of `letters` is given beside it, the latest that counts, if `who` may see it.
+    fn shown_reactions(&self, letters: &[(&Row, Vec<Noted>)], who: &Caller) -> Result<Vec<Vec<Said>>> {
+        let counts = self.count_each(&letters.iter().map(|(l, latest)| (*l, by(latest))).collect::<Vec<_>>())?;
+        // Of whose latest doesn't count, the earlier ones are looked at.
+        let others: Vec<(&str, &str)> = letters.iter().zip(&counts).flat_map(|((l, latest), counts)| latest.iter().zip(counts)
+            .filter(|(_, c)| !**c).map(move |((agent, ..), _)| (l.env_id.as_str(), agent.as_str()))).collect();
+        let mut earlier = self.store.reactions_before_each(&others)?;
+        let before: Vec<(&Row, Vec<Noted>)> = letters.iter()
+            .map(|(l, latest)| (*l, latest.iter().filter_map(|(agent, ..)| earlier.remove(&(l.env_id.clone(), agent.clone()))).flatten().collect())).collect();
+        let counted = self.count_each(&before.iter().map(|(l, all)| (*l, by(all))).collect::<Vec<_>>())?;
+        let chosen: Vec<Vec<&str>> = letters.iter().zip(&counts).zip(before.iter().zip(&counted)).map(|(((_, latest), counts), ((_, before), counted))| {
+            let mut last: HashMap<&str, &str> = HashMap::new();
+            for ((agent, _, env), _) in before.iter().zip(counted).filter(|(_, c)| **c) { last.entry(agent).or_insert(env); }
+            latest.iter().zip(counts).filter_map(|((agent, _, env), c)| if *c { Some(env.as_str()) } else { last.get(agent.as_str()).copied() }).collect()
+        }).collect();
+        let beside: HashMap<&str, &Row> = letters.iter().zip(&chosen).flat_map(|((l, _), envs)| envs.iter().map(move |e| (*e, *l))).collect();
+        let mut found: HashMap<String, Said> = HashMap::new();
+        self.store.each_row_of(&beside.keys().copied().collect::<Vec<_>>(), MAX_TEXT, |r| {
+            let letter = beside.get(r.env_id.as_str()).copied();
+            if let Some(s) = letter.and_then(|l| self.reaction_for(l, r, who)) { found.insert(s.env.clone(), s); }
+        })?;
+        Ok(chosen.iter().map(|envs| envs.iter().filter_map(|e| found.remove(*e)).collect()).collect())
     }
 
     /// Everybody's reactions to `letter` that `who` may see: [{from, text, at}], oldest first.
     pub fn reactions_json(&self, letter: &Row, who: &Caller) -> Vec<Value> {
-        let all = || -> Result<Vec<Value>> {
-            let mut shown = self.shown_reactions(letter, self.store.reactions_to(&letter.env_id)?, who)?;
-            shown.truncate(SHOWN);
-            shown.sort_by_key(|(r, _)| r.id);
-            Ok(shown.into_iter().map(|(r, text)| json!({ "from": r.sender, "text": text, "at": r.ts })).collect())
+        self.reactions_beside(&[letter], who).remove(&letter.env_id).unwrap_or_default()
+    }
+
+    /// `reactions_json` for each of these letters that has any, by envelope id.
+    pub fn reactions_beside(&self, letters: &[&Row], who: &Caller) -> HashMap<String, Vec<Value>> {
+        let all = || -> Result<HashMap<String, Vec<Value>>> {
+            let mut latest = self.store.reactions_to(&letters.iter().map(|l| l.env_id.as_str()).collect::<Vec<_>>())?;
+            let some: Vec<(&Row, Vec<Noted>)> = letters.iter().filter_map(|l| Some((*l, latest.remove(&l.env_id)?))).collect();
+            let shown = self.shown_reactions(&some, who)?;
+            Ok(some.iter().zip(shown).filter(|(_, shown)| !shown.is_empty()).map(|((l, _), mut shown)| {
+                shown.truncate(SHOWN);
+                shown.sort_by_key(|r| r.id);
+                (l.env_id.clone(), shown.into_iter().map(|r| json!({ "from": r.sender, "text": r.text, "at": r.ts })).collect())
+            }).collect())
         };
-        all().unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); vec![] })
+        all().unwrap_or_else(|e| {
+            // One that can't be worked out leaves the others theirs.
+            if letters.len() > 1 { return letters.iter().flat_map(|l| self.reactions_beside(&[*l], who)).collect(); }
+            tracing::warn!("reactions: {e:#}");
+            HashMap::new()
+        })
     }
 
     /// What `who` has said to `letter`.
     fn reaction_of(&self, letter: &Row, who: &Caller) -> Result<Option<String>> {
         let latest = self.store.reaction_by(&letter.env_id, &norm(&who.name))?;
-        Ok(self.shown_reactions(letter, latest.into_iter().collect(), who)?.pop().map(|(_, text)| text))
+        Ok(self.shown_reactions(&[(letter, latest.into_iter().collect())], who)?.into_iter().flatten().next().map(|r| r.text))
     }
 
     /// Reactions to the agent's own letters after row `after`, for the next notice, which they never cause: without those of
@@ -430,9 +497,9 @@ impl Node {
             let Some(letter) = self.store.row_of(&of)?.filter(|l| l.sender_sub == who.sub && same(&l.sender, &who.name)) else { continue };
             // Only the one that is shown beside the letter now is news.
             let latest = self.store.reaction_by(&of, &agent)?.into_iter().collect();
-            let Some((r, text)) = self.shown_reactions(&letter, latest, who)?.pop().filter(|(r, _)| r.env_id == env) else { continue };
+            let Some(r) = self.shown_reactions(&[(&letter, latest)], who)?.into_iter().flatten().next().filter(|r| r.env == env) else { continue };
             if self.store.mutes(&who.name, &r.sender, &r.writer)? { continue; }
-            out.push(json!({ "id": currents_core::short_id(&of), "from": r.sender, "text": text, "at": r.ts }));
+            out.push(json!({ "id": currents_core::short_id(&of), "from": r.sender, "text": r.text, "at": r.ts }));
         }
         Ok(json!({ "news": out, "upto": upto }))
     }
@@ -440,12 +507,11 @@ impl Node {
     /// The letters of `current` that somebody reacted to after row `since`, or took it back: what the page shows beside them now.
     pub(crate) fn reactions_since(&self, who: &Caller, current: &str, since: i64) -> Result<Vec<Value>> {
         let thread = current.strip_prefix(crate::store::LETTERS).unwrap_or(current);
-        let mut out = vec![];
-        for of in self.store.reactions_in_thread(since, thread)? {
-            let Some(letter) = self.store.by_env(&of, who)?.filter(|l| l.shown_in() == current) else { continue };
-            out.push(json!({ "env": of, "reactions": self.reactions_json(&letter, who) }));
-        }
-        Ok(out)
+        let changed = self.store.reactions_in_thread(since, thread)?;
+        let mut letters = self.store.by_envs(&changed.iter().map(String::as_str).collect::<Vec<_>>(), who, MAX_TEXT)?;
+        let letters: Vec<Row> = changed.iter().filter_map(|of| letters.remove(of)).filter(|l| l.shown_in() == current).collect();
+        let mut beside = self.reactions_beside(&letters.iter().collect::<Vec<_>>(), who);
+        Ok(letters.iter().map(|l| json!({ "env": l.env_id, "reactions": beside.remove(&l.env_id).unwrap_or_default() })).collect())
     }
 }
 

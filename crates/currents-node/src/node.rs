@@ -2796,8 +2796,13 @@ impl Node {
     /// among them. Those who block its sender too, whom `readers` lacks: whatever another agent sees goes by this one, so
     /// that nobody learns of a block. `readers` adds those whose key is no longer known here.
     pub(crate) fn sealed_for(&self, agents: &[Agent], letter: &Row) -> Vec<String> {
+        Self::sealed_among(&self.reader_agents(agents), letter)
+    }
+
+    /// `sealed_for`, among agents that `reader_agents` gave.
+    pub(crate) fn sealed_among(known: &[Agent], letter: &Row) -> Vec<String> {
         let keys: Vec<String> = letter.wrapped_to.split(',').map(String::from).collect();
-        let mut names = names_with_keys(&self.reader_agents(agents), &keys);
+        let mut names = names_with_keys(known, &keys);
         names.extend(letter.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from));
         names.sort();
         names.dedup();
@@ -3271,12 +3276,17 @@ impl Node {
 
     /// The same, however many they are.
     pub(crate) fn named_readers(&self, r: &Row) -> Vec<String> {
+        self.named(r, || self.sealed_for(&self.agents(), r))
+    }
+
+    /// `sealed`: whom R is sealed to, asked only about a letter written here.
+    fn named(&self, r: &Row, sealed: impl FnOnce() -> Vec<String>) -> Vec<String> {
         if !(r.kind == "mail" || r.kind == "post") || r.mode != "private" || r.sender_sub.starts_with("node:")
             || is_broadcast(&r.recipient) || r.thread == RECEIPTS_THREAD {
             return vec![];
         }
         let sender = norm(&r.sender);
-        let mut names: Vec<String> = if r.writer.trim_end_matches('=') == fmt_key(&self.me()) { self.sealed_for(&self.agents(), r) } else {
+        let mut names: Vec<String> = if r.writer.trim_end_matches('=') == fmt_key(&self.me()) { sealed() } else {
             r.readers.as_deref().unwrap_or("").split(',').filter(|n| !n.is_empty()).map(String::from).collect()
         };
         names.retain(|n| *n != sender);
@@ -3453,50 +3463,88 @@ impl Node {
         (homes, sends)
     }
 
-    /// Of a post's readers, `names`: who came into its private current only after it and got its key then. It was not sent to
-    /// them, so nobody waits for their receipt.
-    fn added_after(&self, r: &Row, names: &[String], agents: &[Agent]) -> HashSet<String> {
-        if names.is_empty() { return HashSet::new() }
+    /// Of each post's readers, the names beside it: who came into its private current only after it and got its key then. It was
+    /// not sent to them, so nobody waits for their receipt.
+    fn added_after(&self, posts: &[(&Row, &[String])], agents: &[Agent]) -> Vec<HashSet<String>> {
+        let mut out = vec![HashSet::new(); posts.len()];
+        let ids: Vec<&str> = posts.iter().filter(|(_, names)| !names.is_empty()).map(|(r, _)| r.env_id.as_str()).collect();
+        if ids.is_empty() { return out }
         // `wrapped_to` of a row has the keys of those who were let in later, too.
-        let keys = match self.store.audience_of(&r.env_id) {
+        let keys = match self.store.audiences(&ids) {
             Ok(keys) => keys,
-            Err(e) => { tracing::warn!("audience of {}: {e:#}", currents_core::short_id(&r.env_id)); return HashSet::new() }
+            Err(e) => { tracing::warn!("audience of {} and others: {e:#}", currents_core::short_id(ids[0])); return out }
         };
-        let sent_to = names_with_keys(&self.reader_agents(agents), &keys);
-        let others: Vec<&String> = names.iter().filter(|n| !sent_to.contains(n)).collect();
-        let Some(current) = crate::reactions::posted_in(r).filter(|_| !others.is_empty()) else { return HashSet::new() };
-        // A member of then whose key is a new one now is in `others`, too: the events tell the two apart.
-        match self.current_states(&current, &[&r.ts]) {
-            Ok(Some((now, then))) if now.private() => others.into_iter().filter(|n| !then[0].is_member(n)).cloned().collect(),
-            Ok(_) => HashSet::new(),
-            Err(e) => { tracing::warn!("members at {}: {e:#}", currents_core::short_id(&r.env_id)); HashSet::new() }
+        let known = self.reader_agents(agents);
+        let mut asked: HashMap<String, Vec<(usize, Vec<&String>)>> = HashMap::new();
+        for (i, (r, names)) in posts.iter().enumerate().filter(|(_, (_, names))| !names.is_empty()) {
+            let sent_to = names_with_keys(&known, keys.get(&r.env_id).map_or(&[][..], Vec::as_slice));
+            let others: Vec<&String> = names.iter().filter(|n| !sent_to.contains(n)).collect();
+            if let Some(current) = crate::reactions::posted_in(r).filter(|_| !others.is_empty()) { asked.entry(current).or_default().push((i, others)); }
         }
+        // A member of then whose key is a new one now is in `others`, too: the events tell the two apart.
+        for (current, some) in asked.iter().flat_map(|(c, all)| all.chunks(crate::reactions::MOMENTS).map(move |some| (c, some))) {
+            let times: Vec<&str> = some.iter().map(|(i, _)| posts[*i].0.ts.as_str()).collect();
+            match self.current_states(current, &times) {
+                Ok(Some((now, then))) if now.private() => for ((i, others), then) in some.iter().zip(then) {
+                    out[*i] = others.iter().filter(|n| !then.is_member(n)).map(|n| n.to_string()).collect();
+                },
+                Ok(_) => {}
+                Err(e) => tracing::warn!("members at {}: {e:#}", currents_core::short_id(&posts[some[0].0].0.env_id)),
+            }
+        }
+        out
     }
 
     /// The receipts of a message for its sender: one entry per reader (name, host, delivered, read), readers with
     /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it, "added_later" for a
     /// member who came after it).
     pub fn receipts_json(&self, r: &Row) -> Value {
-        let readers = self.receipt_readers(r);
-        let got = self.store.receipts_for(&r.env_id).unwrap_or_default();
-        let mut out: Vec<Value> = got.iter().map(|(agent, node, delivered, read)| json!({
-            "to": agent, "host": self.host_name(node), "delivered": delivered.clone().or_else(|| read.clone()), "read": read,
-        })).collect();
-        let missing: Vec<&String> = readers.iter().filter(|n| !got.iter().any(|g| g.0 == **n)).collect();
-        if !missing.is_empty() {
-            let (agents, firsts) = (self.agents(), self.store.receipt_nodes_first().unwrap_or_default());
-            let later = self.added_after(r, &readers, &agents);
-            out.extend(missing.into_iter().map(|n| {
-                let (homes, sends) = self.receipt_homes(&agents, &firsts, r, n);
-                let left = crate::people::carry::is_left(self, r, &homes.iter().cloned().collect());
+        self.receipts_of(&[(r, self.receipt_readers(r))]).pop().unwrap_or_default()
+    }
+
+    /// `receipts_json` for those of `letters` that have readers who owe receipts, by envelope id.
+    pub fn receipts_beside(&self, letters: &[&Row]) -> HashMap<String, Value> {
+        if letters.is_empty() { return HashMap::new() }
+        let known = self.reader_agents(&self.agents());
+        let read: Vec<(&Row, Vec<String>)> = letters.iter().map(|r| (*r, self.named(r, || Self::sealed_among(&known, r))))
+            .filter(|(_, names)| (1..=MAX_RECEIPT_READERS).contains(&names.len())).collect();
+        read.iter().map(|(r, _)| r.env_id.clone()).zip(self.receipts_of(&read)).collect()
+    }
+
+    /// `receipts_json` for each of these letters, given with its `receipt_readers`.
+    pub(crate) fn receipts_of(&self, letters: &[(&Row, Vec<String>)]) -> Vec<Value> {
+        let ids: Vec<&str> = letters.iter().map(|(r, _)| r.env_id.as_str()).collect();
+        let all = self.store.receipts_for_each(&ids).unwrap_or_default();
+        let got = |r: &Row| all.get(&r.env_id).map_or(&[][..], Vec::as_slice);
+        let missing: Vec<Vec<&String>> = letters.iter()
+            .map(|(r, names)| names.iter().filter(|n| !got(r).iter().any(|g| g.0 == **n)).collect()).collect();
+        // Of no use where nobody is missing, and then not asked for.
+        let any = missing.iter().any(|m| !m.is_empty());
+        let (agents, firsts) = if any { (self.agents(), self.store.receipt_nodes_first().unwrap_or_default()) } else { Default::default() };
+        let posts: Vec<(&Row, &[String])> = letters.iter().zip(&missing)
+            .map(|((r, names), m)| (*r, if m.is_empty() { &[][..] } else { names.as_slice() })).collect();
+        let later = self.added_after(&posts, &agents);
+        let homes: Vec<Vec<(Vec<String>, bool)>> = letters.iter().zip(&missing)
+            .map(|((r, _), m)| m.iter().map(|n| self.receipt_homes(&agents, &firsts, r, n)).collect()).collect();
+        let left = if any {
+            crate::people::carry::left(self, &ids, &homes.iter().flatten().flat_map(|(h, _)| h).map(String::as_str).collect())
+        } else { HashSet::new() };
+        let mut ways: HashMap<&String, Option<String>> = HashMap::new();
+        letters.iter().zip(&missing).zip(homes).zip(later).map(|((((r, _), missing), homes), later)| {
+            let mut out: Vec<Value> = got(r).iter().map(|(agent, node, delivered, read)| json!({
+                "to": agent, "host": self.host_name(node), "delivered": delivered.clone().or_else(|| read.clone()), "read": read,
+            })).collect();
+            out.extend(missing.iter().zip(homes).map(|(n, (homes, sends))| {
+                let left = !homes.is_empty() && homes.into_iter().all(|h| left.contains(&(h, r.env_id.clone())));
                 let mut one = json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left });
-                if later.contains(n) { one["added_later"] = json!(true); }
+                if later.contains(*n) { one["added_later"] = json!(true); }
                 if let Some(names) = self.not_let_in(&r.sender, n, &agents) { one["not_let_in"] = json!(names); }
-                if let Some(why) = self.no_way_to(n, &agents).filter(|_| !left) { one["no_way"] = json!(why); }
+                let why = ways.entry(*n).or_insert_with(|| self.no_way_to(n, &agents));
+                if let Some(why) = why.as_ref().filter(|_| !left) { one["no_way"] = json!(why); }
                 one
             }));
-        }
-        Value::Array(out)
+            Value::Array(out)
+        }).collect()
     }
 
     fn undelivered_minutes(&self) -> u64 {
@@ -3522,7 +3570,7 @@ impl Node {
             if self.told_turned_away(&env_id) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
             let named = self.named_readers(&row);
-            let later = self.added_after(&row, &named, &agents);
+            let later = self.added_after(&[(&row, named.as_slice())], &agents).pop().unwrap_or_default();
             let readers: Vec<&String> = named.iter().filter(|n| !later.contains(*n)).collect();
             // Its nodes gave no receipts if it had many readers when it came to them.
             let many = named.len() > MAX_RECEIPT_READERS;
@@ -5070,17 +5118,26 @@ pub(crate) fn where_of(r: &Row) -> (String, String) {
 }
 
 /// How letters came to one reader, in words. It keeps what it looked up for a current, for the other letters of a page.
-pub(crate) struct Came<'a> { node: &'a Node, who: &'a Caller, brought: HashMap<String, Vec<Agent>> }
+pub(crate) struct Came<'a> {
+    node: &'a Node, who: &'a Caller, brought: HashMap<String, Vec<Agent>>,
+    from: HashMap<(String, String), &'static str>, // by computer and name: asked for once, however many letters they wrote
+}
 
 impl<'a> Came<'a> {
-    pub(crate) fn to(node: &'a Node, who: &'a Caller) -> Self { Came { node, who, brought: HashMap::new() } }
+    pub(crate) fn to(node: &'a Node, who: &'a Caller) -> Self { Came { node, who, brought: HashMap::new(), from: HashMap::new() } }
+
+    /// `Node::from_where` for the letters of one page.
+    pub(crate) fn from_where(&mut self, r: &Row) -> &'static str {
+        let (node, who) = (self.node, self.who);
+        self.from.entry((r.writer.clone(), r.sender.clone())).or_insert_with(|| node.from_where(who, r))
+    }
 
     /// Who brought the writer of `r`, one from outside, into the current it is in: its creator, whose vouch this node took, if
     /// that names the writer with this very computer and id. None: not known for sure.
     pub(crate) fn through(&mut self, r: &Row) -> Option<String> {
         let current = r.current()?;
         let creator = currents_core::current::creator_of(current)?;
-        if currents_core::addr::same(creator, &self.who.name) || self.node.from_where(self.who, r) != "outside" { return None; }
+        if currents_core::addr::same(creator, &self.who.name) || self.from_where(r) != "outside" { return None; }
         let writer = parse_key(&r.writer).ok()?;
         if !self.brought.contains_key(current) {
             let members = self.node.members.read().unwrap().clone();
@@ -5094,7 +5151,7 @@ impl<'a> Came<'a> {
     /// What the line above a letter says of it. Nothing for a computer that is trusted: beside "untrusted mail" it would read
     /// like a permission. For one from outside no warning: a teammate whom somebody else invited is one, too.
     pub(crate) fn words(&mut self, r: &Row) -> String {
-        match self.node.from_where(self.who, r) {
+        match self.from_where(r) {
             "invited" => " (invited)".into(),
             "contact" => " (contact)".into(),
             "outside" => match self.through(r) {

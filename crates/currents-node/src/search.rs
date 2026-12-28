@@ -51,7 +51,7 @@ impl Found {
         let mut how = Came::to(node, who);
         let hits: Vec<Value> = self.hits.iter().map(|(r, line)| {
             let mut m = r.to_message();
-            let mut hit = json!({ "host": node.host_name(&r.writer), "node": r.writer, "from_where": node.from_where(who, r), "line": line });
+            let mut hit = json!({ "host": node.host_name(&r.writer), "node": r.writer, "from_where": how.from_where(r), "line": line });
             if let Some(name) = how.through(r) { hit["through"] = json!(name); }
             for k in ["id", "env", "seq", "ts", "from", "sub", "to", "thread", "current", "mode", "late"] {
                 if !m[k].is_null() { hit[k] = m[k].take(); }

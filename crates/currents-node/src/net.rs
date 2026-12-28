@@ -1127,7 +1127,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::Certs | Req::CertsSince { .. } => {
             let at;
-            (r, at) = trust_part(node, peer, scope.as_ref())?;
+            (r, at) = trust_part(node, peer, scope.as_ref(), true)?;
             if scope.is_some() || node.accepts_pull.lock().unwrap().contains(peer) {
                 r.seen = seen_by(node, &r, &at, &served)?;
             }
@@ -1157,7 +1157,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::Receipts { mut ack, since } => {
             if let Some(since) = since {
-                let (trust, at) = trust_part(node, peer, scope.as_ref())?;
+                let (trust, at) = trust_part(node, peer, scope.as_ref(), false)?;
                 r.same = Some(seen_by(node, &trust, &at, &served)?.is_some_and(|now| now == since));
             }
             // A peer that fetches reads and sends them (a node with receipts off fetches none), even if this node
@@ -1197,7 +1197,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The answer to `certs`, and for a scoped peer, whose key records are not in it yet, a digest of which those are.
-fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::members::Scope>) -> Result<(Resp, key_records::Id)> {
+/// `give`: the peer gets it, so what it is given is written down.
+fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::members::Scope>, give: bool) -> Result<(Resp, key_records::Id)> {
     let (mut r, mut at) = (Resp::default(), Default::default());
     // A node with receipts off counts as one that sends, reads and fetches none.
     r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied(), currents_core::now_millis());
@@ -1215,9 +1216,21 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
         r.turned_away = node.turned_away(peer);
         // Of the public keys, those it has use for.
         at = node.records_at(&node.keys_for(peer, scope)?, epoch);
-        // Only the certificates of its own and its shared names, and their revocations; of key event
-        // logs only what this node said of its own.
-        (r.certs, r.revocations) = node.store.trust_of(|name| scope.may_know(name))?;
+        // Only the certificates of its own and its shared names, and of this node's agents that it knows by name anyway: without
+        // the certificate of a member that never wrote, what the guest posts in a current doesn't reach that member.
+        let (me, itself, named) = (currents_core::keys::fmt_key(&node.me()), currents_core::keys::fmt_key(peer), node.named_for(peer, scope)?);
+        r.certs = node.store.certs_of(|name, key, at| scope.may_know(name)
+            || (at == me && named.contains(&(currents_core::addr::norm(name), key.to_string()))))?;
+        // The revocations of those names, and of every certificate by this node that it was ever given: a revoked agent is in no
+        // current any more, and the guest may have left it, too. Read after the certificates, so none is missed in between.
+        let mut given = node.store.given_certs(&itself)?;
+        if give {
+            let new: Vec<&str> = r.certs.iter().filter(|c| c.node == me && !given.contains(&c.key)).map(|c| c.key.as_str()).collect();
+            if !new.is_empty() { node.store.note_given_certs(&itself, &new)?; }
+            given.extend(new.into_iter().map(String::from));
+        }
+        r.revocations = node.store.revocations_of(|name, key, at| scope.may_know(name) || (at == me && given.contains(key)))?;
+        // Of key event logs only what this node said of its own.
         r.kel = node.said_to_guest(peer, &scope.names)?;
     } else {
         r.kems = node.kem_records(None);
@@ -4927,6 +4940,176 @@ mod tests {
         Ok(())
     }
 
+    /// What a sync pays for the posts to many that wait for their notice doesn't grow with how many read each: neither when the
+    /// peer is known to have them nor when nobody at home there reads them. Small letters cost no more.
+    #[test]
+    fn a_sync_looks_at_a_post_to_many_without_its_readers() -> Result<()> {
+        const POSTS: u64 = 20;
+        let work = |readers: usize| -> Result<[u64; 3]> {
+            let there: Vec<String> = (0..readers).map(|i| format!("d{i}")).collect();
+            let there: Vec<&str> = there.iter().map(String::as_str).collect();
+            let (moss, seeds, nodes) = moss_and_others(&there, &["eve"])?;
+            let node = &nodes[0].0;
+            let who = node.verify(&crate::node::tests::token(&moss, "moss", node)).unwrap();
+            let (home, other) = (seeds[1].public(), seeds[2].public());
+            let steps = |peer| -> Result<u64> {
+                let (work, found) = node.store.counts.of(|| node.unlisted(peer));
+                assert_eq!(found?, vec![]);
+                Ok(work.steps)
+            };
+            let post = |to: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": "hello" })).map(|_| ()).unwrap();
+            for _ in 0..POSTS { post("eve"); }
+            let small = steps(&other)?;
+            node.store.conn().execute("DELETE FROM alarms", [])?;
+            for _ in 0..POSTS { post(&there.join(",")); }
+            let nobody = steps(&other)?;
+            let waiting = node.unlisted(&home)?;
+            assert_eq!(waiting.len() as u64, POSTS);
+            for (_, id) in &waiting { node.note_listed(&home, id)?; }
+            Ok([small, nobody, steps(&home)?])
+        };
+        let (few, many) = (work(9)?, work(36)?);
+        for (a, b) in few.iter().zip(&many) { assert!(*a > 0 && *b <= a + 5 * POSTS && *b <= 150 * POSTS, "steps with 9 readers {few:?}, with 36 {many:?}"); }
+        Ok(())
+    }
+
+    /// That a peer lists a post is written down without waiting for the disk, and what was worked out from the letters stays.
+    #[test]
+    fn that_a_post_is_listed_is_a_note() -> Result<()> {
+        let (moss, seeds, nodes) = moss_and_others(&["dana"], &["eve"])?;
+        let node = &nodes[0].0;
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", node)).unwrap();
+        let id = node.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": "hello" })).unwrap().row.env_id.clone();
+        let (peer, home) = (seeds[1].public(), [fmt_key(&seeds[1].public())]);
+        let before = node.store.now();
+        for _ in 0..2 {
+            let (work, done) = node.store.counts.of(|| node.note_listed(&peer, &id));
+            done?;
+            assert_eq!((work.flushes, node.store.now()), (0, before));
+            assert!(node.has_listed(&id, &home));
+        }
+        node.forget_listed(&id)?;
+        assert!(!node.has_listed(&id, &home));
+        Ok(())
+    }
+
+    /// A lost mark leads to one more question, and the answer writes it again. Without an answer that lists the post it doesn't count
+    /// as listed: not at a computer that is off, and not at one that was reached and refused it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_mark_is_asked_for_again_and_no_other_post_counts_as_listed() -> Result<()> {
+        let there: Vec<String> = (1..=9).map(|i| format!("d{i}")).collect();
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        for refused in [false, true] {
+            let (moss, seeds, mut nodes) = moss_and_others(&there, &["eve"])?;
+            nodes.pop();
+            let node = nodes[0].0.clone();
+            let who = node.verify(&crate::node::tests::token(&moss, "moss", &node)).unwrap();
+            let post = |text: &str| node.post(&who, &serde_json::json!({ "to": format!("{},eve", there.join(",")), "mode": "private", "text": text })).unwrap().row.env_id.clone();
+            let (peer, off) = (seeds[1].public(), seeds[2].public());
+            let listed = |id: &str, at: &[u8; 32]| node.has_listed(id, &[fmt_key(at)]);
+            let asked = |id: &str, at: &[u8; 32]| node.unlisted(at).unwrap().iter().any(|(_, i)| i == id);
+            let id = post("one");
+            assert!(!listed(&id, &peer) && asked(&id, &peer));
+            if refused {
+                // moss got a new key while its letter waited.
+                let network = node.bound_network(&node.members.read().unwrap());
+                node.take_revocation(&currents_core::Revocation::sign(&seeds[0], network.as_deref(), "moss", &moss.public(), &currents_core::now_ts()))?;
+                node.opts.identities.write().unwrap().clear();
+                crate::node::tests::hold(&node, "moss", &Seed::generate());
+                node.certify_identities();
+            }
+            let up = running(nodes).await?;
+            if refused {
+                until("n1 was reached and has refused it", || node.refused_by(&peer, &id).is_some() && node.synced.lock().unwrap().contains_key(&peer)).await;
+                assert!(!up[1].0.store.has(&id)?);
+                assert!(!listed(&id, &peer) && asked(&id, &peer), "refused, so not listed");
+            } else {
+                until("n1 lists it", || listed(&id, &peer)).await;
+                assert!(up[1].0.store.has(&id)? && !asked(&id, &peer));
+                node.store.conn().execute("DELETE FROM receipts_sent WHERE of = ? AND kind = 'listed'", [&id])?;
+                assert!(!listed(&id, &peer) && asked(&id, &peer), "the mark is lost");
+                let next = post("two");
+                until("n1 is asked for both", || listed(&id, &peer) && listed(&next, &peer)).await;
+                assert!(!asked(&id, &peer) && !asked(&next, &peer));
+            }
+            assert!(!listed(&id, &off) && asked(&id, &off), "eve's computer is off");
+            for (_, net) in up { net.shutdown().await?; }
+        }
+        Ok(())
+    }
+
+    /// The posts a peer is asked for are the ones that a look at each letter by itself finds, in the same order.
+    #[test]
+    fn the_posts_a_peer_is_asked_for_are_those_of_a_look_at_each() -> Result<()> {
+        use currents_core::addr::norm;
+        use currents_core::current::{Event, History};
+        let there: Vec<String> = (1..=9).map(|i| format!("d{i}")).collect();
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        let (moss, seeds, nodes) = moss_and_others(&there, &["e1", "e2"])?;
+        let node = &nodes[0].0;
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", node)).unwrap();
+        let each = |peer: &[u8; 32]| -> Result<Vec<(String, String)>> {
+            let (now, agents) = (currents_core::now_ts(), node.agents());
+            let at_home: Vec<String> = agents.iter().filter(|a| a.homes.contains(peer)).map(|a| norm(&a.name)).collect();
+            let mut out = Vec::new();
+            for id in node.store.due_alarms(i64::MAX)? {
+                let Some(row) = node.store.row_of(&id)?.filter(|r| r.ts <= now && r.ts.len() > 10) else { continue };
+                let readers = node.named_readers(&row);
+                if readers.len() > 8 && readers.iter().any(|n| at_home.contains(n)) && !node.store.receipt_sent(&id, &fmt_key(peer), "listed")? { out.push((row.ts[..10].to_string(), id)); }
+            }
+            out.truncate(32);
+            Ok(out)
+        };
+        // How many each peer is asked for; the third is a stranger.
+        let same = |what: &str| -> Result<Vec<usize>> {
+            [seeds[1].public(), seeds[2].public(), Seed::generate().public()].iter().map(|peer| {
+                let found = node.unlisted(peer)?;
+                assert_eq!(found, each(peer)?, "{what}");
+                Ok(found.len())
+            }).collect()
+        };
+        let post = |to: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": "hello" })).unwrap().row.env_id.clone();
+        let set = |id: &str, what: &str| node.store.conn().execute(&format!("UPDATE messages SET {what} WHERE env_id = ?"), [id]).unwrap();
+        assert_eq!(same("nothing waits")?, [0, 0, 0]);
+        let d = there.join(",");
+        let ids: Vec<String> = ["d1", &there[..8].join(","), &d, &format!("{},e1", there[..8].join(",")), &format!("{d},e1,e2"), "e1,e2"].iter().map(|to| post(to)).collect();
+        assert_eq!(same("letters")?, [3, 2, 0]);
+        node.post(&who, &serde_json::json!({ "to": "all", "mode": "members", "text": "to all" })).unwrap();
+        assert_eq!(same("to everybody")?, [3, 2, 0]);
+
+        // A current: its posts, and those who are let in later by a grant.
+        let event = Event::Create { private: true, history: History::Full, topic: String::new(), members: there[..8].iter().map(|n| n.to_string()).collect() };
+        node.current_send(&who, "moss/plan", serde_json::json!({ "text": "a current" }), Some(&event)).unwrap();
+        for _ in 0..3 { node.current_send(&who, "moss/plan", serde_json::json!({ "text": "hello" }), None).unwrap(); }
+        assert_eq!(same("eight in a current")?, [3, 2, 0]);
+        node.current_op(&who, &serde_json::json!({ "op": "add", "current": "moss/plan", "members": ["e1"] })).unwrap();
+        assert_eq!(same("the ninth by a grant")?, [6, 5, 0]);
+
+        // Readers known by their keys alone, by their names alone, and in a letter that another node wrote.
+        set(&ids[2], "readers = ''");
+        assert_eq!(same("by key")?, [6, 5, 0]);
+        set(&ids[4], "audience = '[]'");
+        assert_eq!(same("by name")?, [6, 5, 0]);
+        set(&ids[2], "node = 'ed25519:x'");
+        assert_eq!(same("of another node, by key")?, [5, 5, 0]);
+        set(&ids[4], "node = 'ed25519:x'");
+        assert_eq!(same("of another node, by name")?, [5, 5, 0]);
+        // One that waits for its time.
+        set(&ids[3], "ts = '2999-01-01T00:00:00.000Z'");
+        assert_eq!(same("ahead")?, [4, 4, 0]);
+        let first = node.unlisted(&seeds[2].public())?[0].1.clone();
+        node.note_listed(&seeds[2].public(), &first)?;
+        assert_eq!(same("one is listed")?, [4, 3, 0]);
+        node.forget_listed(&first)?;
+        // More than one sync asks for.
+        for i in 0..40 {
+            let id = post(&format!("{d},e1"));
+            if i % 3 == 0 { node.note_listed(&seeds[1].public(), &id)?; }
+        }
+        assert_eq!(same("many")?, [30, 32, 0]);
+        Ok(())
+    }
+
     const CLOSELY: Watch = Watch { look: Duration::from_millis(100), still: Duration::from_secs(600), frozen: Duration::from_secs(600), alone: Duration::from_secs(600), longest: Duration::from_secs(600) };
 
     /// `stopped` nodes under a `Keeper` each, as the program runs them.
@@ -5401,7 +5584,7 @@ mod tests {
         // A certificate is revoked.
         let gone = currents_core::Revocation::sign(&a, na.bound_network(&na.members.read().unwrap()).as_deref(), "dana", &parse_key(&dana.key)?, &currents_core::now_ts());
         assert!(na.take_revocation(&gone)?);
-        until("the revocation came", || nc.store.trust_of(|_| true).unwrap().1.iter().any(|r| r.key == gone.key)).await;
+        until("the revocation came", || nc.store.revocations_of(|_, _, _| true).unwrap().iter().any(|r| r.key == gone.key)).await;
         until("quiet after it", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         // The connection breaks: another one takes its place, and first everything is asked.
         let line = net_a.sync.lines.get(&net_c.endpoint.id()).unwrap();

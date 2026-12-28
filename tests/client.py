@@ -4817,16 +4817,41 @@ def connected_without_waiting():
             raise AssertionError("connected with nobody")
         except (ConnectionRefusedError, TimeoutError):  # Windows tries for two seconds
             pass
-    kept = im.select
-    im.select = types.SimpleNamespace(select=lambda r, w, x, limit: ([], [], []))  # nothing comes
-    im.socket.socket.connect_ex, connect = lambda self, at: errno.EINPROGRESS, im.socket.socket.connect_ex
+    # The three ways as Windows tells them, with its numbers: it is under way (10035); done, refused (10061, only in the last list), silence.
+    real_select, real_socket, real_errno, closed = im.select, im.socket.socket, im.errno, []
+
+    class Windows:
+        def __init__(self, family):
+            pass
+
+        def setblocking(self, on):
+            assert not on
+
+        def connect_ex(self, at):
+            return 10035
+
+        def getsockopt(self, level, what):
+            return end
+
+        def close(self):
+            closed.append(end)
+    im.errno = types.SimpleNamespace(**dict({n: getattr(errno, n) for n in dir(errno) if n.startswith("E")}, WSAEWOULDBLOCK=10035, WSAECONNREFUSED=10061))
+    im.socket.socket = Windows
     try:
-        im.connect_here(("127.0.0.1", 9), 0.1)
-        raise AssertionError("connected in silence")
-    except TimeoutError:
-        pass
+        for end, lists, wanted in ((0, lambda s: ([], [s], []), None), (10061, lambda s: ([], [], [s]), ConnectionRefusedError),
+                                   (10051, lambda s: ([], [], [s]), OSError), (0, lambda s: ([], [], []), TimeoutError)):
+            waited = []
+            im.select = types.SimpleNamespace(select=lambda r, w, x, limit: waited.append((w == x, limit)) or lists(w[0]))
+            closed.clear()
+            try:
+                got = im.connect_here(("127.0.0.1", 9), 0.7)
+                said = None
+            except OSError as e:
+                said = type(e)
+            assert said is wanted and len(closed) == (wanted is not None) and waited == [(True, 0.7)], (end, said, closed, waited)
+            assert said or isinstance(got, Windows)
     finally:
-        im.select, im.socket.socket.connect_ex = kept, connect
+        im.select, im.socket.socket, im.errno = real_select, real_socket, real_errno
     print("ok: a connection to the node is made without Python's own wait, and in time")
 
 

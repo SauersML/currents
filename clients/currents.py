@@ -1873,11 +1873,13 @@ def connect_here(address, limit):
     try:
         s.setblocking(False)
         wrong = s.connect_ex(address)
-        if wrong in (errno.EINPROGRESS, errno.EWOULDBLOCK):
-            _, done, failed = select.select([], [s], [s], limit)
+        if wrong in (errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, "WSAEWOULDBLOCK", errno.EWOULDBLOCK)):
+            _, done, failed = select.select([], [s], [s], limit)  # Windows names one that was refused in the last list only
             if not done and not failed:
                 raise TimeoutError("timed out")
             wrong = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if wrong in (errno.ECONNREFUSED, getattr(errno, "WSAECONNREFUSED", errno.ECONNREFUSED)):
+            raise ConnectionRefusedError(wrong, "nobody listens there")
         if wrong:
             raise OSError(wrong, os.strerror(wrong))
         return s

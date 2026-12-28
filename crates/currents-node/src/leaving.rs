@@ -743,11 +743,11 @@ mod tests {
         // days and keys to ask by, sealed letters, the calls of people.rs (its `What`: a card and an ask have words), the reply to
         // an invite, and gossip of sealed letters and certificates. relay_tls.rs: a look at a relay's certificate, with a key made for that
         // alone. port.rs: this node's own address on this computer, to see whether anybody listens there (one of the two writes nothing).
-        // The others write here.
+        // The others write here (invite.rs: the trust file, and how its lock is opened).
         let known = [
             ("config.rs", ".write(", 1),
             ("config.rs", "write_all(", 1),
-            ("invite.rs", ".write(", 1),
+            ("invite.rs", ".write(", 2),
             ("invite.rs", "write_all(", 1),
             ("leaving.rs", "Command::new(", 1),
             ("leaving.rs", "write_all(", 1),

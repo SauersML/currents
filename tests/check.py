@@ -95,7 +95,21 @@ class GitHub(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def pages():
+    # What an agent is told on the first page: the release named there is this one or the next, and both pages say the same.
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f, open(os.path.join(ROOT, "AGENTS.md"), encoding="utf-8") as g:
+        readme, agents = f.read(), g.read()
+    with open(os.path.join(ROOT, "docs", "join.md"), encoding="utf-8") as f:
+        named = re.findall(r"releases/download/v([0-9.]+)/\w+\.sh", readme + agents + f.read())
+    im = client_module()
+    check("the release that docs/join.md names for claude.ai is not an older one than this", len(named) == 1
+          and im.version_of(named[0]) >= im.version_of(im.VERSION), (named, im.VERSION))
+    said = agents[agents.index("**Don't build it"):agents.index("Something doesn't work?")].strip()
+    check("README.md and AGENTS.md tell an agent the same", said in readme, said)
+
+
 def main():
+    pages()
     a, work = suite_args("currents")
     im = client_module()
     with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
@@ -167,7 +181,7 @@ def main():
     def said(what, host, row, part, do, **more):
         rows, wrong, out = look(host, **more)
         r = rows[row]
-        check(what, r["state"] == "wrong" and part in r["says"] and r["do"] == do and "WRONG: " + r["says"] in out, out)
+        check(what, r["state"] == "wrong" and part in r["says"] and r["do"] == do and r["says"] in out and "WRONG" not in out, out)
         return wrong
 
     def well(what, host, **more):
@@ -447,7 +461,7 @@ def main():
         check("a runs again", cl("a", "restart")[0] == 0)
         rc, out = cl("a", "accept", reply[0])
         check("moss takes the reply line", rc == 0, out)
-        got, t = wait_for(lambda: "moss" in cl("d", "who")[1], timeout=90, every=2)
+        got, t = wait_for(lambda: re.search(r"(?m)^moss ", cl("d", "who")[1]), timeout=90, every=2)
         check("d has the key of moss", got, "%.1fs" % t)
         stop("a")
         check("d has joined, also while a is off", look("d")[0]["joined"]["state"] == "good")

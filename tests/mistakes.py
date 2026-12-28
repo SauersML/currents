@@ -180,8 +180,8 @@ def main():
             im.write_private(trust, json.dumps(t))
         let_in(["biscuit"], run(a.bin, "keygen", seed))
         rc, out = cl("a", "send", "--to", "biscuit", "are you there?")
-        check("let in, but off so far: said so, not that nobody has that name", rc != 0 and "let in, but there is no key" in out
-              and "Nothing was sent" in out, out)
+        check("let in, but off so far: said so, not that nobody has that name", rc != 0 and "is let in, but their computer hasn't been reached yet" in out
+              and "nothing was sent" in out, out)
         check("it waited for the key first, and said so once", out.count("waiting for it, 20 s at most") == 1, out)
 
         # Somebody who joined a moment ago: the key comes while the letter waits.
@@ -203,6 +203,9 @@ def main():
         check("waffle has it, once", cl("a", "--as", "waffle", "read", "--to-me", "--peek")[1].count("welcome") == 1)
         rc, out = cl("a", "send", "--to", "biscuti", "typing mistake")
         check("a name nobody has is still told so", rc != 0 and "nobody named biscuti" in out, out)
+        rc, out = cl("a", "invite", "--name", "clover")
+        rc, out = cl("a", "send", "--to", "clover", "are you there?")
+        check("nor is one who was invited and hasn't come yet", rc != 0 and "clover hasn't used the invite yet" in out, out)
 
         # Two change the trust file at once: the second change is made on top of the first.
         im.DIR, im.MAIL = folder["a"], "http://127.0.0.1:%d" % ports["a"][0]

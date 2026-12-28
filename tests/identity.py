@@ -288,6 +288,10 @@ def main():
 
         # carol, then bob, lost the identity file with both keys. The new file knows of the recovery it was made for.
         def lose(h, name):
+            def reached():   # a node that has just started takes nobody for a witness whom it hasn't reached yet
+                nodes = req("GET", net.api[h], "/api/readers", token=net.token(h, name))[1].get("nodes", [])
+                return {net.pub[o] for o in hosts if o != h} <= {n["key"] for n in nodes if n["witness"]}
+            check("%s has reached the witnesses" % h, wait_for(reached, timeout=60)[0])
             rc, out, err = cl(h, "--as", name, "identity", "incept", "--next-out", os.path.join(offhost, name + "0.json"))
             check("%s begins a log" % name, rc == 0, out + err)
             os.rename(net.ident(h, name), os.path.join(work, name + ".lost"))

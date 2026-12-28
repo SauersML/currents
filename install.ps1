@@ -130,7 +130,7 @@ function No-Python {
 function Move-Venv([string]$from, [string]$to) {
     if (Test-Path -LiteralPath $to) { return $false }
     try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop } catch { return $false }
-    if ((Quiet (Join-Path $to "Scripts\python.exe") @("-I", "-B", "-c", "pass")) -eq 0) { return $true }
+    try { if ((Quiet (Join-Path $to "Scripts\python.exe") @("-I", "-B", "-c", "pass")) -eq 0) { return $true } } catch { }  # it isn't there, or is no program
     Remove-Item -Recurse -Force -LiteralPath $to -ErrorAction SilentlyContinue
     $false
 }

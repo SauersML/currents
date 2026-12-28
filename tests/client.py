@@ -3124,8 +3124,9 @@ def queue_batches():
 
     def program(path, version):
         with open(path + ".new", "w") as f:
-            f.write("#!%s\nimport json, os, sys\nopen(%r, 'a').write(json.dumps([%r] + sys.argv[1:]) + '\\n')\n"
-                    "sys.exit(3 if os.path.exists(%r) else 0)\n" % (sys.executable, log, version, down))
+            f.write("#!%s\nimport json, os, sys\nfails = os.path.exists(%r)  # before the line, which the test waits for\n"
+                    "with open(%r, 'a') as f:\n    f.write(json.dumps([%r] + sys.argv[1:]) + '\\n')\n"
+                    "sys.exit(3 if fails else 0)\n" % (sys.executable, down, log, version))
         os.chmod(path + ".new", 0o755)
         os.replace(path + ".new", path)
 

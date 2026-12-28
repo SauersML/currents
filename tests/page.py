@@ -746,6 +746,19 @@ def a_no_is_heard(d):
     check("one the node was too busy for is tried again", d.until("marks >= 3", 15), d.js("marks"))
 
 
+def in_time(ordinary, now, play):
+    """PLAY(the time of an ordinary letter) -> (whether it kept to its limit, what it took). ORDINARY was measured minutes ago, and a machine
+    with other work is slower by now: what is over the limit is played up to twice more, each time right after an ordinary letter (NOW).
+    It is too slow only if it is over both times."""
+    said = []
+    for yard in (lambda: ordinary, now, now):
+        ok, took = play(yard())
+        said.append(took)
+        if ok:
+            break
+    return ok, "; again: ".join(said)
+
+
 def not_held_up(d):
     """No letter and no file makes the browser stand still while it lays it out: 100,000 characters of each, beside an ordinary letter."""
     d.letter("heron", d.new("long"), "a place to try")
@@ -755,7 +768,29 @@ def not_held_up(d):
          "return [performance.now() - t, box]; }; window.took = (s, how) => { const [ms, box] = lay(s, how); box.remove(); return ms; }; "
          "window.asLetter = s => { const x = el('div'); renderText(x, s); return x; }; window.asTable = s => csvTable(s, ','); 1")
     best = lambda text, how="asLetter": min(d.js("took(%s, %s)" % (text, how)) for _ in range(2))  # noqa: E731
-    ordinary = best("'The beans are up, all of them. '.repeat(3200)")
+    letter = "'The beans are up, all of them. '.repeat(3200)"
+    now = lambda: best(letter)  # noqa: E731
+    ordinary = now()
+
+    def row(text, how, steps=False):
+        def play(ordinary):
+            some = best(text.replace("N", "25000"), how)
+            all_ = best(text.replace("N", "100000"), how) if some < 20 * ordinary + 500 else None
+            # 20,000 steps are 20,000 rows, which take a slow Mac 2 to 3 s: there it counts that the time grows with the length alone.
+            rows = steps and all_ is not None and all_ < min(6 * some, 5000)
+            return all_ is not None and all_ < 20 * ordinary + 500 or rows, "%s ms, a quarter of it %d ms, an ordinary letter %d ms" % (all_ and round(all_), some, ordinary)
+        return play
+
+    # The yardstick itself: on a machine that got slower meanwhile nothing is red, and what is slow is, on any machine.
+    clock = iter([300, 310])
+    check("a machine that got twice as slow is not taken for a slow page", in_time(149, lambda: next(clock), lambda o: (4690 < 20 * o + 500, "%d" % o)) == (True, "149; again: 300"))
+    clock = iter([149, 160])
+    check("what is over the limit beside an ordinary letter, twice, is too slow", in_time(149, lambda: next(clock), lambda o: (4690 < 20 * o + 500, "%d" % o)) == (False, "149; again: 149; again: 160"))
+    # A tenth of the letter is the yardstick for this one, which takes three times its limit or more: that costs seconds, not a minute.
+    short = letter.replace("3200", "320")
+    d.js("window.asSlow = s => { for (let i = 0; i < s.length / 1000; i++) took(%s, asLetter); const end = performance.now() + s.length / 66; while (performance.now() < end) ; return asLetter('a'); }; 1" % short)
+    ok, took = in_time(best(short), lambda: best(short), row("'a'.repeat(N)", "asSlow"))
+    check("a row made slow on purpose is found", not ok and took.count("again") == 2, took)
     both, arabic = "'a\\u05d0'.repeat(N / 2)", "'\\u0627\\u0628\\u062a\\u062b '.repeat(N / 5)"
     # A quarter of the length first: what is slow as it was once would hold up the test, too.
     for what, text, how in (
@@ -775,12 +810,7 @@ def not_held_up(d):
             ("an HTML file's link in turns in a bold word", "'<p><b><a href=\"https://garden.example/' + " + both + " + '\">a</a></b>'", "htmlView"),
             ("an HTML file's picture's words in turns in a bold word", "'<table><tr><td><b><img alt=\"' + " + both + " + '\"></b>'", "htmlView"),
             ("an HTML file's marks in marks", "'<b><i>'.repeat(250) + " + both, "htmlView")):
-        some = best(text.replace("N", "25000"), how)
-        all_ = best(text.replace("N", "100000"), how) if some < 20 * ordinary + 500 else None
-        # 20,000 steps are 20,000 rows, which take a slow Mac 2 to 3 s: there it counts that the time grows with the length alone.
-        rows = all_ is not None and what == "numbered steps" and all_ < min(6 * some, 5000)
-        check("%s of 100,000 characters does not hold the page up" % what, all_ is not None and all_ < 20 * ordinary + 500 or rows,
-              "%s ms, a quarter of it %d ms, an ordinary letter %d ms" % (all_ and round(all_), some, ordinary))
+        check("%s of 100,000 characters does not hold the page up" % what, *in_time(ordinary, now, row(text, how, what == "numbered steps")))
     got = d.js("(() => { const x = asLetter('| a | b |\\n|---|---|\\n| 1 | 2 | 3 | 4 |\\n\\n' + Array.from({ length: 700 }, (_, i) => (i + 1) + '. step').join('\\n')); "
                "return [[...x.querySelectorAll('td')].map(c => c.textContent), [...x.querySelectorAll('li')].every((l, i) => l.value === i + 1), x.querySelectorAll('li').length]; })()")
     check("what is over a table's width stays readable, and the steps count on", got == [["1", "2 | 3 | 4"], True, 700], got)
@@ -805,10 +835,11 @@ def not_held_up(d):
     # The whole length of a file, 500 marks in one another round it.
     file = "'<b><i>'.repeat(250) + '%s '.repeat(%d)"
     for what, sign, times in (("Chinese", "\\u6f22", 245000), ("emoji", "\\u{1f600}", 163000)):
-        some = best(file % (sign, times // 10), "htmlView")
-        all_, plain_ = (best(file % (c, times), "htmlView") if some < 20 * ordinary + 500 else None for c in (sign, "a"))
-        check("an HTML file of 490,000 characters, %s in 500 marks, does not hold the page up" % what, all_ is not None and all_ < 20 * plain_ + 1500,
-              "%s ms, in English %s ms, a tenth of it %d ms" % (all_ and round(all_), plain_ and round(plain_), some))
+        def play(ordinary):
+            some = best(file % (sign, times // 10), "htmlView")
+            all_, plain_ = (best(file % (c, times), "htmlView") if some < 20 * ordinary + 500 else None for c in (sign, "a"))
+            return all_ is not None and all_ < 20 * plain_ + 1500, "%s ms, in English %s ms, a tenth of it %d ms" % (all_ and round(all_), plain_ and round(plain_), some)
+        check("an HTML file of 490,000 characters, %s in 500 marks, does not hold the page up" % what, *in_time(ordinary, now, play))
     got = d.js("(() => { const ten = ('The beans are up, all of them. '.repeat(64) + '\\u{1f331} ').repeat(10), parts = s => asLetter(s).querySelectorAll('.part').length; "
                "return [ten.length, parts(ten), parts('w\\u0119\\u017cszy, \\u201e\\u017c\\u00f3\\u0142ty\\u201d \\u2013 ko\\u0144. '.repeat(1000)), parts('The beans \\u2192 up. '.repeat(499)), parts('The beans \\u2192 up. '.repeat(501))]; })()")
     check("a long English letter with ten emoji is one block, and Polish, too", got[0] > 19000 and got[1:4] == [0, 0, 0] and got[4] > 1, got)

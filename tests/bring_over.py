@@ -874,15 +874,17 @@ def tools_by_hand(h):
 def login_meanwhile(h):
     # Windows' start at login runs while the folder is on its way, as when somebody logs in just then: it starts no second node, and ends
     # at once. Played on every system, as it ends before anything that only Windows has.
-    for i, step in enumerate(("stopped", "renamed" if WINDOWS else "linked", "moved")):
-        what = "a start at login when %s" % step
+    # Its entry names the config where CURRENTS_DIR was set when it was made.
+    named = ("--config", os.path.join(h.old, "node", "config.json"))
+    for i, (step, more) in enumerate((s, m) for m in ((), named) for s in ("stopped", "renamed" if WINDOWS else "linked", "moved")):
+        what = "a start at login%s when %s" % (" that names the config" if more else "", step)
         h.fresh()
         go = os.path.join(h.state, "go-login-%d" % i)
         kw = dict(env=h.env, cwd=h.work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         move = subprocess.Popen([sys.executable, "-c", SLOW, h.a.currents, step, go, "works", "restart"], **kw)
         there = wait_for(lambda: os.path.exists(go + ".there") or move.poll() is not None, timeout=90)[0]
         began = time.monotonic()
-        rc, out = h.cl("run-node")
+        rc, out = h.cl("run-node", *more)
         took = time.monotonic() - began
         real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
         check("%s: it does nothing, at once" % what, there and move.poll() is None and rc == 0 and took < 60 and not h.running() and len(real) == 1,
@@ -891,6 +893,13 @@ def login_meanwhile(h):
         out = move.communicate(timeout=300)[0]
         check("%s: the move ends well" % what, move.returncode == 0 and "under Currents" in out, out[-500:])
         h.whole("%s: all of it is there" % what)
+    for step in ("stopped", "moved") if WINDOWS else ("moved",):  # after "stopped" it starts the node in the way that only Windows has
+        what = "cut off when %s, and then a start at login that names the config" % step
+        h.fresh()
+        h.cl("restart", CURRENTS_TEST_KILL_AT=step)
+        rc, out = h.cl("run-node", *named)
+        check("%s: it ends the move" % what, rc == 0 and not os.path.exists(os.path.join(h.dir, ".currents-moving")), (rc, out[-400:]))
+        h.whole("%s: all of it is there" % what, folder=h.old if step == "stopped" else None)
 
 
 def other_folder(h):

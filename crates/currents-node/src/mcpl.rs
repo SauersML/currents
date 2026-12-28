@@ -420,6 +420,10 @@ struct Conn {
     another: bool,
     /// How many letters the host was last told wait unread (`more_waiting`).
     said_waiting: i64,
+    /// Rows behind one that waits for a read of the list of currents, which are done with; and whether `pending` is behind
+    /// one, so that the cursor stays where it is.
+    ahead: std::collections::HashSet<i64>,
+    past_held: bool,
 }
 
 /// At most one read of the list of currents per connection in this long from new rows; the ones in between are folded
@@ -576,6 +580,8 @@ impl Conn {
             #[cfg(test)]
             another: false,
             said_waiting: 0,
+            ahead: Default::default(),
+            past_held: false,
         }
     }
 
@@ -700,11 +706,18 @@ impl Conn {
             } else if r["accepted"] != json!(true) && r["reason"] != json!("duplicate") {
                 return self.close(4008, "push declined; reconnect to retry");
             }
-            if self.node.store.advance_cursor(&self.who.key, m).is_err() {
+            let row = self.node.store.row_by_id(m);
+            if self.past_held {
+                // The cursor can't say that this one is done: a mark of its own does, for the next connection too.
+                if !matches!(&row, Ok(Some(row)) if self.node.store.note_shown(&self.who, std::slice::from_ref(row)).is_ok()) {
+                    return self.close(1011, "cannot save what was delivered");
+                }
+                self.ahead.insert(m);
+            } else if self.node.store.advance_cursor(&self.who.key, m).is_err() {
                 return self.close(1011, "cannot save delivery cursor");
             }
             // Accepted into the host's turn: the agent has it in front of it (a read receipt).
-            if let Ok(Some(row)) = self.node.store.row_by_id(m) {
+            if let Ok(Some(row)) = row {
                 self.node.owe_receipts(&[row], "read", Some(&self.who));
             }
             self.pending = None;
@@ -1376,8 +1389,9 @@ impl Conn {
             return;
         }
         // A read of the list of currents is owed: a row in a current it would add (and open) must not be passed over as
-        // one in no open current. Rows that are delivered go out now, in order; the cursor stops at the first one that it
-        // would pass and the read may still open (`may_open`). Any other holds up nothing: a mention behind it wakes at once.
+        // one in no open current. The cursor stops at the first one that it would pass and the read may still open
+        // (`may_open`), and that row holds up what comes after it in its own current, so that each current keeps its order.
+        // The rest goes out now: a mention elsewhere wakes at once. It looks no further than one page past such a row.
         let owed = self.rescan_due && self.registered && self.channels_allowed();
         let pushing = self.host.takes_pushes();
         let incoming = self.registered && self.channels_allowed();
@@ -1393,7 +1407,9 @@ impl Conn {
             };
             // The cursor passes the rows that are not pushed in one write, before a push or the next page.
             let mut passed = None;
+            let mut held = std::collections::HashSet::new();
             for row in &rows {
+                if !held.is_empty() && (self.ahead.contains(&row.id) || row.current().is_some_and(|c| held.contains(c))) { continue; }
                 // Not for this agent any more: its own words, and what it has had.
                 let had = match self.had(row) {
                     Ok(had) => had,
@@ -1412,8 +1428,9 @@ impl Conn {
                     Err(_) => return self.close(1011, "cannot tell whether mail may wake"),
                 };
                 let tell = pushing && wakes;
-                if (deliver || tell) && !self.pass(passed) {
-                    return;
+                if deliver || tell {
+                    if !self.pass(passed) { return; }
+                    self.past_held = !held.is_empty();
                 }
                 if deliver {
                     return self.push_incoming(row, wakes || !to_me, wakes);
@@ -1422,12 +1439,15 @@ impl Conn {
                     return self.push(row);
                 }
                 if owed && !own && self.may_open(row) {
-                    self.pass(passed);
-                    return;
+                    held.extend(row.current().map(String::from));
+                } else if held.is_empty() {
+                    passed = Some(row.id);
+                } else {
+                    self.ahead.insert(row.id);
                 }
-                passed = Some(row.id);
             }
-            if !self.pass(passed) || !more { return; }
+            if !self.pass(passed) || !more || !held.is_empty() { return; }
+            self.ahead.clear();
         }
     }
 
@@ -1942,6 +1962,47 @@ mod tests {
             assert_eq!(out.iter().any(|m| m["method"] == "push/event"), wakes, "{text}: {out:?}");
             assert_eq!(c.pending.as_ref().map(|(_, id, _)| *id), wakes.then_some(p.row.id));
         }
+    }
+
+    /// While the first post of a new current waits for the read, a mention in another goes ahead of it, once, also for the next
+    /// connection; what is in the new current keeps its order, and so does the other.
+    #[test]
+    fn what_waits_for_a_new_current_holds_up_only_that_current() {
+        let (node, who, mut c) = registered_conn();
+        node.new_current(&who, "plan", &[], "", false).unwrap();
+        c.sync_channels();
+        c.host.grant.as_mut().unwrap().push("pushEvents".into());
+        c.out.clear();
+        node.store.advance_cursor(&c.who.key, node.store.last_id().unwrap()).unwrap();
+        let start = node.store.cursor(&c.who.key).unwrap();
+        c.rescan_due = true;
+        c.another = true; // what alice writes comes from somebody else
+        node.new_current(&who, "new", &[], "", false).unwrap();
+        let say = |to: &str, text: &str| node.current_send(&who, to, json!({ "text": text }), None).unwrap().row.id;
+        let (new1, plan1, new2, plan2) = (say("a.alice/new", "one"), say("a.alice/plan", "ambient"), say("a.alice/new", "@a.alice two"), say("a.alice/plan", "@a.alice look"));
+        let accept = |c: &mut Conn| {
+            let mut got = vec![];
+            while let Some((rpc, id, _)) = c.pending.clone() {
+                got.push(id);
+                c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": { "accepted": true } }).to_string());
+                assert!(got.len() < 20 && !c.closed, "{got:?}");
+            }
+            got
+        };
+        c.flush_backlog();
+        assert_eq!(accept(&mut c), [plan1, plan2], "the other current goes on, in its order");
+        assert_eq!(node.store.cursor(&c.who.key).unwrap(), start, "the cursor waits before the new current");
+        c.flush_backlog();
+        assert!(c.pending.is_none(), "nothing is brought twice");
+        // Another connection knows it too.
+        c.ahead.clear();
+        c.flush_backlog();
+        assert!(c.pending.is_none(), "nothing is brought twice to the next connection");
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        c.owed_scan();
+        let rest = accept(&mut c);
+        assert!(rest.ends_with(&[new1, new2]) && !rest.contains(&plan1) && !rest.contains(&plan2), "{rest:?}");
+        assert_eq!(node.store.cursor(&c.who.key).unwrap(), plan2, "and the cursor is past them all");
     }
 
     /// The owed read comes as soon as RESCAN_EVERY is over, not at a tick after it.

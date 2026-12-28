@@ -2579,7 +2579,8 @@ impl Node {
                 self.are_out(current, &members)?;
                 let mut done = self.fell_out(current, before, &members, self.stay_by_date(current, &members)?)?;
                 if let Some(o) = &out {
-                    self.places_again(current, o)?;
+                    // They are out: that is what counts for whoever asked.
+                    if let Err(e) = self.places_again(current, o) { tracing::warn!("places in {current}: {}", e.message); }
                     done["removed"] = json!(members);
                 }
                 Ok(done)

@@ -59,10 +59,11 @@ impl Node {
         let me = fmt_key(&self.me());
         let there = b.by.iter().filter(|(m, (node, _))| *node == me && here(m)).count();
         if new.is_empty() || there + new.len() <= FROM_ONE { return Ok(()) }
+        let hint = if unsaid { format!(" If {maker}'s computer is your own and trusts this one in full, there is no such limit: try again once the two have synced.") } else { String::new() };
         Err(ApiError::new(403, format!("nobody was added: {current} was made by {maker}, and of the agents on one computer at most {FROM_ONE} go in from there, so that \
-            there is room for others. {there} {} in that way, and this would be {} more. {maker} can add them, as many as they like: currents current add {current} {}\nSo can a member on another computer where they are known.{}",
-            if there == 1 { "is" } else { "are" }, new.len(), new.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "),
-            if unsaid { format!(" If {maker}'s computer is your own and trusts this one in full, there is no such limit: try again once the two have synced.") } else { String::new() })))
+            there is room for others. {there} {} in that way, and this would be {} more.{hint} A member on another computer where they are known can add them. \
+            {maker} can add them, as many as they like: currents current add {current} {}",
+            if there == 1 { "is" } else { "are" }, new.len(), new.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "))))
     }
 
     /// The names in a current that belong to the computer `node`: those at home there and nowhere else, and those it brought in that

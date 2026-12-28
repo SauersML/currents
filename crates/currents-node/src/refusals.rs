@@ -120,24 +120,28 @@ impl Node {
     /// The posts written here with many readers, some of them at home at `peer`, that wait for their notice and that it is not
     /// known to have: day and id.
     pub(crate) fn unlisted(&self, peer: &PublicKey) -> Result<Vec<(String, String)>> {
-        let due = self.store.due_alarms(i64::MAX)?;
-        if due.is_empty() { return Ok(vec![]); }
-        let (key, now, agents) = (fmt_key(peer), currents_core::now_ts(), self.agents());
+        let (now, mut agents) = (currents_core::now_ts(), self.agents());
         let at_home: HashSet<String> = agents.iter().filter(|a| a.homes.contains(peer)).map(|a| currents_core::addr::norm(&a.name)).collect();
+        if at_home.is_empty() { return Ok(vec![]); }
+        // Every key that counts for one of these names, also one that is not at home there.
+        agents.retain(|a| at_home.contains(&currents_core::addr::norm(&a.name)));
+        let keys: Vec<String> = self.reader_agents(&agents).iter().map(|a| fmt_key(&a.key)).collect();
         let mut out = Vec::new();
-        for id in due {
+        // Only for these few the readers are worked out.
+        for id in self.store.alarms_without(&fmt_key(peer), LISTED, &now, MAX_RECEIPT_READERS, &keys, &at_home)? {
             if out.len() == ASKED { break; }
             let Some(row) = self.store.row_of(&id)?.filter(|r| r.ts <= now && r.ts.len() > 10) else { continue };
             let readers = self.named_readers(&row);
-            if readers.len() > MAX_RECEIPT_READERS && readers.iter().any(|n| at_home.contains(n)) && !self.store.receipt_sent(&id, &key, LISTED)? {
+            if readers.len() > MAX_RECEIPT_READERS && readers.iter().any(|n| at_home.contains(n)) {
                 out.push((row.ts[..10].to_string(), id));
             }
         }
         Ok(out)
     }
 
+    /// A note: without it the peer is asked once more.
     pub(crate) fn note_listed(&self, peer: &PublicKey, id: &str) -> Result<()> {
-        self.store.claim_receipt(id, &fmt_key(peer), LISTED).map(|_| ())
+        self.store.note_mark(id, &fmt_key(peer), LISTED)
     }
 
     pub(crate) fn forget_listed(&self, id: &str) -> Result<()> {

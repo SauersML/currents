@@ -6,7 +6,7 @@
 //! whatever one of those asked writes later in the same thread, current or DM that is no reply to another letter. A
 //! reaction or a receipt is no letter, so it is no answer. Nobody is reminded and nobody is woken by any of this.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use currents_core::addr::{items, norm};
@@ -17,6 +17,7 @@ use rusqlite::params_from_iter;
 use serde_json::{json, Value};
 
 use crate::api::messages_json;
+use crate::held::NOT_KEPT;
 use crate::node::{is_line_break, one_line, shown_name, shown_names, where_of, ApiError, Caller, Node, UNTRUSTED};
 use crate::store::{viewer_params, visible_sql, Query, Row, Store, MAX_TEXT, PAGE};
 
@@ -72,20 +73,36 @@ fn asked(r: &Row, known: &HashSet<String>) -> Vec<String> {
 impl Store {
     /// To which of ALL, by their place there, VIEWER can see an answer.
     fn answered(&self, all: &[Question], viewer: &Caller) -> Result<HashSet<usize>> {
-        let asked: Vec<Value> = all.iter().map(|q| {
-            let by = norm(&q.row.sender);
-            json!({ "id": q.row.env_id, "in": q.row.thread, "ts": q.row.ts, "reader": format!(",{by},"), "by": by, "asked": q.asked })
-        }).collect();
         let see = visible_sql(viewer);
-        let sql = format!("SELECT q.key FROM json_each(?) q WHERE EXISTS (SELECT 1 FROM messages WHERE reply_to = q.value->>'id' \
-                AND lower(sender) != q.value->>'by' AND kind IN ('mail', 'post') AND {see}) \
-            OR EXISTS (SELECT 1 FROM messages WHERE thread = q.value->>'in' AND ts > q.value->>'ts' AND reply_to IS NULL \
-                AND lower(sender) IN (SELECT value FROM json_each(q.value, '$.asked')) \
-                AND (mode != 'private' OR instr(readers, q.value->>'reader') > 0) AND kind IN ('mail', 'post') AND {see})");
-        let args = std::iter::once(Sql::Text(serde_json::to_string(&asked)?)).chain(viewer_params(viewer)).chain(viewer_params(viewer));
+        let list = |v: Vec<Value>| serde_json::to_string(&v).map(Sql::Text);
         let db = self.read();
-        let mut st = db.prepare_cached(&sql)?;
-        let out = st.query_map(params_from_iter(args), |r| r.get::<_, i64>(0).map(|i| i as usize))?.collect::<rusqlite::Result<_>>()?;
+        let asked = all.iter().map(|q| json!({ "id": q.row.env_id, "by": norm(&q.row.sender) })).collect();
+        let mut st = db.prepare_cached(&format!("SELECT q.key FROM json_each(?) q WHERE EXISTS (SELECT 1 FROM messages \
+            WHERE reply_to = q.value->>'id' AND lower(sender) != q.value->>'by' AND kind IN ('mail', 'post') AND {see} AND {NOT_KEPT})"))?;
+        let args = std::iter::once(list(asked)?).chain(viewer_params(viewer));
+        let mut out: HashSet<usize> = st.query_map(params_from_iter(args), |r| r.get::<_, i64>(0).map(|i| i as usize))?.collect::<rusqlite::Result<_>>()?;
+        // The others by thread and who was asked, then by who asks: (time, place). One look at what those asked wrote since.
+        let mut open: HashMap<(String, String), HashMap<String, Vec<(&str, usize)>>> = HashMap::new();
+        for (i, q) in all.iter().enumerate().filter(|(i, _)| !out.contains(i)) {
+            for name in &q.asked {
+                open.entry((q.row.thread.clone(), name.clone())).or_default().entry(format!(",{},", norm(&q.row.sender))).or_default().push((q.row.ts.as_str(), i));
+            }
+        }
+        let Some(first) = open.values().flat_map(HashMap::values).flatten().map(|(ts, _)| *ts).min() else { return Ok(out) };
+        let (threads, names): (HashSet<&str>, HashSet<&str>) = open.keys().map(|(t, n)| (t.as_str(), n.as_str())).unzip();
+        let args = [list(threads.into_iter().map(Value::from).collect())?, Sql::Text(first.into()), list(names.into_iter().map(Value::from).collect())?];
+        let mut st = db.prepare_cached(&format!("SELECT thread, lower(sender), ts, mode = 'private', readers FROM messages \
+            WHERE thread IN (SELECT value FROM json_each(?)) AND ts > ? AND reply_to IS NULL AND lower(sender) IN (SELECT value FROM json_each(?)) \
+                AND +kind IN ('mail', 'post') AND {see} AND {NOT_KEPT}"))?; // `+`: by thread and time, not by kind through the whole thread
+        let mut rows = st.query(params_from_iter(args.into_iter().chain(viewer_params(viewer))))?;
+        while let Some(r) = rows.next()? {
+            let of: (String, String) = (r.get(0)?, r.get(1)?);
+            let Some(waits) = open.get_mut(&of) else { continue };
+            let (ts, private, readers): (String, bool, Option<String>) = (r.get(2)?, r.get(3)?, r.get(4)?);
+            for (_, questions) in waits.iter_mut().filter(|(by, _)| !private || readers.as_ref().is_some_and(|all| all.contains(by.as_str()))) {
+                questions.retain(|(at, i)| *at >= ts.as_str() || { out.insert(*i); false });
+            }
+        }
         Ok(out)
     }
 }
@@ -101,7 +118,10 @@ impl Node {
         let (mut rows, _) = self.store.query(&query, who, MAX_TEXT)?;
         let mut places = std::collections::HashMap::new();
         match side {
-            Side::Mine => rows.retain(|r| r.sender_sub == who.sub),
+            Side::Mine => {
+                let kept = self.store.kept_back(rows.iter().map(|r| &r.env_id))?;
+                rows.retain(|r| r.sender_sub == who.sub && !kept.contains_key(&r.env_id));
+            }
             // Not from the node itself, not from whom the agent muted, and not in a current it was added to and hasn't accepted
             // or that it set to never (both: `wakes_by`).
             Side::ToMe => {
@@ -262,6 +282,25 @@ mod tests {
             (count.of(page).0.statements, count.of(shown).0.statements, count.of(asked).0.statements)
         };
         assert_eq!(work(10), work(50));
+    }
+
+    /// Many questions in a long thread: the thread is looked through once, not once for each.
+    #[test]
+    fn many_questions_look_through_their_thread_once() {
+        let work = |later: i64| {
+            let (node, alice, ..) = crate::node::tests::setup();
+            let key = currents_core::keys::fmt_key(&alice.public());
+            let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
+            node.store.conn().execute_batch("BEGIN").unwrap();
+            for i in 0..100 { letter(&node, &format!("q{i}"), 5000 - i, "mail", ("moss", "a.alice"), "When does it go?", None, &[&key]); }
+            for i in 0..later { letter(&node, &format!("n{i}"), 4000 - i, "mail", ("fern", "a.alice"), "It is raining", None, &[&key]); }
+            node.store.conn().execute_batch("COMMIT").unwrap();
+            let (work, n) = node.store.counts.of(|| node.questions(&me, Side::ToMe, None).unwrap().len());
+            assert_eq!(n, 100);
+            work.steps
+        };
+        let (few, many) = (work(100), work(400));
+        assert!(many < few + 300 * 400, "{few} steps with 100 later letters, {many} with 400");
     }
 
     /// `read` and `whoami` ask this each time. Every store's first row is a notice of its own node, with no date.

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use currents_core::keys::fmt_key;
-use currents_node::{api, config, invite, net, node, port, private_fs, restart, store};
+use currents_node::{api, config, invite, live, net, node, port, private_fs, restart, store};
 
 const IDENTITIES_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -225,6 +225,7 @@ async fn run(path: &Path) -> Result<()> {
     node.sweep_guard_files();
     let net = net::Keeper::start(&cfg, node.clone(), out_rx).await?;
     tokio::spawn(node.clone().run_receipts());
+    tokio::spawn(node.clone().run_held());
     // Key event logs change with time too (a recovery takes effect at its `eff`): re-resolve and do what a witness or
     // home node owes every minute.
     let kel_node = node.clone();
@@ -238,8 +239,22 @@ async fn run(path: &Path) -> Result<()> {
                 let due = n.kel_view().states.values().any(|s| s.pending_recovery.is_some_and(|t| t as i64 <= currents_core::now_millis()));
                 if due { n.refresh(); }
                 n.kel_duties();
+                n.look_at_old_grants();
                 if let Err(e) = n.retake_waiting() { tracing::error!("taking key grants again: {e:#}"); }
             }).await;
+        }
+    });
+    // Members of private currents whose key came late get what was written here meanwhile.
+    let late = node.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let n = late.clone();
+            let _ = tokio::task::spawn_blocking(move || store::in_lane(store::Lane::Background, || {
+                if let Err(e) = n.late_keys() { tracing::error!("late members of currents: {e:#}"); }
+            })).await;
         }
     });
     // identities_dir is re-read when a file in it is added, removed or rewritten: new held identities are certified
@@ -275,7 +290,9 @@ async fn run(path: &Path) -> Result<()> {
     let listener = port::open(reserved, listen)?;
     note_pid(path);
     tracing::info!("HTTP API on http://{} ({stored} envelopes stored)", cfg.api_listen);
-    api::serve(listener, api::guarded(api::router(state), hosts), cap, asked_to_stop()).await;
+    // The hosts' connections end with the API, so what the node still has to tell them comes first.
+    let stop = async { asked_to_stop().await; live::stopping(&node).await };
+    api::serve(listener, api::guarded(api::router(state), hosts), cap, stop).await;
     // The other nodes hear it at once, so that live connections wait for this one instead of for its silence. Whatever
     // is still at work cannot hold this up: the store is whole at any moment.
     let _ = tokio::time::timeout(STOP_WAIT, net.shutdown()).await;

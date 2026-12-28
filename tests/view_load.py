@@ -7,6 +7,7 @@ kept in memory, with one two at once are, and small calls go on meanwhile. One n
 import base64
 import hashlib
 import hmac
+import json
 import os
 import socket
 import subprocess
@@ -40,7 +41,10 @@ class Sender:
     def send(self, n, data=None):
         n = min(n, self.left)
         self.left -= n
-        self.s.sendall(data if data is not None else bytes(n))
+        try:
+            self.s.sendall(data if data is not None else bytes(n))
+        except OSError:
+            pass  # it has been ended; answer() says how
 
     def answer(self):
         got = b""
@@ -54,6 +58,41 @@ class Sender:
             got = got or repr(e).encode()
         self.s.close()
         return got.decode("utf-8", "replace")
+
+
+def sealed_request(raw, path):
+    """A sealed GET of PATH under the view key RAW, as the page makes it."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    mac = lambda label: hmac.new(raw, b"islandmail ui " + label, hashlib.sha256).digest()  # noqa: E731
+    vid, nonce = mac(b"id")[:16], os.urandom(12)
+    inner = json.dumps({"t": int(time.time() * 1000), "r": base64.urlsafe_b64encode(os.urandom(16)).decode(), "p": path, "b": None}).encode()
+    return vid + nonce + AESGCM(mac(b"request")).encrypt(nonce, (len(inner).to_bytes(4, "big") + inner).ljust(1024, b"\0"), vid)
+
+
+class Reader:
+    """A sealed request whose answer is taken only when all() is called."""
+
+    def __init__(self, port, sealed):
+        self.s = socket.socket()
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        self.s.settimeout(120)
+        self.s.connect(("127.0.0.1", port))
+        self.s.sendall(b"POST /ui/api/x HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n"
+                       b"Connection: close\r\n\r\n" % (port, len(sealed)) + sealed)
+
+    def all(self, rate=None):
+        """(status, length of the body), read at RATE bytes a second."""
+        got, n = b"", 0
+        while True:
+            part = self.s.recv(65536 if rate is None else rate // 10)
+            if not part:
+                break
+            n += len(part)
+            got = got if b"\r\n\r\n" in got else got + part
+            if rate:
+                time.sleep(len(part) / rate)
+        head = got.split(b"\r\n\r\n")[0]
+        return int(head.split(b" ")[1]), n - len(head) - 4
 
 
 def main():
@@ -92,10 +131,9 @@ def main():
         check("small calls go on beside ten large requests without a key", took < 10, "%.2f s" % took)
         # Each may have up to 2 MB before it is refused, and connections have buffers of their own. All ten would be 290 MB.
         check("and these are not kept in memory", before is None or now - before < 80, "%s MB, then %s MB" % (before, now))
-        for s in ten:
-            s.send(s.left)
+        # They are read a few seconds longer, for the answer to arrive, and then ended.
         said = [s.answer() for s in ten]
-        check("each is refused as an old link is", all(x.startswith("HTTP/1.1 401") for x in said), said[0][:300])
+        check("each is refused as an old link is, without waiting for the rest", all(x.startswith("HTTP/1.1 401") for x in said), [x[:60] for x in said])
 
         # With the key's id: two are kept, a third is told to wait, and small calls go on.
         two = begin(2, lambda: vid)
@@ -111,7 +149,7 @@ def main():
         # A real file while the other still holds its place, then when it has stopped sending.
         data = os.urandom(12 << 20)
 
-        def upload():
+        def upload(data=data):
             return ui_call(port, key, "POST", "/ui/api/files", {"name": "sheet.bin", "type": "application/octet-stream", "data":
                                                                 base64.urlsafe_b64encode(data).decode().rstrip("=")})
         st, inner, j, _, _ = upload()
@@ -125,6 +163,23 @@ def main():
                 return [x[:2] for x in pool.map(lambda _: upload(), range(2))]
         got = wait_for(lambda: both() == [(200, 201)] * 2, timeout=60, every=1)[0]
         check("then there is room for two again", got)
+        # A file asked for thirty times at once, by readers that take nothing yet, then by a phone on a slow line.
+        file, before = j["file"]["id"], memory(pid)
+        readers = [Reader(port, sealed_request(raw, "/ui/api/files/" + file)) for _ in range(30)]
+        open_now.extend(readers)
+        most = 0
+        for _ in range(50):
+            most = max(most, memory(pid) or 0)
+            time.sleep(0.1)
+        check("a file asked for thirty times at once does not fill the memory", before is None or most - before < 450, "%s MB, then up to %.0f MB" % (before, most))
+        check("small calls go on beside them", small() < 10)
+        with ThreadPoolExecutor(30) as pool:
+            got = list(pool.map(Reader.all, readers))
+        check("and each gets it, when it reads", got == [(200, (16 << 20) + 28)] * 30, got)
+        note = upload(os.urandom(200_000))[2]["file"]["id"]
+        slow = Reader(port, sealed_request(raw, "/ui/api/files/" + note))
+        open_now.append(slow)
+        check("a phone at 20 kB/s gets a picture", slow.all(20_000) == (200, (1 << 18) + 28))
         try:
             st = ui_call(port, key, "GET", "/ui/api/me", raw=vid + bytes(33 << 20))[0]
         except OSError:

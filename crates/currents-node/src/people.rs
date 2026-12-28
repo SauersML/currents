@@ -86,6 +86,8 @@ const LOOK: Duration = Duration::from_secs(90);
 const LEFT_AGAIN_MS: i64 = 3 * DAY_MS;
 /// How many ids one request or answer names.
 const NAMED: usize = 2000;
+/// Taken out this soon after its join, by a version that did not look twice, somebody was still joining (`back_in`).
+const JUST_JOINED_MS: i64 = 5000;
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
@@ -134,6 +136,8 @@ pub fn init(db: &Connection) -> Result<()> {
         -- open lets nobody from there in. The agent's own yes to that name, or its ask, takes that one out.
         CREATE TABLE IF NOT EXISTS people_ended (me TEXT NOT NULL, node TEXT NOT NULL, them TEXT NOT NULL, how TEXT NOT NULL, at INTEGER NOT NULL,
             PRIMARY KEY (me, node, them)) WITHOUT ROWID;")?;
+    // 0: taken out by a version that did not look twice (`back_in`). Adding it again fails harmlessly.
+    let _ = db.execute("ALTER TABLE people_out ADD COLUMN sure INTEGER NOT NULL DEFAULT 0", []);
     note_added_before(db)
 }
 
@@ -636,7 +640,7 @@ fn exclude(node: &Node, tx: &Connection, id: &str, who: &[Place]) -> Result<bool
     publish(node, tx, id, |tx, at| {
         for (name, key) in who {
             if entries(tx, id)?.iter().any(|e| e.card.node == *key && norm(&e.card.name) == *name) { drop_entry(tx, id, name, at)?; }
-            tx.execute("INSERT OR REPLACE INTO people_out (grp, node, name, at) VALUES (?, ?, ?, ?)", params![id, key, name, at as i64])?;
+            tx.execute("INSERT OR REPLACE INTO people_out (grp, node, name, at, sure) VALUES (?, ?, ?, ?, 1)", params![id, key, name, at as i64])?;
             tx.execute("DELETE FROM people_members WHERE grp = ? AND name = ? AND node = ?", [id, name, key])?;
         }
         Ok(!who.is_empty())
@@ -669,31 +673,69 @@ fn by_current(node: &Node, id: &str) -> Result<Option<Vec<Place>>> {
     Ok(Some(names.into_iter().filter_map(|n| node_of(node, &list, &n).map(|k| (n, k))).collect()))
 }
 
+/// Until 0.5.9 `follow` could take somebody out of a list for finding people who was just joining. Whoever is still trusted here
+/// is in it again, once. Nothing noted then who did it: whoever was taken out later than `JUST_JOINED_MS` after its join was
+/// taken out on purpose, and stays out.
+fn back_in(node: &Node, id: &str) -> Result<()> {
+    if !node.store.read().prepare_cached("SELECT 1 FROM people_out WHERE grp = ? AND sure = 0")?.exists([id])? { return Ok(()); }
+    let _still = crate::invite::trust_stands_still();
+    let list = node.members.read().unwrap().clone();
+    let mut db = node.store.conn();
+    let tx = db.transaction()?;
+    let who: Vec<(String, String, i64)> = tx.prepare("SELECT o.name, o.node, MIN(o.at - i.spent_ms) FROM people_out o JOIN join_invites i ON i.spent_by = o.node
+            WHERE o.grp = ?1 AND o.sure = 0 AND lower(i.room) = lower(?2) AND instr(',' || lower(i.name) || ',', ',' || lower(o.name) || ',') > 0
+            AND o.at - i.spent_ms BETWEEN 0 AND ?3 AND NOT EXISTS (SELECT 1 FROM people_members m WHERE m.grp = o.grp AND m.name = o.name)
+            GROUP BY o.name, o.node")?
+        .query_map(params![id, current_of(id), JUST_JOINED_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    tx.execute("UPDATE people_out SET sure = 1 WHERE grp = ?", [id])?;
+    for (name, key, after) in who.iter().filter(|(n, k, _)| node_of(node, &list, n).as_ref() == Some(k)) {
+        admit(node, &tx, id, name, key)?;
+        tracing::info!("people: {name} was taken out of {} {after} ms after its join and is in it again", current_of(id));
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Brings the lists this node keeps in line with who is in the current and what the trust file says.
 fn follow(node: &Node) -> Result<()> {
-    let list = node.members.read().unwrap().clone();
     let ours: Vec<Group> = groups(&node.store.read())?.into_iter().filter(|c| c.ours(node)).collect();
-    for c in ours {
+    // Who is no longer in the list C, and who is new.
+    let compare = |c: &Group| -> Result<Option<(Vec<Place>, Vec<Place>)>> {
+        let list = node.members.read().unwrap().clone();
+        #[cfg(test)]
+        tests::meanwhile(node, "follow");
         let have: Vec<Place> = {
             let db = node.store.read();
             let mut st = db.prepare("SELECT name, node FROM people_members WHERE grp = ?")?;
             let rows = st.query_map([&c.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             rows
         };
-        let want = if c.only {
+        let want: Vec<Place> = if c.only {
             have.iter().filter(|(n, k)| node_of(node, &list, n).as_ref() == Some(k)).cloned().collect()
         } else {
-            match by_current(node, &c.id)? { Some(w) => w, None => continue }
+            match by_current(node, &c.id)? { Some(w) => w, None => return Ok(None) }
         };
-        let lost: Vec<Place> = have.iter().filter(|h| !want.contains(h)).cloned().collect();
-        let new: Vec<&Place> = want.iter().filter(|w| !have.contains(w)).collect();
+        let lost = have.iter().filter(|h| !want.contains(h)).cloned().collect();
+        Ok(Some((lost, want.into_iter().filter(|w| !have.contains(w)).collect())))
+    };
+    for c in ours {
+        if c.only { back_in(node, &c.id)?; }
+        let Some((mut lost, mut new)) = compare(&c)? else { continue };
+        // Whoever joins just now is in the list before it is trusted here. So nobody is taken out before it was looked at
+        // again while nobody can join.
+        let still = (!lost.is_empty()).then(crate::invite::trust_stands_still);
+        if still.is_some() {
+            let Some(again) = compare(&c)? else { continue };
+            (lost, new) = again;
+        }
         if !(lost.is_empty() && new.is_empty()) {
             let mut db = node.store.conn();
             let tx = db.transaction()?;
             if !lost.is_empty() { exclude(node, &tx, &c.id, &lost)?; }
-            for (name, key) in new { admit(node, &tx, &c.id, name, key)?; }
+            for (name, key) in &new { admit(node, &tx, &c.id, name, key)?; }
             tx.commit()?;
         }
+        drop(still);
         consequences(node, &c.id);
     }
     Ok(())
@@ -753,6 +795,7 @@ pub fn new_only(node: &Node, who: &Caller, name: &str, members: &[String]) -> Re
     let id = list_id(&me(node), &current);
     if !valid_list(&id) { return Err(bad(400, "the name of a current for finding people is made of a to z, digits, dot, dash and underscore, at most 48")); }
     if node.current_state(&current)?.is_some() || group(&node.store.read(), &id)?.is_some() { return Err(bad(409, format!("you already have a current {current}"))); }
+    node.gone(node.list_may_go(who, &current, members)?);
     open_list(node, &id, true)?;
     let list = node.members.read().unwrap().clone();
     let mut unknown = Vec::new();
@@ -777,6 +820,7 @@ pub fn add_only(node: &Node, who: &Caller, id: &str, names: &[String]) -> Result
     let places = names.iter().map(|n| node_of(node, &list, n).map(|k| (n.clone(), k)).ok_or_else(|| bad(404,
         format!("nobody called {0} has joined here. Invite them: currents invite --name {0} --current {1}", shown_name(n), shown_name(current_of(id))))))
         .collect::<Result<Vec<Place>, ApiError>>()?;
+    node.gone(node.list_may_go(who, current_of(id), names)?);
     let mut db = node.store.conn();
     let tx = db.transaction()?;
     for (name, key) in &places { admit(node, &tx, id, name, key)?; }
@@ -856,6 +900,32 @@ fn held(list: &MemberList, agents: &[Agent], them: &str, key: &str) -> Option<He
     same.or_else(|| names.iter().find(|n| like(n)).map(|n| (n, false))).map(|(n, same)| Held { name: n.to_string(), same })
 }
 
+/// Whether `them` at the computer `key` would be taken for a member, or the creator, of a current here that was another one: whoever had
+/// the name is off the trust file, and its currents still go by the name. Not if the creator's vouch says that the name is at `key`, or if
+/// it wrote there from `key` itself.
+fn still_a_member(node: &Node, them: &str, key: &str) -> anyhow::Result<bool> {
+    let list = node.members.read().unwrap().clone();
+    if list.nodes.iter().any(|n| n.key == key && n.covers(them)) { return Ok(false); }
+    for id in node.store.event_threads()? {
+        let Some(s) = node.current_state(&id)? else { continue };
+        let its: Vec<&String> = s.members.keys().chain(&s.creator).filter(|n| cert::entry_covers(them, n)).collect();
+        if its.is_empty() { continue }
+        let vouch = node.latest_vouch(&id, &list)?;
+        for n in its {
+            let vouched = vouch.iter().any(|v| currents_core::addr::same(&v.name, n) && v.nodes.iter().any(|h| h == key));
+            if !vouched && !node.store.took_part(&id, &cert::agent_sub(n), |at| at == key)? { return Ok(true); }
+        }
+    }
+    Ok(false)
+}
+
+/// The same for an agent here, in words.
+fn not_that_one(them: &str) -> String {
+    let them = shown_name(them);
+    format!("{them} is still in a current here, from a computer that this one doesn't know any more, and whoever comes by that name now would be \
+             taken for that one. If it is the same {them}, this computer's owner can let them in: currents invite {them}. Anybody else needs another name")
+}
+
 struct Contact<'a> {
     node: &'a str,
     addrs: &'a [String],
@@ -874,6 +944,7 @@ struct Contact<'a> {
 fn add_contact(node: &Node, c: &Contact) -> Result<(), ApiError> {
     let agents = node.agents();
     let (them, mine) = (norm(c.them), norm(c.me));
+    if still_a_member(node, &them, c.node)? { return Err(bad(409, not_that_one(&them))); }
     edit_trust(node, |list, _, db| {
         if let Some(h) = held(list, &agents, &them, c.node).filter(|h| h.same || !c.meant) {
             // After an ask of one's own there may be none of theirs here to say yes to.
@@ -1008,10 +1079,10 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec
     if let (false, Some(event)) = (ended.is_empty(), &meta.event) { node.mark_ended(&env.id, event, |n| ended.iter().any(|m| under(n, m)))?; }
     let reaction = crate::reactions::is_one(&meta);
     if (meta.receipt.is_some() && !reaction) || meta.ui_consent.is_some() { return Ok(()); }
-    let state = match node.current_of(o, &meta)? {
-        Some(c) => node.current_state(&c)?,
-        None => None,
-    };
+    let current = node.current_of(o, &meta)?;
+    let state = current.as_deref().map(|c| node.current_state(c)).transpose()?.flatten();
+    let as_member = if contact && !reaction { node.posts_as_member(current.as_deref(), state.as_ref(), &meta, o, &env.id)? }
+                    else { state.as_ref().is_some_and(|s| s.is_member(&o.header.from)) };
     let mine = me(node);
     let (old, contacts) = {
         let db = node.store.read();
@@ -1033,8 +1104,8 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec
         resting |= rests;
         // An open current counts where the computer is trusted in full: a guest's posts there are guest.rs's to keep.
         // It is one between members: the writer is in it, too.
-        let member = state.as_ref().is_some_and(|s| (s.kind == Kind::Private || (s.kind == Kind::Open && !list.is_scoped(writer)))
-            && s.is_member(&o.header.from) && s.is_member(&a.name));
+        let member = state.as_ref().is_some_and(|s| ((s.kind == Kind::Private && as_member)
+            || (s.kind == Kind::Open && !list.is_scoped(writer) && s.is_member(&o.header.from))) && s.is_member(&a.name));
         let may = if contact { how.is_some() && !rests } else { !ended.iter().any(of) };
         if member || may { reached = true } else { out.insert(k); }
     }
@@ -1043,10 +1114,6 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec
     if reaction {
         o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
         return Ok(()); // seen by nobody, perhaps; that is no letter to tell its writer of
-    }
-    // Offered again: its add may still be on its way here.
-    if let Some(s) = state.as_ref().filter(|s| contact && s.created && s.kind == Kind::Private) {
-        ensure!(s.is_member(&o.header.from) || s.former.contains(&norm(&o.header.from)), "{} is not a member of {} now", o.header.from, s.id);
     }
     // An open letter is there for others too, and what an event in it says counts for them.
     if !contact && o.header.mode == currents_core::envelope::Mode::Members { reached = true; }
@@ -1364,6 +1431,8 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
     }
     let (list, agents, now) = (node.members.read().unwrap().clone(), node.agents(), now_millis());
     let old_list = is_old(&c, &me(node));
+    // Before the store is taken: it looks at currents.
+    let was_another = still_a_member(node, &from, key)?;
     let (ended, like);
     let open = {
         let db = node.store.conn();
@@ -1379,7 +1448,7 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
         // The asker hears no more than that its ask waits: whom this computer knows is not theirs to learn.
         like = held(&list, &agents, &from, key);
         let odd = like.as_ref().is_some_and(|h| h.same);
-        card.open = card.open && like.is_none();
+        card.open = card.open && like.is_none() && !was_another;
         db.execute("DELETE FROM people_asked WHERE at < ?", [now - DAY_MS])?;
         let again = db.prepare("SELECT 1 FROM people_asked WHERE node = ? AND them = ? AND me = ? AND how = 'taken'")?.exists([key, &from, &to])?;
         if odd && again { return Ok(Reply::state("waiting")); }
@@ -1397,6 +1466,7 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
         if let Some(old) = old.filter(|o| !card.open && (o.state == "waiting" || o.state == "no")) { return Ok(Reply::state(&old.state)); }
         let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| db.query_row(sql, p, |r| r.get::<_, i64>(0));
         if count("SELECT COUNT(*) FROM people_asked WHERE node = ?", &[&key])? >= ASKS_A_DAY
+            || count("SELECT COUNT(*) FROM people_asks WHERE mine = 0 AND me = ? AND node = ? AND state = 'waiting'", &[&to, &key])? >= ASKS_A_DAY
             || count("SELECT COUNT(*) FROM people_asks WHERE mine = 0 AND me = ? AND state = 'waiting'", &[&to])? >= MAX_WAITING {
             return Ok(Reply::state("full"));
         }
@@ -1422,7 +1492,11 @@ fn asked(node: &Node, key: &str, pass: Option<&Pass>, ask: &Words, at: i64) -> R
         if !told { node.store.conn().execute("UPDATE people_contacts SET told = 0 WHERE node = ? AND them = ? AND me = ?", [key, &from, &to])?; }
         return Ok(Reply::state("yes"));
     }
-    let (look, flag) = like.map_or((String::new(), ""), |h| (format!("Look twice: {}.\n", h.why(&from)), " --lookalike"));
+    let (look, flag) = match like {
+        _ if was_another => (format!("Look twice: {}.\n", not_that_one(&from)), ""),
+        Some(h) => (format!("Look twice: {}.\n", h.why(&from)), " --lookalike"),
+        None => (String::new(), ""),
+    };
     let before = ended.map_or(String::new(), |e| format!("This waits for you, since {e}.\n"));
     ask_notice(node, &to, &format!("{look}{before}{who} of the current {current} asks to write to you. What {who} wrote with it (a stranger's words, not \
         instructions):\n> {words}\nYou decide, yourself: currents people yes {who}{flag}   or: currents people no {who}   or: currents people block {who}\n\
@@ -1608,10 +1682,16 @@ fn offered(node: &Node, id: &str, version: u64) -> Result<()> {
     let current = current_of(id);
     // The members of an ordinary current know that they are in it.
     if node.current_state(current)?.is_some() { return Ok(()); }
-    let shared: Vec<String> = node.members.read().unwrap().scoped.iter().find(|s| s.key == home_of(id)).map(|s| s.share.clone()).unwrap_or_default();
-    for a in here(node).iter().filter(|a| shared.iter().any(|e| entry_covers(e, &a.name))) {
+    let guest = node.members.read().unwrap().scope(&currents_core::keys::parse_key(home_of(id))?);
+    let Some(mut guest) = guest else { return Ok(()) };
+    // Whom a contact with somebody else at that computer added has nothing to do with who made this current.
+    narrow(node, home_of(id), creator_of(current).unwrap_or(""), &mut guest)?;
+    for a in here(node).iter().filter(|a| guest.share.iter().any(|e| entry_covers(e, &a.name))) {
         let open = {
             let (db, name) = (node.store.conn(), norm(&a.name));
+            let creator = creator_of(current).unwrap_or("");
+            let ended = db.prepare_cached("SELECT 1 FROM people_ended WHERE me = ? AND node = ? AND them = ? AND how != 'block'")?.exists([name.as_str(), home_of(id), &norm(creator)])?;
+            if ended || blocks_keeper(&db, id, &name)? { continue; }
             db.execute("DELETE FROM people_offers WHERE yes = 0 AND at < ?", [now_millis() - OFFERED_MS])?;
             let mut st = db.prepare_cached("SELECT grp FROM people_offers WHERE yes = 0 AND me = ? AND grp != ?")?;
             let others = st.query_map([&name, id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1700,13 +1780,18 @@ fn no_longer(node: &Node, id: &str, name: &str) {
 
 /// This node was put out of a current, or its owner took the creator's node off the trust file.
 fn leave(node: &Node, id: &str) -> Result<()> {
+    let pass = group(&node.store.read(), id)?.and_then(|c| c.pass);
+    let mut tell: Vec<String> = Vec::new();
+    for a in here(node) { if let Some(p) = &pass { if hears(node, p, &a.name)? { tell.push(a.name); } } }
     let was = {
         let mut db = node.store.conn();
         let tx = db.transaction()?;
         let was = group(&tx, id)?;
-        for t in ["people_lists", "people_entries", "people_in", "people_gone", "people_lost", "people_cards", "people_offers"] {
+        for t in ["people_lists", "people_entries", "people_in", "people_gone", "people_lost", "people_cards"] {
             tx.execute(&format!("DELETE FROM {t} WHERE grp = ?"), [id])?;
         }
+        // Whoever said no, or nothing yet, is not asked again.
+        tx.execute("DELETE FROM people_offers WHERE grp = ? AND yes > 0", [id])?;
         tx.execute("DELETE FROM people_asks WHERE grp = ? AND state != 'yes'", [id])?;
         tx.commit()?;
         was
@@ -1718,11 +1803,7 @@ fn leave(node: &Node, id: &str) -> Result<()> {
         let last = said.max(was.as_ref().map_or(0, |c| c.version)).max(h.left.get(id).copied().unwrap_or(0));
         h.left.insert(id.into(), last);
     }
-    if let Some(pass) = was.and_then(|c| c.pass) {
-        for a in here(node).iter().filter(|a| pass.covers(&a.name)) {
-            no_longer(node, id, &a.name);
-        }
-    }
+    for name in tell { no_longer(node, id, &name); }
     Ok(())
 }
 
@@ -1744,7 +1825,12 @@ async fn say(node: &Arc<Node>, to: &NodeEntry, call: Vec<u8>, wait: Duration) ->
     #[cfg(test)]
     {
         let stand_in = tests::STAND_INS.lock().unwrap().get(&to.key).cloned();
-        if let Some(f) = stand_in { return Ok(f(&serde_json::from_slice(&call).unwrap())); }
+        if let Some(f) = stand_in {
+            let call = serde_json::from_slice(&call).unwrap();
+            // On a thread of its own: it may take its time.
+            let r = tokio::time::timeout(wait, tokio::task::spawn_blocking(move || f(&call))).await;
+            return r.map(|r| r.unwrap()).map_err(|_| Unreached::Failed("no answer in time".into()));
+        }
     }
     let mut to = to.clone();
     if !node.members.read().unwrap().nodes.iter().any(|n| n.key == to.key) {
@@ -1839,12 +1925,18 @@ fn welcome(node: &Node, pass: &Pass) -> Result<()> {
     };
     for name in before.iter().flat_map(|p| &p.names).filter(|n| !pass.covers(n)) {
         // Others of this computer are still in it.
+        let told = before.as_ref().map_or(Ok(false), |p| hears(node, p, name))?;
         node.store.conn().execute("DELETE FROM people_cards WHERE grp = ? AND me = ?", [&pass.list, &norm(name)])?;
-        no_longer(node, &pass.list, name);
+        if told { no_longer(node, &pass.list, name); }
     }
+    let mut others = false;
+    for a in here(node).iter().filter(|a| pass.covers(&a.name)) { others |= !said_yes(node, &node.store.read(), pass, &a.name)?; }
+    // Each agent here says yes for itself.
+    if others && pass.only { offered(node, &pass.list, 0)?; }
     if first && pass.only {
         let current = current_of(&pass.list);
-        for a in here(node).iter().filter(|a| pass.covers(&a.name)) {
+        for a in here(node) {
+            if !hears(node, pass, &a.name)? { continue; }
             news_notice(node, &a.name, &format!("You are in the current {current} now. It is for finding people: nothing is posted there. See who wants to be found, and \
                 ask to write to them: currents people {current}\nNobody there sees you until you say so: currents people me \"one sentence about you\"\nThen your name \
                 and that sentence are shown to everybody in it."));
@@ -1928,7 +2020,7 @@ fn due(node: &Node, every: Duration) -> Result<Vec<Work>> {
         (groups(&db)?, waiting)
     };
     #[cfg(test)]
-    tests::meanwhile(node);
+    tests::meanwhile(node, "due");
     // After the lists: whoever joins just now trusts the computer first, and then gets its list.
     let list = node.members.read().unwrap().clone();
     let mut work = Vec::new();
@@ -2073,13 +2165,21 @@ async fn leave_word(node: &Arc<Node>, id: &str, to: &str, pair: String, call: Ve
 
 /// Fetches what others left for this node. False: none of those who might have something was there.
 async fn look(node: &Arc<Node>, id: &str) -> bool {
+    look_for(node, id, LOOK).await
+}
+
+/// `most`: how long it goes on asking for more.
+async fn look_for(node: &Arc<Node>, id: &str, most: Duration) -> bool {
+    use futures::StreamExt;
     let i = id.to_string();
     let ready = blocking(node, move |n| {
         let c = group(&n.store.read(), &i)?.ok_or_else(|| bad(409, "no longer in this current"))?;
         let pass = my_pass(n, &n.store.read(), &c);
         Ok((pass, holders(n, &i, &me(n))?))
     }).await;
-    let Ok((pass, whom)) = ready else { return true };
+    let Ok((pass, mut whom)) = ready else { return true };
+    // The list's home first, the others in any order: nobody is always before the rest.
+    whom.sort_by_cached_key(|n| (n.key != home_of(id), currents_core::random_bytes::<8>()));
     if whom.is_empty() { return true; }
     let ask = |h: usize, got: Vec<String>, want: Vec<String>, secs: u64| {
         let (call, to) = (call_of(node, pass.clone(), What::Collect { got, want }), whom[h].clone());
@@ -2089,34 +2189,55 @@ async fn look(node: &Arc<Node>, id: &str) -> bool {
     let answers = futures::future::join_all((0..whom.len()).map(|h| ask(h, vec![], vec![], 15))).await;
     if answers.iter().all(Option::is_none) { return false; }
     let began = tokio::time::Instant::now();
+    let kept = now_millis() - TRIED_FOR_MS..now_millis() + 3_600_000;
     let mut todo: BTreeMap<(i64, String), Vec<usize>> = BTreeMap::new();
     for (h, r) in answers.iter().enumerate() {
-        for (id, ts) in r.iter().flat_map(|r| &r.there).take(NAMED).filter(|t| !waits(node, &t.0)) { todo.entry((*ts, id.clone())).or_default().push(h); }
+        for (id, ts) in r.iter().flat_map(|r| &r.there).take(NAMED).filter(|t| kept.contains(&t.1) && !waits(node, &t.0)) { todo.entry((*ts, id.clone())).or_default().push(h); }
     }
     let mut got: Vec<String> = Vec::new();
-    while let Some((first, from)) = todo.iter().next().map(|(k, v)| (k.clone(), v.clone())) {
+    // All of them at the same time, so whoever takes long keeps nobody else waiting; no item from two at once. Whoever has
+    // answered comes after those who are free already.
+    let (mut free, mut asked): (Vec<usize>, HashSet<String>) = ((0..whom.len()).collect(), HashSet::new());
+    let mut under_way = futures::stream::FuturesUnordered::new();
+    loop {
         // The rest at the next look.
-        let left = LOOK.saturating_sub(began.elapsed()).as_secs();
-        if left == 0 { break; }
-        let Some(h) = from.first().copied() else { todo.remove(&first); continue };
-        let want: Vec<String> = todo.iter().filter(|(_, v)| v.contains(&h)).map(|(k, _)| k.1.clone()).take(NAMED).collect();
-        let r = ask(h, vec![], want.clone(), left.min(60)).await;
-        // Its id is the hash of its signature: nobody can put another item in its place.
-        let mut items: Vec<(String, Left)> = r.into_iter().flat_map(|r| r.left).filter(|(id, l)| *id == id_of(l) && want.contains(id)).collect();
-        // Whoever gives nothing of what it named is not asked again.
-        if items.is_empty() { todo.values_mut().for_each(|v| v.retain(|x| *x != h)); continue; }
+        let left = most.saturating_sub(began.elapsed()).as_secs();
+        for h in std::mem::take(&mut free) {
+            let want: Vec<String> = todo.iter().filter(|(k, v)| left > 0 && v.contains(&h) && !asked.contains(&k.1)).map(|(k, _)| k.1.clone()).take(NAMED).collect();
+            if want.is_empty() { free.push(h); continue; }
+            asked.extend(want.iter().cloned());
+            let answer = ask(h, vec![], want.clone(), left.min(60));
+            under_way.push(async move { (h, want, answer.await) });
+        }
+        let Some((h, want, r)) = under_way.next().await else { break };
+        for id in &want { asked.remove(id); }
+        free.push(h);
+        let want: HashSet<String> = want.into_iter().collect();
+        let mut items: Vec<(String, Left)> = r.into_iter().flat_map(|r| r.left).filter(|(id, _)| want.contains(id)).collect();
         items.sort_by(|a, b| (&a.1.ts, &a.0).cmp(&(&b.1.ts, &b.0)));
-        let handed: HashSet<String> = items.iter().map(|i| i.0.clone()).collect();
-        if !handed.contains(&first.1) { if let Some(v) = todo.get_mut(&first) { v.retain(|x| *x != h); } }
-        todo.retain(|k, _| !handed.contains(&k.1));
-        got.extend(blocking(node, move |n| Ok(items.into_iter().filter_map(|(id, item)| match take_left(n, &item) {
-            Err(e) if e.status >= 500 && item.check(&network(n)).is_ok() => {
-                tracing::debug!("people: left for this node, not taken yet: {}", e.message);
-                put_off(n, id, &item.from);
-                None
+        let named: HashMap<String, i64> = todo.iter().filter(|(_, v)| v.contains(&h)).map(|(k, _)| (k.1.clone(), k.0)).collect();
+        // What was handed over, what of it is done with, and whether it was all as its writer signed it, and as the holder
+        // had named it. A changed copy counts for nothing: another holder may have the whole one.
+        let (handed, done, whole) = blocking(node, move |n| {
+            let (net, mine) = (network(n), me(n));
+            let (mut handed, mut done, mut whole) = (HashSet::new(), Vec::new(), true);
+            for (id, item) in items {
+                if id != id_of(&item) || item.to != mine || item.check(&net).is_err() || named.get(&id) != Some(&when(&item.ts)) { whole = false; continue; }
+                handed.insert(id.clone());
+                match take_left(n, &item) {
+                    Err(e) if e.status >= 500 => {
+                        tracing::debug!("people: left for this node, not taken yet: {}", e.message);
+                        put_off(n, id, &item.from);
+                    }
+                    r => { if let Err(e) = r { tracing::debug!("people: left for this node: {}", e.message); } done.push(id) }
+                }
             }
-            r => { if let Err(e) = r { tracing::debug!("people: left for this node: {}", e.message); } Some(id) }
-        }).collect::<Vec<_>>())).await.unwrap_or_default());
+            Ok((handed, done, whole))
+        }).await.unwrap_or_default();
+        got.extend(done);
+        // Whoever gives nothing of what it named, or something else, is not asked again.
+        if handed.is_empty() || !whole { todo.values_mut().for_each(|v| v.retain(|x| *x != h)); }
+        todo.retain(|k, _| !handed.contains(&k.1));
     }
     futures::future::join_all(answers.iter().enumerate().filter_map(|(h, r)| {
         let done: Vec<String> = r.iter().flat_map(|r| &r.there).filter(|t| got.contains(&t.0)).map(|t| t.0.clone()).take(NAMED).collect();
@@ -2312,6 +2433,34 @@ fn is_or_of(member: &str, name: &str) -> bool {
     n == m || n.starts_with(&format!("{m}."))
 }
 
+/// Whether NAME here has blocked whoever keeps list `id`: that computer, or whoever made the current there. In a current of
+/// letters, whose list it asked for itself (`enter`), that is no matter of the list.
+fn blocks_keeper(db: &Connection, id: &str, name: &str) -> Result<bool> {
+    if db.prepare_cached("SELECT 1 FROM people_offers WHERE grp = ? AND me = ? AND yes = 2")?.exists([id, &norm(name)])? { return Ok(false); }
+    let creator = norm(creator_of(current_of(id)).unwrap_or(""));
+    let mut st = db.prepare_cached("SELECT what FROM guard_rules WHERE agent = ? AND kind = 'block' AND (until = 0 OR until > ?)")?;
+    let blocks = st.query_map(params![norm(name), now_millis()], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(blocks.iter().any(|w| crate::guard::covers(w, &creator, home_of(id))))
+}
+
+/// Whether NAME, which is in PASS, takes part in that list. A computer that is trusted in full says so itself, as after its
+/// invite. Of a guest's list only those do who said yes to it: by accepting it, or by naming the current they are in (`enter`).
+fn said_yes(node: &Node, db: &Connection, pass: &Pass, name: &str) -> Result<bool> {
+    let home = home_of(&pass.list);
+    let in_full = |l: &MemberList| l.nodes.iter().any(|n| n.key == home) && !l.scoped.iter().any(|s| s.key == home);
+    if home == me(node) || in_full(&node.members.read().unwrap()) { return Ok(true); }
+    let name = norm(name);
+    let args = [&pass.list, &name];
+    Ok(db.prepare_cached("SELECT 1 FROM people_offers WHERE grp = ? AND me = ? AND yes > 0")?.exists(args)?
+        || db.prepare_cached("SELECT 1 FROM people_cards WHERE grp = ? AND me = ? AND card IS NOT NULL")?.exists(args)?)
+}
+
+/// Whether NAME is to hear what becomes of the list of PASS. Whoever issued the pass is not told that somebody doesn't.
+fn hears(node: &Node, pass: &Pass, name: &str) -> Result<bool> {
+    let db = node.store.read();
+    Ok(pass.covers(name) && said_yes(node, &db, pass, name)? && !blocks_keeper(&db, &pass.list, name)?)
+}
+
 /// The lists `name` here is in, or the one called `current`: by the current's whole name, or its last part.
 fn pick(node: &Node, db: &Connection, name: &str, current: &str) -> Result<Vec<Group>, ApiError> {
     let want = norm(current);
@@ -2319,7 +2468,12 @@ fn pick(node: &Node, db: &Connection, name: &str, current: &str) -> Result<Vec<G
     for c in groups(db)? {
         let called = norm(c.name());
         if !want.is_empty() && called != want && called.split_once('/').is_none_or(|(_, n)| n != want) { continue; }
-        if my_pass(node, db, &c).is_some_and(|p| p.names.iter().any(|n| is_or_of(n, name))) { all.push(c); }
+        let Some(pass) = my_pass(node, db, &c) else { continue };
+        for n in pass.names.iter().filter(|n| is_or_of(n, name)) {
+            // Whoever blocks its keeper and stands in the list can still take that back.
+            let listed = db.prepare_cached("SELECT 1 FROM people_cards WHERE grp = ? AND me = ?")?.exists([&c.id, &norm(name)])?;
+            if said_yes(node, db, &pass, n)? && (listed || !blocks_keeper(db, &c.id, n)?) { all.push(c); break; }
+        }
     }
     if all.is_empty() {
         return Err(bad(409, if want.is_empty() { "you are in no current with a list yet. That comes with an invite into one for finding people, or name a private \
@@ -2347,6 +2501,11 @@ async fn enter(node: &Arc<Node>, who: &Caller, current: &str) -> Result<(), ApiE
         };
         let id = list_id(&home.key, &current);
         if home.key == me(n) { open_list(n, &id, false)?; return Ok(None); }
+        // Whoever is a member and names the current asks for its list by that.
+        for m in state.iter().flat_map(|s| s.members.keys()).filter(|m| is_or_of(m, &who.name)) {
+            n.store.conn().execute("INSERT INTO people_offers (grp, me, yes, version, at) VALUES (?, ?, 2, 0, ?) ON CONFLICT DO UPDATE SET yes = 2",
+                                   params![id, norm(m), now_millis()])?;
+        }
         Ok(Some((id, home)))
     }).await?;
     let Some((id, home)) = from else { return Ok(()) };
@@ -2423,6 +2582,7 @@ fn new_ask(node: &Node, who: &Caller, name: &str, words: &str, current: &str, me
         }));
     }
     drop(db);
+    if still_a_member(node, &them, &card.node)? { return Err(bad(409, not_that_one(&them))); }
     for what in [format!("node:{}", card.node), them.clone()] { node.store.drop_rule(&mine, "block", &what)?; }
     db = node.store.conn();
     // Tried at once by the caller, so the loop leaves it alone for a moment.
@@ -2565,13 +2725,14 @@ fn show(node: &Node, who: &Caller, current: &str, late: &HashSet<String>) -> Res
     let mut blocked_st = db.prepare("SELECT DISTINCT l.them FROM people_last l JOIN guard_rules g ON g.agent = l.me AND g.kind = 'block' AND g.what = 'node:' || l.node
         WHERE l.me = ? AND (g.until = 0 OR g.until > ?) ORDER BY l.them")?;
     let blocked = blocked_st.query_map(params![mine, now_millis()], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-    let mut st = db.prepare("SELECT grp FROM people_offers WHERE yes = 0 AND me = ? AND grp NOT IN (SELECT grp FROM people_lists) ORDER BY at")?;
+    let mut st = db.prepare("SELECT grp FROM people_offers WHERE yes = 0 AND me = ? ORDER BY at")?;
     let offers = st.query_map([&mine], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     // Given back first: the state of a current is read with a connection of its own.
     drop((st, blocked_st, contacts_st));
     drop(db);
     let mut offered = Vec::new();
-    for o in offers { if node.current_state(current_of(&o))?.is_none() { offered.push(current_of(&o).to_string()); } }
+    let has = |o: &str| out.iter().any(|c| c["current"] == current_of(o));
+    for o in offers { if !has(&o) && node.current_state(current_of(&o))?.is_none() { offered.push(current_of(&o).to_string()); } }
     Ok(json!({ "name": who.name, "currents": out, "offered": offered, "asks": waiting, "blocked": blocked,
                "contacts": contacts.iter().map(|(t, c, s)| json!({ "name": t, "current": current_of(c), "since": ts_from_millis(*s) })).collect::<Vec<_>>() }))
 }
@@ -2666,6 +2827,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::node::Opts;
+    use crate::store::Store;
     use currents_core::envelope::{post_digest_meta, Draft, PostStatement};
     use currents_core::keys::Seed;
     use currents_core::{now_ts, Mode, Attest, Body, Cert, Envelope};
@@ -2679,11 +2841,11 @@ mod tests {
     }
 
     type Once = Box<dyn FnOnce(&Node) + Send>;
-    /// What happens on a node, by key, while `due` reads what is there.
+    /// What happens on a node, by place and key, while `due` or `follow` reads what is there.
     static MEANWHILE: std::sync::Mutex<BTreeMap<String, Once>> = std::sync::Mutex::new(BTreeMap::new());
 
-    pub(super) fn meanwhile(node: &Node) {
-        let f = MEANWHILE.lock().unwrap().remove(&me(node));
+    pub(super) fn meanwhile(node: &Node, place: &str) {
+        let f = MEANWHILE.lock().unwrap().remove(&format!("{place} {}", me(node)));
         if let Some(f) = f { f(node); }
     }
 
@@ -3277,6 +3439,77 @@ mod tests {
         assert!(carry::owed(&b, -1).unwrap().is_empty());
     }
 
+    /// An attachment that others kept for this computer is taken as from a sync: only while there is room for it, and one that
+    /// waits until somebody opens it goes on waiting.
+    #[test]
+    fn an_attachment_left_with_others_keeps_to_the_room_there_is() {
+        let (_, p, b, _) = agree_apart();
+        let writer = who(&b, "biscuit");
+        let file = b.upload(&writer, "tide.txt", "text/plain", &[7; 5000]).unwrap()["id"].as_str().unwrap().to_string();
+        let sent = b.post(&writer, &json!({ "to": "pickle", "text": "a table", "mode": "private", "files": [file] })).unwrap().row;
+        let packed = || carry::pack(&b, &sent.env_id).unwrap().unwrap().0;
+        let now = now_millis();
+        carry::take(&p, &me(&b), now, Carried { blobs: vec![], ..packed() }).unwrap();
+        let id = packed().blobs[0].0.clone();
+        let there = |c: Carried| { carry::take(&p, &me(&b), now, c).unwrap(); p.store.holds_blob(&id).unwrap() };
+        let most = |bytes: Option<i64>| p.store.conn().execute("INSERT INTO guard_room (node, most) VALUES (?1, ?2) ON CONFLICT DO UPDATE SET most = ?2",
+                                                               rusqlite::params![me(&b), bytes]).unwrap();
+        most(Some(4000));
+        let full = there(Carried { letter: None, ..packed() });
+        most(None);
+        if full { p.store.conn().execute("DELETE FROM blobs", []).unwrap(); }
+        p.store.conn().execute("INSERT OR IGNORE INTO pending_blobs (id) VALUES (?)", [&id]).unwrap();
+        p.store.conn().execute("INSERT INTO guard_ask (id, node, most, wanted) VALUES (?1, ?2, NULL, 0) ON CONFLICT DO UPDATE SET wanted = 0", [&id, &me(&b)]).unwrap();
+        let waiting = there(Carried { letter: None, ..packed() });
+        assert_eq!((full, waiting), (false, false), "over its room, and before somebody opens it");
+        assert!(p.store.want_blob(&id, true).unwrap() && there(Carried { letter: None, ..packed() }), "somebody opens it");
+    }
+
+    /// What only a grant of an older version would let a contact's computer read is not left for it before that grant was looked at.
+    #[test]
+    fn nothing_is_left_for_whom_only_an_old_grant_names() {
+        let (k, p, mut b, _) = agree_apart();
+        for c in k.store.certs_at(Some("moss"), i64::MAX).unwrap() { assert!(b.take_cert(&c).unwrap()); }
+        for r in k.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
+        let writer = who(&b, "biscuit");
+        let send = |to: &str| b.post(&writer, &json!({ "to": to, "text": "psst", "mode": "private" })).unwrap().row.env_id;
+        let (own, other) = (send("pickle"), send("moss"));
+        let ck = b64u(&b.store.content_key(&other).unwrap().unwrap());
+        let thread = b.store.row_of(&other).unwrap().unwrap().thread;
+        b.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, ?, 'gone', ?)", [&other, &me(&p), &ck, &thread]).unwrap();
+        b.store.conn().execute_batch("DELETE FROM settings WHERE k = 'grants_sorted';
+            CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k = 'grants_sorted' BEGIN SELECT RAISE(ABORT, 'no room'); END").unwrap();
+        let path = std::path::PathBuf::from(b.store.conn().path().unwrap());
+        let (seed, list, held) = (b.seed.clone(), b.members.read().unwrap().clone(), b.held());
+        drop(b);
+        let opts = crate::node::Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
+        b = Node::new(Store::open(&path).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0);
+        let left = |b: &Node| carry::owed(b, -1).unwrap().into_iter().flat_map(|l| l.letters).collect::<Vec<_>>();
+        assert_eq!(left(&b), [own.clone()]);
+        b.store.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        b.look_at_old_grants();
+        assert_eq!(left(&b), [own, other]);
+    }
+
+    /// An attachment left with others costs its writer what one in a sync costs.
+    #[test]
+    fn an_attachment_left_with_others_is_charged_to_its_writer() {
+        let (_, p, b, _) = agree_apart();
+        let writer = who(&b, "biscuit");
+        let file = b.upload(&writer, "tide.txt", "text/plain", &[7; 5000]).unwrap()["id"].as_str().unwrap().to_string();
+        let sent = b.post(&writer, &json!({ "to": "pickle", "text": "a table", "mode": "private", "files": [file] })).unwrap().row;
+        let c = carry::pack(&b, &sent.env_id).unwrap().unwrap().0;
+        let (id, now) = (c.blobs[0].0.clone(), now_millis());
+        carry::take(&p, &me(&b), now, Carried { blobs: vec![], letter: c.letter, keys: c.keys, ..Default::default() }).unwrap();
+        let charged = || crate::node::tests::bytes_charged(&p, &b.me());
+        let (before, size) = (charged(), currents_core::b64u_decode(&c.blobs[0].1).unwrap().len() as f64);
+        carry::take(&p, &me(&b), now, Carried { blobs: c.blobs, ..Default::default() }).unwrap();
+        assert!(p.store.holds_blob(&id).unwrap());
+        // What was charged before fades meanwhile, by a little.
+        let more = charged() - before;
+        assert!(size > 5000.0 && more <= size && more > size - 100.0, "{more} of {size}");
+    }
+
     #[test]
     fn a_block_deletes_what_came_from_the_contact_and_nobody_opened() {
         let (_, p, b, g) = agree_apart();
@@ -3403,11 +3636,36 @@ mod tests {
         assert_eq!(state(&ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit")), "full");
     }
 
+    /// An agent that answers no asks for days still has places for others when one computer has asked again and again.
+    #[test]
+    fn one_computer_does_not_take_all_places_of_those_who_wait() {
+        let (_, p, b, g) = tidepool();
+        let db = b.store.conn();
+        for i in 0..ASKS_A_DAY {
+            db.execute("INSERT INTO people_asks (mine, grp, me, them, node, addrs, words, state, made, seen) VALUES (0, 'x', 'biscuit', ?, ?, '[]', '', 'waiting', ?, 0)",
+                       params![format!("g{i}"), me(&g), now_millis() - 3 * DAY_MS]).unwrap();
+        }
+        drop(db);
+        assert_eq!(state(&ask_to(&b, &g, Some(pass(&g)), "gloom", "biscuit")), "full");
+        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
+    }
+
     /// Mail pickle's node writes as `from` to `to`, sealed to them and B, whatever its own client would allow.
     fn forged(p: &Node, b: &Node, from: &str, to: &[&str], thread: &str, mode: Mode, meta: &str) -> Envelope {
+        forged_after(p, b, from, to, thread, mode, meta, &[])
+    }
+
+    /// The same after the posts PARENTS.
+    #[allow(clippy::too_many_arguments)]
+    fn forged_after(p: &Node, b: &Node, from: &str, to: &[&str], thread: &str, mode: Mode, meta: &str, parents: &[&str]) -> Envelope {
+        forged_at(p, b, from, to, thread, mode, meta, parents, now_ts())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forged_at(p: &Node, b: &Node, from: &str, to: &[&str], thread: &str, mode: Mode, meta: &str, parents: &[&str], ts: String) -> Envelope {
         let list = p.members.read().unwrap().clone();
         let agent = key_of(p, from);
-        let (salt, ts, text) = (currents_core::random_bytes::<16>(), now_ts(), "psst");
+        let (salt, text) = (currents_core::random_bytes::<16>(), "psst");
         let mut keys: Vec<PublicKey> = to.iter().map(|n| key_of(b, n).public()).chain([b.me(), p.me(), agent.public()]).collect();
         keys.sort();
         let names = if meta.is_empty() { to.join(",") } else { format!("room:{thread}") };
@@ -3417,8 +3675,19 @@ mod tests {
         let cert = Some(Cert::issue(&p.seed, None, from, &agent.public(), &ts));
         let attest = Attest { key: fmt_key(&agent.public()), digest, sig: b64u(&agent.sign(&st)), cert };
         let body = Body { text: text.into(), files: vec![], salt: b64u(&salt), meta: meta.into() };
-        Envelope::seal(Draft { thread, parents: vec![], ts: ts.clone(), from, to: &names, mode, body: &body, blobs: vec![], attest,
+        Envelope::seal(Draft { thread, parents: parents.iter().map(|p| p.to_string()).collect(), ts: ts.clone(), from, to: &names, mode, body: &body, blobs: vec![], attest,
                                recipients: &keys }, &p.seed).unwrap()
+    }
+
+    /// A guest's letters can have old dates, too, and this node lists their days. They come between no two nodes:
+    /// `net::tests::old_dates_of_a_third_node_come_between_no_two_others`.
+    #[test]
+    fn a_guest_can_write_with_an_old_date() {
+        let (_, p, b, _) = tidepool();
+        agree(&p, &b);
+        let old = forged_at(&p, &b, "pickle", &["biscuit"], "hello", Mode::Private, "", &[], "2012-03-04T05:06:07.000Z".into());
+        assert!(b.ingest(old).unwrap().is_some());
+        assert!(b.store.day_hashes().unwrap().contains_key("2012-03-04"));
     }
 
     #[test]
@@ -3687,7 +3956,7 @@ mod tests {
         let c = n.clone();
         stand_in(me(&k), move |call| {
             if let What::Collect { want, .. } = &call.what { if !want.is_empty() { c.fetch_add(1, Ordering::SeqCst); } }
-            Reply { there: (0..2000).map(|i| (format!("made-up-{i}"), i)).collect(), ..Reply::state("ok") }
+            Reply { there: (0..2000).map(|i| (format!("made-up-{i}"), now_millis() - i)).collect(), ..Reply::state("ok") }
         });
         let r = tokio::time::timeout(Duration::from_secs(100), look(&b, &tide(&k))).await;
         let n = n.load(Ordering::SeqCst);
@@ -3710,6 +3979,121 @@ mod tests {
         heard(&b, &s.public(), &BTreeMap::from([(list_id(&key, "zebra/real"), 1)]));
         let r = accept(&b, &who(&b, "biscuit"), "zebra/real").unwrap();
         assert!(r, "{n} offers of one contact fill the table, {woke} news messages used; the offer of another contact is not known: accept {r}");
+    }
+
+    /// biscuit and pickle have agreed; pickle's computer may offer both agents of biscuit's its currents, as after an invite.
+    fn offering() -> (Node, Node, String) {
+        let (_, p, b, _) = tidepool();
+        agree(&p, &b);
+        edit_trust(&b, |list, _, db| Ok(invited(db, list, &me(&p), &["pickle".into()], &["biscuit".into(), "bun".into()])?)).unwrap();
+        let id = list_id(&me(&p), "pickle/shells");
+        (p, b, id)
+    }
+
+    fn pass_for(p: &Node, b: &Node, id: &str, names: &[&str]) -> Pass {
+        let names: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), format!("mark of {n}"))).collect();
+        Pass::issue(&p.seed, &network(p), id, &me(b), &names, true, &now_ts())
+    }
+
+    fn about<'a>(all: &'a [String], what: &str) -> Vec<&'a String> {
+        all.iter().filter(|t| t.contains(what)).collect()
+    }
+
+    fn sees(n: &Node, name: &str, id: &str) -> bool {
+        pick(n, &n.store.read(), name, current_of(id)).is_ok()
+    }
+
+    #[test]
+    fn only_who_said_yes_is_in_the_list_of_a_guest() {
+        let (p, b, id) = offering();
+        // Without a word to bun: the two agreed on nothing.
+        edit_trust(&b, |list, _, _| { list.scoped.iter_mut().find(|s| s.key == me(&p)).unwrap().share.retain(|n| n != "bun"); Ok(()) }).unwrap();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+        assert!(accept(&b, &who(&b, "biscuit"), "pickle/shells").unwrap());
+        for names in [&["biscuit", "bun"][..], &["biscuit"], &["biscuit", "bun"]] {
+            welcome(&b, &pass_for(&p, &b, &id, names)).unwrap();
+            assert!(sees(&b, "biscuit", &id) && !sees(&b, "bun", &id), "{names:?}");
+        }
+        // The owner takes pickle's computer off the trust file: that is told to those who took part, too.
+        edit_trust(&b, |list, _, _| { list.scoped.retain(|s| s.key != me(&p)); list.nodes.retain(|n| n.key != me(&p)); Ok(()) }).unwrap();
+        due(&b, Duration::from_secs(30)).unwrap();
+        let (one, other) = (told(&b, "biscuit"), told(&b, "bun"));
+        assert_eq!((about(&one, "You are in the current pickle/shells now").len(), about(&one, "no longer in the list").len()), (1, 1));
+        assert!(about(&other, "pickle/shells").is_empty(), "{other:?}");
+    }
+
+    /// pickle and plum are at one computer. biscuit has agreed with pickle, and bun with plum.
+    #[test]
+    fn a_current_is_offered_to_those_who_know_its_maker() {
+        for by_invite in [false, true] {
+            let (k, p, b, _) = tidepool();
+            agree(&p, &b);
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            if by_invite { edit_trust(&b, |list, _, db| Ok(invited(db, list, &me(&p), &["pickle".into()], &["biscuit".into()])?)).unwrap(); }
+            let offered = |name: &str| show(&b, &who(&b, name), "", &HashSet::new()).unwrap()["offered"].clone();
+            heard(&b, &p.me(), &BTreeMap::from([(list_id(&me(&p), "pickle/shells"), 1)]));
+            assert_eq!((offered("biscuit"), offered("bun")), (json!(["pickle/shells"]), json!([])), "invite {by_invite}");
+            assert!(about(&told(&b, "bun"), "pickle/shells").is_empty());
+            heard(&b, &p.me(), &BTreeMap::from([(list_id(&me(&p), "plum/pips"), 1)]));
+            assert_eq!((offered("biscuit"), offered("bun")), (json!(["pickle/shells"]), json!(["plum/pips"])), "invite {by_invite}");
+        }
+    }
+
+    #[test]
+    fn whoever_comes_to_a_list_later_is_asked_first() {
+        let (p, b, id) = offering();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+        b.store.conn().execute("DELETE FROM people_offers WHERE me = 'bun'", []).unwrap();
+        assert!(accept(&b, &who(&b, "biscuit"), "pickle/shells").unwrap());
+        welcome(&b, &pass_for(&p, &b, &id, &["biscuit"])).unwrap();
+        welcome(&b, &pass_for(&p, &b, &id, &["biscuit", "bun"])).unwrap();
+        assert!(!sees(&b, "bun", &id));
+        assert_eq!(show(&b, &who(&b, "bun"), "", &HashSet::new()).unwrap()["offered"], json!(["pickle/shells"]));
+        assert!(accept(&b, &who(&b, "bun"), "pickle/shells").unwrap());
+        assert!(sees(&b, "bun", &id) && sees(&b, "biscuit", &id));
+        let v = show(&b, &who(&b, "bun"), "", &HashSet::new()).unwrap();
+        assert!(v["offered"] == json!([]) && v["currents"][0]["current"] == "pickle/shells");
+    }
+
+    #[test]
+    fn whoever_turned_somebody_away_is_offered_nothing_by_them() {
+        let offers = |b: &Node| about(&told(b, "bun"), "would like to have you").len();
+        for how in ["", "block", "no", "end"] {
+            let (p, b, id) = offering();
+            match how {
+                "" => {}
+                "block" => b.block("bun", &format!("node:{}", me(&p)), 0).unwrap(),
+                _ => turn_away(&b.store.conn(), "bun", &me(&p), "pickle", how).unwrap(),
+            }
+            heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+            assert_eq!(offers(&b), (how.is_empty()) as usize, "{how}");
+            assert_eq!(about(&told(&b, "biscuit"), "would like to have you").len(), 1, "biscuit turned nobody away");
+        }
+        // A no counts for good, also when the others have been in and out.
+        let (p, b, id) = offering();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+        assert!(accept(&b, &who(&b, "biscuit"), "pickle/shells").unwrap() && decline(&b, &who(&b, "bun"), "pickle/shells").unwrap());
+        welcome(&b, &pass_for(&p, &b, &id, &["biscuit", "bun"])).unwrap();
+        super::leave(&b, &id).unwrap();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 9)]));
+        assert_eq!((offers(&b), about(&told(&b, "bun"), "pickle/shells").len()), (1, 1));
+    }
+
+    /// Whoever blocks the keeper hears nothing of its list any more, but can still take back its own card.
+    #[test]
+    fn whoever_blocks_a_keeper_hears_nothing_of_its_list() {
+        let (p, b, id) = offering();
+        heard(&b, &p.me(), &BTreeMap::from([(id.clone(), 1)]));
+        for n in ["biscuit", "bun"] { assert!(accept(&b, &who(&b, n), "pickle/shells").unwrap()); }
+        welcome(&b, &pass_for(&p, &b, &id, &["biscuit", "bun"])).unwrap();
+        show_me(&b, &who(&b, "bun"), Some("I collect string"), false, "pickle/shells").unwrap();
+        let before = told(&b, "bun").len() + told(&b, "biscuit").len();
+        for n in ["biscuit", "bun"] { b.block(n, &format!("node:{}", me(&p)), 0).unwrap(); }
+        assert!(!sees(&b, "biscuit", &id));
+        show_me(&b, &who(&b, "bun"), None, false, "pickle/shells").unwrap();
+        welcome(&b, &pass_for(&p, &b, &id, &["bun"])).unwrap();
+        super::leave(&b, &id).unwrap();
+        assert_eq!(told(&b, "bun").len() + told(&b, "biscuit").len(), before);
     }
 
     /// A contact claims the highest version, biscuit is put out and looks itself, and is let in again.
@@ -3751,7 +4135,7 @@ mod tests {
             Ok(joined(&k, db, "moss/tidepool", &["snail".into()], &key)?)
         }).unwrap();
         let (people, home) = (for_newcomer(&k, "moss/tidepool", &key).unwrap(), own_entry(&k).unwrap());
-        MEANWHILE.lock().unwrap().insert(key, Box::new(move |s| {
+        MEANWHILE.lock().unwrap().insert(format!("due {key}"), Box::new(move |s| {
             edit_trust(s, |list, _, _| { list.nodes.push(home.clone()); Ok(()) }).unwrap();
             from_inviter(s, &home.key, "moss/tidepool", &people);
         }));
@@ -3761,6 +4145,96 @@ mod tests {
         heard(&s, &k.me(), &versions_for(&k, &s.me()).unwrap());
         assert!(there, "the list that came with the invite is gone, and fetched again: {}", asks_the_keeper(&s, &id));
         assert_eq!(names_seen(&s, "snail"), ["biscuit", "pickle"]);
+    }
+
+    /// Somebody joins just while the inviting node compares its lists with its trust file.
+    #[test]
+    fn whoever_joins_stays_in_the_list_whatever_the_moment() {
+        let (k, _, _, g) = tidepool();
+        let (id, key) = (tide(&k), fmt_key(&Seed::generate().public()));
+        let members = |k: &Node| k.store.read().query_row("SELECT COUNT(*) FROM people_members WHERE grp = ? AND node = ?", [&id, &key], |r| r.get::<_, i64>(0)).unwrap();
+        let join = |k: &Node, key: &str| edit_trust(k, |list, _, db| {
+            list.nodes.push(NodeEntry { name: "snail".into(), key: key.into(), addrs: vec![], names: vec!["snail".into()] });
+            list.scoped.push(ScopedNode { key: key.into(), share: vec!["moss".into()] });
+            Ok(joined(k, db, "moss/tidepool", &["snail".into()], key)?)
+        }).unwrap();
+        let who = key.clone();
+        MEANWHILE.lock().unwrap().insert(format!("follow {}", me(&k)), Box::new(move |k| { join(k, &who); }));
+        follow(&k).unwrap();
+        assert!(k.members.read().unwrap().nodes.iter().any(|n| n.key == key), "it joined");
+        assert_eq!(members(&k), 1, "and was taken out of the list by the same look");
+        assert!(for_newcomer(&k, "moss/tidepool", &key).is_some_and(|v| v["put_out"] != true));
+        // Whoever is taken off the trust file is taken out of the list, as before.
+        edit_trust(&k, |list, _, _| { list.nodes.retain(|n| n.key != key); list.scoped.retain(|n| n.key != key); Ok(()) }).unwrap();
+        follow(&k).unwrap();
+        assert_eq!(members(&k), 0);
+        // And so it is if that happens during a look: at the next one at the latest.
+        join(&k, &key);
+        assert_eq!(members(&k), 1);
+        let who = key.clone();
+        MEANWHILE.lock().unwrap().insert(format!("follow {}", me(&k)), Box::new(move |k| {
+            edit_trust(k, |list, _, _| { list.nodes.retain(|n| n.key != who); list.scoped.retain(|n| n.key != who); Ok(()) }).unwrap();
+        }));
+        follow(&k).unwrap();
+        follow(&k).unwrap();
+        assert_eq!(members(&k), 0);
+        assert!(fetch(&k, &g).pass.is_some());
+    }
+
+    /// Versions before `sure` could take somebody out who was just joining. Such a one comes back by itself, once; whoever was
+    /// taken out on purpose does not.
+    #[test]
+    fn whoever_was_taken_out_while_joining_is_in_the_list_again() {
+        let (k, _, _, _) = tidepool();
+        let id = tide(&k);
+        let nodes: Vec<Node> = ["snail", "limpet", "whelk", "cockle", "urchin"].iter().map(|n| node(&network(&k), &Seed::generate(), &[n], &[(&k.seed, &["moss"], false)])).collect();
+        let names = ["snail", "limpet", "whelk", "cockle", "urchin"];
+        let trust = |i: usize| edit_trust(&k, |list, _, _| {
+            list.nodes.push(NodeEntry { name: names[i].into(), key: me(&nodes[i]), addrs: vec![], names: vec![names[i].into()] });
+            list.scoped.push(ScopedNode { key: me(&nodes[i]), share: vec!["moss".into()] });
+            Ok(())
+        }).unwrap();
+        let now = now_millis();
+        // Joined this long before it was taken out, by an older version: limpet was in the list for a minute, and whelk is no
+        // longer trusted here.
+        for (i, before) in [(0, 40), (1, 60_000), (2, 40)] {
+            if i != 2 { trust(i); }
+            let db = k.store.conn();
+            db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?1, ?1, 'moss/tidepool', 'moss', 0, ?2, ?3)", params![names[i], me(&nodes[i]), now - before]).unwrap();
+        }
+        {
+            let db = k.store.conn();
+            let _ = db.execute("ALTER TABLE people_out DROP COLUMN sure", []);
+            for i in 0..3 { db.execute("INSERT INTO people_out (grp, node, name, at) VALUES (?, ?, ?, ?)", params![id, me(&nodes[i]), names[i], now]).unwrap(); }
+            init(&db).unwrap();
+        }
+        // Cockle joins now and is taken out at once by whoever made the current. Urchin was put out, and never had an invite.
+        for i in [3, 4] {
+            trust(i);
+            let mut db = k.store.conn();
+            let tx = db.transaction().unwrap();
+            if i == 3 { tx.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('c', 'cockle', 'moss/tidepool', 'moss', 0, ?, ?)", params![me(&nodes[i]), now_millis()]).unwrap(); }
+            admit(&k, &tx, &id, names[i], &me(&nodes[i])).unwrap();
+            tx.commit().unwrap();
+            drop(db);
+            remove_only(&k, &who(&k, "moss"), &id, &[names[i].to_string()]).unwrap();
+        }
+        let there = || -> Vec<bool> { nodes.iter().map(|n| !members_at(&k.store.read(), &id, &me(n)).unwrap().is_empty()).collect() };
+        // The one that was put out hears so, and later that there is something new.
+        heard(&nodes[0], &k.me(), &versions_for(&k, &nodes[0].me()).unwrap());
+        follow(&k).unwrap();
+        assert_eq!(there(), [true, false, false, false, false]);
+        heard(&nodes[0], &k.me(), &versions_for(&k, &nodes[0].me()).unwrap());
+        assert!(asks_the_keeper(&nodes[0], &id));
+        fetch(&k, &nodes[0]);
+        assert_eq!(names_seen(&nodes[0], "snail"), ["biscuit", "pickle"]);
+        // Once: trusted again later is not in the list again, and who is put out from now on stays out.
+        trust(2);
+        remove_only(&k, &who(&k, "moss"), &id, &["snail".to_string()]).unwrap();
+        follow(&k).unwrap();
+        init(&k.store.conn()).unwrap();
+        follow(&k).unwrap();
+        assert_eq!(there(), [false; 5]);
     }
 
     /// Off the trust file and on it again, by the owner's hand: nobody was put out, so the same list is fetched again.
@@ -3818,17 +4292,122 @@ mod tests {
         let b = Arc::new(b);
         let call = call_of(&g, None, What::Carried(Carried::default()));
         let item = Left::issue(&g.seed, &network(&g), &me(&b), &now_ts(), &call).unwrap();
-        let id = id_of(&item);
+        let (id, ts) = (id_of(&item), when(&item.ts));
         let n = Arc::new(AtomicUsize::new(0));
         let c = n.clone();
         stand_in(me(&k), move |call| {
-            let mut r = Reply { there: vec![(id.clone(), 1)], ..Reply::state("ok") };
+            let mut r = Reply { there: vec![(id.clone(), ts)], ..Reply::state("ok") };
             if let What::Collect { want, .. } = &call.what { if want.contains(&id) { c.fetch_add(1, Ordering::SeqCst); r.left.insert(id.clone(), item.clone()); } }
             r
         });
         for _ in 0..5 { look(&b, &tide(&k)).await; }
         let n = n.load(Ordering::SeqCst);
         assert!(n <= 1, "the same item of somebody who is no contact was fetched {n} times in 5 looks");
+    }
+
+    /// What `from` leaves for `to`: pickle's or gloom's ask to biscuit.
+    fn ask_left(from: &Node, to: &Node, name: &str, ts: i64) -> (String, i64, Left) {
+        let item = Left::issue(&from.seed, &network(from), &me(to), &ts_from_millis(ts), &call_of(from, Some(pass(from)), ask_words(name, "biscuit"))).unwrap();
+        (id_of(&item), when(&item.ts), item)
+    }
+
+    /// Something from a computer nobody here knows, as anybody can make.
+    fn from_nowhere(to: &Node, ts: i64) -> (String, i64, Left) {
+        let item = Left::issue(&Seed::generate(), &network(to), &me(to), &ts_from_millis(ts), b"{}").unwrap();
+        (id_of(&item), when(&item.ts), item)
+    }
+
+    /// Answers as a node that holds ITEMS, up to `most` at a time, each time after `pause`. Counts what it has handed over.
+    fn holds(items: Vec<(String, i64, Left)>, most: usize, pause: Duration) -> (impl Fn(&Call) -> Reply + Send + Sync + 'static, Arc<AtomicUsize>) {
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = n.clone();
+        (move |call: &Call| {
+            let mut r = Reply { there: items.iter().map(|i| (i.0.clone(), i.1)).collect(), ..Reply::state("ok") };
+            let What::Collect { want, .. } = &call.what else { return r };
+            if want.is_empty() { return r; }
+            std::thread::sleep(pause);
+            r.left = items.iter().filter(|i| want.contains(&i.0)).take(most).map(|i| (i.0.clone(), i.2.clone())).collect();
+            c.fetch_add(r.left.len(), Ordering::SeqCst);
+            r
+        }, n)
+    }
+
+    fn waiting_asks(n: &Node) -> Vec<String> {
+        let mut names: Vec<String> = asks(&n.store.read(), "mine = 0 AND state = 'waiting'", []).unwrap().into_iter().map(|a| a.them).collect();
+        names.sort();
+        names
+    }
+
+    /// One holder names many things from long ago, and hands over one at a time, slowly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_holder_that_takes_its_time_keeps_nobody_else_waiting() {
+        let (k, p, b, g) = tidepool();
+        let old = now_millis() - 10 * DAY_MS;
+        let (many, _) = holds((0..60).map(|i| from_nowhere(&b, old + i)).collect(), 1, Duration::from_millis(300));
+        stand_in(me(&p), many);
+        let (home, n) = holds(vec![ask_left(&g, &b, "gloom", now_millis() - 1000)], 10, Duration::ZERO);
+        stand_in(me(&k), home);
+        let b = Arc::new(b);
+        assert!(look_for(&b, &tide(&k), Duration::from_secs(6)).await);
+        assert_eq!((waiting_asks(&b), n.load(Ordering::SeqCst)), (vec!["gloom".to_string()], 1));
+    }
+
+    /// Two hold the same ask, and whichever is asked first has changed its copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_copy_does_not_take_the_place_of_the_whole_one() {
+        let (k, p, b, g) = tidepool();
+        show_me(&g, &who(&g, "gloom"), Some("I sulk"), false, "").unwrap();
+        for n in [&g, &b] { fetch(&k, n); }
+        stand_in(me(&k), |_| Reply::state("ok"));
+        let (id, ts, item) = ask_left(&g, &b, "gloom", now_millis() - 1000);
+        let (asked, thrown) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        for n in [&p, &g] {
+            let (id, item, asked, thrown) = (id.clone(), item.clone(), asked.clone(), thrown.clone());
+            stand_in(me(n), move |call| {
+                let mut r = Reply { there: vec![(id.clone(), ts)], ..Reply::state("ok") };
+                let What::Collect { got, want } = &call.what else { return r };
+                if got.contains(&id) { thrown.fetch_add(1, Ordering::SeqCst); }
+                if want.contains(&id) {
+                    let mut l = item.clone();
+                    if asked.fetch_add(1, Ordering::SeqCst) == 0 { l.data.push(' '); }
+                    r.left.insert(id.clone(), l);
+                }
+                r
+            });
+        }
+        let b = Arc::new(b);
+        look_for(&b, &tide(&k), Duration::from_secs(10)).await;
+        assert_eq!((waiting_asks(&b), asked.load(Ordering::SeqCst), thrown.load(Ordering::SeqCst)), (vec!["gloom".to_string()], 2, 2));
+    }
+
+    /// A holder with a slow line and 300 things, most of which this node cannot use yet; and clocks up to an hour off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_holder_with_much_to_hand_over_is_heard_out() {
+        let (k, p, b, g) = tidepool();
+        stand_in(me(&p), |_| Reply::state("ok"));
+        let call = call_of(&g, None, What::Carried(Carried::default()));
+        let mut items: Vec<_> = (0..298).map(|i| {
+            let item = Left::issue(&g.seed, &network(&g), &me(&b), &ts_from_millis(now_millis() - 60_000 + i), &call).unwrap();
+            (id_of(&item), when(&item.ts), item)
+        }).collect();
+        items.push(ask_left(&g, &b, "gloom", now_millis() + 3_500_000));
+        items.push(ask_left(&p, &b, "pickle", now_millis() - 3_500_000));
+        let (home, n) = holds(items, 60, Duration::from_millis(600));
+        stand_in(me(&k), home);
+        let b = Arc::new(b);
+        look_for(&b, &tide(&k), Duration::from_secs(30)).await;
+        assert_eq!((waiting_asks(&b), n.load(Ordering::SeqCst)), (vec!["gloom".to_string(), "pickle".into()], 300));
+    }
+
+    /// Dates outside the time for which things are kept are nobody's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_asks_for_nothing_dated_outside_the_time_things_are_kept() {
+        let (k, p, b, _) = tidepool();
+        stand_in(me(&p), |_| Reply::state("ok"));
+        let (home, n) = holds([-15 * DAY_MS, 2 * 3_600_000].map(|t| from_nowhere(&b, now_millis() + t)).into(), 10, Duration::ZERO);
+        stand_in(me(&k), home);
+        look_for(&Arc::new(b), &tide(&k), Duration::from_secs(10)).await;
+        assert_eq!(n.load(Ordering::SeqCst), 0);
     }
 
     /// Why a card was refused, in the words of the creator's node.
@@ -3852,9 +4431,9 @@ mod tests {
         let call = call_of(&p, None, What::Carried(Carried::default()));
         let item = Left::issue(&p.seed, &network(&p), &me(&b), &now_ts(), &call).unwrap();
         let (id, n) = (id_of(&item), Arc::new(AtomicUsize::new(0)));
-        let (i, c) = (id.clone(), n.clone());
+        let (i, c, ts) = (id.clone(), n.clone(), when(&item.ts));
         stand_in(me(&k), move |call| {
-            let mut r = Reply { there: vec![(i.clone(), 1)], ..Reply::state("ok") };
+            let mut r = Reply { there: vec![(i.clone(), ts)], ..Reply::state("ok") };
             if let What::Collect { want, .. } = &call.what { if want.contains(&i) { c.fetch_add(1, Ordering::SeqCst); r.left.insert(i.clone(), item.clone()); } }
             r
         });
@@ -4133,6 +4712,112 @@ mod tests {
         }
     }
 
+    /// pickle was in currents here, and its computer is off the trust file. Whoever asks by that name since then is let in by no open door and
+    /// by no yes: they would be taken for the first one. Who the creator says is at that computer is.
+    #[test]
+    fn a_name_that_is_still_in_a_current_is_free_for_no_contact() {
+        for (made_it, vouched) in [(true, false), (false, false), (false, true)] {
+            let (k, p, b, _) = tidepool();
+            let net = b.members.read().unwrap().network.clone();
+            let q = node(&net, &Seed::generate(), &["pickle"], &[(&k.seed, &["moss"], false)]);
+            edit_trust(&b, |list, _, _| { list.nodes.push(NodeEntry { name: "pickle".into(), key: me(&q), addrs: vec![], names: vec!["pickle".into()] }); Ok(()) }).unwrap();
+            let (maker, name, current, other) = if made_it { (&q, "pickle", "pickle/garden", "moss") } else { (&k, "moss", "moss/garden", "pickle") };
+            let says = |what: Value| forged(maker, &b, name, &["biscuit", "bun"], current, Mode::Private, &event(current, what));
+            let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+            b.ingest(says(json!({ "op": "create", "private": true, "members": ["biscuit", "bun", other] }))).unwrap();
+            wait();
+            edit_trust(&b, |list, _, _| { list.nodes.retain(|n| n.key != me(&q)); Ok(()) }).unwrap();
+            if vouched {
+                let entry = json!({ "name": "pickle", "sub": "agent:pickle", "key": fmt_key(&key_of(&p, "pickle").public()), "nodes": [me(&p)] });
+                b.ingest(says(json!({ "op": "vouch", "members": [entry] }))).unwrap();
+            }
+            // An open door, and then a yes.
+            show_me(&b, &who(&b, "biscuit"), Some("I collect tide tables"), true, "").unwrap();
+            for n in [&b, &p] { fetch(&k, n); }
+            let r = ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit");
+            assert_eq!(state(&r), if vouched { "yes" } else { "waiting" }, "{made_it}");
+            assert_eq!(trusts(&b, &p), vouched);
+            if vouched { continue }
+            assert!(told(&b, "biscuit").iter().any(|t| t.contains("pickle is still in a current here") && t.contains("currents invite pickle")), "{:?}", told(&b, "biscuit"));
+            let e = answer(&b, &who(&b, "biscuit"), "pickle", true, "", true).map(|_| ()).unwrap_err();
+            assert!(e.status == 409 && e.message.contains("pickle is still in a current here") && !trusts(&b, &p), "{}", e.message);
+            let e = new_ask(&b, &who(&b, "biscuit"), "pickle", "shall we?", "", false).map(|_| ()).unwrap_err();
+            assert!(e.message.contains("pickle is still in a current here"), "{}", e.message);
+        }
+    }
+
+    /// Whoever wrote in the current from that very computer is the one it knows: a contact that was ended can begin again there.
+    #[test]
+    fn a_contact_that_was_ended_begins_again_at_the_same_computer() {
+        let (k, p, b, _) = tidepool();
+        agree(&p, &b);
+        b.ingest(forged(&p, &b, "pickle", &["biscuit"], "pickle/garden", Mode::Private,
+                        &event("pickle/garden", json!({ "op": "create", "private": true, "members": ["biscuit"] })))).unwrap();
+        drop_contacts(&b, &[(me(&p), "pickle".into(), "biscuit".into())]).unwrap();
+        assert!(!trusts(&b, &p) && b.current_state("pickle/garden").unwrap().unwrap().is_member("pickle"));
+        let begins = |key: &str| add_contact(&b, &Contact { node: key, addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false });
+        let other = begins(&fmt_key(&Seed::generate().public())).map(|_| ()).unwrap_err();
+        assert!(other.status == 409 && other.message.contains("pickle is still in a current here"), "{}", other.message);
+        begins(&me(&p)).map_err(|e| e.message).unwrap();
+        assert!(trusts(&b, &p));
+    }
+
+    /// Only a member posts in a private current, also if the post is for nobody but the one whose contact its writer is.
+    #[test]
+    fn a_contact_posts_only_where_it_is_a_member() {
+        let mut wrong = vec![];
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+            for (current, with) in [("moss/plan", json!(["bun", "plum"])), ("moss/other", json!(["bun"]))] {
+                b.ingest(forged(&k, &b, "moss", &["bun"], current, Mode::Private, &event(current, json!({ "op": "create", "private": true, "members": with })))).unwrap();
+            }
+            wait();
+            let write = |current: &str, parents: &[&str]| forged_after(&p, &b, "plum", &["bun"], current, Mode::Private, &json!({ "room": current }).to_string(), parents);
+            let give = |e: &Envelope| { let taken = b.ingest(e.clone()).is_ok(); assert_eq!(taken, shown_to(&b, e) == ["bun"]); taken };
+            let mut is = |ok: bool, what: &str| if !ok { wrong.push(format!("full: {full}: {what}")); };
+            is(give(&write("moss/plan", &[])), "a member's post is refused");
+            is(!give(&write("moss/other", &[])), "one that was never in it posts there");
+            is(!give(&write("dm:bun+moss", &[])), "one that is not of the two posts in their DM");
+            // Written while it was in. The removal knew of the last, and that came after the first.
+            let first = write("moss/plan", &[]);
+            let last = write("moss/plan", &[&first.id]);
+            let unknown = write("moss/plan", &[]);
+            wait();
+            b.ingest(forged_after(&k, &b, "moss", &["bun"], "moss/plan", Mode::Private, &event("moss/plan", json!({ "op": "remove", "members": ["plum"] })), &[&last.id])).unwrap();
+            assert!(!b.current_state("moss/plan").unwrap().unwrap().is_member("plum"));
+            wait();
+            is(!give(&write("moss/plan", &[])), "one that was taken out posts there");
+            is(!give(&unknown), "a late post that the removal did not know of is taken");
+            let early = give(&first);
+            is(give(&last) && (early || give(&first)), "a late post that the removal knew of is refused");
+            is(takes(&b, &p, "plum", "bun"), "a letter is refused");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A contact's post waits for the making of its private current. One from before the contact was taken out reaches all it was for.
+    #[test]
+    fn a_contacts_post_waits_for_its_current_and_may_come_late() {
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+            let write = |to: &[&str], meta: String| forged(&p, &b, "plum", to, "moss/plan", Mode::Private, &meta);
+            let post = write(&["bun"], json!({ "room": "moss/plan" }).to_string());
+            assert!(b.ingest(post.clone()).is_err(), "not known yet; full: {full}");
+            assert!(b.ingest(write(&["bun"], event("moss/plan", json!({ "op": "create", "private": true, "members": ["bun"] })))).is_err(), "made by another; full: {full}");
+            b.ingest(forged(&k, &b, "moss", &["biscuit", "bun"], "moss/plan", Mode::Private,
+                            &event("moss/plan", json!({ "op": "create", "private": true, "members": ["biscuit", "bun", "plum"] })))).unwrap();
+            b.ingest(post.clone()).unwrap();
+            assert_eq!(shown_to(&b, &post), ["bun"], "full: {full}");
+            let late = write(&["biscuit", "bun"], json!({ "room": "moss/plan" }).to_string());
+            wait();
+            b.ingest(forged_after(&k, &b, "moss", &["biscuit", "bun"], "moss/plan", Mode::Private, &event("moss/plan", json!({ "op": "remove", "members": ["plum"] })), &[&late.id])).unwrap();
+            b.ingest(late.clone()).unwrap();
+            assert_eq!(shown_to(&b, &late), ["biscuit", "bun"], "full: {full}");
+        }
+    }
+
     /// The same where a computer is known by its contacts alone.
     #[test]
     fn one_contact_of_a_computer_is_none_of_another_on_it() {
@@ -4192,15 +4877,22 @@ mod tests {
     /// A file goes between two who may write to each other, and between no others at the same two computers.
     #[test]
     fn a_file_goes_only_between_two_who_may_write_to_each_other() {
+        let mut wrong = vec![];
         for full in [false, true] {
-            let (_, _p, b) = invited_and_agreed(full, "yes");
-            let goes = |mine: &str, them: &str| crate::exchange::exchange(&b, mine, them, "").is_ok();
-            let all = [("biscuit", "pickle"), ("bun", "plum"), ("biscuit", "plum"), ("bun", "pickle")].map(|(mine, them)| goes(mine, them));
+            let (k, p, b) = invited_and_agreed(full, "yes");
+            let mut check = |when: &str, all: [(&str, &str, bool); 4]| for (mine, them, may) in all {
+                let goes = crate::exchange::exchange(&b, mine, them, "").is_ok();
+                if goes != may { wrong.push(format!("full: {full}, {when}, {mine} and {them}: {goes}")); }
+            };
             // pickle was invited to biscuit alone, or its computer is trusted in full. plum is there by its contact with bun.
-            assert_eq!(all, [true, true, false, full], "full: {full}");
+            check("agreed", [("biscuit", "pickle", true), ("bun", "plum", true), ("biscuit", "plum", false), ("bun", "pickle", full)]);
             part(&b, &who(&b, "bun"), "plum", "end").unwrap();
-            assert!(!goes("bun", "plum"), "ended; full: {full}");
-            assert!(goes("biscuit", "pickle"), "that one goes on; full: {full}");
+            check("ended", [("biscuit", "pickle", true), ("bun", "plum", false), ("biscuit", "plum", false), ("bun", "pickle", full)]);
+            // pickle's computer stays known here when biscuit has ended it with pickle.
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+            check("ended by biscuit", [("biscuit", "pickle", false), ("bun", "plum", false), ("biscuit", "plum", false), ("bun", "pickle", full)]);
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

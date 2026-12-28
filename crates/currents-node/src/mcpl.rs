@@ -20,6 +20,7 @@ use crate::api::{bearer, blocking, AppState};
 use crate::live;
 use crate::node::{plain_name, safe_current, shown_name, shown_names, titled, ApiError, Caller, Node};
 use crate::store::{in_lane, Lane, Query, Row};
+use crate::waits;
 
 /// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
 /// to `get` the message for all of it (`format_message`).
@@ -71,7 +72,7 @@ fn manifest() -> Value {
     })
 }
 
-fn tools(me: &str) -> Vec<Value> {
+pub(crate) fn tools(me: &str) -> Vec<Value> {
     let Value::Array(mut all) = json!([
         { "name": "send", "description": "Send mail as yourself. Use the thread the conversation is in; start a new thread only for a new topic. In a DM's thread, to the other one alone, it is a post in that DM; to post in a current use current_send.",
           "inputSchema": { "type": "object", "properties": {
@@ -167,21 +168,26 @@ fn private_letter(r: &Row) -> bool {
     r.mode == "private" && r.kind != "event" && r.current().is_some_and(|t| !crate::store::current_shaped(t))
 }
 
-/// The answer to a call with ARGS as the agent gets it. Every tool's answer and refusal goes through here, whatever the
-/// words in it: where a name from ARGS that is not plain stands outside a quoted line, a current has its `safe_current`
-/// there and any other name its `shown_name`. Quoted lines, those of mail and lists, keep the name.
-fn in_our_words(args: &Value, answer: Result<String, ApiError>) -> Result<String, ApiError> {
-    let mut names: Vec<(String, String)> = Vec::new(); // as it may stand in the answer, and what stands there instead
+/// Characters that the names in one call may have together, those aside that are plain: no tool takes nearly as many.
+const NAMES_AT_ONCE: usize = 8_000;
+
+/// The names in the ARGS of a call that an answer may not say as they are: each as it may stand there, and what stands
+/// there instead. Refused when there is more of them than a name can be, so before anything is done.
+fn odd_names(args: &Value) -> Result<HashMap<String, String>, ApiError> {
+    let (mut names, mut size) = (HashMap::new(), 0);
     for (k, v) in args.as_object().into_iter().flatten() {
         if ["text", "to", "q", "topic", "wake_text"].contains(&k.as_str()) { continue; } // words, not a name; `to` is checked
         for given in v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice).iter().filter_map(Value::as_str) {
+            if plain_name(given) { continue; }
+            size += given.len();
+            if size > NAMES_AT_ONCE { return Err(ApiError::new(400, "this call has too many names, or longer ones than any name is")); }
             // The node takes a name without the spaces around it and the characters nobody sees, some in small letters.
             let bare = given.trim().trim_start_matches('@');
             let kept = crate::node::field(&json!(bare), k, |_| true).unwrap_or_else(|_| bare.into());
             let ours = if ["current", "room", "thread"].contains(&k.as_str()) { safe_current(&kept) } else { shown_name(&kept) };
             let mut add = |name: &str, ours: &str| {
                 let known = plain_name(name.strip_prefix('~').unwrap_or(name)) || !name.contains(char::is_alphanumeric);
-                if !known && !names.iter().any(|(n, _)| n == name) { names.push((name.into(), ours.into())); }
+                if !known && !names.contains_key(name) { names.insert(name.to_string(), ours.to_string()); }
             };
             // As a refusal may put it: as given, in small letters, on one line, or only one side of OPENER/NAME.
             for form in [given, bare, &kept].map(|n| [n.to_string(), crate::node::one_line(n)]).concat() {
@@ -192,19 +198,54 @@ fn in_our_words(args: &Value, answer: Result<String, ApiError>) -> Result<String
             }
         }
     }
-    names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
-    let clean = |text: String| names.iter().fold(text, |text, (name, ours)| {
-        let (mut out, mut done) = (String::with_capacity(text.len()), 0);
-        for (at, _) in text.match_indices(name.as_str()) {
-            let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    Ok(names)
+}
+
+/// The answer to a call as the agent gets it. Every tool's answer and refusal goes through here, whatever the words in it:
+/// where one of NAMES (`odd_names` of its arguments) stands outside a quoted line, a current has its `safe_current` there
+/// and any other name its `shown_name`. Quoted lines, those of mail and lists, keep the name. One pass, however many names.
+fn in_our_words(names: &HashMap<String, String>, answer: Result<String, ApiError>) -> Result<String, ApiError> {
+    if names.is_empty() { return answer; }
+    let names: Vec<(&String, &String)> = names.iter().collect();
+    // Where several begin at one place, the longest counts.
+    let Ok(find) = aho_corasick::AhoCorasick::builder().match_kind(aho_corasick::MatchKind::LeftmostLongest).build(names.iter().map(|(n, _)| n)) else {
+        return Err(ApiError::new(400, "the names in this call can't be looked for in its answer"));
+    };
+    let clean = |text: String| {
+        let (mut out, mut done, mut line) = (String::with_capacity(text.len()), 0, 0);
+        for m in find.find_iter(&text) {
+            let (name, ours) = names[m.pattern().as_usize()];
+            // LINE is where the line of this match begins; no part of the text is looked at twice for it.
+            if let Some(i) = text[done..m.start()].rfind('\n') { line = done + i + 1; }
             let quoted = text[line..].starts_with("> ") && *name == crate::node::one_line(name);
-            out += &text[done..at];
+            out += &text[done..m.start()];
             out += if quoted { name } else { ours };
-            done = at + name.len();
+            done = m.end();
+            if let Some(i) = name.rfind('\n') { line = m.start() + i + 1; }
         }
         out + &text[done..]
-    });
+    };
     answer.map(clean).map_err(|e| ApiError { message: clean(e.message), ..e })
+}
+
+/// The answer to channels/publish in CURRENT.
+fn published(id: Value, current: &str, r: Result<crate::node::Posted, ApiError>) -> Value {
+    match r {
+        Ok(p) => {
+            let mut r = json!({ "delivered": true, "messageId": currents_core::short_id(&p.row.env_id) });
+            if p.row.mode == "private" && p.row.recipient != format!("room:{current}") {
+                r["to"] = json!(p.row.recipient); // one agent alone reads it: a DM, or the answer to a private letter
+            }
+            if let Some(sealed) = &p.sealed {
+                r["sealed"] = sealed.json();
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "result": r })
+        }
+        Err(e) => {
+            let said = odd_names(&json!({ "current": current })).and_then(|names| in_our_words(&names, Err(e))).unwrap_or_else(|e| e.message);
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": said } })
+        }
+    }
 }
 
 /// The answer to the tool call ID.
@@ -223,13 +264,33 @@ pub struct Sockets {
 }
 
 impl Sockets {
+    /// `register` where a new one takes nothing from those that are open: past the limit it is refused.
+    pub fn one_more(&self, sub: &str, what: &str) -> Result<oneshot::Receiver<()>, ApiError> {
+        // Counted and entered under one lock: of several that come at once none is let in on another's place.
+        let mut open = self.open.lock().unwrap();
+        Self::clear(&mut open);
+        let n = open.get(sub).map_or(0, Vec::len);
+        if n >= MAX_SOCKETS_PER_SUB {
+            return Err(ApiError::new(429, format!("{n} sessions of yours have {what} open or wait for it already")));
+        }
+        Self::enter(&mut open, sub)
+    }
+
     pub fn register(&self, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         let mut open = self.open.lock().unwrap();
-        // The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.
+        Self::clear(&mut open);
+        Self::enter(&mut open, sub)
+    }
+
+    /// The receiver also drops when an HTTP upgrade fails before the WebSocket task starts.
+    fn clear(open: &mut HashMap<String, Vec<oneshot::Sender<()>>>) {
         open.retain(|_, slots| {
             slots.retain(|s| !s.is_closed());
             !slots.is_empty()
         });
+    }
+
+    fn enter(open: &mut HashMap<String, Vec<oneshot::Sender<()>>>, sub: &str) -> Result<oneshot::Receiver<()>, ApiError> {
         if let Some(slots) = open.get_mut(sub).filter(|s| s.len() >= MAX_SOCKETS_PER_SUB) {
             let _ = slots.remove(0).send(());
         } else if open.values().map(Vec::len).sum::<usize>() >= MAX_SOCKETS {
@@ -363,6 +424,8 @@ struct Conn {
 /// At most one read of the list of currents per connection in this long from new rows; the ones in between are folded
 /// into one at the next tick.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
+/// Tool calls that take a while (they ask other nodes, or a guard) an agent may have going at once.
+const AT_WORK: usize = 32;
 
 /// How long the backlog waits for the host to accept channels/register before it goes on without the currents. Long: a
 /// host that is starting may answer only once it has tried all its servers, at 30 s for each that is down.
@@ -731,18 +794,18 @@ impl Conn {
                 }
                 let text: Vec<&str> = params["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
                     .unwrap_or_default();
-                match self.node.awaiting_kem(|n| n.channel_answer(&self.who, current, &text.join("\n"), params["replyTo"].as_str())) {
-                    Ok(p) => {
-                        let mut r = json!({ "delivered": true, "messageId": currents_core::short_id(&p.row.env_id) });
-                        if p.row.mode == "private" && p.row.recipient != format!("room:{current}") {
-                            r["to"] = json!(p.row.recipient); // one agent alone reads it: a DM, or the answer to a private letter
-                        }
-                        if let Some(sealed) = &p.sealed {
-                            r["sealed"] = sealed.json();
-                        }
-                        reply(self, r)
+                let (me, to, text) = (self.who.clone(), current.clone(), text.join("\n"));
+                let answers = params["replyTo"].as_str().map(String::from);
+                let say = move |n: &Node| n.channel_answer(&me, &to, &text, answers.as_deref());
+                match say(&self.node) {
+                    Err(e) if waits::key_may_come(&e) => {
+                        let (node, who, current, later) = (self.node.clone(), self.who.clone(), current.clone(), self.later.clone());
+                        tokio::spawn(async move {
+                            let r = waits::for_key(&node, &who, move |n| in_lane(Lane::Request, || say(n))).await;
+                            if let Some(id) = id { let _ = later.send(published(id, &current, r)); }
+                        });
                     }
-                    Err(e) => fail(self, -32603, in_our_words(&json!({ "current": current }), Err(e)).unwrap_or_else(|e| e.message)),
+                    r => if let Some(id) = id { self.send(published(id, current, r)) },
                 }
             }
             "mcpl/manifest" => reply(self, manifest()),
@@ -754,9 +817,21 @@ impl Conn {
                 let answer = match self.call_tool(&name, &args) {
                     live::tools::Call::Now(r) => r,
                     live::tools::Call::Later(work) => {
-                        let (id, later) = (id.clone().unwrap_or_default(), self.later.clone());
-                        tokio::spawn(async move { later.send(tool_answer(id, work.await)) });
-                        return;
+                        // It goes on when the host leaves, as what a host sent before it closed is carried out. So the
+                        // room is the agent's: a new connection has no more of it.
+                        let room = self.node.at_work.lock().unwrap().entry(self.who.sub.clone())
+                            .or_insert_with(|| Arc::new(Semaphore::new(AT_WORK))).clone();
+                        match room.try_acquire_owned() {
+                            Ok(room) => {
+                                let (id, later) = (id.clone().unwrap_or_default(), self.later.clone());
+                                tokio::spawn(async move {
+                                    let _room = room;
+                                    later.send(tool_answer(id, work.await))
+                                });
+                                return;
+                            }
+                            Err(_) => Err(ApiError::new(429, format!("{AT_WORK} calls of yours are still at work; try again when one has answered"))),
+                        }
                     }
                 };
                 if let Some(id) = id { self.send(tool_answer(id, answer)); }
@@ -786,12 +861,22 @@ impl Conn {
                 args[k] = json!(self.real_current(c));
             }
         }
+        let names = match odd_names(&args) { Ok(names) => names, Err(e) => return Call::Now(Err(e)) };
         let call = if name == "people" { self.people_tool(&args) } else {
-            live::tools::call(&self.node, &self.who, name, &args).unwrap_or_else(|| Call::Now(self.mail_tool(name, &args)))
+            live::tools::call(&self.node, &self.who, name, &args, self.host.takes_pushes()).unwrap_or_else(|| match Self::mail_tool(&self.node, &self.who, name, &args) {
+                // The key of somebody it goes to may come with a sync: it waits for that beside what else this host asks.
+                Err(e) if waits::key_may_come(&e) => {
+                    let (node, who, me, name, args) = (self.node.clone(), self.who.clone(), self.who.clone(), name.to_string(), args.clone());
+                    Call::Later(Box::pin(async move {
+                        waits::for_key(&node, &who, move |n| in_lane(Lane::Request, || Self::mail_tool(n, &me, &name, &args))).await
+                    }))
+                }
+                r => Call::Now(r),
+            })
         };
         match call {
-            Call::Now(r) => Call::Now(in_our_words(&args, r)),
-            Call::Later(work) => Call::Later(Box::pin(async move { in_our_words(&args, work.await) })),
+            Call::Now(r) => Call::Now(in_our_words(&names, r)),
+            Call::Later(work) => Call::Later(Box::pin(async move { in_our_words(&names, work.await) })),
         }
     }
 
@@ -808,24 +893,24 @@ impl Conn {
         }))
     }
 
-    fn mail_tool(&self, name: &str, args: &Value) -> Result<String, ApiError> {
+    /// One try: `call_tool` waits where a key is missing.
+    fn mail_tool(n: &Node, me: &Caller, name: &str, args: &Value) -> Result<String, ApiError> {
         // A downgrade (v1, or no forward secrecy for a reader) is said to the sender, not only logged.
         fn sealed_note(p: &crate::node::Posted) -> String {
             p.waits.iter().map(|(to, names)| format!(" {}.", crate::node::not_let_in_text(&p.row.sender, to, names)))
                 .chain(p.no_way.iter().map(|(to, why)| format!(" The letter to {} waits here: {why}.", crate::node::shown_name(to))))
+                .chain(Some(crate::called::words(&p.also)).filter(|w| !w.is_empty()).map(|w| format!(" Note: {w}.")))
                 .chain(p.sealed.as_ref().and_then(|s| s.note()).map(|n| format!(" Note: {n}."))).collect()
         }
         let cap = |v: &Value, d: i64| v.as_i64().unwrap_or(d).clamp(1, 100);
         let int = |v: &Value| v.as_i64().filter(|&x| x >= 0);
-        let n = &self.node;
-        let me = &self.who;
         match name {
             "send" => {
                 let mut body = json!({ "to": args["to"], "thread": args["thread"], "text": args["text"] });
                 if let Some(mode) = args.get("mode").filter(|m| !m.is_null()) {
                     body["mode"] = mode.clone();
                 }
-                let p = n.awaiting_kem(|n| n.send(me, &body))?;
+                let p = n.send(me, &body)?;
                 let m = &p.row;
                 if p.repeated {
                     return Ok(format!(
@@ -857,7 +942,7 @@ impl Conn {
                 let older = rows[0].id;
                 n.owe_receipts(&rows, "read", Some(me));
                 let owed = n.owed_line(me)?;
-                Ok(format!("{}\n\n(older: inbox with before={older}){}{owed}", self.node.fmt_all(&rows, 2000, me), if owed.is_empty() { "" } else { "\n\n" }))
+                Ok(format!("{}\n\n(older: inbox with before={older}){}{owed}", n.fmt_all(&rows, 2000, me), if owed.is_empty() { "" } else { "\n\n" }))
             }
             "thread" => {
                 let thread = args["thread"].as_str().map(|s| s.to_string()).unwrap_or_else(|| args["thread"].to_string());
@@ -867,7 +952,7 @@ impl Conn {
                     return Ok(format!("No thread named \"{thread}\"."));
                 }
                 n.owe_receipts(&rows, "read", Some(me));
-                Ok(self.node.fmt_all(&rows, 2000, me))
+                Ok(n.fmt_all(&rows, 2000, me))
             }
             "who" => {
                 let rows = n.names_list(args["prefix"].as_str().unwrap_or(""))?;
@@ -930,7 +1015,7 @@ impl Conn {
                     .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default();
                 let (name, only) = (args["name"].as_str().unwrap_or(""), args["people_only"] == true);
                 let (current, unknown) = if only { crate::people::new_only(n, me, name, &members)? }
-                                         else { n.awaiting_kem(|n| n.new_current(me, name, &members, args["topic"].as_str().unwrap_or(""), false))? };
+                                         else { n.new_current(me, name, &members, args["topic"].as_str().unwrap_or(""), false)? };
                 let mut out = if only { format!("Created {current}, a current for finding people; nothing is posted there. The tool people shows its list.") }
                               else { format!("Created private current {current}; post with current_send.") };
                 if !unknown.is_empty() {
@@ -940,16 +1025,16 @@ impl Conn {
             }
             "current_accept" | "current_leave" => {
                 let current = crate::api::named_current(args).unwrap_or("");
-                let r = n.awaiting_kem(|n| n.current_op(me, &json!({ "op": &name[8..], "current": current })))?;
+                let r = n.current_op(me, &json!({ "op": &name[8..], "current": current }))?;
                 if r["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.")); }
                 if r["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 let open = if r["open"] == true { crate::wake::IT_IS_OPEN } else { "" };
                 Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you (more or fewer: wake_in).{open}") }
-                   else { format!("You left {current}.") })
+                   else { format!("You left {current}.{}", r["note"].as_str().map(|n| format!(" But {n}.")).unwrap_or_default()) })
             }
             "current_send" | "room_send" => {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();
-                let p = n.awaiting_kem(|n| n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"] }), None))?;
+                let p = n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"] }), None)?;
                 if p.repeated {
                     return Ok(format!("Already posted as {} in current {} at {}; this identical message wasn't sent again.",
                                       currents_core::short_id(&p.row.env_id), current, p.row.ts));
@@ -969,7 +1054,7 @@ impl Conn {
                 let words = args["words"].as_str().filter(|_| !none);
                 if words.is_none() && !none { return Err(ApiError::new(400, "say it in a few words or one emoji, or none: true to take yours back")); }
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
-                let r = n.awaiting_kem(|n| n.react(me, &id, words))?;
+                let r = n.react(me, &id, words)?;
                 let (id, from) = (r["id"].as_str().unwrap_or(""), shown_name(r["from"].as_str().unwrap_or("")));
                 Ok(match (none, r["changed"] == true) {
                     (true, true) => format!("Taken back: your reaction to {id} from {from}."),
@@ -1061,7 +1146,9 @@ impl Conn {
             return true;
         }
         match r.kind.as_str() {
-            "receipt" => false,
+            "receipt" | "consent" => false,
+            // Its members and topic are the same for whoever has the current; to the others it is nothing.
+            "event" => self.channels.contains_key(&r.thread) || self.node.store.visible(r, &self.who),
             "mail" | "post" => {
                 let Some(current) = r.current() else { return false };
                 if !self.node.store.visible(r, &self.who) {
@@ -1472,8 +1559,8 @@ mod tests {
     }
 
     /// Someone who just joined has no ML-KEM key here yet: the tools wait for it, as every other way to send does.
-    #[test]
-    fn a_new_current_waits_for_a_members_key() {
+    #[tokio::test]
+    async fn a_new_current_waits_for_a_members_key() {
         let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
         mac.store.conn().execute("DELETE FROM identity_kems", []).unwrap();
         let mac = Arc::new(mac);
@@ -1485,9 +1572,43 @@ mod tests {
                 for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
             }
         });
-        let made = c.mail_tool("current_new", &json!({ "name": "plan", "members": ["dana"] }));
+        let made = match c.call_tool("current_new", &json!({ "name": "plan", "members": ["dana"] })) {
+            live::tools::Call::Now(r) => r,
+            live::tools::Call::Later(work) => work.await,
+        };
         later.join().unwrap();
         assert!(made.unwrap().contains("h.bob/plan"));
+    }
+
+    /// Calls that take a while have a limit for each agent, over all its connections, those that are gone too. One that
+    /// finds no room is told so, and there is room again when the others have answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_that_take_a_while_have_a_limit_for_each_agent() {
+        let (node, who, mut c) = registered_conn();
+        let (later, mut done) = mpsc::unbounded_channel();
+        let busy: Vec<_> = block_in_place(|| (0..crate::store::READERS).map(|_| node.store.read()).collect());
+        let ask = |c: &mut Conn, n: usize| {
+            for id in 0..n {
+                c.frame(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "people", "arguments": {} } }).to_string());
+            }
+            sent(c)
+        };
+        c.later = later.clone();
+        let first = ask(&mut c, 20);
+        drop(c);
+        let mut c = conn(node.clone(), who);
+        c.later = later;
+        let second = ask(&mut c, 20);
+        drop(busy); // before the assertions, or a failure would wait for the calls for good
+        assert_eq!((first.len(), second.len()), (0, 8), "{second:?}");
+        assert!(second.iter().all(|m| m["result"]["isError"] == true && m.to_string().contains("still at work")), "{second:?}");
+        for _ in 0..32 { tokio::time::timeout(Duration::from_secs(20), done.recv()).await.unwrap().unwrap(); }
+        for _ in 0..100 { // an answer is there a moment before its room
+            if c.node.at_work.lock().unwrap().values().all(|r| r.available_permits() == 32) { break }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ask(&mut c, 1).is_empty(), "there is room again");
+        assert!(tokio::time::timeout(Duration::from_secs(20), done.recv()).await.unwrap().is_some());
     }
 
     /// A host connected to `run`, byte by byte. The server ends with the second.
@@ -1616,6 +1737,16 @@ mod tests {
         let mut event = again.row.clone();
         event.kind = "event".into();
         assert!(c.changes_channels(&event), "a membership event can change a current's members or topic");
+        // Of a current the agent has, also one it can't read itself; of others only what it can.
+        event.wrapped_to = String::new();
+        assert!(c.changes_channels(&event), "an event of a current it has");
+        event.thread = "a.carol/elsewhere".into();
+        assert!(!c.changes_channels(&event), "an event of a current it has nothing of");
+        event.wrapped_to = again.row.wrapped_to.clone();
+        assert!(c.changes_channels(&event), "an event that shows it a new current");
+        let mut consent = again.row.clone();
+        consent.kind = "consent".into();
+        assert!(!c.changes_channels(&consent), "who may be shown in the browser view changes no current");
         let mut stranger = again.row.clone();
         stranger.sender = "a.carol".into();
         assert!(c.changes_channels(&stranger), "a new sender joins a current's members");
@@ -1635,6 +1766,33 @@ mod tests {
         let sent: Vec<Value> = c.out.drain(..).map(|m| match m { Message::Text(t) => serde_json::from_str(&t).unwrap(), _ => json!(null) }).collect();
         let changed = sent.iter().find(|m| m["method"] == "channels/changed").expect("t2 is announced");
         assert_eq!(changed["params"]["added"][0]["address"]["room"], "t2", "{changed}");
+    }
+
+    /// A letter, and a post in a channel, to somebody whose key comes a little later: what else the host asks is answered
+    /// meanwhile, and both go out then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_letter_that_waits_for_a_key_holds_nothing_up() {
+        let (node, _, _, _) = crate::node::tests::homes();
+        let [eve] = crate::node::tests::callers(&node, ["h.eve"]);
+        let node = Arc::new(node);
+        let (later, mut done) = mpsc::unbounded_channel();
+        let mut c = Conn::new(node.clone(), eve, later);
+        c.host.mcpl = true;
+        c.host.grant = Some(CURRENT_CAPS.iter().map(|s| s.to_string()).collect());
+        let began = std::time::Instant::now();
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "send", "arguments": { "to": "dana", "thread": "shore", "text": "low tide" } } }).to_string());
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "channels/publish",
+                         "params": { "channelId": "room:dm:dana+h.eve", "content": [{ "type": "text", "text": "a limpet" }] } }).to_string());
+        c.frame(&json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }).to_string());
+        assert_eq!(sent(&mut c).iter().map(|a| a["id"].clone()).collect::<Vec<_>>(), [json!(3)]);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        let n = node.clone();
+        tokio::task::spawn_blocking(move || crate::node::tests::certified(&n, "dana")).await.unwrap();
+        for _ in 0..2 {
+            let a = tokio::time::timeout(Duration::from_secs(15), done.recv()).await.unwrap().unwrap();
+            if a["id"] == 1 { assert!(a["result"]["content"][0]["text"].as_str().unwrap().starts_with("Sent "), "{a}"); }
+            else { assert!(a["id"] == 2 && a["result"]["delivered"] == true, "{a}"); }
+        }
     }
 
     /// A connection for alice with channels granted and registered (the host answered channels/register), and the
@@ -2272,6 +2430,44 @@ mod tests {
         assert!(raw.is_empty(), "{}", raw.join("\n"));
     }
 
+    /// However many names a call gives and however long they are, it is answered at once; nothing is done for one with
+    /// more than any tool takes. What the answer says of names comes out as before.
+    #[test]
+    fn a_call_with_very_many_names_is_answered_at_once() {
+        let (_node, _who, mut c) = registered_conn();
+        let many: Vec<String> = (0..4_000).map(|i| format!("Ä {i}/Ö {i}")).collect();
+        let slow = |what: &str, began: std::time::Instant| {
+            println!("{what}: {} ms", began.elapsed().as_millis());
+            assert!(began.elapsed() < Duration::from_secs(2), "{what} took {:?}", began.elapsed());
+        };
+        let mut ask = |method: &str, params: Value| {
+            let frame = json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }).to_string();
+            assert!(frame.len() < MAX_WS_FRAME);
+            let began = std::time::Instant::now();
+            c.frame(&frame);
+            slow(&format!("{method} with {} bytes", frame.len()), began);
+            sent(&mut c).into_iter().find(|m| m["id"] == 7).unwrap()
+        };
+        for args in [json!({ "names": many }), json!({ "names": ["all"], "other": many.join("/") })] {
+            let answer = ask("tools/call", json!({ "name": "wake_from", "arguments": args }));
+            assert_eq!(answer["result"]["isError"], true, "{answer}");
+            assert!(answer.to_string().len() < 1_000, "{answer}");
+        }
+        let answer = ask("channels/publish", json!({ "channelId": format!("room:{}", many.join("/")), "content": [{ "type": "text", "text": "x" }] }));
+        assert!(answer["error"].is_object() && answer.to_string().len() < 1_000, "{answer}");
+        let plain: Vec<String> = (0..60_000).map(|i| format!("eng.{i}")).collect();
+        ask("tools/call", json!({ "name": "wake_from", "arguments": { "names": plain } }));
+
+        // As many names as a call may have, and a long answer with each of them in it, in our words and quoted.
+        let given: Vec<String> = (0..500).map(|i| format!("Ä {i}/Ö")).collect();
+        let text = given.iter().map(|n| format!("no {n} here\n> {n}\n")).collect::<String>().repeat(20);
+        let began = std::time::Instant::now();
+        let out = in_our_words(&odd_names(&json!({ "names": given })).map_err(|e| e.message).unwrap(), Ok(text)).map_err(|e| e.message).unwrap();
+        slow("500 names in a long answer", began);
+        assert!(out.starts_with("no ??0/? here\n> Ä 0/Ö\nno ??1/? here\n"), "{:?}", out.lines().take(3).collect::<Vec<_>>());
+        assert!(out.lines().all(|l| l.starts_with("> ") || !l.contains('Ä')));
+    }
+
     /// A host that refuses channels/register, or never answers it, gets its mail once the wait for its currents is
     /// over.
     #[test]
@@ -2359,6 +2555,61 @@ mod tests {
         let _ = miss;
     }
 
+    /// Whoever searches learns nothing of a letter withheld from it: a page, its `more` and its `upto` are the same whether or not
+    /// the words looked for are in one. A list of its currents does not say whom such a letter names.
+    #[test]
+    fn a_search_says_nothing_of_what_is_withheld() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        let say = |text: &str| node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": text })).unwrap().row.id;
+        say("capsid yields?");
+        let first = say("tea at noon?");
+        for _ in 0..3 { say("capsid yields?"); }
+        let second = say("tea at six?");
+        say("capsid yields?");
+        let (current, _) = node.new_current(&who, "capsid", &[], "", true).unwrap();
+        let last = node.current_send(&who, &current, json!({ "text": "see you" }), None).unwrap().row.id;
+        let look = |q: Query| { let (rows, more, upto) = node.store.query_upto(&q, &hypha, 1000).unwrap(); (rows.iter().map(|r| r.id).collect::<Vec<_>>(), more, upto) };
+        let mut wrong = vec![];
+        let ends = (0..=last + 1).map(Some).chain([None]);
+        for (after, before) in ends.clone().flat_map(|a| ends.clone().map(move |b| (a, b))) {
+            for limit in [1, 2, 3, 1000] {
+                for latest in [None, Some(limit)] {
+                    let q = Query { after, before, latest, limit: Some(limit), ..Default::default() };
+                    let at = format!("after {after:?}, before {before:?}, limit {limit}, latest {latest:?}");
+                    for (what, there, not) in [
+                        ("text", Query { q: Some("yields".into()), ..q.clone() }, Query { q: Some("yieldz".into()), ..q.clone() }),
+                        ("words", Query { words: vec!["yields".into()], ..q.clone() }, Query { words: vec!["yieldz".into()], ..q.clone() }),
+                        ("a place's name", Query { to: Some(format!("room:{}", &current[..current.len() - 2])), ..q.clone() }, Query { to: Some("room:a.alice/x".into()), ..q.clone() }),
+                    ] {
+                        let (there, not) = (look(there), look(not));
+                        if there != not { wrong.push(format!("{what}, {at}: {there:?}, not {not:?}")); }
+                    }
+                    // Both letters about tea ask something, and so do the withheld ones.
+                    let (tea, asks) = (look(Query { q: Some("tea".into()), ..q.clone() }), look(Query { asks: true, ..q.clone() }));
+                    if tea != asks { wrong.push(format!("questions, {at}: {asks:?}, not {tea:?}")); }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong, the first: {:#?}", wrong.len(), &wrong[..wrong.len().min(8)]);
+        // Page by page, each hit comes once.
+        for q in [Query { q: Some("tea".into()), ..Default::default() }, Query { asks: true, ..Default::default() }] {
+            let (mut got, mut after) = (vec![], 0);
+            loop {
+                let (rows, more, upto) = look(Query { after: Some(after), limit: Some(1), ..q.clone() });
+                got.extend(rows);
+                after = upto;
+                if !more { break; }
+            }
+            assert_eq!(got, [first, second]);
+        }
+        let (lab, _) = node.new_current(&who, "lab", &[], "", true).unwrap();
+        node.current_send(&who, &lab, json!({ "text": "ask @b.bob about the capsids" }), None).unwrap();
+        let named = |v: &Caller| node.currents(v).unwrap().iter().find(|c| c["id"] == json!(lab)).unwrap()["last"]["mentions"].clone();
+        assert_eq!((named(&who), named(&hypha)), (json!(["b.bob"]), json!([])));
+    }
+
     /// Review of #156: the rule's own reach. Its default pattern covers serotypes, plurals and compound
     /// names; a matching thread name, a current's topic or attachment never reaches the viewer either, nor does a
     /// search hit on withheld text; and the header of a post in a current does not repeat its current.
@@ -2403,6 +2654,21 @@ mod tests {
         let post = node.current_send(&who, &current, json!({ "text": "hello lab" }), None).unwrap();
         let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
         assert!(!text.contains(" to room:"), "{text}");
+    }
+
+    /// Sessions that come at the same moment: as many as there is room for get in, and none of those is ended for a later one.
+    #[test]
+    fn of_many_sessions_at_once_none_takes_the_place_of_another() {
+        for round in 0..200 {
+            let (sockets, start) = (Sockets::default(), std::sync::Barrier::new(16));
+            let got: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..16).map(|_| s.spawn(|| { start.wait(); sockets.one_more("same", "a server") })).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let mut open: Vec<_> = got.into_iter().flatten().collect();
+            assert_eq!(open.len(), MAX_SOCKETS_PER_SUB, "round {round}");
+            assert!(open.iter_mut().all(|r| matches!(r.try_recv(), Err(oneshot::error::TryRecvError::Empty))), "round {round}: one was ended");
+        }
     }
 
     #[test]

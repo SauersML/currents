@@ -74,9 +74,9 @@ def main():
         check("all 130 letters arrive, once each and in their sender's order", not bad, str(bad)[:600])
         more = woken()
         wake = first + more
-        # A letter wakes only if its computer has woken moss less often than there are wakes left. So with ten that all go on
-        # writing, at least 55 of the 60 are used, whatever the order in which they come.
-        check("55 to 60 of them wake", 55 <= len(wake) <= 60, "%d wake" % len(wake))
+        # The first letter of each wakes beside the 60. A further one wakes only if its computer has had fewer of the 60 than are
+        # left. So with ten that all go on writing, at least 55 of the 60 are used, whatever the order in which they come.
+        check("65 to 70 of them wake", 65 <= len(wake) <= 70, "%d wake" % len(wake))
         by = {n: [t for s, t in wake if s == n] for n in SENDERS}
         check("of each sender the first ones, and at most ten", all(3 <= len(t) <= 10 and t == laps(n, 1, len(t)) for n, t in by.items()),
               {n: len(t) for n, t in by.items()})

@@ -112,7 +112,7 @@ class Sigstore:
                                             "validFor": {"start": "2020-01-01T00:00:00Z"}}]}
 
     def certificate(self, key, repo=REPO, ids=cr.IDS[REPO], workflow=cr.WORKFLOW, ref="refs/tags/" + TAG, runner="github-hosted", issuer=GITHUB,
-                    san=None, begins=NOW, ct_key=None, sct=True, purpose=ExtendedKeyUsageOID.CODE_SIGNING, ca=False, odd=False, by=None, leave_out=()):
+                    san=None, begins=NOW, ct_key=None, sct=True, extra_sct=(), purpose=ExtendedKeyUsageOID.CODE_SIGNING, ca=False, odd=False, by=None, leave_out=()):
         home = "https://github.com/" + repo
         signer = "%s/%s@%s" % (home, workflow, ref)
         said = {8: issuer, 9: signer, 11: runner, 12: home, 14: ref, 15: ids[0], 17: ids[1], 18: signer}
@@ -135,11 +135,16 @@ class Sigstore:
         issuer_key = by or self.issuer_key
         if sct:
             tbs = b.sign(issuer_key, hashes.SHA384()).tbs_certificate_bytes
-            ms, ct_key = int(begins.timestamp() * 1000) + 736, ct_key or self.ct_key
-            signature = sign(ct_key, struct.pack("!BBQH", 0, 0, ms, 1) + sha(der(self.issuer_key)) + struct.pack("!I", len(tbs))[1:] + tbs + b"\0\0")
-            one = b"\0" + sha(der(ct_key)) + struct.pack("!QH", ms, 0) + b"\x04\x03" + struct.pack("!H", len(signature)) + signature
-            many = struct.pack("!HH", len(one) + 2, len(one)) + one
-            b = b.add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.4.2"), b"\x04" + bytes([len(many)]) + many), False)
+            ms = int(begins.timestamp() * 1000) + 736
+            payload = struct.pack("!BBQH", 0, 0, ms, 1) + sha(der(self.issuer_key)) + struct.pack("!I", len(tbs))[1:] + tbs + b"\0\0"
+            items = b""
+            for k in tuple(extra_sct) + (ct_key or self.ct_key,):
+                signature = sign(k, payload)
+                one = b"\0" + sha(der(k)) + struct.pack("!QH", ms, 0) + b"\x04\x03" + struct.pack("!H", len(signature)) + signature
+                items += struct.pack("!H", len(one)) + one
+            many = struct.pack("!H", len(items)) + items
+            der_len = bytes([len(many)]) if len(many) < 128 else (bytes([0x81, len(many)]) if len(many) < 256 else b"\x82" + struct.pack("!H", len(many)))
+            b = b.add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.4.2"), b"\x04" + der_len + many), False)
         return b.sign(issuer_key, hashes.SHA384())
 
     def entry(self, body, at, index=5, size=11, log_key=None, promise_key=None, state_key=None):
@@ -301,6 +306,11 @@ def main():
     check("a right signature", code == 0 and said == "signature is right: built by SauersML/currents from v9.8.7", said)
     code, said = ask(folder, right, tag=None, roots=roots)
     check("without a version, it says which one", code == 0 and said.endswith("from v9.8.7"), said)
+    other_ct = ec.generate_private_key(ec.SECP256R1())
+    code, said = ask(folder, s.bundle(extra_sct=(other_ct,)), roots=roots)
+    check("a certificate logged in two CT logs, one of them ours", code == 0 and said.endswith("from v9.8.7"), said)
+    code, said = ask(folder, s.bundle(ct_key=other_ct, extra_sct=(ec.generate_private_key(ec.SECP256R1()),)), roots=roots)
+    check("refused: a certificate logged in two other CT logs", code == 1 and "log of certificates" in said, said)
     check("a certificate with a long name", ask(folder, s.bundle(ref="refs/tags/v9.8.7-" + "a" * 60), tag=None, roots=roots)[0] == 0)
     bad = [(i, n) for n in range(1, 18) for i in range(n) if ask(folder, s.bundle(log={"index": i, "size": n}), roots=roots)[0]]
     check("every place in logs of 1 to 17 entries", not bad, bad)

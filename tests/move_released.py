@@ -371,7 +371,8 @@ class Pair:
         rc, out = A.cl("restart")
         check("%s: another restart does nothing more" % tag, rc == 0 and "under" not in out, out[-400:])
         # Back to the release, and forth again.
-        A.install(self.release.argv(), "%s, back" % tag)
+        # As docs/old-name.md says it: the present installer with that version. (An installer from before 0.5.10 would want pip in our Python.)
+        A.install(["bash", self.build[1]] + self.release.argv()[2:], "%s, back" % tag)
         A.stop()
         check("%s, back: the node of the release runs in the new folder" % tag, A.start() and [d for d in (A.old, A.new) if os.path.isdir(d) and not os.path.islink(d)] == [A.new])
         rc, out = A.run(os.path.join(A.bin, "currents-node"), "--version")

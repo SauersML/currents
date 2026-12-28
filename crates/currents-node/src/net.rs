@@ -4957,11 +4957,12 @@ mod tests {
                 assert_eq!(found?, vec![]);
                 Ok(work.steps)
             };
-            let post = |to: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": "hello" })).map(|_| ()).unwrap();
-            for _ in 0..POSTS { post("eve"); }
+            // Each with a text of its own: the same one again within ten minutes is no new post.
+            let post = |to: &str, i: u64| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": format!("hello {i}") })).map(|_| ()).unwrap();
+            for i in 0..POSTS { post("eve", i); }
             let small = steps(&other)?;
             node.store.conn().execute("DELETE FROM alarms", [])?;
-            for _ in 0..POSTS { post(&there.join(",")); }
+            for i in 0..POSTS { post(&there.join(","), i); }
             let nobody = steps(&other)?;
             let waiting = node.unlisted(&home)?;
             assert_eq!(waiting.len() as u64, POSTS);
@@ -5068,7 +5069,10 @@ mod tests {
                 Ok(found.len())
             }).collect()
         };
-        let post = |to: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": "hello" })).unwrap().row.env_id.clone();
+        // Each with a text of its own: the same one again within ten minutes is no new post.
+        let n = std::cell::Cell::new(0);
+        let text = || { n.set(n.get() + 1); format!("hello {}", n.get()) };
+        let post = |to: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": text() })).unwrap().row.env_id.clone();
         let set = |id: &str, what: &str| node.store.conn().execute(&format!("UPDATE messages SET {what} WHERE env_id = ?"), [id]).unwrap();
         assert_eq!(same("nothing waits")?, [0, 0, 0]);
         let d = there.join(",");
@@ -5080,7 +5084,7 @@ mod tests {
         // A current: its posts, and those who are let in later by a grant.
         let event = Event::Create { private: true, history: History::Full, topic: String::new(), members: there[..8].iter().map(|n| n.to_string()).collect() };
         node.current_send(&who, "moss/plan", serde_json::json!({ "text": "a current" }), Some(&event)).unwrap();
-        for _ in 0..3 { node.current_send(&who, "moss/plan", serde_json::json!({ "text": "hello" }), None).unwrap(); }
+        for _ in 0..3 { node.current_send(&who, "moss/plan", serde_json::json!({ "text": text() }), None).unwrap(); }
         assert_eq!(same("eight in a current")?, [3, 2, 0]);
         node.current_op(&who, &serde_json::json!({ "op": "add", "current": "moss/plan", "members": ["e1"] })).unwrap();
         assert_eq!(same("the ninth by a grant")?, [6, 5, 0]);

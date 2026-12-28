@@ -733,7 +733,7 @@ mod tests {
 
         // The page of `currents ui`, whose calls come through /ui/api/x: a post, and a current.
         let page = ["/ui/api/messages", "/ui/api/currents/new", "/ui/api/rooms/new"];
-        let mut page: Vec<&str> = page.into_iter().chain(["/ui/api/ping", "/ui/api/me", "/ui/api/currents", "/ui/api/rooms", "/ui/api/files", "/ui/api/files/{id}", "/ui/api/read"]).collect();
+        let mut page: Vec<&str> = page.into_iter().chain(["/ui/api/ping", "/ui/api/me", "/ui/api/currents", "/ui/api/rooms", "/ui/api/files", "/ui/api/files/{id}", "/ui/api/read", "/ui/api/search"]).collect();
         let ui = include_str!("ui.rs").split("mod tests {").next().unwrap();
         let mut routes: Vec<&str> = ui.split(".route(").skip(1).map(|r| r.split('"').nth(1).unwrap()).collect();
         for l in [&mut page, &mut routes] { l.sort(); l.dedup(); }

@@ -3169,6 +3169,68 @@ def stopped_until_it_comes_back():
     print("ok: a node that is stopped: when it comes back, and until when the mark counts")
 
 
+def refused_in_a_restart():
+    """While another command restarts the node, its old program has ended and the new one isn't noted: that isn't a node that is off."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config = os.path.join(d, "node", "config.json")
+        os.makedirs(os.path.dirname(config))
+        with open(config, "w") as f:
+            f.write('{"api_listen": "127.0.0.1:9"}')
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        with open(os.path.join(d, "node", "node.pid"), "w") as f:
+            f.write("%d\n" % ended.pid)
+        im.default_config, im.MAIL, im.known_nodes, im.service_file = lambda: config, "http://127.0.0.1:9", lambda: {"http://127.0.0.1:9": "k"}, lambda c: None
+        im.STARTS_NODE, im.REFUSED_WAIT = False, 20
+        asked, up = [], threading.Event()
+
+        def ask():
+            asked.append(1)
+            if up.is_set():
+                return "here"
+            raise im.Refused("cannot reach it")
+        try:
+            im.when_back(ask)
+            raise AssertionError("no failure")
+        except im.Refused:
+            assert len(asked) == 1, asked  # nobody restarts it: it is off, and that is said at once
+        for comes in (True, False):
+            asked.clear()
+            up.clear()
+            held = threading.Event()
+
+            def restarts():
+                with im.setting_up(config):
+                    held.set()
+                    time.sleep(1.5)
+                    if comes:
+                        up.set()
+            t = threading.Thread(target=restarts)
+            t.start()
+            held.wait()
+            began = time.monotonic()
+            try:
+                assert im.when_back(ask) == "here" and comes and len(asked) > 1, asked
+            except im.Refused:
+                assert not comes and 1 < time.monotonic() - began < 15, (comes, time.monotonic() - began, asked)  # `currents stop` had it
+            t.join()
+    print("ok: a node that another command restarts is waited for, one that is off isn't")
+
+
+def started_this_moment():
+    """A program that was started this moment can still show the command line of the one that started it: it is looked at again."""
+    im = load()
+    if os.name == "nt":
+        return
+    im.started_pid, im.proc_start, lines = lambda c: 7, lambda pid: "1", ["python tests/client.py", "python tests/client.py", "/x/currents-node run /c.json"]
+    im.command_lines = lambda pids: {7: lines.pop(0) if len(lines) > 1 else lines[0]}
+    assert im.runs_node("/c.json")
+    lines[:] = ["another program"]
+    assert not im.runs_node("/c.json")
+    print("ok: a node that was started this moment is known as one")
+
+
 def codex_thread_by_itself():
     # `notify on codex` in a terminal: with one thread known, that one; with several, a whole line for each.
     im = load()
@@ -6501,4 +6563,6 @@ if __name__ == "__main__":
     a_person_only_looks()
     cut_off_while_reading()
     reset_before_the_answer()
+    refused_in_a_restart()
+    started_this_moment()
     stopped_until_it_comes_back()

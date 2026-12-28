@@ -2253,9 +2253,13 @@ def when_back(ask, reads=False):
                 raise
             if isinstance(e, Refused) and not _handover and wake_own_node():
                 continue
+            waits = may
             if may is None:
-                may = REFUSED_WAIT > 0 and MAIL in known_nodes() and own_may_return()
-            if not may or time.monotonic() >= until:
+                known = REFUSED_WAIT > 0 and MAIL in known_nodes()
+                waits = known and own_being_set_up()  # looked at first: once that is over, its program is noted
+                if not waits:
+                    waits = may = known and own_may_return()
+            if not waits or time.monotonic() >= until:
                 raise
         time.sleep(0.25)
 
@@ -2417,6 +2421,21 @@ def settle(ident):
             _behind = "none has answered yet. What is in the way: currents check"
     except (Fail, OSError, ValueError, KeyError, TypeError):
         pass
+
+
+def own_being_set_up():
+    # Whether another command is starting, restarting or stopping this computer's node just now. In a restart the old program
+    # has ended for a moment and the new one isn't noted yet, which looks like a node that is off.
+    config = default_config()
+    if not has_config(config) or not at_own_address(config):
+        return False
+    try:
+        with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time()):
+            return False
+    except TimeoutError:
+        return True
+    except OSError:
+        return False
 
 
 def own_may_return():
@@ -3932,8 +3951,14 @@ def runs_node(config):
         return False
     if os.name == "nt":
         return bool(node_processes(config))
-    said = command_lines([pid]).get(pid, "")
-    return not said.strip() or config in said
+    until = time.monotonic() + 0.5
+    while True:
+        said = command_lines([pid]).get(pid, "")
+        if not said.strip() or config in said:
+            return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.05)  # started this moment, it can still show the command line of what started it
 
 
 def command_lines(pids=None):

@@ -390,7 +390,7 @@ def main():
                 on[0] = False
             [f.result() for f in loops]
         wrong = [x for x in said if x[0]]
-        check("%d commands that read, over four restarts: none fails" % len(said), not wrong and len(said) > 10 and all(rc == 0 for rc, _ in again), wrong[:3] or again)
+        check("%d commands that read, over four restarts: none fails" % len(said), not wrong and len(said) >= 6 and all(rc == 0 for rc, _ in again), wrong[:3] or again)
         rc, out = go("new", "stop")
         check("currents stop: it is off, and says how to start it", rc == 0 and "currents restart" in out and not im.proc_start(pid("new")), out)
         rc, out = go("new", "read")

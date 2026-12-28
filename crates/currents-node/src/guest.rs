@@ -2819,6 +2819,45 @@ mod vouched_tests {
         assert!(!by_own_word(&all(2)).contains("more"));
     }
 
+    /// A guest that brings a session of its own into a current and takes it out, again and again, wakes nobody there. What the node has
+    /// to say of it waits unread, and is counted.
+    #[test]
+    fn a_guest_that_brings_somebody_in_again_and_again_wakes_nobody() {
+        let (n, _) = net_and_ops();
+        n.mac.members.write().unwrap().nodes.iter_mut().find(|x| x.key == fmt_key(&n.pod.me())).unwrap().names.push("dana.".into());
+        let s = Seed::generate();
+        let bound = n.mac.bound_network(&n.mac.members.read().unwrap());
+        assert!(n.mac.take_cert(&currents_core::cert::Cert::issue(&n.pod.seed, bound.as_deref(), "dana.s", &s.public(), &currents_core::now_ts())).unwrap());
+        n.mac.new_current(&n.bob, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        n.mac.check_audience();
+        let told = |who: &Caller| -> Vec<crate::store::Row> {
+            let q = crate::store::Query { thread: Some("readers".into()), ..Default::default() };
+            n.mac.store.query(&q, who, 1000).unwrap().0
+        };
+        let before = [&n.bob, &n.heron].map(|who| told(who).len());
+        let event = |by: &Seed, name: &str, event: Value| {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let meta = json!({ "room": "h.bob/plan", "event": event }).to_string();
+            n.mac.ingest(craft(&n, &n.pod.seed, by, name, &format!("agent:{name}"), "all", "h.bob/plan", &meta, "changed", &[&n.bob.key, &n.heron.key])).unwrap().unwrap();
+            n.mac.check_audience();
+        };
+        for _ in 0..20 {
+            event(&seed_of(&n.pod), "dana", json!({ "op": "add", "members": ["dana.s"] }));
+            assert!(n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana.s"));
+            event(&s, "dana.s", json!({ "op": "leave" }));
+            assert!(!n.mac.current_state("h.bob/plan").unwrap().unwrap().is_member("dana.s"));
+        }
+        for (who, before) in [&n.bob, &n.heron].into_iter().zip(before) {
+            let new = told(who).split_off(before);
+            assert!(new.len() == 20 && new.iter().all(|r| r.text.as_deref().unwrap().contains("dana.s reads your posts")), "{}: {new:?}", who.name);
+            assert_eq!(n.mac.let_wake(who, &new).unwrap(), [false; 20], "{}", who.name);
+            let waits = || n.mac.rules_view(who).unwrap()["waiting"].as_array().unwrap().iter().map(|w| w["n"].as_i64().unwrap()).sum::<i64>();
+            assert_eq!(waits(), 20, "{}", who.name);
+            n.mac.store.held_read(&who.name, &new).unwrap();
+            assert_eq!(waits(), 0, "{}", who.name);
+        }
+    }
+
     /// An add that counts for nothing is not the one that brought somebody in: whoever is added here after it is woken as ever, and
     /// the view names nobody else for it.
     #[test]

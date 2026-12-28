@@ -2824,7 +2824,7 @@ impl Node {
             if let Some(n) = currents_core::addr::items(to).find(|n| key_is_coming(members, n)) {
                 return Err(ApiError::new(409, format!("{n}{KEY_COMING}")));
             }
-            if currents_core::addr::items(to).any(|n| currents_core::addr::same(n, currents_core::wire::NOTICE_SENDER)) {
+            if currents_core::addr::items(to).any(|n| currents_core::addr::same(&n, currents_core::wire::NOTICE_SENDER)) {
                 return Err(ApiError::new(400, "nothing was sent: this letter is from your own node, and nobody reads an answer to it"));
             }
             return Err(ApiError::new(400, "no trusted agent matches the private recipient (a new one is known here within a minute, once the nodes have synced)"));

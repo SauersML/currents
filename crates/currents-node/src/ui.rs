@@ -622,7 +622,7 @@ async fn search(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): R
     let turn = tokio::time::timeout(PAUSE, s.ui.searches.clone().acquire_owned()).await.ok().and_then(Result::ok)
         .ok_or_else(|| ApiError::new(503, "this computer is busy with other searches just now; try again in some seconds"))?;
     // The turn ends with the work, also when nobody waits for the answer any more.
-    Ok(json_resp(blocking(&s.node, move |n| { let _turn = turn; Ok(n.search(&who, &ask)?.json(n)) }).await?, 200))
+    Ok(json_resp(blocking(&s.node, move |n| { let _turn = turn; Ok(n.search(&who, &ask)?.json(n, &who)) }).await?, 200))
 }
 
 /// GET /ui/api/files/{id}: an attachment. With ?open=1 somebody opens it: it is fetched if it waited for that, and stays when

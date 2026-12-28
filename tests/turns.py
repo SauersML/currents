@@ -115,6 +115,18 @@ def main():
         check("read ends with how to answer, and that nothing wakes one here", rc == 0 and "the last one for now." in out
               and "currents reply ID" in last[0] and "begin each turn with" in last[1], out)
 
+        rc, out, _ = go("fern", "check", CURRENTS_EPHEMERAL="1")
+        end("fern")
+        check("check starts the node to look, and sends nobody in circles after one that ends with each turn", "it runs and answers" in out
+              and "currents restart" not in out and "The node was started, nothing else was changed." in out, out)
+        check("  it has reached moss by then", re.search(r"^other computer +good: ", out, re.M), out)
+        rc, out, _ = go("fern", "check", CURRENTS_EPHEMERAL="0")
+        check("  elsewhere it only looks, and says that the node isn't running", rc == 1 and "it isn't running: currents restart" in out
+              and "Nothing was changed." in out and not (pid("fern") and im.proc_start(pid("fern"))), out)
+        rc, out = turn("exchange", "wren")
+        check("exchange with somebody unknown says how two computers come into one network", rc == 1 and "they invite you" in out
+              and "currents invite --name wren" in out and "/api/" not in out, out)
+
         # Set back to an earlier copy: what was read, written and learned since is gone there.
         shutil.copytree(at("fern"), at("copy"), ignore=shutil.ignore_patterns("*.lock"))  # Windows lets nobody read one that is held
         go("moss", "send", "--to", "fern", "after the copy, to fern.")

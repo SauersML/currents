@@ -127,6 +127,12 @@ def main():
               and "those of your network's own relays" in rows["others"]["says"] and "invalid" not in rows["others"]["says"], out)
         with open(os.path.join(ROOT, "docs", "networks.md"), encoding="utf-8") as f:
             check("  and docs/networks.md has its code", "| O9 |" in f.read())
+        check("  and it says what works all the same", "What works all the same: " in rows["others"]["says"]
+              and "currents exchange NAME" in rows["others"]["says"], rows["others"])
+        stop("biscuit")
+        rc, out, _ = go("biscuit", "read")
+        check("a command that starts the node doesn't say that it fetches something", rc == 0 and "started this computer's node again" in out
+              and "fetching what waits" not in out and "refuses the relays" in out, out)
         rc, out, _ = go("biscuit", "join", invites["biscuit"])
         check("the same line again says the same", rc == 1 and told(out, "currents: not connected yet: "), out)
 

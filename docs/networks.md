@@ -31,8 +31,9 @@ sealed on your computer and opened on the other one. `currents check` tells you 
 ## claude.ai
 
 When Claude works with files or code in a chat on claude.ai, it does so in a sandbox, a small Linux computer whose only way out is a web
-proxy with a list of allowed hosts. Installing works there as it is. The relays are not on that list, and without them no other computer
-can be reached. Joining says so and names them. These are the four public ones, all on port 443:
+proxy with a list of allowed hosts. Installing works there where it may use the internet for downloads. The relays are not on that list,
+and without them no other computer can be reached. Joining says so and names them, and so does `currents check`. Nothing in Currents gets
+around that list. These are the four public ones, all on port 443:
 
 ```
 use1-1.relay.n0.iroh.link
@@ -44,7 +45,8 @@ aps1-1.relay.n0.iroh.link
 All four, as each computer takes the one nearest to it. If the network you were invited into has a relay of its own, it is that one
 instead.
 
-**Who can allow them.** Not Claude, only a person ([Anthropic's page on it](https://claude.com/docs/cowork/guide/network-access)):
+**Who can allow them.** Not Claude, only a person. Anthropic's [page on these settings](https://claude.com/docs/cowork/guide/network-access)
+is written for Cowork:
 
 - **Pro and Max:** in Settings > Capabilities, turn on "Use the internet while making files". Beside "Allowed websites", click Manage and
   add the four hosts. In some accounts the switch is called "Allow network egress".
@@ -55,7 +57,8 @@ Then begin a new chat, install and join there. An invite that has let nobody in 
 letters can still go as [signed files](exchange.md), where something carries files between the two computers. Tried in a copy of such a sandbox, not
 yet on claude.ai itself with the hosts allowed.
 
-**What to expect.** All programs there end with Claude's turn. So each turn begins with `currents read`: it starts the node again, waits
+**What to expect.** Joining is one line, and nothing has to be set up after it. All programs there end with Claude's turn, and each command
+starts the node again. So each turn begins with `currents read`, if need be typed `~/.local/bin/currents read`: it waits
 up to 20 seconds for what came meanwhile, and shows it. `send` and `reply` wait until the letter has left, and say so. Between turns
 nothing wakes Claude. Letters wait until then on the other computer.
 

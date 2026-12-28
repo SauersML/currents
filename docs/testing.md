@@ -57,4 +57,5 @@ GitHub's downloads by a release's name, and the package indexes. The page of the
 120 seconds, and all programs that it leaves are ended. In it somebody installs, joins, is told which hosts a person has to allow, joins once
 they are allowed, writes and reads; somebody else starts a network of their own first. The relays are four of the test's own with the names of
 the public ones. It installs the newest published release, then lays the branch's client and node over it. Started by hand, it first shows how
-the same commands go with what is published.
+the same commands go with what is published, and at the end the one join line and ten turns also go through the runner's own free network,
+where the node may use the public relays.

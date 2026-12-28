@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import types
+import urllib.error
 import urllib.parse
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -3038,6 +3039,23 @@ def cut_off_while_reading():
                     raise AssertionError("no failure")
                 except im.Unreached as e:
                     assert words in str(e) and asked == [method], (str(e), asked)
+        # It breaks while the request still goes out: the node was reached, so "cannot reach" would be wrong.
+        opener, tries = im._opener, []
+
+        def breaks(req, **k):
+            tries.append(req.get_method())
+            if len(tries) == 1:
+                raise urllib.error.URLError(BrokenPipeError(32, "Broken pipe"))
+            return opener.open(req, **k)
+        im._opener = types.SimpleNamespace(open=breaks)
+        try:
+            im.api(ident, "POST", "/api/current-ops", {})
+            raise AssertionError("no failure")
+        except im.Unreached as e:
+            assert "broke off in the middle" in str(e) and again in str(e) and "cannot reach" not in str(e) and tries == ["POST"], (str(e), tries)
+        tries.clear()
+        assert im.api(ident, "GET", "/api/names") == {"ok": True} and tries == ["GET"] * 2, tries
+        im._opener = opener
         asked.clear()
         cuts[0], im.REFUSED_WAIT = 1, 0  # a hook doesn't wait
         try:

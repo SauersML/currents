@@ -3,7 +3,8 @@
 of earlier releases, also while either of them runs, and currents.cmd passes on to it; a release from before it brings its .cmd back; a
 program of that name that isn't ours stays.
 
-  python3 tests/command_exe.py DIST      DIST: a build's files, as for -From. It has a home folder of its own
+  python3 tests/command_exe.py DIST [OLDER]      DIST: a build's files, as for -From. OLDER: those of a version before 0.5.13 that isn't
+                                                 published, with its install.ps1, to go back to as well. It has a home folder of its own
 
 At the end it prints how long a call takes with the .cmd of v0.5.9 and with currents.exe.
 """
@@ -94,6 +95,11 @@ def main():
                     raise
                 time.sleep(5)
 
+    back = {tag: (script, ("-Tag", tag)) for tag, script in theirs.items()}
+    if sys.argv[2:]:
+        older = os.path.abspath(sys.argv[2])
+        back["the version in OLDER"] = (os.path.join(older, "install.ps1"), ("-From", older))
+
     def path(name):
         return os.path.join(bins, name)
 
@@ -143,12 +149,12 @@ def main():
         check("currents.exe is the program that SHA256SUMS names", hashlib.sha256(f.read()).hexdigest() == lines["currents-node-x86_64-windows.exe"])
     times(run, path, cmd_before, os.path.join(home, ".currents"))
 
-    for tag, script in theirs.items():
-        install("back to %s by today's installer" % tag, ours, "-Tag", tag)
+    for tag, (script, options) in back.items():
+        install("back to %s by today's installer" % tag, ours, *options)
         check("back: only the .cmd is there", there() == BEFORE, there())
         starts("back", BEFORE)
         install("this build again", ours, "-From", dist)
-        install("back to %s by its own installer" % tag, script, "-Tag", tag)
+        install("back to %s by its own installer" % tag, script, *options)
         starts("back by its own", NEW)
         install("and this build again", ours, "-From", dist)
         starts("again", NEW)

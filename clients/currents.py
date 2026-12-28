@@ -10699,7 +10699,7 @@ class Caller:
     def __init__(self, env):
         self.p = subprocess.Popen([sys.executable, *isolation(), "-X", "utf8", "-c", START, os.path.abspath(__file__), "calls"], env=env,
                                   encoding="utf-8", errors="replace", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.said, self.errors, self.mark = queue.Queue(), [], None
+        self.said, self.errors, self.mark, self.writer = queue.Queue(), [], None, None
         self.threads = [threading.Thread(target=self.listen, daemon=True), threading.Thread(target=self.complaints, daemon=True)]
         for t in self.threads:
             t.start()
@@ -10713,13 +10713,17 @@ class Caller:
         for line in self.p.stderr:
             self.errors = self.errors[-20:] + [line]
 
-    def run(self, req, until):
-        began = False
+    def ask(self, req):
         try:
             self.p.stdin.write(json.dumps(req) + "\n")
             self.p.stdin.flush()
         except (OSError, ValueError):
             pass  # it has ended: what it said before comes now
+
+    def run(self, req, until):
+        # Written beside the waiting: a helper that hangs reads nothing, and a long letter doesn't fit into the pipe.
+        began, self.writer = False, threading.Thread(target=self.ask, args=(req,), daemon=True)
+        self.writer.start()
         while True:
             line = self.said.get(timeout=max(0, until - time.monotonic()))
             if line is None:
@@ -10735,6 +10739,8 @@ class Caller:
         try:
             if kill:
                 self.p.kill()
+            if self.writer:
+                self.writer.join(5)  # it holds the pipe; without a reader it ends
             self.p.stdin.close()
         except OSError:
             pass

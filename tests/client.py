@@ -4486,6 +4486,27 @@ def remove_with_config_port():
     print("ok: remove --config uses the configured node address on a non-default port")
 
 
+def helper_that_reads_nothing():
+    """A helper of the mail tools that hangs before it has read a long letter: the call is given up in time, and the helper ends."""
+    im, started = load(), []
+    im.START = "import time; time.sleep(30)"
+
+    class Seen(im.Caller):
+        def __init__(self, env):
+            super().__init__(env)
+            started.append(self.p)
+    im.Caller = Seen
+    t = time.monotonic()
+    try:
+        im.Calls(dict(os.environ)).run(["send"], "x" * 300000, {}, 2)
+        raise AssertionError("an answer from nobody")
+    except queue.Empty:
+        pass
+    assert time.monotonic() - t < 15, "given up only after %.0f s" % (time.monotonic() - t)
+    assert len(started) == 1 and started[0].poll() is not None, started
+    print("ok: a helper that hangs before it has read a long letter is given up in time")
+
+
 def forget_ipv6_loopback():
     # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
     im = load()
@@ -5428,6 +5449,7 @@ if __name__ == "__main__":
     claude_waiter_stops_when_gone()
     wake_short_pages()
     remove_with_config_port()
+    helper_that_reads_nothing()
     forget_ipv6_loopback()
     socket_timeout_handled()
     join_sh_sets_up_again()

@@ -199,6 +199,17 @@ def main():
             failed, said = tools.call("who")
             check("a process that was killed while nobody asked it anything is not noticed", not failed and "fern" in said, said[-300:])
 
+            # One that hangs while it waits, and then is given more than fits into a pipe.
+            stopped = calls()[-1]
+            os.kill(stopped["pid"], signal.SIGSTOP)
+            t = time.monotonic()
+            failed, said = tools.call("send", to="fern", text="x" * 300000)
+            check("a helper that no longer reads is given up in time", failed is True and "did not answer within 8 seconds" in said
+                  and time.monotonic() - t < 14, "%.0f s: %s" % (time.monotonic() - t, said[-300:]))
+            check("and it is gone", soon(lambda: not alive(stopped), timeout=10), stopped)
+            failed, said = tools.call("who")
+            check("and the next call works", not failed and "fern" in said, said[-300:])
+
         # An update.
         install(2, seconds=8)
         failed, said = tools.call("who")

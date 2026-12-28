@@ -59,7 +59,6 @@ const FROM_MEMBER: &str = "from_member";
 pub(crate) const GUESTS_THREAD: &str = "guests";
 
 /// What a guest's node may be told of agents (`Node::told_to`).
-#[derive(Default)]
 struct Told {
     /// The keys whose ML-KEM records it has use for.
     keys: HashSet<PublicKey>,
@@ -816,6 +815,11 @@ impl Node {
     /// sessions of the agent that invited it.
     pub(crate) fn named_for(&self, peer: &PublicKey, guest: &Scope) -> Result<HashSet<(String, String)>> {
         Ok(self.told_to(peer, guest)?.named.clone())
+    }
+
+    /// A letter that waited here has gone out: whom it is for may know its writer now. It is no new row, so `told_to` doesn't see it.
+    pub(crate) fn forget_told(&self) {
+        self.guests.lock().unwrap().keys.clear();
     }
 
     fn told_to(&self, peer: &PublicKey, guest: &Scope) -> Result<Arc<Told>> {
@@ -1667,6 +1671,11 @@ mod tests {
         assert!(!has(&n));
         n.mac.post(&n.tests, &json!({ "to": "dana", "mode": "private", "text": "later", "delay_s": 300 })).unwrap();
         assert!(!has(&n), "it waits");
+        n.mac.release_due(currents_core::now_millis() + 301_000);
+        assert!(has(&n), "it has gone out");
+        // Another one waits, and one that goes out at once.
+        let n = net();
+        n.mac.post(&n.tests, &json!({ "to": "dana", "mode": "private", "text": "later", "delay_s": 300 })).unwrap();
         n.mac.post(&n.tests, &json!({ "to": "dana", "mode": "private", "text": "now" })).unwrap();
         assert!(has(&n), "it wrote");
         let n = net();

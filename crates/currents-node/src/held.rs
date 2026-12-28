@@ -243,6 +243,7 @@ impl Node {
                 // Its day can be over by now, if this node was off.
                 if self.standing(&env)? == Standing::Late { self.store.mark_late(env.day(), std::slice::from_ref(&env.id))?; }
                 if !self.store.let_go(&env, seen)? { continue }
+                self.forget_told();
                 let _ = self.outbound.try_send(env);
                 return Ok(());
             };

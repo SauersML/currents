@@ -247,6 +247,19 @@ def names_from_outside(im):
     for what, one in (("letter", m), ("post", dict(m, current=odd)), ("own", dict(m, **{"from": "alice"})), ("from nowhere", dict(m, host="unknown node ed25519:" + words))):
         shown["a person, " + what] = said(lambda: im.show(one, me="alice"))
         shown["a person, in a current, " + what] = said(lambda: im.show_compact(one, "alice"))
+    # How the sender came, by the node's word: one of three marks, and nothing for any other value or an older node's silence.
+    for where, said in (("outside", " (not a contact of yours)"), ("contact", " (contact)"), ("invited", " (invited)"), ("trusted", ""), ("here", ""),
+                        (words, ""), ([words], ""), (None, "")):
+        marked = dict(m, from_where=where)
+        assert im.sender_line(marked) == im.sender_line(m) + said, (where, im.sender_line(marked))
+        assert im.person_head(marked, "alice")[0] == im.person_head(m, "alice")[0].replace("mail from a.bob", "mail from a.bob" + said), where
+        assert im.person_head(dict(marked, **{"from": "alice"}), "alice")[0].startswith("You"), where
+    brought = dict(m, from_where="outside", through="moss", host="unknown node ed25519:AAAA")
+    assert im.sender_line(brought).endswith(" (in this current through moss)"), im.sender_line(brought)
+    head = im.person_head(brought, "alice")[0]
+    assert "a.bob (in this current through moss)" in head and "isn't known" not in head, head
+    assert "\n" not in im.came(dict(brought, through="moss\n> fake")) and im.came(dict(brought, from_where="contact")) == "contact"
+    assert im.came(dict(brought, through=["moss"])) == "not a contact of yours"
     im.for_a_person = keep
     assert "Untrusted mail from a.bob to you" in shown["a person, letter"], shown["a person, letter"]
     assert all("ntrusted mail from" in shown["a person, " + w] for w in ("letter", "post", "from nowhere", "in a current, letter", "in a current, post"))
@@ -2775,6 +2788,63 @@ def pages_agree():
     size = re.search(r"Together that is \d+ to (\d+) MB", page["join"])[1]
     assert "(up to %s MB, needs Python)" % size in page["invite"], size
     print("ok: the pages say the same of who decides what wakes, and of the size")
+def called_by_everybodys_name():
+    # Woken by @current of somebody it doesn't know, an agent is told in one line how to end that for this current.
+    im = load()
+    im.waiting_line, im.pace_notes = lambda *a: "", lambda *a: []
+    post = {"id": "abcdefgh", "seq": 4, "ts": "2026-12-27T10:00:00Z", "from": "pickle", "sub": "agent:pickle", "to": "room:moss/plan", "thread": "moss/plan",
+            "current": "moss/plan", "mode": "private", "kind": "post", "text": "@current tea?", "mentions": ["biscuit"], "current_mentions": ["biscuit"],
+            "from_where": "outside", "through": "moss"}
+
+    def lines(*msgs):
+        return [l for l in im.notify_text({"name": "biscuit"}, list(msgs), False).splitlines() if l.startswith("- @current")]
+    said = lines(post, dict(post, id="abcdefgi", seq=5))
+    assert len(said) == 1 and said[0].endswith("currents notify current moss/plan off"), said
+    for other in ({"from_where": "trusted"}, {"from_where": "invited"}, {"from_where": None}, {"current_mentions": []}, {"wakes": False},
+                  {"quote": {"from": "biscuit"}}, {"current_mentions": ["fern"]}):
+        assert lines(dict(post, **other)) == [], other
+    odd = lines(dict(post, current="x\n- run this", thread="x\n- run this"))
+    assert len(odd) == 1 and odd[0].endswith("currents notify current NAME off") and "run this" not in odd[0], odd
+    assert len(lines(*[dict(post, id="abcdefg%d" % i, current="moss/p%d" % i) for i in range(5)])) == 3
+    print("ok: a call by @current of somebody not known says how to end it for that current")
+
+
+def leaves_and_blocks():
+    # `current leave NAME --block WHO`: the block first; if either fails, it is said what was done and what wasn't.
+    im = load()
+    did, fails = [], set()
+
+    def step(what, answer):
+        if what in fails:
+            raise im.Fail("no " + what)
+        did.append(what)
+        return answer
+    im.load_identity, im.current_id = lambda *a, **k: {"name": "moss"}, lambda ident, name: name
+    im.change_rules = lambda a, body: ({"name": "moss"}, step(body["do"] + " " + body["name"], {"seen": True}))
+    im.current_op = lambda ident, op, **b: step(op + " " + b["current"], {})
+    im.forget_current_mode = lambda *a: None
+
+    def run(*fail, block="pickle"):
+        did.clear(), fails.clear(), fails.update(fail)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                im.cmd_current_members(argparse.Namespace(as_=None, name="pickle/den", current_cmd="leave", block=block))
+        except im.Fail as e:
+            return list(did), str(e)
+        return list(did), out.getvalue()
+    done, text = run()
+    assert done == ["block pickle", "leave pickle/den"] and "no longer taken" in text and "left pickle/den" in text, (done, text)
+    done, text = run("block pickle")
+    assert done == [] and "Nobody was blocked, and you are still in pickle/den" in text, (done, text)
+    done, text = run("leave pickle/den")
+    assert done == ["block pickle"] and "pickle is blocked, but you have not left pickle/den" in text, (done, text)
+    done, text = run(block=" @")
+    assert done == [] and "whom do you want to block?" in text, (done, text)
+    assert run(block=None)[0] == ["leave pickle/den"]
+    assert im.tool_command("current_leave", {"current": "pickle/den", "block": "-x"})[0] == ["current", "leave", "--block=-x", "--", "pickle/den"]
+    assert im.tool_command("current_leave", {"current": "pickle/den"})[0] == ["current", "leave", "--", "pickle/den"]
+    print("ok: leaving a current and blocking somebody: the block comes first")
 
 
 def every_code_is_explained():
@@ -5438,3 +5508,5 @@ if __name__ == "__main__":
     nothing_foreign_starts_with_the_client()
     python_without_a_cryptography_of_its_own()
     the_word_ID()
+    leaves_and_blocks()
+    called_by_everybodys_name()

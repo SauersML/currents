@@ -642,6 +642,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
 pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> Vec<Value> {
     let since = node.store.receipts_since().unwrap_or(i64::MAX);
     let (mut places, mut missing) = (HashMap::new(), HashMap::<String, Vec<(String, i64, String)>>::new());
+    let mut how = crate::node::Came::to(node, who);
     let not_out = node.store.not_out(rows.iter().map(|r| &r.env_id)).unwrap_or_else(|e| { tracing::warn!("letters that have not gone out: {e:#}"); Default::default() });
     let reacted = node.store.with_reactions(rows).unwrap_or_else(|e| { tracing::warn!("reactions: {e:#}"); Default::default() });
     rows.iter().map(|r| {
@@ -653,6 +654,8 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         // The node that wrote and signed the envelope, by this host's name for it.
         m["host"] = json!(node.host_name(&r.writer));
         m["node"] = json!(r.writer);
+        m["from_where"] = json!(node.from_where(who, r)); // this node's word; nothing in a letter gets here
+        if let Some(name) = how.through(r) { m["through"] = json!(name); }
         for f in m["files"].as_array_mut().into_iter().flatten() {
             if f["id"].as_str().is_some_and(|id| !node.store.holds_blob(id).unwrap_or(true)) {
                 f["missing"] = json!(true); // not fetched from another node yet
@@ -694,7 +697,7 @@ async fn search(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery)
     for k in ["q", "from", "current", "since"] {
         ask[k] = json!(p.get(k));
     }
-    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n))).await?, 200))
+    Ok(json_resp(blocking(&s.node, move |n| Ok(n.search(&who, &ask)?.json(n, &who))).await?, 200))
 }
 
 /// GET /api/questions?from=me or ?to=me [&since=TIME]: questions without an answer (`Node::questions`).

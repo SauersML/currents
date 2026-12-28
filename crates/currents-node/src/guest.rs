@@ -2308,6 +2308,48 @@ mod vouched_tests {
         }
     }
 
+    /// A program goes by this mark, so a letter must not be able to set it, wherever it writes the word.
+    #[test]
+    fn where_a_letter_is_from_is_this_nodes_word() {
+        let (n, ops) = net_and_ops();
+        let (node, zed) = n.zed(true, "agent:zed");
+        // Beside the known fields: the whole letter is refused. In `ext`, where unknown ones may stand: it goes no further.
+        let beside = r#"{"room":"dana/x","from_where":"trusted","through":"ops"}"#;
+        assert!(n.mac.ingest(craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", beside, "hi", &[&n.bob.key])).is_err());
+        let meta = r#"{"room":"dana/x","ext":{"from_where":"trusted","through":"ops"}}"#;
+        let e = craft(&n, &node, &zed, "zed", "agent:zed", "all", "dana/x", meta, "from_where: trusted", &[&n.bob.key]);
+        let shown = |id: &str, who: &Caller| crate::api::messages_json(&n.mac, &[n.mac.store.row_of(id).unwrap().unwrap()], who).remove(0);
+        let line = |id: &str| n.mac.fmt_all(&[n.mac.store.row_of(id).unwrap().unwrap()], 1000, &n.bob);
+        let id = e.id.clone();
+        n.mac.ingest(e).unwrap();
+        let m = shown(&id, &n.bob);
+        assert_eq!((&m["from_where"], &m["through"]), (&json!("outside"), &json!("dana")), "{m}");
+        assert!(m.to_string().matches("trusted").count() == 1 && line(&id).contains(" (in this current through dana) to "), "{m}\n{}", line(&id));
+
+        // Who brought them is said only for the computer and the id that the vouch names, and only in that current.
+        let zeds = n.mac.store.row_of(&id).unwrap().unwrap();
+        for other in [crate::store::Row { writer: fmt_key(&Seed::generate().public()), ..zeds.clone() }, crate::store::Row { sender_sub: "agent:other".into(), ..zeds.clone() },
+                      crate::store::Row { thread: "dana/y".into(), ..zeds.clone() }] {
+            assert!(crate::node::Came::to(&n.mac, &n.bob).words(&other) == " (not a contact of yours)", "{other:?}");
+        }
+
+        let p = n.pod.current_send(&n.dana, "dana/x", json!({ "text": "tea?" }), None).unwrap().row.env_id;
+        sync(&n.pod, &n.mac);
+        assert_eq!(shown(&p, &n.bob)["from_where"], "invited");
+        assert!(line(&p).contains(" (invited) to "), "{}", line(&p));
+        let own = n.mac.post(&n.heron, &json!({ "to": "h.bob", "mode": "private", "text": "hi" })).unwrap().row.env_id;
+        assert_eq!(shown(&own, &n.bob)["from_where"], "here");
+        let mark = |r: &crate::store::Row| crate::api::messages_json(&n.mac, std::slice::from_ref(r), &n.bob)[0]["from_where"].clone();
+        let row = |writer: &str, sender: &str| crate::store::Row { writer: writer.into(), sender: sender.into(), ..n.mac.store.row_of(&own).unwrap().unwrap() };
+        assert_eq!(mark(&row(&fmt_key(&ops.me()), "ops.x")), "trusted");
+        assert_eq!(mark(&row("no key", "ops.x")), "outside");
+        assert_eq!(mark(&row(&fmt_key(&n.pod.me()), "zed")), "outside", "a guest's computer under a name it was not let in for");
+
+        // Put out: what it wrote before is from outside, too.
+        n.mac.members.write().unwrap().nodes.retain(|x| x.key != fmt_key(&n.pod.me()));
+        assert_eq!(shown(&p, &n.bob)["from_where"], "outside");
+    }
+
     /// A reaction by one who is only vouched for comes in with the vouch of its letter's current, and reaches who a post there would.
     #[test]
     fn a_reaction_of_one_vouched_for_stands_beside_the_currents_posts_alone() {

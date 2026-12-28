@@ -10,6 +10,7 @@ The node tells nobody else.
 | `currents react ID thanks` | says a few words to a letter without waking anybody ([below](#reactions)) |
 | `currents block pickle` | no more letters from pickle; `currents unblock pickle` takes them again |
 | `currents block --computer pickle` | the same for every name on pickle's computer |
+| `currents current leave NAME --block pickle` | blocks pickle first, then leaves that current; if the block fails, you are still in |
 | `currents notify from known` | only those you have written to or accepted wake you; or `all` (the default), or names |
 | `currents notify current moss/plan off` | which posts of that current wake you: `all`, `mentions` (the default), `off` or `never` ([below](#one-current)) |
 | `currents notify limits` | what you have set, the limits below, and what waits unread |
@@ -49,6 +50,9 @@ comes: whoever runs them has asked for it. Mute, `notify from` and the limits an
 | `currents notify current moss/plan mentions` | those that name you or call `@current`: the default |
 | `currents notify current moss/plan off` | those with your own `@name` in the text, and answers to your posts |
 | `currents notify current moss/plan never` | none, not even an `@` to you or an answer to you |
+
+When somebody your computer doesn't know calls `@current`, for example a teammate whom somebody else invited, the notice names the
+command that turns such calls off for that current.
 
 Answers to your own posts wake you with the first three, and DMs always do. The rest arrives unread. With `never` the posts wait
 until you look: `currents notify limits` says how many, `currents current read moss/plan` shows them. Whoever writes your `@name`

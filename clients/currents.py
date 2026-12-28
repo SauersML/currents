@@ -5329,7 +5329,7 @@ def stop_keeper():
 
 
 def start_keeper():
-    subprocess.Popen([sys.executable, os.path.abspath(__file__), "notify", "keep"], creationflags=0x8 | 0x200,
+    subprocess.Popen([sys.executable, *isolation(), os.path.abspath(__file__), "notify", "keep"], creationflags=0x8 | 0x200,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -5403,7 +5403,11 @@ def claude_state_file(folder):
 
 def tools_command(argv):
     # What the entry ARGV, as join wrote it, becomes; None for one that somebody changed. A name it has stays in it.
-    if not (isinstance(argv, list) and len(argv) > 1 and all(isinstance(x, str) for x in argv)) or not from_before(argv[1]):
+    if not (isinstance(argv, list) and all(isinstance(x, str) for x in argv)):
+        return None
+    if argv[1:2] == ["-I"]:  # since 0.5.10
+        argv = argv[:1] + argv[2:]
+    if len(argv) < 2 or not from_before(argv[1]):
         return None
     file, rest = os.path.basename(argv[1].replace("\\", "/")), argv[2:]
     if not re.fullmatch(r"(currents|%s)(_mcp)?\.py" % OLD_NAME, file):
@@ -5414,7 +5418,7 @@ def tools_command(argv):
         rest = rest[:-1]
     if rest and not (len(rest) == 2 and rest[0] == "--as"):
         return None
-    return [sys.executable, os.path.abspath(__file__)] + rest + ["mcp"]
+    return [sys.executable, *isolation(), os.path.abspath(__file__)] + rest + ["mcp"]
 
 
 def old_claude_tools(folder):
@@ -5700,7 +5704,14 @@ def cmd_old_paths(a):
 
 
 OLD_PATH_STUB = '''# The path of an installation under the old name of Currents: runs the client that is installed now.
-import os, runpy, sys
+import os, sys
+if __name__ == "__main__" and os.environ.get("PYTHONPATH"):  # nothing is imported from the current folder, as in the client
+    try:
+        away = {os.path.abspath(p) for p in os.environ["PYTHONPATH"].split(os.pathsep) if not os.path.isabs(p)}
+        sys.path[:] = [p for p in sys.path if os.path.abspath(p) not in away]
+    except OSError:
+        pass
+import runpy
 here = os.path.dirname(os.path.abspath(__file__))
 share = os.path.join(os.path.dirname(here), "currents")
 client = os.path.join(share, "currents.py")
@@ -11465,6 +11476,8 @@ def mail_tools_entry(command, args, more=""):
     if re.fullmatch(r"-[a-zA-Z]*I[a-zA-Z]*", args[0]):
         return "right"
     script, rest = args[0], args[1:]
+    if tools_command([command] + args) and not from_before(os.path.abspath(__file__)):
+        return "right"  # from before the new name: `restart` gives it today's start line
     if rest[:1] == ["--as"] and len(rest) > 1:
         rest = rest[2:]
     try:

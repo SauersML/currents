@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""An installation from when Currents was called islandmail, brought over by `currents restart`: pretend homes as v0.4.4, v0.5.0 and
-v0.5.8 left them, with mail in the store and the node started by launchd (macOS), systemd or cron (Linux), or by hand. Killed at every
+"""An installation from when Currents was called islandmail, brought over by `currents restart`: pretend homes as v0.4.4, v0.5.0,
+v0.5.8 and v0.5.10 left them, with mail in the store and the node started by launchd (macOS), systemd or cron (Linux), or by hand. Killed at every
 step and run again, twice in a row, with a full disk, with a node that hangs, with its mail held by somebody else, with the start
 refused, with letters sent while the node is away, and set up by hand (own service file, a link for the folder, CURRENTS_DIR, two folders). After each all mail is there, the
 key is the same, the old paths lead to the new folder, and exactly one node runs.
@@ -27,6 +27,8 @@ from names import Tools
 from two_nodes import check, free_port, report, suite_args, wait_for
 
 WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
+# What the client puts before its own path, where this Python finds its package that way (since 0.5.10).
+ISOLATED = [] if subprocess.run([sys.executable, "-I", "-c", "import cryptography"], stderr=subprocess.DEVNULL).returncode else ["-I"]
 LETTERS = ["the kettle sings at %d" % n for n in range(1, 6)]
 STEPS = ["planned", "preparing start", "preparing config", "prepared", "stopped", "held", "linked", "moved", "config", "put", "login", "started", "cleaning", "done"]
 BACK = ["back", "back-stopped", "back-put", "back-login", "back-config", "back-unlinked", "back-moved", "cleaning", "back-done"]  # when it doesn't start
@@ -195,6 +197,8 @@ class Home:
 
     def __init__(self, a, work, version, by):
         self.a, self.by, self.version = a, by, version
+        self.late = version == "v0.5.10"  # everything has the new name but the folders
+        self.named = [] if self.late else ["--as", "moss"]
         self.work = os.path.realpath(work)
         self.dir = os.path.join(self.work, "Jane O'Neil" if by == "hand" and not WINDOWS else "jane")
         self.kept, self.state = self.dir + "-kept", os.path.join(self.work, "state")
@@ -287,10 +291,32 @@ class Home:
         self.put(".pi/agent/extensions/pi-islandmail.ts", "// islandmail: written by islandmail.py notify install pi, and rewritten or removed by notify install/off.\n")
         self.put(".pi/agent/extensions/pi-islandmail.config.json", json.dumps({"preview": False, "identities": [{"name": "moss", "python": py, "client": me,
                  "url": "http://127.0.0.1:%d" % self.api, "dir": self.old}]}))
+        if self.late:
+            self.late_programs(py, os.path.join(share, "currents.py"), q)
         path = os.path.join(self.old, "notify.json")
         with open(path, "w") as f:
             json.dump({"agents": {"moss": {"off": False}}}, f)
         os.chmod(path, 0o600)
+
+    def late_programs(self, py, me, q):
+        # As 0.5.10 left them where 0.4 had been first: the new names, python -I, and paths into the folder that is still called islandmail.
+        for name in (".claude/skills/islandmail", ".pi/agent/extensions"):
+            shutil.rmtree(os.path.join(self.dir, *name.split("/")))
+        hook = " ".join([q(py), '-I -c "import runpy"', q(me), "--as moss notify hook"])
+        group = [{"hooks": [{"type": "command", "command": hook, "asyncRewake": True, "timeout": 604800}]}]
+        self.put(".claude/settings.json", json.dumps({"model": "opus", "permissions": {"allow": ["mcp__currents__read", "Bash(ls)"], "deny": ["mcp__currents__send"]},
+                 "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}] + group, "SessionStart": group, "UserPromptSubmit": group}}, indent=2))
+        self.put(".claude.json", json.dumps({"numStartups": 7, "mcpServers": {"birds": {"type": "stdio", "command": "birds", "args": []},
+                 "currents": {"type": "stdio", "command": py, "args": ["-I", me, "mcp"], "env": {}}}}))
+        self.put(".codex/config.toml", 'model = "o5"\n\n[mcp_servers.currents]\ncommand = %s\nargs = ["-I", %s, "mcp"]\nstartup_timeout_sec = 40\n\n'
+                 '[mcp_servers.currents.tools.send]\napproval_mode = "approve"\n\n[mcp_servers.birds]\ncommand = "birds"\n' % (json.dumps(py), json.dumps(me)))
+        self.put(".gemini/config/hooks.json", json.dumps({"mine": {"Stop": []}, "currents-moss": {"enabled": True, "Stop": [{"type": "command", "command": hook + " --harness antigravity"}]}}))
+        tools = {"mcpServers": {"birds": {"command": "birds"}, "currents": {"command": py, "args": ["-I", me, "--as", "moss", "mcp"]}}}
+        self.put(".gemini/config/mcp_config.json", json.dumps(tools))
+        self.put(".gemini/settings.json", json.dumps(dict(tools, theme="moss")))
+        self.put(".pi/agent/extensions/pi-currents.ts", "// currents: written by currents.py notify install pi, and rewritten or removed by notify install/off.\n")
+        self.put(".pi/agent/extensions/pi-currents.config.json", json.dumps({"preview": False, "identities": [{"name": "moss", "python": py, "client": me,
+                 "start": ["-I", "-c", "import runpy"], "url": "http://127.0.0.1:%d" % self.api, "dir": self.old}]}))
 
     def put(self, name, text):
         path = os.path.join(self.dir, *name.split("/"))
@@ -422,17 +448,18 @@ class Home:
             must(s["permissions"] == {"allow": ["mcp__currents__read", "Bash(ls)"], "deny": ["mcp__currents__send"]}, "rules")
             c = json.loads(self.get(".claude.json"))
             must(sorted(c["mcpServers"]) == ["birds", "currents"] and c["numStartups"] == 7
-                 and c["mcpServers"]["currents"]["args"] == [self.a.currents, "--as", "moss", "mcp"], "claude mcp")
+                 and c["mcpServers"]["currents"]["args"] == [*ISOLATED, self.a.currents, *self.named, "mcp"], "claude mcp")
         t = self.get(".codex/config.toml")
         must("islandmail" not in t and "startup_timeout_sec = 40" in t and '[mcp_servers.currents.tools.send]\napproval_mode = "approve"' in t
-             and "[mcp_servers.birds]" in t and '"--as", "moss", "mcp"]' in t, "codex")
+             and "[mcp_servers.birds]" in t and "args = [%s]" % ", ".join(map(json.dumps, [*ISOLATED, self.a.currents, *self.named, "mcp"])) in t, "codex")
         g = json.loads(self.get(".gemini/config/hooks.json"))
         must(sorted(g) == ["currents-moss", "mine"], "antigravity")
         for f in (".gemini/config/mcp_config.json", ".gemini/settings.json"):
             g = json.loads(self.get(f))
-            must(sorted(g["mcpServers"]) == ["birds", "currents"] and g["mcpServers"]["currents"]["args"][:4] == [self.a.currents, "--as", "moss", "mcp"]
+            must(sorted(g["mcpServers"]) == ["birds", "currents"] and g["mcpServers"]["currents"]["args"][:4 + len(ISOLATED)] == [*ISOLATED, self.a.currents, "--as", "moss", "mcp"]
                  and g.get("theme") == ("moss" if "settings" in f else None), f)
-        must(sorted(os.listdir(os.path.join(self.dir, ".pi", "agent", "extensions"))) == ["pi-currents.config.json", "pi-currents.ts"], "pi")
+        there = sorted(os.listdir(os.path.join(self.dir, ".pi", "agent", "extensions")))
+        must([f for f in there if not f.endswith(".changed")] == ["pi-currents.config.json", "pi-currents.ts"], "pi")  # ours there is no release's
         p = json.loads(self.get(".pi/agent/extensions/pi-currents.config.json"))
         must(p["preview"] is False and p["identities"][0]["dir"] == self.new, "pi config")
         return check(what, not wrong, wrong)
@@ -835,8 +862,8 @@ def main():
     kinds = ["hand"] if WINDOWS else [KIND, "hand"] + ([] if MAC else ["cron"])
     homes = []
     try:
-        for i, version in enumerate(("v0.4.4", "v0.5.0", "v0.5.8")):
-            by = kinds[i % len(kinds)] if version != "v0.5.8" else kinds[0]
+        for i, version in enumerate(("v0.4.4", "v0.5.0", "v0.5.8", "v0.5.10")):
+            by = kinds[i % len(kinds)] if i < 2 else kinds[0]
             os.makedirs(os.path.join(work, version))
             h = Home(a, os.path.join(work, version), version, by)
             homes.append(h)

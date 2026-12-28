@@ -2338,7 +2338,8 @@ impl Round {
 
 /// The peers that say they have something, by their turn. A few syncs start at a time, computers trusted in full first and then whoever
 /// waits longest: when 200 guests say so at once, or go on saying so, this node still serves its own agents, and no guest is left out.
-/// The price: the loop comes round each 350 ms while hints wait, so the last of 200 guests has its turn after about 9 s.
+/// The price: the loop comes round each 350 ms while hints wait, so the last of 200 guests has its turn after about 9 s,
+/// and after about 18 s on a computer with two processors or fewer, where half as many start.
 #[derive(Default)]
 struct Hints {
     waiting: HashMap<[u8; 32], u64>,
@@ -2358,11 +2359,14 @@ impl Hints {
 
     fn remove(&mut self, peer: &[u8; 32]) -> bool { self.waiting.remove(peer).is_some() }
 
-    /// The next few of those that MAY start now.
-    fn next(&self, may: impl Fn(&[u8; 32]) -> bool, guest: impl Fn(&[u8; 32]) -> bool) -> std::collections::HashSet<[u8; 32]> {
+    /// How many start at a time on a computer with so many processors.
+    fn few(processors: usize) -> usize { if processors > 2 { Round::FEW } else { Round::FEW / 2 } }
+
+    /// The next FEW of those that MAY start now.
+    fn next(&self, few: usize, may: impl Fn(&[u8; 32]) -> bool, guest: impl Fn(&[u8; 32]) -> bool) -> std::collections::HashSet<[u8; 32]> {
         let mut all: Vec<_> = self.waiting.iter().filter(|(k, _)| may(k)).map(|(k, turn)| (guest(k), *turn, *k)).collect();
         all.sort_unstable();
-        all.into_iter().take(Round::FEW).map(|(.., k)| k).collect()
+        all.into_iter().take(few).map(|(.., k)| k).collect()
     }
 }
 
@@ -3420,6 +3424,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
         let mut next = tokio::time::Instant::now();
         let mut hints = Hints::default();
         let mut sessions = Sessions::<Kept>::new();
+        let few = Hints::few(std::thread::available_parallelism().map_or(1, |n| n.get()));
         let (mut round, mut step, mut hint_step) = (Round::default(), next, next);
         loop {
             turn.fetch_add(1, Relaxed);
@@ -3460,7 +3465,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             let due = if periodic || now >= step { step = now + Round::STEP; round.next() } else { vec![] };
             let known: std::collections::HashSet<[u8; 32]> = peers.iter().map(|p| *p.as_bytes()).collect();
             hints.waiting.retain(|k, _| known.contains(k));
-            let hinted = if now >= hint_step { hints.next(|k| !sessions.has(k), |k| c.node.members.read().unwrap().is_scoped(k)) } else { Default::default() };
+            let hinted = if now >= hint_step { hints.next(few, |k| !sessions.has(k), |k| c.node.members.read().unwrap().is_scoped(k)) } else { Default::default() };
             if !hinted.is_empty() { hint_step = now + Round::STEP; }
             for &peer in &peers {
                 let running = sessions.has(peer.as_bytes());
@@ -3548,19 +3553,25 @@ mod tests {
     #[test]
     fn of_many_that_hint_a_few_start_at_a_time_and_each_has_its_turn() {
         let peers: Vec<[u8; 32]> = (0..200).map(|_| Seed::generate().public()).collect();
-        let (mut hints, mut had) = (Hints::default(), std::collections::HashSet::new());
-        for _ in 0..200usize.div_ceil(Round::FEW) {
-            hints.extend(peers.iter().copied()); // all of them, over and over
-            let now = hints.next(|_| true, |_| true);
-            assert_eq!(now.len(), Round::FEW);
-            for p in now { assert!(hints.remove(&p)); had.insert(p); }
+        let mut hints = Hints::default();
+        for (processors, few) in [(1, 4), (2, 4), (3, 8), (64, 8)] {
+            assert_eq!(Hints::few(processors), few, "with {processors} processors");
+            let mut had = std::collections::HashSet::new();
+            for _ in 0..200 / few {
+                hints.extend(peers.iter().copied()); // all of them, over and over
+                let now = hints.next(few, |_| true, |_| true);
+                assert_eq!(now.len(), few);
+                for p in now { assert!(hints.remove(&p)); had.insert(p); }
+            }
+            assert_eq!(had.len(), 200);
+            hints.waiting.clear();
         }
-        assert_eq!(had.len(), 200);
-        assert!(hints.next(|_| false, |_| true).is_empty() && hints.has(&peers[0]), "one whose sync runs waits");
+        hints.extend(peers.iter().copied());
+        assert!(hints.next(8, |_| false, |_| true).is_empty() && hints.has(&peers[0]), "one whose sync runs waits");
         let own = Seed::generate().public();
         hints.extend(peers.iter().copied().chain([own]));
-        assert!(!hints.next(|_| true, |_| true).contains(&own), "as a guest it would be the last");
-        assert!(hints.next(|_| true, |k| *k != own).contains(&own), "a computer trusted in full goes before all guests");
+        assert!(!hints.next(8, |_| true, |_| true).contains(&own), "as a guest it would be the last");
+        assert!(hints.next(8, |_| true, |k| *k != own).contains(&own), "a computer trusted in full goes before all guests");
     }
 
     /// 40 guests that hint at the same moment: their syncs don't all start at once.

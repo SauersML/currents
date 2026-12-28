@@ -2993,7 +2993,7 @@ def a_person_only_looks():
 def cut_off_while_reading():
     """The node ends in the middle of an answer: what only reads is asked again, what writes isn't, and says so."""
     im = load()
-    asked, cuts, reset = [], [0], [False]
+    asked, cuts, reset, status = [], [0], [False], [200]
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3004,8 +3004,8 @@ def cut_off_while_reading():
         def do_GET(self):
             asked.append(self.command)
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            body = b'{"ok": true}'
-            self.send_response(200)
+            body = b'{"ok": true}' if status[0] == 200 else b'{"error": "server error"}'
+            self.send_response(status[0])
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if cuts[0]:
@@ -3039,6 +3039,25 @@ def cut_off_while_reading():
                     raise AssertionError("no failure")
                 except im.Unreached as e:
                     assert words in str(e) and asked == [method], (str(e), asked)
+        # An error of the node's own: a node can have it after it has done what was asked, a letter stored, say. Nobody is left to think
+        # that nothing came of it, and nothing is asked twice.
+        status[0] = 500
+        for method, path, words in (("POST", "/api/current-ops", again), ("POST", "/api/messages", "within 10 minutes it is one letter"), ("GET", "/api/names", "")):
+            asked.clear()
+            try:
+                im.put_letter(ident, {}, []) if path == "/api/messages" else im.api(ident, method, path, {} if method == "POST" else None)
+                raise AssertionError("no failure")
+            except im.Fail as e:
+                said = im.for_the_person(e)
+                assert said.startswith("server error") and words in said and asked == [method] and ("all the same" in said) == bool(words), (said, asked)
+        status[0] = 400  # a refusal is one
+        for ask in (lambda: im.put_letter(ident, {}, []), lambda: im.api(ident, "POST", "/api/current-ops", {})):
+            try:
+                ask()
+                raise AssertionError("no failure")
+            except im.Fail as e:
+                assert "all the same" not in str(e), str(e)
+        status[0] = 200
         # It breaks while the request still goes out: the node was reached, so "cannot reach" would be wrong.
         opener, tries = im._opener, []
 

@@ -1019,8 +1019,17 @@ fn put_envelope(db: &Connection, json: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// While this is set, a thread that holds the store for a write can't read a row outside of a transaction, as when the store
+    /// becomes unreadable right after a letter is in it.
+    pub(crate) static UNREADABLE_ONCE_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The row whose `clause` matches; the first parameter is the text cap.
 fn row_by(db: &Connection, clause: &str, args: impl rusqlite::Params) -> Result<Option<Row>> {
+    #[cfg(test)]
+    if UNREADABLE_ONCE_WRITTEN.with(|u| u.get()) && WRITING.with(|w| w.get()) && db.is_autocommit() { anyhow::bail!("made up: the store can't be read") }
     Ok(db.prepare_cached(&format!("SELECT {COLS} FROM messages WHERE {clause}"))?.query_row(args, read_row).optional()?)
 }
 
@@ -1549,8 +1558,9 @@ impl Store {
                 return Ok(None);
             }
             put_envelope(&tx, &json)?;
+            let row = row_by(&tx, "env_id = ?", params![MAX_TEXT, env.id])?;
             tx.commit()?;
-            return row_by(&db, "env_id = ?", params![MAX_TEXT, env.id]);
+            return Ok(row);
         };
         let parents = serde_json::to_string(&h.parents)?;
         let currents_core::Attest { sig, key, cert, .. } = &h.attest;
@@ -1598,11 +1608,10 @@ impl Store {
         if let Some(due) = extra.alarm {
             tx.execute("INSERT OR IGNORE INTO alarms (env_id, due) VALUES (?, ?)", params![env.id, due])?;
         }
+        // Read before the end of the transaction: an error after it would say "server error" of a letter that is stored.
+        let row = if replay { None } else { row_by(&tx, "env_id = ?", params![MAX_TEXT, env.id])? };
         tx.commit()?;
-        if replay {
-            return Ok(None);
-        }
-        row_by(&db, "env_id = ?", params![MAX_TEXT, env.id])
+        Ok(row)
     }
 
     pub fn last_id(&self) -> Result<i64> {

@@ -31,7 +31,7 @@ fn next(count: u32, ran: Duration) -> u32 {
 /// image is malformed" was in the log then, and a command got a server error. So they are left out; on Windows they don't run.
 pub fn end() -> ! {
     #[cfg(unix)]
-    unsafe { libc::_exit(0) }
+    unsafe { libc::_exit(0) };
     #[cfg(not(unix))]
     std::process::exit(0)
 }

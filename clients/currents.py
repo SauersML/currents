@@ -2744,6 +2744,9 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
                 again = not attempt and certify_missing(ident, e)
             except Fail as e2:
                 e, again = e2, False
+            # The node met an error of its own, at times only after it had done what was asked.
+            if not again and str(e).startswith("500 ") and not only_reads(method, path) and path != "/api/messages":
+                raise Fail("%s. It may have been done all the same: look before you try it again" % e) from None
             if not again:
                 raise Fail("%s%s" % (e, key_left_log(ident, e))) from None
 
@@ -3192,12 +3195,15 @@ def sealing_time(files):
 
 
 def put_letter(ident, body, files):
-    # A letter that got no answer may have gone out: whoever wrote it has to hear that before they send it again.
+    # A letter that got no answer, or an error of the node's own, may have gone out: whoever wrote it has to hear that before they send
+    # it again.
     try:
         return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
     except (Refused, Barred):
         raise
-    except (Unreached, TimeoutError, ConnectionError) as e:
+    except (Fail, TimeoutError, ConnectionError) as e:
+        if isinstance(e, Fail) and not isinstance(e, Unreached) and not str(e).startswith("500 "):
+            raise
         raise Fail("%s. The letter may have gone out all the same. %s" % (
             e, "Before you send it again, look with: currents sent" if files else "You can send the very same again: within 10 minutes it is one letter")) from None
 

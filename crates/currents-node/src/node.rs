@@ -6155,6 +6155,20 @@ pub(crate) mod tests {
         assert_eq!(node.post(&who, &post).unwrap().row.env_id, after.row.env_id);
     }
 
+    /// Whoever hears of an error sends again: so a letter that is stored is never answered with one because it can't be read back.
+    #[test]
+    fn a_letter_that_is_stored_is_never_answered_with_an_error() {
+        let (mut node, alice, _, _, _rx) = setup();
+        node.opts.identities.get_mut().unwrap().push(("a.alice".into(), alice.clone()));
+        let who = node.verify(&agent_token(&alice, &node.me())).unwrap();
+        let last = node.store.last_id().unwrap();
+        crate::store::UNREADABLE_ONCE_WRITTEN.with(|u| u.set(true));
+        let said = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "the beans are up" }));
+        crate::store::UNREADABLE_ONCE_WRITTEN.with(|u| u.set(false));
+        assert!(node.store.last_id().unwrap() > last, "it is stored");
+        assert!(said.is_ok_and(|p| p.row.text.as_deref() == Some("the beans are up")), "and that is the answer");
+    }
+
     #[test]
     fn post_signs_stores_and_announces() {
         let (mut node, alice, _node_b, _list, mut rx) = setup();

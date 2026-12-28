@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
 
 PROBE = '''
 _mail_command, _seen_here = mail_command, []
@@ -29,7 +29,8 @@ def mail_command(a):
         _seen_here.append(a.as_)
         with open(os.path.join(folder, "calls"), "a") as f:
             f.write(json.dumps({"pid": os.getpid(), "parent": os.getppid(), "cmd": a.cmd, "as": a.as_, "session": env_var("SESSION"), "seen": _seen_here,
-                                "left": os.environ.get("LEFT_OVER"), "version": PROBED}) + "\\n")
+                                "left": os.environ.get("LEFT_OVER"), "version": PROBED,
+                                "began": proc_start(os.getpid()) if os.name == "nt" else ""}) + "\\n")
         os.environ["LEFT_OVER"] = a.as_ or "?"
         if a.cmd == "search":  # a lot of it, on both ways out, also from a program that it starts
             word = a.words[0] if isinstance(a.words, list) else a.words
@@ -93,11 +94,12 @@ def soon(fn, timeout):
     return wait_for(fn, timeout)[0]
 
 
-def alive(pid):
+def alive(call):
+    """Whether the process of CALL still runs. Windows soon gives the number of one that has ended to another program: that isn't it."""
     if os.name == "nt":
-        return '"%d"' % pid in subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "PID eq %d" % pid], capture_output=True, text=True).stdout
+        return client_module().proc_start(call["pid"]) == call["began"]
     try:
-        os.kill(pid, 0)
+        os.kill(call["pid"], 0)
         return True
     except OSError:
         return False
@@ -177,7 +179,7 @@ def main():
         t = time.monotonic()
         n = tools.start("get", "thread-one", id="hang")
         soon(lambda: calls()[-1]["cmd"] == "get", timeout=20)
-        hung = calls()[-1]["pid"]
+        hung = calls()[-1]
         failed, said = tools.call("who")
         check("while one call hangs, another works", not failed and "fern" in said and time.monotonic() - t < 7, said[-300:])
         r = tools.wait(n) or {}
@@ -192,7 +194,7 @@ def main():
         failed, said = tools.call("who")
         check("and the next call works", not failed and "fern" in said, said[-300:])
         if os.name != "nt":
-            if alive(calls()[-1]["pid"]):
+            if alive(calls()[-1]):
                 os.kill(calls()[-1]["pid"], signal.SIGKILL)
             failed, said = tools.call("who")
             check("a process that was killed while nobody asked it anything is not noticed", not failed and "fern" in said, said[-300:])
@@ -221,7 +223,7 @@ def main():
         t = time.monotonic()
         failed, said = tools.call("get", id="hang")
         check("one that hangs there is given up in time, too", failed is True and "did not answer within 8 seconds" in said and time.monotonic() - t < 14, said[-300:])
-        hung = calls()[-1]["pid"]
+        hung = calls()[-1]
         check("and its process is gone", soon(lambda: not alive(hung), timeout=10), hung)
         install(5, seconds=8)
         tools.call("who")
@@ -233,11 +235,11 @@ def main():
         soon(lambda: calls()[-1]["cmd"] == "get", timeout=20)
         tools.p.stdin.close()
         check("when the program closes the tools, they end", soon(lambda: tools.p.poll() is not None, timeout=20))
-        left = [p for p in {c["pid"] for c in calls()} if not soon(lambda p=p: not alive(p), timeout=5)]
+        left = [c for c in {(c["pid"], c["began"]): c for c in calls()}.values() if not soon(lambda c=c: not alive(c), timeout=5)]
         check("and no process of theirs stays", not left, left)
         tools = Tools(probed, env, work)
         tools.call("who")
-        last_one = calls()[-1]["pid"]
+        last_one = calls()[-1]
         tools.p.kill()
         check("nor when they are killed", soon(lambda: not alive(last_one), timeout=10), last_one)
     finally:

@@ -540,6 +540,8 @@ pub(crate) fn trust_stands_still() -> std::sync::MutexGuard<'static, ()> {
 /// about to take its place, `f` runs again on what is there now, so it must give the same from any start.
 /// Windows lets nobody read a file that is being replaced, nor replace one that is open: then again too, for `HELD` in all.
 /// Between such tries neither EDIT nor the store is kept, so that others who join wait beside this one and not behind it.
+/// The client holds a lock while it changes the file (`trust_lock`), and so does each try here: else what one of the two writes between
+/// the other's last look and its replace would be lost. A lock that is taken is waited for in the same way.
 pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
     -> Result<MemberList, ApiError> {
     let (mut changed, mut held) = (0, None);
@@ -554,6 +556,10 @@ pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &
             Edit::Held(e) => {
                 if held.get_or_insert_with(std::time::Instant::now).elapsed() >= HELD {
                     tracing::warn!("the trust file is held by another program: {e}");
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        return Err(ApiError { retry_after: Some(1), ..ApiError::new(503,
+                            "the trust file of this node is busy: a command on this computer is changing it. Nothing was changed; run the same command again") });
+                    }
                     // Windows says "access denied" (5) of a file that is being replaced, and of one that this user may not have.
                     return Err(ApiError { retry_after: Some(1), ..ApiError::new(503, if e.raw_os_error() == Some(5) {
                         "the trust file of this node is busy: another program has it open, or the user this node runs as may not write it. Nothing was \
@@ -566,7 +572,7 @@ pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &
             }
         }
     }
-    Err(ApiError::new(503, "the trust file is being changed all the time; try again soon"))
+    Err(ApiError { retry_after: Some(1), ..ApiError::new(503, "the trust file is being changed all the time; try again soon") })
 }
 
 const HELD: std::time::Duration = std::time::Duration::from_secs(1);
@@ -576,8 +582,39 @@ enum Edit {
     Done(Box<MemberList>),
     /// Somebody else changed the file meanwhile.
     Changed,
-    /// Windows refused it, because another program has it open or is replacing it.
+    /// Windows refused it, because another program has it open or is replacing it. Or (WouldBlock) the client has its lock.
     Held(std::io::Error),
+}
+
+/// The lock of the trust file at `path`: the file beside it with ".lock" at the end of its name, as `_CursorLock` in clients/currents.py
+/// takes it (flock; on Windows the first byte, which is among those that this locks). It goes when this is dropped. None: there can
+/// be none here, as in a folder that this user may only read; then it is as it was before there was one.
+struct TrustLock(Option<std::fs::File>);
+
+impl Drop for TrustLock {
+    fn drop(&mut self) {
+        // Windows gives up the lock of a file that is only closed when it gets to it.
+        if let Some(f) = &self.0 { let _ = f.unlock(); }
+    }
+}
+
+fn trust_lock(path: &Path) -> std::io::Result<TrustLock> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let none = |e: std::io::Error| {
+        tracing::warn!("the trust file is changed without its lock {}: {e}", Path::new(&name).display());
+        Ok(TrustLock(None))
+    };
+    let file = match crate::private_fs::options().read(true).write(true).create(true).truncate(false).open(&name) {
+        Ok(f) => f,
+        Err(e) if held_open(&e) => return Err(e),
+        Err(e) => return none(e),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(TrustLock(Some(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::ErrorKind::WouldBlock.into()),
+        Err(std::fs::TryLockError::Error(e)) => none(e),
+    }
 }
 
 /// Whether Windows refused a file for such a reason: access denied, a sharing violation, a lock. Rust has no one kind for them.
@@ -590,6 +627,10 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
     -> Result<Edit, ApiError> {
     let path = node.opts.members_file.as_deref().ok_or_else(|| ApiError::new(503, "this node has no trust file to edit"))?;
     crate::private_fs::check_writers(path).map_err(|e| ApiError::new(409, format!("{e:#}")))?;
+    let _lock = match trust_lock(path) {
+        Ok(lock) => lock,
+        Err(e) => return Ok(Edit::Held(e)),
+    };
     let was = match std::fs::read(path) {
         Err(e) if held_open(&e) => return Ok(Edit::Held(e)),
         r => r.map_err(anyhow::Error::from)?,
@@ -2213,6 +2254,48 @@ pub(crate) mod tests {
         let ours = format!("{}.tmp-", path.file_stem().unwrap().to_string_lossy()); // the other tests use this folder too
         let left = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&ours)).count();
         assert_eq!(left, 0, "no file of the first try is left");
+    }
+
+    /// The client has the lock of the trust file while it changes it. An edit waits for it, without the store, and gives up after a while
+    /// with nothing written; whoever joins asks again then.
+    #[test]
+    fn a_trust_edit_waits_for_the_lock_of_the_client() {
+        use std::time::{Duration, Instant};
+        let a = std::sync::Arc::new(node_on([8u8; 32], &["alice"]));
+        let path = a.opts.members_file.clone().unwrap();
+        let mut name = path.clone().into_os_string();
+        name.push(".lock");
+        let locked = || {
+            let f = std::fs::OpenOptions::new().read(true).append(true).create(true).open(&name).unwrap();
+            f.try_lock().unwrap();
+            f
+        };
+        let add = |name: &str| {
+            let new = NodeEntry { name: name.into(), key: fmt_key(&currents_core::keys::Seed::generate().public()), addrs: vec![], names: vec![name.into()] };
+            edit_trust(&a, |list, _, _| { list.nodes.push(new.clone()); Ok(()) })
+        };
+        let f = locked();
+        let free = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); f.unlock().unwrap() });
+        let began = Instant::now();
+        assert_eq!(add("soon").unwrap_or_else(|e| panic!("{}", e.message)).nodes.len(), 2);
+        assert!(began.elapsed() >= Duration::from_millis(390), "it didn't wait: {:?}", began.elapsed());
+        free.join().unwrap();
+
+        let (was, f) = (std::fs::read(&path).unwrap(), locked());
+        let other = a.clone();
+        let longest = std::thread::spawn(move || {
+            (0..50).map(|_| { let t = Instant::now(); drop(other.store.conn()); std::thread::sleep(Duration::from_millis(10)); t.elapsed() }).max().unwrap()
+        });
+        let e = add("never").unwrap_err();
+        assert!(e.status == 503 && e.retry_after.is_some() && e.message.contains("a command on this computer is changing it"), "{}", e.message);
+        assert_eq!(std::fs::read(&path).unwrap(), was);
+        let longest = longest.join().unwrap();
+        assert!(longest < Duration::from_millis(500), "another waited {longest:?} for the store");
+        drop(f);
+        assert_eq!(add("then").unwrap_or_else(|e| panic!("{}", e.message)).nodes.len(), 3);
+        // It lets go of the lock after each edit, also after one that was refused.
+        assert!(edit_trust(&a, |_, _, _| Err(ApiError::new(409, "no"))).is_err());
+        drop(locked());
     }
 
     #[test]

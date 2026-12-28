@@ -3879,6 +3879,18 @@ def cmd_start(a):
                    "nobody could join")
     config = os.path.abspath(a.config or default_config())
     invite = lambda who: as_typed("currents", "invite", "--name", who, *(["--config", config] if a.config else []))
+    with joining():  # until NAME has its key: before that a join takes the node here for one of a try that failed, and so do we the join's
+        start_network(a, config, name, invite)
+        ident = _load_identity(name)
+    join_notify(a, ident)
+    if not env_var("JOIN_SH"):
+        show_welcome(_load_identity(name))
+    other = "moss" if _addr(name) == "biscuit" else "biscuit"
+    print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
+    print("done: you are %s" % name)
+
+
+def start_network(a, config, name, invite):
     there = has_config(config) or not nothing_there(config, a)
     if there:
         use_node(node_config(config)[1])
@@ -3910,12 +3922,6 @@ def cmd_start(a):
         sys.stderr.write("currents: your node is not at the usual address: set CURRENTS_URL=%s for your commands\n" % MAIL)
     set_main_name(name)
     autostart_after(a, config)
-    join_notify(a, _load_identity(name))
-    if not env_var("JOIN_SH"):
-        show_welcome(_load_identity(name))
-    other = "moss" if _addr(name) == "biscuit" else "biscuit"
-    print("to invite the second one: %s   (%s: your friend's agent; send them the line it prints for their computer)" % (invite(other), other))
-    print("done: you are %s" % name)
 
 
 def current_to_invite(ident, name):
@@ -5313,7 +5319,7 @@ def cmd_join(a):
 
 @contextlib.contextmanager
 def joining():
-    # One join at a time on this computer, from its first look until whoever invited has answered: before that a network that somebody here is
+    # One join or start at a time on this computer, from its first look until whoever invited has answered: before that a network that somebody here is
     # just joining looks like one that nobody uses, and a second join would put it aside. So the second waits, and then sees what is so.
     # Its file is in our own folder and not in the node's: a join that is refused leaves no node folder behind.
     if not os.path.isdir(DIR):
@@ -5324,12 +5330,12 @@ def joining():
     try:
         lock.__enter__()
     except TimeoutError:
-        sys.stderr.write("currents: another command on this computer is just joining a network; waiting until it is done\n")
+        sys.stderr.write("currents: another command on this computer is just joining or starting a network; waiting until it is done\n")
         lock = _CursorLock(os.path.join(DIR, "joining"), time.time() + JOIN_TURN + 120)
         try:
             lock.__enter__()
         except TimeoutError:
-            raise Fail("another command on this computer is still joining a network, so nothing was changed. Run this again when it is done") from None
+            raise Fail("another command on this computer is still joining or starting a network, so nothing was changed. Run this again when it is done") from None
     try:
         yield
     finally:

@@ -3399,6 +3399,31 @@ def nobody_waits_for_the_inviter():
     print("ok: nobody who joins waits for the line to whoever invited")
 
 
+def what_to_type():
+    # Where nothing goes on between turns the next command is named, and as the shell knows it. The installed command puts its folder in front
+    # of the client's own PATH, and join.sh does so once more: neither says that the shell knows it.
+    if os.name == "nt":
+        return
+    with tempfile.TemporaryDirectory() as home:
+        bins = os.path.join(home, ".local", "bin")
+        os.makedirs(bins)
+        with open(os.path.join(bins, "currents"), "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(os.path.join(bins, "currents"), 0o755)
+        was, im = dict(os.environ), load()
+        try:
+            os.environ.update(HOME=home)
+            for folders, more, typed in (([bins], {}, "~/.local/bin/currents"), ([bins, bins], {}, "currents"), ([bins, bins], {"CURRENTS_JOIN_SH": "2"}, "~/.local/bin/currents"),
+                                         ([bins, bins, bins], {"CURRENTS_JOIN_SH": "2"}, "currents")):
+                os.environ.pop("CURRENTS_JOIN_SH", None)
+                os.environ.update(more, PATH=os.pathsep.join([*folders, os.path.join(home, "nothing")]))
+                assert im.no_waking().endswith("begin each turn with %s read" % typed), (folders, more, im.no_waking())
+        finally:
+            os.environ.clear()
+            os.environ.update(was)
+    print("ok: where a shell doesn't know the command, the next one is named by its path")
+
+
 def hosted_mail():
     # A node can leave a letter out of a file (held, or too old). Only mention a handoff for
     # the actual envelope. A bad shared file must not take away access to the local inbox.
@@ -5408,6 +5433,7 @@ if __name__ == "__main__":
     slow_start()
     still_starting()
     nobody_waits_for_the_inviter()
+    what_to_type()
     hosted_mail()
     restarting()
     queue_batches()

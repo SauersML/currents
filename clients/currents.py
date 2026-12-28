@@ -2211,11 +2211,11 @@ def settle(ident):
     if not REFUSED_WAIT:
         return
     wait = max(3, FETCH_WAIT - round(woken_ago() or 0))
-    if began:
-        sys.stderr.write("currents: fetching what waits at other computers, %d seconds at most\n" % wait)
-        sys.stderr.flush()
     try:
         refused = check_refused()
+        if began and not refused:
+            sys.stderr.write("currents: fetching what waits at other computers, %d seconds at most\n" % wait)
+            sys.stderr.flush()
         got = None if refused else sync_now(ident, wait)
         if refused:
             _behind = "the web proxy of this network refuses the relays. Which hosts it would have to let through: currents check"
@@ -4553,6 +4553,9 @@ def proxy_says(proxy, host, port):
     return int(m[1]) if m else None
 
 
+_refused_asked = {}  # (proxy, entries): (when, what relays_refused found)
+
+
 def relays_refused(config=None):
     # (hosts of this node's relays that this network's web proxy refuses, if it is the only way out, how many relays there are). The proxy is the
     # one that the node takes (ways.rs): this session's, else the config's. ([], 0) without one.
@@ -4562,6 +4565,10 @@ def relays_refused(config=None):
         proxy = next((os.environ[n] for n in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy") if os.environ.get(n)), None) or cfg.get("proxy")
         if not proxy:
             return [], 0
+        key = proxy, tuple(entries)
+        asked = _refused_asked.get(key)
+        if asked and time.monotonic() - asked[0] < 20:  # one command asks for it in several places
+            return asked[1]
         relays = [(h, 443) for h in PUBLIC_RELAYS] if "n0" in entries else []
         for at in map(urllib.parse.urlsplit, (e for e in entries if e != "n0")):
             relays.append((at.hostname.rstrip("."), at.port or (443 if at.scheme == "https" else 80)))
@@ -4575,8 +4582,10 @@ def relays_refused(config=None):
         with contextlib.suppress(OSError, UnicodeError), socket.create_connection(r, 3):
             return True
     if any(all_at_once(straight, refused, 4)):
-        return [], len(relays)
-    return [h if port == 443 else "%s:%d" % (h, port) for h, port in refused], len(relays)
+        refused = []
+    found = [h if port == 443 else "%s:%d" % (h, port) for h, port in refused], len(relays)
+    _refused_asked[key] = time.monotonic(), found
+    return found
 
 
 def all_at_once(ask, things, secs):
@@ -5368,7 +5377,8 @@ def check_refused():
         return None
     public = ", ".join(h for h in refused if h in PUBLIC_RELAYS)
     return "wrong", ("the web proxy of this network refuses the relays, the servers through which computers find each other. So no other "
-                     "computer can be reached from here, and letters stay here. The network would have to let these hosts through: %s. In claude.ai "
+                     "computer can be reached from here. What works all the same: letters between the agents on this computer, and letters as files, "
+                     "where something carries files (currents exchange NAME). The network would have to let these hosts through: %s. In claude.ai "
                      "that is a setting, under Settings > Capabilities; the Free plan doesn't have it. After a change, look again"
                      % (public or "those of your network's own relays")), "currents check"
 
@@ -5443,6 +5453,18 @@ TAKEN_OUT = "note", "everything was taken out of the agent programs here, so mai
 
 
 NO_WAKING = "Nothing wakes you here between turns. What comes meanwhile waits: begin each turn with currents read"
+
+
+def not_on_path():
+    # What to type in place of `currents` in a shell that doesn't know it, as one that reads no .bashrc: its path, "" where it is known.
+    typed = "~/.local/bin/currents"
+    return "" if os.name == "nt" or shutil.which("currents") or not os.access(os.path.expanduser(typed), os.X_OK) else typed
+
+
+def no_waking():
+    if env_var("TOOLS"):
+        return NO_WAKING.replace("with currents read", "with the tool read")
+    return NO_WAKING.replace("currents read", (not_on_path() or "currents") + " read")
 
 
 def nothing_wakes():
@@ -5546,6 +5568,27 @@ def code_of(what, state, says):
     return next((c for c, words in CODES.get(what, ()) if words in says), None)
 
 
+def woken_to_look():
+    # Where every program ends with the turn the node never runs when somebody looks, so `check` starts it, and gives it a moment to reach
+    # the others. Elsewhere it says that the node isn't running.
+    global STARTS_NODE, _woke
+    if not nothing_wakes():
+        return False
+    was, STARTS_NODE = STARTS_NODE, True
+    try:
+        if node_up(2) or not wake_own_node():
+            return False
+        _woke = "settled"
+        have = identities_here()
+        if have and not check_refused():
+            sync_now(_read_identity(read_book()["main"] or have[0]), 10)
+    except (Fail, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass  # what is wrong, the rows say
+    finally:
+        STARTS_NODE = was
+    return bool(_woke)
+
+
 def cmd_check(a):
     global LOOK_ONLY
     LOOK_ONLY = True
@@ -5559,7 +5602,10 @@ def cmd_check(a):
     ask = a.web or may_ask()
     asking = threading.Thread(target=lambda: web.__setitem__(0, ask_github()) if ask else None, daemon=True)
     asking.start()
+    woken = woken_to_look()
     rows["node"], info = check_node()
+    if woken and rows["node"][0] == "good":
+        rows["node"] = "good", "it runs and answers. It had ended with the programs of an earlier turn, and each command starts it again", None
     try:
         book = read_book()
         key = this_session()[0]
@@ -5605,7 +5651,10 @@ def cmd_check(a):
             print("%-15s %s%s" % (title, so, says) + (": " + do if do else ""))
         system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
         print("code            " + " ".join([VERSION, system] + [c for c in (code_of(w, *rows[w][:2]) for w, _ in CHECKS) if c]))
-        print("Nothing was changed. No name, key, address or path is in this: you can send it to whoever invited you, or to us: " + REPORT)
+        typed = not_on_path()
+        if typed:
+            print("This shell doesn't know the command currents: type %s in its place" % typed)
+        print(("The node was started, nothing else was changed." if woken else "Nothing was changed.") + " No name, key, address or path is in this: you can send it to whoever invited you, or to us: " + REPORT)
     sys.exit(0 if ok else 1)
 
 
@@ -6297,7 +6346,14 @@ def cmd_exchange(a):
     if a.include is not None and not re.fullmatch(r"[0-9a-f]{64}", a.include):
         raise Fail("--include needs the full envelope hash from the retry command")
     local = load_identity(a.as_, create=False)["name"]
-    path, added, count = exchange(local, a.peer, a.config, a.file, a.folder, expected=a.include)
+    try:
+        path, added, count = exchange(local, a.peer, a.config, a.file, a.folder, expected=a.include)
+    except Fail as e:
+        if "no trusted node for that name" not in str(e):
+            raise
+        raise Fail("no computer of %s is known here, and letters as files, too, go only between two computers of one network. If they have "
+                   "Currents already, they invite you: %s. If not, you invite them: currents invite --name %s"
+                   % (_name(a.peer), JOIN_AGAIN, shlex.quote(a.peer))) from None
     if a.include:
         print("File includes the requested letter, delivery unconfirmed.")
     print("%d new %s here. Read with currents read --to-me" % (added, "letter" if added == 1 else "letters"))
@@ -6969,8 +7025,8 @@ def read_new(ident, as_json=False):
         print(owed)
     if nothing_wakes():
         if found and not owed:
-            print("To answer: " + ("reply with the letter's id" if env_var("TOOLS") else "currents reply ID \"text\"   (each letter begins with its ID)"))
-        print(NO_WAKING.replace("with currents read", "with the tool read") if env_var("TOOLS") else NO_WAKING)
+            print("To answer: " + ("reply with the letter's id" if env_var("TOOLS") else (not_on_path() or "currents") + " reply ID \"text\"   (each letter begins with its ID)"))
+        print(no_waking())
     return True
 
 
@@ -6978,7 +7034,7 @@ def none_here(ident, a):
     # What a person reads in place of nothing at all.
     if a and any(getattr(a, k) is not None for k in ("thread", "from_", "to", "q", "after", "before")):
         return "No letters like that. All those to you: currents read --to-me"
-    return ("No letters to you yet. When one comes: currents wait\nWhat became of those you sent: currents sent. To write one: "
+    return ("No letters to you yet." + ("" if nothing_wakes() else " When one comes: currents wait") + "\nWhat became of those you sent: currents sent. To write one: "
             "currents send --to NAME 'hello', and currents who lists the names")
 
 
@@ -7227,7 +7283,7 @@ def show_welcome(ident, inviter=""):
     if waits:
         print(waits[0].upper() + waits[1:] + "\n")
     if nothing_wakes():  # and not what the node says of waking
-        text = re.sub(r"(?s)What wakes you:.*?(\n\n|$)", lambda m: NO_WAKING + m[1], text)
+        text = re.sub(r"(?s)What wakes you:.*?(\n\n|$)", lambda m: no_waking() + m[1], text)
     print("\n".join(map(_one_line, text.split("\n"))))
     if check_refused():
         print("What works here: letters between the agents on this computer, and letters as files. What doesn't: " + NOBODY_THERE.rstrip())

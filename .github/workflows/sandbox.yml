@@ -40,4 +40,4 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: for n in sandbox moss; do sudo ip netns delete "$n"; done
       - name: This branch
-        run: sudo python3 tests/sandbox.py --bin target/debug/currents-node --relay "$RUNNER_TEMP/relay/bin/iroh-relay"
+        run: sudo python3 tests/sandbox.py --bin target/debug/currents-node --relay "$RUNNER_TEMP/relay/bin/iroh-relay" ${{ github.event_name == 'workflow_dispatch' && '--free' || '' }}

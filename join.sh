@@ -457,7 +457,9 @@ with open(new, "wb") as f:
                     say "autostart: cron @reboot$was"; proxy_said
                 fi
             else
-                say "autostart: no systemd --user or cron here; after a reboot run: $CMD restart"
+                again="after a restart of this computer run: $TYPED restart"
+                ! grep -q '^def wake_own_node' "$CLIENT" || again="each command starts the node if it isn't running"
+                say "autostart: nothing here starts programs by itself (no systemd --user, no cron); $again"
             fi ;;
     esac
 fi
@@ -518,6 +520,12 @@ if [ -s "$WORK/screen" ] && screen=$(cat "$WORK/screen") || screen=$("$IMC" --as
     [ "$TYPED" = currents ] || say "the command currents is there in every new terminal; in this one, type $TYPED"
 elif [ -z "$START" ] && [ -n "$TEST_TO" ]; then
     say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"
+fi
+# Where every program ends with the turn nothing goes on by itself: whoever invited is told now, and there is no test letter.
+if grep -q '^Nothing wakes you here between turns' "$WORK/screen" 2>/dev/null; then
+    TEST=0
+    [ -z "$TELL" ] || "$IMC" --as "$NAME" after-join --tell="$TELL" >>"$LOG" 2>&1 </dev/null || true
+    TELL=""
 fi
 other=biscuit; [ "$NAME" != biscuit ] || other=moss
 [ -z "$START" ] || say "somebody you know has Currents already? Then they invite you, as two networks can't be joined: $CMD join 'im1...'"

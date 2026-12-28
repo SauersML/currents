@@ -7,10 +7,12 @@ says what it lets through. Every command is a turn: 120 seconds at most, and whe
 invites, lives in another namespace, whose proxy allows the relays. The relays are four of our own that have the names of the public ones, so
 nothing reaches those.
 
-The installer is this branch's, stamped with the newest published release, and it installs that release with its real signature. Then this
-branch's client and node (--bin) are laid over it. With --before nothing is: the same commands with what is published, only shown.
+Nothing in it starts programs by itself: no systemd, no cron. The installer is this branch's, stamped with the newest published release, and it installs that release with its real signature. Then this
+branch's client and node (--bin) are laid over it. Last, the one line for everything, with a folder of this branch's own files, and ten turns.
+With --free those also in the network of this computer itself, without a proxy; that uses the public relays. With --before nothing is
+laid over: the same commands with what is published, only shown.
 
-  sudo python3 tests/sandbox.py --bin NODE --relay IROH-RELAY [--before]
+  sudo python3 tests/sandbox.py --bin NODE --relay IROH-RELAY [--free | --before]
 """
 import argparse
 import hashlib
@@ -41,6 +43,38 @@ def check(what, ok, more=""):
             print("     " + str(more).replace("\n", "\n     "), flush=True)
 
 
+# What a sandbox doesn't have: systemd and cron. Each turn has a view of the files of its own.
+BARE = ("mount -t tmpfs none /run/systemd; for f in /usr/bin/crontab /usr/bin/systemctl; do [ ! -e $f ] || mount --bind /dev/null $f; done; "
+        'exec timeout "$0" bash -c "$1"')
+
+
+def in_place(before, home, line, stay, secs, more):
+    """One turn: LINE in a shell, in HOME. With STAY its programs go on afterwards. Returns (exit code, what it printed, seconds)."""
+    env = dict({"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}, **more)
+    words = ["timeout", str(secs), "bash", "-c", line] if stay else [
+        "unshare", "--pid", "--fork", "--kill-child", "--mount-proc", "bash", "-c", BARE, str(secs), line]
+    out, at = tempfile.TemporaryFile(), time.monotonic()
+    rc = subprocess.run([*before, *words], env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT).returncode
+    out.seek(0)
+    return rc, out.read().decode(errors="replace"), time.monotonic() - at
+
+
+class Ended:
+    """A node that goes on until the end, by the file with its number."""
+    def __init__(self, path):
+        with open(path) as f:
+            self.pid = int(f.read())
+
+    def terminate(self):
+        subprocess.run(["kill", str(self.pid)])
+
+
+class Free:
+    """This computer's own network."""
+    def run(self, home, line, stay=False, secs=120):
+        return in_place([], home, line, stay, secs, {})
+
+
 def sh(*words):
     subprocess.run(words, check=True, stdout=subprocess.DEVNULL)
 
@@ -62,16 +96,8 @@ class Place:
         self.proxy = Proxy(work, (here, 3128), password, served)
 
     def run(self, home, line, stay=False, secs=120):
-        """One turn: LINE in a shell, in HOME. With STAY its programs go on afterwards. Returns (exit code, what it printed, seconds)."""
-        env = {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}
-        for n in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            env[n] = self.proxy.url
-        alone = [] if stay else ["unshare", "--pid", "--fork", "--kill-child", "--mount-proc"]
-        out, at = tempfile.TemporaryFile(), time.monotonic()
-        rc = subprocess.run(["ip", "netns", "exec", self.name, *alone, "timeout", str(secs), "bash", "-c", line], env=env, cwd=home,
-                            stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT).returncode
-        out.seek(0)
-        return rc, out.read().decode(errors="replace"), time.monotonic() - at
+        return in_place(["ip", "netns", "exec", self.name], home, line, stay, secs,
+                        {n: self.proxy.url for n in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")})
 
 
 def main():
@@ -79,6 +105,7 @@ def main():
     p.add_argument("--bin", required=True)
     p.add_argument("--relay", required=True)
     p.add_argument("--before", action="store_true")
+    p.add_argument("--free", action="store_true")
     a = p.parse_args()
     if os.geteuid() or not sys.platform.startswith("linux"):
         raise SystemExit("this needs Linux and root")
@@ -185,6 +212,9 @@ def main():
         check("send in the next turn says the same, not that nobody is there", got[0] != 0 and in_time(got) and "Allowed websites" in got[1], got[1])
         got = turn(fern, me + "check")
         check("check, too", in_time(got) and RELAYS[0] in got[1], got[1])
+        check("  it says what works all the same, and doesn't send anybody in circles after a node that ends with each turn",
+              "letters as files" in got[1] and "currents restart" not in got[1] and "it runs and answers" in got[1], got[1])
+        check("  and how to type the command where the shell doesn't know it", "type ~/.local/bin/currents in its place" in got[1], got[1])
 
         print("\n==== a newcomer's ten turns where the relays are refused", flush=True)
         for name, first in (("wren", "'%s'" % invite("wren")), ("otter", "--start otter")):
@@ -201,7 +231,10 @@ def main():
             check("  and none says that a letter reached moss", not any("delivered to moss" in t for t in told), told[4])
             check("  a letter to oneself isn't said to wait", "still here" not in told[6], told[6])
             if name == "otter":
+                check("  nobody else's computer is known, and exchange says how one comes to be", "they invite you" in told[8] and "/api/" not in told[8], told[8])
                 check("  who began alone hears at the start what works and what doesn't", "What works here: " in told[0] and "refuses the relays" in told[0], told[0])
+            check("  nothing is said to be fetched where nobody can be reached", not any("fetching what waits" in t for t in told), told)
+            check("  reading ends with how the next turn begins", "begin each turn with ~/.local/bin/currents read" in told[3], told[3])
             check("  the letter to moss is said not to have gone", "nothing was sent" in told[4], told[4])
             check("  check says that the network refuses the relays", all(RELAYS[0] in told[n] for n in (1, 9)), told[1])
             check("  what is said to oneself is kept from turn to turn", "a note to myself" in told[7] or "a note to myself" in turn(of, me + "search note")[1], told[7])
@@ -271,6 +304,64 @@ def main():
         turn(unused, me + "start sorrel", no_ps)
         got = turn(unused, me + "join '%s'" % line, no_ps)
         check("a network that nobody has used gives way by itself", got[0] == 0 and in_time(got) and "joined as sorrel" in got[1], got[1])
+
+        # This branch's own files, as a release has them; nobody has signed them.
+        dist = home("dist")
+        for source, name in ((a.bin, "currents-node-%s-linux" % {"arm64": "aarch64"}.get(os.uname().machine, os.uname().machine)), (os.path.join(TREE, "clients/currents.py"), "currents.py"),
+                             (os.path.join(TREE, "clients/requirements.txt"), "requirements.txt"), (os.path.join(TREE, "clients/pi-currents.ts"), "pi-currents.ts"),
+                             (os.path.join(TREE, "clients/opencode-currents/index.js"), "opencode-currents.js")):
+            shutil.copy(source, os.path.join(dist, name))
+        with open(os.path.join(dist, "SHA256SUMS"), "w") as f:
+            for name in sorted(os.listdir(dist)):
+                if name != "SHA256SUMS":
+                    with open(os.path.join(dist, name), "rb") as g:
+                        f.write("%s  %s\n" % (hashlib.sha256(g.read()).hexdigest(), name))
+        for name, data in (("install.sh", install), ("join.sh", join)):
+            with open(os.path.join(dist, name), "wb") as f:
+                f.write(data)
+
+        def one_go(where, home_of, inviter, inviter_runs, name):
+            """The one line, and ten turns each way."""
+            def go(line):
+                rc, said, took = where.run(home_of, line)
+                print("\n$ %s\n%s[exit code %d, %.0f s]" % (re.sub("im1[A-Za-z0-9]{20,}", "im1...", line), said, rc, took), flush=True)
+                return rc, said, took
+            rc, said, _ = inviter_runs(me + "invite --name " + name)
+            assert rc == 0, said
+            line = re.search("im1[A-Za-z0-9]{20,}", said)[0]
+            got = go("cat %s/join.sh | bash -s -- '%s' --from %s" % (dist, line, dist))
+            check("one line installs and joins", got[0] == 0 and in_time(got) and got[1].rstrip().endswith("done: you are " + name), got[1])
+            check("  it says that nothing wakes one here, and how each turn begins", "begin each turn with ~/.local/bin/currents read" in got[1]
+                  and "What wakes you" not in got[1], got[1])
+            check("  and promises nothing that would have to go on by itself", "goes out by itself" not in got[1] and "after a reboot" not in got[1]
+                  and "each command starts the node" in got[1], got[1])
+            wrong = []
+            for n in range(10):
+                rc, said, _ = inviter_runs(me + "send --to %s 'to %s, number %d.'" % (name, name, n))
+                got = go(me + "read")
+                if rc or got[0] or not in_time(got) or "to %s, number %d." % (name, n) not in got[1]:
+                    wrong.append("read %d: %s%s" % (n, said, got[1]))
+                got = go(me + "send --to %s 'to %s, number %d.'" % (inviter, inviter, n))
+                if got[0] or not in_time(got) or "delivered to %s's computer" % inviter not in got[1]:
+                    wrong.append("send %d: %s" % (n, got[1]))
+            there_now = inviter_runs(me + "read --to-me --peek --latest 60")[1]
+            check("ten turns: each letter is there in its own turn, both ways", not wrong and all(there_now.count("to %s, number %d." % (inviter, n)) == 1
+                  for n in range(10)), "\n".join(wrong)[-3000:] + there_now[-1500:])
+            check("  whoever invited was told, once", there_now.count("joined with your invite") == 1, there_now[-3000:])
+            got = go(me + "check")
+            check("  check finds all well", got[0] == 0 and in_time(got) and "it runs and answers" in got[1] and "currents restart" not in got[1], got[1])
+
+        print("\n==== the one line, and ten turns", flush=True)
+        one_go(box, home("onego"), "moss", lambda line: out.run(moss, line), "wood")
+        if a.free:
+            print("\n==== the same without a proxy, in this computer's own network", flush=True)
+            free, reed = Free(), home("reed")
+            rc, said, _ = free.run(reed, "bash %s/install.sh --from %s" % (dist, dist))
+            assert rc == 0, said
+            rc, said, _ = free.run(reed, me + "start reed --no-notify --no-autostart --api 127.0.0.1:8799", stay=True)
+            assert rc == 0, said
+            programs.append(Ended(os.path.join(reed, ".currents/node/node.pid")))
+            one_go(free, home("free"), "reed", lambda line: free.run(reed, line, stay=True), "heath")
 
         print("\n==== a proxy that opens the connections to the relays, too", flush=True)
         box.proxy.open_relays()

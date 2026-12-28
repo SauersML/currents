@@ -96,7 +96,7 @@ until ln -s "$$" "$LOCK" 2>/dev/null; do
     case "$(ps -p "${pid:-0}" -o comm= 2>/dev/null || true)" in
         *sh)
             [ "$waited" != 0 ] || echo "currents: the same is being done here already (process $pid): waiting for it"
-            [ "$waited" -lt 900 ] || die "process $pid has been at it for 15 minutes. If it hangs, end it (kill $pid) and run your command again" ;;
+            [ "$waited" -lt 900 ] || die "process $pid, a shell that runs since $(ps -p "$pid" -o lstart= 2>/dev/null || true), has been at it for 15 minutes. If that is another program of yours, delete $LOCK. If it is this one and hangs, end it (kill $pid). Then run your command again" ;;
         *) [ "$(readlink "$LOCK" 2>/dev/null || true)" != "$pid" ] || rm -f "$LOCK"; [ -w "$IM" ] || die "$IM can't be written to" ;;
     esac
     waited=$((waited + 1))
@@ -241,19 +241,19 @@ start_node_bg() {
     echo $! >"$IM/node/node.pid"
     up_within 30
 }
-bg_node_pid() {  # the pid of a node this script or join started by hand, if it still runs
-    local pid comm
+bg_node_pid() {  # the pid of a node this script or join started by hand, if it still runs; not of the node of another config, which may have its number now
+    local pid args
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 1
-    comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
-    case "$comm" in *currents-node*|*islandmail-node*) echo "$pid" ;; *) return 1 ;; esac
+    args=$(ps -ww -p "$pid" -o args= 2>/dev/null || true)
+    case "$args" in *currents-node" run "*|*islandmail-node" run "*) ;; *) return 1 ;; esac
+    [ "${args#*-node run }" -ef "$CONFIG" ] || return 1
+    echo "$pid"
 }
 stop_bg_node() {  # the node join started by hand, so the service can take its port
-    local pid comm
-    pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
-    [ -n "$pid" ] || return 0
-    comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
-    case "$comm" in *currents-node*|*islandmail-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
+    local pid
+    pid=$(bg_node_pid) || return 0
+    kill "$pid" 2>/dev/null || true
     # Until it has ended: it stops answering a few seconds before it lets go of its store, and a new one needs that.
     local until=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$until" ]; do case "$(ps -p "$pid" -o stat= 2>/dev/null || true)" in ""|*Z*) return 0 ;; esac; sleep 0.1; done

@@ -5382,6 +5382,61 @@ def install_sh_says_a_broken_download():
     print("ok: install.sh says that a download broke off")
 
 
+def only_its_own_node_is_ended():
+    """node.pid holds a number that the system has given to another program since: neither `join`, which makes room for a new try, nor join.sh
+    ends that one."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        node = os.path.join(d, "node")
+        config, note, program = os.path.join(node, "config.json"), os.path.join(node, "node.pid"), os.path.join(d, "currents-node")
+        os.makedirs(node)
+        for path in (config, os.path.join(d, "other.json")):
+            with open(path, "w") as f:
+                f.write("{}")
+
+        def noted(p):
+            with open(note, "w") as f:
+                f.write("%d\n" % p.pid)
+            return p
+        im.never_joined, im.service_file, im.node_config = lambda c: ["fern"], lambda c: None, lambda c: (None, {}, None, None)
+        im.use_node, im.node_up = lambda cfg: None, lambda t=5: False
+        idle = "import time; time.sleep(60)"
+        started = []
+        try:
+            started.append(noted(subprocess.Popen([sys.executable, "-c", idle, config])))  # as an editor that has the config open
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert im.make_room(config)
+            assert started[0].poll() is None, "join ended another program"
+            if os.name != "nt":
+                with open(config, "w") as f:
+                    f.write("{}")
+                with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "join.sh"), encoding="utf-8") as f:
+                    said = re.search(r"(?s)\nbg_node_pid\(\) \{.*?\n\}\nstop_bg_node\(\) \{.*?\n\}\n", f.read())[0]
+
+                def stop():
+                    subprocess.run(["bash", "-c", "set -euo pipefail\nIM=%s CONFIG=%s\n%s\nstop_bg_node" % (shlex.quote(d), shlex.quote(config), said)],
+                                   check=True, timeout=60)
+
+                def node_of(c):  # its command line is as the node's
+                    started.append(noted(subprocess.Popen(["/bin/bash", "-c", 'exec -a "$0" cat', program + " run " + c], stdin=subprocess.PIPE)))
+                    until = time.monotonic() + 20
+                    while "bash" in subprocess.run(["ps", "-ww", "-p", str(started[-1].pid), "-o", "args="], capture_output=True, text=True).stdout:
+                        assert time.monotonic() < until
+                        time.sleep(0.05)
+                    return started[-1]
+                other = node_of(os.path.join(d, "other.json"))
+                stop()
+                assert other.poll() is None, "join.sh ended the node of another config"
+                own = node_of(config)
+                stop()
+                assert own.wait(10) != 0, "join.sh ends its own"
+        finally:
+            for p in started:
+                p.kill()
+                p.wait()
+    print("ok: a program that got the number of a node that has ended is left alone")
+
+
 def join_sh_cron_temp_cleaned():
     """join.sh removes the temporary crontab file (which may hold a proxy password) when crontab fails."""
     if os.name == "nt":
@@ -5689,6 +5744,7 @@ if __name__ == "__main__":
     socket_timeout_handled()
     join_sh_sets_up_again()
     install_sh_says_a_broken_download()
+    only_its_own_node_is_ended()
     join_sh_cron_temp_cleaned()
     join_sh_plist_escapes_home()
     programs_are_looked_for_on_path_only()

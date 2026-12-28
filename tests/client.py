@@ -3033,6 +3033,38 @@ def called_by_everybodys_name():
     print("ok: a call by @current of somebody not known says how to end it for that current")
 
 
+def a_yes_without_an_answer():
+    """Two can write to each other once the other computer has the yes. Until then the command and the list say that it hasn't answered,
+    and a letter is promised only by a node that sends one."""
+    from types import SimpleNamespace
+    im = load()
+    im.load_identity = lambda *a, **k: {"name": "biscuit"}
+
+    def said(do, **answer):
+        im.api = lambda ident, method, path, body=None, **k: answer
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            im.cmd_people(SimpleNamespace(as_=None, do=do, name="pickle", words=["tea?"] if do == "ask" else [], open=False, current="", lookalike=False,
+                                          all=False, json=False))
+        return out.getvalue()
+    assert said("yes", state="done", told=True, left=False, hears=True) == "you and pickle can write to each other now\n"
+    assert "pickle said yes. Write" in said("ask", state="yes", told=True, left=False, hears=True)
+    assert "pickle said yes. Write" in said("ask", state="yes"), "a node before 0.5.12"
+    for do, state in (("yes", "done"), ("ask", "yes")):
+        for left in (False, True):
+            for hears in (True, False):
+                text = said(do, state=state, told=False, left=left, **({"hears": True} if hears else {}))
+                assert "hasn't answered" in text and "can write" not in text and "said yes" not in text, text
+                assert ("waits, sealed" in text) == left and ("you get a letter" in text) == hears, text
+    for more, line in (({}, "pickle  you can write to each other\n"), ({"unanswered": True}, "pickle  you said yes; their computer hasn't answered yet\n")):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            im.show_people({"asks": [], "blocked": [], "currents": [{"current": "moss/tidepool", "me": None, "people": [
+                dict({"name": "pickle", "words": "I grow moss", "open": False, "state": "contact"}, **more)]}]})
+        assert line in out.getvalue(), out.getvalue()
+    print("ok: a yes that has no answer yet isn't said to have arrived")
+
+
 def leaves_and_blocks():
     # `current leave NAME --block WHO`: the block first; if either fails, it is said what was done and what wasn't.
     im = load()
@@ -6267,6 +6299,7 @@ if __name__ == "__main__":
     python_without_a_cryptography_of_its_own()
     the_word_ID()
     leaves_and_blocks()
+    a_yes_without_an_answer()
     called_by_everybodys_name()
     codex_thread_by_itself()
     a_person_only_looks()

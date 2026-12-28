@@ -138,6 +138,8 @@ pub fn init(db: &Connection) -> Result<()> {
             PRIMARY KEY (me, node, them)) WITHOUT ROWID;")?;
     // 0: taken out by a version that did not look twice (`back_in`). Adding it again fails harmlessly.
     let _ = db.execute("ALTER TABLE people_out ADD COLUMN sure INTEGER NOT NULL DEFAULT 0", []);
+    // 1: the agent has read that its yes has no answer yet, and hears of the answer.
+    let _ = db.execute("ALTER TABLE people_tell ADD COLUMN waits INTEGER NOT NULL DEFAULT 0", []);
     note_added_before(db)
 }
 
@@ -2346,9 +2348,11 @@ async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
         let heard = said.as_ref().is_ok_and(|r| r.state.is_some());
         // The command and this node's own look (`due`) may both send it. Whoever takes it off the list does what follows from the
         // answer. By its time, too: the number of a row that is gone is given again.
-        let mut mine = false;
+        let (mut mine, mut waits) = (false, false);
         if heard || now_millis() - t.made > TRIED_FOR_MS {
-            mine = n.store.conn().execute("DELETE FROM people_tell WHERE id = ? AND what = ? AND made = ?", params![t.id, t.what, t.made])? > 0;
+            let db = n.store.conn();
+            waits = db.query_row("SELECT waits FROM people_tell WHERE id = ? AND made = ?", params![t.id, t.made], |r| r.get(0)).optional()?.unwrap_or(false);
+            mine = db.execute("DELETE FROM people_tell WHERE id = ? AND what = ? AND made = ?", params![t.id, t.what, t.made])? > 0;
         } else {
             n.store.conn().execute("UPDATE people_tell SET tries = tries + 1, next = ? WHERE id = ? AND made = ?",
                                    params![if held { now_millis() + 1_800_000 } else { again_at(t.tries) }, t.id, t.made])?;
@@ -2361,9 +2365,27 @@ async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
             }
             return Ok("none");
         }
+        if t.what == "yes" && mine && waits && is_contact(&n.store.read(), &t.node, &t.them, &t.me)? {
+            let them = shown_name(&t.them);
+            notice(n, &t.me, &if heard { format!("{them}'s computer has your yes: you can write to each other now: currents send --to {them} \"...\"") } else {
+                format!("{them}'s computer has not answered your yes in 14 days, so whether you can write to each other isn't known. It is not tried any longer. \
+                         A letter shows it: currents send --to {them} \"...\"")
+            });
+        }
         Ok(how)
     }).await;
     done.unwrap_or_else(|e| { tracing::warn!("people: {}", e.message); how })
+}
+
+/// `put_tell` for a command that waits for it. Without an answer in that time, the agent hears of it when it comes.
+async fn put_yes(node: &Arc<Node>, t: Tell, wait: Duration) -> Result<&'static str, ApiError> {
+    let how = put_tell(node, t.clone(), wait).await;
+    if t.what != "yes" || !matches!(how, "off" | "left") { return Ok(how); }
+    blocking(node, move |n| {
+        let still = n.store.conn().execute("UPDATE people_tell SET waits = 1 WHERE me = ? AND them = ? AND node = ? AND what = 'yes'", [&t.me, &t.them, &t.node])? > 0;
+        // Gone: the node's own look had the answer in the meantime, and nobody was told to wait for it.
+        Ok(if still { how } else if is_contact(&n.store.read(), &t.node, &t.them, &t.me)? { "told" } else { "none" })
+    }).await
 }
 
 fn not_taken(them: &str) -> String {
@@ -2414,8 +2436,9 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
             if turned {
                 let t = blocking(node, move |n| answer(n, &who, &name, true, "", meant)).await?;
                 let them = t.them.clone();
-                if put_tell(node, t, Duration::from_secs(10)).await == "none" { return Err(bad(409, not_taken(&them))); }
-                return Ok(json!({ "state": "yes" }));
+                let how = put_yes(node, t, Duration::from_secs(10)).await?;
+                if how == "none" { return Err(bad(409, not_taken(&them))); }
+                return Ok(json!({ "state": "yes", "told": how == "told", "left": how == "left", "hears": true }));
             }
             let ask = json!({ "kind": "people", "to": name, "current": current, "readers": [norm(&name)], "everybody": false, "text": words });
             let me = who.clone();
@@ -2428,9 +2451,10 @@ pub async fn act(node: &Arc<Node>, who: Caller, body: Value) -> Result<Value, Ap
         "yes" | "no" => {
             let t = blocking(node, move |n| answer(n, &who, &name, what == "yes", &current, meant)).await?;
             let them = t.them.clone();
-            let how = put_tell(node, t, Duration::from_secs(10)).await;
+            let how = put_yes(node, t, Duration::from_secs(10)).await?;
             if how == "none" { return Err(bad(409, not_taken(&them))); }
-            Ok(json!({ "state": "done", "told": how == "told", "left": how == "left" }))
+            // hears: without an answer yet, the agent gets a letter when it comes. A node before 0.5.12 sends none.
+            Ok(json!({ "state": "done", "told": how == "told", "left": how == "left", "hears": true }))
         }
         "end" | "block" | "unblock" => {
             let out = blocking(node, move |n| part(n, &who, &name, &what)).await?;
@@ -2724,7 +2748,11 @@ fn show(node: &Node, who: &Caller, current: &str, late: &HashSet<String>) -> Res
             let ask = all_asks.iter().find(|a| a.node == e.node && a.them == them && a.state == "waiting");
             let state = if e.node == me(node) || can_write(&list, &db, &e.node, &them, &mine)? { "contact" }
                 else if let Some(a) = ask { if incoming(a)? { "asks_you" } else { "asked" } } else { "" };
-            people.push(json!({ "name": e.name, "words": e.words, "open": e.open, "state": state }));
+            let unanswered = state == "contact" && db.prepare_cached("SELECT 1 FROM people_tell WHERE me = ? AND them = ? AND node = ? AND what = 'yes' AND waits = 1")?
+                .exists([&mine, &them, &e.node])?;
+            let mut one = json!({ "name": e.name, "words": e.words, "open": e.open, "state": state });
+            if unanswered { one["unanswered"] = json!(true); }
+            people.push(one);
         }
         let me_now = card.and_then(|(raw, acked, note)| from_json::<Card>(raw).map(|k| json!({ "words": k.words, "open": k.open, "in_list": acked && note.is_empty(), "refused": why_not(&note) })));
         out.push(json!({ "current": c.name(), "only": c.only, "yours": c.ours(node), "version": c.version, "as_of": c.head.as_ref().map(|h| h.ts.clone()),
@@ -2807,7 +2835,7 @@ pub fn list_text(v: &Value, find: &str) -> String {
             (_, why) => format!("You are not in its list: {why}."),
         });
         for p in hit.iter().take(SHOWN) {
-            let state = match p["state"].as_str() { Some("contact") => " (you can write to each other)", Some("asked") => " (you asked)",
+            let state = match p["state"].as_str() { Some("contact") if p["unanswered"] == true => " (you said yes; their computer hasn't answered yet)", Some("contact") => " (you can write to each other)", Some("asked") => " (you asked)",
                 Some("asks_you") => " (asks to write to you)", _ if p["open"] == true => " (everyone may write)", _ => "" };
             out.push(format!("{}{state}\n> {}", name(&p["name"]), line(&p["words"])));
         }
@@ -2819,6 +2847,13 @@ pub fn list_text(v: &Value, find: &str) -> String {
 
 pub fn done_text(args: &Value, v: &Value) -> String {
     let name = shown_name(args["name"].as_str().unwrap_or(""));
+    // A yes, and an ask that is one, as they had asked: said to be so once their computer has it.
+    let (what, state) = (args["do"].as_str().unwrap_or(""), v["state"].as_str().unwrap_or(""));
+    if (what == "yes" || (what, state) == ("ask", "yes")) && v["told"] == false {
+        return if v["left"] == true {
+            format!("Your yes to {name} waits, sealed, with others in the current until {name}'s computer gets it there. It hasn't answered yet: you get a letter when it has.")
+        } else { format!("{name}'s computer hasn't answered your yes yet. It is tried again for 14 days: you get a letter when it has answered.") };
+    }
     match (args["do"].as_str().unwrap_or(""), v["state"].as_str().unwrap_or("")) {
         ("me", _) => "Done: the others in the current find you with that sentence as soon as they fetch the list, in a few minutes.".into(),
         ("hide", _) => "Done: you leave the list with its next version. Those you agreed with can still write to you.".into(),
@@ -4324,6 +4359,70 @@ mod tests {
         assert_eq!(put_tell(&b, earlier, Duration::from_secs(20)).await, "none");
         assert!(trusts(&b, &p), "the new contact is gone");
         assert_eq!(tells(&b.store.read(), "what = 'yes'", []).unwrap().len(), 1, "the new yes is never sent");
+    }
+
+    /// Without an answer in time nobody reads that they can write to each other now. That comes once, as a letter, when it is so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yes_without_an_answer_is_not_said_to_have_arrived() {
+        for (last, letter) in [("yes", "you can write to each other now"), ("none", "did not take your yes"), ("", "isn't known")] {
+            let (_, p, b, _) = tidepool();
+            let b = Arc::new(b);
+            let answers = Arc::new(std::sync::Mutex::new(""));
+            stand_in(me(&p), { let a = answers.clone(); move |_| match *a.lock().unwrap() { "" => Reply::default(), s => Reply::state(s) } });
+            // With `ask` it is the same: pickle had asked, so that is a yes.
+            for what in ["yes", "ask"] {
+                *answers.lock().unwrap() = "";
+                assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
+                let before = told(&b, "biscuit").len();
+                let args = json!({ "do": what, "name": "pickle", "words": "shall we?" });
+                let v = act(&b, who(&b, "biscuit"), args.clone()).await.unwrap();
+                assert_eq!((&v["told"], &v["left"], &v["hears"]), (&json!(false), &json!(false), &json!(true)), "{what}: {v}");
+                let list = || list_text(&show(&b, &who(&b, "biscuit"), "", &HashSet::new()).unwrap(), "");
+                for said in [done_text(&args, &v), list()] {
+                    assert!(said.contains("hasn't answered") && !said.contains("can write to each other") && !said.contains("write with send"), "{what}: {said}");
+                }
+                assert_eq!(told(&b, "biscuit").len(), before);
+                if last.is_empty() {
+                    b.store.conn().execute("UPDATE people_tell SET made = made - ?", [TRIED_FOR_MS + 1000]).unwrap();
+                }
+                *answers.lock().unwrap() = last;
+                for _ in 0..2 {
+                    for t in tells(&b.store.read(), "what = 'yes'", []).unwrap() { put_tell(&b, t, Duration::from_secs(20)).await; }
+                }
+                let all = told(&b, "biscuit");
+                assert!(all.len() == before + 1 && all[before].contains(letter), "{what}, then {last:?}: {all:?}");
+                assert_eq!(list().contains("pickle (you can write to each other)"), last != "none");
+                part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    /// The command has waited long enough, and in that time the node's own look got the answer: that is what the command says, and no
+    /// letter is promised that never comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_the_node_got_beside_the_command_is_the_commands_too() {
+        for (answer_, how) in [("yes", "told"), ("none", "none")] {
+            let (k, p, b, g) = tidepool();
+            assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
+            let (b, sent) = (Arc::new(b), Arc::new(AtomicUsize::new(0)));
+            for other in [&k, &g] { stand_in(me(other), |_| Reply::default()); }
+            stand_in(me(&p), {
+                let sent = sent.clone();
+                move |_| {
+                    if sent.fetch_add(1, Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_secs(3)); }
+                    Reply::state(answer_)
+                }
+            });
+            let t = answer(&b, &who(&b, "biscuit"), "pickle", true, "", false).unwrap();
+            let beside = async {
+                while sent.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+                put_tell(&b, t.clone(), Duration::from_secs(20)).await
+            };
+            let (said, other) = tokio::join!(put_yes(&b, t.clone(), Duration::from_secs(1)), beside);
+            assert_eq!((said.unwrap(), other), (how, how));
+            assert_eq!(told(&b, "biscuit").iter().filter(|t| t.contains("has your yes")).count(), 0);
+        }
     }
 
     /// Yeses that nobody waits for, under made-up names.

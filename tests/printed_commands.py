@@ -170,7 +170,7 @@ def held(install):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.restype = ctypes.c_void_p
     kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-    for name in ("bin/currents-node.exe", "bin/islandmail-node.exe", "bin/currents.cmd", "share/currents/currents.py"):
+    for name in ("bin/currents-node.exe", "bin/islandmail.cmd", "bin/currents.cmd", "share/currents/currents.py"):
         handle = kernel.CreateFileW(os.path.join(HOME, ".local", *name.split("/")), 0x80000000, 1, None, 3, 0, None)  # others may read it, no more
         freed = threading.Timer(12, lambda: kernel.CloseHandle(handle))
         freed.start()
@@ -295,6 +295,13 @@ def main():
         code, again = terminal(install)
         check("the installer runs once more beside the same node", code == 0 and up() and terminal("currents-node --version")[0] == 0, again[-600:])
     check("of the old programs only the one that runs stays", len(moved_aside(HOME)) == (1 if WINDOWS else 0), moved_aside(HOME))
+    # Its line for the restart names no folder, so it is not found as the others are.
+    line = re.search(r"(?m)^To restart it:\n  (.*restart)$", said)
+    if check("the installer says how to restart the node", line, said[-600:]):
+        old = nodes()
+        code, _ = terminal(line.group(1))
+        check("works as printed: " + line.group(1), code == 0 and until(up) and len(nodes()) == 1 and nodes() != old, (code, old, nodes()))
+        done.append(line.group(1))
     try_all(said)
     try_all(terminal("currents start zoe" + OPTIONS)[1])  # refused: there is a node
     stop()

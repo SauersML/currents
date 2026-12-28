@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""`currents restart` on Windows brings over an installation that v0.4.4's and then v0.5.8's own installers have made in this user's
+own home: with its two entries in the Run key (the node, and the job that keeps waiters running) and an attached session that a letter
+wakes. Killed at every step, and then finished by the next restart, or by what Windows starts at the next login. After each all mail is
+there, one node runs, a letter still wakes the session, the old commands and paths work, and both entries start what they should.
+
+  python tests/real_login_windows.py DIST [--all]     DIST: a release's files, as the build lays them out; --all: both ways after each step
+
+It sets up the real home of whoever runs it, so it runs only on GitHub's computers.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+REAL = dict(os.environ)
+from bring_over import BROKEN, LETTERS  # noqa: E402
+
+os.environ.clear()
+os.environ.update(REAL)  # the suites work in a throwaway home; this one is about the real one
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OLD, NEW, BIN, SHARE = (os.path.join(HOME, *p) for p in ((".islandmail",), (".currents",), (".local", "bin"), (".local", "share")))
+KEPT = os.path.join(os.environ.get("RUNNER_TEMP") or "C:\\", "real-login")
+CLAUDE = os.path.join(HOME, ".claude")
+WOKEN = os.path.join(KEPT, "woken.txt")
+STEPS = ["planned", "prepared", "stopped", "renamed", "moved", "config", "login", "started", "cleaning", "done"]
+BACK = ["back", "back-stopped", "back-login", "back-config", "back-unlinked", "back-moved", "back-done"]
+THREAD = "0199a0b1-0000-7000-8000-0000000000a1"
+NODE, JOB = "org.currents.node", "org.currents.notify"
+FAILED = []
+ENV = {k: v for k, v in os.environ.items() if not re.match(r"CURRENTS_(?!REPO)|ISLANDMAIL_|CLAUDE|CODEX|AI_AGENT", k)}
+
+
+def check(what, ok, more=""):
+    print("PASS" if ok else "FAIL", what, "" if ok else more, flush=True)
+    if not ok:
+        FAILED.append(what)
+    return bool(ok)
+
+
+def out(*argv, **env):
+    # Into a file: a node that a command starts may keep a pipe open.
+    with open(os.path.join(KEPT, "said.txt"), "w+b") as f:
+        rc = subprocess.run(argv, stdout=f, stderr=f, env=dict(ENV, **env), timeout=900, stdin=subprocess.DEVNULL, cwd=KEPT).returncode
+        f.seek(0)
+        return rc, f.read().decode("utf-8", "replace").strip()
+
+
+def cl(*args, by="currents", **env):
+    return out(os.path.join(BIN, by + ".cmd"), *args, **env)
+
+
+def broken(what, n, *args, **env):
+    return out(os.path.join(SHARE, "currents", "venv", "Scripts", "python.exe"), "-c", BROKEN, os.path.join(SHARE, "currents", "currents.py"), what, str(n), *args, **env)
+
+
+def powershell(line, **env):
+    return out("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", line, **env)
+
+
+def running(what):
+    # The processes with WHAT in their command line, without a Python launcher's child, which has the same line.
+    said = powershell("[Console]::OutputEncoding = [Text.Encoding]::UTF8; ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | "
+                      "Select-Object ProcessId, ParentProcessId, Name, CommandLine)")[1]
+    rows = [r for r in json.loads(said[said.index("["):]) if re.search(what, r["CommandLine"] or "") and re.match(r"(?i)python|.*-node\.exe", r["Name"])]
+    ids = {r["ProcessId"] for r in rows}
+    return [r["ProcessId"] for r in rows if r["ParentProcessId"] not in ids], ids
+
+
+NODES, JOBS, WAITERS = r"-node(\.exe)?\"? +run ", r"notify keep\s*$", r"notify push\s*$"
+
+
+def waited(ok, secs=60):
+    until = time.monotonic() + secs
+    while not ok():
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.5)
+    return True
+
+
+def stop():
+    for what in (JOBS, WAITERS, NODES):  # the job first: it starts waiters
+        for _ in range(20):
+            ids = running(what)[1]
+            if not ids:
+                break
+            for p in ids:
+                subprocess.run(["taskkill", "/F", "/PID", str(p)], capture_output=True)
+            time.sleep(0.5)
+
+
+def entries(put=None):
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+        for name, line in (put or {}).items():
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, line)
+        found = {}
+        for i in range(winreg.QueryInfoKey(k)[1]):
+            n, v, _ = winreg.EnumValue(k, i)
+            if "org." in n:
+                found[n] = v
+        return found
+
+
+def login():
+    # Both entries as Windows starts them: without our console, folder or PATH.
+    ok = True
+    for line in entries().values():
+        ok = powershell("$r = Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{CommandLine = $env:LINE; CurrentDirectory = 'C:\\'}; exit $r.ReturnValue", LINE=line)[0] == 0 and ok
+    return ok
+
+
+def link(path):
+    return os.path.lexists(path) and os.path.normcase(os.path.realpath(path)) != os.path.normcase(path)
+
+
+def away(path):
+    if link(path):
+        os.rmdir(path)
+    elif os.path.isdir(path):
+        waited(lambda: shutil.rmtree(path, ignore_errors=True) or not os.path.lexists(path), 30)
+
+
+def copy(a, b):
+    rc, said = out("robocopy", a, b, "/MIR", "/COPY:DATS", "/DCOPY:DAT", "/XJ", "/R:20", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP")
+    if rc >= 8:
+        sys.exit("robocopy %s: %s" % (rc, said))
+
+
+def fresh():
+    stop()
+    for p in (OLD, NEW):
+        away(p)
+    for end in ("", ".lock", "-done"):
+        if os.path.lexists(NEW + "-moving" + end):
+            os.unlink(NEW + "-moving" + end)
+    copy(os.path.join(KEPT, "folder"), OLD)
+    copy(os.path.join(KEPT, "claude"), CLAUDE)
+    with open(os.path.join(KEPT, "entries.json")) as f:
+        entries(json.load(f))
+    login()
+    check("the old one runs", waited(lambda: cl("--as", "moss", "whoami")[0] == 0, 90) and waited(lambda: running(WAITERS)[0], 60), entries())
+
+
+count = [0]
+
+
+def works(what, new, extra=(), programs=None):
+    """All of it: the mail, one node, one folder that both names lead to, both entries, the job, its waiter, and a letter that wakes."""
+    # PROGRAMS: whether hooks and entries lead to the new program, where that isn't the same as the folder's name.
+    programs = new if programs is None else programs
+    ok = waited(lambda: cl("--as", "moss", "whoami")[0] == 0, 90)
+    said, tea = [cl("--as", who, "read", "--latest", "50")[1] for who in ("moss", "moss.tea")]
+    once = lambda text, where: len(re.findall(r"(?m)> %s\s*$" % re.escape(text), where)) == 1  # noqa: E731
+    ok = check("%s: all mail is there once, and one node runs" % what, ok and len(running(NODES)[0]) == 1
+               and all(once(t, said) for t in LETTERS) and all(once(t, tea) for t in extra), (running(NODES), said[-1500:], tea[-600:])) and ok
+    here, there = (NEW, OLD) if new else (OLD, NEW)
+    ok = check("%s: one folder, where it belongs" % what, os.path.isdir(here) and not link(here) and (link(OLD) and os.path.samefile(OLD, NEW) if new else not os.path.lexists(there))
+               and not [f for f in os.listdir(HOME) if f.startswith(".currents-moving")], os.listdir(HOME)) and ok
+    run = entries()
+    ok = check("%s: both entries lead to the %s name" % (what, ("old", "new")[programs]), sorted(run) == [NODE, JOB]
+               and all(("islandmail" in v) != programs for v in run.values()), run) and ok
+    ok = check("%s: the job that keeps waiters runs, once, and its waiter" % what,
+               waited(lambda: len(running(JOBS)[0]) == 1 and len(running(WAITERS)[0]) == 1, 60), (running(JOBS), running(WAITERS))) and ok
+    with open(os.path.join(CLAUDE, "settings.json"), encoding="utf-8") as f:
+        settings = f.read()
+    ok = check("%s: Claude Code's hooks lead to the %s name" % (what, ("old", "new")[programs]), "notify hook" in settings and '"opus"' in settings
+               and ("share/islandmail/" in settings) != programs, settings) and ok
+    count[0] += 1
+    before = os.path.getsize(WOKEN) if os.path.exists(WOKEN) else 0
+    rc, sent = cl("--as", "moss.tea", "send", "--to", "moss", "wake %d" % count[0])
+    ok = check("%s: a letter wakes the session" % what, rc == 0 and waited(lambda: os.path.exists(WOKEN) and os.path.getsize(WOKEN) > before, 60), sent) and ok
+    return ok
+
+
+def old_commands(what):
+    old = os.path.join(SHARE, "islandmail")
+    said = [cl("--as", "moss", "read", "--latest", "50", by="islandmail"),
+            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "islandmail.py"), "--as", "moss", "read", "--latest", "50"),
+            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "currents.py"), "--as", "moss", "read", "--latest", "50")]
+    check("%s: the old command and the old paths read the mail" % what, all(rc == 0 and LETTERS[0] in s for rc, s in said), said)
+    rc, said = out(os.path.join(BIN, "islandmail-node.exe"), "--version")
+    check("%s: the old node command is there" % what, rc == 0 and said.startswith("currents-node "), said)
+
+
+def main():
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.name != "nt":
+        sys.exit("only on GitHub's Windows computers: it sets up the home it runs in")
+    dist = os.path.abspath(sys.argv[1])
+    os.makedirs(KEPT, exist_ok=True)
+    stop()
+    for p in (OLD, NEW, os.path.join(SHARE, "islandmail"), os.path.join(SHARE, "currents")):
+        away(p)
+    for n in os.listdir(BIN) if os.path.isdir(BIN) else ():
+        if n.startswith(("currents", "islandmail")):
+            os.unlink(os.path.join(BIN, n))
+    codex = os.path.join(KEPT, "codex.cmd")
+    with open(codex, "w") as f:
+        f.write("@echo %%*>>\"%s\"\r\n" % WOKEN)
+
+    release = "https://github.com/SauersML/currents/releases/download/%s/install.ps1"
+    for v in ("v0.4.4", "v0.5.8"):
+        rc, said = powershell("$ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing '%s' -OutFile '%s'; & '%s' -Tag %s" % (
+            release % v, os.path.join(KEPT, v + ".ps1"), os.path.join(KEPT, v + ".ps1"), v))
+        if not check("%s's own installer" % v, rc == 0, said[-1500:]):
+            sys.exit(1)
+        if v == "v0.4.4":
+            rc, said = cl("start", "moss", "--no-relay", "--listen", "127.0.0.1:18701", "--no-notify", by="islandmail")
+            check("v0.4.4 starts a node", rc == 0, said[-1500:])
+            for t in LETTERS:
+                rc, said = cl("--as", "moss", "send", "--to", "moss", t, by="islandmail")
+                check("a letter", rc == 0, said)
+    os.makedirs(CLAUDE, exist_ok=True)
+    with open(os.path.join(CLAUDE, "settings.json"), "w") as f:
+        f.write('{"model": "opus"}')
+    for args in (("restart",), ("autostart",), ("--as", "moss", "notify", "install"), ("--as", "moss", "notify", "attach", "--queue", "--codex", codex, "codex", THREAD)):
+        rc, said = cl(*args)
+        check("v0.5.8: currents %s" % " ".join(args[:4]), rc == 0, said[-1500:])
+    rc, said = cl("--as", "moss.tea", "whoami")
+    check("a second session has a name", rc == 0, said)
+    waited(lambda: os.path.isdir(os.path.join(OLD, "notify")), 20)
+    stop()
+    copy(OLD, os.path.join(KEPT, "folder"))
+    copy(CLAUDE, os.path.join(KEPT, "claude"))
+    run = entries()
+    if not check("an installation as v0.4.4 and v0.5.8 leave it", sorted(run) == [NODE, JOB] and all("islandmail" in v for v in run.values()) and not os.path.lexists(NEW), run):
+        sys.exit(1)
+    with open(os.path.join(KEPT, "entries.json"), "w") as f:
+        json.dump(run, f)
+
+    fresh()
+    rc, said = powershell("& '%s' -From '%s'" % (os.path.join(REPO, "install.ps1"), dist))
+    check("this version is installed over it, while it runs", rc == 0 and "currents restart" in said, said[-1500:])
+    works("installed, before the restart", False)
+    old_commands("before the restart")
+    began = time.monotonic()
+    rc, said = cl("restart")
+    check("restart brings it over, in %.1f s" % (time.monotonic() - began), rc == 0 and "under Currents" in said and "stays" not in said, said)
+    works("brought over", True)
+    old_commands("brought over")
+    stop()
+    login()
+    works("after the next login", True)
+    rc, said = cl("restart")
+    check("a second restart is an ordinary one", rc == 0 and said == "the node runs again", said)
+    works("restarted twice", True)
+
+    fresh()
+    rc, said = cl("restart", by="islandmail")
+    check("the old command brings it over, too", rc == 0 and "under Currents" in said, said)
+    works("brought over by the old command", True)
+
+    fresh()
+    rc, said = broken("start_moved", 1, "restart")
+    check("a start that goes wrong: everything is as it was", rc == 0 and "Everything is as it was" in said, said)
+    works("after a start that went wrong", False, programs=True)
+    rc, said = cl("restart")
+    check("and the next restart brings it over", rc == 0 and "under Currents" in said, said)
+    works("after that", True)
+
+    for i, step in enumerate(STEPS + BACK):
+        for then in ("restart", "login") if "--all" in sys.argv else (("restart", "login")[i % 2],):
+            what = "killed when %s, then the next %s" % (step, then)
+            fresh()
+            if step in BACK:
+                rc, said = broken("start_moved", 1, "restart", CURRENTS_TEST_KILL_AT=step)
+            else:
+                rc, said = cl("restart", CURRENTS_TEST_KILL_AT=step)
+            check("killed when %s" % step, rc == 9, (rc, said[-600:]))
+            if then == "login":  # the computer went off
+                stop()
+                login()
+                waited(lambda: running(NODES)[0], 60)
+                check("%s: one node, one folder" % what, waited(lambda: cl("--as", "moss", "whoami")[0] == 0, 90) and len(running(NODES)[0]) == 1
+                      and len([p for p in (OLD, NEW) if os.path.isdir(p) and not link(p)]) == 1, (running(NODES), os.listdir(HOME)))
+            # A letter in between goes out once, or its sender is told that it didn't.
+            text = "in between %s %s" % (step, then)
+            rc, said = cl("--as", "moss", "send", "--to", "moss.tea", text, by="islandmail")
+            sent = rc == 0
+            rc, said = cl("restart")
+            check("%s: the next restart does it" % what, rc == 0, said[-600:])
+            works(what, True, [text] if sent else [])
+            if not sent:
+                check("%s: the letter that was refused did not go out" % what, text not in cl("--as", "moss.tea", "read", "--latest", "50")[1])
+    stop()
+    print("\n%d failed" % len(FAILED))
+    for f in FAILED:
+        print("  " + f)
+    sys.exit(1 if FAILED else 0)
+
+
+if __name__ == "__main__":
+    main()

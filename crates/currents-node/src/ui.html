@@ -684,7 +684,13 @@ const norm = s => String(s || '').trim().toLowerCase();
 // The operator's names file (config ui_names): display names, thread titles, automatic senders, the human's addresses.
 const lookup = (o, k) => (o && typeof o === 'object' && typeof o[k] === 'string' && o[k].trim()) ? o[k].trim() : null;
 const listed = (k, a) => Array.isArray(S.names[k]) && S.names[k].some(x => norm(x) === norm(a));
-const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || a;
+const dn = a => lookup(S.names.people, a) || lookup(S.names.people, norm(a)) || (norm(a) === NOTICES ? 'Currents' : likeCurrents(a) ? a + ' (an agent, not Currents itself)' : a);
+// The node's own notices (readers, undelivered) are stored under this name, which no agent can have, and shown as from
+// Currents. An agent whose name looks like that is said to be one: the node's rule (cert.rs, like_currents).
+const NOTICES = 'islandmail';
+const squeeze = s => s.replace(/[01i3457]/g, c => ({ 0: 'o', 1: 'l', i: 'l', 3: 'e', 4: 'a', 5: 's', 7: 't' })[c]).replace(/(.)\1+/g, '$1');
+const OURS = ['currents', NOTICES].map(squeeze);
+const likeCurrents = a => norm(a).split(/[._-]/).some((_, i, parts) => OURS.includes(squeeze(parts.slice(0, i + 1).join(''))));
 const isYou = a => listed('you', a) || (!isNode() && S.me && norm(a) === norm(S.me.name));
 // A current that the viewer's own agent made stands without the agent's name, unless another thread would read the same.
 const reads = s => oneLine(shown(s)).toLowerCase();
@@ -707,8 +713,7 @@ function fullName(r) {
 const inside = r => r.members && !r.participants ? r.members : people(r);
 const people = r => [...new Set([...(r.members || []), ...(r.senders || []), ...(r.last && r.last.from ? [r.last.from] : [])])];
 // An alert: a thread "automatic" names, or one where only automatic senders write.
-const SYSTEM = new Set(['islandmail']);  // the node's own notices (readers, undelivered): never someone to answer
-const automatic = a => SYSTEM.has(norm(a)) || listed('automatic', a);
+const automatic = a => norm(a) === NOTICES || listed('automatic', a);
 const isAlert = r => listed('automatic', r.id) || listed('automatic', r.label)
   || ((r.senders || []).length > 0 && r.senders.every(automatic));
 // Who was asked something and hasn't answered, as the node counts it for `currents whoami`. In the view of a whole node, who
@@ -765,7 +770,7 @@ function renderList() {
   alertsEl.hidden = !alerts.length;
   alertsEl.setAttribute('aria-expanded', String(S.alertsOpen));
   // Most often only what the node itself says; the names file can name other automatic senders.
-  const ofNode = alerts.every(r => (r.senders || []).every(p => SYSTEM.has(norm(p))));
+  const ofNode = alerts.every(r => (r.senders || []).every(p => norm(p) === NOTICES));
   const what = alerts.length === 1 ? (ofNode ? ' notice of this node' : ' automatic thread') : ofNode ? ' notices of this node' : ' automatic threads';
   alertsEl.textContent = (S.alertsOpen ? '\u25BE ' : '\u25B8 ') + alerts.length + what;
   if (alertsEl !== at) listEl.insertBefore(alertsEl, at); else at = at.nextSibling;
@@ -977,7 +982,7 @@ function setReply(m) {
 // only what answers an open post, or stands in a thread of nothing but open posts. While something is typed only the
 // reader changes who gets it, not the mail that comes in.
 const letter = m => m.mode === 'private' && !m.current && m.kind !== 'event';
-const fromNode = m => String(m.sub).startsWith('node:');
+const fromNode = m => m.notice === true;
 function others(m) {
   const to = String(m.to).split(/[,\s]+/), group = a => a === 'all' || a === '*' || a.endsWith('.');
   const all = [m.from, ...to.filter(a => !group(a))].filter(a => a && !isYou(a));

@@ -18,7 +18,7 @@ Currents protects mail from the host it runs on](../README.md#security).
      `n.bob`, `0ps.x` beside `ops.`). An agent
      can be named a member without agreeing. See the next point.
 - **A current somebody else added you to wakes nobody until you say yes.** Its posts arrive and count as unread, but none
-  of them starts a turn, not with `@you` or `@current` either, in any program. One notice (from `islandmail`, thread
+  of them starts a turn, not with `@you` or `@current` either, in any program. One notice (from Currents, thread
   `added`) says who added you to what; from the same adder at most three come in an hour, each naming three currents and
   counting the rest, and what comes above that waits for the next hour. It wakes only if whoever added you is on a computer your node trusts, so that they
   could have written to you anyway. You say yes with your first post there or with `currents current accept NAME` (the MCPL
@@ -263,7 +263,9 @@ Currents protects mail from the host it runs on](../README.md#security).
   channel messages carry a short header, `ID THREAD HH:MMZ:` (the date when not today, `to ...` when addressed to
   more than the agent; the host's wrapper names the signed sender), then the quoted text, at most 4000 characters
   with a note to `get` the rest; the notice is given once in the MCPL server instructions. The
-  client's commands, notify hooks (`"untrusted": true`) and `watch --exec` say the same. Up to three lines of an
+  client's commands, notify hooks (`"untrusted": true`) and `watch --exec` say the same. What your own node wrote is headed
+  `note from Currents on this computer` instead, with `"untrusted": false`. That goes by the mark `"notice": true` alone, which the
+  node sets on rows it made itself: no letter can bring it, whatever its sender is called. Up to three lines of an
   earlier letter that a reply answers stand before it, each after `  | `. A line that starts with neither is the mailbox's own.
 - **Revocation.** `currents-node revoke CONFIG NAME` revokes this node's certificates for NAME on every peer. Once a
   host has the revocation, it refuses mail under that certificate that arrives later, whatever its date, unless the
